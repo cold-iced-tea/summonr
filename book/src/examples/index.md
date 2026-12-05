@@ -30,7 +30,7 @@ ollama pull qwen3:4b                         # needed for workings 2–7
 
 These chapters use the flag spelling (`run`, `--arg`, `--wait`). Every command also has a keyword spelling; see [Commands and clauses](../reference/cli.md).
 
-Without Ollama, pass `--model mock/keyword` to exercise the machinery—grants, holds, limits, and records—without real inference.
+Use `ollama pull qwen3:4b` before running the chapters that call a model. To use an OpenAI-compatible or Anthropic provider, pass `--model PROVIDER/NAME`.
 
 When you finish:
 

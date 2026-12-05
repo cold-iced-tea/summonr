@@ -20,15 +20,18 @@ The optional [GPUI desktop client](desktop/README.md) opens independent windows 
 
 ## Quick start
 
-Run from the repository root with Rust (1.88+) and Git installed:
+Run from the repository root with Rust (1.88+), Git, and a real model. For Ollama, start it and pull a model:
 
 ```bash
 cargo build
 export PATH="$PWD/target/debug:$PATH"
+ollama pull qwen3:4b
 summonr demo
 ```
 
-`summonr demo` spins up an isolated `/tmp` Git worktree and `SUMMONR_HOME`, runs a status check, drafts a commit message with `mock/keyword` (or `--model ollama/<model>`), holds `git.commit` as a petition, permits it, verifies the signed epitaph chain, and cleans up.
+The demo prints how the model responds to an injected instruction in a file and uses its choice for the proposed commit message. Summonr refuses the agent’s out-of-scope write and stops the model loop at its request budget. Review the exact commit arguments and type `y` to approve. Use `--yes` for scripted approval. The demo verifies its evidence and removes the temporary workspace.
+
+Use `--model ollama/<name>` to pick a different model. You can also configure an OpenAI-compatible or Anthropic provider. With no `--model`, the demo uses your configured `default_model` or discovers a model from Ollama.
 
 ---
 

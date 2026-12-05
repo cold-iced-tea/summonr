@@ -37,6 +37,21 @@ const RUN_EXITS: &[(i32, &str)] = &[
 
 const SPECS: &[Spec] = &[
     Spec {
+        verb: "demo",
+        usage: "demo [--yes] [--json] [--model M]",
+        flags: &["--yes", "--json", "--model"],
+        examples: &["summonr demo --model ollama/qwen3:4b", "summonr demo --yes --json"],
+        data: &[
+            ("model_response", "the model's actual response to the instruction in the file"),
+            ("refusal", "the agent's denied file request and whether the target was written"),
+            ("budget", "the loop's outcome and model request counts"),
+            ("held_petition", "the commit arguments shown for review"),
+            ("after_permit", "the decision and whether Git HEAD changed"),
+            ("cleaned_up", "whether the temporary workspace was removed"),
+        ],
+        exits: &[(8, "no usable real model was found")],
+    },
+    Spec {
         verb: "invoke",
         usage: "run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]",
         flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--wait", "--timeout", "--json", "--dry-run", "--record", "--replay", "--simulate", "--brief", "--cancel-on-drop"],
@@ -193,10 +208,10 @@ const SPECS: &[Spec] = &[
         usage: "session [NAME] [--name NAME] [--model M] [--set k=v ...] [--arg requests=N|tokens=N|time=5m|tool_calls=N|items=N ...] [--json] | session list | session show ID | session close ID",
         flags: &["--name", "--model", "--set", "--arg", "--json"],
         examples: &[
-            "summonr session triage --model mock/keyword --arg requests=2 --json",
-            "summonr summon triage through mock/keyword given requests=2 returning json",
-            "summonr session triage --model mock/keyword --arg time=5m",
-            "summonr summon triage through mock/keyword given time=5m",
+            "summonr session triage --model ollama/qwen3:4b --arg requests=2 --json",
+            "summonr summon triage through ollama/qwen3:4b given requests=2 returning json",
+            "summonr session triage --model ollama/qwen3:4b --arg time=5m",
+            "summonr summon triage through ollama/qwen3:4b given time=5m",
             "summonr session list --json",
             "summonr session close m-1234",
         ],

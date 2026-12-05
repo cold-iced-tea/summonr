@@ -134,4 +134,3 @@ The fix produced **version 2** of `label-review` (`summonr inscribe ... --replac
 
 - Add 20 reviews and set `items: 10`. Watch the item limit stop the batch.
 - Swap `on_failure: continue` for `stop` and add a review the model cannot handle within its token budget.
-- Use `--model mock/keyword` to test the batch and budget mechanics with no model.

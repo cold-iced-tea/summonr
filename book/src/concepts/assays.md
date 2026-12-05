@@ -64,20 +64,11 @@ A touchstone encodes your understanding of the rule. If that understanding is wr
 
 ## Recording a baseline
 
-```console
-$ summonr assay classify-message against inbox-set.yaml baseline
-* ACCOUNT · classify-message version 1 against inbox-set
-  model      mock/keyword
-  cases      16 · 2 correct · 14 wrong · 0 invalid · 0 failed · 14 abstentions
-  accuracy   12.5%  (95% interval 3–36%)
-  abstained  87.5%
-  cost       0 ms mean per case · 4,911 tokens
-  ✕ 2026-11-01     abstained expected {"folder":"Receipts"} got {"folder":"abstain","reason":"mock"}
-  ...
-  Baseline recorded for this version.
+```bash
+summonr assay classify-message against inbox-set.yaml baseline
 ```
 
-(That is the keyword mock, which is why it scores 12.5%. Use a real model for real numbers.)
+The account lists accuracy, abstentions, per-case cost, and mismatches against your labeled set. Scores depend on the model and the fixtures.
 
 Each case runs as its own summon, all in one **series**, with the model kept loaded throughout. The account includes a Wilson 95% interval for accuracy, so a small set does not look more certain than it is.
 

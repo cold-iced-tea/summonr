@@ -4,15 +4,15 @@ A live summon gives you a session in which to try a prompt, read the reply, and 
 
 ## 1. Open a bounded session
 
-Choose a name, a model, and an essence budget. The mock model lets you practice the commands locally.
+Choose a name, a model, and an essence budget. Start Ollama and run `ollama pull qwen3:4b` before opening the session.
 
 ```bash
 SUMMONR_HOME=$(mktemp -d)
 export SUMMONR_HOME
 
-summonr summon as analyst through mock/keyword given requests=10 tokens=50000 time=5m
+summonr summon as analyst through ollama/qwen3:4b given requests=10 tokens=50000 time=5m
 # Equivalent flag spelling:
-# summonr session --name analyst --model mock/keyword --arg requests=10 --arg tokens=50000 --arg time=5m
+# summonr session --name analyst --model ollama/qwen3:4b --arg requests=10 --arg tokens=50000 --arg time=5m
 ```
 
 Use the returned `m-…` ID wherever you see `SESSION_ID` below. `summonr summon show SESSION_ID` shows the turns and usage. The principal that opened the session owns it. Sessions saved before ownership was recorded belong to the local core owner.

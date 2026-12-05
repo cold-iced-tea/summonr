@@ -42,7 +42,7 @@ Decisions worth making on purpose:
 Try it without saving:
 
 ```bash
-summonr run ./classify-message.yaml --arg text="Your order has shipped" --model mock/keyword --wait
+summonr run ./classify-message.yaml --arg text="Your order has shipped" --model ollama/qwen3:4b --wait
 ```
 
 ## Stage 2: bind the rules
@@ -169,7 +169,7 @@ Several shorthands keep definitions terse without changing the compiled contract
 ## Checklist before inscribing
 
 1. `summonr rehearse NAME given ...` shows the effect plan and any missing authority. Read the effects: is every write verified or held?
-2. Run it against `mock/keyword` to exercise the mechanics.
+2. Run it against the model you plan to use and inspect the result and evidence.
 3. Build an assay set with real, labeled cases, including ones that should abstain and at least one hostile one. Record a baseline with a real model.
 4. Grant the narrowest scopes that work.
 

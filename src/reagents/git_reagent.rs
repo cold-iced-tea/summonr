@@ -33,7 +33,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "git", name: "delete_branch", effect: "write", determinism: LIVE, description: "Delete a branch fully merged into the trunk" },
     ToolSpec { reagent: "git", name: "remove_worktree", effect: "write", determinism: LIVE, description: "Remove a clean, listed worktree" },
     ToolSpec { reagent: "git", name: "worktree_add", effect: "write", determinism: LIVE, description: "Create a branch at an up-to-date trunk in a new worktree beside the main checkout" },
-    ToolSpec { reagent: "git", name: "commit", effect: "write", determinism: LIVE, description: "Commit everything in a branch's own worktree, refusing secrets and large files" },
+    ToolSpec { reagent: "git", name: "commit", effect: "write", determinism: LIVE, description: "Commit a branch worktree, or its reviewed staged tree when held" },
 ];
 
 /// Branch, ref and remote names: git's rules plus a conservative alphabet.
@@ -162,13 +162,13 @@ fn no_prompts(c: &mut Command) {
 /// child that left the group (`setsid`) and still holds the output open is
 /// not waited for beyond a short grace period.
 pub(crate) fn run_bounded_as(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, git: bool, cfg: Option<&Config>) -> Result<(i32, String, String), Fail> {
-    run_bounded_inner(prog, args, cwd, deadline, git, None, cfg, &Launch::default())
+    run_bounded_inner(prog, args, cwd, deadline, git, None, cfg, &Launch::default(), None)
 }
 
 /// The same, keeping only the last `keep` bytes of stdout and of stderr, so a
 /// program that writes without end cannot fill memory.
 pub(crate) fn run_bounded_kept(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, keep: usize, cfg: Option<&Config>) -> Result<(i32, String, String), Fail> {
-    run_bounded_inner(prog, args, cwd, deadline, false, Some(keep), cfg, &Launch::default())
+    run_bounded_inner(prog, args, cwd, deadline, false, Some(keep), cfg, &Launch::default(), None)
 }
 
 /// How a configured command differs from the defaults: an exact
@@ -181,7 +181,7 @@ pub(crate) struct Launch {
 
 /// `run_bounded_kept` with a configured command's environment and stdin.
 pub(crate) fn run_bounded_launch(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, keep: usize, cfg: Option<&Config>, launch: &Launch) -> Result<(i32, String, String), Fail> {
-    run_bounded_inner(prog, args, cwd, deadline, false, Some(keep), cfg, launch)
+    run_bounded_inner(prog, args, cwd, deadline, false, Some(keep), cfg, launch, None)
 }
 
 /// How long to keep reading after the program ended, for output a child
@@ -230,13 +230,16 @@ impl Drain {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_bounded_inner(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, git: bool, keep: Option<usize>, cfg: Option<&Config>, launch: &Launch) -> Result<(i32, String, String), Fail> {
+fn run_bounded_inner(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, git: bool, keep: Option<usize>, cfg: Option<&Config>, launch: &Launch, index: Option<&Path>) -> Result<(i32, String, String), Fail> {
     use std::os::unix::process::CommandExt;
     let mut cmd = command(prog, git, cfg);
     if let Some(vars) = &launch.env {
         cmd.env_clear();
         cmd.envs(vars.iter().map(|(k, v)| (k, v)));
         no_prompts(&mut cmd);
+    }
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
     }
     let mut child = cmd
         .args(args)
@@ -495,6 +498,161 @@ pub(crate) fn target_digest(
     let name = arg(args, "repo")?;
     let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository `{name}`")))?;
     branch_tip(cfg, Path::new(&r.path), arg(args, "branch")?, deadline)
+}
+
+fn commit_worktree(
+    cfg: &Config, r: &RepoConfig, branch: &str, deadline: Option<Instant>,
+) -> Result<Worktree, Fail> {
+    valid_ref_name(branch)?;
+    if branch == r.trunk {
+        return Err(Fail::Invalid(format!("refusing to commit on the trunk ({branch}); commit in a branch's worktree")));
+    }
+    list_worktrees(cfg, r, deadline)?.into_iter()
+        .find(|w| !w.main && !w.prunable && w.branch.as_deref() == Some(branch))
+        .ok_or_else(|| Fail::Invalid(format!("branch {branch} has no worktree to commit from")))
+}
+
+struct IndexFile(PathBuf);
+
+impl Drop for IndexFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct StagedCommit {
+    head: String,
+    tree: String,
+    _index_lock: IndexFile,
+}
+
+impl StagedCommit {
+    fn digest(&self) -> String {
+        json!({"head": self.head, "tree": self.tree}).to_string()
+    }
+}
+
+fn staged_commit(cfg: &Config, worktree: &Path, branch: &str, deadline: Option<Instant>) -> Result<StagedCommit, Fail> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let index = git(cfg, worktree, &["rev-parse", "--git-path", "index"], deadline)?;
+    let index = worktree.join(index.trim_end_matches('\n'));
+    let storage = |e: std::io::Error| Fail::Failed(format!("cannot read the staged tree: {e}"));
+    let create = |path: &Path| {
+        std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path).map_err(storage)
+    };
+    let mut lock_path = index.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    create(&lock_path)?;
+    let index_lock = IndexFile(lock_path);
+
+    let reference = format!("refs/heads/{branch}");
+    let checked_out = git(cfg, worktree, &["symbolic-ref", "--quiet", "HEAD"], deadline)?;
+    if checked_out.trim() != reference {
+        return Err(Fail::Invalid(format!("branch {branch} is no longer checked out in the worktree")));
+    }
+    let head = branch_tip(cfg, worktree, branch, deadline)?;
+    // write-tree takes its own lock and may update the cache in the index.
+    // Give it a copy while the real index stays locked through publication.
+    let copy_path = index.with_file_name(crate::util::new_id("summonr-index"));
+    let mut copy = create(&copy_path)?;
+    let _scratch_lock = IndexFile(copy_path.with_extension("lock"));
+    let scratch = IndexFile(copy_path);
+    std::io::copy(&mut std::fs::File::open(&index).map_err(storage)?, &mut copy).map_err(storage)?;
+    drop(copy);
+    let program = cfg.git.as_deref().unwrap_or("git");
+    let (code, out, err) = run_bounded_inner(
+        program, &["--no-replace-objects", "write-tree"], worktree, deadline, true, None, Some(cfg),
+        &Launch::default(), Some(&scratch.0),
+    )?;
+    if code != 0 {
+        return Err(Fail::Failed(format!("git write-tree: {}", err.trim())));
+    }
+    let tree = out.trim().to_owned();
+    if tree == git(cfg, worktree, &["--no-replace-objects", "rev-parse", &format!("{head}^{{tree}}")], deadline)?.trim() {
+        return Err(Fail::Invalid("no staged changes to review; stage the files before filing the commit".into()));
+    }
+    Ok(StagedCommit { head, tree, _index_lock: index_lock })
+}
+
+pub(crate) fn commit_digest(
+    cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
+) -> Result<String, Fail> {
+    let cfg = cfg.ok_or_else(|| Fail::Denied("no repositories are configured".into()))?;
+    let name = arg(args, "repo")?;
+    let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository {name}")))?;
+    let branch = arg(args, "branch")?;
+    let worktree = commit_worktree(cfg, r, branch, deadline)?;
+    Ok(staged_commit(cfg, &worktree.path, branch, deadline)?.digest())
+}
+
+fn staged_commit_paths(
+    cfg: &Config, worktree: &Path, commit: &StagedCommit, deadline: Option<Instant>,
+) -> Result<Vec<String>, Fail> {
+    let raw = git(cfg, worktree, &[
+        "--no-replace-objects", "diff-tree", "-r", "--no-renames", "--no-abbrev", "--raw", "-z", &commit.head, &commit.tree,
+    ], deadline)?;
+    let invalid = || Fail::Failed("git returned an invalid staged change list".into());
+    let mut records = raw.split_terminator('\0');
+    let mut changed = Vec::new();
+    while let Some(header) = records.next() {
+        let path = records.next().ok_or_else(invalid)?;
+        let mut fields = header.split_whitespace();
+        let mode = fields.nth(1).ok_or_else(invalid)?;
+        let id = fields.nth(1).ok_or_else(invalid)?;
+        let too_big = matches!(mode, "100644" | "100755")
+            && git(cfg, worktree, &["--no-replace-objects", "cat-file", "-s", id], deadline)?
+                .trim().parse::<u64>().map_err(|_| invalid())? > MAX_COMMIT_FILE;
+        if looks_secret(path) || too_big {
+            return Err(Fail::Invalid(format!(
+                "refusing to commit staged file that looks like a secret or exceeds {} MiB: {path:?}",
+                MAX_COMMIT_FILE / (1024 * 1024),
+            )));
+        }
+        changed.push(path.to_owned());
+    }
+    Ok(changed)
+}
+
+fn apply_staged_commit(
+    cfg: &Config, worktree: &Path, branch: &str, staged: StagedCommit,
+    message: &str, deadline: Option<Instant>,
+) -> Result<Value, Fail> {
+    use std::os::unix::fs::PermissionsExt;
+    // A hook could replace the index or message. Refuse to bypass a repo's
+    // ordinary commit hooks when creating an exact commit from plumbing.
+    for hook in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"] {
+        let path = git(cfg, worktree, &["rev-parse", "--git-path", &format!("hooks/{hook}")], deadline)?;
+        match std::fs::metadata(worktree.join(path.trim_end_matches('\n'))) {
+            Ok(meta) if meta.permissions().mode() & 0o111 != 0 => {
+                return Err(Fail::Invalid(format!("held git.commit cannot run the configured {hook} hook; commit the reviewed changes with Git")));
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(e) => return Err(Fail::Failed(format!("cannot check the Git {hook} hook: {e}"))),
+        }
+    }
+    let changed = staged_commit_paths(cfg, worktree, &staged, deadline)?;
+    let signing = git(cfg, worktree, &["config", "--type=bool", "--default=false", "--get", "commit.gpgsign"], deadline)?;
+    let mut args = vec![
+        "--no-replace-objects", "commit-tree", &staged.tree, "-p", &staged.head, "-m", message,
+    ];
+    if signing.trim() == "true" {
+        args.push("-S");
+    }
+    let commit = git(cfg, worktree, &args, deadline)?;
+    let commit = commit.trim();
+    let reference = format!("refs/heads/{branch}");
+    git(cfg, worktree, &["update-ref", "--no-deref", "-m", "summonr: approve held commit", &reference, commit, &staged.head], deadline)
+        .map_err(|e| {
+            let why = e.message();
+            if why.contains("but expected") || why.contains("unable to resolve reference") {
+                Fail::Stale { current: None, message: format!("branch {branch} moved while applying the reviewed commit") }
+            } else {
+                e
+            }
+        })?;
+    Ok(json!({"commit":commit,"files":changed}))
 }
 
 fn write_tip(
@@ -824,13 +982,20 @@ impl Reagent for Git {
                 if message.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                     return Err(Fail::Invalid("the commit message contains control characters".into()));
                 }
-                if branch == r.trunk {
-                    return Err(Fail::Invalid(format!("refusing to commit on the trunk ({branch}); commit in a branch's worktree")));
-                }
-                let w = list_worktrees(cfg, r, d)?
-                    .into_iter()
-                    .find(|w| !w.main && !w.prunable && w.branch.as_deref() == Some(branch))
-                    .ok_or_else(|| Fail::Invalid(format!("`{branch}` has no worktree to commit from")))?;
+                let worktree = commit_worktree(cfg, r, branch, d);
+                let (w, staged) = match auth.expected_digest {
+                    Some(expected) => {
+                        let target = worktree.and_then(|w| {
+                            staged_commit(cfg, &w.path, branch, d).map(|staged| (w, staged))
+                        });
+                        let (w, staged) = reagent::verify_binding(expected, target,
+                            |(_, staged)| Some(staged.digest()),
+                            format!("branch {branch} HEAD or staged tree changed after the petition was filed"),
+                        )?;
+                        (w, Some(staged))
+                    }
+                    None => (worktree?, None),
+                };
                 // An unfinished merge, cherry-pick, revert or rebase would be
                 // committed with its conflicts marked resolved.
                 for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
@@ -838,6 +1003,9 @@ impl Reagent for Git {
                     if w.path.join(at.trim()).exists() {
                         return Err(Fail::Invalid(format!("{} has an unfinished merge, rebase, cherry-pick or revert ({marker}); finish it first", w.path.display())));
                     }
+                }
+                if let Some(staged) = staged {
+                    return apply_staged_commit(cfg, &w.path, branch, staged, message, d);
                 }
                 let entries = status_entries(cfg, &w.path, d)?;
                 if let Some(c) = entries.iter().find(|e| ["UU", "AA", "DD", "AU", "UA", "DU", "UD"].contains(&e.code.as_str())) {

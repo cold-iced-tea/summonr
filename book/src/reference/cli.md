@@ -37,7 +37,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `epitaph verify FILE` | | Verify a saved Merkle inclusion proof `FILE` |
 | `witness compare [PEERS...] [--live]` | | Compare epitaph chain views across peer witnesses (stored witnessings or `--live` endpoints) against split views |
 | `key init-root FILE` | | Generate an offline Ed25519 root key at `FILE` |
-| `demo` | | Run an ephemeral `/tmp` Git playground with a held `git.commit` petition and automatic cleanup |
+| `demo` | | Show a real model responding to a prompt injection, a refused agent write, an exhausted request budget, and a held Git commit. Use `--model` to select the model. Type `y` to approve or use `--yes`. The demo removes its temporary workspace |
 | `key sign-grant ROOT_KEY FAMILIAR PUBKEY` | | Sign an offline familiar grant for `FAMILIAR` and `PUBKEY` using `ROOT_KEY` |
 | `familiar register-grant FILE` | | Register an offline-signed familiar grant `FILE` (verified against `config/root.pub`) |
 | `assay` | `test` | Run an assay set; record a baseline or check drift |
