@@ -38,7 +38,9 @@ Every pasted model output in Chapters 2–8 comes from a real run against Gemma 
 7. [Testing](07-testing.md) — drills, record and replay (`--strict` / `drifted`), and assays with baselines
 8. [Composition](08-composition.md) — child rituals, `each`, `if`, `retry`, `fallback`, and shared mana
 9. [Familiars](09-familiars.md) — Ed25519 identity, MCP tools, proposals, and the same-user shell boundary
-10. *Your vizier* *(coming next)* — naming your familiar, charter, and morning-brief capstone
+10. [Your vizier](10-your-vizier.md) — naming your familiar, charter, morning-brief + pending-brief capstone, and what comes next
+
+After Chapter 10, continue to [After the tutorial: trust escalation](../after-the-tutorial.md).
 
 ---
 

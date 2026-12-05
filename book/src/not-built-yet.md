@@ -1,25 +1,37 @@
 # What is not built yet
 
-Summonr implements one complete path through its design. These parts of the spec remain open or intentionally bounded, and the runtime rejects them rather than half-supporting them.
+Summonr implements one complete, end-to-end path through its design. The items below are **not built yet** (or are intentionally bounded), and the runtime rejects them rather than half-supporting them.
+
+## Planned next (familiars, trust escalation, and budgets)
 
 | Feature | State |
 | --- | --- |
-| Exact total-token ceilings on backends | Not possible: prompt tokens are known only after inference. Generation is capped and overruns stop dependent work, but one request can exceed the budget. Unknown usage fails closed. |
-| Automatic context-window sizing | Summonr does not discover a model's context length or subtract the prompt from it. Owners can set a generation ceiling in [provider configuration](reference/config.md#http-model-providers). |
-| Optional environment pass-through for scoped commands | Every name in a `cmd` command's `env` allowlist must be set in the core's environment. A command cannot request a variable only when it is present. Update Watch's scenario tests add fixture variables to a separate test configuration. |
-| Per-operation petition expiration | `petition_ttl` applies globally. A ritual cannot set the lifetime of a single held operation. Update Watch binds its update petitions to the reviewed package snapshots. |
-| Server-side PR base precondition | Held GitHub merges check the base branch and available base SHA during approval. GitHub enforces the head SHA during the merge, so the base can still change between approval and merge. See [Git and GitHub](reference/git.md#gh). |
-| Fast-forward commit range binding | A held fast-forward merge binds the final source SHA. If the trunk is rewound to an earlier ancestor, the fast-forward can include additional commits. See [Git and GitHub](reference/git.md). |
-| Atomic audit writes for other operations | Authority mutations covered by fix-first commit with their audit records. Configuration loads, audit exports, evidence pruning, and authentication or RBAC refusals still use standalone audit writes. |
-| Tombstones for deleted or pruned run rows | A missing run record is reported as `not_checkable` when its signed epitaph remains. Local verification cannot distinguish intentional pruning from deletion. See [Epitaphs](concepts/epitaphs.md). |
-| Local detection of database rollback and tail truncation | A locally consistent older copy can pass chain verification. Detecting rollback or tail truncation requires a previously retained chain head or other independent evidence. See [Audit trails](governance/audit-trails.md). |
-| Removing individual saved rituals | The CLI can withdraw a ritual's grants. It has no command to remove just that inscription from a shared core. |
-| Attunement for other backend kinds | [Provider attunement](attune.md) supports OpenAI-compatible and Ollama backends. Anthropic, command, and built-in mock backends do not expose this probe suite. |
-| Org mode: remote client and external signer (Phase 2) | [Organization mode](concepts/organizations.md) currently supports local key files (`SUMMONR_SIGNER`) over the local Unix socket. Remote operator envelopes over TLS, master key pinning, and external signer commands (`gpg.program`-style) are not built yet. |
-| Org mode: requests and review routing (Phase 3) | Out-of-scope calls in org mode are refused rather than filed as `authority.request` petitions routed to the nearest covering ancestor or designated reviewer. Digest-signed approvals, per-subtree `review` settings (`self`/`other`/`two`), and `org requests` are not built yet. |
-| Org mode: offline verification and revocation (Phase 4) | Append-only `signed_acts`, `org verify`, `org export`, signed revocations (`org revoke`), and compromised-key subtree re-issuance (`org recharter`) are not built yet. |
-| Org mode: attestation, signed settings, UI, IdP (Phase 5) | Hardware-token custody attestation, admin-signed `config.yaml`, desktop org screens, and OIDC/SCIM charter issuance are not built yet. |
+| Always-on familiar host & scheduled triggers | Familiars run today when invoked over CLI or MCP. A persistent resident familiar that wakes on cron/event triggers is not built yet (`summonr-team` #6). |
+| Persistent familiar memory | Context is passed explicitly per run or snapshotted in a live session (`bind`). Cross-run auditable familiar memory is not built yet (`summonr-team` #6). |
+| Recurring **mana pool** | **Mana** caps a single run (and its children). A standing cross-run budget pool across repeated invocations is not built yet (`summonr-team` #27). |
+| **Cantrips** | Approved bounded fixes a familiar can apply on its own within a tight ceiling are not built yet (`summonr-team` #28). |
+| Automated evidence-backed escalation proposals | Removing `hold: true` or tightening `mana` is done manually via edit + `inscribe --replace` + `allow --confirm`. Automated proposals backed by run/assay history are not built yet (`summonr-team` #29). |
+| Communion and the owner inbox | Petitions, proposals, and summaries are inspected via CLI, workbench, and desktop. A unified communion inbox for resident familiars is not built yet (`summonr-team` #30). |
 
-One deliberate deviation from the design: the core uses threads and blocking I/O rather than an async runtime. The socket protocol does not depend on it.
+## Open runtime and verification boundaries
 
-The [robustness roadmap](roadmap.md) lists the remaining boundaries: full reference typing, per-agent isolation, resource-version preconditions, maintained HTTP transport, broader adapters, and statistically stronger evaluation. None is implied by a passing mock test.
+| Feature | State |
+| --- | --- |
+| Exact total-token ceilings on backends | Prompt tokens are known only after inference. Generation is capped and overruns stop dependent work, but one request can exceed the budget. Unknown usage fails closed. |
+| Automatic context-window sizing | Summonr does not discover a model's context length or subtract the prompt from it. Owners can set `max_output_tokens` in [Configuration and providers](runtime/config.md#http-model-providers). |
+| Optional environment pass-through for `cmd` | Every name in a `cmd` command's `env` allowlist must be set in the core's environment. |
+| Per-operation petition expiration | `petition_ttl` applies globally; a ritual cannot set a per-step petition TTL. |
+| Server-side PR base precondition | Held GitHub merges check the base branch and available base SHA during approval; GitHub enforces head SHA on merge, so the base can still change between approval and merge. See [The `gh` reagent](reagents/gh.md). |
+| Fast-forward commit range binding | A held fast-forward merge binds the final source SHA; if trunk is rewound, the fast-forward can include extra commits. See [The `git` reagent](reagents/git.md). |
+| Atomic audit writes for all operations | Authority mutations commit atomically with their audit rows; config loads, audit exports, evidence pruning, and auth/RBAC refusals still use standalone audit writes. |
+| Tombstones for deleted or pruned run rows | A missing run record is reported as `not_checkable` when its signed epitaph remains; local verification cannot distinguish intentional pruning from deletion. See [Audit log and evidence](governance/audit-and-evidence.md). |
+| Local detection of rollback and tail truncation | Detecting whole-database rollback or tail truncation requires an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). See [What Summonr does not claim](governance/limits.md). |
+| Removing individual saved rituals | You can withdraw a ritual's grants (`disallow`), but there is no command to delete a single inscription from a shared core. |
+| Attunement for other backend kinds | [Attune](runtime/attune.md) supports OpenAI-compatible and Ollama backends; Anthropic and `kind: command` providers do not expose this probe suite. |
+| Shared jobs MCP tools & write support | [Shared jobs](runtime/jobs.md) are compute-only and exposed over CLI/local RPC only (no MCP tools yet). |
+| Org mode: remote client & external signer (Phase 2) | [Org charters](governance/org-charters.md) currently use local key files (`SUMMONR_SIGNER`) over `core.sock`. Remote TLS operator envelopes and external signers are not built yet. |
+| Org mode: requests & review routing (Phase 3) | Out-of-scope calls in org mode are refused rather than routed as approval requests; digest-signed approvals and `org requests` are not built yet. |
+| Org mode: offline verification & revocation (Phase 4) | `signed_acts`, `org verify`, `org export`, signed revocations (`org revoke`), and `org recharter` are not built yet. |
+| Org mode: attestation, signed settings, UI, IdP (Phase 5) | Hardware-token custody attestation, admin-signed `config.yaml`, desktop org screens, and OIDC/SCIM issuance are not built yet. |
+
+One deliberate architectural choice: the core uses OS threads and blocking I/O rather than an async runtime. The socket protocol does not depend on it.

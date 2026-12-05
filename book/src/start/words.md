@@ -28,6 +28,9 @@ Summonr uses dedicated names so each concept means one exact thing and does not 
 | **petition** (`approval`) | A write step marked `hold: true` that pauses for the owner's explicit decision before executing. |
 | **permit** / **deny** | Approve or reject a pending petition; permitting re-checks grants and resource digests before running the write. |
 | **verify** | A deterministic read-back after a write that checks whether the external state matches what was expected. |
+| **fence** | An external-effect write guard that prevents conflicting concurrent writes across overlapping runs. |
+| **witness** | A peer core or RFC 3161 Time-Stamping Authority that externally anchors your epitaph chain head against rollback or truncation. |
+| **soul** / **bid** / **lethe** / **imbue** | Live session commands: system prompt (`soul`), bounded turn (`bid`/`ask`), trim history (`lethe`/`forget`), and mid-session setting/mana update (`imbue`). |
 | **elegy** (`record`) | The complete local record of a finished summon: inputs, model payloads, usage, effects, warnings, and result. |
 | **ledger** (`logs`) | The chronological event stream of a summon. |
 | **epitaph** (`receipt`) | The signed, hash-chained fingerprint summary of a finished summon or petition decision. |
@@ -48,16 +51,19 @@ Summonr uses dedicated names so each concept means one exact thing and does not 
 | **assay** (`test`) | Score a ritual against a labeled case set to establish a baseline or detect model/provider drift. |
 | **touchstone** | A pure ritual (zero model requests) that computes expected answers for a drill or assay without hand-written labels. |
 | **glean** (`sample`) | Sample real finished runs into unlabeled candidate cases for an assay set. |
-| **attune** | Probe an OpenAI-compatible or Ollama provider for schema enforcement, seed determinism, and output-cap behavior. |
+| **sweep** / **judge** / **weigh** | Experiment commands: run a parameter sweep (`experiment`), score trials (`score`), and rank/compare variants (`rank`). |
+| **attune** (`probe`) | Probe an OpenAI-compatible or Ollama provider for schema enforcement, seed determinism, and output-cap behavior. |
 
 ## Agents, workflows, and federation
 
 | Word | Plain gloss |
 | --- | --- |
-| **familiar** | A named agent identity with its own Ed25519 key, allowed to call only the rituals and provider probes the owner grants it. |
-| **rite** | A multi-stage workflow chaining rituals with review gates and explicit assumptions. |
-| **pact** | A signed contract between two Summonr cores pinning a ritual, limits, and caller-held approvals across machines. |
-| **reliquary** | A signed, shareable pack of rituals. |
+| **familiar** | A named agent identity with its own Ed25519 key, allowed to call only the rituals, pacts, and provider probes the owner grants it. |
+| **summoner** | A human principal in organization mode, linked to the offline root key or a parent summoner by a signed charter. |
+| **charter** | A signed, sequenced authority document (`summonr org charter`) linking a summoner or familiar to its parent in the org tree. |
+| **rite** (`workflow`) | A multi-stage workflow chaining rituals with review gates and explicit assumptions. |
+| **pact** (`contract`) | A signed contract between two Summonr cores pinning a ritual, limits, and caller-held approvals across machines. |
+| **reliquary** (`registry`) | A signed, shareable pack of rituals and their pinned child closure. |
 | **sight** (`vision`) | Scoped image reading (`sight.read_image`) that passes digest-verified image handles to vision-capable models. |
 
 ## Not built yet
@@ -66,9 +72,10 @@ Summonr uses dedicated names so each concept means one exact thing and does not 
 
 | Word | Planned meaning | State |
 | --- | --- | --- |
-| **vizier** | Your named resident familiar that coordinates scheduled rituals and reports back to you under a charter. | Not built yet ([status](../not-built-yet.md)) |
+| **vizier** | Your named resident familiar. Today you can name it, grant it rituals, and connect it over MCP; the always-on host, scheduled triggers, and persistent memory are planned next. | Partial ([status](../not-built-yet.md)) |
 | **cantrip** | A known fix the owner approved after handling an issue once or twice, which a familiar may apply on its own, paid from its mana pool. | Not built yet ([status](../not-built-yet.md)) |
 | **mana pool** | A familiar's standing mana allowance that refills on a schedule. | Not built yet ([status](../not-built-yet.md)) |
+| **communion** | A unified owner inbox for reviewing summaries, petitions, and proposals from resident familiars. | Not built yet ([status](../not-built-yet.md)) |
 
 ## Outcome words
 
