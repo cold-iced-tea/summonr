@@ -300,3 +300,107 @@ fn drills_respect_the_active_run_limit() {
     h.core.active.lock().unwrap().remove("busy");
     assert_eq!(drill().unwrap()["passed"], 3);
 }
+
+// ----------------------------------------- L4: replay leftovers and strict
+
+fn branching_ritual() -> Value {
+    json!({
+        "ritual": "branching",
+        "model": "mock/keyword",
+        "inputs": {"extra": {"type": "boolean", "default": true}},
+        "essence": {"requests": 4, "time": "10s"},
+        "steps": [
+            {"id": "first", "model": {"prompt": "your receipt"}},
+            {
+                "if": "inputs.extra",
+                "then": [
+                    {"id": "second", "model": {"prompt": "urgent action"}}
+                ]
+            }
+        ],
+        "return": {
+            "first": "${steps.first.output}",
+            "second": "${steps.second.output}"
+        }
+    })
+}
+
+#[test]
+fn shorter_path_replay_warns_and_strict_drifts_exit_12() {
+    let h = Home::new("");
+    h.inscribe_def(branching_ritual(), false);
+    let cassette = h.path("branch.json");
+    let rec = h.run(json!({"target": "branching", "args": {"extra": true}, "record": cassette}));
+    assert_eq!(rec["outcome"], "returned", "{rec}");
+
+    // Shorter path: `second` is not executed, so its recorded entry is unused.
+    let rep = h.run(json!({"target": "branching", "args": {"extra": false}, "replay": cassette}));
+    assert_eq!(rep["outcome"], "returned", "{rep}");
+    let warns = rep["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warns.iter().any(|w| {
+            let s = w.as_str().unwrap_or("");
+            s.contains("second") && s.contains("(1)")
+        }),
+        "expected unused-entry warning listing `second (1)`, got {warns:?}"
+    );
+
+    // Same shorter path with `strict: true`: outcome is `drifted` (exit 12).
+    let strict = h.run(json!({
+        "target": "branching",
+        "args": {"extra": false},
+        "replay": cassette,
+        "strict": true
+    }));
+    assert_eq!(strict["outcome"], "drifted", "{strict}");
+    assert_eq!(
+        crate::outcome_exit(strict["outcome"].as_str().unwrap()),
+        12
+    );
+    assert!(
+        strict["error"].as_str().unwrap_or("").contains("second"),
+        "{strict}"
+    );
+}
+
+#[test]
+fn old_v1_cassette_still_replays() {
+    let h = Home::new("");
+    h.inscribe_def(counting(json!([1, 2]), 10), false);
+    let settings = std::collections::BTreeMap::new();
+    let req = crate::backend::ChatReq {
+        model: "keyword",
+        system: "",
+        user: "your receipt",
+        schema: None,
+        settings: &settings,
+        timeout: None,
+        max_output_tokens: None,
+        provider_output_tokens: None,
+        images: &[],
+    };
+    let v1_hash = crate::cassette::model_hash("mock/keyword", &req);
+    let cassette = h.path("v1.json");
+    std::fs::write(
+        &cassette,
+        json!({
+            "cassette_version": 1,
+            "entries": [{
+                "kind": "model",
+                "step": "answer",
+                "model": "mock/keyword",
+                "request_hash": v1_hash,
+                "payload": {"backend": "mock", "model": "keyword"},
+                "content": "from-v1-cassette",
+                "prompt_tokens": 5,
+                "output_tokens": 3
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rep = h.run(json!({"target": "counting", "replay": cassette}));
+    assert_eq!(rep["outcome"], "returned", "{rep}");
+    assert_eq!(rep["result"]["answer"], "from-v1-cassette");
+}

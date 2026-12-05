@@ -156,7 +156,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
     };
     let record = op.record.as_ref().map(absolute);
     let replay = op.replay.as_ref().map(absolute);
-    let params = json!({"target": name, "version": op.version, "model": op.model, "settings": op.settings, "args": args, "cwd": cwd(), "record": record, "replay": replay, "simulate": op.simulate});
+    let params = json!({"target": name, "version": op.version, "model": op.model, "settings": op.settings, "args": args, "cwd": cwd(), "record": record, "replay": replay, "strict": op.strict, "simulate": op.simulate});
     if op.dry_run {
         return finish(client.call("rehearse", params), op.json, |d| {
             rubric(&format!(
@@ -270,9 +270,31 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
         }
     }
     let res = wait_for(client, &id, op).map(|mut d| {
-        d["warnings"] = accepted["warnings"].clone();
+        if d.get("warnings").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+            d["warnings"] = accepted["warnings"].clone();
+        }
         d
     });
+    if !op.json {
+        if let Ok(d) = &res {
+            let printed: std::collections::HashSet<&str> = accepted["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for w in d["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !printed.contains(w) {
+                    eprintln!("  {} {w}", paint(Ink::Ember, "warning"));
+                }
+            }
+        }
+    }
     let code = res
         .as_ref()
         .map(|d| outcome_exit(s(d, "outcome")))

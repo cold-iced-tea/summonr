@@ -13,6 +13,7 @@ struct V<'a> {
     resolve: Resolver<'a>,
     tools: ToolMetaLookup<'a>,
     errors: Vec<String>,
+    warnings: Vec<String>,
     effects: Vec<Effect>,
     ids: Vec<BTreeMap<String, Ty>>,
     vars: Vec<(String, Ty)>,
@@ -238,7 +239,8 @@ impl V<'_> {
                     } else {
                         for p in &parts {
                             if let TemplatePart::Ref(r) = p {
-                                self.resolve_ref(r, at, None);
+                                let ty = self.resolve_ref(r, at, None);
+                                self.check_template_scalar(r, &ty, at);
                             }
                         }
                         Ty::Str
@@ -263,6 +265,24 @@ impl V<'_> {
                     closed: true,
                 }
             }
+        }
+    }
+
+    fn check_template_scalar(&mut self, r: &[String], ty: &Ty, at: &str) {
+        let bad = match ty {
+            Ty::Null | Ty::Obj { .. } | Ty::List(_) => true,
+            Ty::Nullable(inner) => matches!(
+                inner.as_ref(),
+                Ty::Null | Ty::Obj { .. } | Ty::List(_)
+            ),
+            Ty::Any | Ty::Str | Ty::Int | Ty::Num | Ty::Bool => false,
+        };
+        if bad {
+            self.errors.push(format!(
+                "{at}: `${{{}}}` has type {} and cannot be interpolated into text; use `data.get` with a default, or `data.canonical_json` to embed JSON",
+                r.join("."),
+                ty.label()
+            ));
         }
     }
 
@@ -335,6 +355,15 @@ impl V<'_> {
                 if !lt.compatible_with(&rt) && !rt.compatible_with(&lt) {
                     self.errors.push(format!(
                         "{at}: cannot compare incompatible types {} and {}",
+                        lt.label(),
+                        rt.label()
+                    ));
+                } else if (matches!(lt, Ty::Any) || matches!(rt, Ty::Any))
+                    && !matches!(lt, Ty::Null)
+                    && !matches!(rt, Ty::Null)
+                {
+                    self.warnings.push(format!(
+                        "{at}: equality comparison has unknown static type ({} vs {}); mismatched runtime types evaluate to false; add a schema or typed input to check both sides",
                         lt.label(),
                         rt.label()
                     ));
@@ -1019,12 +1048,15 @@ impl V<'_> {
             self.nesting,
             stack,
         ) {
-            Ok((effects, ret_ty)) => {
+            Ok((effects, ret_ty, warnings)) => {
                 for e in effects {
                     self.effects.push(Effect {
                         step: format!("{at} > {name} v{ver} / {}", e.step),
                         ..e
                     });
+                }
+                for w in warnings {
+                    self.warnings.push(format!("step {at}: in `{name}`: {w}"));
                 }
                 ret_ty
             }
@@ -1181,6 +1213,19 @@ impl V<'_> {
             ("effects", Ty::List(Box::new(Ty::Any))),
         ])))
     }
+    fn check_zero_request_budget(&mut self) {
+        if self.def.essence.requests != Some(0) {
+            return;
+        }
+        for e in &self.effects {
+            if e.kind == "model" {
+                self.errors.push(format!(
+                    "step {}: reachable model step cannot run when `essence.requests` is 0; remove the model step or raise `essence.requests`",
+                    e.step
+                ));
+            }
+        }
+    }
 }
 
 fn validate_inner(
@@ -1191,12 +1236,13 @@ fn validate_inner(
     depth: u32,
     nesting: u32,
     stack: Vec<String>,
-) -> Result<(Vec<Effect>, Ty), Vec<String>> {
+) -> Result<(Vec<Effect>, Ty, Vec<String>), Vec<String>> {
     let mut v = V {
         def,
         resolve,
         tools,
         errors: Vec::new(),
+        warnings: Vec::new(),
         effects: Vec::new(),
         ids: vec![BTreeMap::new()],
         vars: Vec::new(),
@@ -1321,6 +1367,7 @@ fn validate_inner(
     // Checked after `return`, so neither the return value nor a main step
     // can name a cleanup step, and cleanup sees every main step.
     v.steps(&def.finally, "finally");
+    v.check_zero_request_budget();
     let inferred_ret = Ty::Obj {
         fields: ret_fields.clone(),
         closed: true,
@@ -1367,7 +1414,7 @@ fn validate_inner(
     }
     let final_ret = expected_out.unwrap_or(inferred_ret);
     if v.errors.is_empty() {
-        Ok((v.effects, final_ret))
+        Ok((v.effects, final_ret, v.warnings))
     } else {
         Err(v.errors)
     }
@@ -1390,7 +1437,26 @@ pub fn validate(
         0,
         vec![def.ritual.clone()],
     )
-    .map(|(e, _)| e)
+    .map(|(e, _, _)| e)
+}
+
+#[cfg(test)]
+pub fn validate_with_warnings(
+    def: &Ritual,
+    resolve: Resolver,
+    tools: &ToolLookup,
+    max_depth: u32,
+) -> Result<(Vec<Effect>, Vec<String>), Vec<String>> {
+    validate_inner(
+        def,
+        resolve,
+        &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from),
+        max_depth,
+        0,
+        0,
+        vec![def.ritual.clone()],
+    )
+    .map(|(e, _, w)| (e, w))
 }
 
 pub fn validate_with_cfg(
@@ -1399,6 +1465,15 @@ pub fn validate_with_cfg(
     cfg: &crate::util::Config,
     max_depth: u32,
 ) -> Result<Vec<Effect>, Vec<String>> {
+    validate_with_warnings_cfg(def, resolve, cfg, max_depth).map(|(e, _)| e)
+}
+
+pub fn validate_with_warnings_cfg(
+    def: &Ritual,
+    resolve: Resolver,
+    cfg: &crate::util::Config,
+    max_depth: u32,
+) -> Result<(Vec<Effect>, Vec<String>), Vec<String>> {
     validate_inner(
         def,
         resolve,
@@ -1408,13 +1483,13 @@ pub fn validate_with_cfg(
         0,
         vec![def.ritual.clone()],
     )
-    .map(|(e, _)| e)
+    .map(|(e, _, w)| (e, w))
 }
 
-pub type ValidatedWithTypes = (Vec<Effect>, BTreeMap<String, String>);
+pub type ValidatedWithTypes = (Vec<Effect>, BTreeMap<String, String>, Vec<String>);
 
 /// Validate the complete definition and also return the statically inferred
-/// type labels for each field under `return:`.
+/// type labels for each field under `return:` and any compile warnings.
 pub fn validate_with_return_types_cfg(
     def: &Ritual,
     resolve: Resolver,
@@ -1435,7 +1510,7 @@ fn validate_with_return_types_meta(
     tools: ToolMetaLookup<'_>,
     max_depth: u32,
 ) -> Result<ValidatedWithTypes, Vec<String>> {
-    let (effects, ret_ty) =
+    let (effects, ret_ty, warnings) =
         validate_inner(def, resolve, tools, max_depth, 0, 0, vec![def.ritual.clone()])?;
     let mut types = BTreeMap::new();
     if let Ty::Obj { fields, .. } = ret_ty {
@@ -1443,7 +1518,7 @@ fn validate_with_return_types_meta(
             types.insert(k, t.label());
         }
     }
-    Ok((effects, types))
+    Ok((effects, types, warnings))
 }
 
 /// Every model a run of `def` could call: each model step's pinned name, or

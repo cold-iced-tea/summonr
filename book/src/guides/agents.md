@@ -87,7 +87,7 @@ Task data is not a summary. Arrays remain arrays, long strings remain complete, 
 
 Over stdio, up to 8 tool calls run at once, so `stop_run` or `check_run` answers while a `run_ritual` is still waiting. Replies arrive in completion order; match them to requests by JSON-RPC `id`. A ninth concurrent call is refused at once with a "server busy" error; retry it when a reply arrives.
 
-`running` means poll the same ID. `exhausted`, `interrupted`, and `unverified` require inspecting partial work. A `returned` batch may still contain failed, abstained, or held items when its loop uses `on_failure: continue`; inspect item states and effects, not just the outer outcome.
+`running` means poll the same ID. `exhausted`, `interrupted`, and `unverified` require inspecting partial work. `drifted` occurs when `replay_ritual` is run with `strict: true` and recorded entries go unused. A `returned` batch may still contain failed, abstained, or held items when its loop uses `on_failure: continue`; inspect item states and effects, not just the outer outcome.
 
 ## Authority stays outside the caller
 

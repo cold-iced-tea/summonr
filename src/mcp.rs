@@ -578,6 +578,9 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 }
                 "replay_ritual" => {
                     req["cassette_replay"] = json!(text("cassette"));
+                    if args["strict"].as_bool() == Some(true) {
+                        req["strict"] = json!(true);
+                    }
                 }
                 _ => {}
             }

@@ -12,6 +12,7 @@ pub enum Outcome {
     Failed,
     Interrupted,
     Unverified,
+    Drifted,
 }
 impl Outcome {
     pub fn as_str(self) -> &'static str {
@@ -24,12 +25,14 @@ impl Outcome {
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
             Self::Unverified => "unverified",
+            Self::Drifted => "drifted",
         }
     }
     pub fn exit_code(self) -> i32 {
         match self {
             Self::Returned | Self::Abstained => 0,
             Self::Exhausted => 10,
+            Self::Drifted => 12,
             Self::Cancelled
             | Self::Invalid
             | Self::Failed
@@ -55,6 +58,7 @@ impl std::str::FromStr for Outcome {
             "failed" => Ok(Self::Failed),
             "interrupted" => Ok(Self::Interrupted),
             "unverified" => Ok(Self::Unverified),
+            "drifted" => Ok(Self::Drifted),
             _ => Err(format!("unknown outcome `{s}`")),
         }
     }
@@ -73,6 +77,7 @@ mod tests {
             Outcome::Failed,
             Outcome::Interrupted,
             Outcome::Unverified,
+            Outcome::Drifted,
         ] {
             assert_eq!(o.as_str().parse::<Outcome>().unwrap(), o);
             assert_eq!(serde_json::to_value(o).unwrap(), o.as_str());
@@ -85,5 +90,6 @@ mod tests {
         assert_eq!(Outcome::Abstained.exit_code(), 0);
         assert_eq!(Outcome::Exhausted.exit_code(), 10);
         assert_eq!(Outcome::Invalid.exit_code(), 11);
+        assert_eq!(Outcome::Drifted.exit_code(), 12);
     }
 }

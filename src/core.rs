@@ -47,6 +47,7 @@ struct InlineContract {
     def: Ritual,
     effects: Vec<Effect>,
     return_types: BTreeMap<String, String>,
+    warnings: Vec<String>,
 }
 
 const SCHEMA: &str = "
@@ -887,6 +888,7 @@ impl Core {
         let mut warnings = Self::admission_warnings_from(&db, id);
         if let Some(list) = warnings.as_array_mut() {
             list.extend(Self::failed_item_warnings(&db, id)?);
+            list.extend(Self::replay_unused_warnings(&db, id)?);
         }
         if warnings.as_array().is_some_and(|a| !a.is_empty()) {
             value["warnings"] = warnings;
@@ -925,6 +927,17 @@ impl Core {
             all.push(json!(format!("and {more} more loops with failed items (events of kind each.failed)")));
         }
         Ok(all)
+    }
+
+    fn replay_unused_warnings(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>, RpcErr> {
+        let err = |e: rusqlite::Error| RpcErr::new("storage_failed", 11, e.to_string());
+        let mut q = db
+            .prepare("SELECT text FROM events WHERE summon=?1 AND kind='replay.unused' ORDER BY seq")
+            .map_err(err)?;
+        let rows = q
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(err)?;
+        rows.map(|r| r.map(|t| json!(t)).map_err(err)).collect()
     }
 
     fn admission_warnings(&self, id: &str) -> Value {
@@ -988,13 +1001,14 @@ impl Core {
             Value::String(s) => ritual::parse_file(&s).map_err(RpcErr::invalid)?,
             other => serde_json::from_value(other).map_err(|e| RpcErr::invalid(e.to_string()))?,
         };
-        let InlineContract { def, effects, return_types } = self.prepare_inline(def, &resolver)?;
+        let InlineContract { def, effects, return_types, mut warnings } = self.prepare_inline(def, &resolver)?;
+        warnings.extend(ritual::lint(&def));
         Ok(json!({
             "valid": true,
             "language_version": def.language_version,
             "hash": ritual::content_hash(&def),
             "effects": effects,
-            "warnings": ritual::lint(&def),
+            "warnings": warnings,
             "return_types": return_types,
             "output_schema": def.output_schema,
             "definition": def,
@@ -1012,7 +1026,7 @@ impl Core {
             ));
         }
         ritual::prepare(&mut def, Path::new("."), resolver).map_err(RpcErr::invalid)?;
-        let (effects, return_types) = ritual::validate_with_return_types_cfg(
+        let (effects, return_types, warnings) = ritual::validate_with_return_types_cfg(
             &def,
             resolver,
             &self.cfg,
@@ -1026,7 +1040,7 @@ impl Core {
                 })).collect::<Vec<_>>()
             }))
         })?;
-        Ok(InlineContract { def, effects, return_types })
+        Ok(InlineContract { def, effects, return_types, warnings })
     }
 
     /// Where a caller's named cassettes live. The owner's are in
@@ -1077,6 +1091,15 @@ impl Core {
         if let Some(t) = &spec.limits.time {
             crate::util::parse_duration(t).map_err(RpcErr::invalid)?;
         }
+        let effects =
+            ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
+                .map_err(|errs| {
+                    RpcErr::invalid(format!(
+                        "ritual `{}` is not valid:\n  {}",
+                        def.ritual,
+                        errs.join("\n  ")
+                    ))
+                })?;
         let mut def = def;
         fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
             match (a, b) {
@@ -1112,15 +1135,6 @@ impl Core {
                 .map_err(RpcErr::invalid)?;
             def.essence.time = Some(format!("{}ms", lower(existing, Some(incoming)).unwrap()));
         }
-        let effects =
-            ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
-                .map_err(|errs| {
-                    RpcErr::invalid(format!(
-                        "ritual `{}` is not valid:\n  {}",
-                        def.ritual,
-                        errs.join("\n  ")
-                    ))
-                })?;
         let inputs = ritual::resolve_inputs(&def, &spec.args).map_err(RpcErr::invalid)?;
         if signed::is_agent(&spec.caller) {
             let changed = ritual::user_only_changes(&def, &spec.args);
@@ -1413,8 +1427,29 @@ impl Core {
 
     /// Run to completion and record the end, releasing models unless another
     /// summon still needs them.
-    fn complete(self: &Arc<Self>, mut run: Run, hold_models: bool) -> Finished {
-        let fin = run.execute();
+    fn complete(self: &Arc<Self>, run: Run, hold_models: bool) -> Finished {
+        self.complete_with_replay(run, hold_models, None, false)
+    }
+
+    fn complete_with_replay(
+        self: &Arc<Self>,
+        mut run: Run,
+        hold_models: bool,
+        replay: Option<Arc<crate::io::Replay>>,
+        replay_strict: bool,
+    ) -> Finished {
+        let mut fin = run.execute();
+        if let Some(replay) = &replay {
+            let unused = replay.unused_entries(Some(&self.cfg));
+            if !unused.is_empty() {
+                let msg = crate::io::format_unused_warning(&unused);
+                self.emit(&run.id, "replay.unused", &msg, json!({"unused": unused}));
+                if replay_strict && matches!(fin.outcome, Outcome::Returned | Outcome::Abstained) {
+                    fin.outcome = Outcome::Drifted;
+                    fin.error = Some(msg);
+                }
+            }
+        }
         let others = {
             let active = self.active.lock().unwrap();
             active.keys().filter(|k| k.as_str() != run.id.as_str()).count()
@@ -2039,12 +2074,16 @@ impl Core {
         if spec.record.is_some()
             || spec.replay.is_some()
             || spec.simulate
+            || spec.strict
             || spec.cassette_record.is_some()
             || spec.cassette_replay.is_some()
         {
             hashed["record"] = json!(spec.record);
             hashed["replay"] = json!(spec.replay);
             hashed["simulate"] = json!(spec.simulate);
+            if spec.strict {
+                hashed["strict"] = json!(true);
+            }
             hashed["cassette_record"] = json!(spec.cassette_record);
             hashed["cassette_replay"] = json!(spec.cassette_replay);
         }
@@ -2106,6 +2145,10 @@ impl Core {
                     .as_deref()
                     .map(|name| self.cassette_dir(&spec.caller).join(format!("{name}.json")))
             });
+        if spec.strict && rep_path.is_none() {
+            return Err(RpcErr::invalid("strict is valid only with replay"));
+        }
+        let mut replay_handle: Option<Arc<crate::io::Replay>> = None;
         let base: Option<Arc<dyn crate::io::Io>> = match (rec_path, rep_path.as_ref()) {
             (Some(_), Some(_)) => {
                 return Err(RpcErr::invalid(
@@ -2116,9 +2159,11 @@ impl Core {
                 crate::io::Recording::new(Arc::new(crate::io::Live), path)
                     .map_err(RpcErr::invalid)?,
             )),
-            (None, Some(path)) => Some(Arc::new(
-                crate::io::Replay::load(path).map_err(cassette_error)?,
-            )),
+            (None, Some(path)) => {
+                let rep = Arc::new(crate::io::Replay::load(path).map_err(cassette_error)?);
+                replay_handle = Some(rep.clone());
+                Some(rep)
+            }
             (None, None) => None,
         };
         // A replay always simulates writes: a recorded write is never looked
@@ -2146,9 +2191,10 @@ impl Core {
         }
         let core = self.clone();
         let spawn_actor = audit::current_actor();
+        let replay_strict = spec.strict;
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
-            core.complete(run, false);
+            core.complete_with_replay(run, false, replay_handle, replay_strict);
         });
         let mut out = out;
         out["summon"] = json!(id);
@@ -2375,8 +2421,8 @@ impl Core {
         if let Some(name) = &p.name {
             def.ritual = name.to_string();
         }
-        let effects =
-            ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
+        let (effects, mut warnings) =
+            ritual::validate_with_warnings_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
                 .map_err(|errs| {
                     RpcErr::invalid(format!(
                         "{} is not valid:\n  {}",
@@ -2385,7 +2431,8 @@ impl Core {
                     ))
                 })?;
         let mut saved = self.save_ritual_version(&def, p.replace, &effects)?;
-        saved["warnings"] = json!(ritual::lint(&def));
+        warnings.extend(ritual::lint(&def));
+        saved["warnings"] = json!(warnings);
         Ok(saved)
     }
 
@@ -2764,7 +2811,7 @@ impl Core {
         let (version, hash, def) = self
             .load_ritual(name, None)?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
-        let (effects, return_types) = ritual::validate_with_return_types_cfg(
+        let (effects, return_types, _warnings) = ritual::validate_with_return_types_cfg(
             &def,
             &self.resolver(),
             &self.cfg,

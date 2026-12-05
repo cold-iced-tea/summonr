@@ -54,6 +54,7 @@ pub struct Op {
     pub reason: Option<String>,
     pub record: Option<String>,
     pub replay: Option<String>,
+    pub strict: bool,
     pub simulate: bool,
     pub baseline: bool,
     /// An assay that performs its writes for real.
@@ -726,6 +727,11 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
         "--replay PATH",
         "Replay a cassette offline instead of calling models and tools",
     ),
+    (
+        "strict",
+        "--strict",
+        "Fail a replay as drifted (exit 12) if recorded entries go unused",
+    ),
     ("rehearse R", "run R --dry-run", "Preview without executing"),
     ("file PATH", "--file PATH", "Input file for bind, soul, or inscribe"),
     ("schema JSON", "--schema JSON", "Output JSON schema for bid"),
@@ -754,6 +760,7 @@ const KEYWORDS: &[&str] = &[
     "against",
     "recording",
     "replaying",
+    "strict",
     "simulating",
     "baseline",
     "live",
@@ -1103,6 +1110,7 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
     for (clause, allowed, message) in [
         ("recording", verb == "invoke", "recording is valid only with invoke"),
         ("replaying", verb == "invoke", "replaying is valid only with invoke"),
+        ("strict", verb == "invoke", "strict is valid only with invoke"),
         ("simulating", verb == "invoke", "simulating is valid only with invoke"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
         ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary"),
@@ -1118,6 +1126,10 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
     if op.record.is_some() && op.replay.is_some() {
         let index = cur.clause_index("recording").max(cur.clause_index("replaying"));
         return Err(cur.err(index, "replaying cannot be combined with recording", ""));
+    }
+    if op.strict && op.replay.is_none() {
+        let index = cur.clause_index("strict");
+        return Err(cur.err(index, "strict is valid only with replaying or --replay", ""));
     }
     if op.dry_run {
         if let Some(&index) = ["recording", "replaying", "simulating"]
@@ -1196,6 +1208,7 @@ fn parse_clauses(
                 "against" => "against",
                 "record" => "recording",
                 "replay" => "replaying",
+                "strict" => "strict",
                 "simulate" => "simulating",
                 "baseline" => "baseline",
                 "live" => "live",
@@ -1388,7 +1401,11 @@ fn parse_clauses(
                 op.json = true;
             }
             "dry-run" => {
-                if op.dry_run {
+                if op.strict && op.replay.is_none() {
+        let index = cur.clause_index("strict");
+        return Err(cur.err(index, "strict is valid only with replaying or --replay", ""));
+    }
+    if op.dry_run {
                     return Err(cur.err(pos, "dry-run is given more than once", ""));
                 }
                 op.dry_run = true;
@@ -1398,6 +1415,12 @@ fn parse_clauses(
                     return Err(cur.err(pos, "replacement is given more than once", ""));
                 }
                 op.replace = true;
+            }
+            "strict" => {
+                if op.strict {
+                    return Err(cur.err(pos, "strict is given more than once", ""));
+                }
+                op.strict = true;
             }
             "simulating" => {
                 if op.simulate {
@@ -1604,6 +1627,13 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "against", "against", &op.against);
     pair(&mut out, "recording", "record", &op.record);
     pair(&mut out, "replaying", "replay", &op.replay);
+    if op.strict {
+        out.push(if kw {
+            "strict".into()
+        } else {
+            "--strict".into()
+        });
+    }
     if op.simulate {
         out.push(if kw {
             "simulating".into()
@@ -1694,6 +1724,7 @@ mod tests {
         ("rehearse inbox-rite given count=100", "run inbox-rite --arg count=100 --dry-run"),
         ("invoke r recording ./c.json", "run r --record ./c.json"),
         ("invoke r replaying ./c.json", "run r --replay ./c.json"),
+        ("invoke r replaying ./c.json strict", "run r --replay ./c.json --strict"),
         ("invoke r simulating", "run r --simulate"),
         (
             "grant inbox-rite from mail selecting search read on folder=Inbox",

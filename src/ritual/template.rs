@@ -78,8 +78,28 @@ pub fn template_refs(s: &str) -> Result<Vec<Vec<String>>, String> {
         .collect())
 }
 
+fn scalar_template_string(r: &[String], val: &Value) -> Result<String, String> {
+    match val {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Null => Err(format!(
+            "`${{{}}}` is null; use `data.get` with a default, or `data.canonical_json` to embed JSON",
+            r.join(".")
+        )),
+        Value::Object(_) => Err(format!(
+            "`${{{}}}` is an object; use `data.get` with a default, or `data.canonical_json` to embed JSON",
+            r.join(".")
+        )),
+        Value::Array(_) => Err(format!(
+            "`${{{}}}` is an array; use `data.get` with a default, or `data.canonical_json` to embed JSON",
+            r.join(".")
+        )),
+    }
+}
+
 /// A string that is exactly one `${ref}` yields the referenced typed value.
-/// Any other string has its references substituted as text.
+/// Any other string has its references substituted as text (scalars only).
 pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
     let parts = scan_template(s)?;
     if let Some(r) = single_template_ref(&parts) {
@@ -89,7 +109,10 @@ pub fn render_template(s: &str, env: &dyn Env) -> Result<Value, String> {
     for p in parts {
         match p {
             TemplatePart::Lit(t) => out.push_str(&t),
-            TemplatePart::Ref(r) => out.push_str(&plain_string(&env.lookup(&r)?)),
+            TemplatePart::Ref(r) => {
+                let val = env.lookup(&r)?;
+                out.push_str(&scalar_template_string(&r, &val)?);
+            }
         }
     }
     Ok(Value::String(out))
