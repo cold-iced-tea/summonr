@@ -97,12 +97,12 @@ guide already says `result` is a subset match. The rest are open.
     (outcome, error, result, usage, child ids).
 27. **A cheap child's budget can throw away an expensive sibling's work.**
     The bench ran three hunts (516 model calls, 30 minutes), then `gather`
-    hit its own 1-minute time essence. The bench ended `exhausted` and its
+    hit its own 1-minute time mana. The bench ended `exhausted` and its
     result held none of the hunts' findings; they survived only as child
     summon rows. Pure work on ~1,100 findings took minutes, which I had
     not expected. *Suggestion:* include completed child results in an
     exhausted parent's `result.partial`; and say in the docs roughly what
-    pure steps cost (each one is recorded), so time essence for pure
+    pure steps cost (each one is recorded), so time mana for pure
     rituals can be set sensibly.
 28. **`history` lists only top-level summons.** Finding the child hunts
     of a failed bench needed the record, which was unreadable (26), so

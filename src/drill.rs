@@ -766,7 +766,7 @@ cases:
         let h = Home::new();
         // A candidate that ignores the form and always says `sales`.
         let wrong = h.root.join("wrong.yaml");
-        std::fs::write(&wrong, "ritual: route-form\ninputs: {form: {type: string}}\nreagents: {data: {select: [trim]}}\nessence: {requests: 0}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: x}\nreturn: {from_form: sales}\n").unwrap();
+        std::fs::write(&wrong, "ritual: route-form\ninputs: {form: {type: string}}\nreagents: {data: {select: [trim]}}\nmana: {requests: 0}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: x}\nreturn: {from_form: sales}\n").unwrap();
         h.inscribe(&wrong);
         h.inscribe(&repo("examples/04-route-form/route-form-touchstone.yaml"));
         let out = h
@@ -828,7 +828,7 @@ cases:
             r#"ritual: picky
 inputs: {form: {type: string}}
 reagents: {data: {select: [parse_json, assert]}}
-essence: {requests: 0}
+mana: {requests: 0}
 steps:
   - id: f
     operation: data.parse_json
@@ -888,7 +888,7 @@ return: {from_form: "${steps.f.output.category}"}
         let t = h.root.join("t.yaml");
         std::fs::write(
             &t,
-            "ritual: picky\ninputs: {form: {type: string}}\nreagents: {data: {select: [assert]}}\nessence: {requests: 0}\nsteps:\n  - id: ok\n    operation: data.assert\n    arguments: {condition: false, message: picky}\nreturn: {}\n",
+            "ritual: picky\ninputs: {form: {type: string}}\nreagents: {data: {select: [assert]}}\nmana: {requests: 0}\nsteps:\n  - id: ok\n    operation: data.assert\n    arguments: {condition: false, message: picky}\nreturn: {}\n",
         )
         .unwrap();
         h.inscribe(&t);

@@ -967,7 +967,7 @@ mod tests {
         let rf = dir.join("r.yaml");
         std::fs::write(
             &rf,
-            "ritual: r1\nessence: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
+            "ritual: r1\nmana: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
         )
         .unwrap();
         core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
@@ -1033,7 +1033,7 @@ mod tests {
         let rf = dir.join("pure.yaml");
         std::fs::write(
             &rf,
-            "ritual: pure1\nessence: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  secret  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+            "ritual: pure1\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  secret  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
         )
         .unwrap();
         core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
@@ -1087,7 +1087,7 @@ mod tests {
         let rf = dir.join("pure.yaml");
         std::fs::write(
             &rf,
-            "ritual: pure-audit\nessence: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+            "ritual: pure-audit\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
         )
         .unwrap();
         core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();

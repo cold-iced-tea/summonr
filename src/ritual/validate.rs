@@ -824,7 +824,7 @@ impl V<'_, '_> {
                     self.vars.pop();
                     self.vars.pop();
                 }
-                notes.push(format!("pure collection body: data.{inner}; each item consumes item and tool-call essence"));
+                notes.push(format!("pure collection body: data.{inner}; each item consumes item and tool-call mana"));
             }
         }
         if let Some(v) = &s.verify {
@@ -1398,13 +1398,13 @@ impl V<'_, '_> {
         ]))), loop_source)
     }
     fn check_zero_request_budget(&mut self) {
-        if self.def.essence.requests != Some(0) {
+        if self.def.mana.requests != Some(0) {
             return;
         }
         for e in &self.effects {
             if e.kind == "model" {
                 self.errors.push(format!(
-                    "step {}: reachable model step cannot run when `essence.requests` is 0; remove the model step or raise `essence.requests`",
+                    "step {}: reachable model step cannot run when `mana.requests` is 0; remove the model step or raise `mana.requests`",
                     e.step
                 ));
             }
@@ -1512,26 +1512,26 @@ fn validate_inner(
             }
         }
     }
-    if let Some(t) = &def.essence.time {
+    if let Some(t) = &def.mana.time {
         if let Err(e) = crate::util::parse_duration(t) {
-            v.errors.push(format!("essence time: {e}"));
+            v.errors.push(format!("mana time: {e}"));
         }
     }
-    if let Some(t) = &def.essence.cleanup_time {
+    if let Some(t) = &def.mana.cleanup_time {
         match crate::util::parse_duration(t) {
             Ok(ms) if ms > crate::exec::MAX_CLEANUP_MS => {
-                v.errors.push(format!("essence cleanup_time: at most 10m, not {t}"))
+                v.errors.push(format!("mana cleanup_time: at most 10m, not {t}"))
             }
             Ok(_) if def.finally.is_empty() => {
-                v.errors.push("essence cleanup_time: the ritual has no `finally` steps".into())
+                v.errors.push("mana cleanup_time: the ritual has no `finally` steps".into())
             }
             Ok(_) => {}
-            Err(e) => v.errors.push(format!("essence cleanup_time: {e}")),
+            Err(e) => v.errors.push(format!("mana cleanup_time: {e}")),
         }
     }
-    if let Some(c) = &def.essence.cost {
+    if let Some(c) = &def.mana.cost {
         if let Err(e) = crate::util::parse_cost_microusd(c) {
-            v.errors.push(format!("essence cost: {e}"));
+            v.errors.push(format!("mana cost: {e}"));
         }
     }
     if let Some(p) = &def.drift.on_mismatch {

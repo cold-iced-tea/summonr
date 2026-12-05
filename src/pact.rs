@@ -2,7 +2,7 @@
 //! both cores hold. Pure: no storage, no network, no clock.
 
 use crate::keys::{Keypair, PublicKey};
-use crate::ritual::Essence;
+use crate::ritual::Mana;
 use crate::util::{canonical_json, parse_duration, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -87,7 +87,7 @@ pub struct AcceptRitual {
 #[serde(deny_unknown_fields)]
 pub struct Ceilings {
     #[serde(default)]
-    pub per_call: Essence,
+    pub per_call: Mana,
     #[serde(default)]
     pub total: Totals,
     pub deadline: String,

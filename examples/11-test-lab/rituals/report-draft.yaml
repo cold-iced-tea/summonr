@@ -1,7 +1,7 @@
 ritual: report-draft
 description: Generate an inspectable Python unittest patch from a structured report.
 requires: [{reagent: cmd, action: read}]
-essence: {requests: 0, time: 10s}
+mana: {requests: 0, time: 10s}
 steps:
   - id: draft
     operation: cmd.read

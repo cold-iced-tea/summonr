@@ -62,7 +62,7 @@ requires:
   - reagent: file
     action: stat
     on: {root: /srv/redacted}
-essence: {requests: 1, tokens: 12000, cost: "$0.05", tool_calls: 3, time: 2m}
+mana: {requests: 1, tokens: 12000, cost: "$0.05", tool_calls: 3, time: 2m}
 steps:
   - id: source
     operation: file.read_text
@@ -124,7 +124,7 @@ Every boundary is enforced in the core before and during execution:
 
 - **Filesystem isolation:** `file.read_text` and `file.write_text` walk directory descriptors with `openat` and `O_NOFOLLOW`—no `..`, no symlinks, no writes back to `/srv/intake`.
 - **Owner-locked controls:** `hold` is marked `user_only: true`. An MCP caller (`familiar`) cannot pass `hold=false` to skip review.
-- **Fail-closed cost & token caps:** `essence.cost: "$0.05"` resolves the model against owner-configured `pricing:` in `config.yaml` before dispatch. If `openai/gpt-4.1-mini` is unpriced, the run refuses with zero requests sent; if a reply overruns the cap, execution halts as `exhausted`.
+- **Fail-closed cost & token caps:** `mana.cost: "$0.05"` resolves the model against owner-configured `pricing:` in `config.yaml` before dispatch. If `openai/gpt-4.1-mini` is unpriced, the run refuses with zero requests sent; if a reply overruns the cap, execution halts as `exhausted`.
 - **Stale-target protection (TOCTOU):** When `write_out` is held as a petition, the core records the target's digest. If the destination file changes before approval, permitting the petition marks it `stale` and aborts the write.
 - **Exactly-once fencing & read-back:** Non-idempotent writes are guarded by the `effect_fence` journal (`applied` / `dispatched` / `failed`), and `verify` runs `file.stat` after the write to confirm observed state.
 
@@ -202,7 +202,7 @@ python3 -B scripts/check_rites.py
 mdbook build book
 ```
 
-- **Book:** [Introduction](book/src/introduction.md) · [Governance & Audit Evidence](book/src/governance/index.md) · [First ritual](book/src/getting-started/first-ritual.md) · [Determinism boundary](book/src/concepts/determinism.md) · [Authority](book/src/concepts/authority.md) · [Essence](book/src/concepts/essence.md) · [Sight](book/src/reference/sight.md) · [Configuration](book/src/reference/config.md) · [Robustness roadmap](book/src/roadmap.md)
+- **Book:** [Introduction](book/src/introduction.md) · [Governance & Audit Evidence](book/src/governance/index.md) · [First ritual](book/src/getting-started/first-ritual.md) · [Determinism boundary](book/src/concepts/determinism.md) · [Authority](book/src/concepts/authority.md) · [Mana](book/src/concepts/mana.md) · [Sight](book/src/reference/sight.md) · [Configuration](book/src/reference/config.md) · [Robustness roadmap](book/src/roadmap.md)
 - **Worked examples:** [examples/README.md](examples/README.md) (including [09-redact-document](examples/09-redact-document/README.md) for active boundary enforcement)
 
 ## License

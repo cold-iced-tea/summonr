@@ -4,14 +4,14 @@ use crate::{finish, format_result, s, target};
 use serde_json::{json, Value};
 
 
-fn parse_session_essence(op: &Op) -> Result<Value, RpcErr> {
+fn parse_session_mana(op: &Op) -> Result<Value, RpcErr> {
     let mut ess = serde_json::Map::new();
     for (k, v) in &op.args {
         match k.as_str() {
             "requests" | "tokens" | "tool_calls" | "items" => {
                 let n: u64 = v
                     .parse()
-                    .map_err(|_| RpcErr::invalid(format!("essence `{k}` must be a non-negative integer")))?;
+                    .map_err(|_| RpcErr::invalid(format!("mana `{k}` must be a non-negative integer")))?;
                 ess.insert(k.clone(), json!(n));
             }
             "time" => {
@@ -19,7 +19,7 @@ fn parse_session_essence(op: &Op) -> Result<Value, RpcErr> {
             }
             _ => {
                 return Err(RpcErr::invalid(format!(
-                    "unknown essence key `{k}`; expected requests, tokens, time, tool_calls, or items"
+                    "unknown mana key `{k}`; expected requests, tokens, time, tool_calls, or items"
                 )));
             }
         }
@@ -42,7 +42,7 @@ pub(crate) fn session_summon(op: &Op, client: &mut Client) -> i32 {
             Some(id) => client.call("session_get", json!({"session": id})),
             None => Err(crate::syntax_at(1, "`summon show` needs a session ID")),
         },
-        _ => parse_session_essence(op).and_then(|ess| {
+        _ => parse_session_mana(op).and_then(|ess| {
             let name = op.name.clone().or_else(|| op.positionals.first().cloned());
             client.call(
                 "session_open",
@@ -50,7 +50,7 @@ pub(crate) fn session_summon(op: &Op, client: &mut Client) -> i32 {
                     "name": name,
                     "model": op.model,
                     "settings": op.settings,
-                    "essence": ess,
+                    "mana": ess,
                 }),
             )
         }),
@@ -149,17 +149,17 @@ pub(crate) fn session_imbue(op: &Op, client: &mut Client) -> i32 {
     let res = target(op, "a session ID").and_then(|id| {
         if let Some(extra) = op.positionals.get(1) {
             return Err(crate::syntax_at(2, format!(
-                "unexpected argument `{extra}`; use `at k=v` (`--set`) for settings or `given requests=N` (`--arg`) for essence"
+                "unexpected argument `{extra}`; use `at k=v` (`--set`) for settings or `given requests=N` (`--arg`) for mana"
             )));
         }
         let ess = if op.args.is_empty() && op.timeout.is_none() {
             Value::Null
         } else {
-            parse_session_essence(op)?
+            parse_session_mana(op)?
         };
         client.call(
             "session_imbue",
-            json!({"session": id, "model": op.model, "settings": op.settings, "essence": ess}),
+            json!({"session": id, "model": op.model, "settings": op.settings, "mana": ess}),
         )
     });
     finish(res, op.json, |d| {

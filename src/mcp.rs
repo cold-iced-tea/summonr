@@ -545,7 +545,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 json!({"target": text("name"), "args": inputs, "caller": "agent"}),
             )?;
             Ok(json!({
-                "ritual": p["ritual"], "inputs": p["inputs"], "effects": p["effects"],
+                "ritual": p["ritual"], "inputs": p["inputs"], "mana": p["mana"], "effects": p["effects"],
                 "generation_caps": p["generation_caps"],
                 "attunement": p["attunement"],
                 "missing_permissions": p["authority"]["missing"], "warnings": p["warnings"],
@@ -1562,7 +1562,7 @@ mod tests {
     fn compact_results_surface_held_actions_and_remaining_work() {
         let d = json!({
             "petitions":[{"id":"p-1","status":"pending"}],
-            "id": "s-1", "ritual": "r", "status": "ended", "outcome": "exhausted", "done": 1, "total": 3, "error": "essence exhausted",
+            "id": "s-1", "ritual": "r", "status": "ended", "outcome": "exhausted", "done": 1, "total": 3, "error": "mana exhausted",
             "result": {"partial": {"triage": {"counts": {"remaining": 2}, "items": [
                 {"item": "m1", "status": "returned", "outputs": {"classify": {"folder": "Receipts"}},
                  "effects": [{"operation": "mail.move", "state": "held", "petition": "p-1"}]},
@@ -1790,7 +1790,7 @@ mod tests {
         let sum = p.config.join("sum-test.yaml");
         std::fs::write(
             &sum,
-            "ritual: sum-test\ndescription: Add two integers\ninputs:\n  a: {type: integer, min: 0}\n  b: {type: integer, default: 5}\n  hold: {type: boolean, default: true, user_only: true}\nreagents:\n  data: {select: [arithmetic]}\nessence: {requests: 0, tool_calls: 2}\nsteps:\n  - id: add\n    operation: data.arithmetic\n    arguments: {left: \"${inputs.a}\", right: \"${inputs.b}\", operator: add}\nreturn: {sum: \"${steps.add.output}\"}\n",
+            "ritual: sum-test\ndescription: Add two integers\ninputs:\n  a: {type: integer, min: 0}\n  b: {type: integer, default: 5}\n  hold: {type: boolean, default: true, user_only: true}\nreagents:\n  data: {select: [arithmetic]}\nmana: {requests: 0, tool_calls: 2}\nsteps:\n  - id: add\n    operation: data.arithmetic\n    arguments: {left: \"${inputs.a}\", right: \"${inputs.b}\", operator: add}\nreturn: {sum: \"${steps.add.output}\"}\n",
         )
         .unwrap();
         core.dispatch("inscribe", json!({"path": sum.to_str().unwrap()})).unwrap();
@@ -1909,7 +1909,7 @@ mod tests {
         let r_file = p.config.join("classify-conformance.yaml");
         std::fs::write(
             &r_file,
-            "ritual: classify-conformance\ndescription: Conformance ritual\nmodel: mock/keyword\ninputs:\n  text: {type: string}\nessence: {requests: 1, tokens: 500, time: 10s}\nsteps:\n  - id: c\n    model:\n      instructions: Classify\n      prompt: \"${inputs.text}\"\n      schema:\n        type: object\n        required: [folder]\n        properties:\n          folder: {type: string, enum: [Receipts, Action]}\nreturn:\n  folder: \"${steps.c.output.folder}\"\n  note: ok\n",
+            "ritual: classify-conformance\ndescription: Conformance ritual\nmodel: mock/keyword\ninputs:\n  text: {type: string}\nmana: {requests: 1, tokens: 500, time: 10s}\nsteps:\n  - id: c\n    model:\n      instructions: Classify\n      prompt: \"${inputs.text}\"\n      schema:\n        type: object\n        required: [folder]\n        properties:\n          folder: {type: string, enum: [Receipts, Action]}\nreturn:\n  folder: \"${steps.c.output.folder}\"\n  note: ok\n",
         )
         .unwrap();
         let ins = core.dispatch("inscribe", json!({"path": r_file.to_str().unwrap()})).unwrap();
@@ -1930,9 +1930,10 @@ mod tests {
         let preview = call_tool(&link, "preview_ritual", &json!({
             "name": "classify-conformance", "inputs": {"text": "receipt"},
         })).unwrap();
+        assert_eq!(preview["mana"]["requests"], 1);
         assert_eq!(preview["generation_caps"], json!([{
             "step": "c", "model": "mock/keyword",
-            "generation_cap": 500, "generation_cap_source": "essence",
+            "generation_cap": 500, "generation_cap_source": "mana",
         }]));
         assert_eq!(preview["attunement"], json!([{
             "step": "c", "model": "mock/keyword", "attunement": "undeclared", "problems": [],
@@ -1965,6 +1966,7 @@ mod tests {
         .unwrap();
         assert_eq!(rec["result"]["isError"], false, "{rec}");
         assert_eq!(rec["result"]["structuredContent"]["run"]["id"], run_id);
+        assert_eq!(rec["result"]["structuredContent"]["run"]["mana"]["requests"], 0);
         assert!(!rec["result"]["structuredContent"]["events"].as_array().unwrap().is_empty());
 
         // 5. get_record supports result_offset/result_limit pagination
@@ -2318,7 +2320,7 @@ ritual: echo-num
 inputs: {n: integer}
 reagents:
   data: {select: [arithmetic]}
-essence: {requests: 0, tool_calls: 1}
+mana: {requests: 0, tool_calls: 1}
 steps:
   - id: inc
     operation: data.arithmetic
@@ -2401,7 +2403,7 @@ return: {out: "${steps.inc.output}"}
         let r_path = p.config.join("idemp.yaml");
         std::fs::write(
             &r_path,
-            "ritual: idemp\ninputs: {x: integer}\nreagents:\n  data: {select: [arithmetic]}\nessence: {requests: 0, tool_calls: 1}\nsteps:\n  - id: inc\n    operation: data.arithmetic\n    arguments: {left: \"${inputs.x}\", right: 1, operator: add}\nreturn: {out: \"${steps.inc.output}\"}\n",
+            "ritual: idemp\ninputs: {x: integer}\nreagents:\n  data: {select: [arithmetic]}\nmana: {requests: 0, tool_calls: 1}\nsteps:\n  - id: inc\n    operation: data.arithmetic\n    arguments: {left: \"${inputs.x}\", right: 1, operator: add}\nreturn: {out: \"${steps.inc.output}\"}\n",
         )
         .unwrap();
         core.dispatch("inscribe", json!({"path": r_path.to_str().unwrap()})).unwrap();
@@ -2567,11 +2569,11 @@ return: {out: "${steps.inc.output}"}
             assert!(call_tool(&link, owner_rpc, &json!({})).is_err());
         }
 
-        let valid_yaml = "ritual: demo-draft\nreagents:\n  data: {select: [trim]}\nessence: {requests: 0, tool_calls: 1}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: hi}\nreturn: {out: \"${steps.t.output}\"}\n";
+        let valid_yaml = "ritual: demo-draft\nreagents:\n  data: {select: [trim]}\nmana: {requests: 0, tool_calls: 1}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: hi}\nreturn: {out: \"${steps.t.output}\"}\n";
         let valid_json = json!({
             "ritual": "demo-json",
             "reagents": {"data": {"select": ["trim"]}},
-            "essence": {"requests": 0, "tool_calls": 1},
+            "mana": {"requests": 0, "tool_calls": 1},
             "steps": [{"id": "t", "operation": "data.trim", "arguments": {"text": "hi"}}],
             "return": {"out": "${steps.t.output}"},
         })
@@ -2636,7 +2638,7 @@ return: {out: "${steps.inc.output}"}
             let path = p.config.join(format!("{name}.yaml"));
             std::fs::write(
                 &path,
-                format!("ritual: {name}\ninputs: {{x: integer}}\nreagents:\n  data: {{select: [arithmetic]}}\nessence: {{requests: 0, tool_calls: 1}}\nsteps:\n  - id: inc\n    operation: data.arithmetic\n    arguments: {{left: \"${{inputs.x}}\", right: 1, operator: add}}\nreturn: {{out: \"${{steps.inc.output}}\"}}\n"),
+                format!("ritual: {name}\ninputs: {{x: integer}}\nreagents:\n  data: {{select: [arithmetic]}}\nmana: {{requests: 0, tool_calls: 1}}\nsteps:\n  - id: inc\n    operation: data.arithmetic\n    arguments: {{left: \"${{inputs.x}}\", right: 1, operator: add}}\nreturn: {{out: \"${{steps.inc.output}}\"}}\n"),
             )
             .unwrap();
             core.dispatch("inscribe", json!({"path": path.to_str().unwrap()})).unwrap();
@@ -2649,7 +2651,7 @@ return: {out: "${steps.inc.output}"}
             handle(&alpha, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap()
         };
         let calling = |child: &str| {
-            format!("ritual: wrap-{child}\ninputs: {{x: integer}}\nessence: {{requests: 0, tool_calls: 2}}\nsteps:\n  - id: call\n    ritual: {child}\n    arguments: {{x: \"${{inputs.x}}\"}}\nreturn: {{out: \"${{steps.call.output.out}}\"}}\n")
+            format!("ritual: wrap-{child}\ninputs: {{x: integer}}\nmana: {{requests: 0, tool_calls: 2}}\nsteps:\n  - id: call\n    ritual: {child}\n    arguments: {{x: \"${{inputs.x}}\"}}\nreturn: {{out: \"${{steps.call.output.out}}\"}}\n")
         };
 
         // Hidden child outside allowlist is rejected identically to a nonexistent child.

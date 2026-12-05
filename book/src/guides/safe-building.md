@@ -41,7 +41,7 @@ Replay lets you change the parts of a ritual that are not the model or a tool re
 summonr invoke route-form given 'form={"category":"other","message":"I write for a magazine and would like an interview"}' through ollama/qwen3:4b replaying cassettes/rf.json then return
 ```
 
-Replay makes no backend request of any kind: no model, no unload, no drift fingerprint, hence the warning. Tool calls that need a grant are authorized before the cassette is consulted, so a recorded call the ritual is no longer allowed to make is still refused. Pure `data.*` operations are computed live, exactly as in a live run: they are charged against `items`, `tool_calls` and the deadline the same way, so tightening `essence.items` and replaying is exhausted where a live run would be. Any entry an older cassette holds for a pure operation is ignored. Replayed model responses are marked as not decoder-constrained, since no decoder ran.
+Replay makes no backend request of any kind: no model, no unload, no drift fingerprint, hence the warning. Tool calls that need a grant are authorized before the cassette is consulted, so a recorded call the ritual is no longer allowed to make is still refused. Pure `data.*` operations are computed live, exactly as in a live run: they are charged against `items`, `tool_calls` and the deadline the same way, so tightening `mana.items` and replaying is exhausted where a live run would be. Any entry an older cassette holds for a pure operation is ignored. Replayed model responses are marked as not decoder-constrained, since no decoder ran.
 
 **Replay always simulates writes.** A write is authorized as usual and then not performed, and the cassette is never consulted for it. It is recorded as `simulated` with evidence "simulated by the runtime", and a held write files no petition. You do not need `simulating` for this; a cassette recorded with or without `simulating` replays the same way.
 
@@ -139,7 +139,7 @@ A case also fails if a model step has no scripted answer, or if scripted answers
 
 ### Drills with a touchstone
 
-A drill file may name a `touchstone`: a saved ritual with `essence: {requests: 0}` and only pure `data` operations, taking the same inputs as the ritual under test. For every case expected to return, it computes the expected result, so the case needs no hand-written `result`. `outcome`, `counts` and `model_calls` still apply. The complete example is `examples/04-route-form/route-form.touchstone-drill.yaml`, with its touchstone `route-form-touchstone.yaml` beside it:
+A drill file may name a `touchstone`: a saved ritual with `mana: {requests: 0}` and only pure `data` operations, taking the same inputs as the ritual under test. For every case expected to return, it computes the expected result, so the case needs no hand-written `result`. `outcome`, `counts` and `model_calls` still apply. The complete example is `examples/04-route-form/route-form.touchstone-drill.yaml`, with its touchstone `route-form-touchstone.yaml` beside it:
 
 ```yaml
 drill: route-form-touchstone-cases

@@ -19,7 +19,7 @@ The daemon and MCP server still execute only declarative plans.
 ```python
 from summonr import Ritual, Str
 
-r = Ritual("text-length", essence={"requests": 0, "tool_calls": 2, "time": "5s"})
+r = Ritual("text-length", mana={"requests": 0, "tool_calls": 2, "time": "5s"})
 text = r.input("text", Str)
 length = r.data.count(text, id="length")
 r.fail_if(length > 1000, "text exceeds limit", id="limit")

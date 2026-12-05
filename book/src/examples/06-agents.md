@@ -30,7 +30,7 @@ The agent first asks what `receipt-total` is (`describe_ritual`). Abridged from 
     {"step": "lines", "what": "data.count", "effect": "pure", "determinism": "deterministic"},
     {"step": "total", "what": "data.sum_integers", "effect": "pure", "determinism": "deterministic"}
   ],
-  "essence": {"requests": 1, "tokens": 8000, "tool_calls": 2, "time": "2m"},
+  "mana": {"requests": 1, "tokens": 8000, "tool_calls": 2, "time": "2m"},
   "authority": "granted",
   "inputs": {"text": {"type": "string"}}
 }

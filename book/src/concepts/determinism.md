@@ -66,7 +66,7 @@ There is also a difference between a pure calculation and deterministic I/O. A p
 
 ## What the runtime provides
 
-Pure `data` operations parse JSON, select fields, count, sum integers, and assert conditions. They do not access the network, filesystem, clock, or models. Declare them explicitly and give deterministic-only rituals `essence.requests: 0` to make unintended inference impossible.
+Pure `data` operations parse JSON, select fields, count, sum integers, and assert conditions. They do not access the network, filesystem, clock, or models. Declare them explicitly and give deterministic-only rituals `mana.requests: 0` to make unintended inference impossible.
 
 Contracts expose an `execution_class`: `pure_deterministic`, `deterministic_with_io`, or `model_dependent`. The effect plan labels each operation's determinism, and `model_sites` lists declared model steps, including child steps. This is a structural inventory; branches and loops mean it is not an exact prediction of how many calls will run.
 

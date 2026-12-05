@@ -18,7 +18,7 @@ requires:
   - {reagent: git, action: merge_ff}
   - {reagent: git, action: push}
   - {reagent: trial, action: run}
-essence: {requests: 0, tool_calls: 40, time: 30m}
+mana: {requests: 0, tool_calls: 40, time: 30m}
 steps:
   - id: info
     operation: git.info

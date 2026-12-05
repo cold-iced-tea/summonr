@@ -3,7 +3,7 @@ from summonr import Ritual, Str, Int, List, Object
 r = Ritual("receipt-total",
     description=("Read a pasted receipt, extract the line amounts and any discounts with a model, "
                  "add them up in code, and check the result against the printed subtotal."),
-    essence={"requests": 1, "tokens": 8000, "tool_calls": 5, "time": "2m"},
+    mana={"requests": 1, "tokens": 8000, "tool_calls": 5, "time": "2m"},
     model="ollama/qwen3:4b", settings={"temperature": 0},
     reagents={"data": ["sum_integers", "arithmetic", "count", "assert"]})
 text = r.input("text", Str)

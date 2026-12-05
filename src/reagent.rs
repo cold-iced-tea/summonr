@@ -44,7 +44,7 @@ impl Fail {
     }
     pub fn message(&self) -> String {
         match self {
-            Fail::Exhausted(what) => format!("essence exhausted: {what}"),
+            Fail::Exhausted(what) => format!("mana exhausted: {what}"),
             Fail::Cancelled => "cancelled by a caller".into(),
             Fail::Invalid(m) => format!("invalid output: {m}"),
             Fail::Denied(m) => format!("not authorized: {m}"),

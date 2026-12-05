@@ -167,12 +167,7 @@ impl Core {
                 if let Some(ev) = self.pack_evidence_for(&cname, v)? {
                     evidence.push(ev);
                 }
-                out.push(PackRitual {
-                    name: cname,
-                    version: v,
-                    hash: h,
-                    definition: cdef,
-                });
+                out.push(PackRitual::new(cname, v, h, cdef));
             }
         }
         Ok(())
@@ -254,12 +249,7 @@ impl Core {
             description: def.description.clone(),
             author_key: self.key.public().text(),
             created,
-            root: PackRitual {
-                name: p.ritual.clone(),
-                version: v,
-                hash: h,
-                definition: def,
-            },
+            root: PackRitual::new(p.ritual.clone(), v, h, def),
             children,
             evidence,
             retracted: None,
@@ -729,7 +719,7 @@ mod tests {
         let child_path = tmp.join("leaf.yaml");
         std::fs::write(
             &child_path,
-            "ritual: leaf\ninputs:\n  x: {type: string}\nessence: {requests: 0, time: 1m}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"${inputs.x}\"}\nreturn:\n  out: \"${steps.s1.output}\"\n",
+            "ritual: leaf\ninputs:\n  x: {type: string}\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"${inputs.x}\"}\nreturn:\n  out: \"${steps.s1.output}\"\n",
         )
         .unwrap();
         a.inscribe(json!({"path": child_path.to_str().unwrap()})).unwrap();
@@ -737,7 +727,7 @@ mod tests {
         let parent_path = tmp.join("root.yaml");
         std::fs::write(
             &parent_path,
-            "ritual: root\ninputs:\n  x: {type: string}\nrequires:\n  - reagent: mail\n    action: locate\nessence: {requests: 0, time: 1m}\nsteps:\n  - id: c1\n    ritual: leaf\n    arguments: {x: \"${inputs.x}\"}\n  - id: loc\n    operation: mail.locate\n    arguments: {message: \"${steps.c1.output.out}\"}\nreturn:\n  out: \"${steps.c1.output.out}\"\n",
+            "ritual: root\ninputs:\n  x: {type: string}\nrequires:\n  - reagent: mail\n    action: locate\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: c1\n    ritual: leaf\n    arguments: {x: \"${inputs.x}\"}\n  - id: loc\n    operation: mail.locate\n    arguments: {message: \"${steps.c1.output.out}\"}\nreturn:\n  out: \"${steps.c1.output.out}\"\n",
         )
         .unwrap();
         a.inscribe(json!({"path": parent_path.to_str().unwrap()})).unwrap();

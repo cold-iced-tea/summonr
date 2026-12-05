@@ -167,7 +167,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "imbue",
         "configure",
         true,
-        "Set model settings or essence limits on a live summon session",
+        "Set model settings or mana limits on a live summon session",
     ),
     (
         "bid",
@@ -1335,6 +1335,13 @@ fn parse_clauses(
                 "model" => "through",
                 "set" => "at",
                 "arg" => "given",
+                "essence" => {
+                    return Err(cur.err(
+                        pos,
+                        "use `mana:` in ritual definitions or pass session limits with `given` / `--arg`",
+                        "mana: {requests: 2} or --arg requests=2",
+                    ));
+                }
                 "arg-file" => "reading",
                 "name" => "as",
                 "task" => "to",
@@ -2110,6 +2117,14 @@ mod tests {
     }
 
     #[test]
+    fn retired_essence_flag_points_to_session_mana_spelling() {
+        for cmd in ["session scratch --essence requests=2", "imbue m-1 --essence=requests=2"] {
+            let message = p(cmd).unwrap_err().to_string();
+            assert!(message.contains("mana:") && message.contains("--arg"), "{message}");
+        }
+    }
+
+    #[test]
     fn spellings_mix() {
         let a = p("invoke inbox-rite given count=5 --wait --json").unwrap();
         let b = p("invoke inbox-rite given count=5 then return json").unwrap();
@@ -2184,8 +2199,8 @@ mod tests {
             p("attach m-1 --name notes --file ./notes.txt").unwrap(),
         );
         assert_eq!(
-            p("imbue m-1 at temperature=0.2 given time=2m").unwrap(),
-            p("configure m-1 --set temperature=0.2 --arg time=2m").unwrap(),
+            p("imbue m-1 at temperature=0.2 given time=2m requests=2").unwrap(),
+            p("configure m-1 --set temperature=0.2 --arg time=2m --arg requests=2").unwrap(),
         );
         assert_eq!(
             p("bid m-1 to summarize schema '{\"type\":\"object\"}' returning json").unwrap(),

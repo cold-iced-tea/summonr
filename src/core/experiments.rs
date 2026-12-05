@@ -323,7 +323,7 @@ ritual: add-exp
 inputs: {a: integer, b: integer}
 reagents:
   data: {select: [arithmetic]}
-essence: {requests: 0, tool_calls: 2}
+mana: {requests: 0, tool_calls: 2}
 steps:
   - id: sum
     operation: data.arithmetic

@@ -176,7 +176,7 @@ fn visit_model_sites(
             ancestor_tokens: Option<u64>,
             prefix: &str,
         ) -> Result<(), String> {
-            let tokens = ancestor_tokens.into_iter().chain(def.essence.tokens).min();
+            let tokens = ancestor_tokens.into_iter().chain(def.mana.tokens).min();
             self.steps(&def.steps, def, tokens, prefix)?;
             self.steps(&def.finally, def, tokens, &format!("{prefix}finally/"))
         }

@@ -26,7 +26,7 @@ struct CallRef {
 #[serde(deny_unknown_fields)]
 struct Limit {
     pact: String,
-    limits: crate::ritual::Essence,
+    limits: crate::ritual::Mana,
 }
 
 fn lower_u(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -38,7 +38,7 @@ fn lower_u(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// The stricter of two sets of limits, field by field.
-pub(in crate::core) fn stricter(a: &crate::ritual::Essence, b: &crate::ritual::Essence) -> crate::ritual::Essence {
+pub(in crate::core) fn stricter(a: &crate::ritual::Mana, b: &crate::ritual::Mana) -> crate::ritual::Mana {
     let ms = |t: &Option<String>| t.as_deref().and_then(|t| crate::util::parse_duration(t).ok());
     let time = match (ms(&a.time), ms(&b.time)) {
         (Some(x), Some(y)) => if x <= y { a.time.clone() } else { b.time.clone() },
@@ -51,7 +51,7 @@ pub(in crate::core) fn stricter(a: &crate::ritual::Essence, b: &crate::ritual::E
         (Some(_), None) => a.cost.clone(),
         _ => b.cost.clone(),
     };
-    crate::ritual::Essence {
+    crate::ritual::Mana {
         tool_calls: lower_u(a.tool_calls, b.tool_calls),
         items: lower_u(a.items, b.items),
         requests: lower_u(a.requests, b.requests),
@@ -263,7 +263,7 @@ impl Core {
         if let Some(why) = refused {
             return self.deliver(pact, call, json!({"outcome": "refused", "error": why}));
         }
-        let local: crate::ritual::Essence = self
+        let local: crate::ritual::Mana = self
             .db
             .lock()
             .unwrap()

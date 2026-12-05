@@ -143,7 +143,7 @@ const SPECS: &[Spec] = &[
         exits: &[
             (3, "unknown provider"),
             (8, "the engine or core is unreachable"),
-            (10, "essence exhausted"),
+            (10, "mana exhausted"),
             (11, "cancelled or storage failed"),
             (12, "a declared capability mismatched"),
             (13, "a declared capability was inconclusive"),
@@ -219,7 +219,7 @@ const SPECS: &[Spec] = &[
             ("session", "the session ID (m-…), for ask, attach, system, configure, forget and save --session"),
             ("name", "the name given, or null"),
             ("model", "the session's model, or null (ask then needs one)"),
-            ("essence", "the limits given with --arg (time=5m bounds the session's time)"),
+            ("mana", "the limits given with --arg (time=5m bounds the session's time)"),
             ("status", "open, or closed after session close"),
             ("[]", "list: sessions {session, name, status, used_requests, used_tokens}"),
         ],

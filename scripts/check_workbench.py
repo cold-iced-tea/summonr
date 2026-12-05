@@ -103,7 +103,7 @@ def main():
             # Reinscribe a changed plan while the original run stays selected.
             definition['steps'].insert(0, {'id':'later_revision','operation':'data.trim','arguments':{'text':'v2'}})
             path.write_text(json.dumps(definition))
-            cli('save', str(path), '--replace')
+            replacement = cli('save', str(path), '--replace')
             tmux('send-keys', '-t', 'work', 'F7')
             view = wait_for('Execution path', 'publish-digest v1','held for review','Run outcome','returned','digest.md')
             assert 'later_revision' not in view
@@ -118,6 +118,8 @@ def main():
             cli('petition','deny',petition)
             wait_for('At rest','publish-digest','inspect bug')
             assert not (dest / 'digest.md').exists()
+            # The replacement suspended the version-one grant. Confirm the reviewed hash.
+            cli('allow', 'publish-digest', '--confirm', '--hash', replacement['hash'])
             tmux('send-keys', '-t', 'work', 'C-c')
             tmux('resize-window', '-t', 'work', '-x','140','-y','45')
             tmux('send-keys', '-t', 'work', 'F5')
@@ -140,7 +142,7 @@ def main():
             origin = f'http://127.0.0.1:{server.server_port}'
             definition = {'ritual':'waiting-read', 'reagents':{'http':{'select':['get_text']}},
                           'requires':[{'reagent':'http','action':'get_text','on':{'origin':origin}}],
-                          'essence':{'requests':0,'tool_calls':3,'time':'20s'},
+                          'mana':{'requests':0,'tool_calls':3,'time':'20s'},
                           'steps':[{'id':'source','operation':'data.trim','arguments':{'text':origin+'/'}},
                                    {'id':'read','operation':'http.get_text','arguments':{'url':'${steps.source.output}','timeout_ms':15000}}],
                           'return':{'text':'${steps.read.output.text}'}}

@@ -309,9 +309,9 @@ pub fn prepare_and_validate_rite(
                     };
                     match resolve(tr, gate.version) {
                         Some((tv, th, tdef)) => {
-                            if tdef.essence.requests != Some(0) {
+                            if tdef.mana.requests != Some(0) {
                                 errors.push(format!(
-                                    "stage `{}` touchstone gate ritual `{tr}` must be pure (`essence.requests: 0`)",
+                                    "stage `{}` touchstone gate ritual `{tr}` must be pure (`mana.requests: 0`)",
                                     s.id
                                 ));
                             }
@@ -370,14 +370,14 @@ mod tests {
 
     fn pure_ritual(name: &str) -> ritual::Ritual {
         ritual::parse_file(&format!(
-            "ritual: {name}\ninputs:\n  x: {{type: string, default: \"ok\"}}\nessence: {{requests: 0, time: 1m}}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {{text: \"${{inputs.x}}\"}}\nreturn:\n  out: \"${{steps.s1.output}}\"\n"
+            "ritual: {name}\ninputs:\n  x: {{type: string, default: \"ok\"}}\nmana: {{requests: 0, time: 1m}}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {{text: \"${{inputs.x}}\"}}\nreturn:\n  out: \"${{steps.s1.output}}\"\n"
         ))
         .unwrap()
     }
 
     fn impure_ritual(name: &str) -> ritual::Ritual {
         ritual::parse_file(&format!(
-            "ritual: {name}\ninputs:\n  x: {{type: string}}\nmodel: mock/keyword\nessence: {{requests: 1, time: 1m}}\nsteps:\n  - id: m\n    model:\n      instructions: \"pick\"\n      prompt: \"${{inputs.x}}\"\n      schema: {{type: object, properties: {{a: {{type: string, enum: [yes, no]}}}}, required: [a]}}\nreturn:\n  a: \"${{steps.m.output.a}}\"\n"
+            "ritual: {name}\ninputs:\n  x: {{type: string}}\nmodel: mock/keyword\nmana: {{requests: 1, time: 1m}}\nsteps:\n  - id: m\n    model:\n      instructions: \"pick\"\n      prompt: \"${{inputs.x}}\"\n      schema: {{type: object, properties: {{a: {{type: string, enum: [yes, no]}}}}, required: [a]}}\nreturn:\n  a: \"${{steps.m.output.a}}\"\n"
         ))
         .unwrap()
     }

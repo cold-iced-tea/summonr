@@ -33,7 +33,7 @@
   - [Python authoring and strict JSON](guides/python-authoring.md)
 - [Runtime, authority & budgets](concepts/core.md)
   - [Authority and capability narrowing](concepts/authority.md)
-  - [Essence: limits and atomic reservations](concepts/essence.md)
+  - [Mana: limits and atomic reservations](concepts/mana.md)
   - [Durability, checkpoints, and `revive`](concepts/reliability.md)
   - [Safe building: cassettes, simulation, drills](guides/safe-building.md)
 - [Operations, UI & evaluation](guides/workbench.md)

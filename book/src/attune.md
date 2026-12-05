@@ -48,10 +48,10 @@ Stronger observed behavior is reported as `exceeds` in the orders
 `mismatch`. These small trials provide evidence about the tested engine and
 model. The owner's declaration governs future runs.
 
-The probe uses at most 10 inference requests. Its token essence is 4,000 plus
+The probe uses at most 10 inference requests. Its token mana is 4,000 plus
 the configured output cap, when present. The report contains the engine
 fingerprint, request count, reported token usage, and cost in microdollars when
-known. Failed attempts count against request essence. Use `summonr elegy SUMMON`
+known. Failed attempts count against request mana. Use `summonr elegy SUMMON`
 to inspect the report and per-request evidence. Combined prompt and output
 usage is known after inference. [Total-token ceiling](not-built-yet.md)
 
@@ -63,7 +63,7 @@ usage is known after inference. [Total-token ceiling](not-built-yet.md)
 | `4` | Caller lacks authority. |
 | `5` | Core is at its active summon limit. |
 | `8` | Core unavailable or engine unreachable on the first request. |
-| `10` | Essence exhausted. A partial report is available. |
+| `10` | Mana exhausted. A partial report is available. |
 | `11` | Probe cancelled or the core could not persist the record. |
 | `12` | At least one mismatch. |
 | `13` | At least one declared capability is inconclusive and none mismatched. |

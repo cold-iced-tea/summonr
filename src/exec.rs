@@ -1,5 +1,5 @@
 //! The executor: runs one summon's steps in order, with fresh model contexts,
-//! essence accounting shared with every ancestor, and authority checked by
+//! mana accounting shared with every ancestor, and authority checked by
 //! the core for every tool call.
 
 use crate::backend::{self, ChatReq};
@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 /// Resource ceilings for one summon. A child summon charges its own meter and
 /// every ancestor's, so a descendant can never exceed a parent's ceiling.
-/// Cleanup time when a ritual does not set `essence.cleanup_time`.
+/// Cleanup time when a ritual does not set `mana.cleanup_time`.
 pub const DEFAULT_CLEANUP_MS: u64 = 30_000;
-/// The most `essence.cleanup_time` may ask for.
+/// The most `mana.cleanup_time` may ask for.
 pub const MAX_CLEANUP_MS: u64 = 600_000;
 
 pub struct Meter {
@@ -46,7 +46,7 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn new(e: &ritual::Essence) -> Meter {
+    pub fn new(e: &ritual::Mana) -> Meter {
         let time = e.time.as_deref().and_then(|t| parse_duration(t).ok());
         let max_cost_microusd = e
             .cost
@@ -196,7 +196,7 @@ pub(crate) fn check_model_response(
         return Err(Fail::Invalid(truncation_message(sid, model, settings, cap, resp)));
     }
     if capped && resp.token_confidence == "unknown" {
-        return Err(Fail::Failed("backend did not report token usage; cannot check token/cost essence or continue dependent work".into()));
+        return Err(Fail::Failed("backend did not report token usage; cannot check token/cost mana or continue dependent work".into()));
     }
     Ok(())
 }
@@ -621,7 +621,7 @@ impl Run {
 
     /// Run the ritual's `finally` steps once the main steps have ended,
     /// however they ended. Cleanup runs under its own limits: a cancel flag
-    /// of its own (a stopped run still cleans up), `essence.cleanup_time`
+    /// of its own (a stopped run still cleans up), `mana.cleanup_time`
     /// counted from now instead of what was left of `time`, a fresh
     /// allowance of tool calls and items, and only the model budget the main
     /// steps left. What it uses is added to the run's totals afterwards.
@@ -631,7 +631,7 @@ impl Run {
         let started = Instant::now();
         let window = self
             .def
-            .essence
+            .mana
             .cleanup_time
             .as_deref()
             .and_then(|t| parse_duration(t).ok())
@@ -650,8 +650,8 @@ impl Run {
             max_requests: remaining(|m| m.max_requests, |m| m.requests.load(Ordering::SeqCst)).map(|r| start.0 + r),
             max_tokens: remaining(|m| m.max_tokens, |m| m.tokens.load(Ordering::SeqCst)).map(|r| start.1 + r),
             max_cost_microusd: remaining(|m| m.max_cost_microusd, |m| m.cost_microusd.load(Ordering::SeqCst)).map(|r| start.2 + r),
-            max_tool_calls: self.def.essence.tool_calls,
-            max_items: self.def.essence.items,
+            max_tool_calls: self.def.mana.tool_calls,
+            max_items: self.def.mana.items,
             tool_calls: AtomicU64::new(0),
             items: AtomicU64::new(0),
             deadline: Some(started + Duration::from_millis(window)),
@@ -1479,7 +1479,7 @@ impl Run {
             estimated_prompt_overrun(&system, &user, max_output_tokens)
         {
             let msg = format!(
-                "step {sid}: estimated prompt size (~{estimated_prompt_tokens} tokens) exceeds remaining token essence ({remaining_tokens})"
+                "step {sid}: estimated prompt size (~{estimated_prompt_tokens} tokens) exceeds remaining token mana ({remaining_tokens})"
             );
             self.emit(
                 "model.refused",
@@ -1557,7 +1557,7 @@ impl Run {
             "model.attempt",
             attempt,
             json!({"step":sid,"model":model,"payload":payload,"usage":"unknown until response",
-                "essence_enforcement": enforcement, "attunement": attunement, "problems": problems}),
+                "mana_enforcement": enforcement, "attunement": attunement, "problems": problems}),
         );
         self.check_live()?;
         let site = if self.fence_prefix.is_empty() {
@@ -1619,7 +1619,7 @@ impl Run {
                 "timing_ms": {"load": resp.load_ms, "prompt": resp.prompt_ms, "eval": resp.eval_ms, "total": resp.total_ms},
                 "structure": structure, "schema_carried": resp.schema_carried, "attunement": attunement,
                 "problems": problems,
-                "essence_enforcement": enforcement,
+                "mana_enforcement": enforcement,
             }),
         );
         check_model_response(sid, &model, &settings, cap, &resp, max_output_tokens.is_some() || cost_capped)?;
@@ -1663,7 +1663,7 @@ impl Run {
 
     /// A ritual step: a pinned child ritual run as its own linked summon in a
     /// fresh context, with explicit inputs, no more authority than this
-    /// summon holds, and essence drawn from this summon's.
+    /// summon holds, and mana drawn from this summon's.
     fn child(&mut self, s: &plan::Ritual, step_idx: usize, scope: &Scope) -> Result<(Value, bool), Fail> {
         let name = s.ritual.as_str();
         let sid = s.id.as_deref().unwrap_or(name);
@@ -1708,7 +1708,7 @@ impl Run {
             &hash,
             model.as_deref(),
             &inputs,
-            &def.essence,
+            &def.mana,
             None,
             false,
         );
@@ -1717,7 +1717,7 @@ impl Run {
             format!("{sid}: called {name} v{version} as {child_id}"),
             json!({"step": sid, "summon": child_id, "ritual": name, "version": version}),
         );
-        let mut meters = vec![Arc::new(Meter::new(&def.essence))];
+        let mut meters = vec![Arc::new(Meter::new(&def.mana))];
         meters.extend(self.meters.iter().cloned());
         // The child's own requirements, rendered with its inputs, so a root
         // it takes as an input narrows to the directory it was given.
@@ -2209,7 +2209,7 @@ fn truncation_message(
     let cap = match cap {
         Some(cap) => format!("generation cap of {} from {}", cap.tokens, match cap.source {
             "provider" => "provider `max_output_tokens`",
-            "essence" => "remaining token essence",
+            "mana" => "remaining token mana",
             "ritual" if settings.contains_key("max_tokens") => "`max_tokens`",
             "ritual" => "`num_predict`",
             _ => "the backend default",
@@ -2291,7 +2291,7 @@ mod tests {
                 &ritual::content_hash(&def),
                 def.model.as_deref(),
                 &json!({}),
-                &def.essence,
+                &def.mana,
                 None,
             );
             Run {
@@ -2303,7 +2303,7 @@ mod tests {
                 inputs: json!({}),
                 model_override: model.map(String::from),
                 settings_override: BTreeMap::new(),
-                meters: vec![Arc::new(Meter::new(&def.essence))],
+                meters: vec![Arc::new(Meter::new(&def.mana))],
                 def,
                 selected: Arc::new(Mutex::new(HashSet::new())),
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -2339,7 +2339,7 @@ mod tests {
     fn simple_model(tokens: Option<u64>) -> Ritual {
         definition(json!({
             "ritual": "test-imp", "model": "mock/keyword",
-            "essence": {"requests": 1, "tokens": tokens},
+            "mana": {"requests": 1, "tokens": tokens},
             "steps": [{"id": "answer", "model": {"prompt": "hello"}}],
             "return": {"answer": "${steps.answer.output}"},
         }))
@@ -2353,7 +2353,7 @@ mod tests {
         let list: Vec<Value> = (0..items).map(|i| json!({"n": i, "text": chunk})).collect();
         definition(json!({
             "ritual": "pure-loop-imp",
-            "essence": {"requests": 0},
+            "mana": {"requests": 0},
             "steps": [{
                 "id": "loop", "each": format!("x in {}", Value::Array(list)),
                 "steps": [
@@ -2483,7 +2483,7 @@ mod tests {
         f.save(&child);
         let parent = definition(json!({
             "ritual": "exhausting-parent-imp", "model": "mock/keyword",
-            "essence": {"requests": 0},
+            "mana": {"requests": 0},
             "steps": [
                 {"id": "hunt", "ritual": "costly-child-imp", "version": 1},
                 {"id": "gather", "model": {"prompt": "over budget"}},
@@ -2512,7 +2512,7 @@ mod tests {
             "return": {"m": "${steps.m.output}"},
         })));
         let parent = |leaf: &str| definition(json!({
-            "ritual": "fan-imp", "essence": {"requests": 10},
+            "ritual": "fan-imp", "mana": {"requests": 10},
             "steps": [{"id": "loop", "each": "x in [1, 2]", "steps": [
                 {"id": "leaf", "ritual": leaf, "version": 1}]}],
             "return": {"n": "${steps.loop.counts.returned}"},
@@ -2536,7 +2536,7 @@ mod tests {
         let relaxed = || crate::core::RELAXED_WRITES.with(|n| n.get());
         let f = Fixture::new();
         let def = definition(json!({
-            "ritual": "top-imp", "model": "mock/keyword", "essence": {"requests": 1},
+            "ritual": "top-imp", "model": "mock/keyword", "mana": {"requests": 1},
             "steps": [
                 {"id": "a", "operation": "data.trim", "arguments": {"text": " a "}},
                 {"id": "m", "model": {"prompt": "hi"}},
@@ -2742,7 +2742,7 @@ return: {kept: "${steps.kept.output}"}
         definition(json!({
             "ritual": "cleanup-imp",
             "reagents": {"cmd": {"select": ["read"]}},
-            "essence": {"cleanup_time": "1s"},
+            "mana": {"cleanup_time": "1s"},
             "steps": main, "finally": finally,
             "return": {"made": "${steps.made.output}"},
         }))
@@ -2810,7 +2810,7 @@ return: {kept: "${steps.kept.output}"}
         // Out of time: cleanup gets `cleanup_time` (1s here), so a cleanup
         // that hangs is cut off, and the run keeps its own outcome.
         let mut def = cleanup_ritual(json!([trim("made", "a"), snooze.clone()]), json!([trim("tidy", "a"), {"id": "hang", "operation": "cmd.read", "arguments": {"command": "snooze"}}]));
-        def.essence.time = Some("300ms".into());
+        def.mana.time = Some("300ms".into());
         let mut run = f.run(def, None);
         run.grants = grants;
         let started = Instant::now();
@@ -2941,7 +2941,7 @@ return: {kept: "${steps.kept.output}"}
         let routed = |pick: &str| {
             definition(json!({
                 "ritual": "route-imp",
-                "essence": {"requests": 1, "tool_calls": 1},
+                "mana": {"requests": 1, "tool_calls": 1},
                 "steps": [
                     {"id": "pick", "operation": "data.trim", "arguments": {"text": pick}},
                     {"id": "answer", "model": {"one_of": ["mock/fast", "mock/big"], "choose": "${steps.pick.output}", "prompt": "hello"}},
@@ -3001,7 +3001,7 @@ return: {kept: "${steps.kept.output}"}
             .unwrap(),
         );
         let mut run = f.run(def, None);
-        let ancestor = Arc::new(Meter::new(&ritual::Essence {
+        let ancestor = Arc::new(Meter::new(&ritual::Mana {
             tokens: Some(1),
             ..Default::default()
         }));
@@ -3034,7 +3034,7 @@ return: {kept: "${steps.kept.output}"}
     }
 
     #[test]
-    fn failed_attempts_consume_request_essence() {
+    fn failed_attempts_consume_request_mana() {
         let f = Fixture::new();
         let mut run = f.run(simple_model(None), Some("unsupported/no-network"));
         assert_eq!(run.execute().outcome, Outcome::Failed);
@@ -3055,7 +3055,7 @@ return: {kept: "${steps.kept.output}"}
             deadline: Some(Instant::now() + Duration::from_millis(50)),
             requests: AtomicU64::new(0),
             tokens: AtomicU64::new(30),
-            ..Meter::new(&ritual::Essence::default())
+            ..Meter::new(&ritual::Mana::default())
         });
         run.meters.push(ancestor);
         let (timeout, tokens) = run.request_limits();
@@ -3067,7 +3067,7 @@ return: {kept: "${steps.kept.output}"}
             deadline: Some(Instant::now() - Duration::from_millis(1)),
             requests: AtomicU64::new(0),
             tokens: AtomicU64::new(0),
-            ..Meter::new(&ritual::Essence::default())
+            ..Meter::new(&ritual::Mana::default())
         });
         run.meters.push(expired);
         assert!(matches!(run.check_live(), Err(Fail::Exhausted(_))));
@@ -3083,7 +3083,7 @@ return: {kept: "${steps.kept.output}"}
         Arc::get_mut(&mut f.core).unwrap().cfg.mail_root =
             Some(mailbox.to_string_lossy().into_owned());
         let def = definition(
-            json!({"ritual":"partial","model":"mock/keyword","essence":{"requests":0},
+            json!({"ritual":"partial","model":"mock/keyword","mana":{"requests":0},
             "requires":[{"reagent":"mail","action":"search"},{"reagent":"mail","action":"move"}],
             "steps":[{"id":"selected","operation":"mail.search","arguments":{"folder":"Inbox"}},
               {"id":"batch","each":"message in steps.selected.output","steps":[
@@ -3115,7 +3115,7 @@ return: {kept: "${steps.kept.output}"}
     fn ancestor_tool_and_item_limits_are_not_free() {
         let f = Fixture::new();
         let mut run = f.run(simple_model(None), None);
-        let limit = ritual::Essence {
+        let limit = ritual::Mana {
             tool_calls: Some(1),
             items: Some(1),
             ..Default::default()
@@ -3144,7 +3144,7 @@ return: {kept: "${steps.kept.output}"}
         );
         f.save(&child);
         let parent = definition(
-            json!({"ritual":"parent","essence":{"requests":0},"steps":[{"id":"c","ritual":"sum","version":1}],"return":{"total":"${steps.c.output.total}"}}),
+            json!({"ritual":"parent","mana":{"requests":0},"steps":[{"id":"c","ritual":"sum","version":1}],"return":{"total":"${steps.c.output.total}"}}),
         );
         let mut run = f.run(parent, None);
         let done = run.execute();
@@ -3356,7 +3356,7 @@ return: {kept: "${steps.kept.output}"}
         let def = definition(json!({
             "ritual": "keep-some",
             "reagents": {"data": {"select": ["arithmetic", "trim"]}},
-            "essence": {"requests": 0, "tool_calls": 20, "time": "10s"},
+            "mana": {"requests": 0, "tool_calls": 20, "time": "10s"},
             "steps": [{
                 "id": "batch",
                 "each": "x in [1, 2]",
@@ -3384,7 +3384,7 @@ return: {kept: "${steps.kept.output}"}
         let def = definition(json!({
             "ritual": "par-mul",
             "reagents": {"data": {"select": ["arithmetic"]}},
-            "essence": {"requests": 0, "tool_calls": 10, "time": "10s"},
+            "mana": {"requests": 0, "tool_calls": 10, "time": "10s"},
             "steps": [{
                 "id": "batch",
                 "each": "x in [1, 2, 3, 4]",
@@ -3411,7 +3411,7 @@ return: {kept: "${steps.kept.output}"}
         let capped = definition(json!({
             "ritual": "par-cap",
             "reagents": {"data": {"select": ["arithmetic"]}},
-            "essence": {"requests": 0, "tool_calls": 2, "time": "10s"},
+            "mana": {"requests": 0, "tool_calls": 2, "time": "10s"},
             "steps": [{
                 "id": "batch",
                 "each": "x in [1, 2, 3, 4]",
@@ -3430,12 +3430,12 @@ return: {kept: "${steps.kept.output}"}
     }
 
     #[test]
-    fn retry_consumes_essence_and_fallback_recovers_after_exhausting_retries() {
+    fn retry_consumes_mana_and_fallback_recovers_after_exhausting_retries() {
         let f = Fixture::new();
         let def = definition(json!({
             "ritual": "retry-fb",
             "reagents": {"data": {"select": ["parse_json", "arithmetic"]}},
-            "essence": {"requests": 0, "tool_calls": 5, "time": "10s"},
+            "mana": {"requests": 0, "tool_calls": 5, "time": "10s"},
             "steps": [{
                 "id": "parsed",
                 "operation": "data.parse_json",
@@ -3464,7 +3464,7 @@ return: {kept: "${steps.kept.output}"}
         let def = definition(json!({
             "ritual": "oversized-prompt",
             "model": "mock/keyword",
-            "essence": {"requests": 1, "tokens": 20, "time": "10s"},
+            "mana": {"requests": 1, "tokens": 20, "time": "10s"},
             "steps": [{
                 "id": "ask",
                 "model": {
@@ -4029,7 +4029,7 @@ return:
             r#"
 ritual: retry-rec
 model: mock/keyword
-essence: {requests: 4, time: 10s}
+mana: {requests: 4, time: 10s}
 steps:
   - id: ask
     retry: 2
@@ -4108,7 +4108,7 @@ return:
             r#"
 ritual: par-replay
 model: mock/keyword
-essence: {requests: 8, items: 16, time: 10s}
+mana: {requests: 8, items: 16, time: 10s}
 steps:
   - id: batch
     each: "x in [0, 1, 2, 3]"

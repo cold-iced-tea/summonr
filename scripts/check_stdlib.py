@@ -49,10 +49,10 @@ def main():
             assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
             return json.loads(p.stdout)
 
-        def save(name, reagents, steps, ret, requires=None, essence=None):
+        def save(name, reagents, steps, ret, requires=None, mana=None):
             d = {'ritual': name, 'language_version': 1,
                  'reagents': {k: {'select': v} for k, v in reagents.items()},
-                 'requires': requires or [], 'essence': essence or {'requests': 0, 'tool_calls': 20, 'items': 20, 'time': '5s'},
+                 'requires': requires or [], 'mana': mana or {'requests': 0, 'tool_calls': 20, 'items': 20, 'time': '5s'},
                  'steps': steps, 'return': ret}
             path = home / (name + '.yaml')
             path.write_text(json.dumps(d))
@@ -75,9 +75,9 @@ def main():
             save('collections', reagents, steps, ret)
             record = run('collections')
             assert record['result'] == {'sum': 10} and record['requests'] == 0
-            save('limited', reagents, steps, ret, essence={'requests': 0, 'items': 2, 'tool_calls': 20, 'time': '5s'})
+            save('limited', reagents, steps, ret, mana={'requests': 0, 'items': 2, 'tool_calls': 20, 'time': '5s'})
             assert run('limited', code=10)['outcome'] == 'exhausted'
-            save('tool-limited', reagents, steps, ret, essence={'requests': 0, 'items': 20, 'tool_calls': 2, 'time': '5s'})
+            save('tool-limited', reagents, steps, ret, mana={'requests': 0, 'items': 20, 'tool_calls': 2, 'time': '5s'})
             assert run('tool-limited', code=10)['outcome'] == 'exhausted'
             data = home / 'documents'
             data.mkdir()

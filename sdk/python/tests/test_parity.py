@@ -34,7 +34,7 @@ class ParityTests(unittest.TestCase):
         self.assertTrue(envelope['ok'], json.dumps(envelope.get('error') or envelope, indent=1)[:2000])
 
     def test_recent_data_primitives_take_positional_arguments(self):
-        r = Ritual('prims', essence={'requests': 0})
+        r = Ritual('prims', mana={'requests': 0})
         names = r.input('names', List[Str])
         want = r.input('want', Str)
         claims = r.input('claims', List)
@@ -57,7 +57,7 @@ class ParityTests(unittest.TestCase):
         self.assertCompiles(r)
 
     def test_every_data_primitive_is_known(self):
-        r = Ritual('all', essence={'requests': 0})
+        r = Ritual('all', mana={'requests': 0})
         for name in ['arithmetic', 'compare', 'get', 'keys', 'concat', 'slice', 'sort', 'unique', 'trim', 'split',
                      'join', 'replace', 'all', 'any', 'logic', 'select', 'min', 'max', 'clamp', 'abs', 'merge', 'set',
                      'omit', 'entries', 'from_entries', 'sha256', 'canonical_json', 'contains', 'starts_with',
@@ -70,7 +70,7 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(r.definition()['steps'][-1]['operation'], 'data.assert')
 
     def test_each_keep_names_the_outputs_kept_per_item(self):
-        r = Ritual('kept', essence={'requests': 0})
+        r = Ritual('kept', mana={'requests': 0})
         files = r.input('files', List[Str])
         with r.each(files, id='per', keep=['size']) as f:
             r.data.trim(f, id='size')
@@ -85,7 +85,7 @@ class ParityTests(unittest.TestCase):
         self.assertCompiles(r)
 
     def test_number_inputs_are_decimals(self):
-        r = Ritual('num', essence={'requests': 0})
+        r = Ritual('num', mana={'requests': 0})
         floor = r.input('floor', Number(min=0))
         r.data.compare(floor, 1, 'lt', id='low')
         r.returns({'low': r.ref('low')})
@@ -93,7 +93,7 @@ class ParityTests(unittest.TestCase):
         self.assertCompiles(r)
 
     def test_string_helpers_build_typed_expressions(self):
-        r = Ritual('strings', essence={'requests': 0})
+        r = Ritual('strings', mana={'requests': 0})
         lines = r.input('lines', List[Str])
         name = r.input('name', Str)
         code = r.filter(lines, lambda item: (trim(item) != '') & ~starts_with(trim(item), '//'), id='code')
@@ -118,7 +118,7 @@ class ParityTests(unittest.TestCase):
         self.assertCompiles(r)
 
     def test_roots_can_come_from_inputs(self):
-        r = Ritual('scan', essence={'requests': 0, 'tool_calls': 2})
+        r = Ritual('scan', mana={'requests': 0, 'tool_calls': 2})
         target = r.input('target', Str)
         r.require('file', 'read_text', on={'root': target})
         readme = r.op('file.read_text', root=target, path='README.md', id='readme')
@@ -131,7 +131,7 @@ class ParityTests(unittest.TestCase):
         self.assertCompiles(r)
 
     def test_file_walk_preserves_optional_arguments_and_compiles(self):
-        r = Ritual('walk', essence={'requests': 0})
+        r = Ritual('walk', mana={'requests': 0})
         root = r.input('root', Str)
         r.require('file', 'walk', on={'root': root})
         r.file.walk(root, id='whole')
@@ -149,14 +149,14 @@ class ParityTests(unittest.TestCase):
     def test_window_metadata_compiles(self):
         window = {'title': 'Observatory', 'by': 'nightjar', 'accent': '#B39CC5',
                   'layout': 'sidebar', 'masthead': ['◇  ◇', ' ╲╱']}
-        r = Ritual('observatory', window=window, essence={'requests': 0})
+        r = Ritual('observatory', window=window, mana={'requests': 0})
         r.returns({'label': r.data.trim(' signal ')})
         self.assertEqual(r.definition()['window'], window)
         self.assertNotIn('window', Ritual('unadorned').definition())
         self.assertCompiles(r)
 
     def test_a_model_step_routes_within_a_fixed_set(self):
-        r = Ritual('route', essence={'requests': 1, 'tool_calls': 1})
+        r = Ritual('route', mana={'requests': 1, 'tool_calls': 1})
         long = r.input('long', Bool)
         pick = r.data.select(long, 'ollama/big', 'ollama/small', id='pick')
         answer = r.model(prompt='Review', one_of=['ollama/small', 'ollama/big'], choose=pick, id='review')

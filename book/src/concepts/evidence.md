@@ -80,7 +80,7 @@ summonr ledger s-68df2d99         # just the event log
 It contains:
 
 - ritual name, version and content hash; the effective model;
-- the resolved inputs and essence;
+- the resolved inputs and mana;
 - for each model request: the **exact payload** sent to the backend; a context manifest (instructions, each binding with its hash and size, the task); the response; reported usage and whether it is exact or estimated; load, prompt, eval and total timing; and how structure was enforced;
 - every operation, refusal, check, hold, child summon, abstention, and release of a model;
 - the outcome, result or partial result, and error.

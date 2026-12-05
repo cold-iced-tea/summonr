@@ -29,7 +29,7 @@ The prototype has not been published to a package registry.
 ```python
 from summonr import Ritual, Str
 
-r = Ritual("length-check", essence={"requests": 0, "tool_calls": 2, "time": "5s"})
+r = Ritual("length-check", mana={"requests": 0, "tool_calls": 2, "time": "5s"})
 text = r.input("text", Str)
 length = r.data.count(text, id="length")
 r.fail_if(length > 1000, "text too long", id="limit")

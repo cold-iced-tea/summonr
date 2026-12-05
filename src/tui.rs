@@ -680,7 +680,7 @@ fn kv(key: &str, value: Vec<Span<'static>>) -> Line<'static> {
     Line::from(l)
 }
 
-fn essence_line(
+fn mana_line(
     label: &str,
     used: u64,
     max: Option<u64>,
@@ -840,26 +840,26 @@ fn detail(f: &mut Frame, app: &mut App, area: Rect) {
         parts[0],
     );
 
-    let e = &d["essence"];
+    let e = &d["mana"];
     let time_max = e["time"].as_str().and_then(|t| parse_duration(t).ok());
-    let essence = vec![
-        essence_line(
+    let mana = vec![
+        mana_line(
             "requests",
             d["requests"].as_u64().unwrap_or(0),
             e["requests"].as_u64(),
             thousands,
         ),
-        essence_line(
+        mana_line(
             "tokens",
             d["tokens"].as_u64().unwrap_or(0),
             e["tokens"].as_u64(),
             thousands,
         ),
-        essence_line("time", elapsed(d).max(0) as u64, time_max, |ms| {
+        mana_line("time", elapsed(d).max(0) as u64, time_max, |ms| {
             fmt_dur(ms as i64)
         }),
     ];
-    f.render_widget(Paragraph::new(essence).block(panel("ESSENCE")), parts[1]);
+    f.render_widget(Paragraph::new(mana).block(panel("MANA")), parts[1]);
 
     let started = d["started"].as_i64().unwrap_or(0);
     let labels = ["1 LEDGER", "2 RESULT", "3 AUTHORITY", "4 RECORD"];
@@ -1077,7 +1077,7 @@ mod tests {
     fn fixture() -> App {
         let record = json!({"id":"s-fixture", "ritual":"receipt-total", "version":1,
             "hash":"abc", "status":"ended", "outcome":"returned", "started":100,
-            "ended":200, "requests":0, "tokens":0, "essence":{"requests":0},
+            "ended":200, "requests":0, "tokens":0, "mana":{"requests":0},
             "inputs":{"text":"receipt"}, "result":{"total_minor":125},
             "petitions":[], "effects":[], "cleanup":null});
         App {

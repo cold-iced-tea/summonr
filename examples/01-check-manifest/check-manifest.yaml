@@ -5,7 +5,7 @@ inputs:
   text: {type: string}
 reagents:
   data: {select: [parse_json, project, count]}
-essence: {requests: 0, tool_calls: 3, time: 5s}
+mana: {requests: 0, tool_calls: 3, time: 5s}
 steps:
   - id: manifest
     operation: data.parse_json

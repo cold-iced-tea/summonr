@@ -2,7 +2,7 @@ use super::{Core, Finished, Meter, Outcome};
 use crate::attune::{self, ProbeErr, ProbeReq, PROBE_SUITE_VERSION};
 use crate::backend::{self, ChatReq};
 use crate::requests::{decode, Validate};
-use crate::ritual::Essence;
+use crate::ritual::Mana;
 use crate::rpc::RpcErr;
 use crate::util::{new_id, PricingConfig};
 use serde::Deserialize;
@@ -43,12 +43,12 @@ impl Core {
     ) -> Result<Value, RpcErr> {
         self.attune_model(
             model,
-            Essence {
+            Mana {
                 requests: Some(10),
                 tokens: Some(
                     4000u64.saturating_add(self.cfg.provider_output_cap(model).unwrap_or(0)),
                 ),
-                ..Essence::default()
+                ..Mana::default()
             },
             caller,
         )
@@ -71,7 +71,7 @@ impl Core {
     pub(super) fn attune_model(
         &self,
         model: &str,
-        essence: Essence,
+        mana: Mana,
         caller: Option<&str>,
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
@@ -79,7 +79,7 @@ impl Core {
         self.require_attune_provider(provider)?;
         let config = self.cfg.providers.get(provider);
         let pricing = self.cfg.price_for(model);
-        if essence.cost.is_some() && pricing.is_none() {
+        if mana.cost.is_some() && pricing.is_none() {
             return Err(RpcErr::invalid(format!(
                 "model `{model}` has no entry in config.yaml `pricing:` and this run has a cost limit"
             )));
@@ -111,7 +111,7 @@ impl Core {
             &hash,
             Some(model),
             &json!({}),
-            &essence,
+            &mana,
             None,
         );
         if let Some(caller) = caller {
@@ -139,7 +139,7 @@ impl Core {
             base_url: &base_url,
             provider_cap: declared_cap,
             pricing,
-            meter: Meter::new(&essence),
+            meter: Meter::new(&mana),
         };
         let report = attune::probe(declared.as_ref(), declared_cap, &mut |req| run.send(req));
         let engine = if report.unreachable || cancel.load(Ordering::SeqCst) {
@@ -160,7 +160,7 @@ impl Core {
                 8 => (Outcome::Failed, Some("provider is unreachable")),
                 10 => (
                     Outcome::Exhausted,
-                    Some("probe could not continue within essence"),
+                    Some("probe could not continue within mana"),
                 ),
                 _ => (Outcome::Returned, None),
             };
@@ -266,7 +266,7 @@ impl ProbeRun<'_> {
         if is_cap_probe {
             if remaining < probe.max_tokens {
                 return Err(
-                    self.refuse("insufficient token essence to probe the declared output cap")
+                    self.refuse("insufficient token mana to probe the declared output cap")
                 );
             }
             if cap.is_some_and(|cap| cap.tokens < probe.max_tokens) {
@@ -356,7 +356,7 @@ impl ProbeRun<'_> {
         }
         if response.token_confidence == "unknown" {
             return Err(
-                self.refuse("backend did not report token usage; cannot check probe essence")
+                self.refuse("backend did not report token usage; cannot check probe mana")
             );
         }
         if let Err(error) = self.meter.check_usage() {

@@ -470,11 +470,22 @@ pub fn format_yaml_error(e: &serde_yaml::Error) -> String {
     }
 }
 
+pub(crate) fn definition_error(error: &impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    if message.contains("unknown field `essence`") {
+        format!("{message}. Rename `essence:` to `mana:`.")
+    } else {
+        message
+    }
+}
+
 pub fn parse_file(text: &str) -> Result<Ritual, String> {
     use serde::de::DeserializeSeed;
     let de = serde_yaml::Deserializer::from_str(text);
     NoDupKeys.deserialize(de).map_err(|e| format_yaml_error(&e))?;
-    let mut def: Ritual = serde_yaml::from_str(text).map_err(|e| format_yaml_error(&e))?;
+    let mut def: Ritual = serde_yaml::from_str(text).map_err(|e| {
+        definition_error(&format_yaml_error(&e))
+    })?;
     normalize(&mut def)?;
     Ok(def)
 }
@@ -495,10 +506,11 @@ pub fn parse_definition(path: &Path, text: &str) -> Result<Ritual, String> {
             })?;
             serde_json::from_str(text).map_err(|e| {
                 format!(
-                    "{}: line {}, column {}: invalid JSON definition: {e}",
+                    "{}: line {}, column {}: invalid JSON definition: {}",
                     path.display(),
                     e.line(),
-                    e.column()
+                    e.column(),
+                    definition_error(&e)
                 )
             })?
         }
@@ -512,12 +524,45 @@ pub fn parse_definition(path: &Path, text: &str) -> Result<Ritual, String> {
 }
 
 pub fn canonical_json(def: &Ritual) -> String {
+    canonical_value(def, false).to_string()
+}
+
+pub(crate) fn canonical_value(def: &Ritual, legacy: bool) -> Value {
     // serde_json maps are ordered by key, so this form is stable.
-    serde_json::to_string(&serde_json::to_value(def).unwrap_or(Value::Null)).unwrap_or_default()
+    let mut value = serde_json::to_value(def).expect("Ritual is serializable");
+    if legacy {
+        let fields = value.as_object_mut().expect("Ritual is an object");
+        let mana = fields.remove("mana").expect("Ritual has a mana field");
+        fields.insert("essence".into(), mana);
+    }
+    value
 }
 
 pub fn content_hash(def: &Ritual) -> String {
     sha256_hex(canonical_json(def).as_bytes())
+}
+
+pub(crate) fn legacy_content_hash(def: &Ritual) -> String {
+    sha256_hex(canonical_value(def, true).to_string().as_bytes())
+}
+
+/// Decode persisted definitions and signed-pack definitions without changing their stored bytes.
+/// Authoring routes deserialize Ritual directly and reject the old spelling.
+pub(crate) fn decode_stored_value(mut value: Value) -> serde_json::Result<(Ritual, bool)> {
+    let mut legacy = false;
+    if let Some(fields) = value.as_object_mut() {
+        if !fields.contains_key("mana") {
+            if let Some(mana) = fields.remove("essence") {
+                fields.insert("mana".into(), mana);
+                legacy = true;
+            }
+        }
+    }
+    serde_json::from_value(value).map(|definition| (definition, legacy))
+}
+
+pub(crate) fn decode_stored(text: &str) -> serde_json::Result<Ritual> {
+    decode_stored_value(serde_json::from_str(text)?).map(|(definition, _)| definition)
 }
 
 /// What a resolver returns for a saved ritual: version, content hash, definition.

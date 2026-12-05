@@ -5,7 +5,7 @@ inputs:
   text: {type: string}
 reagents:
   data: {select: [parse_json, sum_integers]}
-essence: {requests: 0, tool_calls: 2, time: 5s}
+mana: {requests: 0, tool_calls: 2, time: 5s}
 steps:
   - id: receipt
     operation: data.parse_json

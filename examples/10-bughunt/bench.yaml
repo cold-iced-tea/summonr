@@ -17,7 +17,7 @@ requires:
   - {reagent: file, action: walk, on: {root: "${inputs.root}"}}
   - {reagent: file, action: read_text, on: {root: "${inputs.root}"}}
   - {reagent: file, action: read_json, on: {root: "${inputs.benchmark_root}"}}
-essence: {requests: 1500, time: 6h}
+mana: {requests: 1500, time: 6h}
 steps:
   - id: gold
     operation: file.read_json

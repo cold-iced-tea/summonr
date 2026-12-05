@@ -18,7 +18,7 @@ inputs:
   text: {type: string}
 reagents:
   data: {select: [parse_json, project, count]}
-essence: {requests: 0, tool_calls: 3, time: 5s}
+mana: {requests: 0, tool_calls: 3, time: 5s}
 steps:
   - id: manifest
     operation: data.parse_json
@@ -55,7 +55,7 @@ Read it top to bottom:
 
 - **`inputs`** declares exactly what the ritual takes. Anything else is refused.
 - **`reagents.data`** selects three pure operations. They cannot touch files, the network, the clock, or a model.
-- **`essence: {requests: 0}`** makes it *impossible* for this ritual to call a model, even by mistake.
+- **`mana: {requests: 0}`** makes it *impossible* for this ritual to call a model, even by mistake.
 - **Three steps** parse and validate, pick two fields, and count the dependencies. Each step refers to earlier ones with `${steps.ID.output}`.
 - **`output_schema`** is a contract on what the ritual returns.
 

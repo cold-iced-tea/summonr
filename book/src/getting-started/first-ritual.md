@@ -58,7 +58,7 @@ Inscription prints the **effect plan**: every step that reads, writes, or asks a
 $ summonr rehearse inbox-triage given count=6
 * REHEARSAL · inbox-triage version 1
   inputs     {"apply":false,"count":6,"hold":true}
-  essence    {"requests":60,"time":"30m","tokens":400000}
+  mana    {"requests":60,"time":"30m","tokens":400000}
 * EFFECTS
   ...
 * AUTHORITY

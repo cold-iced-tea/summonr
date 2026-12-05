@@ -13,7 +13,7 @@ Summonr has several entry points. Choose a concrete task first, then learn the m
 
 ## A working mental model
 
-A **ritual** describes a procedure. A **summon** is a bounded model session or an execution of a ritual. A **reagent** supplies operations that the procedure can explicitly call. A **grant** authorizes a scoped external capability. **Essence** limits resources. An **elegy** records the execution.
+A **ritual** describes a procedure. A **summon** is a bounded model session or an execution of a ritual. A **reagent** supplies operations that the procedure can explicitly call. A **grant** authorizes a scoped external capability. **Mana** limits resources. An **elegy** records the execution.
 
 A binding supplies material to model steps. It does not grant permission to modify that material. Declaring a tool does not grant access to its resources. A successful return does not prove the answer is semantically correct.
 

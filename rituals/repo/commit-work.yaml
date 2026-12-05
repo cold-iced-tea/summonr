@@ -11,7 +11,7 @@ requires:
   - {reagent: git, action: worktree_for}
   - {reagent: git, action: commit}
   - {reagent: git, action: status}
-essence: {requests: 0, tool_calls: 20, time: 2m}
+mana: {requests: 0, tool_calls: 20, time: 2m}
 steps:
   - id: tree
     operation: git.worktree_for

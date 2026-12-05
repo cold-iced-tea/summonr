@@ -41,7 +41,7 @@ requires:
   - {reagent: git, action: remove_worktree}
   - {reagent: git, action: delete_branch}
   - {reagent: trial, action: run}
-essence: {requests: 200, time: 4h, cleanup_time: 1m}
+mana: {requests: 200, time: 4h, cleanup_time: 1m}
 defs:
   context_req:
     type: object

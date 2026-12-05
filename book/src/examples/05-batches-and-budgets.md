@@ -16,7 +16,7 @@ inputs:
   text: {type: string}
 model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence: {requests: 1, tokens: 4000, time: 1m}
+mana: {requests: 1, tokens: 4000, time: 1m}
 steps:
   - id: label
     model:
@@ -47,7 +47,7 @@ ritual: label-reviews
 description: Label a list of reviews, within a fixed budget of model requests.
 inputs:
   reviews: {type: list}
-essence: {requests: 10, tokens: 40000, items: 50, time: 5m}
+mana: {requests: 10, tokens: 40000, items: 50, time: 5m}
 steps:
   - id: labels
     each: review in inputs.reviews
@@ -63,7 +63,7 @@ return:
 - **`each: review in inputs.reviews`** runs the body once per element, in order.
 - **`ritual: label-review`** calls the saved single-review ritual. Each call is its own linked run, in a fresh context. One review's text never leaks into the next.
 - **`on_failure: continue`** records a failed item and moves on, rather than stopping the batch.
-- **`essence`** on the parent bounds the *whole* batch, children included: at most 10 model requests and 50 items.
+- **`mana`** on the parent bounds the *whole* batch, children included: at most 10 model requests and 50 items.
 
 A ritual that calls another must call a *saved* one, so inscribe the child first:
 
@@ -92,14 +92,14 @@ $ summonr run examples/05-label-reviews/label-reviews.yaml \
 
 ## When the budget runs out
 
-Change the parent's essence to `requests: 3` and run it again:
+Change the parent's mana to `requests: 3` and run it again:
 
 ```console
 * labels: 4 items
   0            returned   {"sentiment":"positive"}
   1            returned   {"sentiment":"negative"}
   2            returned   {"sentiment":"mixed"}
-  3            exhausted  essence exhausted: in label-review (s-…): request limit of 3 reached
+  3            exhausted  mana exhausted: in label-review (s-…): request limit of 3 reached
   counts     1 interrupted · 3 processed · 2 remaining · 3 returned · 5 selected
 * ELEGY SPENT (exhausted) · 00:01 · 3 requests · 321 tokens
 ```

@@ -48,7 +48,7 @@ ritual: classify
 model: ollama/qwen3:4b
 inputs:
   text: {type: string}
-essence: {requests: 1, tokens: 2000, time: 10s}
+mana: {requests: 1, tokens: 2000, time: 10s}
 output_schema:
   type: object
   required: [intent]

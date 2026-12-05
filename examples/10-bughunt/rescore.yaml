@@ -10,7 +10,7 @@ inputs:
   gold: {type: string, default: gold.json}
 requires:
   - {reagent: file, action: read_json, on: {root: "${inputs.benchmark_root}"}}
-essence: {requests: 0, time: 1h}
+mana: {requests: 0, time: 1h}
 steps:
   - id: saved
     operation: file.read_json

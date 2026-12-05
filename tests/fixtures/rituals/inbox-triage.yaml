@@ -11,7 +11,7 @@ requires:
   - {reagent: mail, action: read, on: {folder: Inbox}}
   - {reagent: mail, action: move, on: {folder: Inbox}, into: {folder: [Receipts, Newsletters, Action]}}
   - {reagent: mail, action: locate}
-essence: {requests: 60, tokens: 400000, time: 30m}
+mana: {requests: 60, tokens: 400000, time: 30m}
 steps:
   - id: select
     operation: mail.search

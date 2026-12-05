@@ -14,9 +14,9 @@ impl Core {
             ritual::validate(&def, &self.resolver(), &reagent::tool, self.cfg.max_depth())
                 .map_err(|e| RpcErr::invalid(e.join("; ")))?;
         job_effects(&effects)?;
-        if def.essence.requests.is_none()
-            || def.essence.time.is_none()
-            || (def.essence.requests != Some(0) && def.essence.tokens.is_none())
+        if def.mana.requests.is_none()
+            || def.mana.time.is_none()
+            || (def.mana.requests != Some(0) && def.mana.tokens.is_none())
         {
             return Err(RpcErr::invalid(
                 "job ritual needs explicit requests and time limits, plus tokens when requests > 0",

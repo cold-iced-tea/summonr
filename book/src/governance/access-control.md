@@ -53,7 +53,7 @@ Before **any** reagent call executes—and before `target_digest`, petition `pro
 
 The same guard also runs in `Run::step_images()` (`src/exec.rs`) before `sight.read_image` reads any image file from disk.
 
-With RBAC, ritual model steps and live session bids require reagent `write` permission on both `model.call` and the selected model, for example `model.ollama/qwen3`. A bid denied by either check does not spend request essence.
+With RBAC, ritual model steps and live session bids require reagent `write` permission on both `model.call` and the selected model, for example `model.ollama/qwen3`. A bid denied by either check does not spend request mana.
 
 ## 4. Production Hardening & Separation of Duties
 
