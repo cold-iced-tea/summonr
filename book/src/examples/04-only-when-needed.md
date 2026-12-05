@@ -18,7 +18,7 @@ model: ollama/qwen3:4b
 settings: {temperature: 0}
 reagents:
   data: {select: [parse_json]}
-essence: {requests: 1, tokens: 8000, tool_calls: 1, time: 2m}
+mana: {requests: 1, tokens: 8000, tool_calls: 1, time: 2m}
 steps:
   - id: submission
     operation: data.parse_json

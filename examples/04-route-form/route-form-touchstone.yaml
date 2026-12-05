@@ -9,7 +9,7 @@ inputs:
   form: {type: string}
 reagents:
   data: {select: [parse_json]}
-essence: {requests: 0, tool_calls: 1, time: 5s}
+mana: {requests: 0, tool_calls: 1, time: 5s}
 steps:
   - id: submission
     operation: data.parse_json

@@ -51,13 +51,13 @@ how much they cost the build.
    which outputs are referenced later, so `each` could drop unreferenced
    outputs by default. And the cap itself (1 MiB per data argument or
    result, 10,000 list items, hardcoded in `src/stdlib.rs`) is the one
-   bound a ritual cannot declare; it could be an essence field (`bytes:`)
+   bound a ritual cannot declare; it could be an mana field (`bytes:`)
    with today's value as the default, and checked at compile time where
    the size is knowable.
 8. **Not a limit, a documentation bug:** `ritual-format.md` says
    "`parallel` greater than 1 is rejected", but `each` accepts
    `parallel: 1..32` and the executor runs items concurrently (with atomic
-   essence reservations, see `concepts/essence.md`). Bughunt was written
+   mana reservations, see `concepts/mana.md`). Bughunt was written
    sequentially because of the doc; parallel chunks would only help if
    Ollama serves requests in parallel (`OLLAMA_NUM_PARALLEL`).
 
@@ -122,7 +122,7 @@ how much they cost the build.
     keeps the set of model sites static.
 16. **Codex is not a model backend.** It can only be a `cmd` command
     (`bughunt-codex`, read-only sandbox), so its answer is unvalidated
-    stdout: no schema, no fingerprint, no token essence.
+    stdout: no schema, no fingerprint, no token mana.
     *Proposal:* a command-backed model backend, or an output schema on
     `cmd.read`.
 

@@ -10,7 +10,7 @@ requires:
   - {reagent: git, action: worktree_for}
   - {reagent: git, action: delete_branch}
   - {reagent: git, action: branch_exists}
-essence: {requests: 0, tool_calls: 400, items: 200, time: 10m}
+mana: {requests: 0, tool_calls: 400, items: 200, time: 10m}
 steps:
   - id: plan
     operation: git.cleanup_plan

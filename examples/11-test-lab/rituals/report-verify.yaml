@@ -2,7 +2,7 @@ ritual: report-verify
 description: Check the drafted comparison against both revisions, separating assertion failures from broken setups.
 inputs: {draft: object}
 requires: [{reagent: cmd, action: write}]
-essence: {requests: 0, time: 5m}
+mana: {requests: 0, time: 5m}
 steps:
   - id: verify
     operation: cmd.write

@@ -95,7 +95,7 @@ def check_org_scenario():
                 rf = home / f'{rname}.yaml'
                 rf.write_text(json.dumps({
                     'ritual': rname,
-                    'essence': {'requests': 0, 'time': '1m'},
+                    'mana': {'requests': 0, 'time': '1m'},
                     'steps': [{
                         'id': 's',
                         'operation': 'data.merge',

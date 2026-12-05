@@ -55,7 +55,7 @@ cases:
 
 The name comes from the assayer's touchstone, the stone that gold was tested against.
 
-- A touchstone must declare `essence: {requests: 0}`, use only pure `data` operations (children included), and take exactly the inputs of the ritual it judges, with the same types. Anything else is refused before a case runs.
+- A touchstone must declare `mana: {requests: 0}`, use only pure `data` operations (children included), and take exactly the inputs of the ritual it judges, with the same types. Anything else is refused before a case runs.
 - It is pinned by content hash when the set is loaded. The account shows its name, version and hash, and a baseline stores them. If the touchstone has changed since the baseline, the comparison is **inconclusive**: different expectations are a different measurement.
 - Its returned object is the case's `expect`. A set with a touchstone may not also carry hand-written `expect` values.
 - If the touchstone cannot answer a case (its own validation fails, or it does not return), that case is counted under `touchstone_errors`, not as wrong, and a drift check is **inconclusive**. A baseline cannot be recorded while any case has a touchstone error. A touchstone's failure is never evidence against the ritual under test.

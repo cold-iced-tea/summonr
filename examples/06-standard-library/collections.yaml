@@ -3,7 +3,7 @@ ritual: collection-basics
 description: Multiply, filter, and reduce with pure computation and zero inference.
 reagents:
   data: {select: [map, filter, fold, arithmetic]}
-essence: {requests: 0, tool_calls: 10, items: 10, time: 5s}
+mana: {requests: 0, tool_calls: 10, items: 10, time: 5s}
 steps:
   - id: doubled
     operation: data.map

@@ -8,7 +8,7 @@ Summonr borrows the names of an older craft, yet each word designates one exact 
 | **pure operation** | A side-effect-free function over explicit data (`data.*`), blind to files, clocks, sockets, and models. |
 | **probabilistic method** | A model's judgment or proposal: testimony to be parsed and weighed, never trusted on its own authority. |
 | **validate** (`compile`) | Check a definition offline—syntax, types, scopes, and depth—and return its compiled contract. |
-| **ritual** | A versioned procedure: inputs, steps, essence, requirements, and return shape, written in YAML or strict JSON. |
+| **ritual** | A versioned procedure: inputs, steps, mana, requirements, and return shape, written in YAML or strict JSON. |
 | **inscribe** (`save`) | Embed bound documents, pin child versions, validate, and seal a ritual into the grimoire under a content hash. |
 | **grimoire** (`rituals`) | The store of inscribed rituals. |
 | **summon** | One bounded run (or child call), named by an id such as `s-05ce3b2c`. |
@@ -19,7 +19,7 @@ Summonr borrows the names of an older craft, yet each word designates one exact 
 | **satchel** (`tools`) | The inventory of reagents and their tools. |
 | **grant** (`allow`) | Standing permission, given by the owner to one ritual, for one tool within an explicit scope. |
 | **revoke** (`disallow`) | Withdraw a grant. |
-| **essence** | Hard resource ceilings for a summon: `requests`, `tokens`, `time`, `tool_calls`, and `items`. |
+| **mana** | Hard resource ceilings for a summon: `requests`, `tokens`, `time`, `tool_calls`, and `items`. |
 | **binding** | A document embedded and hashed at inscription, supplied verbatim to the model steps that name it. |
 | **abstain** | A model step declining to decide—a first-class outcome that blocks downstream writes in its scope. |
 | **petition** (`approval`) | A proposed write held for the owner's hand rather than executed at once. |
@@ -53,7 +53,7 @@ Beside each ended summon, the CLI and observer set a single archaic rubric. Scri
 | *(running)* | LABOURS | Still in execution. |
 | `returned` | AT REST | Completed and returned its value. |
 | `abstained` | KEPT SILENCE | Completed, but a model step declined to judge. |
-| `exhausted` | SPENT | Reached an essence ceiling. |
+| `exhausted` | SPENT | Reached a mana ceiling. |
 | `cancelled` | BANISHED | Stopped by `banish` / `stop`. |
 | `invalid` | SPOKE AMISS | A model's reply failed to parse or violated its schema. |
 | `failed` | FELL | A step, assertion, or authorization check failed. |

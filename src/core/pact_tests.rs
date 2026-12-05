@@ -259,7 +259,7 @@ requires:
   - {reagent: mail, action: search, on: {folder: Inbox}}
   - {reagent: mail, action: move, on: {folder: Inbox}, into: {folder: [Receipts]}}
   - {reagent: mail, action: locate}
-essence: {requests: 0, tool_calls: 20, time: 30s}
+mana: {requests: 0, tool_calls: 20, time: 30s}
 steps:
   - id: over
     operation: data.compare
@@ -292,7 +292,7 @@ inputs:
   delivery: {type: object}
 reagents:
   data: {select: [compare]}
-essence: {requests: 0, tool_calls: 2, time: 5s}
+mana: {requests: 0, tool_calls: 2, time: 5s}
 steps:
   - id: small
     operation: data.compare
@@ -610,15 +610,15 @@ fn unknown_input_refused() {
 
 #[test]
 fn per_call_limit_is_minimum() {
-    // Ritual essence 20 tool calls, the pact's per-call 6, the callee's local 3.
+    // Ritual mana 20 tool calls, the pact's per-call 6, the callee's local 3.
     let (a, b) = agreed_with("", &[("per_call: {tool_calls: 20", "per_call: {tool_calls: 6")]);
     assert!(b.call("pact_limit", json!({"pact": "order-parts", "limits": {"tool_calls": 9}})).is_err(), "looser than the pact");
     b.call("pact_limit", json!({"pact": "order-parts", "limits": {"tool_calls": 3}})).unwrap();
     a.call("pact_call", json!({"pact": "order-parts", "args": {"amount": 1}})).unwrap();
     let done = callee_run(&b, 1);
-    let essence: String = b.core.db.lock().unwrap().query_row("SELECT essence FROM summons WHERE id=?1", params![done["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
-    let essence: Value = serde_json::from_str(&essence).unwrap();
-    assert_eq!(essence["tool_calls"], 3, "{essence}");
+    let mana: String = b.core.db.lock().unwrap().query_row("SELECT essence FROM summons WHERE id=?1", params![done["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+    let mana: Value = serde_json::from_str(&mana).unwrap();
+    assert_eq!(mana["tool_calls"], 3, "{mana}");
     stop(&[&a, &b]);
 }
 

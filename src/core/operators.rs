@@ -566,7 +566,7 @@ mod tests {
         let rf = dir.join("r.yaml");
         std::fs::write(
             &rf,
-            "ritual: r1\nessence: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
+            "ritual: r1\nmana: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
         )
         .unwrap();
         signed_call(&core, &author_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap();
@@ -622,7 +622,7 @@ mod tests {
         let rf = dir.join("r.yaml");
         std::fs::write(
             &rf,
-            "ritual: r2\nessence: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {}, right: {ok: true}}\nreturn:\n  ok: true\n",
+            "ritual: r2\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {}, right: {ok: true}}\nreturn:\n  ok: true\n",
         )
         .unwrap();
 

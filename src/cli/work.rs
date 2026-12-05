@@ -627,7 +627,7 @@ requires:
   - reagent: file
     action: read_text
     on: {{root: "${{inputs.root}}"}}
-essence: {{requests: 1, time: 90s}}
+mana: {{requests: 1, time: 90s}}
 steps:
   - id: read
     operation: file.read_text
@@ -678,7 +678,7 @@ steps:
         let tasks = ["First", "Second", "Third"];
         inscribe("demo-loop", &format!(r#"ritual: demo-loop
 model: {model_yaml}
-essence: {{requests: {request_limit}, time: 90s}}
+mana: {{requests: {request_limit}, time: 90s}}
 steps:
   - id: batch
     each: 'task in {tasks_json}'

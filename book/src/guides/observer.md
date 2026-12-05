@@ -7,7 +7,7 @@ With no arguments, `summonr` opens the [command workbench](workbench.md), which 
 Run `summonr scry` (or `summonr watch`) to open the observer, a terminal UI showing:
 
 - every active summon and recently ended summon, with its sigil and state;
-- **essence gauges**: requests, tokens and time used against each limit;
+- **mana gauges**: requests, tokens and time used against each limit;
 - batch progress (`done/total`);
 - a live ledger of the selected summon.
 

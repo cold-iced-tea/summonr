@@ -4,7 +4,7 @@ A live summon gives you a session in which to try a prompt, read the reply, and 
 
 ## 1. Open a bounded session
 
-Choose a name, a model, and an essence budget. Start Ollama and run `ollama pull qwen3:4b` before opening the session.
+Choose a name, a model, and a mana budget. Start Ollama and run `ollama pull qwen3:4b` before opening the session.
 
 ```bash
 SUMMONR_HOME=$(mktemp -d)
@@ -48,7 +48,7 @@ During interactive turns, every bound snapshot is included in the system prompt 
 
 ## 4. Tune settings or budget mid-session
 
-Use `imbue` to adjust model parameters, swap the model, or lower existing essence ceilings. You can also add a ceiling to an uncapped resource.
+Use `imbue` to adjust model parameters, swap the model, or lower existing mana ceilings. You can also add a ceiling to an uncapped resource.
 
 ```bash
 summonr imbue SESSION_ID --set temperature=0 --arg requests=8
@@ -56,7 +56,7 @@ summonr imbue SESSION_ID --set temperature=0 --arg requests=8
 
 ## 5. Ask bounded turns (`bid` / `ask`)
 
-Send prompts against the session's `soul`, bound snapshots, prior turn history, and remaining essence. You can also enforce a JSON Schema on a turn's reply (`--schema`):
+Send prompts against the session's `soul`, bound snapshots, prior turn history, and remaining mana. You can also enforce a JSON Schema on a turn's reply (`--schema`):
 
 ```bash
 summonr bid SESSION_ID "Summarize the main operational theme from the bound notes."
@@ -88,7 +88,7 @@ summonr inscribe interview-summarizer session SESSION_ID
 summonr grimoire read interview-summarizer
 ```
 
-Each retained bid becomes a model step with its prompt and optional schema. The session supplies the current model, settings, essence budget, and system instructions. The first step receives the bound snapshots. With several steps, each makes its own call in an isolated context. Earlier replies stay in the session history.
+Each retained bid becomes a model step with its prompt and optional schema. The session supplies the current model, settings, mana budget, and system instructions. The first step receives the bound snapshots. With several steps, each makes its own call in an isolated context. Earlier replies stay in the session history.
 
 Now close the session and call the saved ritual by name. The run has a fresh budget and returns the final step’s output.
 

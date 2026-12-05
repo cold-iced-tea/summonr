@@ -762,7 +762,7 @@ fn familiar_ritual_outside_charter_refused() {
         h.inscribe_def(
             json!({
                 "ritual": name,
-                "essence": {"requests": 0, "time": "1m"},
+                "mana": {"requests": 0, "time": "1m"},
                 "steps": [{"id": "s", "operation": "data.merge", "arguments": {"left": {}, "right": {"ok": true}}}],
                 "return": {"ok": true}
             }),
@@ -967,7 +967,7 @@ fn narrowed_parent_stops_running_familiar() {
 
     let def: Ritual = serde_json::from_value(json!({
         "ritual": "two-step-mail",
-        "essence": {"requests": 0, "time": "1m"},
+        "mana": {"requests": 0, "time": "1m"},
         "requires": [
             {"reagent": "mail", "action": "search", "on": {"folder": "Inbox"}},
             {"reagent": "mail", "action": "locate"}
@@ -1087,7 +1087,7 @@ fn narrowed_parent_stops_running_familiar() {
         &ritual::content_hash(&def),
         None,
         &json!({}),
-        &def.essence,
+        &def.mana,
         None,
     );
     let mut run = Run {
@@ -1100,7 +1100,7 @@ fn narrowed_parent_stops_running_familiar() {
         inputs: json!({}),
         model_override: None,
         settings_override: BTreeMap::new(),
-        meters: vec![Arc::new(Meter::new(&Essence {
+        meters: vec![Arc::new(Meter::new(&Mana {
             requests: Some(0),
             tool_calls: None,
             items: None,
@@ -1251,7 +1251,7 @@ fn expired_parent_charter_refuses_child() {
     h.inscribe_def(
         json!({
             "ritual": "repo-status",
-            "essence": {"requests": 0, "time": "1m"},
+            "mana": {"requests": 0, "time": "1m"},
             "steps": [{"id": "s", "operation": "data.merge", "arguments": {"left": {}, "right": {"ok": true}}}],
             "return": {"ok": true}
         }),
@@ -1662,7 +1662,7 @@ fn active_org_sessions_require_ownership_and_charter_model_authority() {
     admit_root_summoner(&h, &root, "reader", &reader, reader_scope(&["call"]), 1);
     h.call("org_activate", json!({})).unwrap();
     let session = signed_call(&h.core, &reader, "session_open", json!({
-        "model":"mock/keyword","essence":{"requests":1},
+        "model":"mock/keyword","mana":{"requests":1},
     })).unwrap();
     let sid = &session["session"];
     assert_eq!(session["owner"], "operator:reader");

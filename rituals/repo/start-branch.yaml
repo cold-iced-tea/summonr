@@ -8,7 +8,7 @@ reagents:
 requires:
   - {reagent: git, action: worktree_add}
   - {reagent: git, action: branch_exists}
-essence: {requests: 0, tool_calls: 20, time: 2m}
+mana: {requests: 0, tool_calls: 20, time: 2m}
 steps:
   - id: add
     operation: git.worktree_add

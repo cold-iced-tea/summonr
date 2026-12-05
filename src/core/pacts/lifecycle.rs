@@ -102,7 +102,7 @@ impl Core {
         let (version, def) = row.ok_or_else(|| {
             RpcErr::invalid(format!("no ritual `{}` with hash {} in this grimoire; the pact must pin a version saved here", t.ritual.name, t.ritual.hash))
         })?;
-        let def: crate::ritual::Ritual = serde_json::from_str(&def).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        let def = ritual::decode_stored(&def).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
         let mut problems = Vec::new();
         for (name, decl) in &def.inputs {
             let given = t.fixed.contains_key(name) || t.inputs.contains(name);
@@ -145,7 +145,7 @@ impl Core {
             .collect();
         Ok(json!({
             "ritual": t.ritual.name, "version": version, "hash": t.ritual.hash, "description": def.description,
-            "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "output_schema": def.output_schema, "essence": def.essence,
+            "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "output_schema": def.output_schema, "mana": def.mana,
             "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism": e.determinism, "notes": e.notes})).collect::<Vec<_>>(),
             "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| json!({"step": e.step, "model": e.what})).collect::<Vec<_>>(),
             "authority": if missing.is_empty() { json!("granted") } else { json!({"missing": missing}) },

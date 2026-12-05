@@ -15,12 +15,50 @@ pub const PACK_FORMAT_V1: u32 = 1;
 
 /// One pinned ritual bundled in a pack (either the root or a transitive child).
 #[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "PackRitualWire", into = "PackRitualWire")]
 pub struct PackRitual {
     pub name: String,
     pub version: u32,
     pub hash: String,
     pub definition: Ritual,
+    // The field spelling is part of the signed manifest and the ritual hash.
+    legacy_definition: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PackRitualWire {
+    name: String,
+    version: u32,
+    hash: String,
+    definition: Value,
+}
+
+impl PackRitual {
+    pub(crate) fn new(name: String, version: u32, hash: String, definition: Ritual) -> Self {
+        let legacy_definition = hash == ritual::legacy_content_hash(&definition);
+        Self { name, version, hash, definition, legacy_definition }
+    }
+}
+
+impl TryFrom<PackRitualWire> for PackRitual {
+    type Error = serde_json::Error;
+
+    fn try_from(wire: PackRitualWire) -> Result<Self, Self::Error> {
+        let (definition, legacy_definition) = ritual::decode_stored_value(wire.definition)?;
+        Ok(Self { name: wire.name, version: wire.version, hash: wire.hash, definition, legacy_definition })
+    }
+}
+
+impl From<PackRitual> for PackRitualWire {
+    fn from(ritual: PackRitual) -> Self {
+        Self {
+            name: ritual.name,
+            version: ritual.version,
+            hash: ritual.hash,
+            definition: ritual::canonical_value(&ritual.definition, ritual.legacy_definition),
+        }
+    }
 }
 
 /// Author-claimed assay / touchstone evidence bundled with a pack.
@@ -168,7 +206,11 @@ pub fn verify_pack(pack: &SignedPack, trusted_key: &PublicKey) -> Result<(), Str
                 pr.name, pr.definition.ritual
             ));
         }
-        let computed = ritual::content_hash(&pr.definition);
+        let computed = if pr.legacy_definition {
+            ritual::legacy_content_hash(&pr.definition)
+        } else {
+            ritual::content_hash(&pr.definition)
+        };
         if pr.hash != computed {
             return Err(format!(
                 "{label} `{}` hash mismatch: declared {}, computed {}",
@@ -230,13 +272,39 @@ mod tests {
     use crate::keys;
     use crate::ritual;
 
+    #[test]
+    fn a_legacy_signed_definition_round_trips_with_its_original_hash() {
+        let key = keys::generate();
+        let def = sample_ritual("legacy", None);
+        let hash = ritual::legacy_content_hash(&def);
+        let pack = sign_pack(&key, PackManifest {
+            format: PACK_FORMAT_V1,
+            name: "legacy".into(),
+            version: 1,
+            description: String::new(),
+            author_key: key.public().text(),
+            created: 0,
+            root: PackRitual::new("legacy".into(), 1, hash, def),
+            children: Vec::new(),
+            evidence: Vec::new(),
+            retracted: None,
+        });
+        let wire = serde_json::to_value(&pack).unwrap();
+        let definition = &wire["manifest"]["root"]["definition"];
+        assert_eq!(definition["essence"]["requests"], 0);
+        assert!(definition.get("mana").is_none());
+        let read: SignedPack = serde_json::from_value(wire.clone()).unwrap();
+        verify_pack(&read, &key.public()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), wire);
+    }
+
     fn sample_ritual(name: &str, child: Option<(&str, u32, &str)>) -> Ritual {
         let yaml = match child {
             None => format!(
-                "ritual: {name}\ninputs:\n  x: {{type: string}}\nessence: {{requests: 0, time: 1m}}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {{text: \"${{inputs.x}}\"}}\nreturn:\n  out: \"${{steps.s1.output}}\"\n"
+                "ritual: {name}\ninputs:\n  x: {{type: string}}\nmana: {{requests: 0, time: 1m}}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {{text: \"${{inputs.x}}\"}}\nreturn:\n  out: \"${{steps.s1.output}}\"\n"
             ),
             Some((cname, cver, chash)) => format!(
-                "ritual: {name}\ninputs:\n  x: {{type: string}}\nessence: {{requests: 0, time: 1m}}\nsteps:\n  - id: c1\n    ritual: {cname}\n    version: {cver}\n    hash: {chash}\n    arguments: {{x: \"${{inputs.x}}\"}}\nreturn:\n  out: \"${{steps.c1.output.out}}\"\n"
+                "ritual: {name}\ninputs:\n  x: {{type: string}}\nmana: {{requests: 0, time: 1m}}\nsteps:\n  - id: c1\n    ritual: {cname}\n    version: {cver}\n    hash: {chash}\n    arguments: {{x: \"${{inputs.x}}\"}}\nreturn:\n  out: \"${{steps.c1.output.out}}\"\n"
             ),
         };
         ritual::parse_file(&yaml).unwrap()
@@ -258,12 +326,14 @@ mod tests {
             author_key: String::new(),
             created: 1_700_000_000_000,
             root: PackRitual {
+                legacy_definition: false,
                 name: "parent".into(),
                 version: 1,
                 hash: root_hash,
                 definition: root_def,
             },
             children: vec![PackRitual {
+                legacy_definition: false,
                 name: "helper".into(),
                 version: 1,
                 hash: child_hash,
@@ -301,6 +371,7 @@ mod tests {
                 author_key: String::new(),
                 created: 1,
                 root: PackRitual {
+                    legacy_definition: false,
                     name: "leaf".into(),
                     version: 1,
                     hash,
@@ -335,6 +406,7 @@ mod tests {
                 author_key: String::new(),
                 created: 1,
                 root: PackRitual {
+                    legacy_definition: false,
                     name: "parent".into(),
                     version: 1,
                     hash: root_hash,

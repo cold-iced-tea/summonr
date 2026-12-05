@@ -2,7 +2,7 @@ ritual: court-hearing
 description: Use the probe to select the next condition and return the full receipt.
 inputs: {probe: object}
 requires: [{reagent: cmd, action: write}]
-essence: {requests: 0, time: 15m}
+mana: {requests: 0, time: 15m}
 steps:
   - id: compare
     operation: cmd.write

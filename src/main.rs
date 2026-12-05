@@ -1012,7 +1012,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 );
                 row("model", d["model"].as_str().unwrap_or("none of its own"));
                 row("inputs", &d["inputs"].to_string());
-                row("essence", &d["essence"].to_string());
+                row("mana", &d["mana"].to_string());
                 if let Some(p) = d["parent"].as_str() {
                     row("lineage", &format!("called by {p}"));
                 }

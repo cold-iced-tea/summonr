@@ -41,7 +41,7 @@ def build():
     definitions['binding'] = obj({k: nullable(string) for k in ['document', 'content', 'hash']})
     definitions['reagent'] = obj({'select': arr(string), 'version': nullable(u32)})
     definitions['requirement'] = obj({'reagent': string, 'action': string, 'on': mapping(string), 'into': mapping({})}, ['reagent', 'action'])
-    definitions['essence'] = obj({**{k: nullable(u64) for k in ['requests', 'tokens', 'tool_calls', 'items']}, 'time': nullable(string), 'cost': nullable(string)})
+    definitions['mana'] = obj({**{k: nullable(u64) for k in ['requests', 'tokens', 'tool_calls', 'items']}, 'time': nullable(string), 'cost': nullable(string)})
     definitions['drift'] = obj({'on_mismatch': nullable({'enum': ['note', 'warn', 'refuse']})})
     non_null_type = {'enum': ['object', 'array', 'string', 'boolean', 'integer', 'number']}
     single_type = {'enum': ['object', 'array', 'string', 'boolean', 'integer', 'number', 'null']}
@@ -104,7 +104,7 @@ def build():
             'ritual':dict(type='string',pattern='^[A-Za-z0-9_-]+$'),
             'description':string, 'window':nullable(ref('window')), 'inputs':mapping(ref('input')), 'bindings':mapping(ref('binding')),
             'model':nullable(string), 'settings':mapping({}), 'reagents':mapping(ref('reagent')),
-            'requires':arr(ref('requirement')), 'essence':ref('essence'), 'drift':ref('drift'),
+            'requires':arr(ref('requirement')), 'mana':ref('mana'), 'drift':ref('drift'),
             'output_schema':nullable(ref('valueSchema')), 'steps':arr(ref('step')), 'return':mapping({})}, ['ritual','steps']),
         '$defs':definitions}
 

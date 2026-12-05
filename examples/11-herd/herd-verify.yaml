@@ -27,7 +27,7 @@ requires:
   - {reagent: git, action: status, on: {repo: "${inputs.repo}"}}
   - {reagent: cmd, action: list}
   - {reagent: cmd, action: read, on: {command: "${inputs.check}"}}
-essence: {requests: 0, tool_calls: 64, items: 1024, time: 5m}
+mana: {requests: 0, tool_calls: 64, items: 1024, time: 5m}
 steps:
   - id: status
     operation: git.status

@@ -209,6 +209,46 @@ pub(super) fn reseal_all_core(core: &Core, change_first: impl Fn(&mut Value)) {
 }
 
 #[test]
+fn old_records_and_epitaphs_keep_their_data_and_verify_with_new_receipts() {
+    let h = Home::new("");
+    let (name, version) = ("total-receipt", 1);
+    let source = std::fs::read_to_string(repo("tests/fixtures/rituals/total-receipt.yaml")).unwrap();
+    let def = ritual::parse_file(&source).unwrap();
+    let raw_definition = ritual::canonical_value(&def, true).to_string();
+    let hash = sha256_hex(raw_definition.as_bytes());
+    h.core.db.lock().unwrap().execute(
+        "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, 0)",
+        params![name, version, hash, raw_definition],
+    ).unwrap();
+
+    let old = receipt(&h, r#"{"amounts_minor":[1,2]}"#);
+    h.core.db.lock().unwrap().execute(
+        "UPDATE epitaph_salts SET part='essence' WHERE run=?1 AND part='mana'",
+        [&old],
+    ).unwrap();
+    reseal_all(&h, |body| {
+        let fields = body["fingerprints"].as_object_mut().unwrap();
+        let fingerprint = fields.remove("mana").unwrap();
+        fields.insert("essence".into(), fingerprint);
+    });
+    let signed_old = epitaphs(&h.core).remove(0);
+    let new = receipt(&h, r#"{"amounts_minor":[3]}"#);
+
+    let old_record = h.call("get", json!({"summon":old})).unwrap();
+    assert_eq!(old_record["hash"], hash);
+    assert_eq!(old_record["mana"]["requests"], 0);
+    let check = h.call("chain_verify", json!({})).unwrap();
+    assert_eq!(check["ok"], true, "{check}");
+    assert_eq!(check["checked"], 2, "{check}");
+    for (run, part) in [(&old, "essence"), (&new, "mana")] {
+        let result = h.call("epitaph_reveal", json!({"run":run,"part":part})).unwrap();
+        let body: Value = serde_json::from_str(result["epitaph"]["body"].as_str().unwrap()).unwrap();
+        crate::epitaph::verify_reveal(&body, &result["reveal"]).unwrap();
+    }
+    assert_eq!(epitaphs(&h.core).remove(0), signed_old);
+}
+
+#[test]
 fn mark_survives_appends_and_fails_after_rewrite() {
     let (h, _) = four_runs();
     let head = h.call("chain_head", json!({})).unwrap();
@@ -228,7 +268,7 @@ fn mark_survives_appends_and_fails_after_rewrite() {
 #[test]
 fn reveal_verifies_and_changed_value_fails() {
     let (h, ids) = four_runs();
-    for part in ["inputs", "event:2"] {
+    for part in ["inputs", "mana", "event:2"] {
         let r = h.call("epitaph_reveal", json!({"run": ids[0], "part": part})).unwrap();
         let e = &r["epitaph"];
         let link = crate::epitaph::check_link(e["link"].as_str().unwrap(), e["sig"].as_str().unwrap(), &h.core.key.public()).unwrap();

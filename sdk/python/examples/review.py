@@ -1,7 +1,7 @@
 from summonr import Ritual, Str, Object
 
 r = Ritual('label-review', description='Label the sentiment of one product review.',
-           essence={'requests': 1, 'tokens': 4000, 'time': '1m'}, model='ollama/qwen3:4b', settings={'temperature': 0})
+           mana={'requests': 1, 'tokens': 4000, 'time': '1m'}, model='ollama/qwen3:4b', settings={'temperature': 0})
 text = r.input("text", Str)
 label = r.model(id="label", prompt=text,
     instructions="""Label the overall sentiment of this product review.

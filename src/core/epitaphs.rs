@@ -14,7 +14,8 @@ pub(super) fn is_ended_event_refusal(error: &rusqlite::Error) -> bool {
 
 pub(super) use crate::epitaph::ZEROS;
 /// The summon columns an epitaph fingerprints, as stored.
-pub(super) const PIECES: [&str; 5] = ["inputs", "result", "error", "essence", "cleanup"];
+const LEGACY_MANA_PIECE: &str = "essence";
+pub(super) const PIECES: [&str; 5] = ["inputs", "result", "error", "mana", "cleanup"];
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -321,7 +322,13 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Option<
         // Outer None: no salt row. Inner None: a malformed one.
         Some(hex.map(|h| epitaph::unhex16(&h)).unwrap_or(None))
     };
-    for (part, text) in PIECES.iter().zip(pieces) {
+    for (part, text) in PIECES.into_iter().zip(pieces) {
+        // The original label and salt are part of the historical receipt.
+        let part = if part == "mana" && body["fingerprints"].get("mana").is_none() {
+            LEGACY_MANA_PIECE
+        } else {
+            part
+        };
         let want = body["fingerprints"][part].as_str();
         match (want, text) {
             (None, None) => {}
@@ -398,7 +405,11 @@ impl Core {
             fps.sort();
             reveal["fps"] = json!(fps.into_iter().map(|(seq, fp)| json!({"seq": seq, "fp": fp})).collect::<Vec<_>>());
         } else {
-            let col = PIECES.iter().find(|c| **c == part).ok_or_else(|| RpcErr::invalid("unknown part"))?;
+            let col = match part.as_str() {
+                "mana" | LEGACY_MANA_PIECE => LEGACY_MANA_PIECE,
+                part => PIECES.into_iter().find(|&piece| piece == part)
+                    .ok_or_else(|| RpcErr::invalid("unknown part"))?,
+            };
             let text: Option<String> = db
                 .query_row(&format!("SELECT {col} FROM summons WHERE id=?1"), params![run], |r| r.get(0))
                 .map_err(|_| RpcErr::not_found(format!("`{run}`'s elegy is no longer on disk")))?;

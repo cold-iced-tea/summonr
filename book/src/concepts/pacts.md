@@ -30,7 +30,7 @@ The terms are a small YAML file (see `examples/07-pacts/order-parts.yaml`):
 ## What stays local
 
 - **Authority never crosses.** The callee runs under its own grants for the pinned ritual, narrowed to the pact; the caller's grants mean nothing there.
-- **The stricter budget wins.** The run's limits are the smallest of the ritual's essence, the pact's per-call ceilings, and anything the callee's owner tightened with `pact limit`. Both sides refuse a call over the pact's totals.
+- **The stricter budget wins.** The run's limits are the smallest of the ritual's mana, the pact's per-call ceilings, and anything the callee's owner tightened with `pact limit`. Both sides refuse a call over the pact's totals.
 - **Approvals stay with the party that owns them.**
   - A held write needs the callee owner's approval if the ritual holds it.
   - It also needs the caller owner's approval if the pact does.

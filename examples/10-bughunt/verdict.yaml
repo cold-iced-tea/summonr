@@ -22,7 +22,7 @@ inputs:
   passed: boolean
   tail: string
   lang: {type: string, enum: [rust, python], default: rust}
-essence: {requests: 0, time: 10s}
+mana: {requests: 0, time: 10s}
 steps:
   - id: is_python
     operation: data.compare

@@ -16,7 +16,7 @@ requires:
   - {reagent: git, action: push}
   - {reagent: git, action: remote_head}
   - {reagent: gh, action: pr_open}
-essence: {requests: 0, tool_calls: 20, time: 5m}
+mana: {requests: 0, tool_calls: 20, time: 5m}
 steps:
   - id: info
     operation: git.info

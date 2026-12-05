@@ -55,7 +55,7 @@ struct RunInfo {
     ended: Option<i64>,
     done: u64,
     total: u64,
-    essence: ritual::Essence,
+    mana: ritual::Mana,
     #[serde(default)]
     cancellation_requested: bool,
 }
@@ -1027,7 +1027,7 @@ fn sidebar(app: &App) -> Vec<Line<'static>> {
             format!(
                 "requests  {} / {}",
                 r.requests,
-                r.essence
+                r.mana
                     .requests
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "unset".into())
@@ -1038,7 +1038,7 @@ fn sidebar(app: &App) -> Vec<Line<'static>> {
             format!(
                 "tokens    {} / {}",
                 r.tokens,
-                r.essence
+                r.mana
                     .tokens
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "unset".into())
@@ -1052,7 +1052,7 @@ fn sidebar(app: &App) -> Vec<Line<'static>> {
                 util::fmt_dur(r.ended.unwrap_or_else(util::now_ms) - r.started)
             ),
         ));
-        if let Some(time) = &r.essence.time {
+        if let Some(time) = &r.mana.time {
             lines.push(line(Ink::Dim, format!("time cap  {time}")));
         }
         if r.total > 0 {

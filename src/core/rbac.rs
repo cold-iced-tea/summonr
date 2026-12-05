@@ -893,7 +893,7 @@ mod tests {
         // touching the mailbox and log `rbac.reagent_denied` to `audit_log`.
         let def: Ritual = serde_json::from_value(json!({
             "ritual": "move-mail",
-            "essence": {"requests": 0, "time": "1m"},
+            "mana": {"requests": 0, "time": "1m"},
             "requires": [
                 {"reagent": "mail", "action": "locate"},
                 {"reagent": "mail", "action": "move", "into": {"folders": ["Archive"]}}
@@ -919,7 +919,7 @@ mod tests {
             &ritual::content_hash(&def),
             None,
             &json!({}),
-            &def.essence,
+            &def.mana,
             None,
         );
         let mut run = Run {
@@ -932,7 +932,7 @@ mod tests {
             inputs: json!({}),
             model_override: None,
             settings_override: BTreeMap::new(),
-            meters: vec![Arc::new(Meter::new(&Essence {
+            meters: vec![Arc::new(Meter::new(&Mana {
                 requests: Some(0),
                 tool_calls: None,
                 items: None,

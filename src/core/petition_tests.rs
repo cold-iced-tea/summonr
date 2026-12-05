@@ -354,7 +354,7 @@ fn permit_authorizes_before_probing_and_probes_once() {
 
 /// A home whose `write-state` command is held, with `read-state` (or the
 /// given program) as its digest command, and a ritual `poke` granted it.
-fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, crate::store::test_support::TempDir) {
+fn cmd_home(digest_program: &str, digest_args: &str, mana: &str) -> (Home, crate::store::test_support::TempDir) {
     let dir = crate::store::test_support::TempDir::new("summonr-held-cmd");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("state.txt"), "old").unwrap();
@@ -364,7 +364,7 @@ fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, cr
          write-state: {{program: sh, args: [\"-c\", \"echo new > state.txt\"], cwd: \"{d}\", effect: write, digest_command: read-state}}\n"
     ));
     h.inscribe_def(
-        json!({"ritual": "poke", "reagents": {"cmd": {"select": ["write"]}}, "requires": [{"reagent": "cmd", "action": "write", "on": {"command": "write-state"}}], "essence": serde_yaml::from_str::<Value>(essence).unwrap(),
+        json!({"ritual": "poke", "reagents": {"cmd": {"select": ["write"]}}, "requires": [{"reagent": "cmd", "action": "write", "on": {"command": "write-state"}}], "mana": serde_yaml::from_str::<Value>(mana).unwrap(),
                "steps": [{"id": "w", "operation": "cmd.write", "hold": true,
                           "arguments": {"command": "write-state", "params": {}}}],
                "return": {"v": "${steps.w.output}"}}),

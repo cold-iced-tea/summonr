@@ -40,7 +40,7 @@ requires:
   - reagent: http
     action: get_text
     on: {origin: https://example.com}
-essence: {requests: 0, tool_calls: 1, time: 10s}
+mana: {requests: 0, tool_calls: 1, time: 10s}
 steps:
   - id: page
     operation: http.get_text

@@ -70,7 +70,7 @@ fn check_pins(
                         "pinned child ritual `{name}` v{version} is unavailable"
                     ))
                 })?;
-                if saved_hash != hash || ritual::content_hash(&child) != hash {
+                if saved_hash != hash || (ritual::content_hash(&child) != hash && ritual::legacy_content_hash(&child) != hash) {
                     return Err(RpcErr::conflict(format!(
                         "pinned child ritual `{name}` v{version} differs from its recorded hash"
                     )));
@@ -133,7 +133,7 @@ impl Core {
             "requires": def.requires,
             "effects": effects,
             "children": children,
-            "essence": def.essence,
+            "mana": def.mana,
             "inputs": def.inputs,
             "reagents": def.reagents,
             "model": def.model,
@@ -286,7 +286,7 @@ impl Core {
                     "cannot accept proposal for `{name}`: the name already has a saved ritual or name-scoped authority"
                 )));
             }
-            let def: Ritual = serde_json::from_str(&canonical).map_err(|e| {
+            let def = ritual::decode_stored(&canonical).map_err(|e| {
                 RpcErr::new(
                     "storage_failed",
                     11,
@@ -301,7 +301,7 @@ impl Core {
                 )
             })?;
             if def.ritual != name
-                || ritual::content_hash(&def) != hash
+                || (ritual::content_hash(&def) != hash && ritual::legacy_content_hash(&def) != hash)
                 || sha256_hex(canonical.as_bytes()) != hash
             {
                 return Err(RpcErr::new(
@@ -374,7 +374,7 @@ reagents:
   file: {select: [write_text]}
 requires:
   - {reagent: file, action: write_text, on: {root: /srv/proposal-test}}
-essence: {requests: 0, tool_calls: 1}
+mana: {requests: 0, tool_calls: 1}
 steps:
   - id: write
     operation: file.write_text
@@ -415,7 +415,7 @@ steps:
             compiled["definition"]["requires"]
         );
         assert_eq!(shown["review"]["effects"], compiled["effects"]);
-        assert_eq!(shown["review"]["essence"]["requests"], 0);
+        assert_eq!(shown["review"]["mana"]["requests"], 0);
         assert_eq!(shown["review"]["inputs"]["text"]["user_only"], true);
         let listed = home.call("proposal_list", json!({})).unwrap();
         assert_eq!(listed[0]["submitter"], shown["submitter"]);

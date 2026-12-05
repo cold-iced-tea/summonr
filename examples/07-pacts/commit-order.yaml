@@ -11,7 +11,7 @@ requires:
   - {reagent: mail, action: search, on: {folder: Orders}}
   - {reagent: mail, action: move, on: {folder: Orders}, into: {folder: [Committed]}}
   - {reagent: mail, action: locate}
-essence: {requests: 0, tool_calls: 20, time: 30s}
+mana: {requests: 0, tool_calls: 20, time: 30s}
 steps:
   - id: over_threshold
     operation: data.compare

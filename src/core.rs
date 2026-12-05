@@ -29,7 +29,7 @@ use crate::outcome::Outcome;
 use crate::reagent;
 use crate::records::{Petition, PetitionState};
 use crate::requests::{self, decode};
-use crate::ritual::{self, Effect, Essence, Grant, Requirement, Ritual};
+use crate::ritual::{self, Effect, Mana, Grant, Requirement, Ritual};
 use crate::rpc::{read_frame, write_frame, RpcErr};
 use crate::store::Store;
 use crate::util::{new_id, now_ms, sha256_hex, Config, Paths};
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS summons (
   hash TEXT NOT NULL, model TEXT, status TEXT NOT NULL, outcome TEXT, started INTEGER NOT NULL,
   ended INTEGER, done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
   requests INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0,
+  -- Keep the historical budget column name and the bytes used by old epitaphs.
   inputs TEXT, essence TEXT, result TEXT, error TEXT, cleanup TEXT);
 CREATE TABLE IF NOT EXISTS events (
   summon TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -847,10 +848,10 @@ impl Core {
         hash: &str,
         model: Option<&str>,
         inputs: &Value,
-        essence: &Essence,
+        mana: &Mana,
         series: Option<&str>,
     ) {
-        self.insert_summon_with(id, parent, ritual, version, hash, model, inputs, essence, series, true)
+        self.insert_summon_with(id, parent, ritual, version, hash, model, inputs, mana, series, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -863,7 +864,7 @@ impl Core {
         hash: &str,
         model: Option<&str>,
         inputs: &Value,
-        essence: &Essence,
+        mana: &Mana,
         series: Option<&str>,
         durable: bool,
     ) {
@@ -872,7 +873,7 @@ impl Core {
             db.execute(
                 "INSERT INTO summons (id, parent, series, ritual, version, hash, model, status, started, inputs, essence)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?10)",
-                params![id, parent, series, ritual, version, hash, model, now_ms(), inputs.to_string(), serde_json::to_string(essence).unwrap_or_default()],
+                params![id, parent, series, ritual, version, hash, model, now_ms(), inputs.to_string(), serde_json::to_string(mana).unwrap_or_default()],
             )
         }));
     }
@@ -1132,7 +1133,7 @@ impl Core {
         };
         let def: Ritual = match p.definition {
             Value::String(s) => ritual::parse_file(&s).map_err(RpcErr::invalid)?,
-            other => serde_json::from_value(other).map_err(|e| RpcErr::invalid(e.to_string()))?,
+            other => serde_json::from_value(other).map_err(|e| RpcErr::invalid(ritual::definition_error(&e)))?,
         };
         let InlineContract { def, effects, return_types, mut warnings } = self.prepare_inline(def, &resolver)?;
         warnings.extend(ritual::lint(&def));
@@ -1252,33 +1253,33 @@ impl Core {
                 (a, b) => a.or(b),
             }
         }
-        def.essence.requests = lower(def.essence.requests, spec.limits.requests);
-        def.essence.tokens = lower(def.essence.tokens, spec.limits.tokens);
-        def.essence.tool_calls = lower(def.essence.tool_calls, spec.limits.tool_calls);
-        def.essence.items = lower(def.essence.items, spec.limits.items);
+        def.mana.requests = lower(def.mana.requests, spec.limits.requests);
+        def.mana.tokens = lower(def.mana.tokens, spec.limits.tokens);
+        def.mana.tool_calls = lower(def.mana.tool_calls, spec.limits.tool_calls);
+        def.mana.items = lower(def.mana.items, spec.limits.items);
         if let Some(c) = &spec.limits.cost {
             let incoming = crate::util::parse_cost_microusd(c).map_err(RpcErr::invalid)?;
             let existing = def
-                .essence
+                .mana
                 .cost
                 .as_deref()
                 .map(crate::util::parse_cost_microusd)
                 .transpose()
                 .map_err(RpcErr::invalid)?;
-            def.essence.cost = Some(crate::util::fmt_cost_microusd(
+            def.mana.cost = Some(crate::util::fmt_cost_microusd(
                 lower(existing, Some(incoming)).unwrap(),
             ));
         }
         if let Some(t) = &spec.limits.time {
             let incoming = crate::util::parse_duration(t).map_err(RpcErr::invalid)?;
             let existing = def
-                .essence
+                .mana
                 .time
                 .as_deref()
                 .map(crate::util::parse_duration)
                 .transpose()
                 .map_err(RpcErr::invalid)?;
-            def.essence.time = Some(format!("{}ms", lower(existing, Some(incoming)).unwrap()));
+            def.mana.time = Some(format!("{}ms", lower(existing, Some(incoming)).unwrap()));
         }
         let inputs = ritual::resolve_inputs(&def, &spec.args).map_err(RpcErr::invalid)?;
         if signed::is_agent(&spec.caller) {
@@ -1463,7 +1464,7 @@ impl Core {
             &r.hash,
             r.model.as_deref(),
             &r.inputs,
-            &r.def.essence,
+            &r.def.mana,
             series,
         );
         if !r.caller.is_empty() {
@@ -1514,7 +1515,7 @@ impl Core {
             id: id.clone(),
             root_id: id.clone(),
             fence_prefix: String::new(),
-            meters: vec![Arc::new(Meter::new(&r.def.essence))],
+            meters: vec![Arc::new(Meter::new(&r.def.mana))],
             def: r.def,
             inputs: r.inputs,
             model_override,
@@ -2015,7 +2016,7 @@ impl Core {
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, outcome, essence_raw, familiar) =
+        let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be revived"));
@@ -2037,7 +2038,7 @@ impl Core {
         let args: Map<String, Value> = serde_json::from_str(&inputs_raw).map_err(|e| {
             RpcErr::new("storage_failed", 11, format!("corrupt inputs for `{old_id}`: {e}"))
         })?;
-        let stored_limits: Essence = essence_raw
+        let stored_limits: Mana = mana_raw
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
@@ -2117,7 +2118,7 @@ impl Core {
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, essence_raw, familiar) =
+        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be recast"));
@@ -2130,7 +2131,7 @@ impl Core {
         let args: Map<String, Value> = serde_json::from_str(&inputs_raw).map_err(|e| {
             RpcErr::new("storage_failed", 11, format!("corrupt inputs for `{old_id}`: {e}"))
         })?;
-        let stored_limits: Essence = essence_raw
+        let stored_limits: Mana = mana_raw
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
@@ -2432,9 +2433,9 @@ impl Core {
                     }
                     None => {
                         pricing_info.insert(m.to_string(), json!("unpriced"));
-                        if r.def.essence.cost.is_some() {
+                        if r.def.mana.cost.is_some() {
                             warnings.push(format!(
-                                "model `{m}` has no `pricing:` entry in config.yaml and this ritual sets `essence.cost`; execution will refuse before dispatch"
+                                "model `{m}` has no `pricing:` entry in config.yaml and this ritual sets `mana.cost`; execution will refuse before dispatch"
                             ));
                         }
                     }
@@ -2446,7 +2447,7 @@ impl Core {
         Ok(json!({
             "ritual": r.def.ritual, "version": r.version, "hash": r.hash,
             "inputs": r.inputs, "model": r.model, "settings": r.settings,
-            "bindings": bindings, "essence": r.def.essence, "effects": r.effects,
+            "bindings": bindings, "mana": r.def.mana, "effects": r.effects,
             "generation_caps": generation_caps,
             "attunement": attunement,
             "pricing": pricing_info,
@@ -2462,7 +2463,7 @@ impl Core {
     fn brief(&self, s: Value) -> Result<Value, RpcErr> {
         const KEEP: &[&str] = &[
             "id", "parent", "ritual", "version", "hash", "model", "status", "outcome", "started",
-            "ended", "done", "total", "requests", "tokens", "inputs", "essence", "result", "error",
+            "ended", "done", "total", "requests", "tokens", "inputs", "mana", "result", "error",
             "warnings", "petitions", "familiar", "cost_microusd",
         ];
         let mut out = serde_json::Map::new();
@@ -3160,7 +3161,7 @@ impl Core {
         let pinned_work = self.latest_pinned_work(name, version)?;
         Ok(json!({
             "ritual": name, "version": version, "hash": hash, "description": def.description,
-            "language_version": def.language_version, "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "return_types": return_types, "output_schema": def.output_schema, "essence": def.essence,
+            "language_version": def.language_version, "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "return_types": return_types, "output_schema": def.output_schema, "mana": def.mana,
             "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism":e.determinism, "unbound":e.unbound, "notes": e.notes})).collect::<Vec<_>>(),
             "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| json!({"step":e.step,"model":e.what})).collect::<Vec<_>>(),
             "execution_class": if effects.iter().any(|e| e.kind == "model") {"model_dependent"} else if effects.iter().all(|e| e.effect == "pure") {"pure_deterministic"} else {"deterministic_with_io"},

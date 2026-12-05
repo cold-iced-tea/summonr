@@ -7,7 +7,7 @@ model: ollama/qwen3:4b
 settings: {temperature: 0}
 reagents:
   data: {select: [sum_integers, arithmetic, count, assert]}
-essence: {requests: 1, tokens: 8000, tool_calls: 5, time: 2m}
+mana: {requests: 1, tokens: 8000, tool_calls: 5, time: 2m}
 steps:
   - id: extract
     model:

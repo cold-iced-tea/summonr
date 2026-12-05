@@ -167,7 +167,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             row("hash", s(d, "hash"));
             row("inputs", &d["inputs"].to_string());
             row("model", d["model"].as_str().unwrap_or("none of its own"));
-            row("essence", &d["essence"].to_string());
+            row("mana", &d["mana"].to_string());
             for site in d["generation_caps"].as_array().into_iter().flatten() {
                 if let Some(cap) = site["generation_cap"].as_u64() {
                     row("generation cap", &format!(

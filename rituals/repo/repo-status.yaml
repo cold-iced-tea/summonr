@@ -9,7 +9,7 @@ requires:
   - {reagent: git, action: status}
   - {reagent: git, action: ahead_behind}
   - {reagent: git, action: worktrees}
-essence: {requests: 0, tool_calls: 200, items: 50, time: 5m}
+mana: {requests: 0, tool_calls: 200, items: 50, time: 5m}
 steps:
   - id: names
     operation: git.repos

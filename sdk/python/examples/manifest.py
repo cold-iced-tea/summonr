@@ -1,7 +1,7 @@
 from summonr import Ritual, Str, Int, List, Object
 
 r = Ritual('check-manifest', description='Validate a service manifest and summarize it, with no model.',
-           essence={'requests': 0, 'tool_calls': 3, 'time': '5s'},
+           mana={'requests': 0, 'tool_calls': 3, 'time': '5s'},
            reagents={'data': ['parse_json', 'project', 'count']})
 text = r.input("text", Str)
 manifest = r.data.parse_json(text, id="manifest", schema=Object({
