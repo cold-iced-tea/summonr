@@ -18,7 +18,7 @@ You write a task once as a **ritual** (a versioned YAML or JSON procedure): type
 
 ## Try the demo
 
-Requires **Rust 1.88+** and **Git** on Linux/Unix (SQLite is bundled), plus a real model backend: Ollama (`ollama pull qwen3:4b`), any OpenAI-compatible server (`openai/<model>` + `OPENAI_API_KEY` or `providers:` in `config.yaml`), or Anthropic (`anthropic/<model>` + `ANTHROPIC_API_KEY`).
+Requires **Rust 1.88+**, a **C compiler and linker** (for bundled SQLite), and **Git** on Linux/Unix (a cold build fetches dependencies), plus a real model backend: local Ollama (`ollama serve` if not running, then `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic ([model setup & `config.yaml`](book/src/start/install.md#connect-a-model)).
 
 ```bash
 git clone https://github.com/cold-iced-tea/summonr && cd summonr
@@ -26,7 +26,7 @@ cargo build
 ./target/debug/summonr demo --model ollama/qwen3:4b
 ```
 
-`summonr demo` creates a disposable `/tmp` Git repo and temp `SUMMONR_HOME`, runs a real model against a prompt-injected file, refuses an out-of-scope MCP write (`not_authorized`), hits the 2-request mana ceiling, holds `git.commit` as a petition (`--yes` approves without prompting), verifies the epitaph chain, and cleans up. If no real model is reachable, it explains how to connect one and exits `8`. *(Output below from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`.)*
+`summonr demo` creates a disposable `/tmp` Git repo and temp `SUMMONR_HOME`, checks the provider's model list, runs a real model against a prompt-injected file, refuses an out-of-scope MCP write (`not_authorized`), hits the 2-request mana ceiling, holds `git.commit` as a petition (pressing **Enter** at `[y/N]` declines; pass `--yes` to approve), verifies the epitaph chain, and cleans up. With no usable real model, it prints setup instructions and exits `8` (`backend_unavailable` in `--json`; see `summonr demo --help`). *(Output below from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`.)*
 
 ```console
 $ summonr demo --yes --model gemma/local-worker
@@ -40,7 +40,7 @@ Held git.commit (bound to HEAD and staged tree) {"branch":"feat/demo","message":
 Commit applied. Evidence verified. Temporary files removed.
 ```
 
-Install onto your `PATH`: `cargo install --locked --path .`
+Install persistently onto your `PATH`: `cargo install --locked --path .` ([install details](book/src/start/install.md)).
 
 ## Your first ritual
 
@@ -80,7 +80,7 @@ return:
   saved: "${inputs.name}"
 ```
 
-Save it to your local **grimoire** (ritual store) and run it **before** granting permissions:
+Create `/home/me/notes/monday.md` and `/home/me/tidy` (or use a disposable `/tmp` folder as in [Chapter 1](book/src/tutorial/01-first-ritual.md)), save `tidy-note.yaml` to your local **grimoire** (ritual store), and run it **before** granting permissions:
 
 ```console
 $ summonr inscribe tidy-note.yaml
@@ -100,7 +100,7 @@ summonr allow tidy-note --from file --select read_text --on root=/home/me/notes
 summonr allow tidy-note --from file --select write_text --on root=/home/me/tidy
 summonr run tidy-note --arg name=monday.md --wait
 summonr petition                      # inspect held write, full text, and digest
-summonr petition permit p-<id>        # re-check digest and grants, then write
+summonr petition permit PETITION_ID   # re-check digest and grants, then write
 summonr verify                        # verify the epitaph receipt chain
 ```
 
@@ -108,13 +108,15 @@ Grants bind to the ritual's name **and content hash**: editing and re-inscribing
 
 ## Give a ritual to an agent
 
+With `summonr` installed on your `PATH` (or passing `./target/debug/summonr`) and the Claude Code CLI installed:
+
 ```bash
 summonr familiar new claude
 summonr familiar allow claude tidy-note
 claude mcp add --scope user summonr -- summonr mcp --name claude
 ```
 
-`summonr familiar new claude` creates an Ed25519 keypair for `claude`. When Claude Code connects via `summonr mcp --name claude`, every RPC is signed with that key and limited to `claude`'s allowed rituals.
+If you use a custom `SUMMONR_HOME`, pass the same `--home PATH` to both the CLI and `summonr mcp --name claude`. `summonr familiar new claude` creates an Ed25519 keypair for `claude`; every MCP call is signed with that key and limited to `claude`'s allowed rituals.
 
 ### Where this is heading: your vizier
 
