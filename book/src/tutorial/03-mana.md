@@ -1,23 +1,30 @@
 # 3. Mana
 
-**Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. *(In today's YAML and CLI syntax, mana is still spelled `essence:` until the rename lands.)* When any ceiling is reached, Summonr stops the run with outcome `exhausted` (exit code `10`) and preserves completed work in `result.partial`.
+**Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. *(Spelled `essence:` in today's YAML and CLI until the rename lands.)* Summonr checks `requests: 0` at compile time and counts every model call *before* admitting it. When any ceiling is reached, the run stops with outcome `exhausted` (exit `10`) and preserves finished work in `result.partial`.
 
 > **Per-run scope:** Mana caps a single run (including any child rituals and retries inside it). It does not cap an external agent's own conversation with its model provider, and a standing cross-run **mana pool** is [not built yet](../not-built-yet.md).
 
-## `requests: 0` is checked at compile time
+See [Ritual format](../language/ritual-format.md) and [Outcomes and exit codes](../language/outcomes.md) for all mana fields and `result.partial`.
 
-If a ritual declares `requests: 0` and contains any reachable model step—directly, inside an `if` branch, inside a loop, or inside a child ritual—`summonr compile` refuses it before anything runs:
+## Hand this to your agent
+
+> Read [Ritual format](../language/ritual-format.md) and [Outcomes and exit codes](../language/outcomes.md).
+>
+> 1. Confirm that `summonr compile` rejects a copy of `morning-brief.yaml` with `essence: {requests: 0}` and a reachable model step (expect exit `2`).
+> 2. Update `morning-brief.yaml` to split `raw_notes`, filter blank lines, and classify each note inside an `each:` loop with `essence: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}`.
+> 3. Re-inscribe (`--replace --json`) and run with three notes (`"Production DB disk at 96%\nReview PR #42 before Friday\nNightly backup failed on eu-west"`) using `--wait --json`.
+> 4. Expect exit `10` (`outcome: "exhausted"`) with `partial.triaged.counts.processed == 2` and `remaining == 1`. Report the counts and the two preserved classifications back to me.
+
+## What the ritual and commands look like
+
+Compile-time refusal when `requests: 0` meets a reachable model step (exit `2`):
 
 ```console
 $ summonr compile morning-brief-zero.yaml
 summonr: definition does not satisfy its contract: step classify: reachable model step cannot run when `essence.requests` is 0; remove the model step or raise `essence.requests`
 ```
 
-Exit code is `2` (`invalid_input`).
-
-## Hit a ceiling for real (`exhausted`, exit 10)
-
-Combine Chapter 1's line splitter with Chapter 2's classifier in an `each` loop, and set a tight ceiling of `requests: 2`:
+Batch ritual with `requests: 2`:
 
 ```yaml
 language_version: 1
@@ -60,7 +67,7 @@ return:
   triaged: "${steps.triaged.output}"
 ```
 
-Inscribe version 3 and run it on **three** notes so item 3 hits the 2-request ceiling *(output below from Gemma 4 26B on a local OpenAI-compatible server)*:
+*(Output below from Gemma 4 26B on a local OpenAI-compatible server)*:
 
 ```console
 $ summonr inscribe morning-brief.yaml --replace
@@ -142,7 +149,13 @@ $ summonr run morning-brief --arg raw_notes="$THREE" --wait
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
-Check the exit code: `echo $?` prints `10`. Summonr counted the request before admitting item 2, refused the third model call, and kept the two finished classifications in `partial.triaged.items` with `processed: 2, remaining: 1`.
+## You do this yourself
+
+No tool grants are issued yet, but **you** set the budget you are willing to spend per run. Before inscribing a ritual that calls a paid model, check its `essence:` line (`requests`, `tokens`, `cost`, `time`) yourself.
+
+## Checkpoint
+
+Verify that the 3-note run exits with code `10` (`ELEGY SPENT (exhausted)`), stopped before making a 3rd model call, and preserved the first 2 classifications in `partial.triaged.items` (`processed: 2, remaining: 1`).
 
 Next, let `morning-brief` read real files from a folder under explicit permissions in [Chapter 4: Grants](04-grants.md).
 

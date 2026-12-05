@@ -1,6 +1,14 @@
 # Tutorial: build your vizier
 
-This tutorial builds one **ritual** (a saved YAML procedure), `morning-brief`, from scratch. Each chapter adds one capability and teaches one Summonr mechanism—first pure code with no model, then a schema-checked model judgment, then hard **mana** (per-run budget) ceilings, then scoped **grants** (standing permissions), held writes, verifiable receipts, offline tests, composition, and handing the finished tool to a named **familiar** (an agent identity with its own Ed25519 key).
+This tutorial builds one **ritual** (a saved YAML procedure), `morning-brief`, from scratch. It assumes you are working **with an AI agent** (Claude Code, Codex, Gemini, or another assistant) alongside you.
+
+## How the two-player workflow works
+
+Each chapter splits the work the same way Summonr splits trust:
+
+- **Your agent builds:** every chapter has a **Hand this to your agent** block—a self-contained task your agent can execute with `--json` (drafting YAML, compiling, rehearsing, running, fixing errors). Point your agent at [For agents](../start/for-agents.md) first.
+- **You hold authority:** every owner-only decision (`allow`, `allow --confirm`, `petition permit`/`deny`, `familiar allow`, accepting proposals) sits in a **You do this yourself** section. If your agent has a shell running as your OS user, it *could* run those commands too—do not let it (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)). That split is the lesson.
+- **You verify the checkpoint:** every chapter ends with a one- or two-line checkpoint you check before moving on. Every command also stays visible on the page so you can run the tutorial by hand without an agent.
 
 ## Why it ends with a named familiar
 

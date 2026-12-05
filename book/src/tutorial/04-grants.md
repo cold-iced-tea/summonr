@@ -1,20 +1,26 @@
 # 4. Grants
 
-Until now `morning-brief` only accepted text passed on the command line. Real work reads files, repositories, mail, or web pages through **reagents** (scoped tool families). Every non-pure reagent is deny-by-default: a ritual gets nothing until you issue a **grant** (`summonr allow`) for one tool within an explicit scope, bound to the ritual's content hash.
+Real work reads files, repositories, mail, or web pages through **reagents** (scoped tool families). Every non-pure reagent is deny-by-default: a ritual gets nothing until **you** issue a **grant** (`summonr allow`) for one tool within an explicit scope, bound to the ritual's content hash. If the ritual is edited later, its grants pause until you review the diff and confirm the new hash (`--confirm`).
 
-## Prepare a notes folder
+See [The `file` reagent](../reagents/file.md) for all scoped file operations and path-safety rules (`path: ""` for the root directory; `..`, absolute paths, and symlinks are refused).
 
-Create a small folder with two notes (replace `/tmp/notes` with any directory path you like):
+## Hand this to your agent
+
+> Read [For agents](../start/for-agents.md) and [The `file` reagent](../reagents/file.md).
+>
+> 1. Create `/tmp/notes/disk.txt` (`"Production database root partition is at 96% and backups just failed.\n"`) and `/tmp/notes/coffee.txt` (`"Remember the thing from Tuesday?\n"`).
+> 2. Update `morning-brief.yaml` to list and read `/tmp/notes` via `file.list` (`path: ""`) and `file.read_text`, classify each file with `ollama/qwen3:4b` (`settings: {temperature: 0}`), and declare `requires` for both `file` actions on `root: "/tmp/notes"`.
+> 3. Run `summonr inscribe morning-brief.yaml --replace --json`, `summonr rehearse morning-brief --json`, and `summonr run morning-brief --wait --json`. Expect exit `4` (`not_authorized`).
+> 4. **Stop here and hand me the exact `summonr allow` command(s) from `data.grant_commands`. Do not run `summonr allow` yourself.**
+> 5. After I tell you the grants are issued, run `summonr run morning-brief --wait --json` (expect exit `0`, `coffee.txt` `abstained`, `disk.txt` `urgent`), then edit `instructions` slightly and re-inscribe (`--replace --json`) so grants suspend, and **stop again** for me to review and confirm with `--confirm`.
+
+## What the ritual and commands look like
 
 ```bash
 mkdir -p /tmp/notes
 printf 'Production database root partition is at 96%% and backups just failed.\n' > /tmp/notes/disk.txt
 printf 'Remember the thing from Tuesday?\n' > /tmp/notes/coffee.txt
 ```
-
-## Declare `reagents` and `requires`
-
-Update `morning-brief.yaml` to list and read files from `/tmp/notes` using the `file` reagent (`file.list` and `file.read_text`):
 
 ```yaml
 language_version: 1
@@ -56,11 +62,7 @@ return:
   triaged: "${steps.triaged.output}"
 ```
 
-Note that `file.list` takes `path: ""` for the root directory itself—dot components (`.` and `..`), absolute paths, and symlinks under `root` are refused.
-
-## Rehearse and see the refusal before granting
-
-Inscribe version 4, rehearse it, and try running it before granting anything *(pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`)*:
+Before granting, `rehearse` lists the missing permissions and `run` exits `4` (`not_authorized`) before touching the filesystem or calling the model *(pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`)*:
 
 ```console
 $ summonr inscribe morning-brief.yaml --replace
@@ -98,17 +100,21 @@ summonr: ritual `morning-brief` requires authority it has not been granted:
     summonr allow morning-brief --from file --select read_text --on root=/tmp/notes
 ```
 
-The ungranted run exits with code `4` (`not_authorized`) before touching the filesystem or calling the model.
+## You do this yourself
 
-## Grant the exact scope and run
+**The agent builds; you hold authority.** Even if your agent has a shell running as your OS user and *could* run `summonr allow` itself (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)), do not let it—run every `allow` and `--confirm` command yourself.
 
-Grant only `list` and `read_text` on `root=/tmp/notes`, then run:
+Grant only `list` and `read_text` on `root=/tmp/notes`:
 
 ```console
 $ summonr allow morning-brief --from file --select list,read_text --on root=/tmp/notes
 Granted morning-brief file.list on {"root":"/tmp/notes"} into {}
 Granted morning-brief file.read_text on {"root":"/tmp/notes"} into {}
+```
 
+Now let your agent run `morning-brief` (or run it yourself):
+
+```console
 $ summonr run morning-brief --wait
 {
   "triaged": [
@@ -152,17 +158,7 @@ $ summonr run morning-brief --wait
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
-Notice that item 0 (`coffee.txt`) abstained while item 1 (`disk.txt`) returned `urgent`. An abstention inside an `each` marks that item `abstained` without failing the whole batch.
-
-## Edit the ritual and review paused grants (`--confirm`)
-
-Standing grants bind to the ritual's **content hash**, not just its name. Edit `morning-brief.yaml`—for example, change `instructions` to `"Classify the note as urgent, normal, or abstain. Keep reason under 10 words."`—and re-inscribe:
-
-```console
-$ summonr inscribe morning-brief.yaml --replace
-```
-
-Summonr saves version 5 with a new hash and warns: `2 grants suspended for this version. Review with summonr allow morning-brief --confirm.` Trying `summonr run morning-brief --wait` now exits `4` again until you review the diff and confirm the new hash:
+After your agent edits `morning-brief.yaml` and re-inscribes it, Summonr suspends the grants (`2 grants suspended for this version`). **You** inspect the diff and confirm the new hash:
 
 ```console
 $ summonr allow morning-brief --confirm
@@ -183,7 +179,13 @@ Changes since 49784df57b50b8b4d6ad4cccb8e0cda9d58f8068e4e2a7b5ed268f07a41d89ba
     + "Classify the note as urgent, normal, or abstain. Keep reason under 10 words."
 ```
 
-Now `summonr run morning-brief --wait` runs again under the confirmed grants. To withdraw grants at any time, run `summonr disallow morning-brief --from file --all --on root=/tmp/notes`.
+Withdraw grants at any time with `summonr disallow morning-brief --from file --all --on root=/tmp/notes`.
+
+## Checkpoint
+
+Verify that the ungranted run exited `4`, the granted run triaged `coffee.txt` (`abstained`) and `disk.txt` (`urgent`), and editing the ritual paused grants until you confirmed the new hash.
+
+Next, hold a file write for your sign-off in [Chapter 5: Petitions](05-petitions.md).
 
 ---
 

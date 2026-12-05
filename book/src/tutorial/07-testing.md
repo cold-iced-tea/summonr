@@ -2,13 +2,24 @@
 
 Summonr gives you three testing tools—two that run offline without a model server, and one that scores a real model against a labeled baseline:
 
-- **Drills:** feed scripted model answers to a ritual to unit-test branching, schemas, abstention, and effect counts offline.
-- **Record and replay (cassettes):** capture a real run's model attempts (both successes and failures) and non-pure tool reads to a JSON file, then replay offline—with writes always simulated.
-- **Assays:** score a ritual against a labeled set of cases on a real model, record a baseline, and detect accuracy or abstention drift when a model or provider changes.
+- **Drills:** feed scripted model answers to a ritual to unit-test branching, schemas, abstention, and effect counts offline. *(Scripted answers belong here—in tests—not as a stand-in for a real model in live runs.)*
+- **Record and replay (cassettes):** capture a real run's model attempts and non-pure tool reads to JSON, then replay offline (writes are always simulated). `--strict` turns unused recorded entries into `drifted` (exit `12`).
+- **Assays:** score a ritual against a labeled set on a real model, record a baseline, and detect accuracy or abstention drift (`0` = within tolerance, `12` = `drifted`, `13` = `inconclusive`).
 
-## Unit-test branching offline with a drill
+See [Outcomes and exit codes](../language/outcomes.md) for exit codes `12` and `13`.
 
-A **drill** feeds scripted model answers to your ritual without contacting any model server and checks expected outcomes and request counts. Save `morning-brief.drill.yaml`:
+## Hand this to your agent
+
+> Read [For agents](../start/for-agents.md) and [Outcomes and exit codes](../language/outcomes.md).
+>
+> 1. Save `morning-brief.drill.yaml` (two cases: `urgent-alert` expecting `returned` and `vague-note-abstains` expecting `abstained`, both `model_calls: 1`) and run `summonr drill morning-brief --against morning-brief.drill.yaml --json` (expect `2 passed, 0 failed`).
+> 2. Update `morning-brief.yaml` with `extra: {type: boolean, default: false}` and an `if: inputs.extra` `follow_up` model step, re-inscribe (`--replace --json`), record a real run with `extra=true` (`--record brief.cassette.json --wait --json`), and replay offline with `extra=false --replay brief.cassette.json --strict --wait --json` (expect exit `12`, `outcome: "drifted"`).
+> 3. Save `morning-brief.assay.yaml` (3 labeled cases: urgent, normal, abstain; `tolerances: {accuracy_drop: 0.05}`). **Stop and ask me to run `summonr assay morning-brief --against morning-brief.assay.yaml --baseline` myself.**
+> 4. After I record the baseline, run `summonr assay morning-brief --against morning-brief.assay.yaml --json` and report the verdict and accuracy.
+
+## What the files, commands, and outputs look like
+
+### 1. Offline drill (`morning-brief.drill.yaml`)
 
 ```yaml
 drill: morning-brief-cases
@@ -31,8 +42,6 @@ cases:
       model_calls: 1
 ```
 
-Run it:
-
 ```console
 $ summonr drill morning-brief --against morning-brief.drill.yaml
 ✓ urgent-alert
@@ -40,9 +49,7 @@ $ summonr drill morning-brief --against morning-brief.drill.yaml
 2 passed, 0 failed
 ```
 
-## Record a cassette and replay with `--strict`
-
-Add an optional `extra` branch to `morning-brief.yaml` so you can see how replay handles unused recorded entries:
+### 2. Record a real run and replay with `--strict`
 
 ```yaml
 language_version: 1
@@ -86,7 +93,7 @@ return:
   priority: "${steps.classify.output.priority}"
 ```
 
-Inscribe it and record a live run with `extra=true` (2 real model calls; *pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server*):
+*(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
 
 ```console
 $ summonr inscribe morning-brief.yaml --replace
@@ -96,11 +103,7 @@ $ summonr run morning-brief --arg note="Production DB disk at 96%" --arg extra=t
 }
 * ELEGY AT REST (returned) · 00:00 · 2 requests · 187 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
-```
 
-Now replay the same cassette offline with `extra=false` (a shorter path that never calls `follow_up`). Plain `--replay` warns about unused recorded entries and still returns `0`. Pass `--strict` (word form `strict`) to turn unused recorded entries into a `drifted` outcome (exit code `12`):
-
-```console
 $ summonr run morning-brief --arg note="Production DB disk at 96%" --arg extra=false --replay brief.cassette.json --strict --wait
   warning drift not checked during replay
   warning replay did not use 1 recorded entry: follow_up (1)
@@ -112,9 +115,7 @@ $ summonr run morning-brief --arg note="Production DB disk at 96%" --arg extra=f
   release    gemma/local-worker: not applicable (replay)
 ```
 
-## Measure quality and drift with an assay
-
-Save an **assay set** (a labeled YAML test file) as `morning-brief.assay.yaml`:
+### 3. Assay set (`morning-brief.assay.yaml`)
 
 ```yaml
 assay_set: morning-brief-quality
@@ -132,7 +133,9 @@ cases:
     expect: {priority: abstain}
 ```
 
-Record a baseline on your real model, then check against it:
+## You do this yourself
+
+**Recording a baseline is an explicit owner act.** Never let an agent silently re-baseline drift away (even if it has a same-user shell; see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)). Inspect the cases and record the baseline yourself, then check against it:
 
 ```console
 $ summonr assay morning-brief --against morning-brief.assay.yaml --baseline
@@ -158,7 +161,9 @@ $ summonr assay morning-brief --against morning-brief.assay.yaml
   Nothing was repaired, switched, or re-baselined. Recording a new baseline is an explicit act.
 ```
 
-An assay exits `0` when `within tolerance`, `12` when accuracy drops or abstention rises past `tolerances` (`drifted`), and `13` when `inconclusive` (for example, if the assay set itself changed after the baseline was recorded).
+## Checkpoint
+
+Verify that the drill passes `2/2`, the strict replay exits `12` (`ELEGY DRIFTED`), and the assay reports `within tolerance` against the baseline you recorded.
 
 Next, split `morning-brief` into composable child rituals in [Chapter 8: Composition](08-composition.md).
 

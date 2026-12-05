@@ -112,7 +112,7 @@ claude mcp add --scope user summonr -- summonr mcp --name claude
 
 ## Learn more
 
-- [Start here](book/src/start/what-summonr-is.md): what Summonr is, [installation](book/src/start/install.md), and [the glossary](book/src/start/words.md).
+- [Start here](book/src/start/what-summonr-is.md): what Summonr is, [installation](book/src/start/install.md), [the glossary](book/src/start/words.md), and [the guide for agents](book/src/start/for-agents.md).
 - [The book](book/src/introduction.md): full concepts, guides, and reference (including [CLI commands and JSON exit codes](book/src/reference/outcomes.md)).
 - [Examples](examples/README.md): worked rituals, from sorting tickets to a weekly update check that holds system updates for approval.
 - [What is not built yet](book/src/not-built-yet.md): open boundaries and unbuilt features.

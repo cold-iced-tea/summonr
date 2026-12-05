@@ -1,10 +1,23 @@
 # 8. Composition
 
-A saved **ritual** can be called as a step inside another ritual. When you **inscribe** the parent, Summonr pins the child ritual's version, verifies every argument against the child's declared inputs, ensures the child asks for no more authority than the parent declares, and shares the parent's **mana** (per-run budget) across every child call.
+A saved **ritual** can be called as a step inside another ritual. When you **inscribe** the parent, Summonr pins the child's version, type-checks arguments against the child's inputs, verifies the child asks for no more authority than the parent declares, and shares **every ancestor's mana meter** across every child call—including `retry` and `fallback` blocks. A child ritual can never escape its parent's budget or widen its grants.
 
-## Write a child ritual with `retry` and `fallback`
+See [Ritual format](../language/ritual-format.md) for `ritual:`, `each:`, `if:`, `retry:`, and `fallback:`.
 
-Save `classify-note.yaml` as a reusable single-note classifier. If the model call fails after 2 retries (`retry: 2`), the `fallback:` block returns a safe `abstain` instead of crashing the batch:
+## Hand this to your agent
+
+> Read [For agents](../start/for-agents.md) and [Ritual format](../language/ritual-format.md).
+>
+> 1. Write `classify-note.yaml` (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `essence: {requests: 2, tokens: 2000, time: 60s}`) with `retry: 2` on `classify` and a `fallback:` using `data.get` that returns `{priority: "abstain", reason: "fallback"}`. Inscribe it (`--json`).
+> 2. Update `morning-brief.yaml` (`essence: {requests: 2, tokens: 4000, tool_calls: 20, items: 50, time: 60s}`) to split `raw_notes`, call `ritual: classify-note` inside `each:`, count urgent items, and branch with `if: steps.urgent_count.output > 0`. Inscribe with `--replace --json`.
+> 3. Run two tests with `--wait --json`:
+>    - Two notes (`"Production DB disk at 96%\nReview PR #42 before Friday"`) → expect exit `0`, `urgent_count: 1`, `2 requests`.
+>    - Three notes (adding `"Nightly backup failed on eu-west"`) → expect exit `10` (`exhausted` inside `classify-note` at request limit `2`).
+> 4. Report the parent's inscribed effect tree and both run outcomes back to me.
+
+## What the rituals and commands look like
+
+Child ritual (`classify-note.yaml`):
 
 ```yaml
 language_version: 1
@@ -42,20 +55,7 @@ return:
   reason: "${steps.classify.output.reason}"
 ```
 
-Inscribe the child first *(pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
-
-```console
-$ summonr inscribe classify-note.yaml
-Inscribed classify-note as version 1.
-  hash       58172f9b17f5241689d91747b4190a645c54ca87ec4ae2e98e8a87cdeec3c2f3
-  classify                               read              gemma/local-worker · probabilistic
-                                         ↳ output is a model's claim; its structure is checked
-  classify/fallback/safe_abstain         pure              data.get · deterministic
-```
-
-## Call the child inside `each` and branch with `if`
-
-Now update `morning-brief.yaml` to call `classify-note` for every note in a batch, count the urgent items, and run an `if:` branch when any urgent item is found. Keep the parent's mana at `requests: 2` so you can watch it cap the child calls too:
+Parent ritual (`morning-brief.yaml`):
 
 ```yaml
 language_version: 1
@@ -99,9 +99,16 @@ return:
   triaged: "${steps.triaged.output}"
 ```
 
-Inscribe the parent and run it on two notes:
+*(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
 
 ```console
+$ summonr inscribe classify-note.yaml
+Inscribed classify-note as version 1.
+  hash       58172f9b17f5241689d91747b4190a645c54ca87ec4ae2e98e8a87cdeec3c2f3
+  classify                               read              gemma/local-worker · probabilistic
+                                         ↳ output is a model's claim; its structure is checked
+  classify/fallback/safe_abstain         pure              data.get · deterministic
+
 $ summonr inscribe morning-brief.yaml --replace
 Inscribed morning-brief as version 3.
   hash       089a785bdbcf37e96e5b915f6463ddb6a23cc32748e9e0adfb4408c0b099481a
@@ -151,13 +158,7 @@ $ summonr run morning-brief --arg raw_notes="$TWO" --wait
 }
 * ELEGY AT REST (returned) · 00:00 · 2 requests · 209 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
-```
 
-## Mana is shared across children
-
-Even though `classify-note` allows `requests: 2` on its own, every child call spends from **every ancestor's** mana meter as well. Running the same parent on **three** notes exhausts the parent's `requests: 2` limit inside the third child call (exit code `10`):
-
-```console
 $ THREE=$'Production DB disk at 96%\nReview PR #42 before Friday\nNightly backup failed on eu-west'
 $ summonr run morning-brief --arg raw_notes="$THREE" --wait
 ...
@@ -166,7 +167,15 @@ $ summonr run morning-brief --arg raw_notes="$THREE" --wait
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
-A child ritual can never escape its parent's budget or widen its parent's grants. Next, hand `morning-brief` to a named AI agent in [Chapter 9: Familiars](09-familiars.md).
+## You do this yourself
+
+No grants are needed for these pure + model rituals, but **you** should read the parent's expanded effect tree (`triaged/one > classify-note v1 / …`) whenever a ritual composes children so you know every downstream effect before issuing any grants.
+
+## Checkpoint
+
+Verify that the 2-note run returns `urgent_count: 1` (`2 requests`) and the 3-note run exits `10` (`ELEGY SPENT (exhausted)`) inside `classify-note` when the parent's `requests: 2` ceiling is hit.
+
+Next, hand `morning-brief` to a named AI agent in [Chapter 9: Familiars](09-familiars.md).
 
 ---
 

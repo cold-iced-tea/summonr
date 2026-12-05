@@ -1,12 +1,12 @@
 # 9. Familiars
 
-A **familiar** is a named agent identity with its own Ed25519 keypair. When an AI agent connects over MCP (Model Context Protocol) as a familiar, Summonr signs every request with that familiar's key, verifies the signature in the **core** (daemon), and exposes only the rituals you explicitly allowed for it.
+A **familiar** is a named agent identity with its own Ed25519 keypair. When an AI agent connects over MCP (Model Context Protocol) as a familiar, Summonr signs every request with that familiar's key, verifies the signature in the **core** (daemon), and exposes only the rituals **you** allowed for it. A familiar can also draft new rituals via `propose_ritual`, which wait in your proposal queue until you inspect and accept them—and accepted proposals start with **zero grants**.
 
-> **Warning — same-user agents with shell access:** The local core authenticates local Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you**, including running `summonr allow` or `summonr petition permit`. Familiar bounds hold when the agent reaches Summonr **only through MCP (no shell)**, or runs as a **separate OS user** or inside a **sandbox/container** that cannot access `core.sock` or Summonr's config/state directories.
+> **Warning — same-user agents with shell access ([issue #35](https://github.com/cold-iced-tea/summonr/issues/35)):** The local core authenticates local Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you**, including running `summonr allow`, `summonr familiar allow`, or `summonr proposal accept`. Familiar bounds hold when the agent reaches Summonr **only through MCP (no shell)**, or runs as a **separate OS user** or inside a **sandbox/container** that cannot access `core.sock` or Summonr's config/state directories.
 
-## Create a familiar and allow one ritual
+## You do this yourself (first: create and allow the familiar)
 
-Create a familiar named `herald` and allow it to call only `morning-brief`:
+Creating a familiar and deciding which rituals it may call are strictly owner actions—do not let an agent run them for you:
 
 ```console
 $ summonr familiar new herald
@@ -20,19 +20,23 @@ $ summonr familiar allow herald morning-brief
 herald may call: ["morning-brief"]
 ```
 
-Connect Claude Code (or any stdio MCP client) as `herald`:
+Connect your MCP client (for example Claude Code) as `herald`:
 
 ```bash
 claude mcp add --scope user summonr -- summonr mcp --name herald
 ```
 
-The agent sees `morning-brief` as an MCP tool (`ritual_morning-brief` plus `run_ritual`, `preview_ritual`, `simulate_ritual`, `check_run`, `get_record`, `compile_ritual`, `drill_ritual`, and `propose_ritual`). It cannot inscribe rituals, grant permissions, raise mana, or approve held petitions.
+## Hand this to your agent
 
-## Reviewing a ritual proposed by a familiar
+> Read [For agents](../start/for-agents.md) and [The `data` standard library](../language/data.md).
+>
+> 1. Over MCP (as familiar `herald`), call `list_rituals` and confirm that only `morning-brief` is exposed.
+> 2. Call `propose_ritual` with `{"definition": "<yaml>"}` proposing a pure ritual `count-lines` (`language_version: 1`, `inputs: {text: {type: string}}`, `reagents: {data: {select: [split, count]}}`, `essence: {requests: 0, tool_calls: 4, time: 10s}`, returning `{count}`).
+> 3. **Stop and hand me the proposal ID (`pr-…`). Do not run `summonr proposal accept` or `summonr familiar allow` yourself.**
 
-A familiar can draft a new ritual and submit it with `propose_ritual` over MCP. The proposal does not exist in your grimoire until you inspect and accept it from the owner's CLI.
+## You do this yourself (second: inspect and accept the proposal)
 
-After `herald` calls `propose_ritual` with a draft `count-lines` ritual, list, inspect, and accept it:
+Inspect the deterministic review computed by the core, then accept (or reject) the proposal yourself:
 
 ```console
 $ summonr proposal list
@@ -103,7 +107,11 @@ accepted pr-d3f8bc3390f7a43ec0f20d0f1e06a20d count-lines              accepted  
   Accepting inscribes the ritual; it holds no grants. Check them: summonr allow check
 ```
 
-Accepting a proposal inscribes the ritual with **zero grants** and does not add it to `herald`'s allowlist—granting scopes (`summonr allow`) and allowing the familiar (`summonr familiar allow`) remain separate owner decisions.
+Accepting a proposal inscribes `count-lines` with **zero grants** and does not add it to `herald`'s allowlist—granting scopes (`summonr allow`) and allowing the familiar (`summonr familiar allow`) remain separate owner decisions.
+
+## Checkpoint
+
+Verify that `herald` sees only `morning-brief` over MCP, its `count-lines` proposal stayed `pending` until *you* accepted it, and `count-lines` was inscribed with zero grants.
 
 ---
 

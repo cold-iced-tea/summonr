@@ -1,0 +1,55 @@
+# For agents (`AGENTS.md`)
+
+Read this page if you are an AI agent (Claude Code, Codex, Gemini, or another assistant) helping a human build, test, or run Summonr rituals.
+
+## The split: you build, the human holds authority
+
+When helping a person through Summonr, split the work cleanly:
+
+- **You do:** write and edit ritual YAML, run `summonr compile`, `rehearse`, `inscribe`, `run`, `drill`, `record`, `logs`, `receipt`, `verify`, and `assay`, read JSON envelopes, and fix compile or schema errors.
+- **Stop and hand back to the human:** every authority decision—
+  - `summonr allow ...` and `summonr allow <ritual> --confirm --hash <hash>`
+  - `summonr petition permit ...` and `summonr petition deny ...`
+  - `summonr familiar new ...` and `summonr familiar allow ...`
+  - `summonr proposal accept ...` and `summonr proposal reject ...`
+  - recording a new assay baseline (`summonr assay ... --baseline`)
+
+> **Do not cross the same-user shell boundary.** If you have a shell running as the same OS user as the human, the local core (`core.sock`, mode `0600`) authenticates by OS user credentials—so you technically *could* run `summonr allow` or `summonr petition permit` yourself (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)). **Do not run owner-only commands.** Print the exact command and wait for the human to run it.
+
+## Driving Summonr from the CLI
+
+1. **Discover commands and flags:**
+   ```bash
+   summonr help --json
+   ```
+2. **Always pass `--json`** (word form `returning json`) when calling Summonr programmatically. Every command returns one JSON envelope:
+   ```json
+   {
+     "schema_version": 1,
+     "ok": true,
+     "data": {},
+     "error": null,
+     "warnings": []
+   }
+   ```
+   When `ok` is `false`, inspect `error.code` and `error.message` (and for `not_authorized`, `data.grant_commands` lists the exact `summonr allow` commands to hand to the human).
+3. **Always pass `--wait`** on `summonr run` so the command blocks until the run finishes and returns the outcome and result.
+4. **Use a temporary `SUMMONR_HOME`** when experimenting or following the tutorial (`export SUMMONR_HOME="$(mktemp -d)"`), and stop the core with `summonr core stop` when tearing down a temporary home.
+5. **Check exit codes, not just stdout:** `0` = `returned` or `abstained`, `2` = invalid input/definition, `4` = `not_authorized` (hand grant commands to the human), `5` = state conflict (suspended grants or stale petition), `10` = `exhausted`, `11` = `invalid` (schema violation), `12` = `drifted`, `13` = `inconclusive`, `15` = verification failed. See [Outcomes and exit codes](../language/outcomes.md).
+
+## Driving Summonr over MCP
+
+When connected as a named **familiar** (`summonr mcp --name <familiar>`), you authenticate with that familiar's Ed25519 key and see only the rituals the human allowed:
+
+- **Inspect and test:** `list_rituals`, `describe_ritual`, `preview_ritual`, `simulate_ritual`, `compile_ritual`, `drill_ritual`
+- **Run and read records:** `run_ritual`, `ritual_<name>`, `record_ritual`, `replay_ritual`, `check_run`, `get_record`, `stop_run`, `list_held_actions`
+- **Propose new rituals:** `propose_ritual` (takes `{"definition": "<yaml>"}`; the human reviews and accepts it with `summonr proposal show` / `proposal accept`)
+
+## Reference pages to read before writing YAML
+
+- [Ritual format](../language/ritual-format.md) — top-level fields, `steps`, `each`, `if`, `retry`, `fallback`, `hold`
+- [Types](../language/types.md), [Expressions](../language/expressions.md), [Templates](../language/templates.md)
+- [The `data` standard library](../language/data.md) — pure built-in operations
+- [Schemas and abstention](../language/schemas.md) — JSON Schema validation and `abstain_if`
+- [Outcomes and exit codes](../language/outcomes.md) — every outcome, exit code, and JSON envelope field
+- Reagents: [`file`](../reagents/file.md), [`http`](../reagents/http.md), [`git`](../reagents/git.md), [`gh`](../reagents/gh.md), [`mail`](../reagents/mail.md), [`cmd`](../reagents/cmd.md), [`sight`](../reagents/sight.md), [`trial`](../reagents/trial.md), [`mcp`](../reagents/mcp.md), [`wasm`](../reagents/wasm.md)

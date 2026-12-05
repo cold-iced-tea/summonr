@@ -1,12 +1,19 @@
 # 5. Petitions
 
-Reading notes is safe once granted; writing files is where mistakes stick. Mark a write step `hold: true` and Summonr pauses that write as a **petition** (an approval request waiting for the owner's hand).
+Reading notes is safe once granted; writing files is where mistakes stick. Mark a write step `hold: true` and Summonr pauses that write as a **petition** (an approval request waiting for the owner's hand), recording the full JSON arguments and the target file's digest. If the target changes before you approve, permitting is refused as **stale** (exit `5`).
 
-> **Note:** `hold: true` is opt-in per write step. A granted write step without `hold: true` runs immediately.
+> **Note:** `hold: true` is opt-in per write step. A granted write step without `hold: true` runs immediately. See [Ritual format](../language/ritual-format.md) and [The `file` reagent](../reagents/file.md).
 
-## Hold a file write in `morning-brief.yaml`
+## Hand this to your agent
 
-Update `morning-brief.yaml` to draft `/tmp/briefs/brief.md` with `file.write_text` and `hold: true`:
+> Read [For agents](../start/for-agents.md) and [The `file` reagent](../reagents/file.md).
+>
+> 1. Create `/tmp/briefs` and update `morning-brief.yaml` to classify one `note` and write `/tmp/briefs/brief.md` via `file.write_text` with `hold: true`, returning `{priority, petition}`.
+> 2. Run `summonr inscribe morning-brief.yaml --replace --json`. **Stop and hand me the `summonr allow` command for `file.write_text` on `root=/tmp/briefs`—do not run `summonr allow` yourself.**
+> 3. After I grant it, run `summonr run morning-brief --arg note="Production database root partition is at 96% and backups just failed." --wait --json` (expect exit `0`, `brief.md` not yet written).
+> 4. **Stop and hand me the `petition` ID (`p-…`) and `run` ID (`s-…`). Do not run `summonr petition permit` or `deny` yourself.**
+
+## What the ritual and commands look like
 
 ```yaml
 language_version: 1
@@ -48,12 +55,11 @@ return:
   petition: "${steps.save.output.petition}"
 ```
 
-Create `/tmp/briefs`, inscribe the ritual, grant `file.write_text` on `/tmp/briefs`, and run it *(pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
+*(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
 
 ```console
 $ mkdir -p /tmp/briefs
 $ summonr inscribe morning-brief.yaml --replace
-$ summonr allow morning-brief --from file --select write_text --on root=/tmp/briefs
 $ summonr run morning-brief --arg note="Production database root partition is at 96% and backups just failed." --wait
 {
   "petition": "p-91a1c279891ee9881eca07be2aa51c11",
@@ -63,59 +69,47 @@ $ summonr run morning-brief --arg note="Production database root partition is at
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
-The run finishes without writing `brief.md` and returns the pending petition ID (`p-…`).
+## You do this yourself
 
-## Inspect and permit the petition
+**Granting writes and permitting petitions are strictly owner decisions.** Even if your agent has a same-user shell and *could* run `summonr allow` or `summonr petition permit` (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)), run these yourself:
 
-List pending petitions with `summonr petition`:
+1. **Grant `file.write_text` on `/tmp/briefs`** (before your agent runs the ritual):
+   ```bash
+   summonr allow morning-brief --from file --select write_text --on root=/tmp/briefs
+   ```
+2. **Inspect the held write** (`summonr petition` prints the full `text` to be written and `bound to missing` when the file does not exist yet—once the file exists, petitions bind to its SHA-256 digest):
+   ```console
+   $ summonr petition
+   * 1 PETITIONS AWAIT
+     p-91a1c279891ee9881eca07be2aa51c11  ·  0s ago
+       One held action by "morning-brief" in run "s-392740916bff382236af4dec8af3899f": file.write_text
+       Arguments: {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: urgent (Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).)\n"}
+       Permitting authorizes this request only. The core checks the recorded and current grants before acting.
+                bound to missing
+                Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).
 
-```console
-$ summonr petition
-* 1 PETITIONS AWAIT
-  p-91a1c279891ee9881eca07be2aa51c11  ·  0s ago
-    One held action by "morning-brief" in run "s-392740916bff382236af4dec8af3899f": file.write_text
-    Arguments: {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: urgent (Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).)\n"}
-    Permitting authorizes this request only. The core checks the recorded and current grants before acting.
-             bound to missing
-             Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).
+     permit: summonr petition permit ID...   or   summonr petition permit all
+     deny:   summonr petition deny ID...     or   summonr petition deny all
+   ```
+3. **Permit the petition** to write `/tmp/briefs/brief.md`:
+   ```console
+   $ summonr petition permit p-91a1c279891ee9881eca07be2aa51c11
+     ✓ p-91a1c279891ee9881eca07be2aa51c11 applied file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: urgent (Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).)\n"} reported by the tool
+   ```
+4. **Optionally test `stale` (exit `5`) and `deny`**:
+   ```console
+   $ summonr run morning-brief --arg note="Please review PR #42 before Friday." --wait
+   $ printf '# Edited by hand\n' > /tmp/briefs/brief.md
+   $ summonr petition permit p-f560743e0eb1778e0ea5d0e7013da125
+     ≠ p-f560743e0eb1778e0ea5d0e7013da125 stale file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: normal (Routine request for a code review with a specific deadline.)\n"} file `brief.md` changed since held
 
-  permit: summonr petition permit ID...   or   summonr petition permit all
-  deny:   summonr petition deny ID...     or   summonr petition deny all
-```
+   $ summonr petition deny p-050cc0cae5acf530b6edbaf67cc22891
+     ⊘ p-050cc0cae5acf530b6edbaf67cc22891 denied file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: normal (This is a routine request for a code review with a specific deadline, but it does not indicate a system failure or data loss.)\n"}
+   ```
 
-Notice two things:
+## Checkpoint
 
-- **What you see for a file write:** today `summonr petition` prints the raw JSON `Arguments`—including the **full `text`** to be written, not a unified diff.
-- **`bound to missing`:** `brief.md` did not exist yet when the petition was created, so Summonr recorded that the target was absent. Once the file exists, subsequent petitions bind to its SHA-256 digest.
-
-Permit the petition to perform the write:
-
-```console
-$ summonr petition permit p-91a1c279891ee9881eca07be2aa51c11
-  ✓ p-91a1c279891ee9881eca07be2aa51c11 applied file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: urgent (Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).)\n"} reported by the tool
-```
-
-`/tmp/briefs/brief.md` now exists with the exact text you approved.
-
-## Stale petitions and `deny`
-
-If the target changes after the petition was created, permitting it is refused as **stale** (exit code `5`):
-
-```console
-$ summonr run morning-brief --arg note="Please review PR #42 before Friday." --wait
-$ printf '# Edited by hand\n' > /tmp/briefs/brief.md
-$ summonr petition permit p-f560743e0eb1778e0ea5d0e7013da125
-  ≠ p-f560743e0eb1778e0ea5d0e7013da125 stale file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: normal (Routine request for a code review with a specific deadline.)\n"} file `brief.md` changed since held
-```
-
-To discard a pending petition without writing anything, deny it:
-
-```console
-$ summonr petition deny p-050cc0cae5acf530b6edbaf67cc22891
-  ⊘ p-050cc0cae5acf530b6edbaf67cc22891 denied file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: normal (This is a routine request for a code review with a specific deadline, but it does not indicate a system failure or data loss.)\n"}
-```
-
-Every petition decision—`applied`, `stale`, or `denied`—is sealed onto the receipt chain. Inspect those receipts in [Chapter 6: Receipts and records](06-receipts.md).
+Verify that `/tmp/briefs/brief.md` did not exist until *you* ran `summonr petition permit`, and save the run ID (`s-…`) for [Chapter 6: Receipts and records](06-receipts.md).
 
 ---
 

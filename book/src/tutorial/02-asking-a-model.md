@@ -1,10 +1,21 @@
 # 2. Asking a model
 
-Parsing lines belongs in code. Deciding whether a note is urgent belongs to a model—bounded by a JSON schema and allowed to **abstain** (explicitly decline to decide, which blocks any downstream writes in its scope).
+Parsing lines belongs in code. Deciding whether a note is urgent belongs to a model—bounded by a JSON schema and allowed to **abstain** (explicitly decline to decide, which blocks any downstream writes in its scope). When a reply violates the schema, Summonr stops the run as `invalid` (exit `11`); when `abstain_if` triggers, it stops cleanly as `abstained` (`KEPT SILENCE`, exit `0`) instead of forcing a guess.
 
-## Add a model step with a schema and `abstain_if`
+See [Schemas and abstention](../language/schemas.md) and [Outcomes and exit codes](../language/outcomes.md) for the exact rules.
 
-Replace `morning-brief.yaml` with this version that classifies one note:
+## Hand this to your agent
+
+> Read [Schemas and abstention](../language/schemas.md) and [Outcomes and exit codes](../language/outcomes.md).
+>
+> 1. Replace `morning-brief.yaml` with a single-note classifier (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `essence: {requests: 1, tokens: 2000, time: 60s}`) whose `classify` model step enforces a JSON schema with required `priority` (`urgent | normal | abstain`) and `reason` (`string`), and sets `abstain_if: output.priority == "abstain"`.
+> 2. Compile and re-inscribe with `summonr inscribe morning-brief.yaml --replace --json`.
+> 3. Run two cases with `--wait --json` (adding `--model <provider>/<model>` if using a provider other than Ollama):
+>    - `"Production database root partition is at 96% and backups just failed."` → expect `outcome: "returned"`, `priority: "urgent"`.
+>    - `"Remember the thing from Tuesday?"` → expect `outcome: "abstained"`, `priority: "abstain"`.
+> 4. Report both outcomes, reasons, and token counts back to me.
+
+## What the ritual and commands look like
 
 ```yaml
 language_version: 1
@@ -36,15 +47,7 @@ return:
   reason: "${steps.classify.output.reason}"
 ```
 
-Notice three things:
-
-- **`model: ollama/qwen3:4b`**: the model backend for this ritual. Pass `--model <provider>/<model>` on `summonr run` to use any other configured provider (OpenAI-compatible, Anthropic, or a custom `providers:` entry in `config.yaml`).
-- **`schema`**: Summonr checks the model's reply against this JSON schema before any later step sees it. A reply that fails to parse or violates the schema ends the run as `invalid` (exit 11).
-- **`abstain_if`**: a condition over the step's own output (`output.<field>`). When true, the run ends `abstained` (`KEPT SILENCE`, exit 0) instead of forcing a guess.
-
-## Run a clear case and an abstention
-
-Re-inscribe with `--replace` and run both a clear urgent note and a vague note. *(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`; phrasing and token counts vary by model.)*
+*(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`; phrasing and token counts vary by model.)*
 
 ```console
 $ summonr inscribe morning-brief.yaml --replace
@@ -70,11 +73,15 @@ $ summonr run morning-brief --arg note="Remember the thing from Tuesday?" --wait
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
-Both exit with code `0`, but the **elegy** (run record) distinguishes `returned` from `abstained` so callers can route abstentions to a human queue.
+## You do this yourself
 
-*(To unit-test ritual branching without hitting a model server, see offline drills and replay in [Chapter 7: Testing](07-testing.md).)*
+No authority decision is needed yet: `morning-brief` still holds zero tool grants and cannot touch files or external services. Decide whether the model's `abstain` threshold matches what you want routed to a human queue.
 
-Next, see how hard per-run ceilings stop runaway batches in [Chapter 3: Mana](03-mana.md).
+## Checkpoint
+
+Verify that the clear outage note ends `returned` (`priority: "urgent"`) and the vague note ends `abstained` (`ELEGY KEPT SILENCE`, exit `0`), both using `1 requests`.
+
+*(To unit-test ritual branching offline without hitting a model server, see [Chapter 7: Testing](07-testing.md).)* Next, see how hard per-run ceilings stop runaway batches in [Chapter 3: Mana](03-mana.md).
 
 ---
 

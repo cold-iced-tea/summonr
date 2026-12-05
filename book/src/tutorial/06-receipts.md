@@ -1,19 +1,23 @@
 # 6. Receipts and records
 
-Every **summon** (run) leaves two kinds of records in the local **core** (daemon):
+Every **summon** (run) that starts leaves two kinds of records in the local **core** (daemon), regardless of outcome (`returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, or `drifted`), and every petition decision appends its own sealed entry:
 
-- An **elegy** (`summonr record RUN`) and **ledger** (`summonr logs RUN`): the full local record of inputs, model payloads, token usage, petitions, and chronological events.
-- An **epitaph** (`summonr receipt RUN`): a compact, fingerprint-only summary signed with the core's Ed25519 key and linked into a hash chain, so another party can verify what ran without receiving your private prompts or file contents.
+- An **elegy** (`summonr record RUN`) and **ledger** (`summonr logs RUN`): full local inputs, model payloads, token usage, petitions, and chronological events.
+- An **epitaph** (`summonr receipt RUN`): a compact, fingerprint-only summary signed with the core's Ed25519 key and linked into a hash chain, verifiable without exposing private prompts or file contents. *(Calls refused before a run starts—invalid input or missing grants—do not create a run epitaph; auth refusals go to the audit log.)*
 
-## Which outcomes get a receipt
+See [Outcomes and exit codes](../language/outcomes.md) for receipt verification exit codes (`15` on failure).
 
-Every run that starts commits an epitaph and a `summon.finished` audit-log row in the same SQLite transaction—regardless of outcome: `returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, and `drifted`. Petition decisions (`permit`, `deny`, `stale`, `failed`, `unverified`) also append their own sealed entries to the chain.
+## Hand this to your agent
 
-Requests refused *before* a run starts (syntax errors, invalid inputs, missing grants, or unauthorized calls) do not start a summon and do not create a run epitaph; authentication and RBAC refusals are recorded in the audit log.
+> Read [For agents](../start/for-agents.md) and [Outcomes and exit codes](../language/outcomes.md).
+>
+> 1. Using the run ID `s-…` from Chapter 5, run `summonr record <RUN> --json`, `summonr receipt <RUN> --json`, and `summonr verify --json` (expect exit `0`).
+> 2. Export a verifiable slice (`summonr receipt export 1 2 chain-export.json`), verify it (`summonr verify chain-export.json --json`), and print the current chain mark (`summonr chain mark`).
+> 3. Report the token usage from the ledger, the verification result, and the chain mark string back to me.
 
-## Read the elegy and ledger
+## What the commands and outputs look like
 
-Using the run ID from Chapter 5 (`s-392740916bff382236af4dec8af3899f`), run `summonr record` *(output below from the Gemma 4 26B run in Chapter 5)*:
+*(Outputs below from the Gemma 4 26B run in Chapter 5)*:
 
 ```console
 $ summonr record s-392740916bff382236af4dec8af3899f
@@ -38,15 +42,7 @@ $ summonr record s-392740916bff382236af4dec8af3899f
 * ELEGY AT REST (returned) · 00:00 · 1 requests · 114 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
   Exact outgoing payloads: add `returning json` (`--json`).
-```
 
-To print only the chronological event stream, run `summonr logs s-392740916bff382236af4dec8af3899f`.
-
-## Inspect, verify, and export the epitaph chain
-
-Print a run's signed epitaph and verify the entire local chain:
-
-```console
 $ summonr receipt s-392740916bff382236af4dec8af3899f
 * EPITAPH · morning-brief v1 · returned
   run        s-392740916bff382236af4dec8af3899f   by the owner
@@ -56,11 +52,7 @@ $ summonr receipt s-392740916bff382236af4dec8af3899f
 
 $ summonr verify
 ✓ 6 epitaph(s) verify
-```
 
-To share a verifiable slice of the chain (or anchor the chain head outside your database so whole-database rollback or tail truncation can be detected):
-
-```console
 $ summonr chain mark
 summonr-mark:v1:6:122a658cee1a4f591b50b541fa33d73c929e4994314a7b0a1da524ec85a7c08b  2026-12-05T21:24Z
   Paste this anywhere other people can see it: an email, a chat, a notebook.
@@ -72,9 +64,15 @@ $ summonr verify chain-export.json
 ✓ the exported chain verifies through #2
 ```
 
-If any exported receipt or local chain link fails signature or hash verification, `summonr verify` exits with code `15`.
+## You do this yourself
 
-Next, test your ritual offline with cassettes, strict replay, and drift assays in [Chapter 7: Testing](07-testing.md).
+Run `summonr verify` yourself if you want independent confirmation of the chain, and copy the `summonr chain mark` line outside the database (an email, chat, or notebook) if you need to detect whole-database rollback or tail truncation later.
+
+## Checkpoint
+
+Verify that `summonr receipt <RUN>` shows `✓ verifies`, `summonr verify` passes with exit `0`, and `chain-export.json` verifies independently.
+
+Next, test your ritual offline with drills, cassettes, and drift assays in [Chapter 7: Testing](07-testing.md).
 
 ---
 

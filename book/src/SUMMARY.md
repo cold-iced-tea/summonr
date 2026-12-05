@@ -7,6 +7,7 @@
 - [What Summonr is](start/what-summonr-is.md)
 - [Install and connect a model](start/install.md)
 - [The words](start/words.md)
+- [For agents](start/for-agents.md)
 
 # Tutorial: build your vizier
 
