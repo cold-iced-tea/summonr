@@ -2,7 +2,7 @@
 
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
-For the processes you run through Summonr. If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.
+That holds for the processes you run through Summonr. If your agent shares your OS user and shell, the wards bind the rituals it runs, not the agent itself ([isolate your agent](book/src/start/agent-isolation.md)).
 
 Summonr is a language and local daemon for processes that use LLMs. It is **not a library** you import: it runs as a separate background service (the **core**, listening on Unix socket `core.sock`, mode `0600`), and your CLI, scripts, or AI agents talk to it over the command line or MCP (Model Context Protocol). Keeping permission checks, budgets, and approvals outside the program being checked is the point.
 
