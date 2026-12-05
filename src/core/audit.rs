@@ -926,8 +926,8 @@ pub(crate) fn verify_evidence_bundle(
 mod tests {
     use super::*;
 
-    fn test_paths(label: &str) -> Paths {
-        let dir = std::env::temp_dir().join(format!("summonr-audit-{label}-{}", new_id("t")));
+    fn test_paths(label: &str) -> (crate::store::test_support::TempDir, Paths) {
+        let dir = crate::store::test_support::TempDir::new(&format!("summonr-audit-{label}"));
         let p = Paths {
             config: dir.join("config"),
             state: dir.join("state"),
@@ -936,12 +936,12 @@ mod tests {
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::create_dir_all(&p.state).unwrap();
         std::fs::create_dir_all(&p.runtime).unwrap();
-        p
+        (dir, p)
     }
 
     #[test]
     fn audit_log_chains_admin_mutations_and_blocks_update_delete() {
-        let p = test_paths("chain");
+        let (_temp, p) = test_paths("chain");
         let core = Core::open(p.clone()).unwrap();
 
         // Boot should have anchored config.loaded.
@@ -985,12 +985,11 @@ mod tests {
         drop(db);
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn startup_verification_fails_closed_on_offline_tampering() {
-        let p = test_paths("tamper");
+        let (_temp, p) = test_paths("tamper");
         {
             let core = Core::open(p.clone()).unwrap();
             assert_eq!(core.audit_verify().unwrap()["ok"], true);
@@ -1014,12 +1013,11 @@ mod tests {
         assert_eq!(av["problem"]["seq"], 1, "{av}");
 
         drop(core);
-        let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
     }
 
     #[test]
     fn audit_export_verify_bundle_and_prune_preserve_chain() {
-        let p = test_paths("bundle-prune");
+        let (_temp, p) = test_paths("bundle-prune");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
 
@@ -1069,12 +1067,11 @@ mod tests {
         assert_eq!(core.audit_verify().unwrap()["ok"], true);
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn execution_record_chaining_siem_export_and_tamper_detection() {
-        let p = test_paths("siem-tamper");
+        let (_temp, p) = test_paths("siem-tamper");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();
 
@@ -1135,12 +1132,11 @@ mod tests {
         assert_eq!(after["problem"]["seq"], exec_seq, "{after}");
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn verify_evidence_bundle_rejects_omitted_audit_entries() {
-        let p = test_paths("bundle-gap");
+        let (_temp, p) = test_paths("bundle-gap");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();
 
@@ -1177,12 +1173,11 @@ mod tests {
         );
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn audit_prune_rejects_i64_overflow_days_and_auditor_cannot_write_host_files() {
-        let p = test_paths("prune-overflow-auditor-file");
+        let (_temp, p) = test_paths("prune-overflow-auditor-file");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();
 
@@ -1237,6 +1232,5 @@ mod tests {
         assert!(ok["bundle"]["audit_log"].is_array());
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

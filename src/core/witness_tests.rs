@@ -8,8 +8,7 @@ use crate::link::CoreLink;
 fn pair() -> (Home, Home) {
     let a = Home::new("");
     let b = Home::new("");
-    let serving = a.core.clone();
-    std::thread::spawn(move || serving.serve());
+    a.start_server();
     for _ in 0..200 {
         if std::os::unix::net::UnixStream::connect(a.core.paths.socket()).is_ok() {
             break;
@@ -419,8 +418,7 @@ fn add_witness(b: &Home, name: &str) -> Home {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let paths = w.core.paths.clone();
     std::thread::spawn(move || crate::listen::serve(listener, paths));
-    let serving = w.core.clone();
-    std::thread::spawn(move || serving.serve());
+    w.start_server();
     for _ in 0..200 {
         if std::os::unix::net::UnixStream::connect(w.core.paths.socket()).is_ok() {
             break;

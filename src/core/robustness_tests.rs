@@ -1,11 +1,12 @@
 use super::*;
-fn paths() -> Paths {
-    let root = std::env::temp_dir().join(new_id("summonr-core-test"));
-    Paths {
+fn paths() -> (crate::store::test_support::TempDir, Paths) {
+    let root = crate::store::test_support::TempDir::new("summonr-core-test");
+    let paths = Paths {
         runtime: root.join("run"),
         state: root.join("state"),
         config: root.join("config"),
-    }
+    };
+    (root, paths)
 }
 fn install(core: &Core) {
     let def: Ritual = serde_json::from_value(json!({"ritual":"test","model":"mock/keyword","steps":[{"id":"answer","model":{"prompt":"receipt"}}],"return":{"answer":"${steps.answer.output}"}})).unwrap();
@@ -42,7 +43,7 @@ fn install_job_ritual(c: &Core, version: u32) {
 }
 #[test]
 fn concurrent_job_workers_execute_pinned_ritual_and_account_for_every_item() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install_job_ritual(&c, 1);
     let items:Vec<_>=(0..16).map(|i|json!({"id":format!("receipt-{i}"),"version":"snapshot-1","args":{"text":"{\"amounts_minor\":[100,25]}"}})).collect();
@@ -107,11 +108,10 @@ fn concurrent_job_workers_execute_pinned_ritual_and_account_for_every_item() {
         )
         .is_err());
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 #[test]
 fn jobs_reject_writes_and_unbounded_inference() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
     assert!(c
@@ -124,12 +124,11 @@ fn jobs_reject_writes_and_unbounded_inference() {
     assert!(reagent::check_job_effect(true, "read").is_ok());
     assert!(reagent::check_job_effect(true, "pure").is_ok());
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn second_core_cannot_recover_live_runs() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     c.insert_summon(
         "live",
@@ -148,11 +147,10 @@ fn second_core_cannot_recover_live_runs() {
     let recovered = Core::open(p.clone()).unwrap();
     assert_eq!(recovered.summon("live").unwrap()["outcome"], "interrupted");
     drop(recovered);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 #[test]
 fn storage_failure_blocks_new_execution() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
     c.db.lock().unwrap().execute_batch("CREATE TRIGGER no_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'injected disk failure'); END;").unwrap();
@@ -167,11 +165,10 @@ fn storage_failure_blocks_new_execution() {
             .unwrap();
     assert_eq!(n, 0);
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 #[test]
 fn terminal_event_and_state_commit_together() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     c.insert_summon(
         "live",
@@ -207,11 +204,10 @@ fn terminal_event_and_state_commit_together() {
             .unwrap();
     assert_eq!(n, 0);
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 #[test]
 fn idempotent_submission_reuses_run_and_rejects_changed_inputs() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
     let request = json!({"target":"test","idempotency_key":"task-1"});
@@ -238,11 +234,10 @@ fn idempotent_submission_reuses_run_and_rejects_changed_inputs() {
     assert_eq!(r2["warnings"], r1["warnings"]);
     assert_eq!(r2["reused"], true);
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 #[test]
 fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let id = c.propose(
         "s",
@@ -287,11 +282,10 @@ fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
         .petition_decide(json!({"ids":[id],"permit":true}))
         .is_err());
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 #[test]
 fn concurrent_decisions_claim_once() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let id = c.propose(
         "s",
@@ -330,11 +324,10 @@ fn concurrent_decisions_claim_once() {
         1
     );
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 #[test]
 fn caller_hash_and_limits_are_checked_without_inference() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
     assert!(c
@@ -351,12 +344,11 @@ fn caller_hash_and_limits_are_checked_without_inference() {
     assert_eq!(r.def.essence.requests, Some(0));
     assert_eq!(r.def.essence.tokens, Some(10));
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn malformed_rpc_fields_never_default_into_actions() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let bad = vec![
         ("invoke", json!({"targte":"test"})),
@@ -416,12 +408,11 @@ fn malformed_rpc_fields_never_default_into_actions() {
         0
     );
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn corrupt_storage_is_an_error_not_an_empty_result() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
     c.db.lock()
@@ -447,12 +438,11 @@ fn corrupt_storage_is_an_error_not_an_empty_result() {
         "storage_failed"
     );
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn cancellation_is_visible_until_terminal_outcome() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     c.insert_summon(
         "waiting",
@@ -489,7 +479,6 @@ fn cancellation_is_visible_until_terminal_outcome() {
         false
     );
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 struct CannedChat;
@@ -529,7 +518,7 @@ impl crate::io::Io for CannedChat {
 
 #[test]
 fn replaying_an_ollama_model_run_makes_no_backend_requests() {
-    let p = paths();
+    let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     // A listener that counts connections stands in for the model backend.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -610,12 +599,11 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
         "replay opened a connection to the model backend"
     );
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn core_key_is_stable_across_reopen() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let first = c.dispatch("identity", json!({})).unwrap();
     drop(c);
@@ -631,12 +619,11 @@ fn core_key_is_stable_across_reopen() {
     assert_eq!(mode, 0o600);
     assert_eq!(std::fs::read_to_string(p.config.join("core.pub")).unwrap().trim(), first["key"]);
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn principals_from_an_earlier_build_become_familiars() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     drop(c);
     // What earlier builds left: a principals table, a principal column and
@@ -660,12 +647,11 @@ fn principals_from_an_earlier_build_become_familiars() {
     assert!(p.config.join("familiars/old.key").exists());
     assert!(!p.config.join("principals").exists());
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn patrons_from_an_earlier_build_become_familiars() {
-    let p = paths();
+    let (_temp, p) = paths();
     drop(Core::open(p.clone()).unwrap());
     {
         let db = rusqlite::Connection::open(p.db()).unwrap();
@@ -687,12 +673,11 @@ fn patrons_from_an_earlier_build_become_familiars() {
     assert!(p.config.join("familiars/mid.key").exists());
     assert!(!p.config.join("patrons").exists());
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_items() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let def_path = p.state.parent().unwrap().join("batch-inc.json");
     std::fs::write(
@@ -764,12 +749,11 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
     assert_eq!(verified["ok"], true, "{verified}");
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let def_path = p.state.parent().unwrap().join("two-step.json");
     std::fs::write(
@@ -842,12 +826,11 @@ fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
     assert_eq!(err.code, "invalid_invocation", "{err:?}");
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn non_idempotent_write_is_fenced_on_retry_and_revive_while_recast_clears_fence() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
     std::fs::create_dir_all(&root).unwrap();
@@ -982,12 +965,11 @@ return: {{out: "${{steps.append.output}}"}}
     );
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn idempotent_write_returns_cached_result_on_revive_and_allows_redispatch() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
     std::fs::create_dir_all(&root).unwrap();
@@ -1088,12 +1070,11 @@ return: {{out: "${{steps.save.output}}"}}
     assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "hello");
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn petition_for_missing_authority_grants_when_permitted() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
     std::fs::create_dir_all(&root).unwrap();
@@ -1143,12 +1124,11 @@ return: {{out: "${{steps.w.output}}"}}
     assert_eq!(std::fs::read_to_string(root.join("hi.txt")).unwrap(), "ok");
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn operator_fence_reconciliation_and_petition_ttl_expiry() {
-    let p = paths();
+    let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     std::fs::write(p.config.join("config.yaml"), "petition_ttl: \"10s\"\n").unwrap();
     let c = Core::open(p.clone()).unwrap();
@@ -1202,7 +1182,6 @@ fn operator_fence_reconciliation_and_petition_ttl_expiry() {
     assert_eq!(expired[0]["id"], pid);
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -1211,8 +1190,7 @@ fn event_subscription_streams_backlog_and_live_events() {
     let c = h.core.clone();
     let p = c.paths.clone();
     c.emit("sub-1", "step", "backlog", json!({"n": 1}));
-    let srv = c.clone();
-    let handle = std::thread::spawn(move || srv.serve());
+    h.start_server();
     for _ in 0..40 {
         if std::os::unix::net::UnixStream::connect(p.socket()).is_ok() {
             break;
@@ -1234,13 +1212,11 @@ fn event_subscription_streams_backlog_and_live_events() {
     assert_eq!(second["data"]["n"], 2);
 
     drop(rx);
-    c.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = handle.join();
 }
 
 #[test]
 fn revive_does_not_repeat_non_idempotent_writes_inside_child_rituals() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
     std::fs::create_dir_all(&root).unwrap();
@@ -1322,12 +1298,11 @@ return: {{ok: true}}
     );
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn identical_writes_in_each_loop_and_idless_steps_all_execute() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
     std::fs::create_dir_all(&root).unwrap();
@@ -1395,12 +1370,11 @@ return: {{ok: true}}
     );
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn revive_preserves_child_model_limits_and_caller() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let child_path = p.config.join("child-m.yaml");
     std::fs::write(
@@ -1472,12 +1446,11 @@ return: {out: "${steps.call.output.out}"}
     assert_eq!(child_model, "mock/child-model");
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn session_bid_charges_tokens_even_when_schema_check_fails() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let sid = c
         .dispatch(
@@ -1508,12 +1481,76 @@ fn session_bid_charges_tokens_even_when_schema_check_fails() {
     assert_eq!(state["used_requests"], 1);
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn run_admission_checks_settings_on_resolved_model_sites() {
+    let h = super::test_home::Home::new(
+        "providers:\n  settings-test: {kind: openai, url: 'http://127.0.0.1:9'}\n",
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "settings-child",
+            "model": "ollama/model",
+            "settings": {"num_ctx": 16384},
+            "steps": [{"id": "expand", "each": "item in [1]", "steps": [
+                {"id": "answer", "model": {"prompt": "hello"}}
+            ]}],
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "settings-parent",
+            "steps": [{"id": "call-child", "ritual": "settings-child"}],
+        }),
+        false,
+    );
+    let err = h
+        .call(
+            "invoke",
+            json!({"target": "settings-parent", "model": "settings-test/model"}),
+        )
+        .unwrap_err();
+    assert_eq!((err.code.as_str(), err.exit), ("invalid_invocation", 2));
+    for part in ["call-child", "expand/answer", "num_ctx", "openai"] {
+        assert!(err.message.contains(part), "{}", err.message);
+    }
+    h.call("rehearse", json!({"target": "settings-parent"}))
+        .unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "settings-pinned",
+            "settings": {"num_ctx": 16384},
+            "steps": [{"id": "fixed", "model": {"name": "ollama/model", "prompt": "hello"}}],
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "settings-pinned-parent",
+            "steps": [{"id": "call-child", "ritual": "settings-pinned"}],
+        }),
+        false,
+    );
+    h.call("rehearse", json!({"target": "settings-pinned-parent", "model": "settings-test/model"}))
+        .unwrap();
+    let err = h.call("invoke", json!({
+        "target": "settings-pinned-parent", "model": "settings-test/model",
+        "settings": {"num_predict": "0"},
+    })).unwrap_err();
+    assert_eq!((err.code.as_str(), err.exit), ("invalid_invocation", 2));
+    assert!(err.message.contains("fixed") && err.message.contains("ollama/model"), "{}", err.message);
+
+    let summons: i64 = h.core.db.lock().unwrap()
+        .query_row("SELECT COUNT(*) FROM summons", [], |row| row.get(0)).unwrap();
+    assert_eq!(summons, 0);
 }
 
 #[test]
 fn cost_budget_fails_closed_on_unpriced_model_before_dispatch() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let dir = p.state.parent().unwrap();
     let f = dir.join("unpriced.yaml");
@@ -1559,12 +1596,11 @@ return:
     );
 
     drop(c);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cost_budget_charges_rate_card_and_exhausts_on_overrun() {
-    let p = paths();
+    let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     std::fs::write(
         p.config.join("config.yaml"),
@@ -1607,12 +1643,11 @@ return:
     );
 
     drop(c);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn session_cost_budget_enforces_pricing_and_cap() {
-    let p = paths();
+    let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     std::fs::write(
         p.config.join("config.yaml"),
@@ -1641,7 +1676,6 @@ fn session_cost_budget_enforces_pricing_and_cap() {
     );
 
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -1946,7 +1980,7 @@ return: {path: "${steps.wt.output.path}"}
 
 #[test]
 fn a_ritual_points_at_any_project_under_a_granted_directory_and_nowhere_else() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let base = p.state.parent().unwrap().join("work");
     let secret = p.state.parent().unwrap().join("secret");
@@ -2040,12 +2074,11 @@ return: {direct: "${steps.direct.output.text}", child: "${steps.child.output.tex
         assert!(error.contains("not authorized") && error.contains("symlink"), "{target}/{path}: {error}");
     }
     drop(c);
-    std::fs::remove_dir_all(p.state.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn ping_names_the_home_config_and_backend_the_core_loaded() {
-    let p = paths();
+    let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let ping = c.dispatch("ping", json!({})).unwrap();
     let home = p.state.parent().unwrap();
@@ -2055,5 +2088,4 @@ fn ping_names_the_home_config_and_backend_the_core_loaded() {
     assert_eq!(ping["ollama_url"], json!(c.cfg.ollama_url()), "{ping}");
     assert!(ping["ollama_url"].as_str().unwrap().starts_with("http"), "{ping}");
     drop(c);
-    std::fs::remove_dir_all(home).unwrap();
 }

@@ -1,6 +1,7 @@
 //! Throwaway git repositories for tests: a bare `origin.git`, a clone `main`
 //! on master with one commit, and a worktree `wt-feature` on branch
 //! `feature` one commit ahead. Built with the real git, no network.
+use crate::store::test_support::TempDir;
 use crate::util::{Config, RepoConfig};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +9,7 @@ use std::process::Command;
 pub struct Fixture {
     pub root: PathBuf,
     pub cfg: Config,
+    _temp: TempDir,
 }
 
 impl Fixture {
@@ -19,12 +21,6 @@ impl Fixture {
     }
     pub fn origin(&self) -> PathBuf {
         self.root.join("origin.git")
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -59,7 +55,8 @@ pub fn fixture() -> Fixture {
 
 /// The same, under a subdirectory name (to test awkward paths).
 pub fn fixture_at(sub: &str) -> Fixture {
-    let root = std::env::temp_dir().join(crate::util::new_id("summonr-git")).join(sub);
+    let temp = TempDir::new("summonr-git");
+    let root = temp.join(sub);
     std::fs::create_dir_all(&root).unwrap();
     sh(&root, &["init", "-q", "--bare", "-b", "master", "origin.git"]);
     sh(&root, &["clone", "-q", "origin.git", "main"]);
@@ -78,5 +75,5 @@ pub fn fixture_at(sub: &str) -> Fixture {
         "demo".into(),
         RepoConfig { path: main.to_string_lossy().into_owned(), trunk: "master".into(), remote: "origin".into(), test: Some("true".into()), disposable: vec![] },
     );
-    Fixture { root, cfg }
+    Fixture { root, cfg, _temp: temp }
 }

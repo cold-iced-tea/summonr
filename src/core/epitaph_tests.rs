@@ -68,7 +68,7 @@ fn chain_links_in_order() {
 
 #[test]
 fn children_are_listed_by_parent() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let done = h.run(json!({"target":"inbox-triage","model":"mock/keyword","args":{"count":1,"apply":false}}));
     let parent = done["id"].as_str().unwrap().to_string();
     let all = epitaphs(&h.core);
@@ -78,7 +78,6 @@ fn children_are_listed_by_parent() {
     assert_eq!(parent_body["children"], json!(child_hashes));
     let parent_seq = all.iter().find(|e| e.1 == parent).unwrap().0;
     assert!(all.iter().filter(|e| e.1 != parent).all(|e| e.0 < parent_seq), "children end first");
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -92,7 +91,7 @@ fn epitaph_holds_no_contents() {
 
 #[test]
 fn interrupted_runs_get_epitaphs_and_large_batches_stay_small() {
-    let root = std::env::temp_dir().join(new_id("summonr-epitaph-recover"));
+    let root = crate::store::test_support::TempDir::new("summonr-epitaph-recover");
     let p = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
     drop(Core::open(p.clone()).unwrap());
     {
@@ -119,7 +118,6 @@ fn interrupted_runs_get_epitaphs_and_large_batches_stay_small() {
     assert_eq!(body["fingerprints"]["events"]["count"], 1001, "a thousand events plus the recovery's end");
     assert!(all[0].3.len() < 4096, "body is {} bytes", all[0].3.len());
     drop(c);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 // ------------------------------------------------------------------ verify
@@ -310,7 +308,7 @@ fn a_malformed_salt_is_a_problem_not_a_crash() {
 
 #[test]
 fn child_epitaphs_record_who_asked_for_the_root() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let started = h.call("invoke", json!({"target":"inbox-triage","model":"mock/keyword","caller":"agent","args":{"count":1,"apply":false}})).unwrap();
     h.call("wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
     let all = epitaphs(&h.core);
@@ -320,7 +318,6 @@ fn child_epitaphs_record_who_asked_for_the_root() {
         assert_eq!(body["caller"], "agent", "{}", e.1);
     }
     assert_eq!(h.call("chain_verify", json!({})).unwrap()["ok"], true);
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -342,7 +339,7 @@ fn an_event_reveal_binds_its_number() {
 
 #[test]
 fn a_recovered_parent_lists_its_recovered_children() {
-    let root = std::env::temp_dir().join(new_id("summonr-epitaph-tree"));
+    let root = crate::store::test_support::TempDir::new("summonr-epitaph-tree");
     let p = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
     drop(Core::open(p.clone()).unwrap());
     {
@@ -362,7 +359,6 @@ fn a_recovered_parent_lists_its_recovered_children() {
     assert_eq!(body["children"], json!([child.5]), "the child is sealed first and listed");
     assert!(child.0 < parent.0);
     drop(c);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

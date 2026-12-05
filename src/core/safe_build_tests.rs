@@ -67,7 +67,6 @@ fn plain_replay_of_a_live_write_is_simulated_and_changes_nothing() {
     assert_eq!(effect["state"], "simulated", "{replayed}");
     assert_eq!(effect["evidence"]["class"], "simulated by the runtime");
     assert!(!replayed.to_string().contains("observed by the runtime"));
-    std::fs::remove_dir_all(&mail).ok();
 }
 
 #[test]
@@ -84,7 +83,6 @@ fn plain_replay_of_a_held_write_files_no_petition() {
     }
     assert_eq!(h.petitions(), 0);
     assert!(mail.join("mail/Inbox/001.eml").exists());
-    std::fs::remove_dir_all(&mail).ok();
 }
 
 #[test]
@@ -98,7 +96,6 @@ fn a_cassette_recorded_while_simulating_replays_without_simulating() {
     assert_eq!(replayed["outcome"], "returned", "{replayed}");
     assert_eq!(move_effect(&replayed)["state"], "simulated", "{replayed}");
     assert!(mail.join("mail/Inbox/001.eml").exists());
-    std::fs::remove_dir_all(&mail).ok();
 }
 
 // ------------------------------------- Ruling 27: pure operations are live

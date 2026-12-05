@@ -314,8 +314,8 @@ pub(crate) mod tests {
         0x0f, 0xd2, 0xe0, 0xff, 0xd2, 0x90, 0x00, 0x00,
     ];
 
-    fn tmp() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(crate::util::new_id("summonr-sight"));
+    fn tmp() -> crate::store::test_support::TempDir {
+        let d = crate::store::test_support::TempDir::new("summonr-sight");
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -361,7 +361,6 @@ pub(crate) mod tests {
             assert_eq!(h["sha256"], crate::util::sha256_hex(data));
             assert!(sel.lock().unwrap().contains(&issue_key(&h).unwrap()));
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -377,7 +376,6 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         assert!(sel.lock().unwrap().is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -406,7 +404,6 @@ pub(crate) mod tests {
             Err(Fail::Invalid(m)) => assert!(m.contains("100-byte limit"), "{m}"),
             other => panic!("{other:?}"),
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -425,7 +422,6 @@ pub(crate) mod tests {
             Err(Fail::Exhausted(m)) => assert!(m.contains("deadline"), "{m}"),
             other => panic!("{other:?}"),
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -448,7 +444,6 @@ pub(crate) mod tests {
             Err(Fail::Invalid(m)) => assert!(m.contains("100-byte limit"), "{m}"),
             other => panic!("{other:?}"),
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -467,7 +462,6 @@ pub(crate) mod tests {
             assert!(r.is_err(), "{p}");
         }
         assert!(sel.lock().unwrap().is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -484,7 +478,6 @@ pub(crate) mod tests {
             let r = reagent::call(None, "sight", "read_image", &json!({"root":root,"path":"a.png"}), &auth(&g, &sel));
             assert!(matches!(r, Err(Fail::Denied(_))), "{r:?}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -512,7 +505,6 @@ pub(crate) mod tests {
         }
         std::fs::remove_file(dir.join("a.png")).unwrap();
         assert!(matches!(load_verified(&h, DEFAULT_MAX_BYTES), Err(Fail::Failed(m)) if m.contains("stale image")));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -528,6 +520,5 @@ pub(crate) mod tests {
             Err(Fail::Failed(m)) => assert!(m.contains("stale image"), "{m}"),
             other => panic!("{other:?}"),
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

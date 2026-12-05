@@ -827,7 +827,8 @@ stages:
         use std::process::Command;
 
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/11-test-lab");
-        let home = std::env::temp_dir().join(new_id("summonr-test-lab"));
+        let temp = crate::store::test_support::TempDir::new("summonr-test-lab");
+        let home = temp.join("home");
         let setup = Command::new("python3")
             .arg("-B")
             .arg(example.join("prepare.py"))
@@ -876,12 +877,11 @@ stages:
             }
         }
         drop(core);
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
     fn rite_gates_and_assumption_reopening() {
-        let tmp = std::env::temp_dir().join(format!("summonr-rite-test-{}", new_id("t")));
+        let tmp = crate::store::test_support::TempDir::new("summonr-rite-test");
         std::fs::create_dir_all(&tmp).unwrap();
         let core = test_core(&tmp.join("home"));
 
@@ -977,6 +977,5 @@ stages:
         assert_eq!(resumed["stages"][1]["gate_status"], "pending_owner");
         assert_eq!(resumed["stages"][2]["status"], "reopened");
 
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

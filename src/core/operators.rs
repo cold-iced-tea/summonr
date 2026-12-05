@@ -459,8 +459,8 @@ mod tests {
     use super::*;
     use crate::envelope::{new_nonce, open_reply, seal_request};
 
-    fn test_paths(label: &str) -> Paths {
-        let dir = std::env::temp_dir().join(format!("summonr-rbac-{label}-{}", new_id("t")));
+    fn test_paths(label: &str) -> (crate::store::test_support::TempDir, Paths) {
+        let dir = crate::store::test_support::TempDir::new(&format!("summonr-rbac-{label}"));
         let p = Paths {
             config: dir.join("config"),
             state: dir.join("state"),
@@ -469,7 +469,7 @@ mod tests {
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::create_dir_all(&p.state).unwrap();
         std::fs::create_dir_all(&p.runtime).unwrap();
-        p
+        (dir, p)
     }
 
     fn signed_call(core: &Arc<Core>, key: &keys::Keypair, method: &str, params: Value) -> Result<Value, RpcErr> {
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn rbac_enforces_roles_and_logs_denials_to_audit_log() {
-        let p = test_paths("roles");
+        let (_temp, p) = test_paths("roles");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
 
@@ -536,12 +536,11 @@ mod tests {
         assert_eq!(err3.code, "not_authorized");
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn policy_author_and_agent_runner_roles_are_separated() {
-        let p = test_paths("author-vs-runner");
+        let (_temp, p) = test_paths("author-vs-runner");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
 
@@ -572,6 +571,5 @@ mod tests {
         assert!(inv["summon"].is_string(), "expected summon id in {inv}");
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

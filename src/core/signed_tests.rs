@@ -40,7 +40,7 @@ fn receipt(h: &Home, a: &Agent, extra: Value) -> Value {
 
 /// The demo triage, with its classifier pinned by the owner to the mock model:
 /// a signed agent may not choose the model itself.
-fn mock_triage() -> (Home, PathBuf) {
+fn mock_triage() -> (Home, crate::store::test_support::TempDir) {
     let (h, mail) = Home::triage();
     let text = std::fs::read_to_string(repo("tests/fixtures/rituals/classify-message.yaml")).unwrap();
     let mocked: String = text
@@ -96,7 +96,7 @@ fn b_cannot_get_wait_or_cancel_a_run() {
 
 #[test]
 fn petitions_are_scoped_to_owner() {
-    let (h, mail) = mock_triage();
+    let (h, _mail) = mock_triage();
     let a = agent(&h, "alpha", &["inbox-triage"]);
     let b = agent(&h, "beta", &["inbox-triage"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
@@ -107,7 +107,6 @@ fn petitions_are_scoped_to_owner() {
     assert_eq!(mine[0]["status"], "pending");
     let theirs = signed(&h, &b, "petitions", json!({"status": "all"})).unwrap();
     assert_eq!(theirs, json!([]));
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -228,13 +227,12 @@ fn smuggled_caller_ignored() {
 
 #[test]
 fn agent_restrictions_apply() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let a = agent(&h, "alpha", &["inbox-triage"]);
     let e = signed(&h, &a, "invoke", json!({"target":"inbox-triage","model":"mock/keyword","args":{"count":1,"hold":false}})).unwrap_err();
     assert_eq!(e.code, "not_authorized", "user_only input: {}", e.message);
     let e = signed(&h, &a, "invoke", json!({"target":"inbox-triage","record":"/tmp/nope.json"})).unwrap_err();
     assert_eq!(e.code, "not_authorized", "arbitrary host record path: {}", e.message);
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -257,7 +255,7 @@ fn clock_skew_reason_logged() {
 
 #[test]
 fn replay_after_restart_refused() {
-    let root = std::env::temp_dir().join(new_id("summonr-replay"));
+    let root = crate::store::test_support::TempDir::new("summonr-replay");
     let paths = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
     let c = Core::open(paths.clone()).unwrap();
     c.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
@@ -272,7 +270,6 @@ fn replay_after_restart_refused() {
     assert_eq!(e.code, "not_authenticated");
     assert!(c.last_refusal().unwrap().contains("replay"), "{:?}", c.last_refusal());
     drop(c);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -297,7 +294,7 @@ fn revoked_familiar_refused_next_request() {
 
 #[test]
 fn no_private_key_material_outside_key_files() {
-    let (h, mail) = mock_triage();
+    let (h, _mail) = mock_triage();
     let a = agent(&h, "alpha", &["inbox-triage"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
     signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
@@ -326,7 +323,6 @@ fn no_private_key_material_outside_key_files() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]

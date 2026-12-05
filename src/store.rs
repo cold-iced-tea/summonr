@@ -1,4 +1,9 @@
 //! SQLite ownership and checked read boundaries. Transactions stay explicit.
+
+#[cfg(test)]
+#[path = "temp_dir_tests.rs"]
+pub(crate) mod test_support;
+
 use crate::{
     ritual::{self, Grant},
     rpc::RpcErr,

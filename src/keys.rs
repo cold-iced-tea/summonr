@@ -395,16 +395,10 @@ pub fn load_with_passphrase(path: &Path, passphrase: Option<&str>) -> Result<Key
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::store::test_support::TempDir;
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-    }
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(crate::util::new_id("summonr-keys"));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(name)
     }
 
     #[test]
@@ -459,7 +453,8 @@ mod tests {
 
     #[test]
     fn save_refuses_overwrite_and_is_0600() {
-        let path = temp("k.key");
+        let dir = TempDir::new("summonr-keys");
+        let path = dir.join("k.key");
         save_new(&path, &generate()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -473,7 +468,8 @@ mod tests {
 
     #[test]
     fn load_round_trips_the_same_identity() {
-        let path = temp("k.key");
+        let dir = TempDir::new("summonr-keys");
+        let path = dir.join("k.key");
         let k = generate();
         save_new(&path, &k).unwrap();
         assert_eq!(load(&path).unwrap().public(), k.public());
@@ -481,7 +477,8 @@ mod tests {
 
     #[test]
     fn load_refuses_group_readable() {
-        let path = temp("k.key");
+        let dir = TempDir::new("summonr-keys");
+        let path = dir.join("k.key");
         save_new(&path, &generate()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         let err = load(&path).err().unwrap();
@@ -490,7 +487,8 @@ mod tests {
 
     #[test]
     fn encrypted_key_file_round_trips_and_rejects_wrong_or_missing_passphrase() {
-        let p = temp("enc.key");
+        let dir = TempDir::new("summonr-keys");
+        let p = dir.join("enc.key");
         let k = generate();
         save_new_with_passphrase(&p, &k, Some("correct horse battery staple")).unwrap();
         let raw = std::fs::read_to_string(&p).unwrap();
@@ -499,7 +497,6 @@ mod tests {
         assert!(load_with_passphrase(&p, Some("wrong")).is_err());
         let loaded = load_with_passphrase(&p, Some("correct horse battery staple")).unwrap();
         assert_eq!(loaded.public(), k.public());
-        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

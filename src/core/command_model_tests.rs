@@ -24,7 +24,7 @@ fn ritual(model: &str, retry: bool) -> Value {
 
 #[test]
 fn a_command_provider_answers_model_steps_and_replays_offline() {
-    let dir = std::env::temp_dir().join(new_id("summonr-cmdmodel-core"));
+    let dir = crate::store::test_support::TempDir::new("summonr-cmdmodel-core");
     std::fs::create_dir_all(&dir).unwrap();
     let count = dir.join("count");
     // Answers prose first, then JSON: the retry sees a fresh call.
@@ -66,7 +66,6 @@ fn a_command_provider_answers_model_steps_and_replays_offline() {
     let site = &print["sites"]["cmdwrong/default"];
     assert_eq!(site["kind"], "command", "{print}");
     assert!(site["digest"].as_str().unwrap().starts_with("command:"), "{print}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

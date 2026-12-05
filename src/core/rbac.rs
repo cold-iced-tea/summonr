@@ -657,8 +657,8 @@ mod tests {
     use super::*;
     use crate::outcome::Outcome;
 
-    fn test_paths(label: &str) -> Paths {
-        let dir = std::env::temp_dir().join(format!("summonr-rbac-guard-{label}-{}", new_id("t")));
+    fn test_paths(label: &str) -> (crate::store::test_support::TempDir, Paths) {
+        let dir = crate::store::test_support::TempDir::new(&format!("summonr-rbac-guard-{label}"));
         let p = Paths {
             config: dir.join("config"),
             state: dir.join("state"),
@@ -667,7 +667,7 @@ mod tests {
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::create_dir_all(&p.state).unwrap();
         std::fs::create_dir_all(&p.runtime).unwrap();
-        p
+        (dir, p)
     }
 
     #[test]
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn custom_role_and_reagent_guard_deny_unauthorized_calls_and_audit() {
-        let p = test_paths("reagent-guard");
+        let (_temp, p) = test_paths("reagent-guard");
         let dir = p.state.parent().unwrap().to_path_buf();
         let mail_root = dir.join("mail");
         std::fs::create_dir_all(mail_root.join("Inbox")).unwrap();
@@ -843,6 +843,5 @@ mod tests {
         ));
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

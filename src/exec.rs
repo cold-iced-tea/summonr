@@ -2136,7 +2136,7 @@ mod tests {
 
     struct Fixture {
         core: Arc<Core>,
-        root: PathBuf,
+        root: crate::store::test_support::TempDir,
     }
 
     impl Fixture {
@@ -2145,7 +2145,7 @@ mod tests {
         }
 
         fn with_config(yaml: &str) -> Self {
-            let root = std::env::temp_dir().join(new_id("summonr-exec"));
+            let root = crate::store::test_support::TempDir::new("summonr-exec");
             let paths = Paths {
                 runtime: root.join("run"),
                 state: root.join("state"),
@@ -2219,12 +2219,6 @@ mod tests {
                 .unwrap()
                 .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
                 .collect()
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 

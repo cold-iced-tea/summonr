@@ -143,8 +143,7 @@ fn fork_received_freezes_and_keeps_both() {
 // ------------------------------------------------------------ transport
 
 pub(super) fn serve(h: &Home) -> String {
-    let serving = h.core.clone();
-    std::thread::spawn(move || serving.serve());
+    h.start_server();
     for _ in 0..200 {
         if std::os::unix::net::UnixStream::connect(h.core.paths.socket()).is_ok() {
             break;
@@ -314,12 +313,13 @@ pub(super) fn callee_home_holding() -> Home {
 }
 
 pub(super) fn callee_home_with(source: &str) -> Home {
-    let root = std::env::temp_dir().join(new_id("summonr-pact-mail"));
+    let root = crate::store::test_support::TempDir::new("summonr-pact-mail");
     for f in ["Inbox", "Receipts"] {
         std::fs::create_dir_all(root.join("mail").join(f)).unwrap();
     }
     std::fs::write(root.join("mail/Inbox/001.eml"), "From: a@example.com\nSubject: order\n\nOrder 7").unwrap();
-    let h = Home::new(&format!("mail_root: \"{}\"\n", root.join("mail").display()));
+    let cfg = format!("mail_root: \"{}\"\n", root.join("mail").display());
+    let h = Home::new_in(root, &cfg);
     let file = h.root.join("move-one.yaml");
     std::fs::write(&file, source).unwrap();
     h.inscribe(&file, false);

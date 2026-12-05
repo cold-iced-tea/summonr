@@ -742,12 +742,9 @@ mod tests {
         assert!(b.grants_for("root").unwrap().is_empty());
         assert_eq!(imp["missing_grants"].as_array().unwrap().len(), 1);
 
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    fn tempfile_dir(label: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("summonr-test-{label}-{}", new_id("t")));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    fn tempfile_dir(label: &str) -> crate::store::test_support::TempDir {
+        crate::store::test_support::TempDir::new(&format!("summonr-test-{label}"))
     }
 }

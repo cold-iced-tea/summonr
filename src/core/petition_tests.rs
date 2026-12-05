@@ -3,12 +3,12 @@ use super::test_home::Home;
 use super::*;
 
 /// Hold the fixture receipt's move and return (home, mail root, petition id).
-fn held() -> (Home, PathBuf, String) {
+fn held() -> (Home, crate::store::test_support::TempDir, String) {
     let (h, root) = Home::triage();
     h.run(json!({"target":"inbox-triage","model":"mock/keyword","args":{"count":1,"apply":true,"hold":true}}));
     let list = h.call("petitions", json!({"status":"pending"})).unwrap();
     let id = list[0]["id"].as_str().unwrap().to_string();
-    (h, root.join("mail"), id)
+    (h, root, id)
 }
 
 fn permit(h: &Home, id: &str) -> Value {
@@ -17,56 +17,55 @@ fn permit(h: &Home, id: &str) -> Value {
 
 #[test]
 fn petition_records_a_digest() {
-    let (h, mail, _) = held();
+    let (h, _mail, _) = held();
     let list = h.call("petitions", json!({"status":"pending"})).unwrap();
     assert_eq!(list[0]["digest"].as_str().map(str::len), Some(64), "{list}");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_succeeds_when_unchanged() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "applied", "{out}");
     assert!(mail.join("Receipts/001.eml").exists());
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_refuses_changed_message() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     std::fs::write(mail.join("Inbox/001.eml"), "From: someone-else@example.com\n\nchanged").unwrap();
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert!(out["decided"][0]["result"]["recorded"].is_string(), "{out}");
     assert!(mail.join("Inbox/001.eml").exists(), "a stale petition must not act");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_refuses_message_moved_by_hand() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     std::fs::create_dir_all(mail.join("Elsewhere")).unwrap();
     std::fs::rename(mail.join("Inbox/001.eml"), mail.join("Elsewhere/001.eml")).unwrap();
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert!(mail.join("Elsewhere/001.eml").exists());
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_refuses_missing_message() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     std::fs::remove_file(mail.join("Inbox/001.eml")).unwrap();
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert!(out["decided"][0]["result"]["now"].is_null(), "{out}");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn legacy_petition_without_digest_permits_with_warning() {
-    let (h, mail, id) = held();
+    let (h, _mail, id) = held();
     h.core
         .db
         .lock()
@@ -76,13 +75,12 @@ fn legacy_petition_without_digest_permits_with_warning() {
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "applied", "{out}");
     assert!(out["decided"][0]["warning"].as_str().unwrap().contains("not bound"), "{out}");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 /// A home whose `write-state` command is held, with `read-state` (or the
 /// given program) as its digest command, and a ritual `poke` granted it.
-fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, PathBuf) {
-    let dir = std::env::temp_dir().join(new_id("summonr-held-cmd"));
+fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, crate::store::test_support::TempDir) {
+    let dir = crate::store::test_support::TempDir::new("summonr-held-cmd");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("state.txt"), "old").unwrap();
     let d = dir.display();
@@ -104,7 +102,7 @@ fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, Pa
 
 #[test]
 fn a_held_write_on_an_ungranted_target_is_refused_before_any_probe() {
-    let dir = std::env::temp_dir().join(new_id("summonr-held-file"));
+    let dir = crate::store::test_support::TempDir::new("summonr-held-file");
     std::fs::create_dir_all(dir.join("granted")).unwrap();
     std::fs::create_dir_all(dir.join("other")).unwrap();
     let h = Home::new("");
@@ -121,32 +119,29 @@ fn a_held_write_on_an_ungranted_target_is_refused_before_any_probe() {
     let out = h.run(json!({"target": "w"}));
     assert_ne!(out["outcome"], "returned", "{out}");
     assert_eq!(h.petitions(), 0, "no petition for a write no grant covers");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn a_held_write_whose_target_cannot_be_digested_is_not_held() {
-    let (h, dir) = cmd_home("\"false\"", "[]", "{}");
+    let (h, _dir) = cmd_home("\"false\"", "[]", "{}");
     let out = h.run(json!({"target": "poke"}));
     assert_ne!(out["outcome"], "returned", "{out}");
     assert_eq!(h.petitions(), 0, "an unbound petition would let approval write whatever is there now");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn a_digest_command_keeps_to_the_run_time_limit() {
-    let (h, dir) = cmd_home("sleep", "[\"5\"]", "{time: 1s}");
+    let (h, _dir) = cmd_home("sleep", "[\"5\"]", "{time: 1s}");
     let started = std::time::Instant::now();
     let out = h.run(json!({"target": "poke"}));
     assert!(started.elapsed() < std::time::Duration::from_secs(4), "{out}");
     assert_ne!(out["outcome"], "returned", "{out}");
     assert_eq!(h.petitions(), 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn a_held_write_on_a_large_file_is_bound_to_its_digest() {
-    let dir = std::env::temp_dir().join(new_id("summonr-held-big"));
+    let dir = crate::store::test_support::TempDir::new("summonr-held-big");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("big.txt"), vec![b'a'; 1_100_000]).unwrap();
     let h = Home::new("");
@@ -167,5 +162,51 @@ fn a_held_write_on_a_large_file_is_bound_to_its_digest() {
     let out = permit(&h, list[0]["id"].as_str().unwrap());
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert_eq!(std::fs::read_to_string(dir.join("big.txt")).unwrap(), "changed by hand");
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The redact-document shape: one held write. Permitting the ritual's
+/// authority petition grants a scope and writes nothing; permitting one held
+/// write performs that write only.
+#[test]
+fn a_permitted_grant_writes_nothing_and_one_permitted_write_leaves_the_other_pending() {
+    let h = Home::new("");
+    let out = h.root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let root = out.to_str().unwrap();
+    h.inscribe_def(
+        json!({"ritual": "redact", "inputs": {"path": {"type": "string"}},
+               "reagents": {"file": {"select": ["write_text"]}},
+               "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+               "steps": [{"id": "write_out", "operation": "file.write_text", "hold": true,
+                          "arguments": {"root": root, "path": "${inputs.path}", "text": "[REDACTED]"}}],
+               "return": {"v": "${steps.write_out.output}"}}),
+        false,
+    );
+    let asked = h.call("petition_request", json!({"ritual": "redact"})).unwrap();
+    let grant_id = asked["petitions"][0].as_str().unwrap().to_string();
+    assert_eq!(asked["petitions"].as_array().unwrap().len(), 1, "{asked}");
+    let granted = permit(&h, &grant_id);
+    assert_eq!(granted["decided"][0]["operation"], "authority.grant", "{granted}");
+    assert_eq!(granted["decided"][0]["status"], "applied", "{granted}");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "a permitted grant writes no file");
+
+    let runs: Vec<String> = ["a.txt", "b.txt"]
+        .iter()
+        .map(|path| h.run(json!({"target": "redact", "args": {"path": path}}))["id"].as_str().unwrap().to_string())
+        .collect();
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let held = |path: &str| {
+        let p = pending.as_array().unwrap().iter().find(|p| p["arguments"]["path"] == path).unwrap_or_else(|| panic!("{path}: {pending}"));
+        (p["id"].as_str().unwrap().to_string(), p["summon"].as_str().unwrap().to_string())
+    };
+    let ((a, a_run), (b, b_run)) = (held("a.txt"), held("b.txt"));
+    assert_eq!((a_run, b_run), (runs[0].clone(), runs[1].clone()), "each held write belongs to its own run");
+
+    let decided = permit(&h, &a);
+    assert_eq!(decided["decided"].as_array().unwrap().len(), 1, "{decided}");
+    assert_eq!((decided["decided"][0]["id"].as_str(), decided["decided"][0]["status"].as_str()), (Some(a.as_str()), Some("applied")));
+    assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "[REDACTED]");
+    assert!(!out.join("b.txt").exists(), "permitting a.txt does not write b.txt");
+    let still = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(still.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), [b.as_str()]);
 }
