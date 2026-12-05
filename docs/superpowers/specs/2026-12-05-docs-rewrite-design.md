@@ -1,6 +1,6 @@
 # Docs rewrite: README and book
 
-Status: approved direction, Kash, 2026-12-05. The decisions and quotes are in cold-iced-tea/summonr-team #34.
+Status: approved by the owner, 2026-12-05.
 
 ## What the docs must say
 
