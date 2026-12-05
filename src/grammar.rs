@@ -811,13 +811,6 @@ const KEYWORDS: &[&str] = &[
     "schema",
     "session",
     "format",
-    "parent",
-    "scope",
-    "signing",
-    "custody",
-    "template",
-    "expires",
-    "seq",
 ];
 
 pub fn canonical_verb(word: &str) -> Option<&'static str> {
@@ -839,9 +832,9 @@ fn takes_target(canonical: &str) -> bool {
     VERBS.iter().any(|(r, _, t, _)| *r == canonical && *t)
 }
 
-fn is_clause_start(tok: &str) -> bool {
-    tok.starts_with("--") || KEYWORDS.contains(&tok)
-}
+const ORG_CHARTER_KEYWORDS: &[&str] = &[
+    "parent", "scope", "signing", "custody", "template", "expires", "seq",
+];
 
 struct Cur<'a> {
     a: &'a [String],
@@ -850,6 +843,19 @@ struct Cur<'a> {
 }
 
 impl<'a> Cur<'a> {
+    fn is_org_charter(&self) -> bool {
+        self.a.first().is_some_and(|verb| verb == "org")
+            && self.a.get(1).is_some_and(|subcommand| subcommand == "charter")
+    }
+
+    fn is_keyword(&self, tok: &str) -> bool {
+        KEYWORDS.contains(&tok) || (self.is_org_charter() && ORG_CHARTER_KEYWORDS.contains(&tok))
+    }
+
+    fn is_clause_start(&self, tok: &str) -> bool {
+        tok.starts_with("--") || self.is_keyword(tok)
+    }
+
     fn peek(&self) -> Option<&'a str> {
         self.a.get(self.i).map(|s| s.as_str())
     }
@@ -996,7 +1002,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         let before = &args[1..help_pos];
         op.positionals = before
             .iter()
-            .take_while(|t| !is_clause_start(t) && *t != "-h")
+            .take_while(|t| !cur.is_clause_start(t) && *t != "-h")
             .cloned()
             .collect();
         let mut returning_seen = false;
@@ -1031,7 +1037,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
                 if verb == "banish" && t == "all" {
                     // `banish all` is the keyword spelling of `stop --all`;
                     // let the clause loop parse `all` and reject stray words.
-                } else if KEYWORDS.contains(&t) {
+                } else if cur.is_keyword(t) {
                     if let Some(what) = required_target_kind(verb) {
                         let next = cur.a.get(cur.i + 1).map(String::as_str);
                         if is_flag_escaped_target(t, next) {
@@ -1055,7 +1061,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         }
     }
     while let Some(t) = cur.peek() {
-        if is_clause_start(t) || t == "-h" {
+        if cur.is_clause_start(t) || t == "-h" {
             break;
         }
         cur.next();
@@ -1365,20 +1371,14 @@ fn parse_clauses(
                 "schema" => "schema",
                 "session" => "session",
                 "format" => "format",
-                "parent" => "parent",
-                "scope" => "scope",
-                "signing" => "signing",
-                "custody" => "custody",
-                "template" => "template",
-                "expires" => "expires",
-                "seq" => "seq",
+                name if cur.is_org_charter() && ORG_CHARTER_KEYWORDS.contains(&name) => name,
                 _ => {
                     return Err(cur.err(pos, "unknown flag", "summonr help"));
                 }
             }
         } else if tok == "-h" {
             "help"
-        } else if KEYWORDS.contains(&name) {
+        } else if cur.is_keyword(name) {
             name
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
             return Err(cur.err(
@@ -1681,7 +1681,7 @@ fn parse_clauses(
                     names.extend(v.split(',').filter(|s| !s.is_empty()).map(String::from));
                 } else {
                     while let Some(t) = cur.peek() {
-                        if is_clause_start(t) {
+                        if cur.is_clause_start(t) {
                             break;
                         }
                         cur.next();
@@ -2400,11 +2400,18 @@ mod tests {
     }
 
     #[test]
-    fn clause_keywords_are_not_names() {
-        assert!(p("org show parent").is_err());
-        assert!(p("org show scope").is_err());
-        assert!(p("org show template").is_err());
-        assert!(p("org show custody").is_err());
-        assert!(p("org show signing").is_err());
+    fn org_charter_keywords_remain_names_elsewhere() {
+        let grant = p("allow parent --from mail --select locate").unwrap();
+        assert_eq!(grant.positionals, ["parent"]);
+        assert_eq!(grant.scopes[0].select, ["locate"]);
+        assert_eq!(p("run template").unwrap().positionals, ["template"]);
+        for name in ORG_CHARTER_KEYWORDS {
+            assert_eq!(p(&format!("run {name}")).unwrap().positionals, [*name]);
+            assert_eq!(p(&format!("org show {name}")).unwrap().positionals, ["show", *name]);
+            assert_eq!(p(&format!("familiar allow {name} template")).unwrap().positionals,
+                ["allow", *name, "template"]);
+            assert_eq!(p(&format!("peer remove {name}")).unwrap().positionals, ["remove", *name]);
+            assert!(p(&format!("org show alice --{name} unused")).is_err());
+        }
     }
 }
