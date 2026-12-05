@@ -1,0 +1,77 @@
+# The `data` standard library
+
+`data` is Summonr's built-in pure reagent (45 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Outputs are size-capped (1 MiB) and integer arithmetic is overflow-checked.
+
+## Arithmetic and numeric
+
+| Operation | Effect | Purpose |
+| --- | --- | --- |
+| `data.arithmetic` | pure | Checked signed 64-bit integer arithmetic (`add`, `subtract`, `multiply`, `divide`, `remainder`). |
+| `data.sum_integers` | pure | Sum a list of signed 64-bit integers with checked overflow. |
+| `data.abs` | pure | Checked integer absolute value. |
+| `data.clamp` | pure | Clamp a signed integer between `min` and `max`. |
+| `data.min` | pure | Minimum of a non-empty homogeneous array (numbers or strings; integers and decimals compare numerically). |
+| `data.max` | pure | Maximum of a non-empty homogeneous array (numbers or strings; integers and decimals compare numerically). |
+| `data.range` | pure | Bounded integer sequence from `start` up to `end` by `step`. |
+
+## Comparison, logic, and assertions
+
+| Operation | Effect | Purpose |
+| --- | --- | --- |
+| `data.compare` | pure | Explicit comparison (`eq`, `ne`, `lt`, `le`, `gt`, `ge`). Integers and decimals compare numerically; strings never order against numbers. |
+| `data.all` | pure | `true` only when every boolean in `values` is `true`. |
+| `data.any` | pure | `true` when at least one boolean in `values` is `true`. |
+| `data.logic` | pure | Explicit boolean logic (`and`, `or`, `xor`, `not`). |
+| `data.select` | pure | Conditional value selection (`condition`, `then`, `else`) without branching steps. |
+| `data.assert` | pure | Require an explicit boolean `condition` (fails with `message` when `false`). |
+| `data.coalesce` | pure | First non-null element of `values`, or `null`. |
+
+## JSON, objects, and hashing
+
+| Operation | Effect | Purpose |
+| --- | --- | --- |
+| `data.parse_json` | pure | Parse exact JSON text and optionally validate against `schema`; no repair. |
+| `data.canonical_json` | pure | Canonical sorted-key JSON string of a value (use before embedding objects/arrays into mixed templates). |
+| `data.sha256` | pure | SHA-256 hex digest of UTF-8 text. |
+| `data.get` | pure | Read a RFC 6901 JSON pointer (`path`) from `value` with optional `default`; missing pointer without `default` errors. |
+| `data.keys` | pure | Sorted keys of an object. |
+| `data.entries` | pure | Sorted `[key, value]` entries of an object. |
+| `data.from_entries` | pure | Build an object from key/value entries; duplicate keys fail. |
+| `data.project` | pure | Select named `fields` from an object; missing fields fail. |
+| `data.merge` | pure | Merge `left` and `right` objects with an explicit conflict policy. |
+| `data.set` | pure | Return an object with one named field added or replaced. |
+| `data.omit` | pure | Return an object with named fields removed. |
+
+## Lists and collections
+
+| Operation | Effect | Purpose |
+| --- | --- | --- |
+| `data.count` | pure | Count array elements, object keys, or Unicode scalar values in a string. |
+| `data.concat` | pure | Concatenate `left` and `right` arrays. |
+| `data.slice` | pure | Bounded array slice (`start`..`end`). |
+| `data.sort` | pure | Stable typed ordering over numbers (integers and decimals together) or strings. |
+| `data.unique` | pure | Distinct JSON values preserving first-seen order. |
+| `data.unique_by` | pure | First object for each combination of named `fields`. |
+| `data.flatten` | pure | Concatenate an array of arrays, one level. |
+| `data.index_of` | pure | Index of the first equal (or containing) element, or `null`. |
+| `data.map` | pure | Bounded pure transformation applying a `data.*` operation to each element (`${item}`, `${index}`). |
+| `data.filter` | pure | Bounded selection keeping elements where `predicate` (an expression over `item`) is `true`. |
+| `data.fold` | pure | Bounded pure reduction over `values` starting from `initial` (`${acc}`, `${item}`). |
+
+## Strings
+
+| Operation | Effect | Purpose |
+| --- | --- | --- |
+| `data.trim` | pure | Trim leading and trailing Unicode whitespace. |
+| `data.split` | pure | Literal text splitting by `separator` (bounded). |
+| `data.join` | pure | Join a list of strings with `separator` (1 MiB cap). |
+| `data.replace` | pure | Literal text replacement (`from` → `to`, 1 MiB cap). |
+| `data.contains` | pure | Substring check (on strings) or element containment check (on arrays). |
+| `data.starts_with` | pure | Literal string prefix check. |
+| `data.ends_with` | pure | Literal string suffix check. |
+| `data.case` | pure | Unicode lowercase or uppercase conversion. |
+| `data.lines` | pure | Split text into bounded lines, optionally numbered. |
+
+---
+
+*Replaces `reference/data.md` and `reference/standard-library.md`.*

@@ -1,0 +1,37 @@
+# Tutorial: build your vizier
+
+This tutorial builds one **ritual** (a saved YAML procedure), `morning-brief`, from scratch. Each chapter adds one capability and teaches one Summonr mechanism—first pure code with no model, then a schema-checked model judgment, then hard **mana** (per-run budget) ceilings, then scoped **grants** (standing permissions), held writes, verifiable receipts, offline tests, composition, and handing the finished tool to a named **familiar** (an agent identity with its own Ed25519 key).
+
+## Why it ends with a named familiar
+
+Summonr is built for trust escalation: start with deterministic code and zero permissions, add one bounded model call at a time, and widen authority only after you have tests and receipts. By Chapter 10, your `morning-brief` ritual is ready to hand to your own named resident familiar—your **vizier**.
+
+> **Not built yet:** Scheduled triggers, the persistent familiar host, **cantrips** (approved fixes a familiar can apply on its own), and a recurring **mana pool** are not built yet. Chapters 1–9 run end to end on today's binary; Chapter 10 marks the unbuilt pieces explicitly. See [What is not built yet](../not-built-yet.md).
+
+## Before you start
+
+1. **Bring a model.** The tutorial YAML files use `ollama/qwen3:4b` (run `ollama pull qwen3:4b` once). If you use a different local OpenAI-compatible server or Anthropic, pass `--model <provider>/<model>` on `summonr run` or change `model:` in the YAML (see [Install and connect a model](../start/install.md)).
+2. **Isolate your state** in a temporary `SUMMONR_HOME` so your real **grimoire** (store of saved rituals) stays untouched:
+
+```bash
+export SUMMONR_HOME="$(mktemp -d)"
+```
+
+Every pasted model output in Chapters 2–8 comes from a real run against Gemma 4 26B on a local OpenAI-compatible server (`gemma/local-worker`); your phrasing and token counts will differ slightly with `ollama/qwen3:4b` or another model, while the structure, outcomes, and exit codes match.
+
+## Chapters
+
+1. [A ritual with no model](01-first-ritual.md) — inputs, steps, pure `data` operations, `compile`, `rehearse`, `run`
+2. [Asking a model](02-asking-a-model.md) — model steps, JSON schemas, and `abstain_if`
+3. [Mana](03-mana.md) — hard per-run limits, compile-time `requests: 0`, and `exhausted` runs with partial results
+4. [Grants](04-grants.md) — reagents, scopes, `allow`, deny-by-default refusal, and `--confirm` after an edit
+5. [Petitions](05-petitions.md) — `hold: true`, `petition`, `permit`, `deny`, and stale targets
+6. [Receipts and records](06-receipts.md) — epitaphs, `verify`, export, elegies, and ledgers
+7. [Testing](07-testing.md) — drills, record and replay (`--strict` / `drifted`), and assays with baselines
+8. [Composition](08-composition.md) — child rituals, `each`, `if`, `retry`, `fallback`, and shared mana
+9. [Familiars](09-familiars.md) — Ed25519 identity, MCP tools, proposals, and the same-user shell boundary
+10. *Your vizier* *(coming next)* — naming your familiar, charter, and morning-brief capstone
+
+---
+
+*Replaces `examples/index.md`.*

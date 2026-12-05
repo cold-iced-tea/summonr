@@ -1,0 +1,92 @@
+# The words
+
+Summonr uses dedicated names so each concept means one exact thing and does not collide with generic terms from other tools. Every page in this book defines a term on first use; this page is the complete reference list.
+
+## Core concepts
+
+| Word | Plain gloss |
+| --- | --- |
+| **ritual** | A versioned procedure written in YAML or strict JSON: inputs, steps, mana limits, required permissions, and return shape. |
+| **inscribe** (`save`) | Validate a ritual, embed its bindings, pin child ritual versions, and save it under its content hash. |
+| **grimoire** (`rituals`) | The local store of inscribed rituals. |
+| **reagent** | A scoped capability family: built-in `data`, `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, and `trial`, plus owner-configured stdio MCP and WebAssembly tools. |
+| **satchel** (`tools`) | The inventory of available reagents and their tools. |
+| **grant** (`allow`) | Standing permission given by the owner to one ritual (bound to its content hash) for one tool within an explicit scope. |
+| **revoke** (`disallow`) | Withdraw a standing grant from a ritual. |
+| **mana** | The hard ceiling on what a run may spend: requests, tokens, cost, wall time, tool calls, and loop items. *(Spelled `essence` in today's YAML and CLI until the rename lands.)* |
+| **binding** | A local document embedded and hashed at inscription, supplied verbatim to the model steps that name it. |
+| **core** | The background service that owns the database and keys, enforces grants and mana, and executes runs. |
+
+## Execution and approval
+
+| Word | Plain gloss |
+| --- | --- |
+| **summon** | One bounded execution of a ritual (or child ritual), identified by an ID such as `s-882e0cb1…`. |
+| **invoke** (`run`) | Start a summon. |
+| **rehearse** (`run --dry-run`) | Resolve inputs, print declared effects, mana, and missing grants without running anything. |
+| **abstain** | A model step explicitly declining to decide; blocks downstream writes in its scope without failing the run. |
+| **petition** (`approval`) | A write step marked `hold: true` that pauses for the owner's explicit decision before executing. |
+| **permit** / **deny** | Approve or reject a pending petition; permitting re-checks grants and resource digests before running the write. |
+| **verify** | A deterministic read-back after a write that checks whether the external state matches what was expected. |
+| **elegy** (`record`) | The complete local record of a finished summon: inputs, model payloads, usage, effects, warnings, and result. |
+| **ledger** (`logs`) | The chronological event stream of a summon. |
+| **epitaph** (`receipt`) | The signed, hash-chained fingerprint summary of a finished summon or petition decision. |
+| **circle** (`list`) | Summons currently running. |
+| **graveyard** (`history`) | Summons that have ended. |
+| **await** (`wait`) | Block until a summon finishes. |
+| **banish** (`stop`) | Signal a running summon to stop while keeping finished checkpoints. |
+| **revive** (`resume`) | Resume an `exhausted`, `cancelled`, or `interrupted` root summon from its last durable checkpoint. |
+| **scry** (`watch`) | Open the live terminal observer UI. |
+
+## Testing, replay, and drift
+
+| Word | Plain gloss |
+| --- | --- |
+| **drill** (`cases`) | An offline test file that feeds scripted model answers to a ritual and checks outcomes, results, and effect counts. |
+| **cassette** | A recorded JSON transcript of a run's model attempts (successes and failures) and non-pure tool calls, used for offline replay. |
+| **simulate** (`--simulate`) | Run live reads and model calls while turning writes into recorded proposals without performing them. |
+| **assay** (`test`) | Score a ritual against a labeled case set to establish a baseline or detect model/provider drift. |
+| **touchstone** | A pure ritual (zero model requests) that computes expected answers for a drill or assay without hand-written labels. |
+| **glean** (`sample`) | Sample real finished runs into unlabeled candidate cases for an assay set. |
+| **attune** | Probe an OpenAI-compatible or Ollama provider for schema enforcement, seed determinism, and output-cap behavior. |
+
+## Agents, workflows, and federation
+
+| Word | Plain gloss |
+| --- | --- |
+| **familiar** | A named agent identity with its own Ed25519 key, allowed to call only the rituals and provider probes the owner grants it. |
+| **rite** | A multi-stage workflow chaining rituals with review gates and explicit assumptions. |
+| **pact** | A signed contract between two Summonr cores pinning a ritual, limits, and caller-held approvals across machines. |
+| **reliquary** | A signed, shareable pack of rituals. |
+| **sight** (`vision`) | Scoped image reading (`sight.read_image`) that passes digest-verified image handles to vision-capable models. |
+
+## Not built yet
+
+> **Not built yet:** The terms below are part of the planned language and runtime design, not implemented features. See [What is not built yet](../not-built-yet.md).
+
+| Word | Planned meaning | State |
+| --- | --- | --- |
+| **vizier** | Your named resident familiar that coordinates scheduled rituals and reports back to you under a charter. | Not built yet ([status](../not-built-yet.md)) |
+| **cantrip** | A known fix the owner approved after handling an issue once or twice, which a familiar may apply on its own, paid from its mana pool. | Not built yet ([status](../not-built-yet.md)) |
+| **mana pool** | A familiar's standing mana allowance that refills on a schedule. | Not built yet ([status](../not-built-yet.md)) |
+
+## Outcome words
+
+Scripts should match the lowercase outcome key in JSON. The CLI and observer also show an archaic rubric beside it.
+
+| Outcome | Rubric | Meaning | Exit code |
+| --- | --- | --- | --- |
+| *(running)* | LABOURS | Still in execution. | — |
+| `returned` | AT REST | Finished and returned its value. | 0 |
+| `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. | 0 |
+| `exhausted` | SPENT | Reached a mana ceiling. | 10 |
+| `cancelled` | BANISHED | Stopped by `banish` / `stop`. | 11 |
+| `invalid` | SPOKE AMISS | A model reply failed to parse or violated its schema. | 11 |
+| `failed` | FELL | A step, assertion, condition, or authorization check failed. | 11 |
+| `unverified` | UNVERIFIED | A completed write failed its read-back `verify` check. | 11 |
+| `interrupted` | LOST | The core stopped mid-run; completion could not be established. | 11 |
+| `drifted` | DRIFTED | A `replay --strict` run finished with unused recorded entries. | 12 |
+
+---
+
+*Replaces `getting-started/glossary.md`.*

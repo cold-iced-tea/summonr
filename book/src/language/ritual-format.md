@@ -1,0 +1,99 @@
+# Ritual format
+
+A **ritual** is a versioned YAML or strict JSON document that declares inputs, capabilities, **mana** (per-run budget, currently spelled `essence:` in YAML until the rename lands), ordered steps, cleanup, and a return shape. Unknown fields and duplicate keys are rejected at parse time.
+
+## Top-level fields
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `language_version` | no (default `1`) | Ritual language version; currently must be `1`. |
+| `ritual` | yes | Unique ritual name in the **grimoire** (local ritual store). |
+| `description` | no | Plain summary shown in `describe_ritual`, `rehearse`, and MCP tool metadata. |
+| `defs` / `$defs` | no | Named reusable schema fragments referenced via `{"$ref": "#/$defs/<name>"}`. |
+| `inputs` | no | Map of typed input declarations (`type`, optional `default`, `min`, `max`, `schema`, `user_only`). |
+| `bindings` | no | Local documents embedded and SHA-256 hashed at **inscribe** (save) time. |
+| `model` | no | Default model ID (`ollama/<name>`, `openai/<name>`, `anthropic/<name>`, `<provider>/<name>`, or `mock/keyword`). |
+| `settings` | no | Default model parameters (for example `temperature`, `seed`, `max_tokens`). |
+| `reagents` | no | Map of **reagent** (tool family) names to `{select: [tool, ...]}`. Derived automatically from `requires` and `data.*` steps when omitted. |
+| `requires` | no | Standing **grant** scopes the ritual needs (`{reagent, action, on?, into?}`). |
+| `essence` | no | Per-run mana ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`). |
+| `drift` | no | Drift policy (`on_mismatch: note \| warn \| refuse`). |
+| `steps` | yes (non-empty) | Ordered list of steps to execute. |
+| `finally` | no | Cleanup steps that run after `steps` end under any outcome (`returned`, `abstained`, `failed`, `invalid`, `exhausted`, `cancelled`). |
+| `output_schema` | no | Schema checked statically and at run time against `return`. |
+| `return` | no | Map of output field names to values or [templates](templates.md). |
+
+## Step kinds
+
+Every step is exactly one of five kinds. Mixing keys from two step kinds is a compile error. Every step except `if` requires a unique `id` in its scope.
+
+### 1. `operation`
+
+Calls one deterministic or external tool (`reagent.tool`):
+
+```yaml
+- id: save
+  operation: file.write_text
+  arguments: {root: /home/me/tidy, path: "${inputs.name}", text: "${steps.tidy.output.text}"}
+  hold: true
+  verify:
+    observe: file.stat
+    arguments: {root: /home/me/tidy, path: "${inputs.name}"}
+    expect: {exists: true}
+```
+
+- **`hold`**: allowed only on write operations (`true`, `false`, or a boolean reference). **Compile-time taint check:** `hold` may not depend on model output—an untrusted model reply cannot disable an approval gate.
+- **`unbound: true`**: required when holding a write operation that has no target digest binding adapter (such as `git.commit`, `gh.pr_create`, MCP/wasm writes, or `cmd.write` without `digest_command`).
+- **`verify`**: optional read-back check (`observe`, `arguments`, `expect`) run after a real write. A mismatch ends the item or run as `unverified`.
+
+### 2. `model`
+
+Asks a model for structured or text judgment in a fresh context:
+
+```yaml
+- id: classify
+  model:
+    name: ollama/qwen3:4b       # optional override; or use `one_of` + `choose`
+    instructions: Classify the message.
+    bind: [policy]              # optional embedded bindings
+    prompt: "${inputs.text}"
+    images: ["${steps.img.output}"]  # optional handles from sight.read_image
+    schema:
+      type: object
+      additionalProperties: false
+      required: [folder]
+      properties: {folder: {type: string, enum: [Receipts, Action, abstain]}}
+    abstain_if: output.folder == "abstain"
+```
+
+- **`abstain_if`**: condition over `output.<field>`. When true, marks the step `abstained` and blocks downstream writes in that execution scope.
+- **Compile-time `requests: 0` rule:** if the ritual's own `essence.requests` is `0`, any reachable `model` step—direct, inside `if`, `each`, `fallback`, `finally`, or a pinned child ritual—is refused at `compile` time.
+
+### 3. `ritual` (child ritual)
+
+Calls an inscribed ritual as a linked child summon (`ritual`, optional `version`, `arguments`). Child versions are pinned at inscription. A child inherits at most its parent's grants and spends from every ancestor's mana meter. Cycles and excessive nesting depth fail validation.
+
+### 4. `each` (bounded loop)
+
+Iterates over a list (`each: "item in steps.list.output"` or `"item in [...]"`), with optional `parallel: N`, `on_failure: stop | continue`, and `keep: [step_id, ...]` to retain only needed item outputs.
+
+### 5. `if` (branch)
+
+Evaluates a boolean [expression](expressions.md) and runs `then:` or optional `else:` steps. Steps in an untaken branch are recorded as `skipped` with `null` output.
+
+### Modifiers: `retry` and `fallback`
+
+- **`retry: 1..5`**: retries a failing step up to `N` times, spending from the same mana ceiling.
+- **`fallback:`**: non-empty list of steps that run if the step fails, producing a substitute output.
+
+## Ergonomic shorthands
+
+Normalized at parse time before hashing and validation:
+
+- **References:** `$inputs.count` → `"${inputs.count}"`; `steps.<id>` and `steps.<id>.<field>` (except `output`, `status`, `kind`, `counts`) expand to `steps.<id>.output` / `steps.<id>.output.<field>`.
+- **Assertions and failures:** `- assert: <expr>` (optional `message:`) and `- fail: <message>` desugar to `data.assert` steps.
+- **Compact schemas:** see [Schemas](schemas.md).
+
+---
+
+*Replaces `reference/ritual-format.md` and `concepts/rituals.md`.*

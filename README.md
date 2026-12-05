@@ -1,207 +1,123 @@
 # Summonr
 
-**The secure governance layer for autonomous agents.**
+**Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
-Unconstrained agent loops conflate **model judgment** with **system safety**: the same probabilistic loop that reads untrusted input also selects tools, constructs arguments, retries failed writes, and decides when to stop. Prompt instructions are advisory; a single prompt injection, hallucinated argument, or retry storm can escalate authority or corrupt external state.
+Summonr is a language and local daemon for processes that use large language models. It is **not a library** you import into your own program: Summonr runs as a separate background service (the **core**, listening on a local Unix socket `core.sock` with mode `0600`), and your scripts, terminal, or AI agents talk to it over the command line or MCP (Model Context Protocol). Keeping permission checks, budgets, and approvals outside the program being checked is the point.
 
-Summonr separates judgment from execution at the runtime boundary. Every agent capability is compiled into a declarative, content-hashed **ritual** (`language_version: 1`) owned by a persistent local daemon (`summonr core`). Models supply bounded, schema-checked decisions inside isolated contexts; deterministic Rust code in `src/core.rs` and `src/exec.rs` enforces grants, resource budgets, approval holds, write fences, and cryptographic audit trails outside the model.
+You write a task down once as a **ritual** (a versioned YAML or JSON procedure): its typed inputs, which steps are deterministic built-in operations, which steps ask a model for judgment, what tools and scopes it may touch, and the most a run may spend. Summonr enforces those boundaries in code—never in a model's prompt—and writes a signed, hash-chained record of what ran.
 
-| Dimension | Unconstrained Agent Loop | Summonr Governance Layer |
-| --- | --- | --- |
-| **Authority** | Ambient credentials shared across the loop | Explicit per-ritual grants narrowed to exact scopes (`on`, `into`), checked outside the model |
-| **Control flow** | Model chooses next tool and retries | Static DAG of typed steps, conditionals, and bounded loops; models only fill declared slots |
-| **Budgets** | Soft prompt hints or post-hoc billing shocks | Shared ancestor `Meter` (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`) with fail-closed enforcement |
-| **Side effects** | Immediate execution on tool call | Explicit `hold` petitions with TOCTOU resource-digest checks, `effect_fence` journal, and `verify` read-back |
-| **Auditability** | Free-form logs | Full `elegy` traces + Ed25519 hash-chained `epitaph` receipts, Merkle proofs, and peer witnesses |
+## What you can do with it
 
----
+- **Expose bounded tools to AI agents.** Give Claude Code, Codex, Gemini, or any MCP client access to specific rituals under a named **familiar** (an agent identity with its own Ed25519 key). The familiar can call only the rituals you allowed and can draft new rituals as proposals that wait for your review. *(See [Security boundaries](#security-boundaries) below for the required setup when an agent has shell access.)*
+- **Hold risky writes for your sign-off.** Mark a write step `hold: true` and the run pauses that action as a **petition** (an approval request). For a `file.write_text` petition, `summonr petition` prints the operation, the full JSON arguments (including the complete text to be written, not a diff), and the target's recorded SHA-256 digest. Permitting re-checks that digest right before writing; if the target changed since you reviewed it, approval is refused as stale.
+- **Run against local or hosted models with per-run ceilings.** Supports Ollama, any OpenAI-compatible server, Anthropic, or a configured local command (`kind: command`). Each ritual declares **mana**—its per-run hard ceiling on model calls (`requests`), tokens, cost, wall time, tool calls, and loop items *(spelled `essence:` in today's YAML/CLI until the rename lands)*. When a ceiling is reached, the run stops. **This caps only the rituals Summonr runs, per run—not an agent's own conversation with its model provider, and not cumulative spend across repeated invocations** (a standing `mana pool` across runs is [not built yet](book/src/not-built-yet.md)). Retries (`retry: 1..5`) and step `fallback:` blocks are declared in the ritual and draw from the same per-run ceiling.
+- **Keep deterministic work in built-in operations.** Parsing, checked arithmetic, sorting, filtering, and assertions run as pure built-in `data.*` operations (blind to files, clocks, network, and models). Model steps get a fresh context each time and must match the JSON schema you declared.
+- **Test, record, and compare offline.** Run **drills** with scripted model answers, record a live run to a **cassette** and replay it offline (`--replay`, with `--strict` failing as `drifted` if recorded entries go unused), run **assays** against labeled sets to catch model or provider drift, and probe providers with `summonr attune`.
+- **Chain stages and cross-machine contracts.** Compose rituals as child steps or multi-stage **rites** (workflows with review gates and explicit assumptions that reopen earlier stages when invalidated). Two Summonr cores can sign a **pact** (a contract pinning a ritual hash, per-call/cumulative limits, and caller-held approvals) and share signed ritual packs (**reliquaries**).
+- **Read files, images, mail, HTTP, Git, and GitHub through scoped tools.** Each **reagent** (a built-in tool family: `data`, `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, `trial`, plus owner-configured stdio MCP or WebAssembly tools) enforces explicit per-ritual grants.
+- **Inspect and verify runs.** Watch runs live in the terminal workbench (`summonr`) or observer (`summonr scry`). Every ended run leaves a signed receipt (**epitaph**) and an entry in the tamper-evident audit log.
 
-The optional [GPUI desktop client](desktop/README.md) opens independent windows for rituals and rites. Authors can give a window its own masthead, accent, title, and handle.
+## Install
 
-## Quick start
+Requires **Rust 1.88 or newer** (edition 2021) and **Git** on Linux/Unix (SQLite is bundled), plus a model backend for rituals that call a model:
 
-Run from the repository root with Rust (1.88+) and Git installed:
+- **Local Ollama** (recommended to start): `ollama pull qwen3:4b` (Summonr uses `http://127.0.0.1:11434` by default)
+- **Any OpenAI-compatible server**: `openai/<model>` with `OPENAI_API_KEY` (or a named `providers:` entry in `config.yaml`)
+- **Anthropic**: `anthropic/<model>` with `ANTHROPIC_API_KEY`
 
 ```bash
+git clone https://github.com/cold-iced-tea/summonr && cd summonr
 cargo build
-export PATH="$PWD/target/debug:$PATH"
-summonr demo
+cargo install --locked --path .
 ```
 
-`summonr demo` spins up an isolated `/tmp` Git worktree and `SUMMONR_HOME`, runs a status check, drafts a commit message with `mock/keyword` (or `--model ollama/<model>`), holds `git.commit` as a petition, permits it, verifies the signed epitaph chain, and cleans up.
+## Your first ritual
 
----
-
-## Active boundary enforcement: automated redaction walkthrough
-
-Consider an automated document-redaction workflow: an agent must read an incoming document from a staging directory, identify sensitive passages, and write a redacted copy to an outbound directory—without being able to read arbitrary host paths, overwrite the original, spend unbounded API budget, or bypass human review.
-
-### 1. Define the ritual (`redact-document.yaml`)
+This ritual reads one note under `/home/me/notes`, asks a model to tidy it, and holds the write to `/home/me/tidy` for your approval:
 
 ```yaml
 language_version: 1
-ritual: redact-document
-description: Read a staged document, flag PII with a bounded model call, and hold the redacted write for review.
+ritual: tidy-note
+description: Read one note, have a model tidy it, and hold the write for your approval.
 inputs:
-  path: {type: string}
-  hold: {type: boolean, default: true, user_only: true}
-model: openai/gpt-4.1-mini
-settings: {temperature: 0}
+  name: {type: string}
+model: ollama/qwen3:4b
 reagents:
-  file: {select: [read_text, write_text, stat]}
+  file: {select: [read_text, write_text]}
 requires:
-  - reagent: file
-    action: read_text
-    on: {root: /srv/intake}
-  - reagent: file
-    action: write_text
-    on: {root: /srv/redacted}
-  - reagent: file
-    action: stat
-    on: {root: /srv/redacted}
-essence: {requests: 1, tokens: 12000, cost: "$0.05", tool_calls: 3, time: 2m}
+  - {reagent: file, action: read_text, on: {root: /home/me/notes}}
+  - {reagent: file, action: write_text, on: {root: /home/me/tidy}}
+essence: {requests: 1, tokens: 8000, time: 2m}
 steps:
-  - id: source
+  - id: note
     operation: file.read_text
-    arguments: {root: /srv/intake, path: "${inputs.path}", max_bytes: 65536}
-
-  - id: scan
+    arguments: {root: /home/me/notes, path: "${inputs.name}"}
+  - id: tidy
     model:
-      instructions: |
-        Identify personally identifiable information (names, SSNs, account numbers,
-        addresses) in the document and return the redacted text with each span
-        replaced by [REDACTED]. If the document is unreadable or ambiguous, abstain.
-      prompt: "${steps.source.output.text}"
+      instructions: Fix spelling and formatting. Do not add or remove facts.
+      prompt: "${steps.note.output.text}"
       schema:
         type: object
         additionalProperties: false
-        required: [decision, redacted_text, findings]
-        properties:
-          decision: {type: string, enum: [redact, clean, abstain]}
-          redacted_text: {type: string}
-          findings:
-            type: array
-            items: {type: string}
-      abstain_if: output.decision == "abstain"
-
-  - if: steps.scan.output.decision != "abstain"
-    then:
-      - id: write_out
-        operation: file.write_text
-        arguments:
-          root: /srv/redacted
-          path: "${inputs.path}"
-          text: "${steps.scan.output.redacted_text}"
-        hold: "${inputs.hold}"
-        verify:
-          observe: file.stat
-          arguments: {root: /srv/redacted, path: "${inputs.path}"}
-          expect: {exists: true}
+        required: [text]
+        properties: {text: {type: string}}
+  - id: save
+    operation: file.write_text
+    arguments: {root: /home/me/tidy, path: "${inputs.name}", text: "${steps.tidy.output.text}"}
+    hold: true
 return:
-  source_sha256: "${steps.source.output.sha256}"
-  decision: "${steps.scan.output.decision}"
-  findings: "${steps.scan.output.findings}"
+  saved: "${inputs.name}"
 ```
 
-### 2. Compile, rehearse, and grant least-privilege scopes
+Key fields in this file:
+
+- `language_version: 1`: pins the ritual language version.
+- `reagents` / `select`: declares which tool family (`file`) and which specific tools (`read_text`, `write_text`) steps may call.
+- `requires`: declares the scopes (`root: /home/me/notes`, `root: /home/me/tidy`) the ritual needs before it can run.
+- `essence` (mana): sets the per-run ceiling—1 model call (`requests: 1`), 8,000 tokens, and 2 minutes.
+- `operation`: calls a deterministic reagent tool (`reagent.tool`). `${steps.note.output.text}` references an earlier step's typed output; see [Expressions and templates](book/src/reference/expressions.md).
+
+Run it from the command line:
 
 ```bash
-# Validate syntax, types, references, and schemas offline; save a content-hashed version
-summonr inscribe redact-document.yaml
-
-# Preview inputs, static effects, configured pricing, and missing grants (zero execution)
-summonr rehearse redact-document --arg path=case-4817.txt
-
-# Owner explicitly grants separated read and write roots (no write grant on /srv/intake)
-summonr allow redact-document --from file --select read_text --on root=/srv/intake
-summonr allow redact-document --from file --select write_text,stat --on root=/srv/redacted
+summonr inscribe tidy-note.yaml                     # validate and save into your local grimoire
+summonr rehearse tidy-note --arg name=monday.md     # dry run: show effects, budget, and missing grants
+summonr allow tidy-note --from file --select read_text --on root=/home/me/notes
+summonr allow tidy-note --from file --select write_text --on root=/home/me/tidy
+summonr run tidy-note --arg name=monday.md --wait
+summonr petition                                    # inspect the held write, its full arguments, and digest
+summonr petition permit p-<id>                      # re-check digest and grants, then write the file
+summonr verify                                      # verify the epitaph receipt chain
 ```
 
-Every boundary is enforced in the core before and during execution:
+The first command that needs the core starts it automatically (`summonr core stop` stops it). Grants bind to the ritual's name **and content hash**: if you edit `tidy-note.yaml` and re-inscribe it, its grants pause until you review the diff and confirm with `summonr allow tidy-note --confirm`.
 
-- **Filesystem isolation:** `file.read_text` and `file.write_text` walk directory descriptors with `openat` and `O_NOFOLLOW`—no `..`, no symlinks, no writes back to `/srv/intake`.
-- **Owner-locked controls:** `hold` is marked `user_only: true`. An MCP caller (`familiar`) cannot pass `hold=false` to skip review.
-- **Fail-closed cost & token caps:** `essence.cost: "$0.05"` resolves the model against owner-configured `pricing:` in `config.yaml` before dispatch. If `openai/gpt-4.1-mini` is unpriced, the run refuses with zero requests sent; if a reply overruns the cap, execution halts as `exhausted`.
-- **Stale-target protection (TOCTOU):** When `write_out` is held as a petition, the core records the target's digest. If the destination file changes before approval, permitting the petition marks it `stale` and aborts the write.
-- **Exactly-once fencing & read-back:** Non-idempotent writes are guarded by the `effect_fence` journal (`applied` / `dispatched` / `failed`), and `verify` runs `file.stat` after the write to confirm observed state.
-
-### 3. Execute, review the held write, and verify the receipt
-
-```bash
-# Run the ritual; the model scans the file and write_out pauses as a petition
-summonr run redact-document --arg path=case-4817.txt --wait
-
-# Inspect pending writes with proposed arguments and model findings
-summonr petition
-summonr petition permit p-<id>
-
-# Verify the signed, hash-chained epitaph receipt offline
-summonr epitaph s-<id> --export receipt.json
-summonr verify receipt.json
-```
-
-### 4. Expose safely to an autonomous agent over MCP
+## Give a ritual to an agent
 
 ```bash
 summonr familiar new claude
-summonr familiar allow claude redact-document
-claude mcp add --scope user summonr -- ~/.cargo/bin/summonr mcp --name claude
+summonr familiar allow claude tidy-note
+claude mcp add --scope user summonr -- summonr mcp --name claude
 ```
 
-The agent receives a signed `familiar` identity and sees only its allowlisted rituals (including projected `ritual_<name>` tools). It can tighten `limits` (requests, tokens, cost, time), never loosen them, and cannot inscribe definitions, grant authority, change a ritual's model, or approve petitions.
+`summonr familiar new claude` generates an Ed25519 keypair for `claude`. When Claude Code connects via `summonr mcp --name claude`, the MCP server loads that key and signs every RPC request to the core; the core verifies the signature and exposes only the rituals allowed for `claude`.
 
-An agent can also draft a new ritual through `propose_ritual`. The owner uses `summonr proposal show ID` to inspect the definition and its effects, then `summonr proposal accept ID` to save the reviewed version. Grants and familiar access have their own approval steps. [Agent authoring walkthrough](book/src/guides/agents.md#let-an-agent-draft-a-ritual)
+## Security boundaries
 
----
+- **Same-user agents with shell access.** The local core authenticates local Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you**, including running `summonr allow` or `summonr petition permit`. Familiar bounds hold when the agent reaches Summonr **only through MCP (no shell)**, or runs as a **separate OS user** or inside a **sandbox/container** that cannot access `core.sock` or Summonr's config/state directories. Summonr is not a sandbox; pair it with OS user isolation or a container sandbox when running shell-capable agents.
+- **Writes without `hold: true` run immediately once granted.** Standing grants are deny-by-default, but `hold: true` is opt-in per write step. Omit `hold: true` on a granted write and it executes without waiting for a petition. See [Authority](book/src/concepts/authority.md).
+- **Path traversal and symlinks are blocked.** `file` and `sight` open every path component relative to the granted `root` with `O_NOFOLLOW`. `..`, absolute paths, and symlinks anywhere beneath the root are refused. See [Scoped file operations](book/src/reference/file.md).
+- **Signing keys, receipts, and what gets recorded.** The core generates an Ed25519 keypair on first start and signs every epitaph and audit-log entry in a hash chain. **Every run that starts**—including `returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, and `drifted`—commits an epitaph and a `summon.finished` audit-log row in the same SQLite transaction. Calls refused *before* a run starts (invalid input or unauthorized) do not create a run epitaph; auth and RBAC refusals go to the audit log. Anyone with the core's public key (`summonr identity`) and an exported receipt or chain mark (`summonr chain mark`) can run `summonr verify`. Detecting whole-database rollback or tail truncation requires an externally anchored chain mark (a peer `witness` or RFC 3161 TSA timestamp). See [Epitaphs](book/src/concepts/epitaphs.md) and [Audit trails](book/src/governance/audit-trails.md).
+- **Not audited or certified.** Summonr has not undergone a third-party security audit or compliance certification.
 
-## Core governance architecture
+## Learn more
 
-| Layer | Implementation | What it enforces |
-| --- | --- | --- |
-| **Daemon & state** | [src/core.rs](src/core.rs), [src/store.rs](src/store.rs) | Single persistent core over a private Unix socket (`core.sock`) with exclusive `core.lock` ownership, transactional SQLite state, and crash recovery (`interrupted` marking). |
-| **Step executor & meters** | [src/exec.rs](src/exec.rs) | Fresh model contexts per step, shared ancestor `Meter` ceilings (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`), `effect_fence` deduplication, checkpoints (`revive` / `recast`), and bounded `retry` / `fallback`. |
-| **Provider attunement** | [src/attune.rs](src/attune.rs), [src/core/attune.rs](src/core/attune.rs) | Owner-declared schema and seed behavior for OpenAI-compatible and Ollama providers. `summonr attune` checks schema, seed, and output-cap behavior with a bounded, recorded probe. Familiars need a provider grant. [Provider attunement guide](book/src/attune.md) |
-| **Capability reagents** | [src/reagent.rs](src/reagent.rs), [src/reagents/](src/reagents/) | Scoped `data` (pure), `file`, `http` (DNS-pinned egress allow/deny + private-IP blocking), `sight` (issued image handles + digest-only records + base64 error scrubbing), `mail`, `git`, `gh`, `trial`, `cmd`, and owner-configured stdio `mcp_reagents`. |
-| **Cryptographic receipts** | [src/epitaph.rs](src/epitaph.rs), [src/core/witness.rs](src/core/witness.rs) | Ed25519 hash-chained `epitaphs` (salted fingerprints, selective disclosure), Merkle inclusion proofs, peer witness countersignatures with fork detection, and optional RFC 3161 timestamps. |
-| **Cross-core & multi-stage** | [src/core/pacts/](src/core/pacts/), [src/core/reliquary.rs](src/core/reliquary.rs), [src/core/rites.rs](src/core/rites.rs) | Bilateral `pacts` (pinned contracts with dual-party holds and separate completion vs. acceptance), `reliquary` signed ritual packs (zero-grant transfer), and `rites` (DAG workflows with `owner`/`touchstone`/`assay` gates and assumption reopening). |
-| **Evaluation & drift** | [src/core/assays.rs](src/core/assays.rs), [src/core/experiments.rs](src/core/experiments.rs) | Offline `drill` scripts, cassettes (`record` / `replay`), `glean` sampling, `assay` drift checks (exit `0` / `12` / `13`), and `sweep` / `judge` / `weigh` model comparisons. |
-| **MCP & transport** | [src/mcp.rs](src/mcp.rs), [src/listen.rs](src/listen.rs), [src/tls.rs](src/tls.rs) | Stdio MCP (8 concurrent workers), bounded Streamable HTTP with secret URL / Host / Origin checks, optional TLS (`rustls`), and OAuth 2.1 Bearer JWT verification (`mcp_auth` + RFC 9728 metadata). |
-
-Every CLI clause has two spellings—keyword (`invoke ... given ... then return json`) and scriptable flag (`run ... --arg ... --wait --json`)—parsed by one grammar in [src/grammar.rs](src/grammar.rs). Authoring supports YAML, first-class JSON, the [v1 JSON Schema](schemas/ritual-v1.schema.json), and the [Python authoring SDK](sdk/python/README.md).
-
----
-
-## v0.2: verifiable enterprise governance
-
-v0.2 ships governance controls that produce evidence for SOC 2 (Security & Processing Integrity) and ISO/IEC 27001:2022 audits. Summonr itself has not been audited or certified; [Governance & Audit Evidence](book/src/governance/index.md) lists which criteria each control supports, with the code and commands an auditor can check:
-
-- **Audit evidence & retention:** Signed evidence bundles (`summonr audit export --format json`), line-delimited SIEM streaming (`--format ndjson`), offline third-party bundle verification (`summonr audit verify-bundle`), and chain-preserving retention pruning (`summonr audit prune`).
-- **Dual-layer RBAC & separation of duties:** Ed25519 operator roles (`admin`, `policy_author`, `agent_runner`, `reviewer`, `auditor`, `security_admin`), normalized SQLite RBAC tables (`summonr rbac ...`; role permissions are enforced for reagent operations, while RPC access follows each built-in role), pre-execution reagent guards in `src/exec.rs`, `rbac.enforce`, and `rbac.require_independent_reviewer` to block self-approval of held petitions.
-- **Tamper-evident SQLite audit logs:** Append-only `audit_log` with SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers, SHA-256 hash chaining, Ed25519 signatures (`summonr-audit-v1\0`), `SO_PEERCRED` actor attribution, `config.yaml` boot anchoring, atomic `summon.finished` cross-anchoring, fail-closed startup verification, and `summonr audit verify`.
-- **Capability-sandboxed WASI `wasm_reagents`:** SHA-256-pinned WebAssembly reagents with unconditional `env_clear()`, explicit directory preopens (`preopen_dirs`), process-group timeout kills, bounded stdout, and fail-closed write classification (`src/reagents/wasm_reagent.rs`).
-
-**Next (v0.3 horizon):** `M-of-N` quorum petition approvals, automatic PII redaction for stored elegy payloads, and embedded in-process Wasmtime fuel/memory-limited Component Model execution.
-
----
-
-## Verification & documentation
-
-```bash
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
-cargo build --offline
-python3 -B scripts/check_offline.py
-python3 -B scripts/check_governance.py
-python3 -B scripts/check_jobs.py
-python3 -B scripts/check_stdlib.py
-python3 -B scripts/check_reliquary.py
-python3 -B scripts/check_rites.py
-mdbook build book
-```
-
-- **Book:** [Introduction](book/src/introduction.md) · [Governance & Audit Evidence](book/src/governance/index.md) · [First ritual](book/src/getting-started/first-ritual.md) · [Determinism boundary](book/src/concepts/determinism.md) · [Authority](book/src/concepts/authority.md) · [Essence](book/src/concepts/essence.md) · [Sight](book/src/reference/sight.md) · [Configuration](book/src/reference/config.md) · [Robustness roadmap](book/src/roadmap.md)
-- **Worked examples:** [examples/README.md](examples/README.md) (including [09-redact-document](examples/09-redact-document/README.md) for active boundary enforcement)
+- [Start here](book/src/start/what-summonr-is.md): what Summonr is, [installation](book/src/start/install.md), and [the glossary](book/src/start/words.md).
+- [The book](book/src/introduction.md): full concepts, guides, and reference (including [CLI commands and JSON exit codes](book/src/reference/outcomes.md)).
+- [Examples](examples/README.md): worked rituals, from sorting tickets to a weekly update check that holds system updates for approval.
+- [What is not built yet](book/src/not-built-yet.md): open boundaries and unbuilt features.
+- `summonr help` lists every command in both spellings—word form (`invoke tidy-note given name=monday.md`) and flag form (`run tidy-note --arg name=monday.md`)—and `--json` returns one machine-readable JSON envelope (`{schema_version, ok, data, error, warnings}`).
 
 ## License
 
-Summonr is licensed under the [Apache License, Version 2.0](LICENSE).
+[Apache License 2.0](LICENSE).

@@ -2,6 +2,48 @@
 
 [Introduction](introduction.md)
 
+# Start
+
+- [What Summonr is](start/what-summonr-is.md)
+- [Install and connect a model](start/install.md)
+- [The words](start/words.md)
+
+# Tutorial: build your vizier
+
+- [Overview](tutorial/index.md)
+  - [1. A ritual with no model](tutorial/01-first-ritual.md)
+  - [2. Asking a model](tutorial/02-asking-a-model.md)
+  - [3. Mana](tutorial/03-mana.md)
+  - [4. Grants](tutorial/04-grants.md)
+  - [5. Petitions](tutorial/05-petitions.md)
+  - [6. Receipts and records](tutorial/06-receipts.md)
+  - [7. Testing](tutorial/07-testing.md)
+  - [8. Composition](tutorial/08-composition.md)
+  - [9. Familiars](tutorial/09-familiars.md)
+
+# The language
+
+- [Ritual format](language/ritual-format.md)
+- [Types](language/types.md)
+- [Expressions](language/expressions.md)
+- [Templates](language/templates.md)
+- [The `data` standard library](language/data.md)
+- [Schemas](language/schemas.md)
+- [Outcomes and exit codes](language/outcomes.md)
+
+# Reagents
+
+- [`file`](reagents/file.md)
+- [`http`](reagents/http.md)
+- [`git`](reagents/git.md)
+- [`gh`](reagents/gh.md)
+- [`mail`](reagents/mail.md)
+- [`cmd`](reagents/cmd.md)
+- [`sight`](reagents/sight.md)
+- [`trial`](reagents/trial.md)
+- [MCP reagents](reagents/mcp.md)
+- [WebAssembly (`wasm`) reagents](reagents/wasm.md)
+
 # Part I — Foundations (Easy to Learn)
 
 - [Installation & core lifecycle](getting-started/installation.md)

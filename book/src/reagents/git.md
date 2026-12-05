@@ -1,0 +1,45 @@
+# `git` reagent
+
+Scoped Git operations over repositories declared under `repos:` in `config.yaml`. Commands run directly without a shell, with timeouts and process-group cleanup.
+
+## Operations
+
+| Operation | Effect | Purpose |
+| --- | --- | --- |
+| `git.repos` | read | The configured repository names. |
+| `git.info` | read | A repository's trunk branch and remote name. |
+| `git.status` | read | Branch and uncommitted changes of the main checkout or a listed worktree. |
+| `git.ahead_behind` | read | Commits only in `from` (`ahead`) and only in `to` (`behind`). |
+| `git.merged` | read | Whether a branch is fully contained in the trunk. |
+| `git.head` | read | The commit a local ref points at. |
+| `git.remote_head` | read | The commit a branch points at on the remote. |
+| `git.worktrees` | read | Worktrees with their branch, head, and whether they are clean. |
+| `git.branches` | read | Local branches, merged into the trunk or not, and the current one. |
+| `git.worktree_for` | read | The worktree a branch is checked out in, if any, and whether it is clean. |
+| `git.branch_exists` | read | Whether a local branch exists. |
+| `git.cleanup_plan` | read | Which worktrees and branches are merged and clean enough to remove, and why others stay. |
+| `git.fetch` | read | Update remote-tracking refs; changes no local branch or file. |
+| `git.merge_ff` | write | Fast-forward the trunk to a branch in a clean main checkout; nothing else. |
+| `git.push` | write | Push one branch to the remote, never forced (disables automatic tag and submodule pushes). |
+| `git.delete_branch` | write | Delete a branch fully merged into the trunk. |
+| `git.remove_worktree` | write | Remove a clean, listed worktree. |
+| `git.worktree_add` | write | Create a branch at an up-to-date trunk in a new worktree beside the main checkout. |
+| `git.commit` | write | Commit everything in a branch's own worktree, refusing secrets and large files. |
+
+## Grant scope keys
+
+- `on: {repo: NAME}` (matching a repository name configured in `config.yaml`). `git.repos` requires no `repo` scope.
+- `into`: empty.
+
+```bash
+summonr allow land-branch --from git --select status,ahead_behind,merge_ff,push --on repo=summonr
+```
+
+## Held-write binding
+
+- **Bound (`git.push`, `git.merge_ff`):** bound to the reviewed branch/source commit SHA (and trunk state for `merge_ff`) at hold time and re-checked at permit time. *(Note: if the trunk was rewound to an earlier ancestor while approval was pending, `merge_ff` can still fast-forward through additional ancestor commits; see [What is not built yet](../not-built-yet.md).)*
+- **Unbound (`git.commit`, `git.delete_branch`, `git.remove_worktree`, `git.worktree_add`):** no target-digest binding adapter; holding these writes requires explicit `unbound: true` on the step.
+
+---
+
+*Replaces the `git` section of `reference/git.md`.*
