@@ -102,7 +102,7 @@ summonr: ritual `morning-brief` requires authority it has not been granted:
 
 ## You do this yourself
 
-**The agent builds; you hold authority.** Even if your agent has a shell running as your OS user and *could* run `summonr allow` itself (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)), do not let it—run every `allow` and `--confirm` command yourself.
+**The agent builds; you hold authority.** Even if your agent has a shell running as your OS user and *could* run `summonr allow` itself (see [Isolating your agent](../start/agent-isolation.md)), run every `allow` and `--confirm` command yourself.
 
 Grant only `list` and `read_text` on `root=/tmp/notes`:
 
@@ -180,6 +180,17 @@ Changes since 49784df57b50b8b4d6ad4cccb8e0cda9d58f8068e4e2a7b5ed268f07a41d89ba
 ```
 
 Withdraw grants at any time with `summonr disallow morning-brief --from file --all --on root=/tmp/notes`.
+
+Even **after** a folder is granted, path traversal and symlinks stay blocked (`O_NOFOLLOW`). For example, passing `path=../secret.txt` to a granted `file.read_text` ritual fails immediately (exit `11`) without touching the parent directory:
+
+```console
+$ summonr run read-note --arg path=../secret.txt --wait
+{
+  "partial": {}
+}
+* ELEGY FELL (failed) · 00:00 · 0 requests · 0 tokens
+  not authorized: path must be relative with no dot components
+```
 
 ## Checkpoint
 

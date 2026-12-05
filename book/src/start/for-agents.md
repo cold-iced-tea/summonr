@@ -14,7 +14,7 @@ When helping a person through Summonr, split the work cleanly:
   - `summonr proposal accept ...` and `summonr proposal reject ...`
   - recording a new assay baseline (`summonr assay ... --baseline`)
 
-> **Do not cross the same-user shell boundary.** If you have a shell running as the same OS user as the human, the local core (`core.sock`, mode `0600`) authenticates by OS user credentials—so you technically *could* run `summonr allow` or `summonr petition permit` yourself (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)). **Do not run owner-only commands.** Print the exact command and wait for the human to run it.
+> **Do not cross the same-user shell boundary.** If you have a shell running as the same OS user as the human, the local core (`core.sock`, mode `0600`) authenticates by OS user credentials—so you technically *could* run `summonr allow` or `summonr petition permit` yourself (see [Isolating your agent](agent-isolation.md)). **Do not run owner-only commands.** Print the exact command and wait for the human to run it.
 
 ## Driving Summonr from the CLI
 
@@ -27,6 +27,7 @@ When helping a person through Summonr, split the work cleanly:
    {
      "schema_version": 1,
      "ok": true,
+     "outcome": "returned",
      "data": {},
      "error": null,
      "warnings": []
@@ -35,7 +36,7 @@ When helping a person through Summonr, split the work cleanly:
    When `ok` is `false`, inspect `error.code` and `error.message` (and for `not_authorized`, `data.grant_commands` lists the exact `summonr allow` commands to hand to the human).
 3. **Always pass `--wait`** on `summonr run` so the command blocks until the run finishes and returns the outcome and result.
 4. **Use a temporary `SUMMONR_HOME`** when experimenting or following the tutorial (`export SUMMONR_HOME="$(mktemp -d)"`), and stop the core with `summonr core stop` when tearing down a temporary home.
-5. **Check exit codes, not just stdout:** `0` = `returned` or `abstained`, `2` = invalid input/definition, `4` = `not_authorized` (hand grant commands to the human), `5` = state conflict (suspended grants or stale petition), `10` = `exhausted`, `11` = `invalid` (schema violation), `12` = `drifted`, `13` = `inconclusive`, `15` = verification failed. See [Outcomes and exit codes](../language/outcomes.md).
+5. **Check exit codes, not just stdout:** `0` = `returned` or `abstained`, `1` = unexpected error, `2` = invalid syntax/ritual/input, `3` = not found, `4` = `not_authorized` (hand grant commands to the human), `5` = state conflict (suspended grants, stale petition, or drift refused), `7` = wait timeout (`await --within`), `8` = core or backend unavailable, `10` = `exhausted`, `11` = `failed`, `invalid` (schema violation), `cancelled`, `unverified`, `interrupted`, or storage failure, `12` = `drifted`, `13` = `inconclusive`, `14` = drill case failed, `15` = verification failed. See [Outcomes and exit codes](../language/outcomes.md).
 
 ## Driving Summonr over MCP
 

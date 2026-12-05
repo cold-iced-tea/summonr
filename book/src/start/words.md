@@ -1,6 +1,6 @@
 # The words
 
-Summonr uses dedicated names so each concept means one exact thing and does not collide with generic terms from other tools. Every page in this book defines a term on first use; this page is the complete reference list.
+Short, grep-able names with one meaning per word. Every page in this book defines a term on first use; this page is the complete reference list.
 
 ## Core concepts
 
@@ -23,11 +23,12 @@ Summonr uses dedicated names so each concept means one exact thing and does not 
 | --- | --- |
 | **summon** | One bounded execution of a ritual (or child ritual), identified by an ID such as `s-882e0cb1…`. |
 | **invoke** (`run`) | Start a summon. |
-| **rehearse** (`run --dry-run`) | Resolve inputs, print declared effects, mana, and missing grants without running anything. |
+| **rehearse** | Resolve inputs, print declared effects, mana, and missing grants without running anything (`summonr rehearse`). |
 | **abstain** | A model step explicitly declining to decide; blocks downstream writes in its scope without failing the run. |
 | **petition** (`approval`) | A write step marked `hold: true` that pauses for the owner's explicit decision before executing. |
 | **permit** / **deny** | Approve or reject a pending petition; permitting re-checks grants and resource digests before running the write. |
-| **verify** | A deterministic read-back after a write that checks whether the external state matches what was expected. |
+| **verify** (command) | Check this core's epitaph chain, a chain mark, an exported receipt file, or a pact thread (`summonr verify`). |
+| **read-back check** (`verify:` step key) | A deterministic read-back after a write step that checks whether external state matches what was expected. |
 | **fence** | An external-effect write guard that prevents conflicting concurrent writes across overlapping runs. |
 | **witness** | A peer core or RFC 3161 Time-Stamping Authority that externally anchors your epitaph chain head against rollback or truncation. |
 | **soul** / **bid** / **lethe** / **imbue** | Live session commands: system prompt (`soul`), bounded turn (`bid`/`ask`), trim history (`lethe`/`forget`), and mid-session setting/mana update (`imbue`). |
@@ -72,7 +73,7 @@ Summonr uses dedicated names so each concept means one exact thing and does not 
 
 | Word | Planned meaning | State |
 | --- | --- | --- |
-| **vizier** | Your named resident familiar. Today you can name it, grant it rituals, and connect it over MCP; the always-on host, scheduled triggers, and persistent memory are planned next. | Partial ([status](../not-built-yet.md)) |
+| **vizier** | Your named always-on familiar coordinator. Today Chapter 10 builds its first version (a named familiar with two rituals); the always-on host, triggers, and memory are not built yet. | Not built yet ([status](../not-built-yet.md)) |
 | **cantrip** | A known fix the owner approved after handling an issue once or twice, which a familiar may apply on its own, paid from its mana pool. | Not built yet ([status](../not-built-yet.md)) |
 | **mana pool** | A familiar's standing mana allowance that refills on a schedule. | Not built yet ([status](../not-built-yet.md)) |
 | **communion** | A unified owner inbox for reviewing summaries, petitions, and proposals from resident familiars. | Not built yet ([status](../not-built-yet.md)) |

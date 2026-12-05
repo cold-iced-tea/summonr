@@ -47,7 +47,7 @@ return:
   reason: "${steps.classify.output.reason}"
 ```
 
-*(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`; phrasing and token counts vary by model.)*
+*(Use `--replace` to save a new version of an existing ritual name. Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`; `release ... not applicable (stateless HTTP backend)` means Summonr only sends unload requests to stateful servers like Ollama.)*
 
 ```console
 $ summonr inscribe morning-brief.yaml --replace

@@ -12,7 +12,7 @@ A **ritual** is a versioned YAML or strict JSON document that declares inputs, c
 | `defs` / `$defs` | no | Named reusable schema fragments referenced via `{"$ref": "#/$defs/<name>"}`. |
 | `inputs` | no | Map of typed input declarations (`type`, optional `default`, `min`, `max`, `schema`, `user_only`). |
 | `bindings` | no | Local documents embedded and SHA-256 hashed at **inscribe** (save) time. |
-| `model` | no | Default model ID (`ollama/<name>`, `openai/<name>`, `anthropic/<name>`, `<provider>/<name>`, or `mock/keyword`). |
+| `model` | no | Default model ID (`ollama/<name>`, `openai/<name>`, `anthropic/<name>`, `<provider>/<name>`, or `mock/keyword` for offline testing only). |
 | `settings` | no | Default model parameters (for example `temperature`, `seed`, `max_tokens`). |
 | `reagents` | no | Map of **reagent** (tool family) names to `{select: [tool, ...]}`. Derived automatically from `requires` and `data.*` steps when omitted. |
 | `requires` | no | Standing **grant** scopes the ritual needs (`{reagent, action, on?, into?}`). |

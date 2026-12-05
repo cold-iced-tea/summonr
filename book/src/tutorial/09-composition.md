@@ -1,6 +1,6 @@
 # 9. Composition
 
-A saved **ritual** can be called as a step inside another ritual. When you **inscribe** the parent, Summonr pins the child's version, type-checks arguments against the child's inputs, verifies the child asks for no more authority than the parent declares, and shares **every ancestor's mana meter** across every child call—including `retry` and `fallback` blocks. A child ritual can never escape its parent's budget or widen its grants.
+A saved **ritual** can be called as a step inside another ritual. When you **inscribe** the parent, Summonr pins the child's version, type-checks arguments against the child's inputs, verifies the child asks for no more authority than the parent declares, and shares **every ancestor's mana meter** across every child call—including `retry` and `fallback` blocks. A child ritual can never escape its parent's budget or widen its grants. *(Here `fallback:` uses a pure `data.get` step; a `fallback:` block can also call a model step on another provider, in which case the prompt is sent to that fallback provider.)*
 
 See [Ritual format](../language/ritual-format.md) for `ritual:`, `each:`, `if:`, `retry:`, and `fallback:`.
 

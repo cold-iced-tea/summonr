@@ -69,9 +69,11 @@ $ summonr run morning-brief --arg note="Production database root partition is at
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
+The run finished (`returned`), with the write **held**—`brief.md` has not been written yet.
+
 ## You do this yourself
 
-**Granting writes and permitting petitions are strictly owner decisions.** Even if your agent has a same-user shell and *could* run `summonr allow` or `summonr petition permit` (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)), run these yourself:
+**Granting writes and permitting petitions are strictly owner decisions.** Even if your agent has a same-user shell and *could* run `summonr allow` or `summonr petition permit` (see [Isolating your agent](../start/agent-isolation.md)), run these yourself:
 
 1. **Clear Chapter 2's suspended grants (if continuing in the same `SUMMONR_HOME`) and grant `file.write_text` on `/tmp/briefs`** before your agent runs the ritual (Summonr refuses new `allow` calls with exit `5` while older grants on `morning-brief` are suspended):
    ```bash
@@ -103,6 +105,8 @@ $ summonr run morning-brief --arg note="Production database root partition is at
    $ printf '# Edited by hand\n' > /tmp/briefs/brief.md
    $ summonr petition permit p-f560743e0eb1778e0ea5d0e7013da125
      ≠ p-f560743e0eb1778e0ea5d0e7013da125 stale file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: normal (Routine request for a code review with a specific deadline.)\n"} file `brief.md` changed since held
+   $ echo $?
+   5
 
    $ summonr petition deny p-050cc0cae5acf530b6edbaf67cc22891
      ⊘ p-050cc0cae5acf530b6edbaf67cc22891 denied file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: normal (This is a routine request for a code review with a specific deadline, but it does not indicate a system failure or data loss.)\n"}

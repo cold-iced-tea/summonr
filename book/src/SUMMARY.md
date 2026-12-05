@@ -8,6 +8,7 @@
 - [Install and `summonr demo`](start/install.md)
 - [The words](start/words.md)
 - [For agents](start/for-agents.md)
+- [Isolating your agent](start/agent-isolation.md)
 
 # Tutorial: build your vizier
 

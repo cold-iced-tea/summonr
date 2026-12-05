@@ -1,8 +1,8 @@
 # 10. Your vizier
 
-Every chapter so far built one piece of the boundary. Now put them together into your own named resident **familiar** (an agent identity with its own Ed25519 keypair)—your **vizier**. Pick a name that fits how you work (the example below uses `nightjar`; use whatever name you want). Naming matters because every receipt, held action, and charter in Summonr is attributed to that identity.
+Every chapter so far built one piece of the boundary. **Today you build the first version of your vizier: a named familiar with two rituals. The always-on coordinator it grows into is where Summonr is heading.** Pick a name that fits how you work (the example below uses `nightjar`; use whatever name you want). Naming matters because every receipt, held action, and charter in Summonr is attributed to that identity.
 
-Today you can build the working core of a vizier:
+What you build today:
 
 - a named familiar with its own Ed25519 key (and an optional signed [org charter](../governance/org-charters.md) when using organization mode);
 - access to `morning-brief` (which classifies notes and holds writing `brief.md` as a **petition**);
@@ -51,7 +51,7 @@ return:
 
 ## You do this yourself
 
-**Naming your vizier, granting its rituals, and approving its held writes are owner-only decisions** (even if your agent has a same-user shell—see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)):
+**Naming your vizier, granting its rituals, and approving its held writes are owner-only decisions** (even if your agent has a same-user shell—see [Isolating your agent](../start/agent-isolation.md)):
 
 1. **Create and name your vizier, and allow its two rituals** (swap `nightjar` for your chosen name):
    ```console
@@ -70,7 +70,7 @@ return:
    ```bash
    claude mcp add --scope user summonr -- summonr mcp --name nightjar
    ```
-3. **Run the capstone flow** (or let `nightjar` run `morning-brief` and `pending-brief` over MCP). *(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
+3. **Run the capstone flow** (over MCP, `nightjar` calls `list_held_actions` to fetch its own held petitions; from the CLI below, `summonr petition --json` fetches the same JSON). *(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
    ```console
    $ summonr run morning-brief --arg note="Production database root partition is at 96% and backups just failed." --wait
    {
@@ -89,18 +89,18 @@ return:
    * ELEGY AT REST (returned) · 00:00 · 1 requests · 468 tokens
      release    gemma/local-worker: not applicable (stateless HTTP backend)
    ```
-4. **Decide the held petition yourself** with `summonr petition permit p-…` or `summonr petition deny p-…`.
+4. **Decide the held petition yourself** with `summonr petition` followed by `summonr petition permit p-…` or `summonr petition deny p-…`. **Always review and approve from the raw `summonr petition` arguments and target digest—never approve solely from a model's summary of potentially attacker-influenced input.**
 
 ## Checkpoint
 
-Verify that your named familiar (`nightjar`) can call only `morning-brief` and `pending-brief`, that `pending-brief` summarizes the held write cleanly, and that no file is written until *you* permit the petition.
+Verify that your named familiar (`nightjar`) can call only `morning-brief` and `pending-brief`, that `pending-brief` summarizes the held write cleanly, and that no file is written until *you* inspect `summonr petition` and permit it.
 
 ## Next (not built yet)
 
 > **Not built yet:** The pieces below are planned next and are **not implemented** in today's binary (see [What is not built yet](../not-built-yet.md)):
-> - **Always-on familiar host & scheduled triggers** (`summonr-team` #6): a persistent resident familiar that wakes on a schedule or event without a human opening an MCP session.
-> - **Persistent familiar memory** (`summonr-team` #6): structured, auditable memory carried across runs rather than passed in on each invocation.
-> - **Mana pool and cantrips** (`summonr-team` #27, #28): a recurring cross-run budget (**mana pool**) and approved bounded fixes (**cantrips**) a familiar can apply on its own within a tight ceiling.
-> - **Communion and the inbox** (`summonr-team` #30): a dedicated owner inbox for reviewing summaries, petitions, and proposals from your familiars in one place.
+> - **Always-on familiar host & scheduled triggers:** a persistent resident familiar that wakes on a schedule or event without a human opening an MCP session.
+> - **Persistent familiar memory:** structured, auditable memory carried across runs rather than passed in on each invocation.
+> - **Mana pool and cantrips:** a recurring cross-run budget (**mana pool**) and approved bounded fixes (**cantrips**) a familiar can apply on its own within a tight ceiling.
+> - **Communion and the inbox:** a dedicated owner inbox for reviewing summaries, petitions, and proposals from your familiars in one place.
 
 Continue to [After the tutorial: trust escalation](../after-the-tutorial.md) to see how to widen authority safely with evidence.

@@ -26,8 +26,40 @@ summonr demo --model ollama/qwen3:4b
 
 It reads recent Git history (`git.log`, read-only on this repo), counts and groups commits in deterministic `data` code, asks one bounded model step to draft release notes, holds writing `RELEASE-NOTES.draft.md` as a **petition** (approval request—pressing **Enter** at `[y/N]` declines and writes nothing; `--yes` approves automatically), prints what it was allowed to touch and spent, verifies the signed receipt (**epitaph**), and removes its ephemeral `SUMMONR_HOME`. With no usable real model, it prints setup instructions and exits `8` (`backend_unavailable` in `--json`). Run `summonr demo --boundaries` to see the prompt-injection, budget-stop, and bound-commit scenario.
 
+*(Output below from Gemma 4 26B on a local OpenAI-compatible server in a clone of the Summonr repo.)*
+
 ```console
-TODO: real output
+$ summonr demo --model gemma/local-worker
+SUMMONR DEMO · release notes for ~/code/summonr
+30 commits, 2 authors, 384 files (counted in code)
+Commit types: 10 other, 1 chore, 5 fix, 6 feat, 1 test, 6 docs, 1 bench
+
+Model (gemma/local-worker) drafted a held write to RELEASE-NOTES.draft.md:
+
+# Version 0.3.0 Release
+
+## Highlights
+
+- Renamed essence to mana
+- Introduced organizational tree features including charters and scopes
+- Added demo capabilities for model refusal and budget management
+- Implemented per-provider output caps and attunement
+
+## Fixes
+
+- Improved system robustness regarding limits, migrations, and lock safety
+- Refined grammar rules for keyword scopes and organizational charters
+- Resolved issues with authority and evidence fundamentals
+- Fixed flaky behavior in fake HTTP backends
+
+This release introduces organizational tree structures, renames essence to mana, and improves system robustness and grammar precision.
+
+Write this draft? [y/N]
+Draft declined. No file written.
+Allowed: read the git log of this repo; write one file (held). Nothing else.
+Spent: 1 of 1 model requests, 950 tokens.
+Receipt: verified.
+Next: have your agent write a ritual for you → https://github.com/cold-iced-tea/summonr/blob/master/book/src/tutorial/03-your-agent-writes-one.md
 ```
 
 ### 2. Write your first ritual (and see the refusal before the grant)

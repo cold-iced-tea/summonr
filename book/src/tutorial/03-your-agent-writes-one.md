@@ -2,7 +2,7 @@
 
 Now let your agent build a ritual for you—without giving it the authority to grant itself anything. A **familiar** is a named agent identity with its own Ed25519 keypair. When an AI agent connects over MCP (Model Context Protocol) as a familiar, Summonr signs every request with that familiar's key, verifies the signature in the **core** (daemon), and exposes only the rituals **you** allowed for it. Your agent can draft a new ritual via `propose_ritual`, which waits in your proposal queue until you inspect and accept it—and accepted proposals start with **zero grants**.
 
-> **Warning — same-user agents with shell access ([issue #35](https://github.com/cold-iced-tea/summonr/issues/35)):** The local core authenticates local Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you**, including running `summonr allow`, `summonr familiar allow`, or `summonr proposal accept`. Familiar bounds hold when the agent reaches Summonr **only through MCP (no shell)**, or runs as a **separate OS user** or inside a **sandbox/container** that cannot access `core.sock` or Summonr's config/state directories.
+> **Warning — same-user agents with shell access:** The local core authenticates local Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you**, including running `summonr allow`, `summonr familiar allow`, or `summonr proposal accept`. Familiar bounds hold when the agent reaches Summonr **only through MCP (no shell)**, or runs as a **separate OS user** or inside a **sandbox/container**—see [Isolating your agent](../start/agent-isolation.md) for the setup steps.
 
 ## You do this yourself (first: create and allow the familiar)
 
@@ -33,6 +33,21 @@ claude mcp add --scope user summonr -- summonr mcp --name herald
 > 1. Over MCP (as familiar `herald`), call `list_rituals` and confirm that only `morning-brief` is exposed.
 > 2. Call `propose_ritual` with `{"definition": "<yaml>"}` proposing a pure ritual `count-lines` (`language_version: 1`, `inputs: {text: {type: string}}`, `reagents: {data: {select: [split, count]}}`, `mana: {requests: 0, tool_calls: 4, time: 10s}`, returning `{count}`).
 > 3. **Stop and hand me the proposal ID (`pr-…`). Do not run `summonr proposal accept` or `summonr familiar allow` yourself.**
+
+## What `herald` actually sees over MCP
+
+When `herald` calls MCP tools (verified on `summonr 0.3.0`), unallowed rituals are invisible (`not_found`), `list_rituals` returns only `morning-brief`, and `propose_ritual` queues a pending proposal. The MCP tool list has **no** `allow`, `petition permit`, or `proposal accept` tools (see [MCP reference](../cli-mcp/mcp.md)):
+
+```json
+// list_rituals
+{"items":[{"description":"...","inputs":["..."],"name":"morning-brief"}]}
+
+// run_ritual on an unallowed ritual (`other-ritual`)
+{"error":"not_found","message":"no ritual `other-ritual` in the grimoire","retryable":false}
+
+// propose_ritual (`count-lines`)
+{"hash":"3d506689d1462f56133abda6d25b26a0c91e85d916ec272be5e6ee50aef7e89e","id":"pr-f8ea9f2704a8ef30bf6a316ba638826c","name":"count-lines","status":"pending"}
+```
 
 ## You do this yourself (second: inspect and accept the proposal)
 

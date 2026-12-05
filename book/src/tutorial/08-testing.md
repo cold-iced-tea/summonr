@@ -140,7 +140,7 @@ cases:
 
 ## You do this yourself
 
-**Recording a baseline is an explicit owner act.** Never let an agent silently re-baseline drift away (even if it has a same-user shell; see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)). Inspect the cases and record the baseline yourself, then check against it:
+**Recording a baseline is an explicit owner act.** Never let an agent silently re-baseline drift away (even if it has a same-user shell; see [Isolating your agent](../start/agent-isolation.md)). Inspect the cases and record the baseline yourself, then check against it:
 
 ```console
 $ summonr assay morning-brief --against morning-brief.assay.yaml --baseline
@@ -165,6 +165,8 @@ $ summonr assay morning-brief --against morning-brief.assay.yaml
   backend    fingerprint changed since the baseline
   Nothing was repaired, switched, or re-baselined. Recording a new baseline is an explicit act.
 ```
+
+*(With only 3 cases, the Wilson 95% confidence interval is wide—`44–100%`—which is why production baselines use 20+ cases. Notice also that `backend fingerprint changed` is informational: the verdict stays `within tolerance` as long as accuracy and abstention stay inside `tolerances`.)*
 
 ## Checkpoint
 

@@ -5,7 +5,7 @@ Summonr is a **trust escalation** platform. You start as bounded as you can—pu
 ## What you can do today
 
 1. **Measure quality before widening anything (`assay`).**
-   Build a labeled assay set (20+ real cases, gleaned with `summonr glean`) and record a baseline on your real model (`summonr assay morning-brief --against set.yaml --baseline`). Watch accuracy, abstention rate, and backend fingerprints over time. See [Assays and drift](alchemy/assays.md).
+   Grow Chapter 8's 3-case toy set into a labeled assay set of 20+ real cases (gleaned with `summonr glean` so the 95% confidence interval narrows) and record a baseline on your real model (`summonr assay morning-brief --against set.yaml --baseline`). Watch accuracy, abstention rate, and backend fingerprints over time. See [Assays and drift](alchemy/assays.md).
 2. **Lock down regressions offline (`--record` and `--replay --strict`).**
    Record representative live runs to cassettes and replay them with `--strict` in CI so unexpected prompt or branch changes fail as `drifted` (exit `12`) before reaching production. See [Cassettes](alchemy/cassettes.md).
 3. **Remove a `hold: true` only when the record justifies it.**
@@ -20,7 +20,7 @@ Summonr is a **trust escalation** platform. You start as bounded as you can—pu
 ## Next (not built yet)
 
 > **Not built yet:**
-> - **Automated evidence-backed escalation proposals (`summonr-team` #29):** Summonr suggesting when a held write has enough clean history to remove `hold: true`—or proposing tighter mana ceilings from observed runs—as an explicit owner-reviewed proposal.
-> - **Cantrips and the recurring mana pool (`summonr-team` #27, #28):** approved bounded fixes a familiar can run autonomously under a recurring budget across invocations.
+> - **Automated evidence-backed escalation proposals:** Summonr suggesting when a held write has enough clean history to remove `hold: true`—or proposing tighter mana ceilings from observed runs—as an explicit owner-reviewed proposal.
+> - **Cantrips and the recurring mana pool:** approved bounded fixes a familiar can run autonomously under a recurring budget across invocations.
 >
 > See [What is not built yet](not-built-yet.md) for the full list.

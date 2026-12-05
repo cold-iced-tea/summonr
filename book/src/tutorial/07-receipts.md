@@ -3,7 +3,7 @@
 Every **summon** (run) that starts leaves two kinds of records in the local **core** (daemon), regardless of outcome (`returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, or `drifted`), and every petition decision appends its own sealed entry:
 
 - An **elegy** (`summonr record RUN`) and **ledger** (`summonr logs RUN`): full local inputs, model payloads, token usage, petitions, and chronological events.
-- An **epitaph** (`summonr receipt RUN`): a compact, fingerprint-only summary signed with the core's Ed25519 key and linked into a hash chain, verifiable without exposing private prompts or file contents. *(Calls refused before a run starts—invalid input or missing grants—do not create a run epitaph; auth refusals go to the audit log.)*
+- An **epitaph** (`summonr receipt RUN`): a compact, fingerprint-only summary signed with the core's Ed25519 key (`summonr identity`) and linked into a hash chain, verifiable without exposing private prompts or file contents. *(A pre-run missing-grant refusal—exit `4`—or invalid input creates **no** run epitaph and **no** `audit_log` row; `audit_log` records finished summons, governance mutations, and RBAC/org/authentication refusals.)*
 
 See [Outcomes and exit codes](../language/outcomes.md) for receipt verification exit codes (`15` on failure).
 
@@ -57,11 +57,29 @@ $ summonr chain mark
 summonr-mark:v1:6:122a658cee1a4f591b50b541fa33d73c929e4994314a7b0a1da524ec85a7c08b  2026-12-05T21:24Z
   Paste this anywhere other people can see it: an email, a chat, a notebook.
 
+$ summonr identity
+* IDENTITY · this core
+  key        ed25519:KgGhKyvnsb2Qwj700DUVAjLRMJZKeBDkKf--917Rwi4
+  fingerprint 0914 6a8f bed3 8ab3 38e3 32b3 4e32 6a22 e22f a215 1f77 751b b37f 7c6b 0b9b 2b09
+
 $ summonr receipt export 1 2 chain-export.json
 wrote 2 epitaph(s) to chain-export.json
 
-$ summonr verify chain-export.json
+# Verify on another machine using this core's public key:
+$ summonr verify chain-export.json --key ed25519:KgGhKyvnsb2Qwj700DUVAjLRMJZKeBDkKf--917Rwi4
 ✓ the exported chain verifies through #2
+```
+
+### See tampering fail (exit `15`)
+
+Modify one field in the exported receipt and re-verify—Summonr rejects it immediately with exit code `15`:
+
+```console
+$ sed 's/returned/abstained/' chain-export.json > tampered.json
+$ summonr verify tampered.json --key ed25519:KgGhKyvnsb2Qwj700DUVAjLRMJZKeBDkKf--917Rwi4
+summonr: epitaph 1: body does not match its link
+$ echo $?
+15
 ```
 
 ## You do this yourself
@@ -70,7 +88,7 @@ Run `summonr verify` yourself if you want independent confirmation of the chain,
 
 ## Checkpoint
 
-Verify that `summonr receipt <RUN>` shows `✓ verifies`, `summonr verify` passes with exit `0`, and `chain-export.json` verifies independently.
+Verify that `summonr receipt <RUN>` shows `✓ verifies`, `chain-export.json` verifies on another machine given this core's public key (`summonr identity` + `summonr verify chain-export.json --key ed25519:KEY`), and `tampered.json` fails with exit `15`.
 
 Next, test your ritual offline with drills, cassettes, and drift assays in [Chapter 8: Testing](08-testing.md).
 

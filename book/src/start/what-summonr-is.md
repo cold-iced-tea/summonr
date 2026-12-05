@@ -2,40 +2,38 @@
 
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
-Summonr is a language and local runtime for processes that use large language models. You write a task down once as a **ritual** (a versioned YAML or JSON procedure): its inputs, which steps are plain deterministic code, which steps ask a model for judgment, what tools it may touch, and how much it may spend. Summonr enforces those boundaries in its own code—outside the model's prompt—and writes a tamper-evident record of what ran.
+Summonr is a language and a local daemon (the **core**, listening on Unix socket `core.sock`, mode `0600`) for processes that use large language models. It is **not a library** you embed: your scripts, terminal, and AI agents talk to it over the CLI or MCP (Model Context Protocol), so permission checks, budgets, and approvals run outside the program being checked.
 
-## Who this book is for
+## Who it is for
 
-This book is for deliberate builders who want precise, repeatable processes—not auto-approve over an unconstrained agent. You already know how to write code, read a diff, and test a program before shipping it. Summonr treats an LLM-backed process the same way: typed inputs, explicit permissions, hard budgets, offline tests, and verifiable receipts.
+Summonr is built for deliberate builders and security-minded operators who want precise, repeatable AI processes—not auto-approve over an unconstrained agent. You keep deterministic work (parsing, counting, sorting, checked arithmetic) in pure code, put model judgment behind a JSON schema, and widen permissions only when evidence justifies it.
 
-## How Summonr separates judgment from authority
+## How it works
 
-A model is good at reading messy text and proposing a classification or edit. Code is good at arithmetic, validation, permissions, and checking whether a write succeeded. Summonr keeps those two halves separate:
+You write a task down once as a **ritual** (a versioned YAML or JSON procedure). Summonr enforces four boundaries in code:
 
-- **Ritual (a saved procedure):** declares inputs, ordered steps, pure `data` computations, bounded model steps with required output schemas, and a return shape.
-- **Reagent (a scoped tool family):** built-in capabilities such as `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, `trial`, and pure `data`, plus owner-configured MCP or WebAssembly tools.
-- **Grant (standing permission for one ritual):** explicit approval from the owner for one tool within a named scope, bound to the ritual's content hash. Changing a granted ritual pauses its grants until you review and confirm the diff.
-- **Mana (the hard ceiling on what a run may spend):** limits on model requests, tokens, cost, wall time, tool calls, and loop items. When a ceiling is reached, the run stops.
-- **Petition (a write held for your approval):** any write step marked `hold: true` pauses and waits for your decision. Approval checks that the target has not changed since you reviewed it.
-- **Epitaph (a signed receipt):** every finished run appends a signed, hash-chained record to the local **core** (the background service that executes runs and holds state), so anyone with the receipt can verify it was not edited afterward.
-- **Familiar (a named agent identity):** an AI agent such as Claude Code, Codex, or Gemini connects over MCP with its own key and can call only the rituals you allowed for it. It cannot widen grants, raise mana, or approve its own petitions.
+- **Reagents (scoped tool families):** every non-pure tool (`file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, `trial`, MCP, WebAssembly) is deny-by-default and requires an explicit **grant** (your permission for one ritual to use one tool on one target), bound to the ritual's content hash.
+- **Mana (the hard ceiling on what a run may spend):** per-run limits on model requests, tokens, cost, wall time, tool calls, and loop items. When a ceiling is reached, the run stops. **This caps the rituals Summonr runs, per run; it does not cap an agent's own model spending.**
+- **Petitions (held writes):** mark a write step `hold: true` and the run pauses that action until you inspect its full arguments and digest and permit or deny it.
+- **Epitaphs (signed receipts):** every run **that starts**—regardless of outcome—appends a hash-chained record signed with this core's local Ed25519 key (generated on first start).
 
 ## Trust escalation
 
-Summonr is built around earning trust in steps rather than turning on full autonomy on day one:
+Summonr is designed for **trust escalation**:
 
-1. **Start with no model and no writes.** Validate a ritual offline (`compile`), preview its effects and missing grants (`rehearse`), and run pure `data` steps.
-2. **Add one bounded model judgment.** Constrain its output with a schema, allow it to **abstain** (decline to decide, blocking downstream writes), and test it with offline **drills** (scripted model answers) and **cassettes** (recorded runs replayed offline).
-3. **Gate every write behind a petition.** Run with `hold: true` so the model drafts the action and you approve the exact target and arguments.
-4. **Measure before you widen.** Run **assays** (labeled test sets with a baseline) to measure accuracy and catch model or provider drift before relaxing a hold or handing a ritual to a familiar.
+1. **Start with pure code and zero grants.** Compile and rehearse offline; prove a ritual cannot call a model with `mana.requests: 0`.
+2. **Add grants and one bounded model judgment.** Watch an ungranted run fail (exit `4`) before issuing a grant, constrain model replies with a JSON schema, allow abstention, and connect an agent over MCP (Model Context Protocol) as a named **familiar** (an agent identity with its own Ed25519 key).
+3. **Hold writes, inspect receipts, and test offline.** Approve held writes from their raw arguments and digests, verify receipts, and run offline drills, cassettes, and assays before widening authority.
 
-> **Not built yet:** At the end of the tutorial you will assemble your own named resident familiar—a **vizier**—along with **cantrips** (known fixes you approve for a familiar to apply on its own) and a **mana pool** (a familiar's standing allowance that refills on a schedule). The triggers, persistent familiar host, cantrips, and mana pool are not built yet; see [What is not built yet](../not-built-yet.md).
+> **Not built yet:** Scheduled triggers, an always-on familiar host, persistent familiar memory, **cantrips** (approved fixes a familiar can apply on its own), and a recurring **mana pool** across runs are not built yet. Today Chapter 10 builds the first version of your **vizier** (a named familiar with two rituals); the always-on coordinator it grows into is where Summonr is heading. See [What is not built yet](../not-built-yet.md).
 
 ## Where to go next
 
-- [Install and run `summonr demo`](install.md) to build the binary and watch a held Git commit and receipt verification in one minute.
-- [The words](words.md) for one plain gloss per Summonr term.
+- [Install and `summonr demo`](install.md) — build the binary and run `summonr demo` on your own Git repository.
+- [The words](words.md) — plain glosses for every Summonr term.
+- [Isolating your agent](agent-isolation.md) — how to run an agent as a separate OS user or MCP-only.
+- [Tutorial: build your vizier](../tutorial/index.md) — ten short chapters from zero-model code to a named familiar.
 
 ---
 
-*Replaces `introduction.md` and `getting-started/orientation.md`.*
+*Replaces `getting-started/orientation.md`.*

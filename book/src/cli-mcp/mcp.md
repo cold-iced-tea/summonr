@@ -9,7 +9,7 @@
   summonr mcp --name herald
   ```
   Loads `herald`'s Ed25519 private key from `$SUMMONR_HOME/config/familiars/herald.key`, signs every RPC to the local **core**, and exposes only the rituals, pacts, and provider probes explicitly allowed for `herald`.
-- **Owner stdio:** `summonr mcp` (without `--name`) connects as the local core owner.
+- **Owner stdio:** `summonr mcp` (without `--name`) connects as the local core owner—it can access **all** saved rituals, **all** pacts, and `attune_provider` without per-familiar allowlists. Always pass `--name <familiar>` in agent configs unless you intentionally want owner-level MCP access. (Even in owner stdio mode, MCP exposes no tools to issue grants, permit petitions, or accept proposals.)
 - **Streamable HTTP:** `summonr mcp http` serves MCP over HTTP using `$SUMMONR_HOME/config/mcp_token` (or OAuth 2.1 Bearer JWTs when `mcp_auth` is configured in [Configuration and providers](../runtime/config.md)). Anonymous Streamable HTTP sessions cannot call `attune_provider` or pact tools.
 
 ## Built-in MCP tools

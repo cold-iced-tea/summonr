@@ -1,6 +1,6 @@
 # 5. Mana
 
-**Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. Summonr checks `requests: 0` at compile time and counts every model call *before* admitting it. When any ceiling is reached, the run stops with outcome `exhausted` (exit `10`) and preserves finished work in `result.partial`.
+**Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. Summonr checks `requests: 0` at compile time and counts every model call *before* admitting it. *(For token ceilings, prompt tokens are only reported after inference, so a single request can exceed `mana.tokens`; Summonr caps generation and stops dependent work immediately if an overrun occurs—see [What is not built yet](../not-built-yet.md).)* When any ceiling is reached, the run stops with outcome `exhausted` (exit `10`) and preserves finished work in `result.partial`.
 
 > **Per-run scope:** Mana caps a single run (including any child rituals and retries inside it). It does not cap an external agent's own conversation with its model provider, and a standing cross-run **mana pool** is [not built yet](../not-built-yet.md).
 

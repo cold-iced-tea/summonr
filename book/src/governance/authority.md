@@ -37,7 +37,7 @@ Standing grants authorize a ritual to *attempt* a write; marking a write step `h
 - **Child rituals** can never widen their parent's grants or escape their parent's **mana** (per-run budget) ceiling.
 - **Familiars** (named Ed25519 agent identities) can call only the rituals and pacts explicitly allowed for them (`summonr familiar allow`) and can never issue grants, confirm hashes, or permit petitions over MCP.
 
-> **Same-user shell boundary ([issue #35](https://github.com/cold-iced-tea/summonr/issues/35)):** The local core authenticates Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. An agent with a shell running as your OS user can talk directly to `core.sock` and act as you. Pair Summonr with MCP-only access (no shell), a separate OS user, or a container/sandbox when running shell-capable agents.
+> **Same-user shell boundary:** The local core authenticates Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. An agent with a shell running as your OS user can talk directly to `core.sock` and act as you. Pair Summonr with MCP-only access (no shell), a separate OS user, or a container/sandbox when running shell-capable agents; see [Isolating your agent](../start/agent-isolation.md).
 
 ---
 

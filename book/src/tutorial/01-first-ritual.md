@@ -43,6 +43,7 @@ return:
 ```console
 $ summonr compile morning-brief.yaml
 {"definition":{...},"effects":[{"determinism":"deterministic","effect":"pure","kind":"operation","notes":[],"step":"lines","what":"data.split"},{"determinism":"deterministic","effect":"pure","kind":"operation","notes":[],"step":"items","what":"data.filter"},{"determinism":"deterministic","effect":"pure","kind":"operation","notes":[],"step":"total","what":"data.count"}],"hash":"01a94bafe5c491ee34e5f8725b2883c583b057fa2f97c3e32f9d5ea2499e65fa","language_version":1,"valid":true,"warnings":[]}
+# (`definition` is abbreviated with `{...}` here; the command prints the full compiled JSON.)
 
 $ export SUMMONR_HOME="$(mktemp -d)"
 $ summonr inscribe morning-brief.yaml
@@ -78,6 +79,8 @@ $ summonr run morning-brief --arg raw_notes="$RAW" --wait
 }
 * ELEGY AT REST (returned) · 00:00 · 0 requests · 0 tokens
 ```
+
+(`ELEGY` is Summonr's term for a finished run's summary record; `AT REST (returned)` means it succeeded.)
 
 ## You do this yourself
 
