@@ -13,10 +13,10 @@ Today you can build the working core of a vizier:
 
 > Read [For agents](../start/for-agents.md) and [MCP reference](../cli-mcp/mcp.md).
 >
-> 1. Ensure `morning-brief.yaml` (from Chapter 5, using `mana: {requests: 1, tokens: 2000, tool_calls: 4, time: 60s}` and `hold: true` on `file.write_text`) is inscribed.
+> 1. Ensure Chapter 5's `morning-brief.yaml` (using `mana: {requests: 1, tokens: 2000, tool_calls: 4, time: 60s}` and `hold: true` on `file.write_text`) is inscribed (`--replace --json` if continuing from Chapter 8/9 in the same `SUMMONR_HOME`).
 > 2. Write `pending-brief.yaml` (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `mana: {requests: 1, tokens: 2000, time: 60s}`, zero tool grants) that takes `held_json: {type: string}` and returns `{count: integer, summary: string}` summarizing what is waiting for the owner's approval and what to check before permitting. Inscribe it (`--json`).
-> 3. **Stop and ask me to create and name the familiar (`nightjar` or my chosen name), allow `morning-brief` and `pending-brief`, and grant `morning-brief` write access on `/tmp/briefs`. Do not run `familiar new`, `familiar allow`, or `allow` yourself.**
-> 4. Once connected over MCP as `nightjar`, run `morning-brief` (`run_ritual` with `name: "morning-brief"`) on an urgent note, call `list_held_actions`, and pass the result to `pending-brief` to summarize what is waiting. **Stop and hand me the summary and petition ID—do not permit or deny it yourself.**
+> 3. **Stop and ask me to create and name the familiar (`nightjar` or my chosen name), allow `morning-brief` and `pending-brief`, and grant (or `--confirm`) `morning-brief` write access on `/tmp/briefs`. Do not run `familiar new`, `familiar allow`, or `allow` yourself.**
+> 4. Once connected over MCP as `nightjar`, run `morning-brief` (`run_ritual` with `name: "morning-brief"`) on an urgent note and wait for it to return, then call `list_held_actions` (which shows `nightjar`'s pending petitions), and pass that JSON string as `held_json` to `run_ritual` (`name: "pending-brief"`). **Stop and hand me the summary and petition ID—do not permit or deny it yourself.**
 
 ## What the `pending-brief` ritual looks like
 

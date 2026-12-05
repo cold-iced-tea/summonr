@@ -30,7 +30,7 @@ Verify the binary:
 
 ```console
 $ summonr version
-summonr 0.2.0
+summonr 0.3.0
 ```
 
 ## Connect a model

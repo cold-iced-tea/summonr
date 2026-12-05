@@ -12,44 +12,17 @@ See [Outcomes and exit codes](../language/outcomes.md) for exit codes `12` and `
 
 > Read [For agents](../start/for-agents.md) and [Outcomes and exit codes](../language/outcomes.md).
 >
-> 1. Save `morning-brief.drill.yaml` (two cases: `urgent-alert` expecting `returned` and `vague-note-abstains` expecting `abstained`, both `model_calls: 1`) and run `summonr drill morning-brief --against morning-brief.drill.yaml --json` (expect `2 passed, 0 failed`).
-> 2. Update `morning-brief.yaml` with `extra: {type: boolean, default: false}` and an `if: inputs.extra` `follow_up` model step, re-inscribe (`--replace --json`), record a real run with `extra=true` (`--record brief.cassette.json --wait --json`), and replay offline with `extra=false --replay brief.cassette.json --strict --wait --json` (expect exit `12`, `outcome: "drifted"`).
-> 3. Save `morning-brief.assay.yaml` (3 labeled cases: urgent, normal, abstain; `tolerances: {accuracy_drop: 0.05}`). **Stop and ask me to run `summonr assay morning-brief --against morning-brief.assay.yaml --baseline` myself.**
-> 4. After I record the baseline, run `summonr assay morning-brief --against morning-brief.assay.yaml --json` and report the verdict and accuracy.
+> 1. Update `morning-brief.yaml` with `extra: {type: boolean, default: false}` and an `if: inputs.extra` `follow_up` model step (no file write step), and re-inscribe (`summonr inscribe morning-brief.yaml --replace --json`).
+> 2. Save `morning-brief.drill.yaml` (two cases: `urgent-alert` expecting `returned` and `vague-note-abstains` expecting `abstained`, both `model_calls: 1`) and run `summonr drill morning-brief --against morning-brief.drill.yaml --json` (expect `2 passed, 0 failed`).
+> 3. Record a real run with `extra=true` (`--record brief.cassette.json --wait --json`), then replay offline with `extra=false --replay brief.cassette.json --strict --wait --json` (expect exit `12`, `outcome: "drifted"`).
+> 4. Save `morning-brief.assay.yaml` (3 labeled cases: urgent, normal, abstain; `tolerances: {accuracy_drop: 0.05}`). **Stop and ask me to run `summonr assay morning-brief --against morning-brief.assay.yaml --baseline` myself.**
+> 5. After I record the baseline, run `summonr assay morning-brief --against morning-brief.assay.yaml --json` and report the verdict and accuracy.
 
 ## What the files, commands, and outputs look like
 
-### 1. Offline drill (`morning-brief.drill.yaml`)
+### 1. Update `morning-brief.yaml` first, then run the offline drill
 
-```yaml
-drill: morning-brief-cases
-ritual: morning-brief
-cases:
-  - id: urgent-alert
-    inputs: {note: "Disk space at 95% on build host"}
-    model:
-      classify: [{priority: urgent, reason: "disk nearly full"}]
-    expect:
-      outcome: returned
-      result: {priority: urgent}
-      model_calls: 1
-  - id: vague-note-abstains
-    inputs: {note: "Remember the thing from Tuesday"}
-    model:
-      classify: [{priority: abstain, reason: "not enough context"}]
-    expect:
-      outcome: abstained
-      model_calls: 1
-```
-
-```console
-$ summonr drill morning-brief --against morning-brief.drill.yaml
-✓ urgent-alert
-✓ vague-note-abstains
-2 passed, 0 failed
-```
-
-### 2. Record a real run and replay with `--strict`
+Inscribe this version of `morning-brief.yaml` before running the drill (Chapter 5's version returns `steps.save.output.petition`, which does not exist when writes are simulated in a drill):
 
 ```yaml
 language_version: 1
@@ -93,10 +66,42 @@ return:
   priority: "${steps.classify.output.priority}"
 ```
 
-*(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
+Save `morning-brief.drill.yaml` and run the drill:
+
+```yaml
+drill: morning-brief-cases
+ritual: morning-brief
+cases:
+  - id: urgent-alert
+    inputs: {note: "Disk space at 95% on build host"}
+    model:
+      classify: [{priority: urgent, reason: "disk nearly full"}]
+    expect:
+      outcome: returned
+      result: {priority: urgent}
+      model_calls: 1
+  - id: vague-note-abstains
+    inputs: {note: "Remember the thing from Tuesday"}
+    model:
+      classify: [{priority: abstain, reason: "not enough context"}]
+    expect:
+      outcome: abstained
+      model_calls: 1
+```
 
 ```console
 $ summonr inscribe morning-brief.yaml --replace
+$ summonr drill morning-brief --against morning-brief.drill.yaml
+✓ urgent-alert
+✓ vague-note-abstains
+2 passed, 0 failed
+```
+
+### 2. Record a real run and replay with `--strict`
+
+*(Pasted outputs below come from Gemma 4 26B on a local OpenAI-compatible server)*:
+
+```console
 $ summonr run morning-brief --arg note="Production DB disk at 96%" --arg extra=true --record brief.cassette.json --wait
 {
   "priority": "urgent"

@@ -59,14 +59,14 @@ $ summonr proposal show pr-d3f8bc3390f7a43ec0f20d0f1e06a20d
   effects:
     - {"determinism":"deterministic","effect":"pure","kind":"operation","notes":[],"step":"lines","what":"data.split"}
     - {"determinism":"deterministic","effect":"pure","kind":"operation","notes":[],"step":"n","what":"data.count"}
-  mana:
-    requests: 0
-    time: 10s
-    tool_calls: 4
   inputs:
     text:
       type: string
   language_version: 1
+  mana:
+    requests: 0
+    time: 10s
+    tool_calls: 4
   max_depth: 3
   model: null
   output_schema: null
