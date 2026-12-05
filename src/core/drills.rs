@@ -143,15 +143,18 @@ impl Core {
         for (n, v) in wanted {
             self.copy_into_sandbox(&temp, &sb, &n, v, &mut pinned)?;
         }
-        for g in self.grants_for(name)? {
+        let (_, source_hash, _) = self.load_ritual(name, Some(version))?
+            .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` at version {version}")))?;
+        let sandbox_hash = &pinned[&(name.to_string(), version)];
+        for g in self.grants_for(name, &source_hash)? {
             let g: Grant = serde_json::from_value(sb.rewrite(&serde_json::to_value(&g).unwrap_or_default()))
                 .map_err(|e| RpcErr::invalid(format!("sandbox grant: {e}")))?;
             temp.db
                 .lock()
                 .unwrap()
                 .execute(
-                    "INSERT OR IGNORE INTO grants (ritual, grant_json, created) VALUES (?1, ?2, ?3)",
-                    params![name, serde_json::to_string(&g).unwrap_or_default(), now_ms()],
+                    "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
+                    params![name, serde_json::to_string(&g).unwrap_or_default(), now_ms(), sandbox_hash],
                 )
                 .map_err(storage_error)?;
         }
@@ -364,7 +367,7 @@ impl Core {
         let (_, _, judged) = self
             .load_ritual(candidate, Some(candidate_version))?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{candidate}`")))?;
-        let effects = ritual::validate(&def, &self.resolver(), &reagent::tool, self.cfg.max_depth())
+        let effects = ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
             .map_err(|errs| RpcErr::invalid(format!("touchstone `{touchstone}` is not valid:\n  {}", errs.join("\n  "))))?;
         crate::touchstone::eligible(&def, &effects, &judged).map_err(RpcErr::invalid)?;
         Ok(Pinned { name: touchstone.to_string(), version, hash })

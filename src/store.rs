@@ -8,7 +8,7 @@ use crate::{
     ritual::{self, Grant},
     rpc::RpcErr,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::sync::{LockResult, Mutex, MutexGuard};
@@ -141,15 +141,102 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array)
     }
-    pub fn grants(&self, ritual: &str) -> Result<Vec<Grant>, RpcErr> {
+    pub fn grants(&self, ritual: &str, hash: &str) -> Result<Vec<Grant>, RpcErr> {
         let db = self.lock().unwrap();
         let mut q = db
-            .prepare("SELECT grant_json FROM grants WHERE ritual=?1 ORDER BY created")
+            .prepare("SELECT grant_json FROM grants WHERE ritual=?1 AND ritual_hash=?2 ORDER BY created, grant_json")
             .map_err(error)?;
         let rows = q
-            .query_map([ritual], |r| r.get::<_, String>(0))
+            .query_map(params![ritual, hash], |r| r.get::<_, String>(0))
             .map_err(error)?;
         rows.map(|row| decode(&row.map_err(error)?)).collect()
+    }
+
+    pub(crate) fn grant_bindings(
+        db: &Connection,
+        ritual: &str,
+    ) -> Result<Vec<(Grant, Option<String>)>, RpcErr> {
+        let mut q = db.prepare(
+            "SELECT g.grant_json, g.ritual_hash FROM grants g WHERE g.ritual=?1
+             ORDER BY g.created,
+               (SELECT MAX(version) FROM rituals WHERE name=g.ritual AND hash=g.ritual_hash),
+               g.grant_json",
+        ).map_err(error)?;
+        let rows = q.query_map([ritual], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
+            .map_err(error)?;
+        rows.map(|row| {
+            let (grant, hash) = row.map_err(error)?;
+            Ok((decode(&grant)?, hash))
+        }).collect()
+    }
+
+    pub(crate) fn ritual_by_hash(
+        &self,
+        name: &str,
+        hash: &str,
+    ) -> Result<Option<ritual::Ritual>, RpcErr> {
+        let raw: Option<String> = self.lock().unwrap().query_row(
+            "SELECT def FROM rituals WHERE name=?1 AND hash=?2 ORDER BY version DESC LIMIT 1",
+            params![name, hash], |row| row.get(0),
+        ).optional().map_err(error)?;
+        raw.map(|raw| decode(&raw)).transpose()
+    }
+
+    /// Upgrade only once. A name with no saved definition has no known
+    /// contract to bind, so its legacy grants stay inactive.
+    pub(crate) fn migrate_grant_hashes(db: &Connection) -> rusqlite::Result<()> {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        let hash_key: Option<u32> = tx.query_row(
+            "SELECT pk FROM pragma_table_info('grants') WHERE name='ritual_hash'",
+            [], |row| row.get(0),
+        ).optional()?;
+        if hash_key.is_none() {
+            tx.execute_batch(
+                "ALTER TABLE grants ADD COLUMN ritual_hash TEXT;
+                 UPDATE grants SET ritual_hash=(SELECT hash FROM rituals
+                   WHERE name=grants.ritual ORDER BY version DESC LIMIT 1);",
+            )?;
+        }
+        if hash_key.unwrap_or(0) == 0 {
+            tx.execute_batch(
+                "CREATE TABLE grants_by_hash (
+                   ritual TEXT NOT NULL, grant_json TEXT NOT NULL,
+                   created INTEGER NOT NULL, ritual_hash TEXT,
+                   PRIMARY KEY (ritual, grant_json, ritual_hash));
+                 INSERT INTO grants_by_hash (ritual, grant_json, created, ritual_hash)
+                   SELECT ritual, grant_json, created, ritual_hash FROM grants;
+                 DROP TABLE grants;
+                 ALTER TABLE grants_by_hash RENAME TO grants;",
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn older_pinned_work(
+        db: &Connection,
+        ritual: &str,
+        version: u32,
+    ) -> Result<Value, RpcErr> {
+        let mut query = db.prepare(
+            "SELECT name, json_extract(spec,'$.version'), json_extract(spec,'$.expected_hash')
+             FROM jobs WHERE json_extract(spec,'$.target')=?1 AND json_extract(spec,'$.version')<?2
+             ORDER BY name",
+        ).map_err(error)?;
+        let jobs = query.query_map(params![ritual, version], |row| Ok(json!({
+            "job": row.get::<_, String>(0)?, "version": row.get::<_, u32>(1)?,
+            "hash": row.get::<_, Option<String>>(2)?,
+        }))).map_err(error)?.collect::<Result<Vec<_>, _>>().map_err(error)?;
+        let mut query = db.prepare(
+            "SELECT rites.id, rites.name, s.stage, s.version, s.hash, s.status
+             FROM rite_stages s JOIN rites ON rites.id=s.rite
+             WHERE s.ritual=?1 AND s.version<?2 ORDER BY rites.name, rites.id, s.stage",
+        ).map_err(error)?;
+        let rite_steps = query.query_map(params![ritual, version], |row| Ok(json!({
+            "rite_id": row.get::<_, String>(0)?, "rite": row.get::<_, String>(1)?,
+            "stage": row.get::<_, String>(2)?, "version": row.get::<_, u32>(3)?,
+            "hash": row.get::<_, String>(4)?, "status": row.get::<_, String>(5)?,
+        }))).map_err(error)?.collect::<Result<Vec<_>, _>>().map_err(error)?;
+        Ok(json!({"jobs": jobs, "rite_steps": rite_steps}))
     }
     pub fn baseline(&self, ritual: &str, version: u32) -> Result<Option<Value>, RpcErr> {
         self.lock().unwrap().query_row("SELECT model,set_name,set_hash,set_json,fingerprint,account,created,mode,touchstone FROM baselines WHERE ritual=?1 AND version=?2",params![ritual,version],|r|Ok(json!({

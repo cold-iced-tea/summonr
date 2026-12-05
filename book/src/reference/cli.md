@@ -18,7 +18,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `inscribe` | `save` | Save a ritual file as a new version; given a directory, save every ritual in it (`*.yaml`, `*.yml`, not drills or rites) with children before the parents that call them, refusing a cycle before saving anything |
 | `offering` | `proposal` | Review agent drafts with `list` and `show ID`. Use `accept ID` to save the reviewed ritual or `reject ID` to decline it. [Walkthrough](../guides/agents.md#let-an-agent-draft-a-ritual) |
 | `grimoire` | `rituals` | List saved rituals; `grimoire read NAME` shows one |
-| `grant` | `allow` | Authorize a ritual to use reagent tools within a scope; several tools go comma-separated (`--select list,read_text`). `allow check [RITUAL]` lists what a ritual and the children it calls declare under `requires` but have not been granted, with the `allow` command for each (no name: every ritual). A child runs under its caller's grants, so it needs its own only to be invoked directly |
+| `grant` | `allow` | Authorize the current ritual content to use reagent tools within a scope. Use comma-separated tool names with `--select`. `allow check [RITUAL]` lists missing grants. `allow RITUAL --confirm` reviews suspended grants and shows what changed. Add `--hash H` with the reviewed hash to confirm |
 | `revoke` | `disallow` | Withdraw matching authority |
 | `circle` | `list` | List active summons |
 | `console` | `shell` | Open the persistent command workbench |
@@ -68,6 +68,8 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `then return [json]` | `--wait [--json]` | Wait for completion |
 | `within 5m` | `--timeout 5m` | Bound the wait, not the work |
 | `from R` | `--from R` | Open a reagent scope (grants) |
+| `confirm` | `--confirm` | Review suspended grants from the owner's local socket. Include the reviewed hash to confirm |
+| `hash H` | `--hash H` | Require the named ritual's current hash to match the reviewed hash when granting or confirming authority |
 | `selecting a b` | `--select a,b` | Select tools in the open scope |
 | `all` | `--all` | Select every tool in the open scope |
 | `on k=v` | `--on k=v` | Resource scope of a permission |

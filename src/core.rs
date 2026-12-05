@@ -30,6 +30,7 @@ use crate::records::{Petition, PetitionState};
 use crate::requests::{self, decode};
 use crate::ritual::{self, Effect, Essence, Grant, Requirement, Ritual};
 use crate::rpc::{read_frame, write_frame, RpcErr};
+use crate::store::Store;
 use crate::util::{new_id, now_ms, sha256_hex, Config, Paths};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -70,11 +71,20 @@ CREATE TABLE IF NOT EXISTS ritual_proposals (
 CREATE INDEX IF NOT EXISTS ritual_proposals_pending ON ritual_proposals (created DESC, id)
   WHERE status='pending';
 CREATE TABLE IF NOT EXISTS grants (
-  ritual TEXT NOT NULL, grant_json TEXT NOT NULL, created INTEGER NOT NULL,
-  PRIMARY KEY (ritual, grant_json));
+  ritual TEXT NOT NULL, grant_json TEXT NOT NULL, created INTEGER NOT NULL, ritual_hash TEXT,
+  PRIMARY KEY (ritual, grant_json, ritual_hash));
 CREATE TABLE IF NOT EXISTS epitaphs (
   seq INTEGER PRIMARY KEY, run TEXT NOT NULL UNIQUE, link TEXT NOT NULL, body TEXT NOT NULL,
   sig TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS events_refuse_ended_summon
+BEFORE INSERT ON events
+WHEN COALESCE(
+  (SELECT status = 'ended' FROM summons WHERE id = NEW.summon),
+  EXISTS (SELECT 1 FROM epitaphs WHERE run = NEW.summon)
+)
+BEGIN
+  SELECT RAISE(ABORT, 'cannot append an event to an ended summon');
+END;
 CREATE TABLE IF NOT EXISTS epitaph_salts (
   run TEXT NOT NULL, part TEXT NOT NULL, salt TEXT NOT NULL, fp TEXT NOT NULL, PRIMARY KEY (run, part));
 CREATE TABLE IF NOT EXISTS wards (
@@ -366,6 +376,7 @@ pub struct Core {
     pub cfg: Config,
     /// Top-level summon id -> cancellation flag shared with its descendants.
     pub active: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    session_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub stop: AtomicBool,
     _ownership: std::fs::File,
     storage_error: Mutex<Option<String>>,
@@ -437,6 +448,70 @@ fn is_path(target: &str) -> bool {
         || target.ends_with(".py")
 }
 
+fn grant_definition_diff(previous: Option<&Ritual>, current: &Ritual) -> Vec<Value> {
+    fn review_definition(def: &Ritual) -> Value {
+        let mut value = json!(def);
+        if let Some(bindings) = value["bindings"].as_object_mut() {
+            for binding in bindings.values_mut().filter_map(Value::as_object_mut) {
+                // Show fingerprints without copying bound documents into the review.
+                if let Some(Value::String(content)) = binding.remove("content") {
+                    let fingerprint = json!(sha256_hex(content.as_bytes()));
+                    if binding.get("hash") != Some(&fingerprint) {
+                        binding.insert("content_sha256".into(), fingerprint);
+                    }
+                }
+            }
+        }
+        value
+    }
+
+    fn changes(path: &str, before: Option<&Value>, after: Option<&Value>, out: &mut Vec<Value>) {
+        if before == after {
+            return;
+        }
+        match (before, after) {
+            (Some(Value::Object(left)), Some(Value::Object(right))) => {
+                for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
+                    let escaped = key.replace('~', "~0").replace('/', "~1");
+                    changes(&format!("{path}/{escaped}"), left.get(key), right.get(key), out);
+                }
+            }
+            (Some(Value::Array(left)), Some(Value::Array(right))) => {
+                for i in 0..left.len().max(right.len()) {
+                    changes(&format!("{path}/{i}"), left.get(i), right.get(i), out);
+                }
+            }
+            _ => out.push(json!({
+                "path": path, "before": before, "after": after,
+                "kind": match (before, after) {
+                    (None, _) => "added",
+                    (_, None) => "removed",
+                    _ => "changed",
+                },
+            })),
+        }
+    }
+
+    let mut diff = Vec::new();
+    if let Some(previous) = previous {
+        changes("", Some(&review_definition(previous)), Some(&review_definition(current)), &mut diff);
+    }
+    diff
+}
+
+fn pinned_work_warnings(pins: &Value) -> impl Iterator<Item = String> + '_ {
+    let jobs = pins["jobs"].as_array().into_iter().flatten().map(|job| format!(
+        "Job `{}` remains pinned to ritual version {}.",
+        job["job"].as_str().unwrap_or_default(), job["version"],
+    ));
+    let rites = pins["rite_steps"].as_array().into_iter().flatten().map(|step| format!(
+        "Rite `{}` step `{}` remains pinned to ritual version {}.",
+        step["rite"].as_str().unwrap_or_default(), step["stage"].as_str().unwrap_or_default(),
+        step["version"],
+    ));
+    jobs.chain(rites)
+}
+
 /// A missing or unreadable cassette is not found (3); one that does not
 /// parse is invalid (2).
 fn cassette_error(e: crate::cassette::LoadError) -> RpcErr {
@@ -500,10 +575,13 @@ impl Core {
             .map_err(|e| e.to_string())?;
         db.execute_batch(SCHEMA)
             .map_err(|e| format!("cannot prepare the state database: {e}"))?;
+        Store::migrate_grant_hashes(&db)
+            .map_err(|e| format!("cannot bind existing ritual grants: {e}"))?;
         db.execute_batch(jobs::SCHEMA).map_err(|e| e.to_string())?;
         jobs::recover(&db).map_err(|e| e.message)?;
         add_column(&db, "petitions", "authority", "TEXT")?;
         add_column(&db, "petitions", "digest", "TEXT")?;
+        add_column(&db, "petitions", "unbound", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(&db, "summons", "familiar", "TEXT")?;
         // Petitions filed by a run under a pact; the caller may also decide them.
         for (column, decl) in [
@@ -525,6 +603,10 @@ impl Core {
         add_column(&db, "baselines", "touchstone", "TEXT")?;
         add_column(&db, "summons", "cost_microusd", "INTEGER")?;
         add_column(&db, "sessions", "used_cost_microusd", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&db, "sessions", "owner", "TEXT NOT NULL DEFAULT 'local:owner'")?;
+        add_column(&db, "sessions", "usage_unknown", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&db, "sessions", "cost_unknown", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&db, "pact_outbox", "actor", "TEXT")?;
         add_column(&db, "petitions", "decided_by", "TEXT")?;
         // Work that was running when a previous core died cannot be shown as
         // done; its completion is unknown.
@@ -550,6 +632,7 @@ impl Core {
             key,
             last_refusal: Mutex::new(None),
             witnessing: Mutex::new(()),
+            session_locks: Mutex::new(HashMap::new()),
             db: crate::store::Store::new(db),
             paths,
             cfg,
@@ -648,43 +731,64 @@ impl Core {
     /// it along with everything before it, in order, so a power loss can
     /// drop only a tail of such records, never reorder or tear them.
     pub fn emit_with(&self, summon: &str, kind: &str, text: &str, data: Value, durable: bool) {
-        let ts = now_ms();
-        let seq = {
+        let position = {
             let db = self.db.lock().unwrap();
-            // Events are stored before anyone can observe them.
-            let res = relaxed(&db, durable, |db| {
-                db.execute(
-                    "INSERT INTO events (summon, seq, ts, kind, text, data)
-                     VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE summon = ?1), ?2, ?3, ?4, ?5)",
-                    params![summon, ts, kind, text, data.to_string()],
-                )
-            });
-            let ok = res.is_ok();
-            self.persisted(res);
-            if ok {
-                db.query_row(
-                    "SELECT seq FROM events WHERE rowid = last_insert_rowid()",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-            } else {
+            self.record_event(&db, summon, kind, text, &data, durable)
+        };
+        if let Some(position) = position {
+            self.publish_event(summon, kind, text, &data, position);
+        }
+    }
+
+    /// Call with the database lock held. Events are stored before publication.
+    fn record_event(
+        &self,
+        db: &Connection,
+        summon: &str,
+        kind: &str,
+        text: &str,
+        data: &Value,
+        durable: bool,
+    ) -> Option<(i64, i64)> {
+        let ts = now_ms();
+        let result = relaxed(db, durable, |db| {
+            db.execute(
+                "INSERT INTO events (summon, seq, ts, kind, text, data)
+                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE summon = ?1), ?2, ?3, ?4, ?5)",
+                params![summon, ts, kind, text, data.to_string()],
+            )?;
+            db.query_row(
+                "SELECT seq FROM events WHERE rowid = last_insert_rowid()",
+                [],
+                |row| row.get(0),
+            )
+        });
+        match result {
+            Ok(seq) => Some((seq, ts)),
+            Err(error) if epitaphs::is_ended_event_refusal(&error) => {
+                #[cfg(debug_assertions)]
+                eprintln!("summonr core [debug]: dropped {kind} event for ended summon {summon}");
                 None
             }
-        };
-        if let Some(seq) = seq {
-            let mut subs = self.event_subs.lock().unwrap();
-            subs.retain(|sub| {
-                if sub.summon.as_deref().is_some_and(|s| s != summon) {
-                    return true;
-                }
-                let mut ev = json!({"summon": summon, "seq": seq, "ts": ts, "kind": kind, "text": text});
-                if !sub.slim {
-                    ev["data"] = data.clone();
-                }
-                sub.tx.send(ev).is_ok()
-            });
+            Err(error) => {
+                self.persisted(Err(error));
+                None
+            }
         }
+    }
+
+    fn publish_event(&self, summon: &str, kind: &str, text: &str, data: &Value, (seq, ts): (i64, i64)) {
+        let mut subs = self.event_subs.lock().unwrap();
+        subs.retain(|sub| {
+            if sub.summon.as_deref().is_some_and(|s| s != summon) {
+                return true;
+            }
+            let mut ev = json!({"summon": summon, "seq": seq, "ts": ts, "kind": kind, "text": text});
+            if !sub.slim {
+                ev["data"] = data.clone();
+            }
+            sub.tx.send(ev).is_ok()
+        });
     }
 
     pub fn progress(&self, id: &str, done: u64, total: u64) {
@@ -812,8 +916,20 @@ impl Core {
     ) -> Result<Option<ritual::Resolved>, RpcErr> {
         self.db.ritual(name, version)
     }
-    fn grants_for(&self, name: &str) -> Result<Vec<Grant>, RpcErr> {
-        self.db.grants(name)
+    fn grants_for(&self, name: &str, hash: &str) -> Result<Vec<Grant>, RpcErr> {
+        self.db.grants(name, hash)
+    }
+
+    fn latest_pinned_work(&self, name: &str, version: u32) -> Result<Value, RpcErr> {
+        let db = self.db.lock().unwrap();
+        let latest: Option<u32> = db.query_row(
+            "SELECT MAX(version) FROM rituals WHERE name=?1", [name], |row| row.get(0),
+        ).map_err(storage_error)?;
+        if latest == Some(version) {
+            Store::older_pinned_work(&db, name, version)
+        } else {
+            Ok(json!({"jobs": [], "rite_steps": []}))
+        }
     }
     fn baseline(&self, name: &str, version: u32) -> Result<Option<Value>, RpcErr> {
         let mut baseline = self.db.baseline(name, version)?;
@@ -1047,6 +1163,7 @@ impl Core {
     /// Everything that can be decided before any work starts: the definition,
     /// typed inputs, effective model, authority, effects, and drift state.
     pub fn resolve(&self, spec: &Spec) -> Result<Resolved, RpcErr> {
+        Self::check_path_target(&spec.target, &spec.caller)?;
         let (def, version, hash) = if is_path(&spec.target) {
             let def = self.load_file(&PathBuf::from(&spec.cwd).join(&spec.target))?;
             let hash = ritual::content_hash(&def);
@@ -1066,6 +1183,17 @@ impl Core {
                     })?;
             (d, v, h)
         };
+        self.resolve_definition(spec, def, version, hash, true)
+    }
+
+    fn resolve_definition(
+        &self,
+        spec: &Spec,
+        def: Ritual,
+        version: u32,
+        hash: String,
+        standing_grants: bool,
+    ) -> Result<Resolved, RpcErr> {
         if spec.expected_hash.as_ref().is_some_and(|h| h != &hash) {
             return Err(RpcErr::conflict(
                 "ritual contract changed; describe it again before running",
@@ -1155,7 +1283,11 @@ impl Core {
             )
             .map_err(RpcErr::invalid)?;
         }
-        let grants = self.grants_for(&def.ritual)?;
+        let grants = if standing_grants {
+            self.grants_for(&def.ritual, &hash)?
+        } else {
+            Vec::new()
+        };
         let rendered_requires = Self::render_requires(&def.requires, &inputs)?;
         let missing: Vec<Grant> = rendered_requires
             .iter()
@@ -1210,6 +1342,16 @@ impl Core {
             warnings,
             refuse,
         })
+    }
+
+    fn check_path_target(target: &str, caller: &str) -> Result<(), RpcErr> {
+        if is_path(target) && (!caller.is_empty() || !audit::current_actor().starts_with("local:")) {
+            return Err(RpcErr::new(
+                "missing_permissions", 4,
+                "ritual file targets require the owner's local unsigned socket. Use a saved ritual name.",
+            ));
+        }
+        Ok(())
     }
 
     /// The backend fingerprint of every model site, keyed by model id.
@@ -2022,6 +2164,13 @@ impl Core {
 
     fn invoke(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let spec: Spec = decode(p)?;
+        Self::check_path_target(&spec.target, &spec.caller)?;
+        self.invoke_spec(spec, None)
+    }
+
+    /// An embedded definition is passed only by the core's pact acceptance
+    /// path. RPC callers resolve a target and can never supply this value.
+    fn invoke_spec(self: &Arc<Self>, spec: Spec, embedded: Option<Ritual>) -> Result<Value, RpcErr> {
         if signed::is_agent(&spec.caller) && (spec.record.is_some() || spec.replay.is_some())
         {
             return Err(RpcErr::new(
@@ -2078,7 +2227,12 @@ impl Core {
             }
         }
         self.admit()?;
-        let r = self.resolve(&spec)?;
+        let r = if let Some(def) = embedded {
+            let hash = ritual::content_hash(&def);
+            self.resolve_definition(&spec, def, 0, hash, false)?
+        } else {
+            self.resolve(&spec)?
+        };
         if let Err(mut e) = Self::check_authority(&r) {
             if spec.petition_missing && !r.missing.is_empty() {
                 let pids = self.propose_missing_authority(&r);
@@ -2218,6 +2372,8 @@ impl Core {
                 }
             }
         }
+        let pinned_work = self.latest_pinned_work(&r.def.ritual, r.version)?;
+        warnings.extend(pinned_work_warnings(&pinned_work));
         Ok(json!({
             "ritual": r.def.ritual, "version": r.version, "hash": r.hash,
             "inputs": r.inputs, "model": r.model, "settings": r.settings,
@@ -2226,7 +2382,7 @@ impl Core {
             "attunement": attunement,
             "pricing": pricing_info,
             "authority": {"granted": r.grants, "missing": r.missing},
-            "warnings": warnings, "refused": r.refuse,
+            "warnings": warnings, "refused": r.refuse, "pinned_work": pinned_work,
             "note": "No inference, tool call, or external action was performed. Model decisions and live tool results stay unresolved.",
         }))
     }
@@ -2332,32 +2488,50 @@ impl Core {
         Ok(cur)
     }
 
+    fn check_cancel_status(db: &Connection, id: &str) -> Result<(), RpcErr> {
+        let (status, outcome): (String, Option<String>) = db.query_row(
+            "SELECT status, outcome FROM summons WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(storage_error)?.ok_or_else(|| RpcErr::not_found(format!(
+            "no summon `{id}`. `summonr graveyard` lists ended summons."
+        )))?;
+        if status == "ended" {
+            return Err(RpcErr::conflict(format!(
+                "summon `{id}` has already ended ({})",
+                outcome.as_deref().unwrap_or("?")
+            )));
+        }
+        Ok(())
+    }
+
     fn cancel(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::Summon = decode(p)?;
         let id = p.summon.as_str();
-        let s = self.summon(id)?;
-        if s["status"] == "ended" {
-            return Err(RpcErr::conflict(format!(
-                "summon `{id}` has already ended ({})",
-                s["outcome"].as_str().unwrap_or("?")
-            )));
-        }
         let root = self.root_of(id)?;
-        match self.active.lock().unwrap().get(&root) {
-            Some(flag) => {
-                flag.store(true, Ordering::SeqCst);
-                self.emit(
-                    &root,
-                    "banish",
-                    "termination requested; running commands and servers are stopped, a plain-HTTP model request's connection is closed, and an HTTPS one is abandoned (that backend may keep generating until it answers)",
-                    json!({}),
-                );
-                Ok(json!({"summon": root, "requested": true}))
+        let flag = self.active.lock().unwrap().get(&root).cloned();
+        let text = "termination requested; running commands and servers are stopped, a plain-HTTP model request's connection is closed, and an HTTPS one is abandoned (that backend may keep generating until it answers)";
+        let data = json!({});
+        let position = {
+            // Completion uses the same database lock to seal the root.
+            let db = self.db.lock().unwrap();
+            Self::check_cancel_status(&db, id)?;
+            if root != id {
+                Self::check_cancel_status(&db, &root)?;
             }
-            None => Err(RpcErr::conflict(format!(
+            let flag = flag.ok_or_else(|| RpcErr::conflict(format!(
                 "summon `{id}` is not active in this core"
-            ))),
-        }
+            )))?;
+            let position = self.record_event(&db, &root, "banish", text, &data, true);
+            self.storage_health()?;
+            let position = position.ok_or_else(|| RpcErr::conflict(format!(
+                "summon `{root}` has already ended"
+            )))?;
+            flag.store(true, Ordering::SeqCst);
+            position
+        };
+        self.publish_event(&root, "banish", text, &data, position);
+        Ok(json!({"summon": root, "requested": true}))
     }
 
     fn inscribe(&self, p: Value) -> Result<Value, RpcErr> {
@@ -2385,7 +2559,9 @@ impl Core {
                     ))
                 })?;
         let mut saved = self.save_ritual_version(&def, p.replace, &effects)?;
-        saved["warnings"] = json!(ritual::lint(&def));
+        if let Some(warnings) = saved["warnings"].as_array_mut() {
+            warnings.extend(ritual::lint(&def).into_iter().map(Value::String));
+        }
         Ok(saved)
     }
 
@@ -2496,12 +2672,14 @@ impl Core {
         effects: &[Effect],
     ) -> Result<Value, RpcErr> {
         let hash = ritual::content_hash(def);
-        let latest = self.load_ritual(&def.ritual, None)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(storage_error)?;
+        let latest = Store::ritual_in(&tx, &def.ritual, None)?;
         let version = match &latest {
             Some((v, h, _)) if *h == hash => {
                 return Ok(json!({
                     "ritual": def.ritual, "version": v, "hash": hash,
-                    "unchanged": true, "effects": effects,
+                    "unchanged": true, "effects": effects, "warnings": [],
                 }));
             }
             Some((v, _, _)) if replace => v + 1,
@@ -2514,23 +2692,29 @@ impl Core {
             }
             None => 1,
         };
-        self.db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![def.ritual, version, hash, ritual::canonical_json(def), now_ms()],
-            )
-            .map_err(storage_error)?;
-        self.record_audit(
-            "ritual.inscribe",
-            &def.ritual,
-            "ok",
+        let pinned_work = Store::older_pinned_work(&tx, &def.ritual, version)?;
+        let suspended = Self::pending_bindings(&tx, &def.ritual, &hash)?.len();
+        let mut warnings: Vec<_> = pinned_work_warnings(&pinned_work).collect();
+        if suspended > 0 {
+            let noun = if suspended == 1 { "grant" } else { "grants" };
+            warnings.insert(0, format!(
+                "{suspended} {noun} suspended for this version. Review with `summonr allow {} --confirm`.",
+                def.ritual,
+            ));
+        }
+        tx.execute(
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![def.ritual, version, hash, ritual::canonical_json(def), now_ms()],
+        ).map_err(storage_error)?;
+        self.audit_mutation(
+            &tx, "ritual.inscribe", &def.ritual,
             json!({"version": version, "hash": hash}),
-        );
+        )?;
+        tx.commit().map_err(storage_error)?;
         Ok(json!({
             "ritual": def.ritual, "version": version, "hash": hash,
-            "unchanged": false, "effects": effects,
+            "unchanged": false, "effects": effects, "warnings": warnings,
+            "suspended_grants": suspended, "pinned_work": pinned_work,
         }))
     }
 
@@ -2582,9 +2766,13 @@ impl Core {
         if let Some(b) = base.as_mut() {
             b.as_object_mut().unwrap().remove("set_json");
         }
-        Ok(
-            json!({"ritual": name, "version": v, "hash": hash, "definition": def, "grants": self.grants_for(name)?, "baseline": base}),
-        )
+        let pinned_work = self.latest_pinned_work(name, v)?;
+        let warnings: Vec<_> = pinned_work_warnings(&pinned_work).collect();
+        Ok(json!({
+            "ritual": name, "version": v, "hash": hash, "definition": def,
+            "grants": self.grants_for(name, &hash)?, "baseline": base,
+            "pinned_work": pinned_work, "warnings": warnings,
+        }))
     }
 
     fn grant_atoms(&self, p: &requests::Grant) -> Result<Vec<Grant>, RpcErr> {
@@ -2627,29 +2815,136 @@ impl Core {
     }
 
     fn grant(&self, p: Value) -> Result<Value, RpcErr> {
+        self.grant_for_hash(p, None)
+    }
+
+    fn grant_for_hash(&self, p: Value, expected_hash: Option<&str>) -> Result<Value, RpcErr> {
         let p: requests::Grant = decode(p)?;
         let ritual = p.ritual.as_str();
-        if self.load_ritual(ritual, None)?.is_none() {
-            return Err(RpcErr::not_found(format!(
-                "no ritual `{ritual}` in the grimoire"
-            )));
-        }
         let atoms = self.grant_atoms(&p)?;
-        {
-            let db = self.db.lock().unwrap();
+        let hash = {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(storage_error)?;
+            let (_, hash, _) = Store::ritual_in(&tx, ritual, None)?
+                .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;
+            Self::check_grant_hash(expected_hash.or(p.expected_hash.as_deref()), &hash)?;
+            if !Self::pending_bindings(&tx, ritual, &hash)?.is_empty() {
+                return Err(RpcErr::conflict(format!(
+                    "grants suspended after a change. Review with `allow {ritual} --confirm`."
+                )).with(json!({"current_hash": hash})));
+            }
             for g in &atoms {
-                self.persisted(db.execute(
-                    "INSERT OR IGNORE INTO grants (ritual, grant_json, created) VALUES (?1, ?2, ?3)",
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
                     params![
                         ritual,
                         serde_json::to_string(g).unwrap_or_default(),
-                        now_ms()
+                        now_ms(),
+                        hash,
                     ],
-                ));
+                ).map_err(storage_error)?;
             }
+            self.audit_mutation(&tx, "grant.add", ritual, json!({"granted": atoms, "hash": hash}))?;
+            tx.commit().map_err(storage_error)?;
+            hash
+        };
+        Ok(json!({"ritual": ritual, "granted": atoms, "hash": hash}))
+    }
+
+    fn check_grant_hash(expected: Option<&str>, current: &str) -> Result<(), RpcErr> {
+        if expected.is_some_and(|expected| expected != current) {
+            return Err(RpcErr::conflict(format!(
+                "the ritual content changed. The current hash is {current}. Review it before granting authority."
+            )).with(json!({"current_hash": current})));
         }
-        self.record_audit("grant.add", ritual, "ok", json!({"granted": atoms}));
-        Ok(json!({"ritual": ritual, "granted": atoms}))
+        Ok(())
+    }
+
+    fn pending_bindings(db: &Connection, ritual: &str, hash: &str) -> Result<Vec<(Grant, String)>, RpcErr> {
+        let bindings = Store::grant_bindings(db, ritual)?;
+        let mut seen: HashSet<_> = bindings.iter()
+            .filter(|(_, bound)| bound.as_deref() == Some(hash))
+            .map(|(grant, _)| grant.clone())
+            .collect();
+        // Each atom is reviewed against its most recently granted content.
+        Ok(bindings.into_iter().rev().filter_map(|(grant, old)| {
+            let old = old?;
+            seen.insert(grant.clone()).then_some((grant, old))
+        }).collect())
+    }
+
+    fn grant_confirm(&self, p: Value) -> Result<Value, RpcErr> {
+        let actor = audit::current_actor();
+        if !actor.starts_with("local:") {
+            return Err(RpcErr::new("not_authorized", 4, "confirm ritual grants on the owner's local unsigned socket"));
+        }
+        let p: requests::GrantConfirm = decode(p)?;
+        let name = &p.ritual;
+        let ((_, hash, current), pending) = {
+            let db = self.db.lock().unwrap();
+            let current = Store::ritual_in(&db, name, None)?
+                .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
+            Self::check_grant_hash(p.expected_hash.as_deref(), &current.1)?;
+            let pending = Self::pending_bindings(&db, name, &current.1)?;
+            (current, pending)
+        };
+        if pending.is_empty() {
+            return Ok(json!({"ritual":name, "hash":hash, "pending":[], "confirmed":[], "effect_diff":[]}));
+        }
+        let resolver = self.resolver();
+        let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
+            .map(|effects| effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>());
+        let after = effects(&current)
+            .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)))?;
+        let mut diffs = Vec::new();
+        for old in pending.iter().map(|(_, hash)| hash).collect::<BTreeSet<_>>() {
+            let previous = self.db.ritual_by_hash(name, old)?;
+            let (before, diagnostics) = match previous.as_ref() {
+                Some(previous) => match effects(previous) {
+                    Ok(effects) => (effects, Vec::new()),
+                    Err(errors) => (Vec::new(), errors),
+                },
+                None => (Vec::new(), vec!["the earlier definition is unavailable".to_string()]),
+            };
+            diffs.push(json!({
+                "from_hash": old,
+                "removed": before.iter().filter(|effect| !after.contains(effect)).collect::<Vec<_>>(),
+                "added": after.iter().filter(|effect| !before.contains(effect)).collect::<Vec<_>>(),
+                "definition_diff": grant_definition_diff(previous.as_ref(), &current),
+                "previous_diagnostics": diagnostics,
+            }));
+        }
+        let grants: Vec<_> = pending.iter().map(|(grant, _)| grant).collect();
+        if p.expected_hash.is_none() {
+            return Ok(json!({
+                "ritual": name, "hash": hash, "pending": grants, "confirmed": [], "effect_diff": diffs,
+                "confirm_command": format!("summonr allow {name} --confirm --hash {hash}"),
+            }));
+        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(storage_error)?;
+        let (_, latest_hash, _) = Store::ritual_in(&tx, name, None)?
+            .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
+        Self::check_grant_hash(Some(&hash), &latest_hash)?;
+        if Self::pending_bindings(&tx, name, &hash)? != pending {
+            return Err(RpcErr::conflict(format!(
+                "the grants changed. Review with `allow {name} --confirm` and retry."
+            )).with(json!({"current_hash": latest_hash})));
+        }
+        for grant in &grants {
+            tx.execute(
+                "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
+                params![name, serde_json::to_string(grant).unwrap_or_default(), now_ms(), hash],
+            ).map_err(storage_error)?;
+        }
+        let detail = json!({
+            "ritual": name, "hash": hash, "confirmed": grants,
+            "from_hashes": pending.iter().map(|(_, old)| old).collect::<BTreeSet<_>>(),
+        });
+        audit::append_audit_tx(&tx, &self.key, &actor, "grant.confirm", name, "ok", &detail)
+            .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(json!({"ritual":name, "hash":hash, "pending":[], "confirmed":grants, "effect_diff":diffs}))
     }
 
     /// Which declared requirements are not yet granted: for one ritual and
@@ -2702,8 +2997,8 @@ impl Core {
         }
         let mut report = Vec::new();
         for (name, called_by) in names {
-            let Some((version, _, def)) = self.load_ritual(&name, None)? else { continue };
-            let grants = self.grants_for(&name)?;
+            let Some((version, hash, def)) = self.load_ritual(&name, None)? else { continue };
+            let grants = self.grants_for(&name, &hash)?;
             let (templated, fixed): (Vec<_>, Vec<_>) = def
                 .requires
                 .iter()
@@ -2728,14 +3023,21 @@ impl Core {
 
     fn revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::Grant = decode(p)?;
+        if p.expected_hash.is_some() {
+            return Err(RpcErr::invalid("a revoke applies across ritual hashes"));
+        }
         let ritual = p.ritual.as_str();
         let atoms = self.grant_atoms(&p)?;
-        let existing = self.grants_for(ritual)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(storage_error)?;
+        let existing = Store::grant_bindings(&tx, ritual)?;
         // An omitted scope withdraws the capability broadly.
+        let mut seen = HashSet::new();
         let hit: Vec<&Grant> = existing
             .iter()
+            .map(|(grant, _)| grant)
             .filter(|g| {
-                atoms.iter().any(|a| {
+                seen.insert(*g) && atoms.iter().any(|a| {
                     a.reagent == g.reagent
                         && a.action == g.action
                         && (a.on.is_empty() || a.on == g.on)
@@ -2743,16 +3045,14 @@ impl Core {
                 })
             })
             .collect();
-        {
-            let db = self.db.lock().unwrap();
-            for g in &hit {
-                self.persisted(db.execute(
-                    "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2",
-                    params![ritual, serde_json::to_string(g).unwrap_or_default()],
-                ));
-            }
+        for g in &hit {
+            tx.execute(
+                "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2",
+                params![ritual, serde_json::to_string(g).unwrap_or_default()],
+            ).map_err(storage_error)?;
         }
-        self.record_audit("grant.revoke", ritual, "ok", json!({"revoked": hit}));
+        self.audit_mutation(&tx, "grant.revoke", ritual, json!({"revoked": hit}))?;
+        tx.commit().map_err(storage_error)?;
         Ok(json!({"ritual": ritual, "revoked": hit}))
     }
 
@@ -2771,7 +3071,7 @@ impl Core {
             self.cfg.max_depth(),
         )
         .map_err(|errors| RpcErr::invalid(errors.join("; ")))?;
-        let grants = self.grants_for(name)?;
+        let grants = self.grants_for(name, &hash)?;
         let missing: Vec<String> = def
             .requires
             .iter()
@@ -2779,12 +3079,15 @@ impl Core {
             .filter(|n| !grants.iter().any(|g| g.covers(n)))
             .map(|g| g.describe())
             .collect();
+        let pinned_work = self.latest_pinned_work(name, version)?;
         Ok(json!({
             "ritual": name, "version": version, "hash": hash, "description": def.description,
             "language_version": def.language_version, "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "return_types": return_types, "output_schema": def.output_schema, "essence": def.essence,
-            "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism":e.determinism, "notes": e.notes})).collect::<Vec<_>>(),
+            "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism":e.determinism, "unbound":e.unbound, "notes": e.notes})).collect::<Vec<_>>(),
             "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| json!({"step":e.step,"model":e.what})).collect::<Vec<_>>(),
             "execution_class": if effects.iter().any(|e| e.kind == "model") {"model_dependent"} else if effects.iter().all(|e| e.effect == "pure") {"pure_deterministic"} else {"deterministic_with_io"},
+            "pinned_work": pinned_work,
+            "warnings": pinned_work_warnings(&pinned_work).collect::<Vec<_>>(),
             "authority": if missing.is_empty() { json!("granted") } else { json!({"missing": missing, "note": "Only the user can grant authority; ask them."}) },
             "baseline": self.baseline(name, version)?.map(|baseline| {
                 let account = &baseline["account"];
@@ -2999,6 +3302,7 @@ impl Core {
             }
             "ritual_read" => self.ritual_read(p),
             "grant" => self.grant(p),
+            "grant_confirm" => self.grant_confirm(p),
             "grant_check" => self.grant_check(p),
             "revoke" => self.revoke(p),
             "assay" => self.assay(p),
@@ -3271,7 +3575,7 @@ fn job_effects(effects: &[Effect]) -> Result<(), RpcErr> {
         .iter()
         .any(|e| !matches!(e.effect.as_str(), "pure" | "read" | "model" | "ritual"))
     {
-        Err(RpcErr::invalid("shared job workers may compute results and read; external writes and held writes require a separate authorized workflow"))
+        Err(RpcErr::invalid("shared job workers may compute results and read. External writes and exec effects require a separate authorized workflow."))
     } else {
         Ok(())
     }
@@ -3381,6 +3685,8 @@ fn relaxed<T>(
 
 #[cfg(test)]
 mod robustness_tests;
+#[cfg(test)]
+mod grants_tests;
 #[cfg(test)]
 mod safe_build_tests;
 #[cfg(test)]

@@ -225,6 +225,10 @@ pub struct Petition {
     /// What `reagent::target_digest` said when the write was held.
     #[serde(default)]
     pub digest: Option<String>,
+    #[serde(default)]
+    pub unbound: bool,
+    #[serde(default)]
+    pub requires_unbound: bool,
 }
 
 #[cfg(test)]

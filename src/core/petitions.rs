@@ -19,6 +19,7 @@ impl Core {
         because: &Value,
         authority: &[Grant],
         digest: Option<&str>,
+        unbound: bool,
         pact: Option<(&super::pacts::PactTag, bool, bool)>,
     ) -> String {
         let id = new_id("p");
@@ -36,11 +37,11 @@ impl Core {
         let expires = tag.map(|t| t.expires).or(default_expires);
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
-               pact, pact_call, needs_callee, needs_caller, expires)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+               pact, pact_call, needs_callee, needs_caller, expires, unbound)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![id, summon, ritual, step, operation, effect, args.to_string(), check.map(|c| serde_json::to_string(c).unwrap_or_default()),
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
-                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires],
+                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound],
         ));
         id
     }
@@ -57,21 +58,34 @@ impl Core {
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
-                "SELECT id, summon, ritual, step, operation, effect, arguments, verify, because, status, created, decided, result, selection, authority, digest
+                "SELECT id, summon, ritual, step, operation, effect, arguments, verify, because, status, created, decided, result, selection, authority, digest, unbound
                  FROM petitions WHERE (?1 = 'all' OR status = ?1) AND (?2 = '' OR summon = ?2) ORDER BY created",
             )
             .map_err(storage_error)?;
         let rows = st
             .query_map(params![status, summon], |r| {
+                let operation: String = r.get(4)?;
+                let digest: Option<String> = r.get(15)?;
+                let explicit: bool = r.get(16)?;
+                let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
+                let relayed = operation == "pact.decide";
+                let digest = digest.or_else(|| {
+                    if relayed { arguments["digest"].as_str().map(String::from) } else { None }
+                });
+                let held_write = !matches!(operation.as_str(),
+                    "authority.grant" | "pact.decide" | "pact.accept" | "rite.gate");
+                let unbound = (held_write || relayed) && digest.is_none();
+                let requires_unbound = (held_write && digest.is_none() && !explicit)
+                    || (relayed && digest.is_none() && arguments["requires_unbound"].as_bool().unwrap_or(true));
                 serde_json::from_value(json!({
                     "id": r.get::<_, String>(0)?, "summon": r.get::<_, String>(1)?, "ritual": r.get::<_, String>(2)?,
-                    "step": r.get::<_, String>(3)?, "operation": r.get::<_, String>(4)?, "effect": r.get::<_, String>(5)?,
-                    "arguments": parse_json(Some(r.get::<_, String>(6)?))?, "verify": parse_json(r.get::<_, Option<String>>(7)?)?,
+                    "step": r.get::<_, String>(3)?, "operation": operation, "effect": r.get::<_, String>(5)?,
+                    "arguments": arguments, "verify": parse_json(r.get::<_, Option<String>>(7)?)?,
                     "because": parse_json(Some(r.get::<_, String>(8)?))?, "status": r.get::<_, String>(9)?,
                     "created": r.get::<_, i64>(10)?, "decided": r.get::<_, Option<i64>>(11)?,
                     "result": parse_json(r.get::<_, Option<String>>(12)?)?, "selection": parse_json(Some(r.get::<_, String>(13)?))?,
                     "authority": parse_json(r.get::<_, Option<String>>(14)?)?,
-                    "digest": r.get::<_, Option<String>>(15)?,
+                    "digest": digest, "unbound": unbound, "requires_unbound": requires_unbound,
                 })).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))
             })
             .map_err(storage_error)?;
@@ -122,6 +136,14 @@ impl Core {
             return Err(RpcErr::invalid(
                 "duplicate petition IDs; nothing was decided",
             ));
+        }
+        if permit && !p.unbound {
+            if let Some(pet) = chosen.iter().find(|pet| pet.requires_unbound) {
+                return Err(RpcErr::conflict(format!(
+                    "petition `{}` is not bound to a resource version. Review it and explicitly allow it with `petition permit {} --unbound`.",
+                    pet.id, pet.id,
+                )));
+            }
         }
         // Pact parts: who must decide, and whether this decision completes it.
         let parts: Vec<Option<super::pacts::PactPart>> = chosen.iter().map(|pet| self.pact_part(&pet.id)).collect::<Result<_, _>>()?;
@@ -232,26 +254,16 @@ impl Core {
             } else if pet.operation == "rite.gate" {
                 self.decide_rite_gate(&pet, permit)?
             } else {
-                self.relay_decision(&pet, permit)?
+                self.relay_decision(&pet, permit, p.unbound)?
             });
         }
         for pet in chosen {
             let id = pet.id.as_str().to_string();
-            let mut warning = None;
+            let warning = (permit && pet.unbound)
+                .then_some("petition is not bound to a resource version");
             // An approved write is bounded like any run: a hung program
             // fails it instead of holding this call (and the petition) forever.
             let deadline = std::time::Instant::now() + APPROVED_WRITE_TIME;
-            let now = || {
-                reagent::target_digest_with_config(
-                    self.cfg.mail_root.as_deref(),
-                    Some(&self.cfg),
-                    &pet.operation,
-                    &pet.arguments,
-                    Some(deadline),
-                )
-                .ok()
-                .flatten()
-            };
             let (status, result) = if !permit {
                 (PetitionState::Denied, json!(null))
             } else if pet.operation == "authority.grant" {
@@ -261,72 +273,23 @@ impl Core {
                 let action = pet.arguments["action"].as_str().unwrap_or("");
                 let on = pet.arguments.get("on").cloned().unwrap_or_else(|| json!({}));
                 let into = pet.arguments.get("into").cloned().unwrap_or_else(|| json!({}));
-                match self.grant(json!({
-                    "ritual": pet.ritual,
-                    "scopes": [{"reagent": reagent, "select": [action]}],
-                    "on": on,
-                    "into": into,
-                })) {
-                    Ok(granted) => (PetitionState::Applied, json!({"granted": granted})),
-                    Err(e) => (PetitionState::Failed, json!({"error": e.message})),
+                match pet.arguments["ritual_hash"].as_str() {
+                    Some(hash) => match self.grant_for_hash(json!({
+                        "ritual": pet.ritual,
+                        "scopes": [{"reagent": reagent, "select": [action]}],
+                        "on": on,
+                        "into": into,
+                    }), Some(hash)) {
+                        Ok(granted) => (PetitionState::Applied, json!({"granted": granted})),
+                        Err(e) if e.exit == 5 => (PetitionState::Stale, json!({"error": e.message})),
+                        Err(e) => (PetitionState::Failed, json!({"error": e.message})),
+                    },
+                    None => (PetitionState::Stale, json!({
+                        "error": "this authority petition has no ritual content hash. File a new request."
+                    })),
                 }
-            } else if let Some(recorded) = pet.digest.as_deref().filter(|d| now().as_deref() != Some(*d)) {
-                // What would be acted on is not what was reviewed.
-                (
-                    PetitionState::Stale,
-                    json!({"recorded": recorded, "now": now(), "error": "the resource changed after this petition was filed; nothing was done"}),
-                )
             } else {
-                if pet.digest.is_none() {
-                    warning = Some("petition is not bound to a resource version; it was filed before digests or by a reagent without one");
-                }
-                match (self.grants_for(&pet.ritual), pet.authority.as_ref()) {
-                    (Err(e), _) => (PetitionState::Failed, json!({"error": e.message})),
-                    // Legacy petitions have no snapshot: refuse effects rather than broaden authority.
-                    (Ok(_), None) => (
-                        PetitionState::Failed,
-                        json!({"error": "petition has no authority snapshot; reconcile or deny it"}),
-                    ),
-                    (Ok(current), Some(snapshot)) => {
-                        // Permission for one held call survives only where its original
-                        // authority and the ritual’s current grants still overlap.
-                        let grants = ritual::intersect_grants(&current, snapshot);
-                        let selected = pet.selection;
-                        let selected = Mutex::new(selected);
-                        let auth = reagent::Authority {
-                            deadline: Some(deadline),
-                            on_item: None,
-                            grants: &grants,
-                            selected: &selected,
-                            // Checked again against the exact bytes being moved.
-                            expected_digest: pet.digest.as_deref(),
-                            config: Some(&self.cfg),
-                        };
-                        let check = pet.verify;
-                        match reagent::perform(
-                            self.cfg.mail_root.as_deref(),
-                            &pet.operation,
-                            &pet.arguments,
-                            check.as_ref(),
-                            &auth,
-                            &crate::io::Live,
-                        ) {
-                            Ok((output, evidence)) => (
-                                PetitionState::Applied,
-                                json!({"output": output, "evidence": evidence}),
-                            ),
-                            Err(f @ reagent::Fail::Unverified(_)) => {
-                                (PetitionState::Unverified, json!({"error": f.message()}))
-                            }
-                            // The resource changed between the first check and the write.
-                            Err(f) if pet.digest.is_some() && now() != pet.digest => (
-                                PetitionState::Stale,
-                                json!({"recorded": pet.digest, "now": now(), "error": f.message()}),
-                            ),
-                            Err(f) => (PetitionState::Failed, json!({"error": f.message()})),
-                        }
-                    }
-                }
+                self.apply_held_write(&pet, deadline)
             };
             let decided_ms = now_ms();
             let write_res: rusqlite::Result<usize> = (|| {
@@ -360,7 +323,51 @@ impl Core {
         Ok(json!({"decided": decided, "waiting": waiting}))
     }
 
-    fn propose_missing_grants(&self, ritual: &str, missing: &[Grant]) -> Vec<String> {
+    fn apply_held_write(&self, pet: &Petition, deadline: Instant) -> (PetitionState, Value) {
+        use reagent::Fail;
+        let applied = (|| {
+            let current = self.held_grants(pet).map_err(|e| Fail::Failed(e.message))?;
+            let snapshot = pet.authority.as_ref().ok_or_else(|| {
+                Fail::Denied("petition has no authority snapshot. Reconcile or deny it.".into())
+            })?;
+            let grants = ritual::intersect_grants(&current, snapshot);
+            let selected = Mutex::new(pet.selection.clone());
+            let auth = reagent::Authority {
+                deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,
+                expected_digest: pet.digest.as_deref(), config: Some(&self.cfg),
+            };
+            let root = self.cfg.mail_root.as_deref();
+            reagent::authorize(root, &pet.operation, &pet.arguments, &auth)?;
+            if pet.digest.is_some() && !reagent::can_bind(Some(&self.cfg), &pet.operation, &pet.arguments) {
+                return Err(Fail::Stale {
+                    current: None, message: "the operation no longer has its recorded binding".into(),
+                });
+            }
+            // The adapter checks the recorded digest exactly once, immediately
+            // before its write. Failures carry the observed digest back here.
+            reagent::perform(root, &pet.operation, &pet.arguments, pet.verify.as_ref(), &auth, &crate::io::Live)
+        })();
+        match applied {
+            Ok((output, evidence)) => (PetitionState::Applied, json!({"output":output,"evidence":evidence})),
+            Err(Fail::Stale { current, message }) => (PetitionState::Stale,
+                json!({"recorded":pet.digest,"now":current,"error":message})),
+            Err(f @ Fail::Unverified(_)) => (PetitionState::Unverified, json!({"error":f.message()})),
+            Err(f) => (PetitionState::Failed, json!({"error":f.message()})),
+        }
+    }
+
+    fn held_grants(&self, petition: &Petition) -> Result<Vec<Grant>, RpcErr> {
+        let root = self.root_of(&petition.summon)?;
+        let hash: Option<String> = self.db.lock().unwrap().query_row(
+            "SELECT hash FROM summons WHERE id=?1 AND ritual=?2",
+            params![root, petition.ritual],
+            |row| row.get(0),
+        ).optional().map_err(storage_error)?;
+        let hash = hash.ok_or_else(|| RpcErr::conflict("the petition has no originating ritual content hash"))?;
+        self.grants_for(&petition.ritual, &hash)
+    }
+
+    fn propose_missing_grants(&self, ritual: &str, hash: &str, missing: &[Grant]) -> Vec<String> {
         let mut pids = Vec::new();
         for g in missing {
             let args = json!({
@@ -368,6 +375,7 @@ impl Core {
                 "action": g.action,
                 "on": g.on,
                 "into": g.into,
+                "ritual_hash": hash,
             });
             let existing: Option<String> = self
                 .db
@@ -395,6 +403,7 @@ impl Core {
                     &json!({"reason": format!("missing authority for {}.{}", g.reagent, g.action)}),
                     &[],
                     None,
+                    false,
                     None,
                 ),
             };
@@ -404,17 +413,17 @@ impl Core {
     }
 
     pub(crate) fn propose_missing_authority(&self, r: &Resolved) -> Vec<String> {
-        self.propose_missing_grants(&r.def.ritual, &r.missing)
+        self.propose_missing_grants(&r.def.ritual, &r.hash, &r.missing)
     }
 
     pub(super) fn petition_request(&self, p: Value) -> Result<Value, RpcErr> {
         let req: requests::PetitionRequest = decode(p)?;
-        let (_, _, def) = self
+        let (_, hash, def) = self
             .load_ritual(&req.ritual, None)?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{}` in the grimoire", req.ritual)))?;
         let inputs = ritual::resolve_authority_inputs(&def, &req.args).map_err(RpcErr::invalid)?;
         let rendered = Self::render_requires(&def.requires, &inputs)?;
-        let grants = self.grants_for(&def.ritual)?;
+        let grants = self.grants_for(&def.ritual, &hash)?;
         let missing: Vec<Grant> = rendered
             .iter()
             .flat_map(Requirement::atoms)
@@ -423,7 +432,7 @@ impl Core {
         if missing.is_empty() {
             return Ok(json!({"ritual": def.ritual, "petitions": [], "missing": []}));
         }
-        let pids = self.propose_missing_grants(&def.ritual, &missing);
+        let pids = self.propose_missing_grants(&def.ritual, &hash, &missing);
         let desc: Vec<String> = missing.iter().map(Grant::describe).collect();
         Ok(json!({
             "ritual": def.ritual,

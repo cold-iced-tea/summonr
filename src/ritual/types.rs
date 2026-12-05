@@ -10,6 +10,8 @@ pub struct Effect {
     pub what: String,
     pub effect: String,
     pub determinism: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unbound: bool,
     /// How the effect is verified and whether it may be held for approval.
     pub notes: Vec<String>,
 }
@@ -678,6 +680,7 @@ pub(super) fn operation_output_type(
         ]),
         "gh.pr_for" | "gh.pr_create" => closed_obj([("url", nullable(Ty::Str))]),
         "gh.pr_open" => closed_obj([("url", Ty::Str), ("existing", Ty::Bool)]),
+        "gh.pr_merge" => closed_obj([("url", Ty::Str), ("number", Ty::Int), ("head", Ty::Str)]),
         _ => Ty::Any,
     }
 }

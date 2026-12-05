@@ -35,9 +35,9 @@ pub trait Io: Send + Sync {
         false
     }
 
-    /// True when a call to `operation` is answered with what it would do
-    /// rather than done. Decided by the `Io` from the operation's declared
-    /// effect (`cfg` knows the owner's MCP reagents), never from output.
+    /// True when this mode suppresses the real effect. It may report a
+    /// simulated write or refuse an exec operation. This depends on the
+    /// tool's declared effect, never on its output.
     fn simulates(&self, _operation: &str, _cfg: Option<&crate::util::Config>) -> bool {
         false
     }
@@ -79,8 +79,8 @@ impl Io for Live {
 
 /// Wraps another `Io` so writes are authorized and then answered with what
 /// they would do, never performed. Reads, pure tools and model calls pass
-/// through. A simulated write never reaches the inner `Io`, so it is neither
-/// recorded nor looked up in a cassette.
+/// through. Simulated writes and refused exec operations never reach the
+/// inner `Io`, so they are neither recorded nor looked up in a cassette.
 pub struct Simulate {
     inner: Arc<dyn Io>,
 }
@@ -124,15 +124,13 @@ impl Io for Simulate {
         if !is_write(auth.config, operation) {
             return self.inner.call(root, operation, args, auth);
         }
-        reagent::authorize(root, operation, args, auth)?;
-        Ok(serde_json::json!({"simulated": true, "operation": operation, "arguments": args}))
+        simulated_call(root, operation, args, auth)
     }
 }
 
-/// A sandboxed drill's writes: local ones (git, file, trial, cmd) are
-/// performed for real, against the sandbox's temporary copies, which are the
-/// only repositories, roots and commands its core knows; every other write
-/// (gh, http, mail, MCP, wasm) is simulated as in an ordinary drill.
+/// A sandboxed drill can perform local writes and exec operations against
+/// temporary copies. A replay still refuses exec, and remote writes are
+/// simulated as in an ordinary drill.
 pub struct Sandboxed {
     inner: Arc<dyn Io>,
 }
@@ -157,7 +155,8 @@ impl Io for Sandboxed {
     }
 
     fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
-        is_write(cfg, operation) && !Self::local(operation)
+        (is_write(cfg, operation) && !Self::local(operation))
+            || (self.offline() && is_exec(cfg, operation))
     }
 
     fn chat(
@@ -180,8 +179,7 @@ impl Io for Sandboxed {
         if !self.simulates(operation, auth.config) {
             return self.inner.call(root, operation, args, auth);
         }
-        reagent::authorize(root, operation, args, auth)?;
-        Ok(serde_json::json!({"simulated": true, "operation": operation, "arguments": args}))
+        simulated_call(root, operation, args, auth)
     }
 }
 
@@ -293,9 +291,8 @@ impl Io for Scripted {
     }
 }
 
-/// Anything not known to be a read or pure is a write: a built-in write, an
-/// owner-configured MCP tool (whose default effect is write) and an unknown
-/// operation alike. A simulation that guessed otherwise would perform it.
+/// For effect gating, treat everything except known reads and pure tools as a
+/// write. Exec also gets an explicit refusal before any simulated result.
 fn is_write(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
     !matches!(effect(cfg, operation), Some("read" | "pure"))
 }
@@ -304,6 +301,28 @@ fn is_write(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
 /// it is never recorded and a replay computes it live, metered as live.
 fn is_pure(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
     effect(cfg, operation) == Some("pure")
+}
+
+fn is_exec(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
+    effect(cfg, operation) == Some(reagent::EXEC_EFFECT)
+}
+
+fn refuse_exec(operation: &str, auth: &reagent::Authority) -> Result<(), reagent::Fail> {
+    if is_exec(auth.config, operation) {
+        return Err(reagent::Fail::Failed("not simulated: exec effect".into()));
+    }
+    Ok(())
+}
+
+fn simulated_call(
+    root: Option<&str>,
+    operation: &str,
+    args: &Value,
+    auth: &reagent::Authority,
+) -> Result<Value, reagent::Fail> {
+    reagent::authorize(root, operation, args, auth)?;
+    refuse_exec(operation, auth)?;
+    Ok(serde_json::json!({"simulated": true, "operation": operation, "arguments": args}))
 }
 
 /// The one effect classification the executor also uses.
@@ -405,8 +424,8 @@ impl Io for Recording {
     }
 }
 
-/// Answers model calls and non-pure tool calls from a cassette and never
-/// touches a backend or reagent effect. Tool calls are authorized first, so a
+/// Answers model calls and replayable tool calls from a cassette. Exec
+/// operations are refused. Tool calls are authorized first, so a
 /// recording never widens authority. Entries are matched by request hash,
 /// first in first out. Pure tools are computed live, through the same
 /// metering a live run applies, and any recorded entry for them is ignored.
@@ -443,6 +462,10 @@ impl Replay {
 impl Io for Replay {
     fn offline(&self) -> bool {
         true
+    }
+
+    fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
+        is_exec(cfg, operation)
     }
 
     fn chat(
@@ -506,6 +529,7 @@ impl Io for Replay {
             return Live.call(root, operation, args, auth);
         }
         reagent::authorize(root, operation, args, auth)?;
+        refuse_exec(operation, auth)?;
         let hash = cassette::tool_hash(operation, args);
         match self.pop(&hash) {
             Some(Entry::Tool {

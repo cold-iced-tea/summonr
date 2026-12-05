@@ -236,7 +236,8 @@ impl Core {
             }
             "rehearse" | "invoke" => {
                 let target = params["target"].as_str().unwrap_or("").to_string();
-                if is_path(&target) || !allowed.contains(&target) {
+                Self::check_path_target(&target, caller)?;
+                if !allowed.contains(&target) {
                     return Err(unknown_ritual(&target));
                 }
                 if let Some((field, _)) = params

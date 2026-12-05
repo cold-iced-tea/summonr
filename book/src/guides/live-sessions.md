@@ -15,7 +15,7 @@ summonr summon as analyst through mock/keyword given requests=10 tokens=50000 ti
 # summonr session --name analyst --model mock/keyword --arg requests=10 --arg tokens=50000 --arg time=5m
 ```
 
-Use the returned `m-…` ID wherever you see `SESSION_ID` below. `summonr summon show SESSION_ID` shows the turns and usage.
+Use the returned `m-…` ID wherever you see `SESSION_ID` below. `summonr summon show SESSION_ID` shows the turns and usage. The principal that opened the session owns it. Sessions saved before ownership was recorded belong to the local core owner.
 
 ## 2. Give the session a soul (system prompt)
 
@@ -48,10 +48,10 @@ During interactive turns, every bound snapshot is included in the system prompt 
 
 ## 4. Tune settings or budget mid-session
 
-Use `imbue` to adjust model parameters (`temperature`, etc.), swap the model, or tighten/update essence limits without restarting:
+Use `imbue` to adjust model parameters, swap the model, or lower existing essence ceilings. You can also add a ceiling to an uncapped resource.
 
 ```bash
-summonr imbue SESSION_ID --set temperature=0 --arg requests=12
+summonr imbue SESSION_ID --set temperature=0 --arg requests=8
 ```
 
 ## 5. Ask bounded turns (`bid` / `ask`)
@@ -66,6 +66,8 @@ summonr bid SESSION_ID "Return theme and verbatim quote." \
   --schema '{"type":"object","properties":{"theme":{"type":"string"},"quote":{"type":"string"}},"required":["theme","quote"]}'
 ```
 
+If the backend omits token usage under a token or cost ceiling, the bid fails and further bids stop because the remaining budget is unknown.
+
 ## 6. Trim turns before inscribing (`lethe` / `forget`)
 
 `lethe` keeps only the most recent `N` turns (or clears all turns when given `0` or no count) while keeping the `soul` and `bindings`:
@@ -79,7 +81,7 @@ Inscription requires at least one retained turn. Here the final bid supplies the
 
 ## 7. Inscribe and invoke the ritual
 
-Give the ritual its own name, then read the definition that was saved.
+Give the ritual its own name, then read the definition that was saved. Inscribing a session requires ownership of the session and permission to inscribe rituals, including when the ritual name is new.
 
 ```bash
 summonr inscribe interview-summarizer session SESSION_ID

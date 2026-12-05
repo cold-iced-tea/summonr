@@ -200,7 +200,9 @@ impl Core {
         if row.side != "callee" {
             return Err(RpcErr::invalid("only the callee sets local limits; the caller's limits are the pact's"));
         }
-        let t = terms_of(&self.db.lock().unwrap(), &row.id)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let t = terms_of(&tx, &row.id)?;
         let per = &t.ceilings.per_call;
         let ms = |t: &Option<String>| t.as_deref().and_then(|t| crate::util::parse_duration(t).ok());
         let looser = |mine: Option<u64>, theirs: Option<u64>| matches!((mine, theirs), (Some(m), Some(p)) if m > p);
@@ -212,7 +214,9 @@ impl Core {
         {
             return Err(RpcErr::invalid("local limits may only tighten the pact's per-call ceilings; loosening needs a revised pact"));
         }
-        self.db.lock().unwrap().execute("UPDATE pacts SET local_limits=?2 WHERE id=?1", params![row.id, serde_json::to_string(&limits).unwrap()]).map_err(sql)?;
+        tx.execute("UPDATE pacts SET local_limits=?2 WHERE id=?1", params![row.id, serde_json::to_string(&limits).unwrap()]).map_err(sql)?;
+        self.audit_mutation(&tx, "pact.limit", &row.id, json!({"limits":limits}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"pact": row.name, "limits": limits}))
     }
 
@@ -379,12 +383,14 @@ impl Core {
             // decision stays on the thread, and nothing is done.
             return Ok(());
         }
-        let decide = requests::Decide { permit, all: false, ids: vec![id], ritual: None };
+        let decide = requests::Decide {
+            permit, unbound: e.data["unbound"] == true, all: false, ids: vec![id], ritual: None,
+        };
         self.petition_decide_as(decide, true).map(|_| ())
     }
 
     /// Caller: sign the owner's decision on a callee's held action and send it.
-    pub(in crate::core) fn relay_decision(self: &Arc<Self>, pet: &Petition, permit: bool) -> Result<Value, RpcErr> {
+    pub(in crate::core) fn relay_decision(self: &Arc<Self>, pet: &Petition, permit: bool, unbound: bool) -> Result<Value, RpcErr> {
         let pact = pet.arguments["pact"].as_str().unwrap_or("").to_string();
         let call = pet.arguments["call"].as_i64();
         let row = self.pact_row(&pact)?;
@@ -397,7 +403,7 @@ impl Core {
         if n != 1 {
             return Err(RpcErr::conflict("petition already claimed; nothing was decided"));
         }
-        let data = json!({"petition": pet.arguments["petition"], "permit": permit, "decided_by": "owner"});
+        let data = json!({"petition": pet.arguments["petition"], "permit": permit, "decided_by": "owner", "unbound": unbound});
         let sent = match self.caller_append(&row, Kind::Decide, call, data) {
             Ok(s) => json!({"sent": s.hash}),
             Err(e) if e.exit == 8 => json!({"queued": e.message}),
@@ -538,13 +544,15 @@ impl Core {
         let held: Vec<Value> = {
             let db = self.db.lock().unwrap();
             let mut q = db
-                .prepare("SELECT id, step, operation, arguments, needs_callee, needs_caller FROM petitions WHERE pact=?1 AND pact_call=?2 ORDER BY created")
+                .prepare("SELECT id, step, operation, arguments, needs_callee, needs_caller, digest, unbound FROM petitions WHERE pact=?1 AND pact_call=?2 ORDER BY created")
                 .map_err(sql)?;
             let rows = q
                 .query_map(params![pact, call], |r| {
+                    let digest: Option<String> = r.get(6)?;
                     Ok(json!({"petition": r.get::<_, String>(0)?, "step": r.get::<_, String>(1)?, "operation": r.get::<_, String>(2)?,
                         "arguments": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_default(),
-                        "needs_callee": r.get::<_, bool>(4)?, "needs_caller": r.get::<_, bool>(5)?}))
+                        "needs_callee": r.get::<_, bool>(4)?, "needs_caller": r.get::<_, bool>(5)?,
+                        "digest": digest, "unbound": digest.is_none(), "requires_unbound": digest.is_none() && !r.get::<_, bool>(7)?}))
                 })
                 .map_err(sql)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
@@ -591,7 +599,8 @@ impl Core {
         let db = self.db.lock().unwrap();
         db.execute("UPDATE pact_calls SET state=?3, usage=?4 WHERE pact=?1 AND call=?2", params![pact, call, state, e.data["usage"].to_string()]).map_err(sql)?;
         for h in held.iter().filter(|h| h["needs_caller"] == true) {
-            let args = json!({"pact": pact, "call": call, "petition": h["petition"], "step": h["step"], "operation": h["operation"], "arguments": h["arguments"]});
+            let args = json!({"pact": pact, "call": call, "petition": h["petition"], "step": h["step"], "operation": h["operation"], "arguments": h["arguments"],
+                "digest":h["digest"], "unbound":h["unbound"], "requires_unbound":h["requires_unbound"]});
             db.execute(
                 "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, selection, because, status, created)
                  VALUES (?1, ?2, ?3, ?4, 'pact.decide', 'write', ?5, '[]', ?6, 'pending', ?7)",
@@ -755,12 +764,16 @@ impl Core {
         if !result.is_object() {
             return Err("the delivered result is not an object".into());
         }
-        let dir = self.paths.state.join("pacts").join(pact::pact_id(t));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let file = dir.join("accept.yaml");
-        std::fs::write(&file, &r.source).map_err(|e| e.to_string())?;
+        let def = self.prepare_inline(def, &self.resolver()).map_err(|e| e.message)?.def;
+        let spec = Spec {
+            target: def.ritual.clone(),
+            args: Map::from_iter([("delivery".into(), result.clone())]),
+            caller: format!("pact:{}", t.pact),
+            expected_hash: Some(r.hash.clone()),
+            ..Spec::default()
+        };
         let started = self
-            .invoke(json!({"target": file.to_str().unwrap_or(""), "args": {"delivery": result}, "caller": format!("pact:{}", t.pact), "cwd": dir.to_str().unwrap_or("/"), "expected_hash": r.hash}))
+            .invoke_spec(spec, Some(def))
             .map_err(|e| e.message)?;
         let done = self.dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 120_000})).map_err(|e| e.message)?;
         if done["outcome"] != "returned" {

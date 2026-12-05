@@ -416,11 +416,8 @@ impl Reagent for Cmd {
                 let (cmd_name, cmd_cfg) = (prepared.name, prepared.cfg);
                 if name == "write" {
                     if let Some(want) = auth.expected_digest {
-                        if target_digest(Some(cfg), args, auth.deadline)?.as_deref() != Some(want) {
-                            return Err(Fail::Denied(format!(
-                                "resource state for command `{cmd_name}` changed after its petition was filed"
-                            )));
-                        }
+                        reagent::verify_digest(want, target_digest(Some(cfg), args, auth.deadline),
+                            format!("resource state for command `{cmd_name}` changed after its petition was filed"))?;
                     }
                 }
                 match prepared.run(auth.deadline, cfg) {
@@ -707,7 +704,7 @@ mod tests {
             config: Some(&cfg),
         };
         let res = Cmd.call(None, "write", &args, &stale_auth);
-        assert!(matches!(res, Err(Fail::Denied(_))), "{res:?}");
+        assert!(matches!(res, Err(Fail::Stale { .. })), "{res:?}");
         assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "tampered");
 
         // Restore v1 -> permit succeeds!

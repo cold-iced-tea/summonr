@@ -16,6 +16,13 @@ fn is_language_v1(v: &u32) -> bool {
     *v == 1
 }
 
+pub(crate) fn check_reserved_name(name: &str) -> Result<(), String> {
+    if matches!(name, "confirm" | "hash") {
+        return Err(format!("ritual name `{name}` is a reserved grant clause"));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Ritual {
@@ -264,7 +271,7 @@ pub struct Requirement {
 }
 
 /// One indivisible permission: a tool, a resource scope, a destination scope.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Grant {
     pub reagent: String,
     pub action: String,
@@ -489,6 +496,9 @@ pub struct Step {
     /// awaiting approval instead of performing it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<Value>,
+    /// Allow an unbound petition only when this operation has no binding adapter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbound: bool,
     // model step
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelStep>,

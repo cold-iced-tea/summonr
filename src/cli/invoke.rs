@@ -409,7 +409,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 }
                 match p["digest"].as_str() {
                     Some(d) => {
-                        println!("             {}", paint(Ink::Dim, &format!("bound to {}", &d[..d.len().min(12)])));
+                        println!("             {}", paint(Ink::Dim, &format!("bound to {d}")));
                         // Seals are for a person at a terminal, never for parsing.
                         if theme::tty() {
                             for row in theme::seal(d).into_iter().flatten() {
@@ -417,7 +417,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                             }
                         }
                     }
-                    None if operation != "authority.grant" => println!("             {}", paint(Ink::Dim, "not bound to a resource version")),
+                    None if p["requires_unbound"] == true => println!("             {}", paint(Ink::Gold, "unbound legacy petition. Permitting requires --unbound.")),
+                    None if p["unbound"] == true => println!("             {}", paint(Ink::Gold, "unbound by the ritual's explicit policy")),
                     None => {}
                 }
                 if !why.is_empty() {
@@ -428,7 +429,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
         }),
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
-            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all}));
+            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound}));
             // A permitted action that failed or could not be verified is not a success.
             let count = |states: &[&str]| res.as_ref().ok().map(|d| d["decided"].as_array().into_iter().flatten().filter(|x| states.contains(&s(x, "status"))).count()).unwrap_or(0);
             let bad = count(&["failed", "unverified"]);

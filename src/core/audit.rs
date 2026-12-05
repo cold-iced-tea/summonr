@@ -173,6 +173,14 @@ struct AuditPruneArgs {
 }
 
 impl Core {
+    pub(super) fn audit_mutation(
+        &self, tx: &rusqlite::Transaction, action: &str, target: &str, detail: Value,
+    ) -> Result<(), RpcErr> {
+        append_audit_tx(tx, &self.key, &current_actor(), action, target, "ok", &detail)
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
     /// Record an administrative/policy audit entry attributed to the current actor.
     pub(super) fn record_audit(&self, action: &str, target: &str, outcome: &str, detail: Value) {
         let actor = current_actor();

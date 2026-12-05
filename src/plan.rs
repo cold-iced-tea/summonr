@@ -18,6 +18,7 @@ pub struct Operation {
     pub arguments: BTreeMap<String, Value>,
     pub verify: Option<Verify>,
     pub hold: Option<Value>,
+    pub unbound: bool,
     pub retry: u32,
     pub fallback: Vec<Step>,
 }
@@ -234,6 +235,7 @@ impl TryFrom<&RawStep> for Step {
                 arguments: s.arguments.clone().unwrap_or_default(),
                 verify: s.verify.clone(),
                 hold: s.hold.clone(),
+                unbound: s.unbound,
                 retry: s.retry.unwrap_or(0),
                 fallback: match &s.fallback {
                     Some(fb) => compile(fb)?,

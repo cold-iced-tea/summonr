@@ -344,6 +344,7 @@ impl Core {
                             &because,
                             &[],
                             None,
+                            false,
                             None,
                         );
                         self.persisted(self.db.lock().unwrap().execute(

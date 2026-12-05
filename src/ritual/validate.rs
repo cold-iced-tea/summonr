@@ -8,21 +8,128 @@ type ToolMetaLookup<'a> = &'a dyn Fn(&str, &str) -> Option<crate::reagent::ToolM
 // Bound the stack used by scoped validation across blocks and child rituals.
 const MAX_STEP_NESTING: u32 = 64;
 
-struct V<'a> {
-    def: &'a Ritual,
+struct Dependency {
+    step: String,
+    from: Option<usize>,
+}
+
+struct Validation<'a> {
     resolve: Resolver<'a>,
     tools: ToolMetaLookup<'a>,
+    config: Option<&'a crate::util::Config>,
+    max_depth: u32,
+    // Store one path back to a model per value so long chains need no
+    // recursive traversal or copied paths during validation.
+    dependencies: Vec<Dependency>,
+}
+
+impl Validation<'_> {
+    fn dependency(&mut self, step: String, from: Option<usize>) -> usize {
+        let id = self.dependencies.len();
+        self.dependencies.push(Dependency { step, from });
+        id
+    }
+
+    fn chain(&self, mut id: usize) -> String {
+        let mut steps = Vec::new();
+        loop {
+            let dependency = &self.dependencies[id];
+            steps.push(dependency.step.as_str());
+            let Some(from) = dependency.from else {
+                break;
+            };
+            id = from;
+        }
+        steps.reverse();
+        steps.join(" -> ")
+    }
+}
+
+#[derive(Default)]
+struct Sources {
+    whole: Option<usize>,
+    // Child rituals can return independent fields next to model-derived ones.
+    fields: BTreeMap<String, usize>,
+    status: Option<usize>,
+}
+
+impl Sources {
+    fn output(&self) -> Option<usize> {
+        self.whole.or_else(|| self.fields.values().next().copied())
+    }
+
+    fn any(&self) -> Option<usize> {
+        self.output().or(self.status)
+    }
+}
+
+struct Validated {
+    effects: Vec<Effect>,
+    return_type: Ty,
+    return_sources: BTreeMap<String, usize>,
+    status_source: Option<usize>,
+}
+
+struct V<'a, 'cfg> {
+    def: &'a Ritual,
+    context: &'a mut Validation<'cfg>,
     errors: Vec<String>,
     effects: Vec<Effect>,
-    ids: Vec<BTreeMap<String, Ty>>,
-    vars: Vec<(String, Ty)>,
-    max_depth: u32,
+    ids: Vec<BTreeMap<String, (Ty, Sources)>>,
+    vars: Vec<(String, Ty, Option<usize>)>,
+    input_sources: BTreeMap<String, usize>,
+    branch_source: Option<usize>,
     depth: u32,
     nesting: u32,
     stack: Vec<String>,
 }
 
-impl V<'_> {
+impl V<'_, '_> {
+    fn ref_source(&self, path: &[String]) -> Option<usize> {
+        match path.first()?.as_str() {
+            "inputs" => self.input_sources.get(path.get(1)?).copied(),
+            "steps" => {
+                let name = path.get(1)?;
+                let (_, source) = self.ids.iter().rev().find_map(|frame| frame.get(name))?;
+                match path {
+                    [_, _, output, field, ..] if output == "output" => {
+                        source.whole.or_else(|| source.fields.get(field).copied())
+                    }
+                    [_, _, output] if output == "output" => source.output(),
+                    _ => source.any(),
+                }
+            }
+            name => self.vars
+                .iter()
+                .rev()
+                .find(|(var, _, _)| var == name)
+                .and_then(|(_, _, source)| *source),
+        }
+    }
+
+    fn value_source(&self, value: &Value) -> Option<usize> {
+        match value {
+            Value::String(s) => scan_template(s).ok()?.iter().find_map(|part| match part {
+                TemplatePart::Ref(path) => self.ref_source(path),
+                _ => None,
+            }),
+            Value::Array(items) => items.iter().find_map(|item| self.value_source(item)),
+            Value::Object(fields) => fields.values().find_map(|value| self.value_source(value)),
+            _ => None,
+        }
+    }
+
+    fn expr_source(&self, expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Lit(_) => None,
+            Expr::Ref(path) => self.ref_source(path),
+            Expr::Not(inner) => self.expr_source(inner),
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Eq(a, b) | Expr::Ne(a, b)
+            | Expr::Order(a, b, _) => self.expr_source(a).or_else(|| self.expr_source(b)),
+            Expr::Call(_, args) => args.iter().find_map(|arg| self.expr_source(arg)),
+        }
+    }
+
     fn did_you_mean<'b>(needle: &str, candidates: impl Iterator<Item = &'b str>) -> Option<&'b str> {
         let a: Vec<char> = needle.chars().collect();
         let max_dist = if a.len() <= 3 { 1 } else { 2 };
@@ -133,7 +240,8 @@ impl V<'_> {
             },
             "steps" => match path.get(1) {
                 Some(n) => {
-                    let step_ty = self.ids.iter().rev().find_map(|f| f.get(n)).cloned();
+                    let step_ty = self.ids.iter().rev().find_map(|f| f.get(n))
+                        .map(|(ty, _)| ty.clone());
                     match step_ty {
                         Some(out_ty) => match path.get(2).map(String::as_str) {
                             Some("output") => self.descend_type(out_ty, &path[3..], path, at),
@@ -208,8 +316,8 @@ impl V<'_> {
                 let base = allow_output.unwrap().clone();
                 self.descend_type(base, &path[1..], path, at)
             }
-            v => match self.vars.iter().rev().find(|(x, _)| x == v).cloned() {
-                Some((_, var_ty)) => self.descend_type(var_ty, &path[1..], path, at),
+            v => match self.vars.iter().rev().find(|(x, _, _)| x == v).cloned() {
+                Some((_, var_ty, _)) => self.descend_type(var_ty, &path[1..], path, at),
                 None => {
                     self.errors.push(format!(
                         "{at}: `{shown}` is ambiguous; references start with `inputs.`, `steps.`, or a loop item, not `{v}`"
@@ -370,7 +478,7 @@ impl V<'_> {
         }
     }
 
-    fn check_cond(&mut self, src: &str, at: &str, allow_output: Option<&Ty>) {
+    fn check_cond(&mut self, src: &str, at: &str, allow_output: Option<&Ty>) -> Option<usize> {
         match parse_expr(src) {
             Ok(e) => {
                 let t = self.expr_type(&e, at, allow_output);
@@ -380,8 +488,12 @@ impl V<'_> {
                         t.label()
                     ));
                 }
+                self.expr_source(&e)
             }
-            Err(e) => self.errors.push(format!("{at}: {e}")),
+            Err(e) => {
+                self.errors.push(format!("{at}: {e}"));
+                None
+            }
         }
     }
 
@@ -410,6 +522,9 @@ impl V<'_> {
                     continue;
                 }
             };
+            if s.unbound && kind != Kind::Operation {
+                self.errors.push(format!("step {at}: `unbound` applies to operation steps"));
+            }
             if let Some(id) = &s.id {
                 if self.ids.iter().any(|f| f.contains_key(id)) {
                     self.errors
@@ -427,13 +542,25 @@ impl V<'_> {
                     ));
                 }
             }
-            let mut out_ty = match kind {
-                Kind::Operation => self.operation(s, &at),
-                Kind::Model => self.model(s, &at),
+            let (mut out_ty, mut sources) = match kind {
+                Kind::Operation => {
+                    let verified = s.verify.iter()
+                        .flat_map(|v| v.arguments.values().chain(v.expect.values()));
+                    let source = s.arguments.iter()
+                        .flat_map(|args| args.values())
+                        .chain(verified)
+                        .find_map(|value| self.value_source(value));
+                    (self.operation(s, &at), Sources { whole: source, ..Sources::default() })
+                }
+                Kind::Model => (self.model(s, &at), Sources::default()),
                 Kind::Ritual => self.ritual(s, &at),
-                Kind::Each => self.each(s, &at),
-                Kind::If => self.branch(s, &at),
+                Kind::Each => {
+                    let (ty, source) = self.each(s, &at);
+                    (ty, Sources { whole: source, ..Sources::default() })
+                }
+                Kind::If => (self.branch(s, &at), Sources::default()),
             };
+            sources.whole = sources.whole.or(self.branch_source);
             if let Some(fb) = &s.fallback {
                 if fb.is_empty() {
                     self.errors.push(format!(
@@ -443,30 +570,42 @@ impl V<'_> {
                     self.ids.push(BTreeMap::new());
                     self.steps(fb, &format!("{at}/fallback"));
                     let fb_ids = self.ids.pop().unwrap();
-                    let fb_ty = fb
+                    let last = fb
                         .last()
                         .and_then(|last| last.id.as_ref())
-                        .and_then(|id| fb_ids.get(id))
-                        .cloned()
-                        .unwrap_or(Ty::Any);
-                    if fb_ty != out_ty {
+                        .and_then(|id| fb_ids.get(id));
+                    if !last.is_some_and(|(ty, _)| ty == &out_ty) {
                         out_ty = Ty::Any;
                     }
+                    sources.whole = sources.whole
+                        .or_else(|| last.and_then(|(_, origins)| origins.any()));
                 }
             }
             if let Some(id) = &s.id {
-                self.ids.last_mut().unwrap().insert(id.clone(), out_ty);
+                let label = || format!("{} / {at}", self.def.ritual);
+                if kind == Kind::Model || sources.whole.is_some() {
+                    sources.whole = Some(self.context.dependency(label(), sources.whole));
+                }
+                for source in sources.fields.values_mut() {
+                    *source = self.context.dependency(label(), Some(*source));
+                }
+                if let Some(status) = sources.status.as_mut() {
+                    *status = self.context.dependency(label(), Some(*status));
+                }
+                self.ids.last_mut().unwrap().insert(id.clone(), (out_ty, sources));
             }
         }
         self.nesting -= 1;
     }
 
     fn branch(&mut self, s: &Step, at: &str) -> Ty {
-        self.check_cond(
+        let source = self.check_cond(
             s.cond.as_deref().unwrap_or(""),
             &format!("step {at}"),
             None,
         );
+        let outer_source = self.branch_source;
+        self.branch_source = source.or(outer_source);
         if s.then.is_none() {
             self.errors.push(format!("step {at}: `if` needs `then`"));
         }
@@ -476,10 +615,11 @@ impl V<'_> {
             // taken leaves them skipped with a null output.
             self.steps(branch, at);
         }
+        self.branch_source = outer_source;
         let frame = self.ids.last_mut().unwrap();
-        for (k, v) in frame.iter_mut() {
+        for (k, (ty, _)) in frame.iter_mut() {
             if !existing.contains(k) {
-                *v = nullable(v.clone());
+                *ty = nullable(ty.clone());
             }
         }
         Ty::Null
@@ -517,7 +657,7 @@ impl V<'_> {
                 "step {at}: tool `{tool}` is not selected from reagent `{reagent}`"
             ));
         }
-        let Some(spec) = (self.tools)(reagent, tool) else {
+        let Some(spec) = (self.context.tools)(reagent, tool) else {
             self.errors.push(format!(
                 "step {at}: reagent `{reagent}` has no tool `{tool}`"
             ));
@@ -597,11 +737,11 @@ impl V<'_> {
         };
         if op == "data.filter" {
             if let Some(pred) = args.get("predicate").and_then(Value::as_str) {
-                self.vars.push(("item".into(), elem_ty.clone()));
-                self.vars.push(("index".into(), Ty::Int));
+                self.vars.push(("item".into(), elem_ty.clone(), None));
+                self.vars.push(("index".into(), Ty::Int, None));
                 // Bound as values; `params.NAME` must be declared.
                 let params_ty = arg_types.get("params").cloned().unwrap_or_else(|| closed_obj([]));
-                self.vars.push(("params".into(), params_ty));
+                self.vars.push(("params".into(), params_ty, None));
                 self.check_cond(pred, &format!("step {at} predicate"), None);
                 self.vars.pop();
                 self.vars.pop();
@@ -626,11 +766,11 @@ impl V<'_> {
                         self.check_get_path(inner_args.get("path"), at);
                     }
                     let inner_schema = crate::reagent::input_schema(&inner_op);
-                    self.vars.push(("item".into(), elem_ty));
-                    self.vars.push(("index".into(), Ty::Int));
+                    self.vars.push(("item".into(), elem_ty, None));
+                    self.vars.push(("index".into(), Ty::Int, None));
                     if op == "data.fold" {
                         let init_ty = arg_types.get("initial").cloned().unwrap_or(Ty::Any);
-                        self.vars.push(("acc".into(), init_ty));
+                        self.vars.push(("acc".into(), init_ty, None));
                     }
                     for (ik, iv) in inner_args {
                         let actual = self.check_values(iv, &format!("step {at} {inner_op}"));
@@ -717,7 +857,7 @@ impl V<'_> {
                         .reagents
                         .get(vr)
                         .is_some_and(|d| d.select.iter().any(|t| t == vt));
-                    match (self.tools)(vr, vt) {
+                    match (self.context.tools)(vr, vt) {
                         Some(spec) if spec.effect != "read" => self.errors.push(format!(
                             "step {at}: verify must observe with a read tool; `{}` is {}", v.observe, spec.effect
                         )),
@@ -743,6 +883,13 @@ impl V<'_> {
         } else if !matches!(effect, "read" | "pure") {
             notes.push("not observed afterward; the tool's own report is the only evidence".into());
         }
+        if effect == crate::reagent::EXEC_EFFECT {
+            notes.push("simulation and replay refuse this exec effect".into());
+        }
+        if s.unbound && matches!(effect, "read" | "pure") {
+            self.errors.push(format!("step {at}: `unbound` applies to writes"));
+        }
+        let can_bind = crate::reagent::can_bind(self.context.config, op, &args);
         if let Some(h) = &s.hold {
             if matches!(effect, "read" | "pure") {
                 self.errors.push(format!(
@@ -760,12 +907,28 @@ impl V<'_> {
                             ht.label()
                         ));
                     }
+                    if let Some(source) = self.value_source(h) {
+                        self.errors.push(format!(
+                            "step {at} hold: depends on model output ({}); use a literal boolean or a reference independent of model output",
+                            self.context.chain(source)
+                        ));
+                    }
                     notes.push("held as a petition when its `hold` reference is true".into());
                 }
                 _ => self.errors.push(format!(
                     "step {at}: `hold` must be true, false, or a reference to a boolean"
                 )),
             }
+            if h != &Value::Bool(false) && !matches!(effect, "read" | "pure")
+                && !can_bind && !s.unbound
+            {
+                self.errors.push(format!(
+                    "step {at} hold: `{op}` has no known target binding. Use a bindable operation or explicitly set `unbound: true`."
+                ));
+            }
+        }
+        if s.unbound {
+            notes.push("unbound petition allowed when the target has no binding".into());
         }
         self.effects.push(Effect {
             step: at.into(),
@@ -773,6 +936,7 @@ impl V<'_> {
             what: op.into(),
             effect: effect.into(),
             determinism: determinism.into(),
+            unbound: s.unbound,
             notes,
         });
         coalesced.unwrap_or_else(|| operation_output_type(op, s.arguments.as_ref(), &arg_types))
@@ -927,6 +1091,7 @@ impl V<'_> {
             self.check_cond(a, &format!("step {at} abstain_if"), Some(&out_ty));
         }
         self.effects.push(Effect {
+            unbound: false,
             step: at.into(),
             kind: "model".into(),
             what: name.unwrap_or_else(|| "?".into()),
@@ -941,31 +1106,37 @@ impl V<'_> {
         out_ty
     }
 
-    fn ritual(&mut self, s: &Step, at: &str) -> Ty {
+    fn ritual(&mut self, s: &Step, at: &str) -> (Ty, Sources) {
         let name = s.ritual.as_deref().unwrap_or("");
-        if self.depth + 1 > self.max_depth {
+        if self.depth + 1 > self.context.max_depth {
             self.errors.push(format!(
                 "step {at}: calling `{name}` exceeds the nesting ceiling of {}",
-                self.max_depth
+                self.context.max_depth
             ));
-            return Ty::Any;
+            return (Ty::Any, Sources::default());
         }
         if self.stack.iter().any(|n| n == name) {
             self.errors.push(format!(
                 "step {at}: cycle {} -> {name}",
                 self.stack.join(" -> ")
             ));
-            return Ty::Any;
+            return (Ty::Any, Sources::default());
         }
-        let Some((ver, _, child)) = (self.resolve)(name, s.version) else {
+        let Some((ver, _, child)) = (self.context.resolve)(name, s.version) else {
             self.errors
                 .push(format!("step {at}: ritual `{name}` is not in the grimoire"));
-            return Ty::Any;
+            return (Ty::Any, Sources::default());
         };
         // Explicit inputs: every argument must be declared by the child, and
         // every required child input must be supplied.
         let args = s.arguments.clone().unwrap_or_default();
+        let mut input_sources = BTreeMap::new();
         for (k, v) in &args {
+            if let Some(source) = self.value_source(v) {
+                let source = self.context
+                    .dependency(format!("{at} > {name} input {k}"), Some(source));
+                input_sources.insert(k.clone(), source);
+            }
             let actual = self.check_values(v, &format!("step {at}"));
             match child.inputs.get(k) {
                 Some(decl) => {
@@ -1010,40 +1181,44 @@ impl V<'_> {
         // Transitive contracts.
         let mut stack = self.stack.clone();
         stack.push(name.to_string());
+        let argument_source = input_sources.values().next().copied();
         match validate_inner(
             &child,
-            self.resolve,
-            self.tools,
-            self.max_depth,
+            self.context,
             self.depth + 1,
             self.nesting,
             stack,
+            input_sources,
         ) {
-            Ok((effects, ret_ty)) => {
-                for e in effects {
+            Ok(validated) => {
+                for e in validated.effects {
                     self.effects.push(Effect {
                         step: format!("{at} > {name} v{ver} / {}", e.step),
                         ..e
                     });
                 }
-                ret_ty
+                (validated.return_type, Sources {
+                    whole: argument_source,
+                    fields: validated.return_sources,
+                    status: validated.status_source,
+                })
             }
             Err(errs) => {
                 for e in errs {
                     self.errors.push(format!("step {at}: in `{name}`: {e}"));
                 }
-                Ty::Any
+                (Ty::Any, Sources::default())
             }
         }
     }
 
-    fn each(&mut self, s: &Step, at: &str) -> Ty {
+    fn each(&mut self, s: &Step, at: &str) -> (Ty, Option<usize>) {
         let spec = s.each.as_deref().unwrap_or("");
         let Some((lhs, rhs)) = spec.split_once(" in ") else {
             self.errors.push(format!(
                 "step {at}: `each` must read `item in steps.name.output` or `item in [...]`"
             ));
-            return Ty::Any;
+            return (Ty::Any, None);
         };
         let var = lhs.trim().to_string();
         let source = rhs.trim().to_string();
@@ -1051,24 +1226,26 @@ impl V<'_> {
             self.errors.push(format!(
                 "step {at}: `each` variable `{var}` must be a single identifier"
             ));
-            return Ty::Any;
+            return (Ty::Any, None);
         }
         if matches!(var.as_str(), "inputs" | "steps" | "output") {
             self.errors
                 .push(format!("step {at}: loop item cannot be named `{var}`"));
         }
-        let src_ty = if source.starts_with('[') {
+        let (src_ty, source_dependency) = if source.starts_with('[') {
             match serde_json::from_str::<Value>(&source) {
-                Ok(v @ Value::Array(_)) => self.value_type(&v, &format!("step {at}")),
+                Ok(v @ Value::Array(_)) => {
+                    (self.value_type(&v, &format!("step {at}")), self.value_source(&v))
+                }
                 Ok(_) => {
                     self.errors
                         .push(format!("step {at}: `each` literal must be a JSON array"));
-                    Ty::Any
+                    (Ty::Any, None)
                 }
                 Err(e) => {
                     self.errors
                         .push(format!("step {at}: invalid `each` array literal: {e}"));
-                    Ty::Any
+                    (Ty::Any, None)
                 }
             }
         } else {
@@ -1076,10 +1253,10 @@ impl V<'_> {
                 self.errors.push(format!(
                     "step {at}: `each` must read `item in steps.name.output` or `item in [...]`"
                 ));
-                return Ty::Any;
+                return (Ty::Any, None);
             }
             let path: Vec<String> = source.split('.').map(String::from).collect();
-            self.resolve_ref(&path, &format!("step {at}"), None)
+            (self.resolve_ref(&path, &format!("step {at}"), None), self.ref_source(&path))
         };
         let item_ty = match src_ty {
             Ty::List(elem) => *elem,
@@ -1117,13 +1294,18 @@ impl V<'_> {
         }
         let Some(body) = &s.steps else {
             self.errors.push(format!("step {at}: `each` needs `steps`"));
-            return Ty::Any;
+            return (Ty::Any, None);
         };
         self.ids.push(BTreeMap::new());
-        self.vars.push((var, item_ty));
+        let item_source = source_dependency.map(|source| {
+            self.context.dependency(format!("{} / {at} item {var}", self.def.ritual), Some(source))
+        });
+        self.vars.push((var, item_ty, item_source));
         self.steps(body, at);
         self.vars.pop();
         let body_all = self.ids.pop().unwrap_or_default();
+        let loop_source = source_dependency
+            .or_else(|| body_all.values().find_map(|(_, sources)| sources.any()));
         let steps_status = body_all
             .keys()
             .map(|k| (k.clone(), Ty::Str))
@@ -1158,8 +1340,9 @@ impl V<'_> {
             .into_iter()
             .filter(|(k, _)| keepable.contains(k.as_str()))
             .filter(|(k, _)| s.keep.as_ref().is_none_or(|ks| ks.contains(k)))
+            .map(|(k, (ty, _))| (k, ty))
             .collect();
-        Ty::List(Box::new(closed_obj([
+        (Ty::List(Box::new(closed_obj([
             ("item", Ty::Str),
             ("status", Ty::Str),
             ("error", nullable(Ty::Str)),
@@ -1179,28 +1362,27 @@ impl V<'_> {
                 },
             ),
             ("effects", Ty::List(Box::new(Ty::Any))),
-        ])))
+        ]))), loop_source)
     }
 }
 
 fn validate_inner(
     def: &Ritual,
-    resolve: Resolver,
-    tools: ToolMetaLookup<'_>,
-    max_depth: u32,
+    context: &mut Validation<'_>,
     depth: u32,
     nesting: u32,
     stack: Vec<String>,
-) -> Result<(Vec<Effect>, Ty), Vec<String>> {
+    input_sources: BTreeMap<String, usize>,
+) -> Result<Validated, Vec<String>> {
     let mut v = V {
         def,
-        resolve,
-        tools,
+        context,
         errors: Vec::new(),
         effects: Vec::new(),
         ids: vec![BTreeMap::new()],
         vars: Vec::new(),
-        max_depth,
+        input_sources,
+        branch_source: None,
         depth,
         nesting,
         stack,
@@ -1231,6 +1413,9 @@ fn validate_inner(
             "ritual name `{}` must use letters, digits, `-` or `_`",
             def.ritual
         ));
+    }
+    if let Err(error) = check_reserved_name(&def.ritual) {
+        v.errors.push(error);
     }
     for (name, d) in &def.inputs {
         if name.is_empty()
@@ -1314,9 +1499,13 @@ fn validate_inner(
     }
     v.steps(&def.steps, "");
     let mut ret_fields = BTreeMap::new();
+    let mut return_sources = BTreeMap::new();
     for (k, val) in &def.ret {
         let t = v.check_values(val, &format!("return `{k}`"));
         ret_fields.insert(k.clone(), t);
+        if let Some(source) = v.value_source(val) {
+            return_sources.insert(k.clone(), source);
+        }
     }
     // Checked after `return`, so neither the return value nor a main step
     // can name a cleanup step, and cleanup sees every main step.
@@ -1367,10 +1556,32 @@ fn validate_inner(
     }
     let final_ret = expected_out.unwrap_or(inferred_ret);
     if v.errors.is_empty() {
-        Ok((v.effects, final_ret))
+        Ok(Validated {
+            effects: v.effects,
+            return_type: final_ret,
+            return_sources,
+            status_source: v.ids[0].values().find_map(|(_, sources)| sources.any()),
+        })
     } else {
         Err(v.errors)
     }
+}
+
+fn validate_root(
+    def: &Ritual,
+    resolve: Resolver,
+    tools: ToolMetaLookup<'_>,
+    config: Option<&crate::util::Config>,
+    max_depth: u32,
+) -> Result<Validated, Vec<String>> {
+    let mut context = Validation {
+        resolve,
+        tools,
+        config,
+        max_depth,
+        dependencies: Vec::new(),
+    };
+    validate_inner(def, &mut context, 0, 0, vec![def.ritual.clone()], BTreeMap::new())
 }
 
 /// Validate the complete definition before anything runs, and return every
@@ -1381,16 +1592,14 @@ pub fn validate(
     tools: &ToolLookup,
     max_depth: u32,
 ) -> Result<Vec<Effect>, Vec<String>> {
-    validate_inner(
+    validate_root(
         def,
         resolve,
         &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from),
+        None,
         max_depth,
-        0,
-        0,
-        vec![def.ritual.clone()],
     )
-    .map(|(e, _)| e)
+    .map(|validated| validated.effects)
 }
 
 pub fn validate_with_cfg(
@@ -1399,16 +1608,14 @@ pub fn validate_with_cfg(
     cfg: &crate::util::Config,
     max_depth: u32,
 ) -> Result<Vec<Effect>, Vec<String>> {
-    validate_inner(
+    validate_root(
         def,
         resolve,
         &|r, t| crate::reagent::tool_meta(Some(cfg), r, t),
+        Some(cfg),
         max_depth,
-        0,
-        0,
-        vec![def.ritual.clone()],
     )
-    .map(|(e, _)| e)
+    .map(|validated| validated.effects)
 }
 
 pub type ValidatedWithTypes = (Vec<Effect>, BTreeMap<String, String>);
@@ -1421,29 +1628,20 @@ pub fn validate_with_return_types_cfg(
     cfg: &crate::util::Config,
     max_depth: u32,
 ) -> Result<ValidatedWithTypes, Vec<String>> {
-    validate_with_return_types_meta(
+    let validated = validate_root(
         def,
         resolve,
         &|r, t| crate::reagent::tool_meta(Some(cfg), r, t),
+        Some(cfg),
         max_depth,
-    )
-}
-
-fn validate_with_return_types_meta(
-    def: &Ritual,
-    resolve: Resolver,
-    tools: ToolMetaLookup<'_>,
-    max_depth: u32,
-) -> Result<ValidatedWithTypes, Vec<String>> {
-    let (effects, ret_ty) =
-        validate_inner(def, resolve, tools, max_depth, 0, 0, vec![def.ritual.clone()])?;
+    )?;
     let mut types = BTreeMap::new();
-    if let Ty::Obj { fields, .. } = ret_ty {
+    if let Ty::Obj { fields, .. } = validated.return_type {
         for (k, t) in fields {
             types.insert(k, t.label());
         }
     }
-    Ok((effects, types))
+    Ok((validated.effects, types))
 }
 
 /// Every model a run of `def` could call: each model step's pinned name, or

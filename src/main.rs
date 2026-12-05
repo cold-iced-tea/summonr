@@ -666,6 +666,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         ),
                         None => row("baseline", "none recorded"),
                     }
+                    print_warnings(&d["warnings"]);
                     println!(
                         "{}",
                         serde_yaml::to_string(&d["definition"]).unwrap_or_default()
@@ -709,6 +710,60 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 }
             }),
         },
+        "grant" if op.confirm => {
+            let res = target(&op, "a ritual name").and_then(|name| {
+                client.call("grant_confirm", json!({"ritual": name, "expected_hash": op.expected_hash}))
+            });
+            finish(res, json_out, |d| {
+                let pending = d["pending"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let confirmed = d["confirmed"].as_array().map_or(0, Vec::len);
+                if confirmed == 0 && pending.is_empty() {
+                    println!("No suspended grants for {}.", s(d, "ritual"));
+                    return;
+                }
+                if confirmed == 0 {
+                    println!("Review suspended grants for {} at {}.", s(d, "ritual"), s(d, "hash"));
+                    for grant in pending {
+                        println!("  {}.{} on {} into {}", s(grant, "reagent"), s(grant, "action"), grant["on"], grant["into"]);
+                    }
+                } else {
+                    println!("Confirmed {confirmed} grant(s) for {} at {}.", s(d, "ritual"), s(d, "hash"));
+                }
+                for diff in d["effect_diff"].as_array().into_iter().flatten() {
+                    println!("Changes since {}", s(diff, "from_hash"));
+                    for diagnostic in diff["previous_diagnostics"].as_array().into_iter().flatten() {
+                        println!("  Previous contract: {}", diagnostic.as_str().unwrap_or(""));
+                    }
+                    for (key, marker) in [("removed", "-"), ("added", "+")] {
+                        for effect in diff[key].as_array().into_iter().flatten() {
+                            println!("  {marker} {} {} ({})", s(effect, "step"), s(effect, "what"), s(effect, "effect"));
+                            for note in effect["notes"].as_array().into_iter().flatten() {
+                                println!("      {}", note.as_str().unwrap_or(""));
+                            }
+                        }
+                    }
+                    for change in diff["definition_diff"].as_array().into_iter().flatten() {
+                        println!("  {} {}", s(change, "kind"), s(change, "path"));
+                        if s(change, "kind") != "added" {
+                            println!("    - {}", change["before"]);
+                        }
+                        if s(change, "kind") != "removed" {
+                            println!("    + {}", change["after"]);
+                        }
+                    }
+                    if diff["removed"].as_array().is_some_and(Vec::is_empty)
+                        && diff["added"].as_array().is_some_and(Vec::is_empty)
+                        && diff["definition_diff"].as_array().is_some_and(Vec::is_empty)
+                        && diff["previous_diagnostics"].as_array().is_some_and(Vec::is_empty)
+                    {
+                        println!("  No changes.");
+                    }
+                }
+                if let Some(command) = d["confirm_command"].as_str() {
+                    println!("To confirm these grants, run {command}");
+                }
+            })
+        }
         // `allow check [RITUAL]`; a ritual named `check` is still granted with `--from`.
         "grant" if op.positionals.first().map(String::as_str) == Some("check") && op.scopes.is_empty() => {
             let ritual = op.positionals.get(1).cloned();
@@ -739,7 +794,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             let res = target(&op, "a ritual name").and_then(|name| {
                 client.call(
                     &op.verb,
-                    json!({"ritual": name, "scopes": op.scopes, "on": op.on, "into": op.into}),
+                    json!({"ritual": name, "scopes": op.scopes, "on": op.on, "into": op.into, "expected_hash": op.expected_hash}),
                 )
             });
             finish(res, json_out, |d| {

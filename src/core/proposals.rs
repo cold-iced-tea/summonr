@@ -488,7 +488,7 @@ steps:
         {
             let db = home.core.db.lock().unwrap();
             db.execute("INSERT INTO rituals (name,version,hash,def,created) VALUES ('old-name',3,'old','{}',0)", []).unwrap();
-            db.execute("INSERT INTO grants VALUES ('old-grant','{}',0)", [])
+            db.execute("INSERT INTO grants (ritual, grant_json, created) VALUES ('old-grant','{}',0)", [])
                 .unwrap();
             db.execute(
                 "UPDATE familiars SET allowed='[\"old-allowance\"]' WHERE name='old'",

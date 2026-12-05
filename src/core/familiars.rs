@@ -83,28 +83,29 @@ impl Core {
             .map_err(sql)
     }
 
-    fn insert_familiar(&self, name: &str, kind: &str, key: &PublicKey) -> Result<(), RpcErr> {
+    fn insert_familiar(
+        &self, tx: &rusqlite::Transaction, name: &str, kind: &str, key: &PublicKey, action: &str,
+    ) -> Result<(), RpcErr> {
         // One guard for the check and the insert, so a concurrent `witness
         // accept` cannot put the same key in both tables.
-        let db = self.db.lock().unwrap();
-        let ward: i64 = db
+        let ward: i64 = tx
             .query_row("SELECT COUNT(*) FROM wards WHERE key_id=?1", params![key.id()], |r| r.get(0))
             .map_err(sql)?;
         if ward > 0 {
             return Err(RpcErr::conflict("that key is a ward here; one key cannot be both a ward and a familiar"));
         }
-        let counterparty: i64 = db
+        let counterparty: i64 = tx
             .query_row("SELECT COUNT(*) FROM counterparties WHERE key_id=?1", params![key.id()], |r| r.get(0))
             .map_err(sql)?;
         if counterparty > 0 {
             return Err(RpcErr::conflict("that key is a pact counterparty here; one key cannot be both a counterparty and a familiar"));
         }
-        db.execute(
+        tx.execute(
             "INSERT INTO familiars (name, kind, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![name, kind, key.text(), key.id(), now_ms()],
         )
-        .map(|_| ())
-        .map_err(sql)
+        .map_err(sql)?;
+        self.audit_mutation(tx, action, name, json!({"id":key.id(),"kind":kind}))
     }
 
     pub(super) fn familiar_new(&self, request: Value) -> Result<Value, RpcErr> {
@@ -127,19 +128,23 @@ impl Core {
         let staged_key = familiar_dir.join(format!(".{name}.key.{}", new_id("tmp")));
         keys::save_new(&staged_key, &signing_key)
             .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
-        if let Err(e) = self.insert_familiar(&name, "local", &signing_key.public()) {
-            let _ = std::fs::remove_file(&staged_key);
-            return Err(e);
-        }
-        // Linking preserves a key that appeared at the final path during registration.
-        let published = std::fs::hard_link(&staged_key, &key_file);
-        let _ = std::fs::remove_file(&staged_key);
-        if let Err(e) = published {
-            let _ = self.db.lock().unwrap().execute("DELETE FROM familiars WHERE name=?1", params![name]);
-            return Err(RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", key_file.display())));
-        }
         let public = signing_key.public();
-        self.record_audit("familiar.new", &name, "ok", json!({"id": public.id(), "kind": "local"}));
+        let registered = (|| {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(sql)?;
+            self.insert_familiar(&tx, &name, "local", &public, "familiar.new")?;
+            // Linking preserves a key that appeared at the final path during registration.
+            std::fs::hard_link(&staged_key, &key_file).map_err(|e| {
+                RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", key_file.display()))
+            })?;
+            if let Err(e) = tx.commit() {
+                let _ = std::fs::remove_file(&key_file);
+                return Err(sql(e));
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&staged_key);
+        registered?;
         Ok(json!({"name": name, "key": public.text(), "id": public.id(), "key_file": key_file}))
     }
 
@@ -152,8 +157,10 @@ impl Core {
                 "a familiar named `{name}` or with this key already exists; names and keys are never reused"
             )));
         }
-        self.insert_familiar(&name, "remote", &key)?;
-        self.record_audit("familiar.add", &name, "ok", json!({"id": key.id(), "kind": "remote"}));
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        self.insert_familiar(&tx, &name, "remote", &key, "familiar.add")?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "id": key.id()}))
     }
 
@@ -259,6 +266,10 @@ impl Core {
                 params![grant.name, familiar_pub.text(), familiar_pub.id(), now_ms(), allowed_json, grant.expires_at_ms],
             )
             .map_err(sql)?;
+            self.audit_mutation(&tx, "familiar.register_grant", &grant.name, json!({
+                "id": familiar_pub.id(), "root_key_id": grant.root_key_id,
+                "allowed": allowed, "expires_at": grant.expires_at_ms,
+            }))?;
             tx.commit().map_err(sql)?;
         }
         Ok(json!({
@@ -344,30 +355,26 @@ impl Core {
                 "UPDATE familiars SET allowed=?2 WHERE name=?1",
                 params![name, serde_json::to_string(&allowed).unwrap()],
             ).map_err(sql)?;
+            self.audit_mutation(&tx, if allow { "familiar.allow" } else { "familiar.disallow" },
+                &name, json!({"allowed": allowed}))?;
             tx.commit().map_err(sql)?;
             allowed
         };
-        self.record_audit(
-            if allow { "familiar.allow" } else { "familiar.disallow" },
-            &name,
-            "ok",
-            json!({"allowed": allowed}),
-        );
         Ok(json!({"name": name, "allowed": allowed}))
     }
 
     pub(super) fn familiar_revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute("UPDATE familiars SET revoked=?2 WHERE name=?1 AND revoked IS NULL", params![name, now_ms()])
             .map_err(sql)?;
         if n == 0 {
             return Err(RpcErr::not_found(format!("no active familiar `{name}`")));
         }
-        self.record_audit("familiar.revoke", &name, "ok", json!({"revoked": true}));
+        self.audit_mutation(&tx, "familiar.revoke", &name, json!({"revoked": true}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "revoked": true}))
     }
 
@@ -399,10 +406,9 @@ impl Core {
         }
         let url = url.trim_end_matches('/').to_string();
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute(
                 "INSERT OR IGNORE INTO peers (name, url, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![name, url, key.text(), key.id(), now_ms()],
@@ -411,7 +417,8 @@ impl Core {
         if n == 0 {
             return Err(RpcErr::conflict(format!("a peer named `{name}` already exists; remove it first")));
         }
-        self.record_audit("peer.add", &name, "ok", json!({"url": url, "id": key.id()}));
+        self.audit_mutation(&tx, "peer.add", &name, json!({"url": url, "id": key.id()}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "url": url, "id": key.id()}))
     }
 
@@ -429,11 +436,14 @@ impl Core {
 
     pub(super) fn peer_remove(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let n = self.db.lock().unwrap().execute("DELETE FROM peers WHERE name=?1", params![name]).map_err(sql)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx.execute("DELETE FROM peers WHERE name=?1", params![name]).map_err(sql)?;
         if n == 0 {
             return Err(RpcErr::not_found(format!("no peer `{name}`")));
         }
-        self.record_audit("peer.remove", &name, "ok", json!({"removed": true}));
+        self.audit_mutation(&tx, "peer.remove", &name, json!({"removed": true}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "removed": true}))
     }
 }

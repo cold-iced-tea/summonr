@@ -224,15 +224,16 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "grant",
-        usage: "allow RITUAL --from REAGENT (--select a,b | --all) [--on k=v] [--under DIR] [--into k=v] [--json]  |  allow check [RITUAL]",
-        flags: &["--from", "--select", "--all", "--on", "--under", "--into", "--version", "--json"],
+        usage: "allow RITUAL --from REAGENT (--select a,b | --all) [--on k=v] [--under DIR] [--into k=v] [--hash H] [--json]  |  allow check [RITUAL]  |  allow RITUAL --confirm [--hash H] [--json]",
+        flags: &["--from", "--select", "--all", "--on", "--under", "--into", "--version", "--confirm", "--hash", "--json"],
         examples: &[
             "summonr allow inbox-triage --from mail --select search,read --on folder=Inbox",
             "summonr allow scan --from file --select read_text --under /home/me/Work",
             "summonr allow check",
+            "summonr allow inbox-triage --confirm",
         ],
-        data: &[("granted", "the grants added"), ("missing", "with `check`: what each ritual still needs")],
-        exits: &[(3, "no such ritual or reagent")],
+        data: &[("granted", "the grants added"), ("missing", "with `check`: what each ritual still needs"), ("pending", "suspended grants in a read-only confirmation review"), ("confirmed", "grants added for the reviewed hash"), ("effect_diff", "effect and definition changes by previous hash")],
+        exits: &[(3, "no such ritual or reagent"), (5, "hash changed or grants are suspended")],
     },
     Spec {
         verb: "revoke",
@@ -265,14 +266,14 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "petition",
-        usage: "approval [list | request RITUAL [--arg k=v ...] | permit ID... | deny ID... | permit --all | deny --all] [--json]",
-        flags: &["--arg", "--all", "--json"],
+        usage: "approval [list | request RITUAL [--arg k=v ...] | permit (ID... | --all) [--unbound] | deny (ID... | --all)] [--json]",
+        flags: &["--arg", "--all", "--unbound", "--json"],
         examples: &["summonr approval --json", "summonr petition request redact-document given intake=/srv/intake out=/srv/redacted", "summonr petition permit p-12"],
         data: &[("[]", "list: pending petitions with id, ritual, operation, arguments and status"),
             ("petitions", "request: IDs for missing standing grants"),
             ("decided", "permit or deny: recorded results for the selected petitions"),
             ("waiting", "IDs awaiting the other party under a pact")],
-        exits: &[(3, "no such petition")],
+        exits: &[(3, "no such petition"), (5, "stale target or unbound legacy petition without explicit permission")],
     },
     Spec {
         verb: "offering",

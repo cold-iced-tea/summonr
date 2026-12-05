@@ -297,12 +297,8 @@ fn verify_expected_digest_in(
     expected: Option<&str>,
 ) -> Result<(), Fail> {
     if let Some(exp) = expected {
-        let current = digest_of_open_parent(parent, leaf)?;
-        if current != exp {
-            return Err(Fail::Failed(format!(
-                "file `{path}` changed since held (expected {exp}, found {current})"
-            )));
-        }
+        reagent::verify_digest(exp, digest_of_open_parent(parent, leaf).map(Some),
+            format!("file `{path}` changed since held"))?;
     } else if let Some((kind, _)) = stat_leaf(parent, leaf)? {
         if kind != "file" {
             return Err(Fail::Denied(format!(

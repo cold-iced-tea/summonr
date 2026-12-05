@@ -54,6 +54,8 @@ fn mock_triage() -> (Home, crate::store::test_support::TempDir) {
     h.inscribe(&file, true);
     // The parent pins its child at inscription, so inscribe it again.
     h.inscribe(&repo("tests/fixtures/rituals/inbox-triage.yaml"), true);
+    let hash = h.core.load_ritual("inbox-triage", None).unwrap().unwrap().1;
+    h.call("grant_confirm", json!({"ritual":"inbox-triage","expected_hash":hash})).unwrap();
     (h, mail)
 }
 
@@ -148,10 +150,12 @@ fn unallowed_ritual_is_not_found_everywhere() {
         ("contract", json!({"name": "classify-message"})),
         ("rehearse", json!({"target": "classify-message"})),
         ("invoke", json!({"target": "classify-message", "args": {"text": "x"}})),
-        ("invoke", json!({"target": repo("tests/fixtures/rituals/total-receipt.yaml").to_str().unwrap()})),
     ] {
         assert_eq!(signed(&h, &a, method, params).unwrap_err().code, "not_found", "{method}");
     }
+    let path = repo("tests/fixtures/rituals/total-receipt.yaml");
+    let err = signed(&h, &a, "invoke", json!({"target":path})).unwrap_err();
+    assert_eq!((err.code.as_str(), err.exit), ("missing_permissions", 4));
 }
 
 #[test]
@@ -165,7 +169,7 @@ fn new_familiar_sees_no_rituals() {
 fn owner_only_methods_refused() {
     let h = home();
     let a = agent(&h, "alpha", &["total-receipt"]);
-    for method in ["grant", "inscribe", "petition_decide", "familiar_new", "familiar_allow", "peer_add", "assay", "drill", "glean", "job_create", "shutdown", "list", "identity"] {
+    for method in ["grant", "grant_confirm", "inscribe", "petition_decide", "familiar_new", "familiar_allow", "peer_add", "assay", "drill", "glean", "job_create", "shutdown", "list", "identity"] {
         let e = signed(&h, &a, method, json!({})).unwrap_err();
         assert_eq!(e.code, "not_authorized", "{method}");
     }

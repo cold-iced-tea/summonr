@@ -26,6 +26,10 @@ All three act only on repositories listed under `repos:` in `config.yaml`, by na
 | `worktree_add` | write | `repo`, `branch` | new branch at an up-to-date trunk, in `<main>-<branch>` beside the main checkout |
 | `commit` | write | `repo`, `branch`, `message` | that branch's own worktree only; refuses secrets, files over 5 MiB, empty commits |
 
+Held pushes and fast-forward merges record the source branch's commit SHA. On approval, they check the branch head and use the reviewed commit SHA for the Git operation.
+
+`git.push` disables automatic tag and submodule pushes. A `merge_ff` ends at the reviewed source SHA. If the trunk was rewound to an earlier ancestor while approval was pending, the fast-forward can include additional ancestor commits.
+
 ## `gh`
 
 | Operation | Effect | Arguments | Output |
@@ -33,13 +37,18 @@ All three act only on repositories listed under `repos:` in `config.yaml`, by na
 | `pr_for` | read | `repo`, `branch` | `{url\|null}` of the open pull request |
 | `pr_open` | write | `repo`, `branch`, `title`?, `body`? | the open pull request, or a new one into the trunk: `{url, existing}` |
 | `pr_create` | write | `repo`, `branch`, `title`, `body` | `{url}` |
+| `pr_merge` | write | `repo`, one of `number` or `branch` | `{url, number, head}` for the merged pull request |
 
 Uses the `gh` program (set `gh:` in `config.yaml`) and its login.
+
+A held `pr_merge` records the open pull request's URL, head SHA, base branch, and base SHA when available. Approval checks these values just before invoking the merge. GitHub CLI enforces the head SHA on the server. A base change after the approval check can still race the merge. Refile any pending `pr_merge` petition whose binding predates the base branch check. Fork pull requests are outside this operation's scope. [GitHub CLI merge reference](https://cli.github.com/manual/gh_pr_merge)
 
 ## `trial`
 
 | Operation | Effect | Arguments | Output |
 | --- | --- | --- | --- |
-| `run` | read | `repo`, `worktree`? | `{passed, code, tail}`: the repository's `test` command, its exit code and the end of its output: the last lines of stderr, then of stdout after a `--- stdout ---` line (at most 900 bytes together; streams are kept apart because a runner may buffer stdout until exit) |
+| `run` | exec | `repo`, `worktree`? | `{passed, code, tail}` from the repository's configured `test` command. The tail keeps at most 900 bytes from stderr and stdout |
+
+Running repository code requires the standing `trial.run` grant and write-level reagent permission when RBAC applies. Shared jobs reject this effect. Simulation and replay refuse the step with `not simulated: exec effect`.
 
 A test command that outlives the run's time limit is stopped and reported as not passed.

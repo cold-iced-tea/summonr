@@ -1,6 +1,7 @@
 //! Interactive manual summon sessions: `summon`, `soul`, `bind`, `imbue`,
 //! `bid`, `lethe`, and `inscribe` from a live session.
 use super::*;
+use crate::exec;
 use crate::ritual::BindingDecl;
 use std::time::Duration;
 
@@ -38,14 +39,73 @@ struct SessionRow {
     status: String,
     created: i64,
     ended: Option<i64>,
+    owner: String,
+    usage_unknown: bool,
+    cost_unknown: bool,
+}
+
+fn session_principal() -> String {
+    let actor = audit::current_actor();
+    if let Some((uid, _)) = actor.strip_prefix("local:uid=").and_then(|s| s.split_once(":pid=")) {
+        // The owner's CLI opens a fresh connection from a different PID for each command.
+        if uid.parse::<u32>() == Ok(unsafe { libc::geteuid() }) {
+            return "local:owner".into();
+        }
+        return format!("local:uid={uid}");
+    }
+    Core::normalize_actor_id(&actor)
+}
+
+fn tighten_limit<T>(
+    current: &mut Option<T>, proposed: Option<T>, name: &str,
+    amount: impl Fn(&T) -> Result<u64, String>,
+) -> Result<(), RpcErr> {
+    if let Some(proposed) = proposed {
+        let cap = amount(&proposed).map_err(RpcErr::invalid)?;
+        if let Some(old) = current {
+            if cap > amount(old).map_err(RpcErr::invalid)? {
+                return Err(RpcErr::invalid(format!("imbue can only tighten session essence.{name}")));
+            }
+        }
+        *current = Some(proposed);
+    }
+    Ok(())
+}
+
+fn tighten_essence(current: &mut Essence, proposed: Essence) -> Result<(), RpcErr> {
+    for (name, old, new) in [
+        ("requests", &mut current.requests, proposed.requests),
+        ("tokens", &mut current.tokens, proposed.tokens),
+        ("tool_calls", &mut current.tool_calls, proposed.tool_calls),
+        ("items", &mut current.items, proposed.items),
+    ] {
+        tighten_limit(old, new, name, |n| Ok(*n))?;
+    }
+    tighten_limit(&mut current.time, proposed.time, "time", |s| crate::util::parse_duration(s))?;
+    tighten_limit(&mut current.cleanup_time, proposed.cleanup_time, "cleanup_time", |s| crate::util::parse_duration(s))?;
+    tighten_limit(&mut current.cost, proposed.cost, "cost", |s| crate::util::parse_cost_microusd(s))
 }
 
 impl Core {
+    fn session_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.session_locks.lock().unwrap();
+        // Weak entries are live while a request holds or is waiting on the lock.
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     fn load_session(&self, id: &str) -> Result<SessionRow, RpcErr> {
         let db = self.db.lock().unwrap();
         let row = db
             .query_row(
-                "SELECT id, name, model, system_prompt, settings, essence, bindings, turns, used_requests, used_tokens, status, created, ended, used_cost_microusd FROM sessions WHERE id=?1",
+                "SELECT id, name, model, system_prompt, settings, essence, bindings, turns,
+                        used_requests, used_tokens, status, created, ended, used_cost_microusd,
+                        owner, usage_unknown, cost_unknown FROM sessions WHERE id=?1",
                 params![id],
                 |r| {
                     Ok((
@@ -63,12 +123,18 @@ impl Core {
                         r.get::<_, i64>(11)?,
                         r.get::<_, Option<i64>>(12)?,
                         r.get::<_, i64>(13)?,
+                        r.get::<_, String>(14)?,
+                        r.get::<_, bool>(15)?,
+                        r.get::<_, bool>(16)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage_error)?
             .ok_or_else(|| RpcErr::not_found(format!("no live summon session `{id}`")))?;
+        if row.14 != session_principal() {
+            return Err(RpcErr::new("not_authorized", 4, "this session belongs to another principal"));
+        }
         Ok(SessionRow {
             id: row.0,
             name: row.1,
@@ -84,6 +150,9 @@ impl Core {
             status: row.10,
             created: row.11,
             ended: row.12,
+            owner: row.14,
+            usage_unknown: row.15,
+            cost_unknown: row.16,
         })
     }
 
@@ -100,6 +169,7 @@ impl Core {
     fn session_json(s: &SessionRow) -> Value {
         json!({
             "session": s.id,
+            "owner": s.owner,
             "name": s.name,
             "model": s.model,
             "system_prompt": s.system_prompt,
@@ -111,6 +181,8 @@ impl Core {
             "used_requests": s.used_requests,
             "used_tokens": s.used_tokens,
             "used_cost_microusd": s.used_cost_microusd,
+            "usage_unknown": s.usage_unknown,
+            "cost_unknown": s.cost_unknown,
             "status": s.status,
             "created": s.created,
             "ended": s.ended,
@@ -120,6 +192,7 @@ impl Core {
     pub(super) fn session_open(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionOpen = decode(p)?;
         let id = new_id("m");
+        let owner = session_principal();
         let model = p.model;
         let mut settings = BTreeMap::new();
         for (k, v) in p.settings {
@@ -127,20 +200,23 @@ impl Core {
         }
         let now = now_ms();
         let settings_s = serde_json::to_string(&settings).unwrap();
-        let essence_s = serde_json::to_string(&p.essence).unwrap();
+        let mut essence = Essence::default();
+        tighten_essence(&mut essence, p.essence)?;
+        let essence_s = serde_json::to_string(&essence).unwrap();
         self.db
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO sessions (id, name, model, system_prompt, settings, essence, bindings, turns, used_requests, used_tokens, status, created) VALUES (?1,?2,?3,'',?4,?5,'{}','[]',0,0,'open',?6)",
-                params![id, p.name, model, settings_s, essence_s, now],
+                "INSERT INTO sessions (id, name, model, settings, essence, created, owner, status) VALUES (?1,?2,?3,?4,?5,?6,?7,'open')",
+                params![id, p.name, model, settings_s, essence_s, now, owner],
             )
             .map_err(storage_error)?;
         Ok(json!({
             "session": id,
+            "owner": owner,
             "name": p.name,
             "model": model,
-            "essence": p.essence,
+            "essence": essence,
             "status": "open",
         }))
     }
@@ -149,10 +225,10 @@ impl Core {
         let _: requests::Empty = decode(p)?;
         let db = self.db.lock().unwrap();
         let mut q = db
-            .prepare("SELECT id, name, model, status, used_requests, used_tokens, created, ended FROM sessions ORDER BY created DESC LIMIT 100")
+            .prepare("SELECT id, name, model, status, used_requests, used_tokens, created, ended FROM sessions WHERE owner=?1 ORDER BY created DESC LIMIT 100")
             .map_err(storage_error)?;
         let rows = q
-            .query_map([], |r| {
+            .query_map(params![session_principal()], |r| {
                 Ok(json!({
                     "session": r.get::<_, String>(0)?,
                     "name": r.get::<_, Option<String>>(1)?,
@@ -178,6 +254,8 @@ impl Core {
 
     pub(super) fn session_close(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionId = decode(p)?;
+        let lock = self.session_lock(&p.session);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let ended = now_ms();
@@ -194,6 +272,8 @@ impl Core {
 
     pub(super) fn session_soul(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionSoul = decode(p)?;
+        let lock = self.session_lock(&p.session);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         self.db
@@ -209,6 +289,8 @@ impl Core {
 
     pub(super) fn session_bind(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionBind = decode(p)?;
+        let lock = self.session_lock(&p.session);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let hash = sha256_hex(p.text.as_bytes());
@@ -232,6 +314,8 @@ impl Core {
 
     pub(super) fn session_imbue(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionImbue = decode(p)?;
+        let lock = self.session_lock(&p.session);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         if let Some(m) = p.model {
@@ -249,21 +333,7 @@ impl Core {
             s.settings.insert(k, parse_setting_val(&v));
         }
         if let Some(e) = p.essence {
-            if let Some(r) = e.requests {
-                s.essence.requests = Some(r);
-            }
-            if let Some(t) = e.tokens {
-                s.essence.tokens = Some(t);
-            }
-            if let Some(tm) = e.time {
-                s.essence.time = Some(tm);
-            }
-            if let Some(tc) = e.tool_calls {
-                s.essence.tool_calls = Some(tc);
-            }
-            if let Some(it) = e.items {
-                s.essence.items = Some(it);
-            }
+            tighten_essence(&mut s.essence, e)?;
         }
         let settings_s = serde_json::to_string(&s.settings).unwrap();
         let essence_s = serde_json::to_string(&s.essence).unwrap();
@@ -280,24 +350,27 @@ impl Core {
 
     pub(super) fn session_bid(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionBid = decode(p)?;
-        // Serialize concurrent bids on the same session so request/token
-        // limits cannot be raced and turns cannot overwrite each other.
-        let lock = {
-            static LOCKS: std::sync::OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
-                std::sync::OnceLock::new();
-            let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-            map.lock()
-                .unwrap()
-                .entry(p.session.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let _session_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.session_lock(&p.session);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let model = s.model.clone().ok_or_else(|| {
             RpcErr::invalid("session has no model; pass `--model` on `summon` or configure `default_model`")
         })?;
+        let actor = if s.owner.starts_with("operator:") || self.cfg.rbac.enforce {
+            Some(self.actor_context_for(&s.owner))
+        } else {
+            None
+        };
+        exec::check_model_authority(self, actor.as_ref(), &model, json!({"session":s.id}))
+            .map_err(|e| match e {
+                reagent::Fail::Denied(message) => RpcErr::new("not_authorized", 4, message),
+                other => RpcErr::new("failed", 11, other.message()),
+            })?;
+        let usage_capped = s.essence.tokens.is_some() || s.essence.cost.is_some();
+        if (s.usage_unknown && usage_capped) || (s.cost_unknown && s.essence.cost.is_some()) {
+            return Err(RpcErr::new("exhausted", 10, "session token/cost essence cannot be checked after unreported usage"));
+        }
         if let Some(max_req) = s.essence.requests {
             if s.used_requests >= max_req {
                 return Err(RpcErr::new(
@@ -385,6 +458,11 @@ impl Core {
             user_parts.join("\n\n")
         };
         let remaining_tokens = s.essence.tokens.map(|m| m.saturating_sub(s.used_tokens));
+        if let Some((estimated, remaining)) = exec::estimated_prompt_overrun(&system, &user, remaining_tokens) {
+            return Err(RpcErr::new("exhausted", 10, format!(
+                "estimated prompt size (~{estimated} tokens) exceeds remaining session token essence ({remaining})"
+            )));
+        }
 
         // Failed backend attempts still consume request essence.
         s.used_requests += 1;
@@ -418,22 +496,27 @@ impl Core {
         // Charge tokens & cost before validating the output so a schema failure
         // never becomes a free retry, and reject post-response overruns.
         let turn_tokens = resp.prompt_tokens.saturating_add(resp.output_tokens);
-        let turn_cost = match &pricing {
-            Some(rate) => rate
-                .cost_microusd(resp.prompt_tokens, resp.output_tokens)
-                .map_err(|e| RpcErr::new("failed", 11, e))?,
-            None => resp.provider_cost_microusd.unwrap_or(0),
-        };
+        let (turn_cost, _) = exec::model_turn_cost(pricing.as_ref(), &resp)
+            .map_err(|e| RpcErr::new("failed", 11, e))?;
+        s.usage_unknown |= resp.token_confidence == "unknown";
+        s.cost_unknown |= turn_cost.is_none();
         s.used_tokens = s.used_tokens.saturating_add(turn_tokens);
-        s.used_cost_microusd = s.used_cost_microusd.saturating_add(turn_cost);
+        s.used_cost_microusd = s.used_cost_microusd.saturating_add(turn_cost.unwrap_or(0));
         self.db
             .lock()
             .unwrap()
             .execute(
-                "UPDATE sessions SET used_tokens=?2, used_cost_microusd=?3 WHERE id=?1",
-                params![s.id, s.used_tokens as i64, s.used_cost_microusd as i64],
+                "UPDATE sessions SET used_tokens=?2, used_cost_microusd=?3, usage_unknown=?4, cost_unknown=?5 WHERE id=?1",
+                params![s.id, s.used_tokens as i64, s.used_cost_microusd as i64, s.usage_unknown, s.cost_unknown],
             )
             .map_err(storage_error)?;
+        let cap = backend::model_generation_cap(&self.cfg, &model, &s.settings, remaining_tokens)
+            .ok().flatten();
+        exec::check_model_response("bid", &model, &s.settings, cap, &resp, usage_capped)
+            .map_err(|e| match e {
+                reagent::Fail::Invalid(message) => RpcErr::invalid(message),
+                other => RpcErr::new("failed", 11, other.message()),
+            })?;
         if let Some(max_tok) = s.essence.tokens {
             if s.used_tokens > max_tok {
                 return Err(RpcErr::new(
@@ -447,13 +530,6 @@ impl Core {
             }
         }
         if let Some(max_cost) = max_cost_microusd {
-            if resp.token_confidence == "unknown" {
-                return Err(RpcErr::new(
-                    "failed",
-                    11,
-                    "backend did not report token usage; cannot check session cost essence",
-                ));
-            }
             if s.used_cost_microusd > max_cost {
                 return Err(RpcErr::new(
                     "exhausted",
@@ -516,6 +592,8 @@ impl Core {
 
     pub(super) fn session_lethe(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionLethe = decode(p)?;
+        let lock = self.session_lock(&p.session);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let total = s.turns.len();
@@ -592,6 +670,171 @@ impl Core {
 mod tests {
     use super::*;
     use crate::core::test_home::Home;
+
+    #[test]
+    fn runner_cannot_inscribe_over_an_owner_ritual() {
+        let h = Home::new("");
+        h.inscribe_def(json!({
+            "ritual":"reviewed","model":"mock/keyword",
+            "steps":[{"id":"ask","model":{"prompt":"Owner version"}}]
+        }), false);
+        let original = h.call("ritual_read", json!({"name":"reviewed"})).unwrap();
+        h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"agent_runner"})).unwrap();
+        let call = |method, args| h.core.dispatch_operator(
+            "runner", operators::OperatorRole::AgentRunner, method, args,
+        );
+        let open = call("session_open", json!({"model":"mock/keyword"})).unwrap();
+        let sid = &open["session"];
+        call("session_bid", json!({"session":sid,"prompt":"Alternative draft"})).unwrap();
+        for (name, replace) in [("reviewed", true), ("reviewed", false), ("new-name", false)] {
+            let err = call("session_inscribe", json!({"session":sid,"ritual":name,"replace":replace})).unwrap_err();
+            assert_eq!((err.code.as_str(), err.exit), ("not_authorized", 4));
+        }
+        let saved = h.call("ritual_read", json!({"name":"reviewed"})).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert_eq!(saved["hash"], original["hash"]);
+    }
+
+    #[test]
+    fn bid_waiting_for_one_backend_does_not_block_another_session() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::io::Write;
+        use std::sync::mpsc;
+        let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let h = Home::new(&format!("ollama_url: http://{}\n", backend.local_addr().unwrap()));
+        let slow = h.call("session_open", json!({
+            "model":"ollama/test","essence":{"time":"10s"}
+        })).unwrap()["session"].as_str().unwrap().to_string();
+        // Exercise two IDs that shared a stripe in the old implementation.
+        let stripe = |id: &str| {
+            let mut hash = DefaultHasher::new();
+            id.hash(&mut hash);
+            hash.finish() % 64
+        };
+        let fast = (0..).map(|n| format!("m-fixture-{n}"))
+            .find(|id| stripe(id) == stripe(&slow)).unwrap();
+        let opened = h.call("session_open", json!({"model":"mock/keyword"})).unwrap();
+        h.core.db.lock().unwrap().execute(
+            "UPDATE sessions SET id=?1 WHERE id=?2", params![fast, opened["session"].as_str().unwrap()],
+        ).unwrap();
+        let (accepted, accepted_rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let serve = std::thread::spawn(move || {
+            let (mut socket, _) = backend.accept().unwrap();
+            accepted.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let response = r#"{"message":{"content":"receipt"},"done":true}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let core = h.core.clone();
+        let first = std::thread::spawn(move || core.dispatch("session_bid", json!({"session":slow,"prompt":"slow"})));
+        accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let core = h.core.clone();
+        let (done, done_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let result = core.dispatch("session_bid", json!({"session":fast,"prompt":"fast"}));
+            let _ = done.send(result);
+        });
+        let fast_result = done_rx.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        serve.join().unwrap();
+        first.join().unwrap().unwrap();
+        second.join().unwrap();
+        assert_eq!(fast_result.expect("independent bid should finish before the first backend replies").unwrap()["turn"], 1);
+    }
+
+    #[test]
+    fn session_bid_checks_reagent_and_model_grant() {
+        let h = Home::new("");
+        h.call("rbac_role_create", json!({"name":"limited"})).unwrap();
+        h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"limited"})).unwrap();
+        let call = |method, args| h.core.dispatch_operator(
+            "runner", operators::OperatorRole::AgentRunner, method, args,
+        );
+        let opened = call("session_open", json!({"model":"mock/keyword"})).unwrap();
+        let sid = &opened["session"];
+        let bid = || call("session_bid", json!({"session":sid,"prompt":"receipt"}));
+        let permit = |pattern| h.call("rbac_permission_grant", json!({
+            "role":"limited","resource_type":"reagent","resource_pattern":pattern,"action":"write",
+        })).unwrap();
+        let err = bid().unwrap_err();
+        assert_eq!(err.exit, 4);
+        assert!(err.message.contains("model.call"), "{err:?}");
+        permit("model.call");
+        let err = bid().unwrap_err();
+        assert_eq!(err.exit, 4);
+        assert!(err.message.contains("model.mock/keyword"), "{err:?}");
+        assert_eq!(call("session_get", json!({"session":sid})).unwrap()["used_requests"], 0);
+        permit("model.mock/keyword");
+        assert_eq!(bid().unwrap()["turn"], 1);
+    }
+
+    #[test]
+    fn other_principal_cannot_bid_on_session() {
+        let h = Home::new("");
+        let call = |name, method, args| h.core.dispatch_operator(
+            name, operators::OperatorRole::Admin, method, args,
+        );
+        let opened = call("alice", "session_open", json!({"model":"mock/keyword"})).unwrap();
+        let sid = &opened["session"];
+        for (method, args) in [
+            ("session_bid", json!({"session":sid,"prompt":"receipt"})),
+            ("session_imbue", json!({"session":sid,"essence":{"requests":0}})),
+            ("session_lethe", json!({"session":sid})),
+            ("session_get", json!({"session":sid})),
+        ] {
+            assert_eq!(call("bob", method, args).unwrap_err().exit, 4);
+        }
+        assert!(call("bob", "session_list", json!({})).unwrap().as_array().unwrap().is_empty());
+        h.call("rbac_actor_bind", json!({"actor_id":"operator:alice","role":"admin"})).unwrap();
+        assert_eq!(call("alice", "session_bid", json!({"session":sid,"prompt":"receipt"})).unwrap()["turn"], 1);
+    }
+
+    #[test]
+    fn imbue_can_only_tighten() {
+        let h = Home::new("");
+        let opened = h.call("session_open", json!({
+            "model":"mock/keyword","essence":{"requests":5,"time":"1m","cost":"$0.05"}
+        })).unwrap();
+        let sid = &opened["session"];
+        let imbue = |essence| h.call("session_imbue", json!({"session":sid,"essence":essence}));
+        for ceilings in [
+            json!({"requests":6}), json!({"time":"61s"}), json!({"cost":"$0.06"}),
+        ] {
+            assert_eq!(imbue(ceilings).unwrap_err().exit, 2);
+        }
+        let tightened = imbue(json!({"requests":4,"time":"59s","cost":"$0.04","tokens":100})).unwrap();
+        assert_eq!(tightened["essence"], json!({"requests":4,"time":"59s","cost":"$0.04","tokens":100}));
+        assert_eq!(imbue(json!({"requests":3,"tokens":101})).unwrap_err().exit, 2);
+        assert_eq!(h.call("session_get", json!({"session":sid})).unwrap()["essence"], tightened["essence"]);
+    }
+
+    #[test]
+    fn missing_usage_trips_token_limit() {
+        use std::io::{Read, Write};
+        let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let h = Home::new(&format!("ollama_url: http://{}\n", backend.local_addr().unwrap()));
+        let serve = std::thread::spawn(move || {
+            let (mut socket, _) = backend.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).unwrap();
+            let response = r#"{"message":{"content":"receipt"},"done":true}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let opened = h.call("session_open", json!({
+            "model":"ollama/test","essence":{"tokens":100,"time":"5s"}
+        })).unwrap();
+        let sid = &opened["session"];
+        let err = h.call("session_bid", json!({"session":sid,"prompt":"receipt"})).unwrap_err();
+        serve.join().unwrap();
+        assert_eq!(err.code, "failed");
+        assert!(err.message.contains("did not report token usage"), "{err:?}");
+        let state = h.call("session_get", json!({"session":sid})).unwrap();
+        assert_eq!(state["turn_count"], 0);
+        assert_eq!(state["used_requests"], 1);
+        assert_eq!(state["usage_unknown"], true);
+        assert_eq!(h.call("session_bid", json!({"session":sid,"prompt":"retry"})).unwrap_err().code, "exhausted");
+    }
 
     #[test]
     fn a_saved_ritual_runs_the_bids_its_session_kept() {

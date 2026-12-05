@@ -108,7 +108,7 @@ A step is exactly one of five kinds, chosen by which key it has. Modifiers for a
     expect: {folder: "${steps.classify.output.folder}"}   # at least one field
 ```
 
-`hold` is only allowed on writes. Output: the tool's result, or `{held: true, petition: ID}` when held.
+`hold` applies to writes and may reference a boolean independent of model output. An operation without a target binding requires `unbound: true` before it can file a petition. This option leaves supported bindings in use. The step returns either the tool's result or `{held: true, petition: ID}`.
 
 ### Model
 

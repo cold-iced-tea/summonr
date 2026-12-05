@@ -548,7 +548,8 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 "ritual": p["ritual"], "inputs": p["inputs"], "effects": p["effects"],
                 "generation_caps": p["generation_caps"],
                 "attunement": p["attunement"],
-                "missing_permissions": p["authority"]["missing"], "warnings": p["warnings"], "note": p["note"],
+                "missing_permissions": p["authority"]["missing"], "warnings": p["warnings"],
+                "pinned_work": p["pinned_work"], "note": p["note"],
             }))
         }
         "run_ritual" | "simulate_ritual" | "record_ritual" | "replay_ritual" => {
@@ -638,8 +639,9 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             Ok(json!({
                 "held": list.as_array().into_iter().flatten().map(|p| json!({
                     "id": p["id"], "ritual": p["ritual"], "action": p["operation"], "arguments": p["arguments"], "because": p["because"],
+                    "digest": p["digest"], "unbound": p["unbound"], "requires_unbound": p["requires_unbound"],
                 })).collect::<Vec<_>>(),
-                "note": "Only the user can approve or deny these: summonr petition permit ID, or summonr petition deny ID.",
+                "note": "Only the user can approve or deny these: summonr petition permit ID, or summonr petition deny ID. A petition with requires_unbound needs permit ID --unbound.",
             }))
         }
         "list_fences" => {
@@ -1836,6 +1838,33 @@ mod tests {
             self.0.lock().unwrap().push((method.to_string(), params));
             Ok(json!({"summon": "s-1", "status": "ended", "warnings": [], "effects": [], "ritual": "r", "inputs": {}, "authority": {"missing": []}}))
         }
+    }
+
+    #[test]
+    fn list_held_actions_preserves_binding_and_unbound_policy() {
+        struct HeldActions;
+        impl CoreLink for HeldActions {
+            fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcErr> {
+                assert_eq!(method, "petitions");
+                assert_eq!(params, json!({"status":"pending"}));
+                Ok(json!([
+                    {"id":"p-bound","operation":"git.push","digest":"reviewed-sha","unbound":false,"requires_unbound":false},
+                    {"id":"p-explicit","operation":"cmd.write","digest":null,"unbound":true,"requires_unbound":false},
+                    {"id":"p-legacy","operation":"cmd.write","digest":null,"unbound":true,"requires_unbound":true}
+                ]))
+            }
+        }
+        let link: LinkFactory = Arc::new(|| Ok(Box::new(HeldActions)));
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"list_held_actions","arguments":{}}});
+        let response = handle(&link, &request).unwrap();
+        let held = &response["result"]["structuredContent"]["held"];
+        assert_eq!(held[0]["digest"], "reviewed-sha", "{response}");
+        assert_eq!(held[0]["unbound"], false);
+        assert_eq!(held[1]["unbound"], true);
+        assert_eq!(held[1]["requires_unbound"], false);
+        assert_eq!(held[2]["digest"], Value::Null);
+        assert_eq!(held[2]["requires_unbound"], true);
     }
 
     #[test]

@@ -283,6 +283,7 @@ fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
         &json!({}),
         &[],
         None,
+        true,
         None,
     );
     assert!(c
@@ -331,6 +332,7 @@ fn concurrent_decisions_claim_once() {
         &json!({}),
         &[],
         None,
+        true,
         None,
     );
     let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -511,6 +513,100 @@ fn cancellation_is_visible_until_terminal_outcome() {
         false
     );
     drop(c);
+}
+
+#[test]
+fn cancel_racing_completion_never_breaks_chain() {
+    let home = super::test_home::Home::new("");
+    install(&home.core);
+    let run = home.run(json!({"target":"test"}));
+    assert_eq!(run["outcome"], "returned");
+    let id = run["id"].as_str().unwrap();
+
+    // Cancellation saw this run while it was active, but completion sealed
+    // the record before the event writer acquired the database lock.
+    home.core.emit(id, "banish", "termination requested", json!({}));
+    home.core.storage_health().unwrap();
+
+    let home = home.restart();
+    let report = home.call("chain_verify", json!({})).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    home.core.storage_health().unwrap();
+    assert_eq!(home.call("get", json!({"summon": id})).unwrap()["outcome"], "returned");
+    assert_eq!(home.run(json!({"target":"test"}))["outcome"], "returned");
+    home.start_server();
+    let mut client = (0..40).find_map(|_| {
+        crate::rpc::Client::connect_existing(&home.core.paths).ok().or_else(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            None
+        })
+    }).expect("the restarted core should bind its socket");
+    assert_eq!(client.call("ping", json!({})).unwrap()["ended"], 2);
+}
+
+#[test]
+fn sqlite_refuses_late_events_and_drops_do_not_reach_subscribers() {
+    let home = super::test_home::Home::new("");
+    install(&home.core);
+    let run = home.run(json!({"target":"test"}));
+    let id = run["id"].as_str().unwrap();
+    let db = Connection::open(home.core.paths.db()).unwrap();
+    let insert = ||
+        db.execute(
+        "INSERT INTO events (summon, seq, ts, kind, text, data)
+         VALUES (?1, (SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE summon=?1), 0, 'banish', '', '{}')",
+        [id],
+    );
+    assert!(matches!(insert().unwrap_err(), rusqlite::Error::SqliteFailure(e, _)
+        if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    home.core.event_subs.lock().unwrap().push(EventSub {
+        summon: Some(id.into()),
+        slim: false,
+        tx,
+    });
+    home.core.emit_with(id, "late", "recomputable event", json!({}), false);
+    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    home.core.storage_health().unwrap();
+    // A pruned run keeps its epitaph but no longer has a summon row.
+    db.execute("DELETE FROM summons WHERE id=?1", [id]).unwrap();
+    db.execute("DELETE FROM events WHERE summon=?1", [id]).unwrap();
+    assert!(matches!(insert().unwrap_err(), rusqlite::Error::SqliteFailure(e, _)
+        if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER));
+}
+
+#[test]
+fn other_event_write_failures_still_fault_storage() {
+    let home = super::test_home::Home::new("");
+    home.core.db.lock().unwrap().execute_batch(
+        "CREATE TRIGGER reject_event BEFORE INSERT ON events
+         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+    ).unwrap();
+    home.core.emit("live", "step", "started", json!({}));
+    let err = home.core.storage_health().unwrap_err();
+    assert_eq!(err.code, "storage_failed");
+    assert!(err.message.contains("injected write failure"), "{err:?}");
+}
+
+#[test]
+fn cancel_rechecks_the_root_before_recording_a_child_request() {
+    let home = super::test_home::Home::new("");
+    let core = &home.core;
+    for (id, parent) in [("root", None), ("child", Some("root"))] {
+        core.insert_summon(id, parent, "test", 1, "h", None, &json!({}), &Essence::default(), None);
+    }
+    // Completion seals the root before removing its active entry.
+    let flag = Arc::new(AtomicBool::new(false));
+    core.active.lock().unwrap().insert("root".into(), flag.clone());
+    core.finish_summon("root", &Finished {
+        outcome: Outcome::Returned, result: json!({}), error: None,
+    }, json!([]));
+    let err = home.call("cancel", json!({"summon":"child"})).unwrap_err();
+    assert_eq!(err.exit, 5);
+    assert!(err.message.contains("`root` has already ended"), "{err:?}");
+    assert!(!flag.load(Ordering::SeqCst));
+    core.storage_health().unwrap();
 }
 
 struct CannedChat;
@@ -1202,6 +1298,7 @@ fn operator_fence_reconciliation_and_petition_ttl_expiry() {
         &json!({}),
         &[],
         None,
+        true,
         None,
     );
     {

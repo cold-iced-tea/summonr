@@ -64,17 +64,191 @@ fn permit_refuses_missing_message() {
 }
 
 #[test]
-fn legacy_petition_without_digest_permits_with_warning() {
-    let (h, _mail, id) = held();
+fn legacy_petition_requires_unbound_flag() {
+    let (h, mail, id) = held();
     h.core
         .db
         .lock()
         .unwrap()
         .execute("UPDATE petitions SET digest = NULL", [])
         .unwrap();
-    let out = permit(&h, &id);
+    let denied = h.call("petition_decide", json!({"permit":true,"ids":[id]})).unwrap_err();
+    assert_eq!(denied.exit, 5);
+    assert!(denied.message.contains("--unbound"), "{denied:?}");
+    assert!(mail.join("mail/Inbox/001.eml").exists());
+    assert_eq!(h.call("petitions", json!({})).unwrap()[0]["unbound"], true);
+    let out = h.call("petition_decide", json!({"permit":true,"ids":[id],"unbound":true})).unwrap();
     assert_eq!(out["decided"][0]["status"], "applied", "{out}");
     assert!(out["decided"][0]["warning"].as_str().unwrap().contains("not bound"), "{out}");
+}
+
+fn held_tool(operation: &str, args: Value) -> Value {
+    let (reagent, action) = operation.split_once('.').unwrap();
+    json!({
+        "ritual":"held-tool", "reagents":{(reagent):{"select":[action]}},
+        "requires":[{"reagent":reagent,"action":action}],
+        "steps":[{"id":"write","operation":operation,"hold":true,"arguments":args}]
+    })
+}
+
+fn file_tool(home: &Home, def: Value) -> Value {
+    let operation = def["steps"][0]["operation"].as_str().unwrap();
+    let (reagent, action) = operation.split_once('.').unwrap();
+    let grant = json!({"ritual":"held-tool","scopes":[{"reagent":reagent,"select":[action]}]});
+    home.inscribe_def(def, false);
+    home.call("grant", grant).unwrap();
+    let run = home.run(json!({"target":"held-tool"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    home.call("petitions", json!({})).unwrap()[0].clone()
+}
+
+#[test]
+fn held_git_push_binds_head_sha() {
+    let f = crate::git_fixture::fixture();
+    use crate::git_fixture::{commit, sh};
+    let previous = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    sh(&f.main(), &["push", "-q", "origin", "feature"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    let petition = file_tool(&h, held_tool("git.push", json!({"repo":"demo","branch":"feature"})));
+    assert_eq!(petition["digest"], previous);
+    commit(&f.feature(), "changed.txt", "later");
+    let out = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+    assert_eq!(sh(&f.origin(), &["rev-parse", "refs/heads/feature"]), previous);
+}
+
+#[test]
+fn held_git_push_does_not_follow_annotated_tags() {
+    let f = crate::git_fixture::fixture();
+    use crate::git_fixture::sh;
+    sh(&f.main(), &["config", "push.followTags", "true"]);
+    sh(&f.feature(), &["tag", "-a", "unreviewed", "-m", "fixture tag"]);
+    let reviewed = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    let petition = file_tool(&h, held_tool("git.push", json!({"repo":"demo","branch":"feature"})));
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "applied");
+    assert_eq!(sh(&f.origin(), &["rev-parse", "refs/heads/feature"]), reviewed);
+    assert!(sh(&f.origin(), &["for-each-ref", "--format=%(refname)", "refs/tags"]).is_empty());
+}
+
+#[test]
+fn held_git_merge_binds_head_sha() {
+    let f = crate::git_fixture::fixture();
+    use crate::git_fixture::{commit, sh};
+    let trunk = sh(&f.main(), &["rev-parse", "HEAD"]);
+    let previous = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    let petition = file_tool(&h, held_tool("git.merge_ff", json!({"repo":"demo","branch":"feature"})));
+    assert_eq!(petition["digest"], previous);
+    commit(&f.feature(), "changed.txt", "later");
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "stale");
+    assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), trunk);
+}
+
+fn gh_merge_home() -> (Home, crate::git_fixture::Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let f = crate::git_fixture::fixture();
+    let gh = f.root.join("gh-stub");
+    std::fs::write(f.main().join("pr-head"), "a".repeat(40)).unwrap();
+    std::fs::write(f.main().join("pr-base"), "main").unwrap();
+    std::fs::write(f.main().join("pr-base-sha"), "c".repeat(40)).unwrap();
+    std::fs::write(&gh, r#"#!/bin/sh
+case "$1 $2" in
+  'pr view') printf '{"number":7,"state":"OPEN","isCrossRepository":false,"url":"https://github.com/example/repo/pull/7","headRefOid":"%s","baseRefName":"%s","baseRefOid":"%s"}\n' "$(cat pr-head)" "$(cat pr-base)" "$(cat pr-base-sha)" ;;
+  'pr merge') printf '%s\n' "$@" > merged ;;
+  *) exit 2 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let h = Home::new(&format!("gh: '{}'\nrepos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", gh.display(), f.main().display()));
+    (h, f)
+}
+
+fn gh_merge_ritual() -> Value {
+    held_tool("gh.pr_merge", json!({"repo":"demo","number":7}))
+}
+
+#[test]
+fn held_gh_merge_binds_pr_head() {
+    let (h, f) = gh_merge_home();
+    let head = f.main().join("pr-head");
+    let invoked = f.main().join("merged");
+    let sha = "a".repeat(40);
+    let petition = file_tool(&h, gh_merge_ritual());
+    assert!(petition["digest"].as_str().unwrap().contains(&sha), "{petition}");
+    std::fs::write(&head, "b".repeat(40)).unwrap();
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "stale");
+    assert!(!invoked.exists());
+    std::fs::write(&head, &sha).unwrap();
+    h.run(json!({"target":"held-tool"}));
+    let same = h.call("petitions", json!({})).unwrap();
+    assert_eq!(permit(&h, same[0]["id"].as_str().unwrap())["decided"][0]["status"], "applied");
+    let args = std::fs::read_to_string(invoked).unwrap();
+    assert!(args.contains(&format!("--match-head-commit\n{sha}")), "{args}");
+}
+
+#[test]
+fn held_gh_merge_refuses_retargeted_base_even_at_same_sha() {
+    let (h, f) = gh_merge_home();
+    let petition = file_tool(&h, gh_merge_ritual());
+    std::fs::write(f.main().join("pr-base"), "release").unwrap();
+    let result = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(result["decided"][0]["status"], "stale", "{result}");
+    assert_ne!(result["decided"][0]["result"]["recorded"], result["decided"][0]["result"]["now"]);
+    assert!(!f.main().join("merged").exists());
+}
+
+#[test]
+fn held_gh_merge_refuses_advanced_base_sha() {
+    let (h, f) = gh_merge_home();
+    let petition = file_tool(&h, gh_merge_ritual());
+    std::fs::write(f.main().join("pr-base-sha"), "d".repeat(40)).unwrap();
+    let result = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(result["decided"][0]["status"], "stale", "{result}");
+    assert!(!f.main().join("merged").exists());
+}
+
+fn unbound_cmd_home() -> Home {
+    Home::new("commands:\n  poke: {program: /bin/true, cwd: /tmp, effect: write}\n")
+}
+
+#[test]
+fn unbound_hold_refused_at_compile() {
+    let h = unbound_cmd_home();
+    let err = h.call("compile", json!({
+        "definition":held_tool("cmd.write", json!({"command":"poke"}))
+    })).unwrap_err();
+    assert!(err.message.contains("unbound: true"), "{err:?}");
+    assert!(err.message.contains("write"), "{err:?}");
+}
+
+#[test]
+fn unbound_true_allowed_and_shown_in_petition() {
+    let h = unbound_cmd_home();
+    let mut def = held_tool("cmd.write", json!({"command":"poke"}));
+    def["steps"][0]["unbound"] = json!(true);
+    let petition = file_tool(&h, def);
+    assert_eq!(petition["unbound"], true);
+    assert_eq!(petition["digest"], Value::Null);
+    let preview = h.call("rehearse", json!({"target":"held-tool"})).unwrap();
+    assert_eq!(preview["effects"][0]["unbound"], true, "{preview}");
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "applied");
+}
+
+#[test]
+fn permit_authorizes_before_probing_and_probes_once() {
+    for revoke in [false, true] {
+        let (h, dir) = cmd_home("sh", r#"["-c","echo probe >> probes; cat state.txt"]"#, "{}");
+        h.run(json!({"target":"poke"}));
+        let held = h.call("petitions", json!({})).unwrap();
+        if revoke {
+            h.call("revoke", json!({"ritual":"poke","scopes":[{"reagent":"cmd","select":["write"]}]})).unwrap();
+        }
+        let out = permit(&h, held[0]["id"].as_str().unwrap());
+        assert_eq!(out["decided"][0]["status"], if revoke { "failed" } else { "applied" }, "{out}");
+        let probes = std::fs::read_to_string(dir.join("probes")).unwrap();
+        assert_eq!(probes.lines().count(), if revoke { 1 } else { 2 });
+    }
 }
 
 /// A home whose `write-state` command is held, with `read-state` (or the

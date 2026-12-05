@@ -29,6 +29,123 @@ fn head(path: &std::path::Path, r: &str) -> String {
     sh(path, &["rev-parse", r])
 }
 
+fn trial_home(f: &Fixture) -> Home {
+    let h = Home::new(&format!(
+        "repos:\n  demo:\n    path: \"{}\"\n    test: touch trial-marker\n",
+        f.main().display(),
+    ));
+    h.inscribe_def(json!({
+        "ritual": "run-trial",
+        "essence": {"requests":0,"time":"10s"},
+        "reagents": {"trial":{"select":["run"]}},
+        "requires": [{"reagent":"trial","action":"run","on":{"repo":"demo"}}],
+        "steps": [{"id":"test","operation":"trial.run","arguments":{"repo":"demo"}}],
+        "return": {"passed":"${steps.test.output.passed}"}
+    }), false);
+    h.call("grant", json!({
+        "ritual":"run-trial", "scopes":[{"reagent":"trial","select":["run"]}], "on":{"repo":"demo"}
+    })).unwrap();
+    h
+}
+
+#[test]
+fn simulate_never_runs_trial() {
+    let f = fixture();
+    let h = trial_home(&f);
+    let done = h.run(json!({"target":"run-trial","simulate":true}));
+    assert!(!f.main().join("trial-marker").exists(), "simulation ran the configured command");
+    assert_eq!(done["outcome"], "failed");
+    assert!(done["error"].as_str().unwrap().contains("not simulated: exec effect"), "{done}");
+    let events = h.call("events", json!({"summon":done["id"]})).unwrap();
+    assert!(events.as_array().unwrap().iter().any(|event| {
+        event["kind"] == "op.refused"
+            && event["data"]["effect"] == "exec"
+            && event["text"].as_str().unwrap().contains("not simulated: exec effect")
+    }), "{events}");
+}
+
+#[test]
+fn replay_refuses_trial_even_with_recorded_success() {
+    let f = fixture();
+    let h = trial_home(&f);
+    let args = json!({"repo":"demo"});
+    let cassette = h.root.join("trial.json");
+    crate::cassette::save(&cassette, &crate::cassette::Cassette {
+        entries: vec![crate::cassette::Entry::Tool {
+            operation:"trial.run".into(),
+            request_hash:crate::cassette::tool_hash("trial.run", &args),
+            arguments:args,
+            output:Some(json!({"passed":true,"code":0,"tail":""})),
+            error:None,
+        }],
+        ..Default::default()
+    }).unwrap();
+    let done = h.run(json!({"target":"run-trial","replay":cassette}));
+    assert!(!f.main().join("trial-marker").exists());
+    assert_eq!(done["outcome"], "failed", "{done}");
+    assert!(done["error"].as_str().unwrap().contains("not simulated: exec effect"), "{done}");
+    let (_, hash, _) = h.core.load_ritual("run-trial", None).unwrap().unwrap();
+    let grants = h.core.grants_for("run-trial", &hash).unwrap();
+    let selected = Mutex::new(HashSet::new());
+    let auth = reagent::Authority {
+        grants: &grants, deadline: None, on_item: None, selected: &selected,
+        expected_digest: None, config: Some(&h.core.cfg),
+    };
+    let replay = crate::io::Replay::load(&cassette).unwrap();
+    let refusal = crate::io::Io::call(&replay, None, "trial.run", &json!({"repo":"demo"}), &auth).unwrap_err();
+    assert_eq!(refusal.message(), "not simulated: exec effect");
+    assert!(!f.main().join("trial-marker").exists());
+}
+
+#[test]
+fn exec_effect_needs_write_grant() {
+    let f = fixture();
+    let h = trial_home(&f);
+    h.call("rbac_role_create", json!({"name":"trial-operator"})).unwrap();
+    let grant = |action| h.call("rbac_permission_grant", json!({
+        "role":"trial-operator","resource_type":"reagent","resource_pattern":"trial.run","action":action
+    })).unwrap();
+    grant("read");
+    h.call("rbac_actor_bind", json!({"actor_id":"operator:limited","role":"trial-operator"})).unwrap();
+    let run = || {
+        let started = h.core.dispatch_operator(
+            "limited", operators::OperatorRole::AgentRunner, "invoke", json!({"target":"run-trial"}),
+        ).unwrap();
+        h.call("wait", json!({"summon":started["summon"],"timeout_ms":5000})).unwrap()
+    };
+    let denied = run();
+    assert!(!f.main().join("trial-marker").exists(), "read permission ran the configured command");
+    assert!(denied["error"].as_str().unwrap().contains("do not grant reagent `write`"), "{denied}");
+    grant("write");
+    assert_eq!(run()["result"]["passed"], true);
+    assert!(f.main().join("trial-marker").exists());
+}
+
+#[test]
+fn trial_rehearsal_and_contract_report_exec() {
+    let f = fixture();
+    let h = trial_home(&f);
+    for data in [
+        h.call("rehearse", json!({"target":"run-trial"})).unwrap(),
+        h.call("contract", json!({"name":"run-trial"})).unwrap(),
+    ] {
+        assert_eq!(data["effects"][0]["effect"], "exec", "{data}");
+    }
+    assert!(!f.main().join("trial-marker").exists());
+}
+
+#[test]
+fn shared_jobs_refuse_exec_even_with_a_standing_grant() {
+    let f = fixture();
+    let h = trial_home(&f);
+    let err = h.call("job_create", json!({
+        "job":"unsafe-trial","ritual":"run-trial","items":[{"id":"one","version":"1","args":{}}]
+    })).unwrap_err();
+    assert_eq!(err.exit, 2);
+    assert!(err.message.contains("exec"), "{err:?}");
+    assert!(!f.main().join("trial-marker").exists());
+}
+
 #[test]
 fn land_branch_happy_path() {
     let f = fixture();

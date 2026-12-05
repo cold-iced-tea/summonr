@@ -155,6 +155,47 @@ pub(crate) fn model_turn_cost(
     }
 }
 
+pub(crate) fn check_model_authority(
+    core: &Core,
+    actor: Option<&crate::core::rbac::ActorContext>,
+    model: &str,
+    context: Value,
+) -> Result<(), Fail> {
+    backend::split_model(model).map_err(Fail::Failed)?;
+    if let Err((op, reason)) = core.authorize_model(actor, model) {
+        let actor = actor.map_or("anonymous", |a| a.actor_id.as_str());
+        core.record_audit_as(
+            actor, "rbac.reagent_denied", &op, "denied",
+            json!({"model": model, "context": context, "reason": reason}),
+        );
+        return Err(Fail::Denied(format!(
+            "actor `{actor}` is not permitted to invoke `{op}`: {reason}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn estimated_prompt_overrun(
+    system: &str, user: &str, remaining: Option<u64>,
+) -> Option<(u64, u64)> {
+    // Conservative lower bound so obviously oversized prompts fail before inference.
+    let estimated = ((system.len() + user.len()) as u64) / 8;
+    remaining.filter(|&remaining| estimated > remaining).map(|remaining| (estimated, remaining))
+}
+
+pub(crate) fn check_model_response(
+    sid: &str, model: &str, settings: &BTreeMap<String, Value>,
+    cap: Option<backend::GenerationCap>, resp: &backend::ChatResp, capped: bool,
+) -> Result<(), Fail> {
+    if resp.done_reason.as_deref() == Some("length") {
+        return Err(Fail::Invalid(truncation_message(sid, model, settings, cap, resp)));
+    }
+    if capped && resp.token_confidence == "unknown" {
+        return Err(Fail::Failed("backend did not report token usage; cannot check token/cost essence or continue dependent work".into()));
+    }
+    Ok(())
+}
+
 #[derive(Default, Clone)]
 pub struct Frame {
     /// step id -> {"status", "kind", "output"}
@@ -287,6 +328,7 @@ impl Run {
         use crate::core::rbac::{PermissionAction, RbacDecision};
         let action = match effect {
             "pure" | "read" => PermissionAction::Read,
+            // An exec can change external state through the program it starts.
             _ => PermissionAction::Write,
         };
         match self
@@ -689,7 +731,7 @@ impl Run {
             self.check_live()?;
             match attempt(self, scope) {
                 Ok(res) => return Ok(res),
-                Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_))) => {
+                Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_) | Fail::Stale { .. })) => {
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
                     return Err(f);
                 }
@@ -967,6 +1009,12 @@ impl Run {
                     other.message()
                 )),
             })?;
+            let unbound = digest.is_none();
+            if unbound && !s.unbound {
+                return Err(Fail::Invalid(format!(
+                    "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
+                )));
+            }
             self.check_live()?;
             let frame = scope.frames.last().unwrap();
             let because: Map<String, Value> = frame
@@ -988,6 +1036,7 @@ impl Run {
                 &Value::Object(because),
                 &self.grants,
                 digest.as_deref(),
+                unbound,
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
             );
             self.core
@@ -996,7 +1045,7 @@ impl Run {
             self.emit(
                 "held",
                 format!("{op} {} held as petition {pid}", brief(&args)),
-                json!({"step": sid, "petition": pid, "operation": op, "arguments": args,"state":"held"}),
+                json!({"step": sid, "petition": pid, "operation": op, "arguments": args,"state":"held","unbound":unbound}),
             );
             scope
                 .frames
@@ -1202,7 +1251,7 @@ impl Run {
                 self.emit(
                     kind,
                     format!("{op} {}: {}", brief(&args), f.message()),
-                    json!({"operation": op, "arguments": args, "effect": effect}),
+                    json!({"step": sid, "operation": op, "arguments": args, "effect": effect}),
                 );
                 if matches!(f, Fail::Unverified(_)) {
                     scope
@@ -1353,6 +1402,15 @@ impl Run {
                 .ok_or_else(|| Fail::Failed(format!("step {sid}: no model")))?,
         };
 
+        check_model_authority(
+            &self.core, self.actor.as_ref(), &model,
+            json!({"summon": self.id, "ritual": self.root_ritual, "step": sid}),
+        ).inspect_err(|err| {
+            if matches!(err, Fail::Denied(_)) {
+                self.emit("rbac.denied", err.message(), json!({"step": sid, "model": model}));
+            }
+        })?;
+
         // Stable content first, so a backend can reuse its evaluation of the
         // shared prefix across fresh contexts.
         let mut system = m
@@ -1392,27 +1450,23 @@ impl Run {
         let settings = plan::effective_settings(m, &self.def, &self.settings_override);
 
         let (timeout, max_output_tokens) = self.request_limits();
-        if let Some(remaining_tokens) = max_output_tokens {
-            // Conservative pre-flight lower bound (~8 bytes/token) so obviously oversized
-            // prompts fail closed before contacting an external backend without false-positiving
-            // on tight-budget tests.
-            let estimated_prompt_tokens = ((system.len() + user.len()) as u64) / 8;
-            if estimated_prompt_tokens > remaining_tokens {
-                let msg = format!(
-                    "step {sid}: estimated prompt size (~{estimated_prompt_tokens} tokens) exceeds remaining token essence ({remaining_tokens})"
-                );
-                self.emit(
-                    "model.refused",
-                    msg.clone(),
-                    json!({
-                        "step": sid,
-                        "model": model,
-                        "estimated_prompt_tokens": estimated_prompt_tokens,
-                        "remaining_tokens": remaining_tokens,
-                    }),
-                );
-                return Err(Fail::Exhausted(msg));
-            }
+        if let Some((estimated_prompt_tokens, remaining_tokens)) =
+            estimated_prompt_overrun(&system, &user, max_output_tokens)
+        {
+            let msg = format!(
+                "step {sid}: estimated prompt size (~{estimated_prompt_tokens} tokens) exceeds remaining token essence ({remaining_tokens})"
+            );
+            self.emit(
+                "model.refused",
+                msg.clone(),
+                json!({
+                    "step": sid,
+                    "model": model,
+                    "estimated_prompt_tokens": estimated_prompt_tokens,
+                    "remaining_tokens": remaining_tokens,
+                }),
+            );
+            return Err(Fail::Exhausted(msg));
         }
         let (provider, model_name) = backend::split_model(&model).map_err(Fail::Failed)?;
         let level = backend::attunement_for(provider, model_name);
@@ -1538,12 +1592,7 @@ impl Run {
                 "essence_enforcement": enforcement,
             }),
         );
-        if resp.done_reason.as_deref() == Some("length") {
-            return Err(Fail::Invalid(truncation_message(sid, &model, &settings, cap, &resp)));
-        }
-        if (max_output_tokens.is_some() || cost_capped) && resp.token_confidence == "unknown" {
-            return Err(Fail::Failed("backend did not report token usage; cannot check token/cost essence or continue dependent work".into()));
-        }
+        check_model_response(sid, &model, &settings, cap, &resp, max_output_tokens.is_some() || cost_capped)?;
         self.check_live()?;
 
         let output = match &m.schema {
@@ -3189,7 +3238,7 @@ return: {kept: "${steps.kept.output}"}
         let def = definition(json!({"ritual":"mcp-sim",
             "requires":[{"reagent":"ext","action":"send"}],
             "steps":[{"id":"send","operation":"ext.send","arguments":{"to":"x"}},
-                     {"id":"held","operation":"ext.send","hold":true,"arguments":{"to":"y"}}]}));
+                     {"id":"held","operation":"ext.send","hold":true,"unbound":true,"arguments":{"to":"y"}}]}));
         let mut run = simulated_run(&f, def);
         let id = run.id.clone();
         let fin = run.execute();

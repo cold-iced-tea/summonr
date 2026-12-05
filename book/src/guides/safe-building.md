@@ -69,6 +69,8 @@ Replay makes no backend request of any kind: no model, no unload, no drift finge
 
 **Replay always simulates writes.** A write is authorized as usual and then not performed, and the cassette is never consulted for it. It is recorded as `simulated` with evidence "simulated by the runtime", and a held write files no petition. You do not need `simulating` for this; a cassette recorded with or without `simulating` replays the same way.
 
+`trial.run` has an `exec` effect. Simulation and replay refuse the step with `not simulated: exec effect`, even if a cassette contains a passing trial. Preview and ritual descriptions show the effect as `exec`.
+
 A request with no matching entry fails the step. It never falls back to a live call:
 
 ```console
@@ -234,7 +236,7 @@ Before any case runs, Summonr makes a temporary directory and, there:
 - copies every file root the ritual `requires` (`cp -a --reflink=auto`); a root that does not exist yet, such as the worktree the ritual will add, is only mapped;
 - rewrites every path under those repositories' parent directories and roots, in the ritual, the children it calls, its grants and each case's inputs, to the copies.
 
-The cases then run in a throwaway core whose configuration names only the copies, with scripted model answers as usual. `git`, `file`, `trial` and `cmd` writes are performed; any other write (`gh`, `http`, `mail`, MCP, wasm) is still simulated, and a `cmd` whose working directory is outside the copies is not configured at all. Because the throwaway core's grants cover only the copies, a path the rewrite missed is refused, not written. Afterwards the directory, with the cases' records, is deleted; the report says what was copied (`sandbox`). Only the owner can run a sandboxed drill (not a calling agent), and paths are rewritten only where a string is a whole path or a path under one.
+The cases run in a throwaway core configured for the copies, with scripted model answers. Local `git`, `file` and `cmd` writes use the copies, and a live `trial.run` starts its command in the copied checkout. A trial backed by a replay cassette is refused. Other writes (`gh`, `http`, `mail`, MCP, wasm) are simulated. The core only configures commands with working directories inside the copies. Only the owner can run these drills. Afterwards the report lists what was copied and the temporary directory is deleted.
 
 ## Which one to use
 

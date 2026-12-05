@@ -593,6 +593,227 @@ mod model_site_tests {
 }
 
 #[cfg(test)]
+mod hold_dependency_tests {
+    use super::*;
+
+    const HEADER: &str = r#"
+ritual: hold-review
+model: mock/keyword
+inputs:
+  review: {type: boolean, default: true, user_only: true}
+reagents:
+  data: {select: [get]}
+  mail: {select: [move]}
+  cmd: {select: [read]}
+requires:
+  - {reagent: mail, action: move}
+  - {reagent: cmd, action: read, on: {command: check}}
+steps:
+"#;
+
+    const MODEL: &str = r#"
+  - id: classify
+    model:
+      prompt: "Should this be reviewed?"
+      schema:
+        type: object
+        properties:
+          needs_review: {type: boolean}
+          decisions: {type: array, items: {type: boolean}}
+"#;
+
+    fn write(hold: &str) -> String {
+        format!(r#"
+  - id: move
+    operation: mail.move
+    arguments: {{message: m1, folder: Receipts}}
+    hold: "${{{hold}}}"
+"#)
+    }
+
+    fn check(steps: &str, resolve: Resolver) -> Result<Vec<Effect>, Vec<String>> {
+        let def = parse_file(&format!("{HEADER}{steps}")).unwrap();
+        let cfg = serde_yaml::from_str(
+            "commands:\n  check: {program: /usr/bin/true, cwd: /, effect: read}",
+        )
+        .unwrap();
+        validate_with_cfg(&def, resolve, &cfg, 3)
+    }
+
+    fn refuses(steps: &str, resolve: Resolver, chain: &[&str]) {
+        let errs = check(steps, resolve).expect_err("a model-derived hold must be refused");
+        assert!(
+            errs.iter().any(|e| e.contains("hold") && e.contains("model output")
+                && chain.iter().all(|name| e.contains(name))),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn hold_from_model_field_refused() {
+        refuses(
+            &format!("{MODEL}{}", write("steps.classify.output.needs_review")),
+            &|_, _| None,
+            &["classify", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_data_step_fed_by_model_refused() {
+        let data = r#"
+  - id: copy
+    operation: data.get
+    arguments: {value: {review: "${steps.classify.output.needs_review}"}, path: /review}
+  - id: forward
+    operation: data.get
+    arguments: {value: "${steps.copy.output}", path: ""}
+"#;
+        refuses(
+            &format!("{MODEL}{data}{}", write("steps.forward.output")),
+            &|_, _| None,
+            &["classify", "copy", "forward", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_input_allowed() {
+        check(&format!("{MODEL}{}", write("inputs.review")), &|_, _| None).unwrap();
+    }
+
+    #[test]
+    fn hold_from_cmd_read_allowed() {
+        let cmd = r#"
+  - id: read
+    operation: cmd.read
+    arguments: {command: check}
+"#;
+        check(&format!("{MODEL}{cmd}{}", write("steps.read.output.passed")), &|_, _| None).unwrap();
+    }
+
+    #[test]
+    fn hold_from_each_model_item_refused() {
+        let loop_body = r#"
+  - id: decisions
+    each: item in steps.classify.output.decisions
+    steps:
+      - id: move
+        operation: mail.move
+        arguments: {message: m1, folder: Receipts}
+        hold: "${item}"
+"#;
+        refuses(&format!("{MODEL}{loop_body}"), &|_, _| None, &["classify", "decisions", "move"]);
+    }
+
+    #[test]
+    fn hold_from_each_model_result_refused() {
+        let collect = format!(r#"
+  - id: loop
+    each: item in [1]
+    steps:
+{model}
+  - id: first
+    operation: data.get
+    arguments: {{value: "${{steps.loop.output}}", path: /0/outputs/classify/needs_review}}
+"#, model = MODEL.lines().map(|line| format!("    {line}\n")).collect::<String>());
+        refuses(
+            &format!("{collect}{}", write("steps.first.output")),
+            &|_, _| None,
+            &["classify", "loop", "first", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_child_model_return_refused() {
+        let child = parse_file(&format!(r#"
+ritual: child
+model: mock/keyword
+steps:
+{MODEL}
+return:
+  review: "${{steps.classify.output.needs_review}}"
+"#)).unwrap();
+        let call = "\n  - id: call\n    ritual: child\n";
+        refuses(
+            &format!("{call}{}", write("steps.call.output.review")),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+            &["classify", "child", "call", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_model_passed_as_child_input_refused() {
+        let header = HEADER.replace("ritual: hold-review", "ritual: child")
+            .replace("default: true, user_only: true", "default: true");
+        let child = parse_file(&format!("{header}{}", write("inputs.review"))).unwrap();
+        let call = r#"
+  - id: call
+    ritual: child
+    arguments: {review: "${steps.classify.output.needs_review}"}
+"#;
+        refuses(
+            &format!("{MODEL}{call}"),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+            &["classify", "child", "call", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_independent_child_return_allowed() {
+        let child = parse_file(&format!(r#"
+ritual: child
+model: mock/keyword
+steps:
+{MODEL}
+return:
+  review: true
+  decision: "${{steps.classify.output.needs_review}}"
+"#)).unwrap();
+        let call = "\n  - id: call\n    ritual: child\n";
+        check(
+            &format!("{call}{}", write("steps.call.output.review")),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+        ).unwrap();
+    }
+
+    #[test]
+    fn hold_from_model_derived_child_status_refused() {
+        let child = parse_file(&format!(
+            "ritual: child\nmodel: mock/keyword\nsteps:\n{MODEL}      abstain_if: output.needs_review\n"
+        )).unwrap();
+        let call = r#"
+  - id: call
+    ritual: child
+  - id: choose
+    operation: data.get
+    arguments: {value: {returned: false}, path: "/${steps.call.status}", default: true}
+"#;
+        refuses(
+            &format!("{call}{}", write("steps.choose.output")),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+            &["classify", "call", "choose", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_model_selected_data_step_refused() {
+        let branch = r#"
+  - if: steps.classify.output.needs_review
+    then:
+      - id: selected
+        operation: data.get
+        arguments: {value: true, path: ""}
+  - id: choose
+    operation: data.get
+    arguments: {value: "${steps.selected.output}", path: "", default: false}
+"#;
+        refuses(
+            &format!("{MODEL}{branch}{}", write("steps.choose.output")),
+            &|_, _| None,
+            &["classify", "selected", "choose", "move"],
+        );
+    }
+}
+
 mod type_checking_tests {
     use super::*;
 

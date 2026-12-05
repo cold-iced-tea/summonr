@@ -32,6 +32,9 @@ pub struct Op {
     pub timeout: Option<String>,
     pub version: Option<u32>,
     pub replace: bool,
+    pub confirm: bool,
+    pub unbound: bool,
+    pub expected_hash: Option<String>,
     pub dry_run: bool,
     pub against: Option<String>,
     /// A public key (`ed25519:…`) for `familiar add` or `peer add`.
@@ -512,7 +515,7 @@ fn positional_limit(verb: &str, op: &Op) -> Option<(usize, &'static str)> {
                     _ => Some((1, "grimoire takes no extra arguments; use `grimoire` or `grimoire read NAME`")),
                 },
                 "grant" => match sub {
-                    Some("check") if op.scopes.is_empty() => {
+                    Some("check") if op.scopes.is_empty() && !op.confirm => {
                         Some((2, "allow check takes at most one ritual name"))
                     }
                     _ => Some((1, "allow takes one ritual name")),
@@ -603,6 +606,7 @@ fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
             | "schema"
             | "session"
             | "format"
+            | "hash"
     );
     is_value_kw
         && matches!(
@@ -657,6 +661,9 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
         "--replace",
         "Explicitly replace the named target",
     ),
+    ("confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
+    ("hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
+    ("unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
     (
         "against SET",
         "--against SET",
@@ -751,6 +758,9 @@ const KEYWORDS: &[&str] = &[
     "reading",
     "version",
     "replacement",
+    "confirm",
+    "unbound",
+    "hash",
     "against",
     "recording",
     "replaying",
@@ -1043,6 +1053,28 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     if op.pact.is_some() && op.verb != "familiar" {
         return Err(cur.err(cur.clause_index("pact"), "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
     }
+    if op.confirm && (verb != "grant" || op != (Op {
+        verb: op.verb.clone(),
+        positionals: op.positionals.clone(),
+        json: op.json,
+        confirm: true,
+        expected_hash: op.expected_hash.clone(),
+        ..Op::default()
+    })) {
+        return Err(cur.err(
+            cur.clause_index("confirm"),
+            "confirm takes the ritual name, the optional hash, and JSON output",
+            "allow RITUAL --confirm [--hash H]",
+        ));
+    }
+    if op.expected_hash.is_some()
+        && (verb != "grant" || (!op.confirm && op.scopes.is_empty()))
+    {
+        return Err(cur.err(cur.clause_index("hash"), "hash requires an allow scope or confirm", ""));
+    }
+    if op.unbound && !(verb == "petition" && op.positionals.first().is_some_and(|s| s == "permit")) {
+        return Err(cur.err(cur.clause_index("unbound"), "unbound is valid only with petition permit", ""));
+    }
     if op.attune.is_some() && (op.verb != "familiar" || !matches!(
         op.positionals.first().map(String::as_str), Some("allow" | "disallow" | "withdraw")
     )) {
@@ -1165,7 +1197,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1192,6 +1224,9 @@ fn parse_clauses(
                 "into" => "into",
                 "version" => "version",
                 "replace" => "replacement",
+                "confirm" => "confirm",
+                "unbound" => "unbound",
+                "hash" => "hash",
                 "dry-run" => "dry-run",
                 "against" => "against",
                 "record" => "recording",
@@ -1398,6 +1433,22 @@ fn parse_clauses(
                     return Err(cur.err(pos, "replacement is given more than once", ""));
                 }
                 op.replace = true;
+            }
+            "confirm" => {
+                if op.confirm {
+                    return Err(cur.err(pos, "confirm is given more than once", ""));
+                }
+                op.confirm = true;
+            }
+            "unbound" => {
+                if op.unbound {
+                    return Err(cur.err(pos, "unbound is given more than once", ""));
+                }
+                op.unbound = true;
+            }
+            "hash" => {
+                let v = value(cur, pos, attached, is_flag, "hash H")?;
+                set_once(&mut op.expected_hash, v, cur, pos, "the ritual hash")?;
             }
             "simulating" => {
                 if op.simulate {
@@ -1637,6 +1688,13 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
             "--replace".into()
         });
     }
+    if op.confirm {
+        out.push(if kw { "confirm".into() } else { "--confirm".into() });
+    }
+    if op.unbound {
+        out.push(if kw { "unbound".into() } else { "--unbound".into() });
+    }
+    pair(&mut out, "hash", "hash", &op.expected_hash);
     if op.dry_run && !rehearse {
         out.push("--dry-run".into());
     }
@@ -1704,6 +1762,9 @@ mod tests {
             "allow inbox-rite --from mail --select move --on folder=Inbox --into folder=Receipts",
         ),
         ("grant inbox-rite from mail version 2 all", "allow inbox-rite --from mail --version 2 --all"),
+        ("grant inbox-rite confirm", "allow inbox-rite --confirm"),
+        ("grant inbox-rite confirm hash reviewed", "allow inbox-rite --confirm --hash reviewed"),
+        ("petition permit p-123 unbound", "approval permit p-123 --unbound"),
         ("grant scan from file selecting read_text on under=/home/me/Work", "allow scan --from file --select read_text --under /home/me/Work"),
         ("revoke inbox-rite from mail selecting move", "disallow inbox-rite --from=mail --select=move"),
         ("inscribe ./r.yaml as inbox-rite replacement", "save ./r.yaml --name inbox-rite --replace"),

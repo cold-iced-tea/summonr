@@ -696,6 +696,9 @@
             "null"
           ]
         },
+        "unbound": {
+          "type": "boolean"
+        },
         "model": {
           "anyOf": [
             {

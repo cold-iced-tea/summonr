@@ -579,6 +579,7 @@ steps:
   - id: commit
     operation: git.commit
     hold: true
+    unbound: true
     arguments: {{repo: "${{inputs.repo}}", branch: "${{inputs.branch}}", message: "${{steps.draft.output.message}}"}}
 return:
   commit: "${{steps.commit.output}}"
