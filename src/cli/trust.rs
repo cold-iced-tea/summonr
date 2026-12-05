@@ -23,7 +23,7 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
         (Some("export"), 4) => {
             let (from, to) = match (p[1].parse::<i64>(), p[2].parse::<i64>()) {
                 (Ok(f), Ok(t)) => (f, t),
-                _ => return finish(Err(RpcErr::invalid("use: epitaph export FROM TO FILE")), op.json, |_| {}),
+                _ => return finish(Err(RpcErr::syntax("use: epitaph export FROM TO FILE")), op.json, |_| {}),
             };
             let res = client.call("epitaph_export", json!({"from": from, "to": to})).and_then(|d| {
                 std::fs::write(&p[3], serde_json::to_string_pretty(&d).unwrap())
@@ -65,7 +65,7 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
             }
         }),
         _ => finish(
-            Err(RpcErr::invalid("use: epitaph RUN | epitaph RUN reveal PART | epitaph prove RUN | epitaph verify FILE | epitaph export FROM TO FILE")),
+            Err(RpcErr::syntax("use: epitaph RUN | epitaph RUN reveal PART | epitaph prove RUN | epitaph verify FILE | epitaph export FROM TO FILE")),
             op.json,
             |_| {},
         ),
@@ -76,7 +76,7 @@ pub(crate) fn chain_command(op: &Op, client: &mut Client) -> i32 {
     let marking = match op.positionals.as_slice() {
         [] => false,
         [m] if m == "mark" => true,
-        _ => return finish(Err(RpcErr::invalid("use: chain | chain mark")), op.json, |_| {}),
+        _ => return finish(Err(RpcErr::syntax("use: chain | chain mark")), op.json, |_| {}),
     };
     finish(client.call("chain_head", json!({})), op.json, |d| {
         if d["seq"] == 0 {
@@ -108,7 +108,7 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
                 show_fingerprint(s(d, "id"));
                 println!("{}", paint(Ink::Gold, COMPARE));
             }),
-            None => finish(Err::<Value, _>(RpcErr::invalid("give the ward core's key: witness accept NAME key ed25519:…")), op.json, |_| {}),
+            None => finish(Err::<Value, _>(crate::syntax_at(1, "give the ward core's key: witness accept NAME key ed25519:…")), op.json, |_| {}),
         },
         (Some("list"), 1) => finish(client.call("witness_list", json!({})), op.json, |d| {
             let list = d.as_array().cloned().unwrap_or_default();
@@ -167,7 +167,7 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
             println!("{} {} witnessed head #{}", paint(Ink::Verdigris, "✓"), s(d, "peer"), d["seq"])
         }),
         _ => finish(
-            Err::<Value, _>(RpcErr::invalid("use: witness PEER | witness accept NAME key K | witness list | witness drop NAME | witness tsa URL | witness compare [PEER...] [--live]")),
+            Err::<Value, _>(RpcErr::syntax("use: witness PEER | witness accept NAME key K | witness list | witness drop NAME | witness tsa URL | witness compare [PEER...] [--live]")),
             op.json,
             |_| {},
         ),
@@ -331,7 +331,7 @@ pub(crate) fn familiar_command(op: &Op, client: &mut Client) -> i32 {
         (Some("new"), 2) => client.call("familiar_new", json!({"name": name})),
         (Some("add"), 2) => match &op.key {
             Some(k) => client.call("familiar_add", json!({"name": name, "key": k})),
-            None => Err(RpcErr::invalid("give the public key: familiar add NAME key ed25519:…")),
+            None => Err(crate::syntax_at(1, "give the public key: familiar add NAME key ed25519:…")),
         },
         (Some("register-grant"), 2) => {
             match std::fs::read_to_string(&p[1])
@@ -363,7 +363,7 @@ pub(crate) fn familiar_command(op: &Op, client: &mut Client) -> i32 {
             client.call(if verb == "allow" { "familiar_allow" } else { "familiar_disallow" }, params)
         }
         (Some("revoke"), 2) => client.call("familiar_revoke", json!({"name": name})),
-        _ => Err(RpcErr::invalid(
+        _ => Err(RpcErr::syntax(
             "use: familiar [list] | new NAME | add NAME key K | allow NAME RITUAL... | withdraw NAME RITUAL... | allow NAME attuning PROVIDER | withdraw NAME attuning PROVIDER | revoke NAME",
         )),
     };
@@ -409,10 +409,10 @@ pub(crate) fn peer_command(op: &Op, client: &mut Client) -> i32 {
         }
         (Some("add"), 2) => match (&op.url, &op.key) {
             (Some(u), Some(k)) => client.call("peer_add", json!({"name": name, "url": u, "key": k})),
-            _ => Err(RpcErr::invalid("give both: peer add NAME url URL key ed25519:…")),
+            _ => Err(crate::syntax_at(1, "give both: peer add NAME url URL key ed25519:…")),
         },
         (Some("remove"), 2) => client.call("peer_remove", json!({"name": name})),
-        _ => Err(RpcErr::invalid("use: peer [list] | add NAME url URL key K | remove NAME")),
+        _ => Err(RpcErr::syntax("use: peer [list] | add NAME url URL key K | remove NAME")),
     };
     let adding = p.first().map(String::as_str) == Some("add");
     finish(res, op.json, |d| {
@@ -432,7 +432,7 @@ pub(crate) fn epitaph_verify_command(op: &Op) -> i32 {
         let path = op
             .positionals
             .get(1)
-            .ok_or_else(|| RpcErr::invalid("use: epitaph verify FILE (or `-` for stdin)"))?;
+            .ok_or_else(|| crate::syntax_at(1, "use: epitaph verify FILE (or `-` for stdin)"))?;
         let text = if path == "-" {
             use std::io::Read;
             let mut buf = String::new();
@@ -550,7 +550,7 @@ pub(crate) fn key_command(op: &Op) -> i32 {
             }
             Ok(val)
         })(),
-        _ => Err(RpcErr::invalid(
+        _ => Err(RpcErr::syntax(
             "use: key init-root FILE | key sign-grant ROOT_KEY FAMILIAR PUBKEY [given rituals=a,b pacts=p expires_days=30 out=grant.json]",
         )),
     };
@@ -611,11 +611,13 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
             };
             key_res.and_then(|pk| crate::core::audit::verify_evidence_bundle(&abs(&arg(1)), &pk))
         }
-        ("prune", 1) => match op.args.get("days").and_then(|v| v.parse::<u64>().ok()) {
-            Some(days) => client.call("audit_prune", json!({"days": days, "dry_run": op.dry_run})),
-            None => Err(RpcErr::invalid("give retention days: audit prune given days=30 [--dry-run]")),
+        ("prune", 1) => match op.args.get("days") {
+            Some(days) => days.parse::<u64>()
+                .map_err(|_| RpcErr::invalid("retention days must be a non-negative integer"))
+                .and_then(|days| client.call("audit_prune", json!({"days": days, "dry_run": op.dry_run}))),
+            None => Err(crate::syntax_at(1, "give retention days: audit prune given days=30 [--dry-run]")),
         },
-        _ => Err(RpcErr::invalid(
+        _ => Err(RpcErr::syntax(
             "use: audit [list | verify | export [FILE] [--format json|ndjson] [given from=MS to=MS] | verify-bundle FILE [key K] | prune given days=N [--dry-run]]",
         )),
     };
@@ -704,10 +706,10 @@ pub(crate) fn operator_command(op: &Op, client: &mut Client) -> i32 {
         (Some("new"), 3) => client.call("operator_new", json!({"name": arg(1), "role": arg(2)})),
         (Some("add"), 3) => match &op.key {
             Some(k) => client.call("operator_add", json!({"name": arg(1), "role": arg(2), "key": k})),
-            None => Err(RpcErr::invalid("give the operator's public key: operator add NAME ROLE key ed25519:…")),
+            None => Err(crate::syntax_at(1, "give the operator's public key: operator add NAME ROLE key ed25519:…")),
         },
         (Some("revoke"), 2) => client.call("operator_revoke", json!({"name": arg(1)})),
-        _ => Err(RpcErr::invalid(usage)),
+        _ => Err(RpcErr::syntax(usage)),
     };
     let verb = p.first().cloned().unwrap_or_else(|| "list".into());
     finish(res, op.json, |d| match verb.as_str() {
@@ -779,7 +781,7 @@ pub(crate) fn rbac_command(op: &Op, client: &mut Client) -> i32 {
             "rbac_actor_unbind",
             json!({"actor_id": arg(1), "role": arg(2)}),
         ),
-        _ => Err(RpcErr::invalid(usage)),
+        _ => Err(RpcErr::syntax(usage)),
     };
     let verb = p.first().cloned().unwrap_or_else(|| "list".into());
     finish(res, op.json, |d| match verb.as_str() {

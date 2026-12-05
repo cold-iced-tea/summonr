@@ -158,15 +158,6 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
     let replay = op.replay.as_ref().map(absolute);
     let params = json!({"target": name, "version": op.version, "model": op.model, "settings": op.settings, "args": args, "cwd": cwd(), "record": record, "replay": replay, "simulate": op.simulate});
     if op.dry_run {
-        if op.record.is_some() || op.replay.is_some() || op.simulate {
-            return finish(
-                Err(RpcErr::invalid(
-                    "recording, replaying and simulating cannot be combined with rehearse or --dry-run",
-                )),
-                op.json,
-                |_| {},
-            );
-        }
         return finish(client.call("rehearse", params), op.json, |d| {
             rubric(&format!(
                 "REHEARSAL · {} version {}",
@@ -307,13 +298,13 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
         ),
         Some("apply") => match op.positionals.get(1) {
             Some(k) => client.call("fence_resolve", json!({"fence_key": k, "action": "applied"})),
-            None => Err(RpcErr::invalid("`fence apply` needs a fence key")),
+            None => Err(crate::syntax_at(1, "`fence apply` needs a fence key")),
         },
         Some("clear") => match op.positionals.get(1) {
             Some(k) => client.call("fence_resolve", json!({"fence_key": k, "action": "clear"})),
-            None => Err(RpcErr::invalid("`fence clear` needs a fence key")),
+            None => Err(crate::syntax_at(1, "`fence clear` needs a fence key")),
         },
-        Some(other) => Err(RpcErr::invalid(format!(
+        Some(other) => Err(crate::syntax_at(1, format!(
             "unknown fence action `{other}`; expected list, apply, or clear"
         ))),
     };
@@ -352,7 +343,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             let res = op
                 .positionals
                 .get(1)
-                .ok_or_else(|| RpcErr::invalid("`petition request` needs a ritual name"))
+                .ok_or_else(|| crate::syntax_at(1, "`petition request` needs a ritual name"))
                 .and_then(|ritual| {
                     client.call(
                         "petition_request",
@@ -472,7 +463,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             });
             if shown != 0 { shown } else if bad > 0 { 11 } else if stale > 0 { 5 } else { 0 }
         }
-        Some(other) => finish(Err(RpcErr::invalid(format!("unknown petition operation `{other}`; use `petition`, `petition permit`, or `petition deny`"))), op.json, |_| {}),
+        Some(other) => finish(Err(crate::syntax_at(1, format!("unknown petition operation `{other}`; use `petition`, `petition permit`, or `petition deny`"))), op.json, |_| {}),
     }
 }
 

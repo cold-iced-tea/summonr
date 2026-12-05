@@ -65,11 +65,16 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let wants_json = json_requested(&args);
     match take_home(&mut args, &cwd()) {
         // Set before anything reads it, so a core this CLI starts inherits it.
-        Ok(Some(home)) => std::env::set_var("SUMMONR_HOME", home),
-        Ok(None) => {}
-        Err(e) => std::process::exit(finish(Err(RpcErr::invalid(e)), args.iter().any(|a| a == "--json"), |_| {})),
+        Ok((home, indices)) => {
+            let _ = ARG_INDICES.set(indices);
+            if let Some(home) = home {
+                std::env::set_var("SUMMONR_HOME", home);
+            }
+        }
+        Err(e) => std::process::exit(finish(Err(e), wants_json, |_| {})),
     }
     let paths = Paths::resolve();
     if let Some(w) = misplaced_config(&paths) {
@@ -88,15 +93,15 @@ fn main() {
         return;
     }
     let typed_flags = args.iter().any(|a| a.starts_with("--"));
-    let wants_json = args.iter().any(|a| a == "--json")
-        || args.windows(2).any(|w| w[0] == "returning" && w[1] == "json")
-        || args
-            .windows(3)
-            .any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json");
-    let mut op = match grammar::parse(&args) {
+    let wants_json = json_requested(&args);
+    let mut op = match grammar::parse_cli(&args) {
         Ok(op) => op,
-        Err(e) => {
-            std::process::exit(finish(Err(RpcErr::invalid(e.to_string())), wants_json, |_| {}));
+        Err(mut e) => {
+            let arg_index = original_arg_index(e.pos);
+            if let Some(index) = arg_index {
+                e.pos = index;
+            }
+            std::process::exit(finish(Err(RpcErr::syntax(e.to_string()).at_arg(arg_index)), wants_json, |_| {}));
         }
     };
     let _ = VERB.set(op.verb.clone());
@@ -114,37 +119,45 @@ fn main() {
     std::process::exit(run(op, &paths, style));
 }
 
+fn json_requested(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--json")
+        || args.windows(2).any(|w| w[0] == "returning" && w[1] == "json")
+        || args.windows(3).any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json")
+}
+
 /// Remove `--home PATH` (or `--home=PATH`) from the command line, wherever it
 /// is, and return the home as an absolute path. Same as `SUMMONR_HOME=PATH`,
 /// which it overrides.
-fn take_home(args: &mut Vec<String>, cwd: &str) -> Result<Option<String>, String> {
+fn take_home(args: &mut Vec<String>, cwd: &str) -> Result<(Option<String>, Vec<usize>), RpcErr> {
+    let mut indices: Vec<_> = (0..args.len()).collect();
     let mut found = None;
     let mut i = 0;
     while i < args.len() {
-        let value = if args[i] == "--home" {
-            let v = args.get(i + 1).filter(|v| !v.starts_with("--")).cloned()
-                .ok_or("`--home` needs a directory: --home ./lab")?;
-            args.drain(i..i + 2);
-            v
+        let index = indices[i];
+        let missing = || RpcErr::syntax("`--home` needs a directory: --home ./lab").at_arg(Some(index));
+        let (value, consumed) = if args[i] == "--home" {
+            let v = args.get(i + 1).filter(|v| !v.starts_with("--")).ok_or_else(missing)?;
+            (v.clone(), 2)
         } else if let Some(v) = args[i].strip_prefix("--home=") {
-            let v = v.to_string();
-            args.remove(i);
-            v
+            (v.to_string(), 1)
         } else {
             i += 1;
             continue;
         };
         if value.is_empty() {
-            return Err("`--home` needs a directory: --home ./lab".into());
+            return Err(missing());
         }
         if found.replace(value).is_some() {
-            return Err("give `--home` once".into());
+            return Err(RpcErr::syntax("give `--home` once").at_arg(Some(index)));
         }
+        args.drain(i..i + consumed);
+        indices.drain(i..i + consumed);
     }
-    Ok(found.map(|h| {
+    let home = found.map(|h| {
         let p = std::path::Path::new(&h);
         if p.is_absolute() { h } else { std::path::Path::new(cwd).join(p).to_string_lossy().into_owned() }
-    }))
+    });
+    Ok((home, indices))
 }
 
 /// `reading k=PATH` / `--arg-file k=PATH`: the file's text becomes input
@@ -214,6 +227,17 @@ fn misplaced_config(paths: &Paths) -> Option<String> {
 
 /// The command being run, so an envelope can carry its run's verdict.
 static VERB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static ARG_INDICES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+fn original_arg_index(index: usize) -> Option<usize> {
+    ARG_INDICES.get()?.get(index).copied()
+}
+
+/// Syntax checks in command dispatch use the argv position after global flags
+/// have been stripped. Convert it to the index reported to the caller.
+pub(crate) fn syntax_at(index: usize, message: impl Into<String>) -> RpcErr {
+    RpcErr::syntax(message).at_arg(original_arg_index(index))
+}
 
 /// The run verdict an envelope carries at its top level: `ok` only says the
 /// request was answered, so a failed run is `ok: true`. Run, wait and record
@@ -251,9 +275,13 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
         }
         Err(e) => {
             if as_json {
+                let mut error = json!({"code": e.code, "message": e.message});
+                if let Some(index) = e.arg_index {
+                    error["arg_index"] = json!(index);
+                }
                 println!(
                     "{}",
-                    json!({"schema_version": 1, "ok": false, "outcome": null, "data": e.data, "error": {"code": e.code, "message": e.message}, "warnings": env_warnings()})
+                    json!({"schema_version": 1, "ok": false, "outcome": null, "data": e.data, "error": error, "warnings": env_warnings()})
                 );
             } else {
                 eprintln!("{} {}", paint(Ink::Rubric, "summonr:"), e.message);
@@ -288,7 +316,7 @@ pub(crate) fn target(op: &Op, what: &str) -> Result<String, RpcErr> {
     op.positionals
         .first()
         .cloned()
-        .ok_or_else(|| RpcErr::invalid(format!("this command needs {what}")))
+        .ok_or_else(|| syntax_at(0, format!("this command needs {what}")))
 }
 
 pub(crate) fn cwd() -> String {
@@ -423,72 +451,6 @@ use cli::work::{demo_command, job_command, pact_command, reliquary_command, rite
 
 fn run(op: Op, paths: &Paths, style: Style) -> i32 {
     let json_out = op.json;
-    if op.record.is_some() && op.verb != "invoke" {
-        return finish(
-            Err(RpcErr::invalid("recording is valid only with invoke")),
-            json_out,
-            |_| {},
-        );
-    }
-    if op.replay.is_some() && op.verb != "invoke" {
-        return finish(
-            Err(RpcErr::invalid("replaying is valid only with invoke")),
-            json_out,
-            |_| {},
-        );
-    }
-    if op.simulate && op.verb != "invoke" {
-        return finish(
-            Err(RpcErr::invalid("simulating is valid only with invoke")),
-            json_out,
-            |_| {},
-        );
-    }
-    if op.tsa_ca.is_some() && op.verb != "verify" {
-        return finish(Err(RpcErr::invalid("tsa-ca is valid only with verify")), json_out, |_| {});
-    }
-    if op.key.is_some()
-        && !matches!(
-            op.verb.as_str(),
-            "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary"
-        )
-    {
-        return finish(
-            Err(RpcErr::invalid("key is valid only with familiar add, peer add, operator add, audit verify-bundle, reliquary, verify, witness accept or pact admit")),
-            json_out,
-            |_| {},
-        );
-    }
-    if op.via.is_some() && op.verb != "mcp" {
-        return finish(
-            Err(RpcErr::invalid("via is valid only with mcp")),
-            json_out,
-            |_| {},
-        );
-    }
-    if op.url.is_some() && op.verb != "peer" {
-        return finish(
-            Err(RpcErr::invalid("url is valid only with peer add")),
-            json_out,
-            |_| {},
-        );
-    }
-    if op.live && !matches!(op.verb.as_str(), "assay" | "witness") {
-        return finish(
-            Err(RpcErr::invalid("live is valid only with assay or witness compare")),
-            json_out,
-            |_| {},
-        );
-    }
-    if op.replay.is_some() && op.record.is_some() {
-        return finish(
-            Err(RpcErr::invalid(
-                "replaying cannot be combined with recording",
-            )),
-            json_out,
-            |_| {},
-        );
-    }
     // `CMD --help` and `help CMD`: one command's contract.
     let help_for = if op.help {
         Some(op.verb.clone())
@@ -548,7 +510,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             return match op.positionals.first() {
                 Some(addr) if op.positionals.len() == 1 => listen::listen(paths, addr),
                 _ => finish(
-                    Err(RpcErr::invalid(
+                    Err(syntax_at(0,
                         "give one address to listen on, such as `listen 0.0.0.0:7744`",
                     )),
                     json_out,
@@ -558,7 +520,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         }
         "mcp" => {
             if let Err(e) = mcp::transport_clauses(op.positionals.first().map(String::as_str), op.name.as_deref(), op.via.as_deref()) {
-                return finish(Err(RpcErr::invalid(e)), json_out, |_| {});
+                return finish(Err(RpcErr::syntax(e)), json_out, |_| {});
             }
             return match op.positionals.first().map(String::as_str) {
                 None | Some("stdio") => {
@@ -583,7 +545,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         .unwrap_or("127.0.0.1:7733"),
                 ),
                 Some(other) => finish(
-                    Err(RpcErr::invalid(format!(
+                    Err(syntax_at(1, format!(
                         "unknown mcp transport `{other}`; use `mcp` for stdio or `mcp http ADDRESS:PORT`"
                     ))),
                     json_out,
@@ -670,7 +632,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                     .positionals
                     .get(1)
                     .cloned()
-                    .ok_or_else(|| RpcErr::invalid("name the ritual: grimoire read NAME"))
+                    .ok_or_else(|| syntax_at(1, "name the ritual: grimoire read NAME"))
                     .and_then(|name| {
                         client.call("ritual_read", json!({"name": name, "version": op.version}))
                     });
@@ -711,7 +673,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 })
             }
             Some(other) => finish(
-                Err(RpcErr::invalid(format!(
+                Err(syntax_at(1, format!(
                     "unknown grimoire operation `{other}`; try `grimoire` or `grimoire read NAME`"
                 ))),
                 json_out,
@@ -918,11 +880,11 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 let id = op
                     .positionals
                     .first()
-                    .ok_or_else(|| RpcErr::invalid("use: recast RUN STEP [through MODEL]"))?;
+                    .ok_or_else(|| syntax_at(op.positionals.len(), "use: recast RUN STEP [through MODEL]"))?;
                 let step = op
                     .positionals
                     .get(1)
-                    .ok_or_else(|| RpcErr::invalid("use: recast RUN STEP [through MODEL]"))?;
+                    .ok_or_else(|| syntax_at(op.positionals.len(), "use: recast RUN STEP [through MODEL]"))?;
                 let accepted = client.call(
                     "recast",
                     json!({"summon": id, "from_step": step, "model": op.model}),
@@ -1336,13 +1298,13 @@ mod home_flag_tests {
     #[test]
     fn home_is_taken_from_anywhere_and_made_absolute() {
         let mut a = v("--home lab run r --json");
-        assert_eq!(take_home(&mut a, "/w").unwrap().as_deref(), Some("/w/lab"));
+        assert_eq!(take_home(&mut a, "/w").unwrap().0.as_deref(), Some("/w/lab"));
         assert_eq!(a, v("run r --json"));
         let mut a = v("mcp --home=/abs/lab --name codex");
-        assert_eq!(take_home(&mut a, "/w").unwrap().as_deref(), Some("/abs/lab"));
+        assert_eq!(take_home(&mut a, "/w").unwrap().0.as_deref(), Some("/abs/lab"));
         assert_eq!(a, v("mcp --name codex"));
         let mut a = v("core status");
-        assert_eq!(take_home(&mut a, "/w").unwrap(), None);
+        assert_eq!(take_home(&mut a, "/w").unwrap().0, None);
         assert_eq!(a, v("core status"));
         for bad in ["run r --home", "--home --json run r", "--home= run r", "--home a --home b run r"] {
             assert!(take_home(&mut v(bad), "/w").is_err(), "{bad}");

@@ -383,7 +383,7 @@ fn signed_wait_longer_than_300s_refused() {
     let a = agent(&h, "alpha", &["total-receipt"]);
     let id = receipt(&h, &a, json!({}))["summon"].clone();
     let e = signed(&h, &a, "wait", json!({"summon": id, "timeout_ms": 300_001})).unwrap_err();
-    assert_eq!(e.code, "invalid_invocation", "{}", e.message);
+    assert_eq!(e.code, "invalid_input", "{}", e.message);
     assert!(signed(&h, &a, "wait", json!({"summon": id, "timeout_ms": 300_000})).is_ok());
 }
 

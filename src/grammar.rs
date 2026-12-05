@@ -800,6 +800,7 @@ fn is_clause_start(tok: &str) -> bool {
 struct Cur<'a> {
     a: &'a [String],
     i: usize,
+    clauses: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> Cur<'a> {
@@ -820,6 +821,10 @@ impl<'a> Cur<'a> {
             msg: msg.into(),
             hint: hint.into(),
         }
+    }
+
+    fn clause_index(&self, name: &str) -> usize {
+        self.clauses.get(name).copied().unwrap_or(self.i.saturating_sub(1))
     }
 }
 
@@ -912,7 +917,17 @@ fn number(s: &str, cur: &Cur, pos: usize) -> Result<u32, ParseError> {
 }
 
 pub fn parse(args: &[String]) -> Result<Op, ParseError> {
-    let mut cur = Cur { a: args, i: 0 };
+    parse_command(args, false)
+}
+
+/// The executable also enforces restrictions for clauses that the workbench
+/// handles differently.
+pub fn parse_cli(args: &[String]) -> Result<Op, ParseError> {
+    parse_command(args, true)
+}
+
+fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
+    let mut cur = Cur { a: args, i: 0, clauses: BTreeMap::new() };
     let mut op = Op::default();
     let first = match cur.next() {
         Some(f) => f,
@@ -952,6 +967,9 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
         cur.i = help_pos + 1;
         parse_clauses(&mut cur, &mut op, &mut returning_seen)?;
         check_response_timing(&cur, &op, returning_seen)?;
+        if executable {
+            check_command_clauses(&cur, &op)?;
+        }
         return Ok(op);
     }
     if verb == "rehearse" {
@@ -1003,9 +1021,12 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
 
     let last = args.len().saturating_sub(1);
     check_response_timing(&cur, &op, returning_seen)?;
+    if executable {
+        check_command_clauses(&cur, &op)?;
+    }
     if op.timeout.is_some() && !op.wait && op.verb != "await" {
         return Err(cur.err(
-            last,
+            cur.clause_index("within"),
             "a wait timeout needs a wait",
             "then return json within 5m",
         ));
@@ -1020,24 +1041,24 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
         }
     }
     if op.pact.is_some() && op.verb != "familiar" {
-        return Err(cur.err(last, "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
+        return Err(cur.err(cur.clause_index("pact"), "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
     }
     if op.attune.is_some() && (op.verb != "familiar" || !matches!(
         op.positionals.first().map(String::as_str), Some("allow" | "disallow" | "withdraw")
     )) {
-        return Err(cur.err(last, "`attuning` belongs to `familiar allow` or `familiar withdraw`", "familiar allow codex attuning loom"));
+        return Err(cur.err(cur.clause_index("attuning"), "`attuning` belongs to `familiar allow` or `familiar withdraw`", "familiar allow codex attuning loom"));
     }
     if op.reason.is_some() && !matches!(op.verb.as_str(), "pact" | "reliquary" | "rite") {
-        return Err(cur.err(last, "`because` gives a reason only to pact, reliquary, or rite commands", "pact reject order-parts 3 because late"));
+        return Err(cur.err(cur.clause_index("because"), "`because` gives a reason only to pact, reliquary, or rite commands", "pact reject order-parts 3 because late"));
     }
     if op.cancel_on_drop && !op.wait {
-        return Err(cur.err(last, "`tethered` (`--cancel-on-drop`) ties a summon to a client that waits for it; add `then return` (`--wait`)", "run bench --wait --cancel-on-drop"));
+        return Err(cur.err(cur.clause_index("tethered"), "`tethered` (`--cancel-on-drop`) ties a summon to a client that waits for it; add `then return` (`--wait`)", "run bench --wait --cancel-on-drop"));
     }
     if op.recursive && op.children.is_none() {
-        return Err(cur.err(last, "`recursive` lists the tree under `children RUN`", "history children s-1234 recursive"));
+        return Err(cur.err(cur.clause_index("recursive"), "`recursive` lists the tree under `children RUN`", "history children s-1234 recursive"));
     }
     if op.children.is_some() && op.verb != "graveyard" {
-        return Err(cur.err(last, "`children` lists a run's child summons only with history", "history children s-1234"));
+        return Err(cur.err(cur.clause_index("children"), "`children` lists a run's child summons only with history", "history children s-1234"));
     }
     if let Some(k) = op.arg_files.keys().find(|k| op.args.contains_key(*k)) {
         return Err(cur.err(
@@ -1054,7 +1075,7 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
     }
     if verb == "attune" {
         if op.positionals.is_empty() {
-            return Err(cur.err(last, "attune takes one <provider>/<model>", ""));
+            return Err(cur.err(usize::from(args.len() > 1), "attune takes one <provider>/<model>", ""));
         }
         if op != (Op {
             verb: op.verb.clone(),
@@ -1062,16 +1083,58 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
             json: op.json,
             ..Op::default()
         }) {
-            return Err(cur.err(last, "attune accepts only the JSON output clause", "probe PROVIDER/MODEL --json"));
+            let index = cur.clauses.iter()
+                .filter(|(name, _)| !matches!(**name, "json" | "returning"))
+                .map(|(_, index)| *index)
+                .min().unwrap_or(last);
+            return Err(cur.err(index, "attune accepts only the JSON output clause", "probe PROVIDER/MODEL --json"));
+        }
+    }
+    if op.positionals.is_empty() && !(verb == "banish" && op.all) {
+        if let Some(what) = required_target_kind(verb) {
+            return Err(cur.err(usize::from(args.len() > 1), format!("this command needs {what}"), ""));
         }
     }
     Ok(op)
 }
 
+fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
+    let verb = op.verb.as_str();
+    for (clause, allowed, message) in [
+        ("recording", verb == "invoke", "recording is valid only with invoke"),
+        ("replaying", verb == "invoke", "replaying is valid only with invoke"),
+        ("simulating", verb == "invoke", "simulating is valid only with invoke"),
+        ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
+        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary"),
+            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, or reliquary"),
+        ("via", verb == "mcp", "via is valid only with mcp"),
+        ("url", verb == "peer", "url is valid only with peer add"),
+        ("live", matches!(verb, "assay" | "witness"), "live is valid only with assay or witness compare"),
+    ] {
+        if let Some(&index) = cur.clauses.get(clause).filter(|_| !allowed) {
+            return Err(cur.err(index, message, ""));
+        }
+    }
+    if op.record.is_some() && op.replay.is_some() {
+        let index = cur.clause_index("recording").max(cur.clause_index("replaying"));
+        return Err(cur.err(index, "replaying cannot be combined with recording", ""));
+    }
+    if op.dry_run {
+        if let Some(&index) = ["recording", "replaying", "simulating"]
+            .iter().filter_map(|clause| cur.clauses.get(clause)).min()
+        {
+            return Err(cur.err(index, "recording, replaying and simulating cannot be combined with rehearse or --dry-run", ""));
+        }
+    }
+    Ok(())
+}
+
 fn check_response_timing(cur: &Cur, op: &Op, returning_seen: bool) -> Result<(), ParseError> {
     if returning_seen && op.wait {
         return Err(cur.err(
-            cur.a.len().saturating_sub(1),
+            ["returning", "then", "wait"].iter()
+                .filter_map(|clause| cur.clauses.get(clause))
+                .copied().max().unwrap_or_else(|| cur.a.len().saturating_sub(1)),
             "`returning` and `then return` cannot both appear",
             "then return json",
         ));
@@ -1168,6 +1231,7 @@ fn parse_clauses(
         } else {
             return Err(cur.err(pos, "expected a clause here", "summonr help"));
         };
+        cur.clauses.insert(clause, pos);
 
         match clause {
             "help" => {
@@ -1283,6 +1347,9 @@ fn parse_clauses(
                 }
                 *returning_seen = true;
                 if cur.peek() == Some("json") {
+                    if op.json {
+                        return Err(cur.err(cur.i, "JSON output is given more than once", ""));
+                    }
                     cur.next();
                     op.json = true;
                 }
@@ -1301,6 +1368,9 @@ fn parse_clauses(
                 }
                 op.wait = true;
                 if cur.peek() == Some("json") {
+                    if op.json {
+                        return Err(cur.err(cur.i, "JSON output is given more than once", ""));
+                    }
                     cur.next();
                     op.json = true;
                 }

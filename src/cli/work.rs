@@ -16,7 +16,7 @@ pub(crate) fn job_command(op: &Op, client: &mut Client) -> i32 {
             _ => &[],
         };
         if op.args.keys().any(|k| !allowed.contains(&k.as_str())) {
-            return Err(RpcErr::invalid("unknown option for this job operation"));
+            return Err(RpcErr::syntax("unknown option for this job operation"));
         }
         if op.model.is_some()
             || !op.settings.is_empty()
@@ -37,7 +37,7 @@ pub(crate) fn job_command(op: &Op, client: &mut Client) -> i32 {
             || !op.on.is_empty()
             || !op.into.is_empty()
         {
-            return Err(RpcErr::invalid(
+            return Err(RpcErr::syntax(
                 "job accepts positionals, --json, and its documented --arg options only",
             ));
         }
@@ -47,7 +47,7 @@ pub(crate) fn job_command(op: &Op, client: &mut Client) -> i32 {
             2
         };
         if op.positionals.len() != expected {
-            return Err(RpcErr::invalid(
+            return Err(RpcErr::syntax(
                 "use job create FILE | work NAME | status NAME | item NAME ITEM | retry NAME ITEM",
             ));
         }
@@ -103,7 +103,7 @@ pub(crate) fn job_command(op: &Op, client: &mut Client) -> i32 {
                     "job_retry"
                 }
             }
-            _ => return Err(RpcErr::invalid("unknown job operation")),
+            _ => return Err(crate::syntax_at(1, "unknown job operation")),
         };
         client.call(method, params)
     })();
@@ -145,13 +145,13 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
         (Some("export"), 3) => client.call("pact_export", json!({"pact": arg(1), "file": abs(&arg(2))})),
         (Some("admit"), 2) => match &op.key {
             Some(k) => client.call("pact_admit", json!({"name": arg(1), "key": k})),
-            None => Err(RpcErr::invalid("give the counterparty core's key: pact admit NAME key ed25519:…")),
+            None => Err(crate::syntax_at(1, "give the counterparty core's key: pact admit NAME key ed25519:…")),
         },
         (Some("unadmit"), 2) => client.call("pact_unadmit", json!({"name": arg(1)})),
         (Some("limit"), n) if n >= 3 => {
             let mut limits = serde_json::Map::new();
             let mut bad = None;
-            for kv in &p[2..] {
+            for (offset, kv) in p[2..].iter().enumerate() {
                 match kv.split_once('=') {
                     Some(("time", v)) => {
                         limits.insert("time".into(), json!(v));
@@ -160,19 +160,19 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
                         Ok(n) => {
                             limits.insert(k.into(), json!(n));
                         }
-                        Err(_) => bad = Some(format!("`{kv}`: limits are whole numbers, or a duration for time")),
+                        Err(_) => bad = Some(RpcErr::invalid(format!("`{kv}`: limits are whole numbers, or a duration for time"))),
                     },
-                    None => bad = Some(format!("`{kv}`: write limits as name=value, such as tool_calls=3")),
+                    None => bad = Some(crate::syntax_at(offset + 3, format!("`{kv}`: write limits as name=value, such as tool_calls=3"))),
                 }
             }
             match bad {
-                Some(b) => Err(RpcErr::invalid(b)),
+                Some(error) => Err(error),
                 None => client.call("pact_limit", json!({"pact": arg(1), "limits": limits})),
             }
         }
         (Some("end"), 2) => client.call("pact_end", json!({"pact": arg(1), "reason": op.reason})),
         (Some("poll"), 1) => client.call("pact_poll", json!({})),
-        _ => Err(RpcErr::invalid(usage)),
+        _ => Err(RpcErr::syntax(usage)),
     };
     let verb = p.first().cloned().unwrap_or_else(|| "list".into());
     finish(res, op.json, |d| match verb.as_str() {
@@ -270,7 +270,7 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
             "reliquary_import",
             json!({"file": abs(&arg(1)), "key": op.key, "peer": op.via, "replace": op.replace}),
         ),
-        _ => Err(RpcErr::invalid(usage)),
+        _ => Err(RpcErr::syntax(usage)),
     };
     let verb = p.first().cloned().unwrap_or_else(|| "list".into());
     finish(res, op.json, |d| match verb.as_str() {
@@ -378,7 +378,7 @@ pub(crate) fn rite_command(op: &Op, client: &mut Client) -> i32 {
             "rite_assert",
             json!({"rite": arg(1), "assumption": arg(2), "reason": op.reason}),
         ),
-        _ => Err(RpcErr::invalid(usage)),
+        _ => Err(RpcErr::syntax(usage)),
     };
     let verb = p.first().cloned().unwrap_or_else(|| "list".into());
     finish(res, op.json, |d| match verb.as_str() {

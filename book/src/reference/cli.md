@@ -210,6 +210,8 @@ With `--json`, every command prints one envelope:
 
 - **`ok`** is transport status: the request was understood and answered. On
   failure, `ok` is `false` and `error` carries a stable code and message.
+  CLI syntax errors can also carry the zero-based `error.arg_index`.
+  [Error codes](outcomes.md#structured-contract-errors)
 - **`outcome`** is the run's verdict. A run that ran and failed is
   `"ok": true, "outcome": "failed"` (exit 11), so check `outcome`, not `ok`,
   to know whether a run succeeded.

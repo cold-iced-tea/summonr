@@ -36,11 +36,11 @@ pub(crate) fn session_summon(op: &Op, client: &mut Client) -> i32 {
         Some("list") => client.call("session_list", json!({})),
         Some("close") => match op.positionals.get(1) {
             Some(id) => client.call("session_close", json!({"session": id})),
-            None => Err(RpcErr::invalid("`summon close` needs a session ID")),
+            None => Err(crate::syntax_at(1, "`summon close` needs a session ID")),
         },
         Some("show") => match op.positionals.get(1) {
             Some(id) => client.call("session_get", json!({"session": id})),
-            None => Err(RpcErr::invalid("`summon show` needs a session ID")),
+            None => Err(crate::syntax_at(1, "`summon show` needs a session ID")),
         },
         _ => parse_session_essence(op).and_then(|ess| {
             let name = op.name.clone().or_else(|| op.positionals.first().cloned());
@@ -118,7 +118,7 @@ pub(crate) fn session_bind(op: &Op, client: &mut Client) -> i32 {
         let name = op
             .name
             .clone()
-            .ok_or_else(|| RpcErr::invalid("name the binding: `bind SESSION as NAME file PATH`"))?;
+            .ok_or_else(|| crate::syntax_at(0, "name the binding: `bind SESSION as NAME file PATH`"))?;
         let (doc, text) = if let Some(path) = &op.file {
             let content = std::fs::read_to_string(path)
                 .map_err(|e| RpcErr::invalid(format!("cannot read {path}: {e}")))?;
@@ -128,7 +128,7 @@ pub(crate) fn session_bind(op: &Op, client: &mut Client) -> i32 {
         } else if let Some(t) = op.positionals.get(1) {
             (None, t.clone())
         } else {
-            return Err(RpcErr::invalid("provide `file PATH` or `to TEXT` to bind"));
+            return Err(crate::syntax_at(0, "provide `file PATH` or `to TEXT` to bind"));
         };
         client.call(
             "session_bind",
@@ -148,7 +148,7 @@ pub(crate) fn session_bind(op: &Op, client: &mut Client) -> i32 {
 pub(crate) fn session_imbue(op: &Op, client: &mut Client) -> i32 {
     let res = target(op, "a session ID").and_then(|id| {
         if let Some(extra) = op.positionals.get(1) {
-            return Err(RpcErr::invalid(format!(
+            return Err(crate::syntax_at(2, format!(
                 "unexpected argument `{extra}`; use `at k=v` (`--set`) for settings or `given requests=N` (`--arg`) for essence"
             )));
         }
@@ -173,7 +173,7 @@ pub(crate) fn session_bid(op: &Op, client: &mut Client) -> i32 {
             .task
             .clone()
             .or_else(|| op.positionals.get(1).cloned())
-            .ok_or_else(|| RpcErr::invalid("give a prompt: `bid SESSION to \"...\"` (`ask SESSION --task \"...\"`)"))?;
+            .ok_or_else(|| crate::syntax_at(0, "give a prompt: `bid SESSION to \"...\"` (`ask SESSION --task \"...\"`)"))?;
         let schema: Option<Value> = match &op.schema {
             Some(raw) => {
                 let text = if std::path::Path::new(raw).exists() {

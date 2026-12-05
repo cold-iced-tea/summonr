@@ -217,7 +217,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             })
         }
         Some(other) => finish(
-            Err(RpcErr::invalid(format!(
+            Err(crate::syntax_at(1, format!(
                 "unknown core operation `{other}`; use `core`, `core status`, `core stop`, or `core restart`"
             ))),
             op.json,

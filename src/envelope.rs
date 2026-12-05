@@ -220,7 +220,7 @@ pub fn open_reply(frame: &Value, core: &PublicKey, expected_nonce: &str) -> Resu
     }
     match (p.result, p.error) {
         (Some(v), None) => Ok(Ok(v)),
-        (None, Some(e)) => Ok(Err(RpcErr { code: e.code, message: e.message, exit: e.exit, data: e.data })),
+        (None, Some(e)) => Ok(Err(RpcErr { code: e.code, message: e.message, exit: e.exit, data: e.data, arg_index: None })),
         _ => Err("reply has neither a result nor an error".into()),
     }
 }

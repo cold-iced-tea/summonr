@@ -408,7 +408,7 @@ pub(crate) fn descriptor(verb: &str) -> Option<Value> {
             "ok": "transport status: the request was understood and answered. A run that failed still has ok: true",
             "outcome": "the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on",
             "data": "the reply, shaped as data_shape",
-            "error": "on ok: false, {code, message}",
+            "error": "on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index",
         },
     }))
 }

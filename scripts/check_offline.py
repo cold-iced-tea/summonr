@@ -99,11 +99,15 @@ def main():
                     'expected_hash': compiled['hash'], 'idempotency_key': 'job-1', 'limits': {'requests': 1}}
             answers = mcp([call(1, 'describe_ritual', {'name': 'classify'}),
                            call(2, 'run_ritual', args), call(3, 'run_ritual', args),
-                           call(4, 'run_ritual', {'name': 'classify', 'inputs': {'text': 'receipt', 'hold': False}})], env)
+                           call(4, 'run_ritual', {'name': 'classify', 'inputs': {'text': 'receipt', 'hold': False}}),
+                           call(5, 'run_ritual', {'name': 'classify', 'inputs': {'text': 42}})], env)
             first, repeated = (answers[i]['result']['structuredContent'] for i in (1, 2))
             assert first['result'] == {'intent': 'receipt'}, first
             assert first['run_id'] == repeated['run_id']
             assert answers[3]['result']['isError'] is True
+            wrong_type = answers[4]['result']
+            assert wrong_type['isError'] and wrong_type['structuredContent']['error'] == 'invalid_input', wrong_type
+            assert 'arg_index' not in wrong_type['structuredContent'], wrong_type
             assert answers[0]['result']['structuredContent']['output_schema'] == definition['output_schema']
         finally:
             subprocess.run([str(BINARY), 'core', 'stop', '--json'], env=env, capture_output=True, timeout=15)

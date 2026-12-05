@@ -37,7 +37,7 @@ const USAGE: &str = "proposal list | proposal show ID | proposal accept ID | pro
 pub(crate) fn action(op: &Op) -> Result<Action, RpcErr> {
     let bare = Op { verb: op.verb.clone(), positionals: op.positionals.clone(), json: op.json, ..Op::default() };
     if *op != bare {
-        return Err(RpcErr::invalid(format!(
+        return Err(RpcErr::syntax(format!(
             "proposal commands take only an ID and `returning json` (`--json`): {USAGE}"
         )));
     }
@@ -45,25 +45,25 @@ pub(crate) fn action(op: &Op) -> Result<Action, RpcErr> {
     let verb = words.next();
     let id = words.next();
     if let Some(extra) = words.next() {
-        return Err(RpcErr::invalid(format!(
+        return Err(crate::syntax_at(3, format!(
             "unexpected `{extra}`: proposal commands act on one ID at a time: {USAGE}"
         )));
     }
     let id_for = |what: &str| {
         id.map(String::from)
-            .ok_or_else(|| RpcErr::invalid(format!("`proposal {what}` needs a proposal ID: proposal {what} ID")))
+            .ok_or_else(|| crate::syntax_at(1, format!("`proposal {what}` needs a proposal ID: proposal {what} ID")))
     };
     match verb {
         None | Some("list") => match id {
             None => Ok(Action::List),
-            Some(x) => Err(RpcErr::invalid(format!(
+            Some(x) => Err(crate::syntax_at(2, format!(
                 "`proposal list` takes no ID; to read `{x}` use `proposal show {x}`"
             ))),
         },
         Some("show") => id_for("show").map(Action::Show),
         Some("accept") => id_for("accept").map(Action::Accept),
         Some("reject") => id_for("reject").map(Action::Reject),
-        Some(other) => Err(RpcErr::invalid(format!(
+        Some(other) => Err(crate::syntax_at(1, format!(
             "unknown proposal operation `{other}`: {USAGE}"
         ))),
     }

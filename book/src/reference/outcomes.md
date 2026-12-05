@@ -42,7 +42,7 @@ Batch counts gain a `simulated` entry. A simulated write is never verified; the 
 | --- | --- |
 | 0 | Success (including `returned` and `abstained`; drift within tolerance) |
 | 1 | Unexpected error |
-| 2 | Invalid: bad syntax, invalid ritual, bad input, a cassette or drill file that does not parse, `recording` over a file that is not a cassette |
+| 2 | Invalid syntax, input, or configuration |
 | 3 | Not found: no such ritual, summon, petition, reagent, or file (including a missing cassette or drill file) |
 | 4 | Not authorized: missing grants, an agent changing a `user_only` input, or an agent asking to record, replay or simulate |
 | 5 | Conflict: ritual exists with different content, summon already ended, drift policy refuses, no baseline |
@@ -56,5 +56,16 @@ Batch counts gain a `simulated` entry. A simulated write is never verified; the 
 | 15 | Verify: an epitaph, mark, export or reveal did not verify |
 
 ## Structured contract errors
+
+| Code | When it applies |
+| --- | --- |
+| `invalid_syntax` | The CLI rejected the command's structure, such as an unknown flag, duplicate clause, stray positional, or missing required argument. The JSON envelope includes a zero-based `error.arg_index` when the CLI can identify the token. |
+| `invalid_input` | A parsed command or RPC request supplied a value the runtime refused, such as an unreadable input file, an invalid ritual definition, or an input of the wrong type. MCP tool errors from the same validation paths use this code. |
+
+Both codes use exit 2. This developer-preview change removes
+`invalid_invocation` without a compatibility alias. Indexes start at the
+first argument after the executable and include global options such as
+`--home`. When a required target is missing, the index can point to the
+clause occupying its slot or to the command if no argument follows it.
 
 `storage_failed` blocks further dispatch after a persistence failure. `busy` means the configured active-run ceiling was reached; it applies to `invoke` and to each drill case. `state_conflict` covers stale contract hashes, changed arguments or run mode (`record`, `replay`, `simulate`) under an idempotency key, and already-claimed petitions. These are explicit failures; no automatic retry or model substitution occurs.

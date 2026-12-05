@@ -1,9 +1,9 @@
 # What agents still lack in Summonr: gap report
 
 Task E1 of `docs/superpowers/plans/2026-12-04-agents-as-customers.md`. Written 2026-12-04 by launch-review
-(Claude), from using Summonr as a familiar over MCP and from coordinating four agents in Herdr. Nothing here is
-built. Each row is a decision for the owner, with proposed wording for `book/src/not-built-yet.md` where it
-belongs there.
+(Claude), from using Summonr as a familiar over MCP and from coordinating four agents in Herdr. Status notes
+record changes made since the report. Each gap records an owner decision and includes proposed wording for
+`book/src/not-built-yet.md` where applicable.
 
 ## 1. Holds depend on the ritual, not the caller
 
@@ -65,10 +65,12 @@ The review window treats that as indeterminate and re-checks (Phase::Checking), 
 
 ## 7. One error code for bad syntax and bad input
 
+**Status:** Built in the developer preview. Both codes use exit 2. The old
+`invalid_invocation` code has no compatibility alias.
+
 **Evidence:** labeling 256 help-example cases (lab data `cases/help-examples.jsonl`), an unknown flag, a repeated
-`--json`, a stray positional and a missing ritual name all return `invalid_invocation`. So does
-`input form: ./form.txt: cannot read` for a well-formed command whose input file is absent. Only the English
-message tells them apart.
+`--json`, a stray positional and a missing ritual name all returned `invalid_invocation`. A well-formed command
+whose input file was absent returned the same code with an `input form: ./form.txt: cannot read` message.
 
 **Proposal:** split the code: `invalid_syntax` (the parser refused the argv; carries the argument index) vs
 `invalid_input` (the ritual refused a value), both still exit 2. An agent can then retry differently: fix its

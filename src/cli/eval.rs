@@ -120,7 +120,7 @@ pub(crate) fn experiment_weigh(op: &Op, client: &mut Client) -> i32 {
 pub(crate) fn drill(op: &Op, client: &mut Client) -> i32 {
     let res = target(op, "a ritual name").and_then(|name| {
         let against = op.against.clone().ok_or_else(|| {
-            RpcErr::invalid(
+            crate::syntax_at(0,
                 "name the drill file: `drill RITUAL against FILE` (`cases RITUAL --against FILE`)",
             )
         })?;
@@ -189,7 +189,7 @@ pub(crate) fn assay(op: &Op, client: &mut Client) -> i32 {
         let p = &op.positionals;
         if p.len() != 3 {
             return finish(
-                Err(RpcErr::invalid("use: assay compare A B (where A and B are series IDs or JSON files)")),
+                Err(crate::syntax_at(1, "use: assay compare A B (where A and B are series IDs or JSON files)")),
                 op.json,
                 |_| {},
             );

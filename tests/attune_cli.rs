@@ -206,9 +206,9 @@ fn attune_cli_records_schema_drift_and_accounting() {
         .any(|event| event["kind"] == "attune.report" && event["data"] == *data));
     let requests = server.join().unwrap();
     assert_eq!(requests[0]["max_tokens"], 128);
-    for pair in requests[1..7].chunks_exact(2) {
-        assert!(pair[0].get("response_format").is_some());
-        assert!(pair[1].get("response_format").is_none());
+    for [decoder, prompt] in requests[1..7].as_chunks::<2>().0 {
+        assert!(decoder.get("response_format").is_some());
+        assert!(prompt.get("response_format").is_none());
     }
 }
 

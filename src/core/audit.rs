@@ -1185,7 +1185,7 @@ mod tests {
         let err = core
             .audit_prune(json!({"days": 106_751_991_168_u64}))
             .unwrap_err();
-        assert_eq!(err.code, "invalid_invocation");
+        assert_eq!(err.code, "invalid_input");
         assert!(err.message.contains("days overflow"), "{err:?}");
 
         // 2. Read-only auditor must NOT be able to overwrite arbitrary host files via audit_export.

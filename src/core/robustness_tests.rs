@@ -856,7 +856,7 @@ fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
     let err = c
         .dispatch("recast", json!({"summon": id1, "from_step": "missing"}))
         .unwrap_err();
-    assert_eq!(err.code, "invalid_invocation", "{err:?}");
+    assert_eq!(err.code, "invalid_input", "{err:?}");
 
     drop(c);
 }
@@ -1505,7 +1505,7 @@ fn session_bid_charges_tokens_even_when_schema_check_fails() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err.code, "invalid_invocation");
+    assert_eq!(err.code, "invalid_input");
     let state = c.dispatch("session_get", json!({"session": sid})).unwrap();
     assert!(
         state["used_tokens"].as_u64().unwrap_or(0) > 0,
@@ -1554,7 +1554,7 @@ fn preview_refuses_schema_step_on_schema_none() {
     let params = json!({"target": "attune-schema-parent", "model": "attune-refuse/m"});
     for command in ["rehearse", "invoke"] {
         let err = h.call(command, params.clone()).unwrap_err();
-        assert_eq!((err.code.as_str(), err.exit), ("invalid_invocation", 2));
+        assert_eq!((err.code.as_str(), err.exit), ("invalid_input", 2));
         for expected in ["call-child", "structured", "provider `attune-refuse`", "schema: none"] {
             assert!(err.message.contains(expected), "{}", err.message);
         }
@@ -1618,7 +1618,7 @@ fn run_admission_checks_settings_on_resolved_model_sites() {
             json!({"target": "settings-parent", "model": "settings-test/model"}),
         )
         .unwrap_err();
-    assert_eq!((err.code.as_str(), err.exit), ("invalid_invocation", 2));
+    assert_eq!((err.code.as_str(), err.exit), ("invalid_input", 2));
     for part in ["call-child", "expand/answer", "num_ctx", "openai"] {
         assert!(err.message.contains(part), "{}", err.message);
     }
@@ -1646,7 +1646,7 @@ fn run_admission_checks_settings_on_resolved_model_sites() {
         "target": "settings-pinned-parent", "model": "settings-test/model",
         "settings": {"num_predict": "0"},
     })).unwrap_err();
-    assert_eq!((err.code.as_str(), err.exit), ("invalid_invocation", 2));
+    assert_eq!((err.code.as_str(), err.exit), ("invalid_input", 2));
     assert!(err.message.contains("fixed") && err.message.contains("ollama/model"), "{}", err.message);
 
     let summons: i64 = h.core.db.lock().unwrap()
@@ -2145,7 +2145,7 @@ return: {direct: "${steps.direct.output.text}", child: "${steps.child.output.tex
         let err = c
             .dispatch("grant", json!({"ritual": "scan", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"under": bad}}))
             .unwrap_err();
-        assert_eq!(err.code, "invalid_invocation", "{bad}: {err:?}");
+        assert_eq!(err.code, "invalid_input", "{bad}: {err:?}");
     }
     c.dispatch("grant", json!({"ritual": "scan", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"under": base_s}}))
         .unwrap();
@@ -2169,7 +2169,7 @@ return: {direct: "${steps.direct.output.text}", child: "${steps.child.output.tex
     std::fs::create_dir_all(&sibling).unwrap();
     for target in [secret.to_str().unwrap().to_string(), sibling.clone(), format!("{base_s}/alpha/../../secret"), "relative".to_string()] {
         let err = run(&target, "x.txt").unwrap_err();
-        assert!(matches!(err.code.as_str(), "not_authorized" | "invalid_invocation"), "{target}: {err:?}");
+        assert!(matches!(err.code.as_str(), "not_authorized" | "invalid_input"), "{target}: {err:?}");
     }
     // A symlink that leads out is refused when the run reaches it: as the root
     // itself, or as a file inside an allowed project.
