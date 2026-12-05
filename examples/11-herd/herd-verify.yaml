@@ -1,0 +1,170 @@
+language_version: 1
+ritual: herd-verify
+description: >-
+  Deterministic Herd verification step: inspect uncommitted changes in a
+  configured repository and run one owner-defined read-only check command,
+  returning a signed pass/fail receipt without invoking a model or writing.
+inputs:
+  repo: string
+  check: string
+reagents:
+  git: {select: [status]}
+  cmd: {select: [list, read]}
+  data:
+    select:
+      - assert
+      - coalesce
+      - compare
+      - count
+      - filter
+      - get
+      - join
+      - parse_json
+      - slice
+      - split
+      - starts_with
+requires:
+  - {reagent: git, action: status, on: {repo: "${inputs.repo}"}}
+  - {reagent: cmd, action: list}
+  - {reagent: cmd, action: read, on: {command: "${inputs.check}"}}
+essence: {requests: 0, tool_calls: 64, items: 1024, time: 5m}
+steps:
+  - id: status
+    operation: git.status
+    arguments: {repo: "${inputs.repo}"}
+  - id: commands
+    operation: cmd.list
+    arguments: {}
+  - id: matching
+    operation: data.filter
+    arguments:
+      values: "${steps.commands.output}"
+      predicate: 'item.command == params.check and item.effect == "read"'
+      params: {check: "${inputs.check}"}
+  - id: match_count
+    operation: data.count
+    arguments: {value: "${steps.matching.output}"}
+  - id: is_known
+    operation: data.compare
+    arguments: {left: "${steps.match_count.output}", right: 1, operator: ge}
+  - id: require_known
+    operation: data.assert
+    arguments:
+      condition: "${steps.is_known.output}"
+      message: "unknown or non-read command in config.yaml commands:"
+  # Run the verified read command inside a one-element `each` with
+  # `on_failure: continue` so a nonzero exit from a command without
+  # `allow_nonzero: true` returns `passed: false` instead of failing the run.
+  - id: run_check
+    each: target in steps.matching.output
+    on_failure: continue
+    keep: [recorded]
+    steps:
+      - id: exec
+        operation: cmd.read
+        arguments: {command: "${inputs.check}"}
+      - id: recorded
+        operation: data.get
+        arguments:
+          value:
+            passed: "${steps.exec.output.passed}"
+            exit: "${steps.exec.output.code}"
+            tail: "${steps.exec.output.tail}"
+          path: ""
+  - id: entry
+    operation: data.get
+    arguments: {value: "${steps.run_check.output}", path: /0}
+  - id: entry_status
+    operation: data.get
+    arguments: {value: "${steps.entry.output}", path: /status}
+  - if: steps.entry_status.output == "returned"
+    then:
+      - id: ok_rec
+        operation: data.get
+        arguments: {value: "${steps.entry.output}", path: /outputs/recorded}
+      - id: ok_passed
+        operation: data.get
+        arguments: {value: "${steps.ok_rec.output}", path: /passed}
+      - id: ok_exit
+        operation: data.get
+        arguments: {value: "${steps.ok_rec.output}", path: /exit}
+      - id: ok_tail
+        operation: data.get
+        arguments: {value: "${steps.ok_rec.output}", path: /tail}
+    else:
+      - id: err_msg
+        operation: data.get
+        arguments: {value: "${steps.entry.output}", path: /error}
+      - id: is_nonzero
+        operation: data.starts_with
+        arguments:
+          text: "${steps.err_msg.output}"
+          prefix: "cmd ${inputs.check} (exit "
+      - id: require_nonzero
+        operation: data.assert
+        arguments:
+          condition: "${steps.is_nonzero.output}"
+          message: "${steps.err_msg.output}"
+      - id: after_parts
+        operation: data.split
+        arguments:
+          text: "${steps.err_msg.output}"
+          separator: "cmd ${inputs.check} (exit "
+      - id: after_len
+        operation: data.count
+        arguments: {value: "${steps.after_parts.output}"}
+      - id: after_rest
+        operation: data.slice
+        arguments:
+          values: "${steps.after_parts.output}"
+          start: 1
+          end: "${steps.after_len.output}"
+      - id: after_prefix
+        operation: data.join
+        arguments:
+          values: "${steps.after_rest.output}"
+          separator: "cmd ${inputs.check} (exit "
+      - id: split_parts
+        operation: data.split
+        arguments:
+          text: "${steps.after_prefix.output}"
+          separator: "): "
+      - id: exit_str
+        operation: data.get
+        arguments: {value: "${steps.split_parts.output}", path: /0}
+      - id: fail_exit
+        operation: data.parse_json
+        arguments: {text: "${steps.exit_str.output}", schema: integer}
+      - id: split_len
+        operation: data.count
+        arguments: {value: "${steps.split_parts.output}"}
+      - id: tail_parts
+        operation: data.slice
+        arguments:
+          values: "${steps.split_parts.output}"
+          start: 1
+          end: "${steps.split_len.output}"
+      - id: fail_tail
+        operation: data.join
+        arguments:
+          values: "${steps.tail_parts.output}"
+          separator: "): "
+  - id: passed
+    operation: data.coalesce
+    arguments: {values: ["${steps.ok_passed.output}", false]}
+  - id: exit_code
+    operation: data.coalesce
+    arguments: {values: ["${steps.ok_exit.output}", "${steps.fail_exit.output}", 1]}
+  - id: tail
+    operation: data.coalesce
+    arguments: {values: ["${steps.ok_tail.output}", "${steps.fail_tail.output}", ""]}
+output_schema:
+  passed: boolean
+  exit: integer
+  tail: string
+  changed: [string]
+return:
+  passed: "${steps.passed.output}"
+  exit: "${steps.exit_code.output}"
+  tail: "${steps.tail.output}"
+  changed: "${steps.status.output.changed}"

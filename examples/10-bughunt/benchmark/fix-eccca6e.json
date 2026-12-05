@@ -1,0 +1,41 @@
+{
+ "target": "b5ac02d",
+ "source": "fix commits eccca6e",
+ "total": 5,
+ "by_file": {
+  "src/ritual/types.rs": [
+   {
+    "id": "eccca6e:src/ritual/types.rs:1",
+    "text": "}\n}\npub(super) fn operation_output_type(\nop: &str,\nargs: Option<&BTreeMap<String, Value>>,"
+   }
+  ],
+  "src/ritual/validate.rs": [
+   {
+    "id": "eccca6e:src/ritual/validate.rs:2",
+    "text": "use super::*;\nuse super::template::{scan_template, single_template_ref, TemplatePart};\nuse super::inputs::coerce;\nuse super::types::{closed_obj, image_handle_type, nullable, operation_output_type};\ntype ToolMetaLookup<'a> = &'a dyn Fn(&str, &str) -> Option<crate::reagent::ToolMeta>;"
+   },
+   {
+    "id": "eccca6e:src/ritual/validate.rs:3",
+    "text": "}\n},\nValue::Array(a) => {\nlet mut elem: Option<Ty> = None;\nfor x in a {\nlet xt = self.value_type(x, at);\nelem = Some(match elem {\nNone => xt,\nSome(prev) if prev == xt => prev,\nSome(_) => Ty::Any,\n});\n}\nTy::List(Box::new(elem.unwrap_or(Ty::Any)))\n}\nValue::Object(m) => {\nlet mut fields = BTreeMap::new();"
+   },
+   {
+    "id": "eccca6e:src/ritual/validate.rs:4",
+    "text": "));\n}\nlet mut arg_types = BTreeMap::new();\nlet schema_opt = crate::reagent::input_schema(op);\nif let Some(args) = &s.arguments {\nfor (key, v) in args {\nif key == \"arguments\" && matches!(op, \"data.map\" | \"data.fold\") {\ncontinue;\n}\nlet actual = self.check_values(v, &format!(\"step {at}\"));\nif let Some(sub) = schema_opt\n.as_ref()\n.and_then(|sc| sc[\"properties\"].get(key))"
+   },
+   {
+    "id": "eccca6e:src/ritual/validate.rs:5",
+    "text": "determinism: determinism.into(),\nnotes,\n});\noperation_output_type(op, s.arguments.as_ref(), &arg_types)\n}\nfn check_images(&mut self, images: &Images, at: &str) {"
+   }
+  ]
+ },
+ "fix_commit": "eccca6e",
+ "dirs": [
+  "src/ritual"
+ ],
+ "category": "logic-state",
+ "tags": [
+  "type-inference",
+  "coalesce"
+ ],
+ "summary": "The type checker treated coalesce as nullable even when a literal fallback guaranteed a value."
+}

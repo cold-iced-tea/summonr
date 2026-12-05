@@ -1,0 +1,23 @@
+{
+ "target": "9d5911c",
+ "source": "fix commits 78792f3",
+ "total": 1,
+ "by_file": {
+  "src/core/rites.rs": [
+   {
+    "id": "78792f3:src/core/rites.rs:1",
+    "text": "self.record_rite_event(&id, \"stage_started\", json!({\"stage\": sid, \"ritual\": st_decl.ritual}));\n// Run the pinned stage ritual through the normal summon executor.\nlet started = self.invoke(json!({\n\"target\": st_decl.ritual,\n\"version\": st_decl.version,\n\"expected_hash\": st_decl.hash,\n\"args\": rendered_args,\n\"cwd\": \"/\",\n}))?;\nlet summon_id = started[\"summon\"].as_str().unwrap_or(\"\").to_string();\nlet ended = self.wait(json!({\"summon\": summon_id, \"timeout_ms\": 300_000}))?;\nlet outcome = ended[\"outcome\"].as_str().unwrap_or(\"failed\");"
+   }
+  ]
+ },
+ "fix_commit": "78792f3",
+ "dirs": [
+  "src/core"
+ ],
+ "category": "logic-state",
+ "tags": [
+  "rites",
+  "stage-status"
+ ],
+ "summary": "A rejected stage invocation left its rite marked running."
+}

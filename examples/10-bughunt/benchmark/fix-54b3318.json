@@ -1,0 +1,23 @@
+{
+ "target": "6789516",
+ "source": "fix commits 54b3318",
+ "total": 1,
+ "by_file": {
+  "src/exec.rs": [
+   {
+    "id": "54b3318:src/exec.rs:1",
+    "text": "}\n/// The items of a top-level `each` already recorded: one checkpoint row per\n/// item (`each:ID#00000003`), or the whole list under `each:ID` as older cores\n/// wrote it. Rows stop at the first gap or unreadable item.\nfn checkpointed_items(map: &BTreeMap<String, Value>, id: &str) -> Vec<BatchItem> {\nif let Some(list) = map.get(&format!(\"each:{id}\")) {\nreturn serde_json::from_value(list.clone()).unwrap_or_default();\n}\nlet prefix = format!(\"each:{id}#\");\nlet mut items = Vec::new();\nfor (path, v) in map.range(prefix.clone()..) {\nlet Some(n) = path.strip_prefix(&prefix) else { break };\nif n.parse::<usize>().ok() != Some(items.len()) {"
+   }
+  ]
+ },
+ "fix_commit": "54b3318",
+ "dirs": [
+  "src"
+ ],
+ "category": "logic-state",
+ "tags": [
+  "revive",
+  "checkpoint-compatibility"
+ ],
+ "summary": "Reviving a loop with legacy list checkpoints discarded newer per-item checkpoints."
+}

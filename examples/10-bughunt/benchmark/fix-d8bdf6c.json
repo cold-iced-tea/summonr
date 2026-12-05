@@ -1,0 +1,37 @@
+{
+ "target": "592c0ef",
+ "source": "fix commits d8bdf6c",
+ "total": 3,
+ "by_file": {
+  "src/cli/core.rs": [
+   {
+    "id": "d8bdf6c:src/cli/core.rs:1",
+    "text": ".map_err(RpcErr::invalid)?;\nlet cfg = Config::load(paths).map_err(RpcErr::invalid)?;\nlet effects = ritual::validate_with_cfg(&def, &resolve, &cfg, cfg.max_depth())\n.map_err(|errors| RpcErr::invalid(\"definition does not satisfy its contract\").with(json!({\"diagnostics\": errors.into_iter().map(|message|json!({\"code\":\"invalid_definition\",\"file\":file,\"message\":message})).collect::<Vec<_>>()})))?;\nOk(\njson!({\"valid\":true,\"language_version\":def.language_version,\"hash\":ritual::content_hash(&def),\"effects\":effects,\"definition\":def}),\n)"
+   }
+  ],
+  "src/core.rs": [
+   {
+    "id": "d8bdf6c:src/core.rs:2",
+    "text": "self.cfg.max_depth(),\n)\n.map_err(|errors| {\nRpcErr::invalid(\"definition does not satisfy its contract\").with(json!({\n\"diagnostics\": errors.into_iter().map(|message| json!({\n\"code\": \"invalid_definition\",\n\"message\": message,"
+   }
+  ],
+  "src/ritual/mod.rs": [
+   {
+    "id": "d8bdf6c:src/ritual/mod.rs:3",
+    "text": "pub use validate::{\nmodel_sites, validate, validate_with_cfg, validate_with_return_types_cfg,\n};"
+   }
+  ]
+ },
+ "fix_commit": "d8bdf6c",
+ "dirs": [
+  "src",
+  "src/cli",
+  "src/ritual"
+ ],
+ "category": "input-validation",
+ "tags": [
+  "ritual-contract",
+  "cli-diagnostics"
+ ],
+ "summary": "Contract errors hid the first validation problem from callers that read only error.message."
+}

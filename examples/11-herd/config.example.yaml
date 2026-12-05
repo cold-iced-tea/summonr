@@ -1,0 +1,21 @@
+# Example $SUMMONR_HOME/config/config.yaml for `herd-verify`.
+# Replace `/absolute/path/to/repo` with the real absolute checkout path.
+repos:
+  my-repo:
+    path: /absolute/path/to/repo
+    trunk: main
+
+commands:
+  pytest-unit:
+    program: pytest
+    args: ["-q"]
+    cwd: /absolute/path/to/repo
+    effect: read
+    allow_nonzero: true
+
+  cargo-test:
+    program: cargo
+    args: ["test", "--offline", "-q"]
+    cwd: /absolute/path/to/repo
+    effect: read
+    allow_nonzero: true

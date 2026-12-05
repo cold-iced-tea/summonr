@@ -1,0 +1,23 @@
+{
+ "target": "5fecf50",
+ "source": "fix commits ee3c47f",
+ "total": 1,
+ "by_file": {
+  "src/core/assays.rs": [
+   {
+    "id": "ee3c47f:src/core/assays.rs:1",
+    "text": "\"the touchstone could not answer {touchstone_errors} case(s); their correctness is unknown\"\n));\n\"inconclusive\"\n} else if base[\"fingerprint\"].get(\"sites\").is_none() {\nreasons.push(\n\"the baseline predates fingerprints that cover every model site; re-record it\""
+   }
+  ]
+ },
+ "fix_commit": "ee3c47f",
+ "dirs": [
+  "src/core"
+ ],
+ "category": "logic-state",
+ "tags": [
+  "assay",
+  "verdict"
+ ],
+ "summary": "Backend failures during assay cases could be counted as accuracy drift."
+}
