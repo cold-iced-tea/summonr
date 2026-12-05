@@ -87,11 +87,13 @@ fn core_lock_held(paths: &Paths) -> bool {
 /// config errors report `invalid_config` (exit 2) immediately, and waiting
 /// under one 5 s deadline when another core is already starting.
 pub(crate) fn connect_core(paths: &Paths) -> Result<Client, RpcErr> {
-    if let Some(client) = Client::try_connect(paths) {
-        return Ok(client);
-    }
-    load_config(paths)?;
-    connect_cold(paths)
+    let client = if let Some(client) = Client::try_connect(paths) {
+        client
+    } else {
+        load_config(paths)?;
+        connect_cold(paths)?
+    };
+    client.with_signer_from_env(paths)
 }
 
 fn connect_cold(paths: &Paths) -> Result<Client, RpcErr> {

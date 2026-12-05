@@ -55,9 +55,45 @@ impl RpcErr {
 pub struct Client {
     stream: UnixStream,
     next: u64,
+    signer: Option<(crate::keys::Keypair, crate::keys::PublicKey)>,
 }
 
 impl Client {
+    /// Attach the summoner signer named by `SUMMONR_SIGNER`, pinned to
+    /// `config/core.pub`, so every `call()` is sent in a signed envelope.
+    pub fn with_signer_from_env(mut self, paths: &Paths) -> Result<Client, RpcErr> {
+        let Some(key_path) = std::env::var("SUMMONR_SIGNER")
+            .ok()
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(self);
+        };
+        let key = crate::keys::load(std::path::Path::new(&key_path)).map_err(|e| {
+            RpcErr::new(
+                "not_authenticated",
+                4,
+                format!("cannot load SUMMONR_SIGNER `{key_path}`: {e}"),
+            )
+        })?;
+        let pub_path = paths.config.join("core.pub");
+        let pub_text = std::fs::read_to_string(&pub_path).map_err(|e| {
+            RpcErr::new(
+                "not_authenticated",
+                4,
+                format!("cannot read {}: {e}", pub_path.display()),
+            )
+        })?;
+        let core_pub = crate::keys::PublicKey::parse(&pub_text).map_err(|e| {
+            RpcErr::new(
+                "not_authenticated",
+                4,
+                format!("invalid {}: {e}", pub_path.display()),
+            )
+        })?;
+        self.signer = Some((key, core_pub));
+        Ok(self)
+    }
+
     /// Observe without restarting a daemon the user deliberately stopped.
     pub fn connect_existing(paths: &Paths) -> Result<Client, RpcErr> {
         let stream = UnixStream::connect(paths.socket()).map_err(|e| {
@@ -85,7 +121,12 @@ impl Client {
                     format!("core is not running or cannot be reached: {e}"),
                 )
             })?;
-        Ok(Client { stream, next: 1 })
+        Client {
+            stream,
+            next: 1,
+            signer: None,
+        }
+        .with_signer_from_env(paths)
     }
 
     /// Connect to the core, starting it if no socket answers.
@@ -97,7 +138,7 @@ impl Client {
         let addr = self.stream.peer_addr().map_err(|e| unreachable(e.to_string()))?;
         let path = addr.as_pathname().ok_or_else(|| unreachable("the core socket has no path".into()))?;
         let stream = UnixStream::connect(path).map_err(|e| unreachable(e.to_string()))?;
-        let mut held = Client { stream, next: 1 };
+        let mut held = Client { stream, next: 1, signer: None };
         let id = summon.to_string();
         std::thread::spawn(move || {
             let _ = held.call("wait", serde_json::json!({"summon": id, "cancel_on_drop": true}));
@@ -109,14 +150,19 @@ impl Client {
     pub fn try_connect(paths: &Paths) -> Option<Client> {
         UnixStream::connect(paths.socket())
             .ok()
-            .map(|stream| Client { stream, next: 1 })
+            .map(|stream| Client {
+                stream,
+                next: 1,
+                signer: None,
+            })
     }
 
     pub fn connect(paths: &Paths) -> Result<Client, RpcErr> {
-        if let Some(client) = Self::try_connect(paths) {
-            return Ok(client);
-        }
-        Self::spawn_and_connect(paths, Instant::now() + Duration::from_secs(5))
+        let client = match Self::try_connect(paths) {
+            Some(c) => c,
+            None => Self::spawn_and_connect(paths, Instant::now() + Duration::from_secs(5))?,
+        };
+        client.with_signer_from_env(paths)
     }
 
     /// Spawn `summonr core` and wait for its socket until `deadline`.
@@ -189,6 +235,27 @@ impl Client {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcErr> {
+        if let Some((ref key, core_pub)) = self.signer {
+            let nonce = crate::envelope::new_nonce();
+            let frame = crate::envelope::seal_request(
+                key,
+                &core_pub.id(),
+                method,
+                &params,
+                crate::util::now_ms(),
+                &nonce,
+            );
+            let reply = self.send_frame(json!({"signed": frame["signed"]}))?;
+            let sealed = json!({"signed": reply.get("signed").cloned().unwrap_or(Value::Null)});
+            return match crate::envelope::open_reply(&sealed, &core_pub, &nonce) {
+                Ok(outcome) => outcome,
+                Err(why) => Err(RpcErr::new(
+                    "not_authenticated",
+                    4,
+                    format!("reply not authenticated: {why}"),
+                )),
+            };
+        }
         let id = self.next;
         self.next += 1;
         let lost = |e: std::io::Error| {

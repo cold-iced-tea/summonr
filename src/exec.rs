@@ -158,14 +158,19 @@ pub(crate) fn model_turn_cost(
 pub(crate) fn check_model_authority(
     core: &Core,
     actor: Option<&crate::core::rbac::ActorContext>,
+    ritual: Option<&str>,
     model: &str,
     context: Value,
 ) -> Result<(), Fail> {
     backend::split_model(model).map_err(Fail::Failed)?;
-    if let Err((op, reason)) = core.authorize_model(actor, model) {
+    if let Err((op, reason)) = core.authorize_model(actor, ritual, model) {
         let actor = actor.map_or("anonymous", |a| a.actor_id.as_str());
+        let action = match core.org_mode() {
+            Ok(crate::core::org::OrgMode::Off | crate::core::org::OrgMode::Initialized) => "rbac.reagent_denied",
+            _ => "org.denied",
+        };
         core.record_audit_as(
-            actor, "rbac.reagent_denied", &op, "denied",
+            actor, action, &op, "denied",
             json!({"model": model, "context": context, "reason": reason}),
         );
         return Err(Fail::Denied(format!(
@@ -331,27 +336,40 @@ impl Run {
     /// permit the requested reagent operation before any side effects, probes,
     /// petitions, or fences occur. Denials are recorded to the tamper-evident
     /// `audit_log` and emitted as `rbac.denied` events.
-    fn guard_reagent_rbac(&self, sid: &str, op: &str, effect: &str) -> Result<(), Fail> {
+    fn guard_reagent_rbac(&self, sid: &str, op: &str, effect: &str) -> Result<Vec<Grant>, Fail> {
         use crate::core::rbac::{PermissionAction, RbacDecision};
         let action = match effect {
             "pure" | "read" => PermissionAction::Read,
             // An exec can change external state through the program it starts.
             _ => PermissionAction::Write,
         };
-        match self
-            .core
-            .authorize_reagent(self.actor.as_ref(), op, action)
-        {
-            RbacDecision::Allow { .. } => Ok(()),
+        match self.core.authorize_reagent_in_ritual(
+            self.actor.as_ref(),
+            &self.def.ritual,
+            op,
+            effect,
+            &self.grants,
+            action,
+        ) {
+            RbacDecision::Allow { .. } => self.core.org_limit_grants(
+                self.actor.as_ref().map_or("anonymous", |a| a.actor_id.as_str()),
+                &self.def.ritual, &self.grants,
+            ).map_err(Fail::Denied),
             RbacDecision::Deny { reason } => {
                 let actor = self
                     .actor
                     .as_ref()
                     .map(|a| a.actor_id.as_str())
                     .unwrap_or("anonymous");
+                let audit_action = match self.core.org_mode() {
+                    Ok(crate::core::org::OrgMode::Active) | Err(_) => "org.denied",
+                    Ok(
+                        crate::core::org::OrgMode::Off | crate::core::org::OrgMode::Initialized,
+                    ) => "rbac.reagent_denied",
+                };
                 self.core.record_audit_as(
                     actor,
-                    "rbac.reagent_denied",
+                    audit_action,
                     op,
                     "denied",
                     json!({
@@ -934,7 +952,7 @@ impl Run {
             self.mark_impure();
         }
         reagent::check_job_effect(self.job_claim.is_some(), effect)?;
-        self.guard_reagent_rbac(sid, op, effect)?;
+        let grants = self.guard_reagent_rbac(sid, op, effect)?;
         if !matches!(effect, "read" | "pure") && scope.frames.iter().any(|f| f.abstained) {
             return Err(Fail::Denied(
                 "an abstained result cannot authorize a write in this scope".into(),
@@ -990,7 +1008,7 @@ impl Run {
                 op,
                 &args,
                 &Authority {
-                    grants: &self.grants,
+                    grants: &grants,
                     deadline,
                     on_item: None,
                     selected: &self.selected,
@@ -1041,7 +1059,7 @@ impl Run {
                 check.as_ref(),
                 &selection,
                 &Value::Object(because),
-                &self.grants,
+                &grants,
                 digest.as_deref(),
                 unbound,
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
@@ -1077,7 +1095,7 @@ impl Run {
             Ok(())
         };
         let auth = Authority {
-            grants: &self.grants,
+            grants: &grants,
             deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
             on_item: Some(&on_item),
             selected: &self.selected,
@@ -1326,14 +1344,6 @@ impl Run {
                 )));
             }
         }
-        let auth = Authority {
-            grants: &self.grants,
-            deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
-            on_item: None,
-            selected: &self.selected,
-            expected_digest: None,
-            config: Some(&self.core.cfg),
-        };
         let mut parts = Vec::with_capacity(handles.len());
         for h in &handles {
             // `issue_key` succeeded, so these are strings.
@@ -1349,7 +1359,15 @@ impl Run {
                     "step {sid}: image `{path}` is {recorded} bytes, over the {max_bytes}-byte limit for model steps"
                 )));
             }
-            self.guard_reagent_rbac(sid, "sight.read_image", "read")?;
+            let grants = self.guard_reagent_rbac(sid, "sight.read_image", "read")?;
+            let auth = Authority {
+                grants: &grants,
+                deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
+                on_item: None,
+                selected: &self.selected,
+                expected_digest: None,
+                config: Some(&self.core.cfg),
+            };
             reagent::authorize(
                 self.core.cfg.mail_root.as_deref(),
                 "sight.read_image",
@@ -1410,7 +1428,7 @@ impl Run {
         };
 
         check_model_authority(
-            &self.core, self.actor.as_ref(), &model,
+            &self.core, self.actor.as_ref(), Some(&self.def.ritual), &model,
             json!({"summon": self.id, "ritual": self.root_ritual, "step": sid}),
         ).inspect_err(|err| {
             if matches!(err, Fail::Denied(_)) {

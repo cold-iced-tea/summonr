@@ -362,7 +362,7 @@ impl Core {
         } else {
             None
         };
-        exec::check_model_authority(self, actor.as_ref(), &model, json!({"session":s.id}))
+        exec::check_model_authority(self, actor.as_ref(), None, &model, json!({"session":s.id}))
             .map_err(|e| match e {
                 reagent::Fail::Denied(message) => RpcErr::new("not_authorized", 4, message),
                 other => RpcErr::new("failed", 11, other.message()),
@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn bid_waiting_for_one_backend_does_not_block_another_session() {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        use std::io::Write;
+        use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::mpsc;
         let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let h = Home::new(&format!("ollama_url: http://{}\n", backend.local_addr().unwrap()));
@@ -721,6 +721,23 @@ mod tests {
         let (release, wait) = mpsc::channel();
         let serve = std::thread::spawn(move || {
             let (mut socket, _) = backend.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut content_len = None;
+            loop {
+                let mut line = String::new();
+                assert!(request.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_len = Some(value.trim().parse().unwrap());
+                    }
+                }
+            }
+            let mut body = vec![0; content_len.expect("the client sends a JSON body")];
+            request.read_exact(&mut body).unwrap();
             accepted.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             let response = r#"{"message":{"content":"receipt"},"done":true}"#;

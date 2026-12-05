@@ -13,6 +13,7 @@ pub(crate) enum OperatorRole {
     Reviewer,
     Auditor,
     Admin,
+    Summoner,
 }
 
 impl OperatorRole {
@@ -25,6 +26,7 @@ impl OperatorRole {
             "reviewer" => Ok(Self::Reviewer),
             "auditor" => Ok(Self::Auditor),
             "admin" => Ok(Self::Admin),
+            "summoner" => Ok(Self::Summoner),
             other => Err(RpcErr::invalid(format!(
                 "unknown operator role `{other}`; use admin, policy_author, agent_runner, security_admin, reviewer, auditor, or author"
             ))),
@@ -40,12 +42,12 @@ impl OperatorRole {
             Self::Reviewer => "reviewer",
             Self::Auditor => "auditor",
             Self::Admin => "admin",
+            Self::Summoner => "summoner",
         }
     }
 
-    /// Explicit role-to-RPC allowlist. Any method not listed for a role is refused.
-    pub(crate) fn allows(self, method: &str) -> bool {
-        let read_only = matches!(
+    pub(crate) fn is_read_only(method: &str) -> bool {
+        matches!(
             method,
             "ping"
                 | "identity"
@@ -62,6 +64,7 @@ impl OperatorRole {
                 | "familiar_list"
                 | "peer_list"
                 | "operator_list"
+                | "org_tree"
                 | "rbac_list"
                 | "pact_list"
                 | "pact_show"
@@ -86,7 +89,12 @@ impl OperatorRole {
                 | "job_item"
                 | "session_list"
                 | "session_get"
-        );
+        )
+    }
+
+    /// Explicit role-to-RPC allowlist. Any method not listed for a role is refused.
+    pub(crate) fn allows(self, method: &str) -> bool {
+        let read_only = Self::is_read_only(method);
         match self {
             Self::Admin => true,
             Self::Auditor => read_only,
@@ -222,6 +230,7 @@ impl OperatorRole {
                             | "rite_assert"
                     )
             }
+            Self::Summoner => false,
         }
     }
 }
@@ -270,6 +279,17 @@ impl Core {
     }
 
     pub(super) fn operator_new(&self, p: Value) -> Result<Value, RpcErr> {
+        match self.org_mode() {
+            Ok(super::org::OrgMode::Off) => {}
+            Ok(super::org::OrgMode::Initialized | super::org::OrgMode::Active) => {
+                return Err(RpcErr::invalid(
+                    "operator new is disabled in org mode; summoners generate keys on their own device and are admitted via a charter",
+                ));
+            }
+            Err(e) => {
+                return Err(RpcErr::new("storage_failed", 11, e));
+            }
+        }
         let NewOp { name, role } = parse(p)?;
         super::familiars::valid_name(&name)?;
         let role = OperatorRole::parse(&role)?;
@@ -405,7 +425,8 @@ impl Core {
         Some((name, role, pk))
     }
 
-    /// Dispatch a signed RPC from an authenticated operator under their role's allowlist.
+    /// Dispatch a signed RPC from an authenticated operator under their role's allowlist
+    /// (or under their effective org charter scope when org mode is active).
     pub(super) fn dispatch_operator(
         self: &Arc<Self>,
         name: &str,
@@ -414,7 +435,67 @@ impl Core {
         mut params: Value,
     ) -> Result<Value, RpcErr> {
         let actor = format!("operator:{name}({})", role.as_str());
-        if !role.allows(method) {
+        let org_active = match self.org_mode() {
+            Ok(super::org::OrgMode::Active) => true,
+            Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => false,
+            Err(e) => {
+                let reason = format!("org state unavailable: {e}");
+                self.record_audit_as(&actor, "org.denied", method, "denied", json!({"reason": reason}));
+                return Err(RpcErr::new("not_authorized", 4, reason));
+            }
+        };
+        if org_active {
+            let principal = format!("operator:{name}");
+            let mut denied: Option<String> = None;
+            if let Err(e) = self.org_chain_live(&principal) {
+                denied = Some(e);
+            } else if !OperatorRole::is_read_only(method) {
+                if let Err(e) = self.org_allows(&principal, super::org::OrgPerm::Rpc(method)) {
+                    denied = Some(e);
+                }
+            }
+            if denied.is_none()
+                && matches!(method, "invoke" | "simulate" | "rite_start" | "job_work")
+            {
+                let ritual_name: Option<String> = match method {
+                    "invoke" | "simulate" => params["target"]
+                        .as_str()
+                        .or_else(|| params["ritual"].as_str())
+                        .map(str::to_string),
+                    "rite_start" => params["ritual"]
+                        .as_str()
+                        .or_else(|| params["name"].as_str())
+                        .map(str::to_string),
+                    "job_work" => params["ritual"].as_str().map(str::to_string).or_else(|| {
+                        let job = params["job"].as_str()?;
+                        let db = self.db.lock().unwrap();
+                        jobs::spec(&db, job).ok().and_then(|s| {
+                            s["ritual"]
+                                .as_str()
+                                .or_else(|| s["target"].as_str())
+                                .map(str::to_string)
+                        })
+                    }),
+                    _ => None,
+                };
+                if let Some(ritual) = ritual_name {
+                    if let Err(e) = self.org_allows(&principal, super::org::OrgPerm::Ritual(&ritual))
+                    {
+                        denied = Some(e);
+                    }
+                }
+            }
+            if let Some(reason) = denied {
+                self.record_audit_as(
+                    &actor,
+                    "org.denied",
+                    method,
+                    "denied",
+                    json!({"reason": reason}),
+                );
+                return Err(RpcErr::new("not_authorized", 4, reason));
+            }
+        } else if !role.allows(method) {
             self.record_audit_as(
                 &actor,
                 "rbac.denied",
