@@ -1588,18 +1588,18 @@ impl Run {
             attempt.push_str(warning);
         }
         let problems: Vec<_> = seed_warning.into_iter().collect();
-        self.emit(
-            "model.attempt",
-            attempt,
-            json!({"step":sid,"model":model,"payload":payload,"usage":"unknown until response",
-                "mana_enforcement": enforcement, "attunement": attunement, "problems": problems}),
-        );
-        self.check_live()?;
         let site = if self.fence_prefix.is_empty() {
             sid.to_string()
         } else {
             format!("{}{sid}", self.fence_prefix)
         };
+        self.emit(
+            "model.attempt",
+            attempt,
+            json!({"step":sid,"site":site,"model":model,"payload":payload,"schema":m.schema,"usage":"unknown until response",
+                "mana_enforcement": enforcement, "attunement": attunement, "problems": problems}),
+        );
+        self.check_live()?;
         let resp = self
             .io
             .chat(&base_url, &model, &site, req)
@@ -1607,7 +1607,7 @@ impl Run {
                 self.emit(
                     "model.error",
                     format!("{sid}: {e}"),
-                    json!({"step": sid, "model": model}),
+                    json!({"step": sid, "site": site, "model": model}),
                 );
                 self.check_live().err().unwrap_or_else(|| chat_failure(sid, &e))
             })?;
@@ -1640,8 +1640,9 @@ impl Run {
             "model",
             format!("{sid} through {model}: {} tokens in, {} out, {:.1}s", resp.prompt_tokens, resp.output_tokens, resp.total_ms as f64 / 1000.0),
             json!({
-                "step": sid, "model": model, "context": "fresh", "manifest": manifest,
-                "payload": resp.payload, "response": resp.content,
+                "step": sid, "site": site, "model": model, "context": "fresh", "manifest": manifest,
+                "payload": resp.payload, "schema": m.schema, "response": resp.content,
+                "model_fingerprint": resp.fingerprint,
                 "done_reason": resp.done_reason,
                 "usage": {
                     "prompt_tokens": resp.prompt_tokens,
@@ -4123,6 +4124,7 @@ return:
                     eval_ms: 0,
                     total_ms: 0,
                     payload: json!({"model": model, "step": step}),
+                    fingerprint: None,
                     constrained: false,
                     schema_carried: "none",
                     token_confidence: "exact",

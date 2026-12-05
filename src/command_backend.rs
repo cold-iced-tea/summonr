@@ -240,6 +240,7 @@ pub(crate) fn chat(name: &str, label: &str, p: &ProviderConfig, cfg: Option<&Con
         eval_ms: total_ms,
         total_ms,
         payload,
+        fingerprint: None,
         constrained: false,
         schema_carried: "none",
         token_confidence: "estimated",

@@ -37,6 +37,14 @@ const RUN_EXITS: &[(i32, &str)] = &[
 
 const SPECS: &[Spec] = &[
     Spec {
+        verb: "exhume",
+        usage: "dataset export FILE [--ritual NAME] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--outcome STATE] [--fingerprints-only] [--replace] [--json] | exhume FILE [ritual NAME] [since YYYY-MM-DD] [until YYYY-MM-DD] [outcome STATE] [fingerprints-only] [replacement]",
+        flags: &["--ritual", "--since", "--until", "--outcome", "--fingerprints-only", "--replace", "--json"],
+        examples: &["summonr dataset export ./runs.jsonl --ritual classify --outcome returned", "summonr exhume ./runs.jsonl fingerprints-only"],
+        data: &[("file", "the output file"), ("lines", "the number of exported model steps")],
+        exits: &[(4, "owner or admin required"), (5, "output already exists")],
+    },
+    Spec {
         verb: "demo",
         usage: "demo [--repo PATH] [--since DATE] [--yes] [--json] [--model M] | demo --boundaries [--yes] [--json] [--model M]",
         flags: &["--repo", "--since", "--boundaries", "--yes", "--json", "--model"],

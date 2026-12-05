@@ -31,6 +31,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `revive` | `resume` | Resume an exhausted, cancelled, or interrupted summon from its last checkpoint |
 | `recast RUN STEP` | | Re-run a summon from `STEP`, reusing earlier step outputs |
 | `graveyard` | `history` | List ended summons; `children RUN` (`--children RUN`) lists one run's child summons, ended or not; add `recursive` (`--recursive`) for the whole tree of descendants, indented, with outcome, requests and tokens |
+| `exhume FILE` | `dataset export FILE` | Export ended runs’ model steps to [local JSONL](../schools/necromancy/dataset.md) |
 | `elegy` | `record` | Read one summon's complete record |
 | `ledger` | `logs` | Read one summon's events |
 | `epitaph prove RUN` | | Generate a Merkle inclusion proof for `RUN` |
@@ -77,6 +78,11 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `into k=v` | `--into k=v` | Destination scope of a permission |
 | `version N` | `--version N` | Pin the preceding target or reagent |
 | `replacement` | `--replace` | Explicitly replace the named target |
+| `ritual NAME` | `--ritual NAME` | Export runs of this ritual |
+| `since DATE` | `--since DATE` | Include runs ended on or after this UTC date in a dataset export |
+| `until DATE` | `--until DATE` | Include runs ended on or before this UTC date in a dataset export |
+| `outcome STATE` | `--outcome STATE` | Export runs with this outcome |
+| `fingerprints-only` | `--fingerprints-only` | Replace recorded requests and responses with SHA-256 digests |
 | `against SET` | `--against SET` | Assay set to run |
 | `baseline` | `--baseline` | Record the account as the baseline |
 | `tethered` | `--cancel-on-drop` | With `run --wait`: if this client goes away before the summon ends (killed, interrupted, or stopped by `--timeout`), the core cancels the summon instead of leaving it running, as `stop` would (see [Reliability](../concepts/reliability.md)) |
