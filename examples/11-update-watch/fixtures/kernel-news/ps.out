@@ -1,0 +1,2 @@
+systemd /usr/lib/systemd/systemd --user
+llama-server /opt/llama/llama-b12335/bin/llama-server --model /models/gemma.gguf

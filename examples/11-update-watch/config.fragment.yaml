@@ -1,0 +1,73 @@
+# Replace /home/OWNER with the owner's absolute home directory before merging.
+# UW_LLAMA_ROOT names the absolute directory containing llama-b* installs.
+commands:
+  uw-pending-repo:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-pending-repo
+    cwd: /
+    effect: read
+    args: [--snapshot]
+    env: []
+  uw-pending-aur:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-pending-aur
+    cwd: /
+    effect: read
+    args: [--snapshot]
+    env: [HOME]
+  uw-last-upgrade:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-last-upgrade
+    cwd: /
+    effect: read
+    args: [--brief]
+    env: []
+  uw-reboot-pending:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-reboot-pending
+    cwd: /
+    effect: read
+    env: []
+  uw-gpu-busy:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-gpu-busy
+    cwd: /
+    effect: read
+    env: []
+  uw-tool-versions:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-tool-versions
+    cwd: /
+    effect: read
+    env: [UW_LLAMA_ROOT]
+  uw-news:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-news
+    cwd: /
+    effect: read
+    # Use an empty string for last_upgrade when there is no recorded upgrade.
+    args: ['${last_upgrade}', --match-installed]
+    stdin: rss
+    params:
+      last_upgrade: {max_length: 40}
+      rss: {max_length: 65536}
+    env: []
+  pending-digest:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-pending-digest
+    cwd: /
+    effect: read
+    args: ['${repo_snapshot}', '${aur_snapshot}']
+    params:
+      repo_snapshot: {max_length: 64}
+      aur_snapshot: {max_length: 64}
+    env: [HOME]
+  notify:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-notify
+    cwd: /
+    effect: write
+    args: ['${headline}']
+    params:
+      headline: {max_length: 1024}
+    env: [DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR]
+  run-update:
+    program: /home/OWNER/.local/share/update-watch/bin/uw-open-terminal
+    cwd: /
+    effect: write
+    digest_command: pending-digest
+    params:
+      repo_snapshot: {max_length: 64}
+      aur_snapshot: {max_length: 64}
+    env: [XDG_RUNTIME_DIR, WAYLAND_DISPLAY]

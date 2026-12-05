@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import pending_repo, run
+
+raise SystemExit(run(pending_repo))

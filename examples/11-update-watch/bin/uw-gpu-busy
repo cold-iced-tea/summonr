@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import gpu_busy, run
+
+raise SystemExit(run(gpu_busy))

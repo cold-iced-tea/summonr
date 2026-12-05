@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import last_upgrade, run
+
+raise SystemExit(run(last_upgrade))

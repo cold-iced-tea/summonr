@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for updates every Sunday
+
+[Timer]
+OnCalendar=Sun 10:00
+Persistent=true
+Unit=summonr-update-watch.service
+
+[Install]
+WantedBy=timers.target

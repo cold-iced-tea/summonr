@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import reboot_pending, run
+
+raise SystemExit(run(reboot_pending))

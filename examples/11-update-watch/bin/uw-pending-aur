@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import pending_aur, run
+
+raise SystemExit(run(pending_aur))

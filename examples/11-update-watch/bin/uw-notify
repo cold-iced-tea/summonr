@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import notify, run
+
+raise SystemExit(run(notify))
