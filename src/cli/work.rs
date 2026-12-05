@@ -455,7 +455,7 @@ pub(crate) fn rite_command(op: &Op, client: &mut Client) -> i32 {
 }
 
 
-fn demo_model(chosen: Option<&str>, cfg: &util::Config) -> Result<String, RpcErr> {
+pub(super) fn demo_model(chosen: Option<&str>, cfg: &util::Config) -> Result<String, RpcErr> {
     const SETUP: &str = "Start Ollama and run ollama pull qwen3:4b, or configure an OpenAI-compatible or Anthropic provider and pass --model PROVIDER/MODEL.";
     let unavailable = |why: &str| RpcErr::new("backend_unavailable", 8, format!("{why} {SETUP}"));
     let check = |model: &str| {
@@ -484,6 +484,9 @@ fn demo_model(chosen: Option<&str>, cfg: &util::Config) -> Result<String, RpcErr
 }
 
 pub(crate) fn demo_command(op: &Op, configured_paths: &Paths) -> i32 {
+    if !op.boundaries {
+        return super::release_demo::command(op, configured_paths);
+    }
     use crate::link::{LinkFactory, SignedLink};
     use std::io::{self, Write};
     use std::os::unix::fs::DirBuilderExt;

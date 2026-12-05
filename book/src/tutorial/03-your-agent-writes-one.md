@@ -129,7 +129,3 @@ Accepting a proposal inscribes `count-lines` with **zero grants** and does not a
 Verify that `herald` sees only `morning-brief` over MCP, its `count-lines` proposal stayed `pending` until *you* accepted it, and `count-lines` was inscribed with zero grants.
 
 Next, add a schema-checked model judgment with `abstain_if` in [Chapter 4: Asking a model](04-asking-a-model.md).
-
----
-
-*Replaces `examples/06-agents.md`.*

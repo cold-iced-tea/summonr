@@ -9,6 +9,7 @@ Scoped Git operations over repositories declared under `repos:` in `config.yaml`
 | `git.repos` | read | The configured repository names. |
 | `git.info` | read | A repository's trunk branch and remote name. |
 | `git.status` | read | Branch and uncommitted changes of the main checkout or a listed worktree. |
+| `git.log` | read | Recent commits from HEAD as `[{id, author, subject, kind, files}]`: up to 30 from the last seven days by default (`since` takes a Git date expression; at most 100). |
 | `git.ahead_behind` | read | Commits only in `from` (`ahead`) and only in `to` (`behind`). |
 | `git.merged` | read | Whether a branch is fully contained in the trunk. |
 | `git.head` | read | The commit a local ref points at. |
@@ -39,7 +40,3 @@ summonr allow land-branch --from git --select status,ahead_behind,merge_ff,push 
 
 - **Bound (`git.push`, `git.merge_ff`):** bound to the reviewed branch/source commit SHA (and trunk state for `merge_ff`) at hold time and re-checked at permit time. *(Note: if the trunk was rewound to an earlier ancestor while approval was pending, `merge_ff` can still fast-forward through additional ancestor commits; see [What is not built yet](../not-built-yet.md).)*
 - **Unbound (`git.commit`, `git.delete_branch`, `git.remove_worktree`, `git.worktree_add`):** no target-digest binding adapter; holding these writes requires explicit `unbound: true` on the step.
-
----
-
-*Replaces the `git` section of `reference/git.md`.*

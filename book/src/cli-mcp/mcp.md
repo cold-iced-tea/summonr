@@ -42,7 +42,3 @@ In addition to one dynamic `ritual_<name>` shortcut tool per allowed ritual, Sum
 ## What MCP tools can never do
 
 MCP exposes **no** tools to issue or confirm grants (`allow`), approve or deny held writes (`petition permit/deny`), accept proposals (`proposal accept`), manage operators/familiars, or record assay baselines. Those actions belong strictly to the human owner.
-
----
-
-*Replaces the MCP reference sections of `guides/agents.md`.*

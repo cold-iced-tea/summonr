@@ -61,6 +61,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `contract` | `pact` | Agent-to-agent contracts: offer PEER FILE, fetch PEER, list, show P, agree/decline P, call P given k=v, accept/reject P CALL, status P CALL, history P, export P FILE, admit NAME key K, limit P k=v, end P |
 | `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all |
 | `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |
+| `dataset export FILE` | `exhume FILE` | Export ended runs' model steps as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |
 | `sample` | `glean` | Sample real runs of a ritual as unlabeled assay cases |
 | — | `mcp` | Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR` |
 | — | `core` | Run the core; `daemon` observes it; `core stop` ends it; `core restart` reloads it |
@@ -97,7 +98,3 @@ Every command with `--json` returns one JSON object on stdout:
 ## Exit codes
 
 See [Outcomes and exit codes](../language/outcomes.md) for the complete exit code table (`0`, `1`, `2`, `3`, `4`, `5`, `7`, `8`, `10`, `11`, `12`, `13`, `14`, `15`).
-
----
-
-*Replaces `reference/cli.md`.*

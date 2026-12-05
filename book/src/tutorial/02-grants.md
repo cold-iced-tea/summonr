@@ -195,7 +195,3 @@ $ summonr run read-note --arg path=../secret.txt --wait
 Verify that the ungranted run exited `4`, the granted run triaged `coffee.txt` (`abstained`) and `disk.txt` (`urgent`), and editing the ritual paused grants until you confirmed the new hash.
 
 Next, hand your agent a task to write and propose a ritual of its own in [Chapter 3: Have your agent write one](03-your-agent-writes-one.md).
-
----
-
-*Replaces the grants walkthrough in `getting-started/first-ritual.md`.*

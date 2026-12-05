@@ -628,6 +628,7 @@ impl crate::io::Io for CannedChat {
             eval_ms: 0,
             total_ms: 0,
             payload: json!({"canned": true}),
+            fingerprint: None,
             constrained: false,
             schema_carried: "none",
             token_confidence: "exact",

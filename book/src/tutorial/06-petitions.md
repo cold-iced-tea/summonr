@@ -115,7 +115,3 @@ The run finished (`returned`), with the write **held**—`brief.md` has not been
 ## Checkpoint
 
 Verify that `/tmp/briefs/brief.md` did not exist until *you* ran `summonr petition permit`, and save the run ID (`s-…`) for [Chapter 7: Receipts and records](07-receipts.md).
-
----
-
-*Replaces the petitions walkthrough in `getting-started/first-ritual.md`.*

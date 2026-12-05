@@ -9,7 +9,3 @@ Summonr gives you concrete, code-enforced boundaries and verifiable local eviden
 - **Per-run mana, not an agent's whole conversation.** **Mana** caps the rituals Summonr runs, per run. It does not meter an external agent's own chat loop with its LLM provider, and a recurring cross-run **mana pool** is [not built yet](../../not-built-yet.md).
 - **Cooperative cancellation and exclusive acceptance, not exactly-once inference.** `summonr stop` cancels the local run and kills local command process groups, but cannot guarantee a remote HTTP inference server stops computing immediately. Shared jobs guarantee exclusive result acceptance, not exactly-once model calls across crashes or expired leases.
 - **Opt-in holds and opt-in TLS.** Granted writes without `hold: true` execute immediately. `summonr listen` and `summonr mcp http` send signed payloads over plain HTTP unless `tls: {cert, key}` is configured in `config.yaml`.
-
----
-
-*Replaces `governance/index.md` and `governance/deterministic-boundaries.md`.*

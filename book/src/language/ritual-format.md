@@ -93,7 +93,3 @@ Normalized at parse time before hashing and validation:
 - **References:** `$inputs.count` → `"${inputs.count}"`; `steps.<id>` and `steps.<id>.<field>` (except `output`, `status`, `kind`, `counts`) expand to `steps.<id>.output` / `steps.<id>.output.<field>`.
 - **Assertions and failures:** `- assert: <expr>` (optional `message:`) and `- fail: <message>` desugar to `data.assert` steps.
 - **Compact schemas:** see [Schemas](schemas.md).
-
----
-
-*Replaces `reference/ritual-format.md` and `concepts/rituals.md`.*

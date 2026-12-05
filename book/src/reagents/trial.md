@@ -30,7 +30,3 @@ summonr allow land-branch --from trial --select run --on repo=summonr
 Not applicable (`trial.run` has effect `exec`, not `write`).
 
 Next: [MCP reagents](mcp.md) · See [Alchemy, the craft of testing and refining](../schools/alchemy/index.md).
-
----
-
-*Replaces the `trial` section of `reference/git.md`.*

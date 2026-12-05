@@ -46,3 +46,7 @@ sudo -u summonr-agent ls "${SUMMONR_HOME:-$HOME/.local/state/summonr}"
 
 **What your agent cannot do in Option B:**
 - It cannot touch your `$SUMMONR_HOME`, `core.sock`, or key files. **You** run `inscribe`, `allow`, `--confirm`, `petition permit`, `familiar allow`, `proposal accept`, and `assay --baseline` from your own OS user's terminal.
+
+## Summonr warns you
+
+On Linux, the CLI checks its process ancestry when you run an owner command (`allow`, `petition permit`, `proposal accept`, `familiar allow`, `dataset export` and the other owner-only commands). If it finds a known agent (`claude`, `codex`, `gemini`, `antigravity`, `cursor-agent`, `aider`, `opencode`, `goose`), it prints one warning and still runs the command: it is a reminder, not a wall. Set `SUMMONR_NO_AGENT_WARNING=1` to silence it.

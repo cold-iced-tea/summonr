@@ -49,7 +49,3 @@ summonr operator revoke alice
 ```
 
 Operator names are never reused after revocation. *(In organization mode, signed [org charters](org-charters.md) replace RBAC role bindings.)*
-
----
-
-*Replaces `governance/access-control.md`.*

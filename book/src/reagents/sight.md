@@ -22,7 +22,3 @@ summonr allow describe-image --from sight --select read_image --on root=/home/me
 None (`sight` has only read operations).
 
 Next: [`trial`](trial.md) · See [Configuration and providers](../runtime/config.md).
-
----
-
-*Replaces `reference/sight.md`.*

@@ -109,6 +109,7 @@
 
 - [Overview](schools/necromancy/index.md)
 - [Cassettes (record and replay)](schools/necromancy/cassettes.md)
+- [Exporting a dataset (`exhume`)](schools/necromancy/dataset.md)
 
 # Alchemy, the craft of testing and refining
 

@@ -68,7 +68,3 @@ summonr run interview-summarizer --wait
 Each retained bid becomes a model step with its prompt and optional schema; the session supplies the model, settings, mana, and soul; the first step receives the bound snapshots. Once inscribed, each invocation runs with a fresh mana budget and isolated step contexts.
 
 Next: [Pacts](pacts.md) · Back to [Conjuration, the art of calling helpers](index.md).
-
----
-
-*Replaces `guides/live-sessions.md`.*

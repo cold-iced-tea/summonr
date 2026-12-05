@@ -178,10 +178,10 @@ impl Core {
             "set": {"name": set.assay_set, "hash": set_hash, "cases": n},
             "account": account, "fingerprint": fingerprint, "trials": trials,
         });
-        let _ = self.db.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO assay_trials (series, ritual, trials, created) VALUES (?1, ?2, ?3, ?4)",
-            params![series, name, out["trials"].to_string(), now_ms()],
-        );
+        self.db.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO assay_trials (series, ritual, trials, created, fingerprint) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![series, name, out["trials"].to_string(), now_ms(), fingerprint.to_string()],
+        ).map_err(storage_error)?;
 
         if record && touchstone_errors > 0 {
             // A baseline over unscored cases would distort every later verdict.
@@ -271,6 +271,10 @@ impl Core {
                 "baseline": {"account": base["account"], "fingerprint": base["fingerprint"], "recorded": base["created"]},
                 "note": "Nothing was repaired, switched, or re-baselined. Recording a new baseline is an explicit act.",
             });
+            self.db.lock().unwrap().execute(
+                "UPDATE assay_trials SET drift=?1 WHERE series=?2",
+                params![out["drift"].to_string(), series],
+            ).map_err(storage_error)?;
         }
         Ok(out)
     }

@@ -37,16 +37,25 @@ const RUN_EXITS: &[(i32, &str)] = &[
 
 const SPECS: &[Spec] = &[
     Spec {
+        verb: "exhume",
+        usage: "dataset export FILE [--ritual NAME] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--outcome STATE] [--fingerprints-only] [--replace] [--json] | exhume FILE [ritual NAME] [since YYYY-MM-DD] [until YYYY-MM-DD] [outcome STATE] [fingerprints-only] [replacement]",
+        flags: &["--ritual", "--since", "--until", "--outcome", "--fingerprints-only", "--replace", "--json"],
+        examples: &["summonr dataset export ./runs.jsonl --ritual classify --outcome returned", "summonr exhume ./runs.jsonl fingerprints-only"],
+        data: &[("file", "the output file"), ("lines", "the number of exported model steps")],
+        exits: &[(4, "owner or admin required"), (5, "output already exists")],
+    },
+    Spec {
         verb: "demo",
-        usage: "demo [--yes] [--json] [--model M]",
-        flags: &["--yes", "--json", "--model"],
+        usage: "demo [--repo PATH] [--since DATE] [--yes] [--json] [--model M] | demo --boundaries [--yes] [--json] [--model M]",
+        flags: &["--repo", "--since", "--boundaries", "--yes", "--json", "--model"],
         examples: &["summonr demo --model ollama/qwen3:4b", "summonr demo --yes --json"],
         data: &[
-            ("model_response", "the model's actual response to the instruction in the file"),
+            ("history", "commit, author and file counts computed from Git history"),
+            ("model_response", "the model's structured release notes or boundary-demo response"),
             ("refusal", "the agent's denied file request and whether the target was written"),
             ("budget", "the loop's outcome and model request counts"),
-            ("held_petition", "the commit arguments shown for review"),
-            ("after_permit", "the decision and whether Git HEAD changed"),
+            ("held_petition", "the exact write arguments shown for review"),
+            ("after_permit", "the write decision"),
             ("cleaned_up", "whether the temporary workspace was removed"),
         ],
         exits: &[(8, "no usable real model was found")],

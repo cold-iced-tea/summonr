@@ -37,7 +37,3 @@ summonr audit prune --arg days=90
 `audit prune` skips any summon that still has a pending petition and records an `elegy.pruned` entry in `audit_log`.
 
 Next: [Necromancy, the art of raising the dead](../necromancy/index.md).
-
----
-
-*Replaces `governance/audit-trails.md`, `concepts/epitaphs.md`, and `concepts/evidence.md`.*

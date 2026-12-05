@@ -158,7 +158,3 @@ No tool grants are issued yet, but **you** set the budget you are willing to spe
 Verify that the 3-note run exits with code `10` (`ELEGY SPENT (exhausted)`), stopped before making a 3rd model call, and preserved the first 2 classifications in `partial.triaged.items` (`processed: 2, remaining: 1`).
 
 Next, hold a file write for your sign-off in [Chapter 6: Petitions](06-petitions.md).
-
----
-
-*Replaces parts of `concepts/mana.md` and `examples/05-batches-and-budgets.md`.*

@@ -25,7 +25,3 @@ summonr sample morning-brief 10 --against morning-brief.assay.yaml --json
 Gleaned cases are emitted without `expect` values so you inspect and label them explicitly before adding them to a baseline assay set (assays refuse unlabeled cases).
 
 Next: [Attune](attune.md) · Back to [Alchemy, the craft of testing and refining](index.md).
-
----
-
-*Replaces `concepts/evaluation.md` and the gleaning section of `concepts/assays.md`.*

@@ -35,7 +35,3 @@ Summonr is designed for **trust escalation**:
 - [The words](words.md) — plain glosses for every Summonr term.
 - [Isolating your agent](agent-isolation.md) — how to run an agent as a separate OS user or MCP-only.
 - [Tutorial: build your vizier](../tutorial/index.md) — ten short chapters from zero-model code to a named familiar.
-
----
-
-*Replaces `getting-started/orientation.md`.*

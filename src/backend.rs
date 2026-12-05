@@ -149,6 +149,8 @@ pub struct ChatResp {
     pub total_ms: u64,
     /// The exact body sent to the backend.
     pub payload: Value,
+    /// A fingerprint supplied by this response, if the provider reports one.
+    pub fingerprint: Option<String>,
     /// Whether the backend's decoder enforced the output schema.
     pub constrained: bool,
     /// How the HTTP request carried the schema (decoder, prompt, or none).
@@ -553,6 +555,7 @@ fn ollama_chat(
         eval_ms: ns("eval_duration"),
         total_ms: started.elapsed().as_millis() as u64,
         payload: recorded,
+        fingerprint: r["system_fingerprint"].as_str().map(str::to_owned),
         constrained: schema_carried == "decoder",
         schema_carried,
         token_confidence: if reported { "exact" } else { "unknown" },
@@ -621,6 +624,7 @@ fn openai_chat(
         eval_ms: 0,
         total_ms: started.elapsed().as_millis() as u64,
         payload: recorded,
+        fingerprint: r["system_fingerprint"].as_str().map(str::to_owned),
         constrained: schema_carried == "decoder",
         schema_carried,
         token_confidence: if reported { "exact" } else { "unknown" },
@@ -678,6 +682,7 @@ fn anthropic_chat(
         eval_ms: 0,
         total_ms: started.elapsed().as_millis() as u64,
         payload: recorded,
+        fingerprint: r["system_fingerprint"].as_str().map(str::to_owned),
         // Anthropic Messages API without forced tool-use checks schema afterward.
         constrained: false,
         schema_carried: "none",
@@ -1222,6 +1227,7 @@ fn mock_chat(req: ChatReq) -> ChatResp {
         eval_ms: 0,
         total_ms: 0,
         payload,
+        fingerprint: Some("mock".into()),
         constrained: false,
         schema_carried: "none",
         token_confidence: "estimated",

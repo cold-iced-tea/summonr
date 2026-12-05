@@ -27,7 +27,3 @@ summonr allow update-watch --from cmd --select write --on command=run-update
 - **Unbound (`cmd.write` without `digest_command`):** holding the write requires explicit `unbound: true` on the step.
 
 Next: [`sight`](sight.md) · See [Authority model](../schools/abjuration/authority.md).
-
----
-
-*Replaces `cmd` sections of `guides/repositories.md` and `reference/config.md`.*

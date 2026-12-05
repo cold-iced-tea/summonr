@@ -109,7 +109,3 @@ Scripts should match the lowercase outcome key in JSON. The CLI and observer als
 | `unverified` | UNVERIFIED | A completed write failed its read-back `verify` check. | 11 |
 | `interrupted` | LOST | The core stopped mid-run; completion could not be established. | 11 |
 | `drifted` | DRIFTED | A `replay --strict` run finished with unused recorded entries. | 12 |
-
----
-
-*Replaces `getting-started/glossary.md`.*

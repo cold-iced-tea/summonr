@@ -132,7 +132,3 @@ python3 -B scripts/check_offline.py
 ```
 
 Open `book/build/index.html`, or run `mdbook serve book` for live reload while editing.
-
----
-
-*Replaces `getting-started/installation.md`.*

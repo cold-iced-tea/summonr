@@ -26,7 +26,3 @@ summonr allow my-ritual --from my_mcp --select my_tool
 MCP reagent writes have **no built-in target-digest binding adapter**. Holding an MCP write requires explicit `unbound: true` on the step (`hold: true`, `unbound: true`).
 
 Next: [WebAssembly (`wasm`) reagents](wasm.md) · See [Conjuration, the art of calling helpers](../schools/conjuration/index.md).
-
----
-
-*Replaces `reference/mcp-reagents.md`.*

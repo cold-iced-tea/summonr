@@ -172,7 +172,3 @@ $ summonr assay morning-brief --against morning-brief.assay.yaml
 Verify that the drill passes `2/2`, the strict replay exits `12` (`ELEGY DRIFTED`), and the assay reports `within tolerance` against the baseline you recorded.
 
 Next, split `morning-brief` into composable child rituals in [Chapter 9: Composition](09-composition.md).
-
----
-
-*Replaces `examples/07-assays.md` and the introductory walkthrough in `guides/safe-building.md`.*

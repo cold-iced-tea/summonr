@@ -44,7 +44,3 @@ The optional GPUI desktop client runs on Linux (Wayland or X11 with Vulkan) and 
 - **Window design:** rituals and rites can declare an optional top-level `window:` block (`layout: banner | sidebar`, `title`, `by`, `accent`, `masthead`) that is versioned with the definition.
 
 Next: [Audit log and evidence](audit-and-evidence.md) · Back to [Divination, the art of seeing](index.md).
-
----
-
-*Replaces `guides/workbench.md` and `guides/observer.md`.*

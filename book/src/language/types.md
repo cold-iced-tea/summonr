@@ -37,7 +37,3 @@ The compiler tracks nine internal types across expressions, templates, step outp
 - **String helpers (`lower`, `upper`, `trim`, `contains`, `starts_with`, `ends_with`):** every argument must be `string`.
 - **Mixed templates:** interpolating a statically known `null`, `object`, or `list` into a mixed text template is a compile error. See [Templates](templates.md).
 - **Tool arguments, child ritual arguments, and `output_schema`:** checked against declared tool/child/return types before anything runs.
-
----
-
-*Replaces type-checking sections of `concepts/rituals.md` and `reference/ritual-format.md`.*

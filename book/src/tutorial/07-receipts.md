@@ -90,7 +90,3 @@ Run `summonr verify` yourself if you want independent confirmation of the chain,
 Verify that `summonr receipt <RUN>` shows `✓ verifies`, `chain-export.json` verifies on another machine given this core's public key (`summonr identity` + `summonr verify chain-export.json --key ed25519:KEY`), and `tampered.json` fails with exit `15`.
 
 Next, test your ritual offline with drills, cassettes, and drift assays in [Chapter 8: Testing](08-testing.md).
-
----
-
-*Replaces the introductory walkthroughs in `concepts/evidence.md` and `concepts/epitaphs.md`.*

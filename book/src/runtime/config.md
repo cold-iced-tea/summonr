@@ -104,7 +104,3 @@ mcp_auth:
 | `NO_COLOR`, `SUMMONR_PLAIN` | Disable color and ornament (implies ASCII marks) |
 | `SUMMONR_ASCII` | Keep color, use ASCII glyphs |
 | `SUMMONR_REDUCED_MOTION` | Disable TUI and desktop animations |
-
----
-
-*Replaces `reference/config.md`.*

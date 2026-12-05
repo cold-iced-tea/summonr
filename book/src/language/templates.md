@@ -36,7 +36,3 @@ Example:
 ## Path resolution in templates
 
 Templates use the same path rules as [Expressions](expressions.md): `steps.ID` expands to `steps.ID.output`, reading into `null` is an error except on a skipped step's output, and missing object keys or out-of-range indices are errors.
-
----
-
-*Replaces the template section of `reference/expressions.md`.*

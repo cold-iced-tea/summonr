@@ -46,7 +46,3 @@ Without `SUMMONR_HOME`, XDG locations apply:
 | Socket | `$XDG_RUNTIME_DIR/summonr/core.sock` (or under the state directory if unset) |
 
 There is no shared `/tmp` fallback for `core.sock`.
-
----
-
-*Replaces `concepts/core.md` and the file-layout section of `reference/config.md`.*

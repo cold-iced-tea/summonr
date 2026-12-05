@@ -24,7 +24,3 @@ summonr allow open-pr --from gh --select pr_for,pr_open --on repo=summonr
 
 - **Bound (`gh.pr_merge`):** records the open pull request's URL, head SHA, base branch, and base SHA when available, and re-checks them just before merging. GitHub CLI enforces the head SHA on the server; a base-branch change after the approval check can still race the merge (see [What is not built yet](../not-built-yet.md)). Fork pull requests are outside scope.
 - **Unbound (`gh.pr_open`, `gh.pr_create`):** no target-digest binding adapter; holding these writes requires `unbound: true` on the step.
-
----
-
-*Replaces the `gh` section of `reference/git.md`.*

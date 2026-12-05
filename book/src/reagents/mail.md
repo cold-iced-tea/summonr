@@ -27,7 +27,3 @@ summonr allow inbox-triage --from mail --select move --on folder=Inbox --into fo
 `mail.move` is bound to the message ID, its current folder, and its file SHA-256 digest at hold time. Permitting re-checks that the exact message is still in that folder unchanged before moving it.
 
 Next: [`cmd`](cmd.md) · See [Configuration and providers](../runtime/config.md).
-
----
-
-*Replaces `reference/mail.md`.*

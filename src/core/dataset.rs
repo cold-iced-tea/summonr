@@ -1,0 +1,670 @@
+//! Stream recorded inference evidence into one private, local JSONL file.
+use super::*;
+use crate::util::canonical_sha256;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    file: PathBuf,
+    ritual: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    outcome: Option<Outcome>,
+    #[serde(default)]
+    replace: bool,
+    #[serde(default)]
+    fingerprints_only: bool,
+}
+
+const IO_ERROR: &str = "storage_failed";
+
+fn io_error(error: impl std::fmt::Display) -> RpcErr {
+    RpcErr::new(IO_ERROR, 11, error.to_string())
+}
+
+fn date_ms(db: &Connection, date: Option<&str>) -> Result<Option<i64>, RpcErr> {
+    date.map(|date| {
+        let timestamp: Option<i64> = db
+            .query_row(
+                "SELECT CASE WHEN date(?1, '+0 days') = ?1 THEN unixepoch(?1)*1000 END",
+                [date],
+                |r| r.get(0),
+            )
+            .map_err(storage_error)?;
+        timestamp
+            .ok_or_else(|| RpcErr::invalid(format!("invalid UTC date {date:?}; use YYYY-MM-DD")))
+    })
+    .transpose()
+}
+
+/// A private file created in the destination directory. Linking it for a
+/// non-replacing export makes the no-overwrite check atomic with publication.
+struct StagedFile(PathBuf);
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl Core {
+    pub(super) fn dataset_export(&self, p: Value) -> Result<Value, RpcErr> {
+        let actor = audit::current_actor();
+        if !(actor.starts_with("local:")
+            || (actor.starts_with("operator:") && actor.ends_with("(admin)")))
+        {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "dataset export requires the owner or an admin",
+            ));
+        }
+        let args: Export = serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
+        let dir = args
+            .file
+            .parent()
+            .filter(|_| args.file.is_absolute() && args.file.file_name().is_some())
+            .ok_or_else(|| {
+                RpcErr::invalid("dataset export requires an absolute local file path")
+            })?;
+        if args.ritual.as_deref() == Some("") {
+            return Err(RpcErr::invalid("ritual name must not be empty"));
+        }
+        let conflict = || {
+            RpcErr::conflict(format!(
+                "{} already exists; use --replace to overwrite it",
+                args.file.display()
+            ))
+        };
+        if !args.replace {
+            match fs::symlink_metadata(&args.file) {
+                Ok(_) => return Err(conflict()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+
+        // A separate SQLite snapshot keeps the core's writer free while a
+        // potentially large export is being streamed to disk.
+        let mut reader = Connection::open_with_flags(
+            self.paths.db(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(storage_error)?;
+        let snapshot = reader.transaction().map_err(storage_error)?;
+        let since = date_ms(&snapshot, args.since.as_deref())?;
+        let until = date_ms(&snapshot, args.until.as_deref())?.map(|day| day + 86_400_000);
+        if since.zip(until).is_some_and(|(start, end)| start >= end) {
+            return Err(RpcErr::invalid("since must be on or before until"));
+        }
+
+        let temp = dir.join(new_id(".dataset"));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(io_error)?;
+        let staged = StagedFile(temp);
+        let mut writer = BufWriter::new(file);
+        let count = write_dataset(&snapshot, &args, since, until, &mut writer)?;
+        snapshot.commit().map_err(storage_error)?;
+        writer.flush().map_err(io_error)?;
+        writer.get_ref().sync_all().map_err(io_error)?;
+        drop(writer);
+
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(storage_error)?;
+        audit::append_audit_tx(
+            &tx,
+            &self.key,
+            &actor,
+            "dataset.export",
+            "dataset",
+            "ok",
+            &json!({"filters":{"ritual":args.ritual,"since":args.since,"until":args.until,
+                "outcome":args.outcome,"fingerprints_only":args.fingerprints_only},"lines":count}),
+        )
+        .map_err(storage_error)?;
+        if args.replace {
+            fs::rename(&staged.0, &args.file).map_err(io_error)?;
+        } else {
+            fs::hard_link(&staged.0, &args.file).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    conflict()
+                } else {
+                    io_error(e)
+                }
+            })?;
+        }
+        File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(json!({"file":args.file,"lines":count}))
+    }
+}
+
+fn write_dataset(
+    db: &Connection,
+    args: &Export,
+    since: Option<i64>,
+    until: Option<i64>,
+    out: &mut impl Write,
+) -> Result<usize, RpcErr> {
+    let mut runs = db.prepare(
+        "SELECT s.id,s.ritual,s.hash,s.version,s.outcome,s.series,r.def
+         FROM summons s LEFT JOIN rituals r ON r.name=s.ritual AND r.version=s.version AND r.hash=s.hash
+         WHERE s.status='ended' AND s.ended IS NOT NULL AND (?1 IS NULL OR s.ritual=?1)
+           AND (?2 IS NULL OR s.ended>=?2) AND (?3 IS NULL OR s.ended<?3)
+           AND (?4 IS NULL OR s.outcome=?4)
+           AND EXISTS (SELECT 1 FROM events e WHERE e.summon=s.id AND e.kind IN ('model','model.attempt'))
+         ORDER BY s.ended,s.id",
+    ).map_err(storage_error)?;
+    let mut rows = runs
+        .query(params![
+            args.ritual,
+            since,
+            until,
+            args.outcome.map(Outcome::as_str)
+        ])
+        .map_err(storage_error)?;
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(storage_error)? {
+        let id: String = row.get(0).map_err(storage_error)?;
+        let ritual: String = row.get(1).map_err(storage_error)?;
+        let hash: String = row.get(2).map_err(storage_error)?;
+        let version: u32 = row.get(3).map_err(storage_error)?;
+        let outcome: Option<String> = row.get(4).map_err(storage_error)?;
+        let series: Option<String> = row.get(5).map_err(storage_error)?;
+        let def: Option<String> = row.get(6).map_err(storage_error)?;
+        let (steps, drift) = model_steps(db, &id)?;
+        let petitions = petitions(db, &id)?;
+        let deps = def.as_deref().and_then(linear_dependencies);
+        let assay = assay_labels(db, &id, series.as_deref())?;
+        for step in steps {
+            let mut labels = Map::new();
+            let step_id = step["step"].as_str().unwrap_or_default();
+            let site = step["site"].as_str().unwrap_or(step_id);
+            let decisions: Vec<_> = petitions
+                .iter()
+                .filter_map(|(held_step, label)| {
+                    deps.as_ref()
+                        .and_then(|known| known.get(held_step))
+                        .is_none_or(|sources| sources.contains(step_id))
+                        .then_some(label)
+                })
+                .collect();
+            labels.insert("petitions".into(), json!(decisions));
+            if !assay.correctness.is_null() {
+                labels.insert("assay".into(), assay.correctness.clone());
+            }
+            if !drift.is_empty() || !assay.drift.is_null() {
+                labels.insert("drift".into(), json!({"run":drift,"assay":assay.drift}));
+            }
+
+            let raw = step.get("response").and_then(Value::as_str);
+            let payload = &step["payload"];
+            let schema = step
+                .get("schema")
+                .or_else(|| {
+                    [
+                        payload.get("format"),
+                        payload.pointer("/response_format/json_schema/schema"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|v| v.is_object())
+                })
+                .unwrap_or(&Value::Null);
+            let reply = json!({"raw":raw,"parsed":raw.and_then(|raw| parsed(raw, schema, &step))});
+            let request = json!({"payload":payload,"schema":schema});
+            let redact = |value: Value| {
+                if args.fingerprints_only {
+                    json!({"sha256":canonical_sha256(&value)})
+                } else {
+                    value
+                }
+            };
+            let model = step["model"].as_str().unwrap_or_default();
+            let mock = model.starts_with("mock/");
+            let fingerprint = step
+                .get("model_fingerprint")
+                .filter(|v| !v.is_null())
+                .or_else(|| assay.fingerprint["sites"].get(model))
+                .cloned()
+                .or_else(|| mock.then(|| json!("mock")));
+            let indices: Vec<u64> = site
+                .split('/')
+                .take(site.matches('/').count())
+                .filter_map(|part| part.strip_suffix(']')?.rsplit_once('[')?.1.parse().ok())
+                .collect();
+            let line = json!({
+                "schema_version":1, "run_id":id, "ritual":ritual, "ritual_hash":hash,
+                "version":version, "step":step_id, "site":site,
+                "item_index":indices.last(), "item_indices":indices,
+                "model":step["model"], "model_fingerprint":fingerprint, "mock":mock,
+                "request":redact(request), "response":redact(reply), "usage":step["usage"],
+                "run_outcome":outcome, "labels":labels,
+            });
+            serde_json::to_writer(&mut *out, &line).map_err(io_error)?;
+            out.write_all(b"\n").map_err(io_error)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn parsed(raw: &str, schema: &Value, step: &Value) -> Option<Value> {
+    if !schema.is_null()
+        || step["structure"]
+            .as_str()
+            .is_some_and(|s| s != "none declared")
+    {
+        let parsed = serde_json::from_str(raw.trim()).ok()?;
+        if !schema.is_null() {
+            ritual::check_schema(schema, &parsed, "").ok()?;
+        }
+        Some(parsed)
+    } else {
+        Some(json!(raw))
+    }
+}
+
+fn model_steps(db: &Connection, run: &str) -> Result<(Vec<Value>, Vec<Value>), RpcErr> {
+    let mut stmt = db
+        .prepare(
+            "SELECT seq, kind, text, data FROM events
+         WHERE summon=?1 AND kind IN ('model', 'model.attempt', 'drift') ORDER BY seq",
+        )
+        .map_err(storage_error)?;
+    let mut rows = stmt.query([run]).map_err(storage_error)?;
+    let mut sites = BTreeMap::new();
+    let mut legacy = Vec::new();
+    let mut drift = Vec::new();
+    while let Some(row) = rows.next().map_err(storage_error)? {
+        let seq: i64 = row.get(0).map_err(storage_error)?;
+        let kind: String = row.get(1).map_err(storage_error)?;
+        let text: String = row.get(2).map_err(storage_error)?;
+        let data: String = row.get(3).map_err(storage_error)?;
+        let data: Value = serde_json::from_str(&data).map_err(io_error)?;
+        if kind == "drift" {
+            // Older runs used this event for all admission warnings, including lint.
+            if !data.as_object().is_some_and(Map::is_empty) {
+                drift.push(data);
+            } else if text.starts_with("the backend no longer matches the baseline")
+                || text.starts_with("the baseline for")
+            {
+                drift.push(json!(text));
+            }
+        } else if let Some(site) = data.get("site").and_then(Value::as_str) {
+            // An attempt replaces the previous request for the same site.
+            // Its response, if any, replaces the attempt record.
+            sites.insert(site.to_string(), (seq, data));
+        } else if kind == "model" && data["step"].is_string() && data["payload"].is_object() {
+            // Parallel and retried legacy steps lack site identity. Keep
+            // their recorded replies separate rather than assigning items.
+            legacy.push((seq, data));
+        }
+    }
+    legacy.extend(sites.into_values());
+    legacy.sort_by_key(|(seq, _)| *seq);
+    Ok((legacy.into_iter().map(|(_, data)| data).collect(), drift))
+}
+
+fn petitions(db: &Connection, run: &str) -> Result<Vec<(String, Value)>, RpcErr> {
+    let mut stmt = db
+        .prepare(
+            "SELECT step, operation, status, decided FROM petitions
+         WHERE summon=?1 AND status IN ('applied','denied','stale') ORDER BY decided,id",
+        )
+        .map_err(storage_error)?;
+    let rows = stmt.query_map([run], |r| Ok((r.get(0)?, json!({
+        "operation":r.get::<_,String>(1)?, "status":r.get::<_,String>(2)?, "decided":r.get::<_,Option<i64>>(3)?,
+    })))).map_err(storage_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)
+}
+
+/// A saved, linear ritual has unambiguous named references and no dynamic
+/// branches or child frames. In more complex runs retain the run's decisions
+/// without asserting a relationship a historical record cannot prove.
+fn linear_dependencies(def: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    fn refs(
+        value: &Value,
+        known: &BTreeMap<String, BTreeSet<String>>,
+        into: &mut BTreeSet<String>,
+    ) -> Option<()> {
+        match value {
+            Value::String(text) => {
+                for path in ritual::template_refs(text).ok()? {
+                    if let [root, name, ..] = path.as_slice() {
+                        if root == "steps" {
+                            into.extend(known.get(name)?.iter().cloned());
+                        }
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    refs(value, known, into)?;
+                }
+            }
+            Value::Object(values) => {
+                for value in values.values() {
+                    refs(value, known, into)?;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    let def: Value = serde_json::from_str(def).ok()?;
+    let mut known = BTreeMap::new();
+    for step in def["steps"].as_array()? {
+        let model = step.get("model").is_some_and(|v| !v.is_null());
+        if (!model && !step["operation"].is_string())
+            || step["fallback"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty())
+        {
+            return None;
+        }
+        let id = step["id"].as_str()?;
+        let mut sources = BTreeSet::new();
+        refs(step, &known, &mut sources)?;
+        if model {
+            sources.insert(id.into());
+        }
+        if known.insert(id.into(), sources).is_some() {
+            return None;
+        }
+    }
+    Some(known)
+}
+
+#[derive(Default)]
+struct AssayLabels {
+    correctness: Value,
+    fingerprint: Value,
+    drift: Value,
+}
+
+fn assay_labels(db: &Connection, run: &str, series: Option<&str>) -> Result<AssayLabels, RpcErr> {
+    let Some(series) = series else {
+        return Ok(AssayLabels::default());
+    };
+    db.query_row(
+        "SELECT json_extract(trial.value,'$.case'), json_extract(trial.value,'$.correct'),
+                a.fingerprint,a.drift
+         FROM assay_trials a, json_each(a.trials) trial
+         WHERE a.series=?1 AND json_extract(trial.value,'$.summon')=?2",
+        params![series, run],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<bool>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(storage_error)?
+    .map(|(case, correct, fingerprint, drift)| {
+        let parse = |value: Option<String>| {
+            value.map_or(Ok(Value::Null), |s| {
+                serde_json::from_str(&s).map_err(io_error)
+            })
+        };
+        Ok(AssayLabels {
+            correctness: correct.map_or(
+                Value::Null,
+                |correct| json!({"case_id":case,"correct":correct}),
+            ),
+            fingerprint: parse(fingerprint)?,
+            drift: parse(drift)?,
+        })
+    })
+    .unwrap_or_else(|| Ok(AssayLabels::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::test_home::Home;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn stored_run(db: &Connection, run: &str, ritual: &str, outcome: &str, date: &str) {
+        let ended = date_ms(db, Some(date)).unwrap();
+        db.execute(
+            "INSERT INTO summons (id,ritual,version,hash,status,outcome,started,ended,series)
+             VALUES (?1,?2,1,'test-hash','running',?3,0,?4,'series-1')",
+            params![run, ritual, outcome, ended],
+        )
+        .unwrap();
+        let schema = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]});
+        for (seq, kind, data) in [
+            (
+                1,
+                "model.attempt",
+                json!({"step":"judge","site":"judge","model":"mock/keyword","payload":{"user":"replace this failed attempt"}}),
+            ),
+            (
+                2,
+                "model",
+                json!({"step":"judge","site":"judge","model":"mock/keyword","model_fingerprint":"mock","payload":{"system":"Instructions","user":"Sensitive fixture prompt"},"schema":schema,
+                "response":"{\"answer\":\"Sensitive fixture reply\"}","usage":{"prompt_tokens":5,"output_tokens":3}}),
+            ),
+            (
+                3,
+                "model",
+                json!({"step":"second","site":"second","model":"other/alias","model_fingerprint":"served-fp","payload":{"user":"A second inference"},"schema":null,"response":"raw answer","usage":{"prompt_tokens":2,"output_tokens":2}}),
+            ),
+            (
+                4,
+                "model",
+                json!({"step":"inside","site":"batch[0]/inside","model":"other/alias","payload":{"user":"An item"},"schema":null,"response":"raw answer","usage":{"prompt_tokens":2,"output_tokens":2}}),
+            ),
+            (
+                5,
+                "model",
+                json!({"step":"inside","site":"batch[1]/inside","model":"other/alias","payload":{"user":"Another item"},"schema":null,"response":"another reply","usage":{"prompt_tokens":2,"output_tokens":2}}),
+            ),
+            (6, "drift", json!({"verdict":"drifted"})),
+        ] {
+            db.execute(
+                "INSERT INTO events (summon,seq,ts,kind,text,data) VALUES (?1,?2,0,?3,'',?4)",
+                params![run, seq, kind, data.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute("UPDATE summons SET status='ended' WHERE id=?1", [run])
+            .unwrap();
+    }
+
+    fn fixture() -> Home {
+        let h = Home::new("");
+        let db = h.core.db.lock().unwrap();
+        stored_run(&db, "s-first", "alpha", "returned", "2026-01-08");
+        stored_run(&db, "s-second", "beta", "failed", "2026-01-09");
+        let def = json!({"steps":[
+            {"id":"judge","model":{}},
+            {"id":"second","model":{}},
+            {"id":"normalize","operation":"data.trim","arguments":{"text":"${steps.judge.output.answer}"}},
+            {"id":"save","operation":"file.write_text","arguments":{"text":"${steps.normalize.output}"}}
+        ]});
+        db.execute(
+            "INSERT INTO rituals (name,version,hash,def,created) VALUES ('alpha',1,'test-hash',?1,0)",
+            [def.to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO petitions (id,summon,ritual,step,operation,effect,arguments,selection,because,status,created,decided)
+             VALUES ('p-1','s-first','alpha','save','file.write_text','write','{}','[]','{}','denied',0,203)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO assay_trials (series,ritual,trials,created,drift) VALUES ('series-1','alpha',?1,0,?2)",
+            params![json!([{"case":"c-first","summon":"s-first","correct":true},
+                           {"case":"c-second","summon":"s-second","correct":false}]).to_string(),
+                    json!({"verdict":"within tolerance"}).to_string()],
+        ).unwrap();
+        db.execute(
+            "UPDATE summons SET status='running' WHERE id='s-second'",
+            [],
+        )
+        .unwrap();
+        stored_run(&db, "s-third", "beta", "failed", "2026-01-09");
+        drop(db);
+        h
+    }
+
+    fn export(h: &Home, args: Value) -> Result<Value, RpcErr> {
+        let mut p = args;
+        p["file"] = json!(h.path("out.jsonl"));
+        h.call("dataset_export", p)
+    }
+
+    fn lines(h: &Home) -> Vec<Value> {
+        fs::read_to_string(h.path("out.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn exports_recorded_model_steps_and_labels() {
+        let h = fixture();
+        assert_eq!(export(&h, json!({"ritual":"alpha"})).unwrap()["lines"], 4);
+        let data = lines(&h);
+        let first = &data[0];
+        assert_eq!(first["schema_version"], 1);
+        assert_eq!(first["run_id"], "s-first");
+        assert_eq!(first["ritual"], "alpha");
+        assert_eq!(first["ritual_hash"], "test-hash");
+        assert_eq!(first["version"], 1);
+        assert_eq!(first["mock"], true);
+        assert_eq!(first["model_fingerprint"], "mock");
+        assert_eq!(
+            first["response"]["raw"],
+            "{\"answer\":\"Sensitive fixture reply\"}"
+        );
+        assert_eq!(
+            first["response"]["parsed"]["answer"],
+            "Sensitive fixture reply"
+        );
+        assert_eq!(first["usage"]["output_tokens"], 3);
+        assert_eq!(
+            first["request"]["payload"]["user"],
+            "Sensitive fixture prompt"
+        );
+        assert_eq!(first["run_outcome"], "returned");
+        assert_eq!(
+            first["labels"]["petitions"],
+            json!([{"operation":"file.write_text","status":"denied","decided":203}])
+        );
+        assert_eq!(
+            first["labels"]["assay"],
+            json!({"case_id":"c-first","correct":true})
+        );
+        assert_eq!(first["labels"]["drift"]["run"][0]["verdict"], "drifted");
+        assert_eq!(
+            first["labels"]["drift"]["assay"]["verdict"],
+            "within tolerance"
+        );
+        assert_eq!(data[1]["labels"]["petitions"], json!([]));
+        assert_eq!(data[1]["model_fingerprint"], "served-fp");
+        assert_eq!(data[2]["item_index"], 0);
+        assert_eq!(data[3]["item_index"], 1);
+        assert_eq!(
+            fs::metadata(h.path("out.jsonl"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn applies_each_filter_and_only_exports_ended_runs() {
+        let h = fixture();
+        for (filter, expected) in [
+            (json!({"ritual":"beta"}), "s-third"),
+            (json!({"since":"2026-01-09"}), "s-third"),
+            (json!({"until":"2026-01-08"}), "s-first"),
+            (json!({"outcome":"returned"}), "s-first"),
+            (json!({"outcome":"failed"}), "s-third"),
+            (
+                json!({"since":"2026-01-08","until":"2026-01-08"}),
+                "s-first",
+            ),
+        ] {
+            let mut filter = filter;
+            filter["replace"] = json!(true);
+            assert_eq!(export(&h, filter).unwrap()["lines"], 4);
+            assert!(lines(&h).iter().all(|record| record["run_id"] == expected));
+        }
+        assert_eq!(
+            export(&h, json!({"since":"2026-02-30","replace":true}))
+                .unwrap_err()
+                .exit,
+            2
+        );
+    }
+
+    #[test]
+    fn fingerprint_export_refuses_overwrite_and_audits_only_metadata() {
+        let h = fixture();
+        export(&h, json!({"ritual":"alpha"})).unwrap();
+        let original = lines(&h);
+        let opts = json!({"ritual":"alpha","fingerprints_only":true});
+        assert_eq!(export(&h, opts.clone()).unwrap_err().exit, 5);
+        assert_eq!(lines(&h), original);
+        let mut opts = opts;
+        opts["replace"] = json!(true);
+        export(&h, opts).unwrap();
+        let bytes = fs::read_to_string(h.path("out.jsonl")).unwrap();
+        assert!(!bytes.contains("Sensitive fixture"));
+        let exported = lines(&h);
+        assert_eq!(
+            exported[0]["request"]["sha256"],
+            canonical_sha256(&original[0]["request"])
+        );
+        assert_eq!(
+            exported[0]["response"]["sha256"],
+            canonical_sha256(&original[0]["response"])
+        );
+        assert_eq!(exported[0]["labels"], original[0]["labels"]);
+        let db = h.core.db.lock().unwrap();
+        let rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action='dataset.export'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+        let detail: String = db.query_row("SELECT detail FROM audit_log WHERE action='dataset.export' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        let detail: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["lines"], 4);
+        assert_eq!(detail["filters"]["ritual"], "alpha");
+        assert_eq!(detail["filters"]["fingerprints_only"], true);
+        assert!(!detail.to_string().contains("Sensitive fixture"));
+    }
+
+    #[test]
+    fn admin_gate_is_checked_before_the_file_is_opened() {
+        let h = fixture();
+        {
+            let _actor = audit::ActorGuard::enter("operator:reader(auditor)".into());
+            assert_eq!(export(&h, json!({})).unwrap_err().exit, 4);
+            assert!(!std::path::Path::new(&h.path("out.jsonl")).exists());
+        }
+        let _actor = audit::ActorGuard::enter("operator:owner(admin)".into());
+        assert_eq!(export(&h, json!({})).unwrap()["lines"], 8);
+    }
+}

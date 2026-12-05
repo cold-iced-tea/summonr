@@ -34,7 +34,3 @@ Summonr marks the assumption `falsified`, cancels pending owner-gate petitions o
 | `rite assert ID ASSUMPTION [because T]` | `workflow assert …` | Reinstate an assumption so reopened stages can advance |
 
 Next: [Not built yet: triggers](triggers.md) · Back to [Evocation, the art of calling forth](index.md).
-
----
-
-*Replaces `concepts/rites.md` and `guides/research-workflows.md`.*

@@ -27,7 +27,3 @@ summonr allow my-ritual --from http --select get_json --on origin=https://api.gi
 All four write operations (`http.post`, `http.put`, `http.patch`, `http.delete`) have a target-binding adapter: Summonr probes the resource digest/ETag when held and re-checks it at permit time before sending the write.
 
 Next: [`git`](git.md) · See [Configuration and providers](../runtime/config.md).
-
----
-
-*Replaces `reference/http.md`.*

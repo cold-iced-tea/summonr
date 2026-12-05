@@ -43,7 +43,3 @@ summonr cases morning-brief --against morning-brief.drill.yaml --json
 Exits `0` when every case passes, `14` when one or more cases fail, `2` on invalid drill/ritual syntax, or `3` when the drill file or ritual is not found.
 
 Next: [Assays and drift](assays.md) · Back to [Alchemy, the craft of testing and refining](index.md).
-
----
-
-*Replaces the drill walkthrough in `guides/safe-building.md`.*

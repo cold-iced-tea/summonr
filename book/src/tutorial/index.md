@@ -45,7 +45,3 @@ Every pasted model output in Chapters 2–10 comes from a real run on `summonr 0
 10. [Your vizier](10-your-vizier.md) — naming your familiar, charter, morning-brief + pending-brief capstone, and what comes next
 
 After Chapter 10, continue to [After the tutorial: trust escalation](../after-the-tutorial.md), or practice fixing broken rituals in [Koans](../koans/index.md).
-
----
-
-*Replaces `examples/index.md`.*

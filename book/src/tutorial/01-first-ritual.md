@@ -89,7 +89,3 @@ In MCP-only mode, accept your agent's proposal (`summonr proposal accept ID`) an
 Verify that the rehearsal lists only `pure` effects with `requests: 0`, and that the run exits `0` (`returned`) with `count: 3`, `0 requests`, and `0 tokens`.
 
 Next, run a ritual that reads files **before** granting it permission—and watch Summonr refuse it—in [Chapter 2: Grants](02-grants.md).
-
----
-
-*Replaces `examples/01-no-model.md`.*

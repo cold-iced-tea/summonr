@@ -48,7 +48,3 @@ summonr familiar withdraw codex --attune local
 ```
 
 Once allowed, the familiar can call the `attune_provider` MCP tool (`{"model": "local/qwen"}`) under the same 10-request bound. Anonymous Streamable HTTP MCP sessions cannot probe.
-
----
-
-*Replaces `attune.md`.*

@@ -39,7 +39,3 @@ Anywhere Summonr accepts a schema (`output_schema`, `model.schema`, `inputs.*.sc
 Declare shared subschemas at the top level of a ritual under `defs:` (or `$defs:`) or inside a schema's `$defs:`, and reference them with `{"$ref": "#/$defs/<name>"}`. Recursive or cyclic `$ref` chains are refused at compile time.
 
 Next: [Outcomes and exit codes](outcomes.md) · [Assays and drift](../schools/alchemy/assays.md).
-
----
-
-*Replaces schema sections of `reference/ritual-format.md`.*

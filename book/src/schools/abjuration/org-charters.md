@@ -41,7 +41,3 @@ Live sessions belong to their creating principal. Because a session has no ritua
 > - **Phase 3:** out-of-scope approval routing and signed held-action approvals.
 > - **Phase 4:** offline `org verify`, `org export`, `signed_acts`, signed revocations, and `org recharter`.
 > - **Phase 5:** hardware-token attestation, signed settings, desktop UI, and IdP integration.
-
----
-
-*Replaces `concepts/organizations.md`.*
