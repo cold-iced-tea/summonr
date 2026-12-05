@@ -1,10 +1,10 @@
 # Access Control & Least Privilege
 
-**Mapped controls:** SOC 2 **CC5.1, CC6.1, CC6.2, CC6.3** · ISO 27001 **A.5.3 (Segregation of duties), A.5.15 (Access control), A.5.18 (Access rights), A.8.2 (Privileged access rights)**
+**Supports evidence for:** SOC 2 **CC5.1, CC6.1, CC6.2, CC6.3** · ISO 27001 **A.5.3 (Segregation of duties), A.5.15 (Access control), A.5.18 (Access rights), A.8.2 (Privileged access rights)**
 
 Summonr enforces **dual-layer authorization** on every sensitive action:
 
-1. **Actor-level RBAC** determines *who* is permitted to call an administrative RPC, manage rituals/reagents, or invoke a reagent operation (`read` vs `write`).
+1. **Actor-level RBAC** determines *who* is permitted to call an administrative RPC, manage rituals/reagents, or invoke a reagent operation (`read` vs `write`). RPC access is a fixed allow-list per built-in role (`OperatorRole::allows` in `src/core/operators.rs`); reagent access is evaluated from the role tables below.
 2. **Ritual-level standing grants** (`reagent::authorize` in `src/reagent.rs`) determine *what* specific paths, hosts, or actions a ritual is scoped to touch.
 
 Both layers must allow an operation for it to execute. Neither alone is sufficient.
@@ -31,12 +31,12 @@ Role definitions, resource permissions, and actor bindings live in four normaliz
 - **`operators`** — Ed25519 public key identity (`name`, `role`, `key`, `key_id`, `created`, `revoked`). Operator names are never reused; revocation sets a non-null `revoked` timestamp.
 - **`rbac_roles`** — Built-in and custom enterprise roles (`name`, `description`, `builtin`, `created`).
 - **`rbac_role_permissions`** — Explicit allow tuples `(role_name, resource_type, resource_pattern, action)` where:
-  - `resource_type` ∈ `{ rpc, reagent, ritual }`
+  - `resource_type` ∈ `{ rpc, reagent, ritual }`. **Only `reagent` permissions are enforced** (`Core::authorize_reagent`, `src/core/rbac.rs`). `rpc` and `ritual` permissions are stored and listed by `rbac_list`, but nothing checks them yet: an operator's RPC access comes from its built-in role, and custom roles do not change it.
   - `resource_pattern` supports exact names (`mail.locate`), prefix wildcards (`mail.*`), or `*`
   - `action` ∈ `{ invoke, read, write, manage, approve, audit, * }`
 - **`rbac_actor_roles`** — Many-to-many bindings `(actor_id, role_name, granted_by, granted_at, revoked_at)` indexed on active bindings (`WHERE revoked_at IS NULL`). Creating or revoking an operator via `operator_new` / `operator_add` / `operator_revoke` automatically syncs `rbac_actor_roles`.
 
-Custom least-privilege roles (e.g., an actor permitted to call `mail.locate` but denied `mail.move`) can be created via the audited RPCs `rbac_role_create`, `rbac_permission_grant`, `rbac_permission_revoke`, `rbac_actor_bind`, `rbac_actor_unbind`, and inspected via `rbac_list` (`src/core/rbac.rs`).
+Custom least-privilege roles for reagent operations (e.g., an actor permitted to call `mail.locate` but denied `mail.move`) can be created via the audited RPCs `rbac_role_create`, `rbac_permission_grant`, `rbac_permission_revoke`, `rbac_actor_bind`, `rbac_actor_unbind`, and inspected via `rbac_list` (`src/core/rbac.rs`).
 
 ## 3. Pre-Execution Reagent Guard (`src/exec.rs`)
 
@@ -67,6 +67,8 @@ rbac:
   # self-approvals are refused and logged as `rbac.self_approval_refused`.
   require_independent_reviewer: true
 ```
+
+Organization mode (planned) replaces role bindings with signed charters; see `docs/superpowers/specs/2026-12-04-org-tree-design.md`.
 
 ## 5. Operator & RBAC CLI Commands
 

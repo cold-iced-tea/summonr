@@ -1,6 +1,6 @@
 # Deterministic Boundaries & Redaction
 
-**Mapped controls:** SOC 2 **CC6.1, CC6.6, CC6.7, PI1.4** · ISO 27001 **A.5.12 (Classification of information), A.8.11 (Data masking), A.8.12 (Data leakage prevention)**
+**Supports evidence for:** SOC 2 **CC6.1, CC6.6, CC6.7, PI1.4** · ISO 27001 **A.5.12 (Classification of information), A.8.11 (Data masking), A.8.12 (Data leakage prevention)**
 
 In an unconstrained agent loop, the LLM directly selects tools, constructs arbitrary arguments, and sees raw secrets in its context window. Safety depends on the model obeying system prompts—a probabilistic control that fails under prompt injection or model drift.
 

@@ -52,9 +52,9 @@
   - [Reliquary: signed ritual packs](concepts/reliquary.md)
   - [Rites: multi-stage workflows](concepts/rites.md)
 
-# Part IV — Enterprise Governance & Compliance
+# Part IV — Governance & Audit Evidence
 
-- [Enterprise Governance & Compliance](governance/index.md)
+- [Governance & Audit Evidence](governance/index.md)
   - [Deterministic Boundaries & Redaction](governance/deterministic-boundaries.md)
   - [Access Control & Least Privilege](governance/access-control.md)
   - [Tamper-Evident Audit Trails](governance/audit-trails.md)
