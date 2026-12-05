@@ -8,10 +8,10 @@ Reading notes is safe once granted; writing files is where mistakes stick. Mark 
 
 > Read [For agents](../start/for-agents.md) and [The `file` reagent](../reagents/file.md).
 >
-> 1. Create `/tmp/briefs` and update `morning-brief.yaml` to classify one `note` and write `/tmp/briefs/brief.md` via `file.write_text` with `hold: true`, returning `{priority, petition}`.
-> 2. Run `summonr inscribe morning-brief.yaml --replace --json`. If continuing in the same `SUMMONR_HOME` from Chapter 2, note that Chapter 2's read grants will show as suspended—**stop and hand me the commands to revoke the old `/tmp/notes` grants and grant `file.write_text` on `root=/tmp/briefs`. Do not run `disallow` or `allow` yourself.**
-> 3. After I grant it, run `summonr run morning-brief --arg note="Production database root partition is at 96% and backups just failed." --wait --json` (expect exit `0`, `brief.md` not yet written).
-> 4. **Stop and hand me the `petition` ID (`p-…`) and `run` ID (`s-…`). Do not run `summonr petition permit` or `deny` yourself.**
+> 1. Draft `morning-brief.yaml` to classify one `note` and write `/tmp/briefs/brief.md` via `file.write_text` with `hold: true`, returning `{priority, petition}`.
+> 2. **MCP-only:** call `compile_ritual` and `propose_ritual`, then stop for me to create `/tmp/briefs`, run `proposal accept`, clear Chapter 2's suspended `/tmp/notes` grants (`disallow`), and grant `file.write_text` on `/tmp/briefs`. **Separate-user shell:** run `summonr compile` and hand me the file.
+> 3. Once I confirm the grant, call `run_ritual` (`name: "morning-brief"`) with `"Production database root partition is at 96% and backups just failed."` (expect `returned`, `brief.md` not yet written).
+> 4. **Stop and hand me the `petition` ID (`p-…`) and `run_id` (`s-…`).** (Over MCP you can inspect it with `list_held_actions`, but you cannot permit or deny it.)
 
 ## What the ritual and commands look like
 

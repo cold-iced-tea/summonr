@@ -12,11 +12,10 @@ See [Outcomes and exit codes](../language/outcomes.md) for exit codes `12` and `
 
 > Read [For agents](../start/for-agents.md) and [Outcomes and exit codes](../language/outcomes.md).
 >
-> 1. Update `morning-brief.yaml` with `extra: {type: boolean, default: false}` and an `if: inputs.extra` `follow_up` model step (no file write step), and re-inscribe (`summonr inscribe morning-brief.yaml --replace --json`).
-> 2. Save `morning-brief.drill.yaml` (two cases: `urgent-alert` expecting `returned` and `vague-note-abstains` expecting `abstained`, both `model_calls: 1`) and run `summonr drill morning-brief --against morning-brief.drill.yaml --json` (expect `2 passed, 0 failed`).
-> 3. Record a real run with `extra=true` (`--record brief.cassette.json --wait --json`), then replay offline with `extra=false --replay brief.cassette.json --strict --wait --json` (expect exit `12`, `outcome: "drifted"`).
-> 4. Save `morning-brief.assay.yaml` (3 labeled cases: urgent, normal, abstain; `tolerances: {accuracy_drop: 0.05}`). **Stop and ask me to run `summonr assay morning-brief --against morning-brief.assay.yaml --baseline` myself.**
-> 5. After I record the baseline, run `summonr assay morning-brief --against morning-brief.assay.yaml --json` and report the verdict and accuracy.
+> 1. Draft `morning-brief.yaml` with `extra: {type: boolean, default: false}` and an `if: inputs.extra` `follow_up` model step (no file write step). Submit via `propose_ritual` (MCP) or hand me the file to `inscribe --replace`.
+> 2. Once accepted, run the two offline drill cases (`urgent-alert` expecting `returned`, `vague-note-abstains` expecting `abstained`, both `model_calls: 1`) using `drill_ritual` (MCP) or `summonr drill` in your own throwaway home (expect `2 passed, 0 failed`).
+> 3. Record a real run with `extra=true` (`record_ritual` over MCP, or hand me the `--record` CLI command), then replay offline with `extra=false` (`replay_ritual` / `--replay --strict`, expecting `drifted`, exit `12`).
+> 4. Draft `morning-brief.assay.yaml` (3 labeled cases: urgent, normal, abstain; `tolerances: {accuracy_drop: 0.05}`) and **hand it to me to run `summonr assay morning-brief --against morning-brief.assay.yaml --baseline` and the follow-up drift check**.
 
 ## What the files, commands, and outputs look like
 

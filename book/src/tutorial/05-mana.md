@@ -10,9 +10,9 @@ See [Ritual format](../language/ritual-format.md) and [Outcomes and exit codes](
 
 > Read [Ritual format](../language/ritual-format.md) and [Outcomes and exit codes](../language/outcomes.md).
 >
-> 1. Confirm that `summonr compile` rejects a copy of `morning-brief.yaml` with `mana: {requests: 0}` and a reachable model step (expect exit `2`).
-> 2. Update `morning-brief.yaml` to split `raw_notes`, filter blank lines, and classify each note inside an `each:` loop with `mana: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}`.
-> 3. Re-inscribe (`--replace --json`) and run with three notes (`"Production DB disk at 96%\nReview PR #42 before Friday\nNightly backup failed on eu-west"`) using `--wait --json`.
+> 1. Confirm via `compile_ritual` (MCP) or `summonr compile` (offline) that a copy of `morning-brief.yaml` with `mana: {requests: 0}` and a reachable model step is refused (exit `2`).
+> 2. Draft `morning-brief.yaml` to split `raw_notes`, filter blank lines, and classify each note inside an `each:` loop with `mana: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}`. Submit via `propose_ritual` (MCP) or hand me the file to `inscribe --replace`.
+> 3. Once accepted, run with three notes (`"Production DB disk at 96%\nReview PR #42 before Friday\nNightly backup failed on eu-west"`) via `run_ritual` (MCP) or CLI `--wait --json`.
 > 4. Expect exit `10` (`outcome: "exhausted"`) with `partial.triaged.counts.processed == 2` and `remaining == 1`. Report the counts and the two preserved classifications back to me.
 
 ## What the ritual and commands look like

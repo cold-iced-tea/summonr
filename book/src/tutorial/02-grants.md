@@ -8,11 +8,9 @@ See [The `file` reagent](../reagents/file.md) for all scoped file operations and
 
 > Read [For agents](../start/for-agents.md) and [The `file` reagent](../reagents/file.md).
 >
-> 1. Create `/tmp/notes/disk.txt` (`"Production database root partition is at 96% and backups just failed.\n"`) and `/tmp/notes/coffee.txt` (`"Remember the thing from Tuesday?\n"`).
-> 2. Update `morning-brief.yaml` to list and read `/tmp/notes` via `file.list` (`path: ""`) and `file.read_text`, classify each file with `ollama/qwen3:4b` (`settings: {temperature: 0}`), and declare `requires` for both `file` actions on `root: "/tmp/notes"`.
-> 3. Run `summonr inscribe morning-brief.yaml --replace --json`, `summonr rehearse morning-brief --json`, and `summonr run morning-brief --wait --json`. Expect exit `4` (`not_authorized`).
-> 4. **Stop here and hand me the exact `summonr allow` command(s) from `data.grant_commands`. Do not run `summonr allow` yourself.**
-> 5. After I tell you the grants are issued, run `summonr run morning-brief --wait --json` (expect exit `0`, `coffee.txt` `abstained`, `disk.txt` `urgent`), then edit `instructions` slightly and re-inscribe (`--replace --json`) so grants suspend, and **stop again** for me to review and confirm with `--confirm`.
+> 1. Draft `morning-brief.yaml` to list and read `/tmp/notes` via `file.list` (`path: ""`) and `file.read_text`, classify each file with `ollama/qwen3:4b` (`settings: {temperature: 0}`), and declare `requires` for both `file` actions on `root: "/tmp/notes"`.
+> 2. **MCP-only:** call `compile_ritual` and `propose_ritual`, then stop for me to create `/tmp/notes`, run `proposal accept`, and test the ungranted run (or call `preview_ritual` and `run_ritual` once accepted—expect `not_authorized`, exit `4`). **Separate-user shell:** run `summonr compile morning-brief.yaml` and hand me the file.
+> 3. **Stop here for me to run `summonr allow`.** After I grant read access, run `morning-brief` (expect `coffee.txt` `abstained`, `disk.txt` `urgent`), then propose an edited `instructions` string so grants suspend and **stop again** for me to run `--confirm`.
 
 ## What the ritual and commands look like
 

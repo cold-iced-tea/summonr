@@ -8,12 +8,12 @@ See [Ritual format](../language/ritual-format.md) for `ritual:`, `each:`, `if:`,
 
 > Read [For agents](../start/for-agents.md) and [Ritual format](../language/ritual-format.md).
 >
-> 1. Write `classify-note.yaml` (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `mana: {requests: 2, tokens: 2000, time: 60s}`) with `retry: 2` on `classify` and a `fallback:` using `data.get` that returns `{priority: "abstain", reason: "fallback"}`. Inscribe it (`--json`).
-> 2. Update `morning-brief.yaml` (`mana: {requests: 2, tokens: 4000, tool_calls: 20, items: 50, time: 60s}`) to split `raw_notes`, call `ritual: classify-note` inside `each:`, count urgent items, and branch with `if: steps.urgent_count.output > 0`. Inscribe with `--replace --json`.
-> 3. Run two tests with `--wait --json`:
->    - Two notes (`"Production DB disk at 96%\nReview PR #42 before Friday"`) → expect exit `0`, `urgent_count: 1`, `2 requests`.
->    - Three notes (adding `"Nightly backup failed on eu-west"`) → expect exit `10` (`exhausted` inside `classify-note` at request limit `2`).
-> 4. Report the parent's inscribed effect tree and both run outcomes back to me.
+> 1. Draft `classify-note.yaml` (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `mana: {requests: 2, tokens: 2000, time: 60s}`) with `retry: 2` on `classify` and a `fallback:` using `data.get` returning `{priority: "abstain", reason: "fallback"}`. Validate (`compile_ritual` / `summonr compile`) and submit via `propose_ritual` (MCP) or hand me the file to `inscribe`.
+> 2. Once `classify-note` is inscribed, draft `morning-brief.yaml` (`mana: {requests: 2, tokens: 4000, tool_calls: 20, items: 50, time: 60s}`) calling `ritual: classify-note` inside `each:` and submit via `propose_ritual` or hand me the file to `inscribe --replace`.
+> 3. Once accepted, run two tests via `run_ritual` (MCP) or ask me to run them:
+>    - Two notes (`"Production DB disk at 96%\nReview PR #42 before Friday"`) → expect `returned` (`urgent_count: 1`, `2 requests`).
+>    - Three notes (adding `"Nightly backup failed on eu-west"`) → expect `exhausted` (exit `10`, stopped inside `classify-note` at request limit `2`).
+> 4. Report both outcomes back to me.
 
 ## What the rituals and commands look like
 

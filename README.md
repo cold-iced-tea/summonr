@@ -2,6 +2,8 @@
 
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
+For the processes you run through Summonr. If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.
+
 Summonr is a language and local daemon for processes that use LLMs. It is **not a library** you import: it runs as a separate background service (the **core**, listening on Unix socket `core.sock`, mode `0600`), and your CLI, scripts, or AI agents talk to it over the command line or MCP (Model Context Protocol). Keeping permission checks, budgets, and approvals outside the program being checked is the point.
 
 You write a task once as a **ritual** (a versioned YAML or JSON procedure): typed inputs, deterministic built-in steps, bounded model steps, allowed tool scopes, and per-run **mana** (the most a run may spend). Summonr enforces those boundaries in code—never in a prompt—and writes a hash-chained record signed with this core's local Ed25519 key (generated on first start). **Every run is data you keep:** inputs, exact model payloads, replies, and your approval decisions stay in your local SQLite store ready to inspect, replay offline, or sample into test sets.
@@ -140,19 +142,20 @@ Pass the same `--home PATH` to both CLI and `summonr mcp` if using a custom `SUM
 
 ## Where to go next
 
-1. **[The Tutorial](book/src/tutorial/index.md)** — ten short chapters, one idea each, ending in [Chapter 10: Your vizier](book/src/tutorial/10-your-vizier.md) where you name your own familiar. *(Naming, rituals, and MCP work today; the always-on host, scheduled triggers, persistent memory, recurring **mana pool**, and **cantrips** are [not built yet](book/src/not-built-yet.md).)*
+1. **[The Tutorial](book/src/tutorial/index.md)** — Step Zero isolates your agent; then ten short chapters, one idea each, ending in [Chapter 10: Your vizier](book/src/tutorial/10-your-vizier.md) where you name your own familiar. *(Naming, rituals, and MCP work today; the always-on vizier host, triggers, persistent memory, recurring **mana pool**, and **cantrips** are **next** — see [What is not built yet](book/src/not-built-yet.md).)*
 2. **[Koans](book/src/koans/index.md)** — small broken rituals under `examples/koans/` you fix while the compiler and refusals teach you.
 3. **[By example](book/src/examples/index.md)** — short, complete rituals drawn from `examples/`.
 4. **[The Reference](book/src/introduction.md)** — [Language](book/src/language/ritual-format.md), [Reagents](book/src/reagents/file.md), [Core & config](book/src/runtime/config.md), [CLI](book/src/cli-mcp/cli.md), [MCP](book/src/cli-mcp/mcp.md), and [For agents (`AGENTS.md`)](book/src/start/for-agents.md).
-5. **The eight schools:**
-   - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, and external MCP/Wasm tools.
+5. **The eight schools — built today:**
+   - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, and external MCP/Wasm tools *(always-on vizier is next)*.
    - **[Abjuration, the study of wards](book/src/schools/abjuration/index.md)** — grants, petitions, mana, fences, RBAC, org charters, and agent isolation.
-   - **[Evocation, the art of calling forth](book/src/schools/evocation/index.md)** — shared jobs, multi-stage rites, `listen`, and planned triggers.
    - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — workbench, `scry`, desktop, audit log, chain marks, and `verify`.
-   - **[Necromancy, the art of raising the dead](book/src/schools/necromancy/index.md)** — records, receipts, cassettes/replay, `revive`/`recast`, and `glean`.
+   - **[Necromancy, the art of raising the dead](book/src/schools/necromancy/index.md)** — records, receipts, cassettes/replay, `revive`/`recast`, and `glean` *(dataset export is next)*.
    - **[Alchemy, the craft of testing and refining](book/src/schools/alchemy/index.md)** — `compile`, drills, assays, experiments (`sweep`/`judge`/`weigh`), and `attune`.
-   - **[Enchantment, the craft of imbuing](book/src/schools/enchantment/index.md)** — improving prompts and models with your data, gated by assays *(mostly next)*.
-   - **[Transmutation, the art of change](book/src/schools/transmutation/index.md)** — agent proposals today; evidence-backed escalation, model → code, and cantrips *(next)*.
+6. **The eight schools — next:**
+   - **[Evocation, the art of calling forth](book/src/schools/evocation/index.md)** *(next)* — shared jobs, multi-stage rites, and `listen` ship today; triggers, schedules, and webhooks are next.
+   - **[Enchantment, the craft of imbuing](book/src/schools/enchantment/index.md)** *(next)* — example banks, prompt tuning against assays, and distillation/LoRA.
+   - **[Transmutation, the art of change](book/src/schools/transmutation/index.md)** *(next)* — agent proposals ship today; evidence-backed escalation, model → code, and cantrips are next.
 
 ## What Summonr enforces—and what it does not
 

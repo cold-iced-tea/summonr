@@ -13,4 +13,8 @@ Abjuration is Summonr's boundary layer: permissions, budgets, approvals, write g
 
 ## Next (not built yet)
 
-- **Org tree Phases 2–5** (remote TLS signer, approval routing, offline revocation/recharter, IdP/attestation), **M-of-N quorum approvals**, **per-step petition TTL**, and **in-process Wasmtime fuel limits** — see [What is not built yet](../../not-built-yet.md).
+- **Org tree Phases 2–5** (remote TLS signer, approval routing, offline revocation/recharter, IdP/attestation), **M-of-N quorum approvals**, **per-step petition TTL**, **provenance-aware wards**, and **in-process Wasmtime fuel limits** — see [What is not built yet](../../not-built-yet.md).
+
+## Related work
+
+- **CaMeL** (Debenedetti et al., *"Defeating Prompt Injections by Design"*, [arXiv:2503.18813](https://arxiv.org/abs/2503.18813)) separates a control-flow plan from untrusted data and checks policies before every tool call. Summonr takes a related approach by making the plan a reviewed, reusable **ritual** and enforcing grants, holds, and mana outside the model. Summonr does not yet track the provenance of individual values *(next: provenance-aware wards)*, and—like CaMeL—cannot stop a prompt injection from biasing the free text a model writes.

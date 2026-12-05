@@ -2,16 +2,19 @@
 
 Read this page if you are an AI agent (Claude Code, Codex, Gemini, or another assistant) helping a human build, test, or run Summonr rituals.
 
+> **If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.** See [Isolating your agent (Step Zero)](agent-isolation.md).
+
 ## The split: you build, the human holds authority
 
-When helping a person through Summonr, split the work cleanly:
+How you work depends on how the human isolated you:
 
-- **You do:** write and edit ritual YAML, run `summonr compile`, `rehearse`, `inscribe`, `run`, `drill`, `record`, `logs`, `receipt`, `verify`, and `assay`, read JSON envelopes, and fix compile or schema errors.
+- **MCP-only (no shell, recommended):** call `compile_ritual` and `propose_ritual` to draft and submit rituals (you cannot inscribe directly); once the human runs `proposal accept` and `familiar allow`, call `preview_ritual`, `run_ritual`, `drill_ritual`, `record_ritual`, `replay_ritual`, `get_record`, and `list_held_actions`.
+- **Separate OS user / container shell:** write YAML files, run `summonr compile` offline (or test in your own throwaway `SUMMONR_HOME`), and hand files or exact CLI commands to the human for their `SUMMONR_HOME`.
 - **Stop and hand back to the human:** every authority decision—
+  - `summonr proposal accept ...` / `reject` (and `inscribe` when the agent has no owner core access)
   - `summonr allow ...` and `summonr allow <ritual> --confirm --hash <hash>`
   - `summonr petition permit ...` and `summonr petition deny ...`
   - `summonr familiar new ...` and `summonr familiar allow ...`
-  - `summonr proposal accept ...` and `summonr proposal reject ...`
   - recording a new assay baseline (`summonr assay ... --baseline`)
 
 > **Do not cross the same-user shell boundary.** If you have a shell running as the same OS user as the human, the local core (`core.sock`, mode `0600`) authenticates by OS user credentials—so you technically *could* run `summonr allow` or `summonr petition permit` yourself (see [Isolating your agent](agent-isolation.md)). **Do not run owner-only commands.** Print the exact command and wait for the human to run it.

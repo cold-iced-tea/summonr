@@ -2,13 +2,16 @@
 
 This tutorial builds one **ritual** (a saved YAML procedure), `morning-brief`, from scratch. It assumes you are working **with an AI agent** (Claude Code, Codex, Gemini, or another assistant) alongside you.
 
-## How the two-player workflow works
+> **If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.**
 
-Each chapter splits the work the same way Summonr splits trust:
+## Step Zero: isolate your agent before Chapter 1
 
-- **Your agent builds:** every chapter has a **Hand this to your agent** block—a self-contained task your agent can execute with `--json` (drafting YAML, compiling, rehearsing, running, fixing errors). Point your agent at [For agents](../start/for-agents.md) first.
-- **You hold authority:** every owner-only decision (`allow`, `allow --confirm`, `petition permit`/`deny`, `familiar allow`, accepting proposals) sits in a **You do this yourself** section. **Before Chapter 1, run your agent as a separate OS user or give it Summonr over MCP only (no shell).** Same-user shell agents can reach `core.sock` and act as you; see [Isolating your agent](../start/agent-isolation.md) for the setup steps. That split is the lesson.
-- **You verify the checkpoint:** every chapter ends with a one- or two-line checkpoint you check before moving on. Every command also stays visible on the page so you can run the tutorial by hand without an agent.
+Before running Chapter 1, set up the real boundary so your agent cannot reach your `core.sock` or key files (see [Isolating your agent (Step Zero)](../start/agent-isolation.md)):
+
+- **Option A — MCP only, no shell (recommended):** create a familiar (`summonr familiar new builder`) in a temporary `SUMMONR_HOME` and connect your agent over `summonr --home "$SUMMONR_HOME" mcp --name builder` with shell disabled. Your agent uses MCP tools (`compile_ritual`, `propose_ritual`, `preview_ritual`, `run_ritual`, `drill_ritual`, `record_ritual`, `replay_ritual`, `get_record`, `list_held_actions`); **you** run `proposal accept`, `familiar allow`, `allow`, `--confirm`, `petition permit`, and `assay --baseline` in your own terminal.
+- **Option B — Separate OS user or container:** run your shell-capable agent as a separate OS user (or container) that cannot access your `$SUMMONR_HOME` (`chmod 700`). Your agent writes YAML and runs `summonr compile` offline (or tests in its own throwaway `SUMMONR_HOME`), and hands files to **you** to `inscribe`, `allow`, and `permit` in your `SUMMONR_HOME`.
+
+Point your agent at [For agents](../start/for-agents.md) before starting. Every command also stays visible on each page so you can run the tutorial by hand without an agent.
 
 ## Why it ends with a named familiar
 

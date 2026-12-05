@@ -11,9 +11,8 @@ See [Outcomes and exit codes](../language/outcomes.md) for receipt verification 
 
 > Read [For agents](../start/for-agents.md) and [Outcomes and exit codes](../language/outcomes.md).
 >
-> 1. Using the run ID `s-…` from Chapter 6, run `summonr record <RUN> --json`, `summonr receipt <RUN> --json`, and `summonr verify --json` (expect exit `0`).
-> 2. Export a verifiable slice (`summonr receipt export 1 2 chain-export.json`), verify it (`summonr verify chain-export.json --json`), and print the current chain mark (`summonr chain mark`).
-> 3. Report the token usage from the ledger, the verification result, and the chain mark string back to me.
+> 1. **MCP-only:** using the run ID `s-…` from Chapter 6, call `get_record(run_id: "<RUN>")` and report the token usage and held-write event back to me; stop and hand me the CLI verification commands below (`summonr receipt`, `summonr verify`, `summonr chain mark`, `summonr identity`, `summonr receipt export`) because chain export and verification are owner CLI commands.
+> 2. **Separate-user shell:** hand me the exact commands below to run in my own `SUMMONR_HOME` and verify `tampered.json` exits `15`.
 
 ## What the commands and outputs look like
 

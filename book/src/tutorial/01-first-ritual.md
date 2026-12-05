@@ -8,9 +8,9 @@ For full field syntax and built-in `data.*` operations, see [Ritual format](../l
 
 > Read [For agents](../start/for-agents.md), [Ritual format](../language/ritual-format.md), and [The `data` standard library](../language/data.md).
 >
-> 1. In a temporary `SUMMONR_HOME` (`export SUMMONR_HOME="$(mktemp -d)"`), write `morning-brief.yaml` (`language_version: 1`, `ritual: morning-brief`) that takes `raw_notes: {type: string}`, declares `reagents: {data: {select: [split, filter, count]}}` and `mana: {requests: 0, tool_calls: 10, items: 500, time: 10s}`, splits on `"\n"`, filters out blank lines and `#` comments, counts the remaining items, and returns `{count, items}`.
-> 2. Run `summonr compile morning-brief.yaml` (expect `valid: true`), `summonr inscribe morning-brief.yaml --json`, `summonr rehearse morning-brief --arg raw_notes="$RAW" --json`, and `summonr run morning-brief --arg raw_notes="$RAW" --wait --json` using `# Monday inbox\nDisk space at 95%\n\nReview PR #42\nOrder coffee beans`.
-> 3. Fix any compile errors and report the `outcome` (`returned`, exit `0`), `count` (`3`), and `items` back to me.
+> 1. Draft `morning-brief.yaml` (`language_version: 1`, `ritual: morning-brief`, `inputs: {raw_notes: {type: string}}`, `reagents: {data: {select: [split, filter, count]}}`, `mana: {requests: 0, tool_calls: 10, items: 500, time: 10s}`) that splits on `"\n"`, filters out blank lines and `#` comments, counts the remaining items, and returns `{count, items}`.
+> 2. **MCP-only:** call `compile_ritual` (expect `valid: true`), then `propose_ritual` and stop for me to run `proposal accept` and `familiar allow builder morning-brief`. Once I allow it, call `preview_ritual` and `run_ritual` (`name: "morning-brief"`) with `# Monday inbox\nDisk space at 95%\n\nReview PR #42\nOrder coffee beans`. **Separate-user shell:** run `summonr compile morning-brief.yaml` offline and hand me the file to `inscribe`, `rehearse`, and `run`.
+> 3. Report the `outcome` (`returned`, exit `0`), `count` (`3`), and `items` back to me.
 
 ## What the ritual and commands look like
 
@@ -84,7 +84,7 @@ $ summonr run morning-brief --arg raw_notes="$RAW" --wait
 
 ## You do this yourself
 
-No authority decision is needed yet: `data.*` is pure and blind to files, network, clocks, and models, so `morning-brief` holds zero grants.
+In MCP-only mode, accept your agent's proposal (`summonr proposal accept ID`) and allow it (`summonr familiar allow builder morning-brief`); in separate-user mode, run `summonr inscribe morning-brief.yaml`. No tool grants are needed yet: `data.*` is pure and blind to files, network, clocks, and models.
 
 ## Checkpoint
 
