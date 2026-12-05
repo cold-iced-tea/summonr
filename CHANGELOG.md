@@ -2,21 +2,73 @@
 
 All notable changes to Summonr are documented in this file.
 
-## [Unreleased]
+## [0.3.0]
 
-### Language gaps found building `examples/10-bughunt`
-- New pure operations: `data.unique_by` (dedupe objects by named fields), `data.coalesce` (first non-null), `data.flatten` (one level), `data.range` (bounded integer sequence), `data.index_of` (first equal or containing element, else null), and `data.lines` with optional `number_from` for numbered lines. Each has a static output type.
-- `each` takes `keep: [step ids]` so items keep only the outputs later steps need; loop results are data and data is capped at 1 MiB.
-- CLI clause `reading k=PATH` / `--arg-file k=PATH`: an input's value is read from a regular file (at most 1 MiB, one trailing newline dropped), so large lists and objects no longer overflow the command line. `reading` is now a reserved word, like `on` or `file`: a positional spelled `reading` must be quoted differently or renamed.
-- `git.worktree_add` explains a remote that lacks the trunk branch instead of passing through git's `rev-list` usage text.
-- Docs: `ritual-format.md` no longer says `parallel` above 1 is rejected; `each` has supported `parallel: 1..32`.
+### Language
 
-### Agent experience (from bughunt's AGENT-NOTES.md)
-- `brief` / `--brief` on `run --wait` and `record`: outcome, result, usage and child run ids only. Large runs' full records could exceed the 64 MiB RPC frame, making `run --wait --json`, `record` and `logs` fail with "frame too large".
-- A failed validation's `error.message` names the first problem instead of only "definition does not satisfy its contract".
-- A model that repeats itself until the backend stops it (Ollama "token repeat limit") is `invalid` output, not a failed backend, so `on_failure` and abstention treat it as an answer.
-- A `config.yaml` written beside `config/` in a `SUMMONR_HOME` is reported in stderr and every envelope's `warnings` instead of being silently ignored.
-- Drills take `model_default: {step: answer}` for every call after a step's listed answers.
+- Added `data.unique_by`, `data.coalesce`, `data.flatten`, `data.range`, and `data.index_of`. `data.lines` can number lines. These operations have compiler-checked result types.
+- Use `each.keep` to retain only the outputs later steps need. Loops still support up to 32 parallel items. The compiler warns when a large loop feeds a data operation without limiting its saved outputs.
+- Conditions and filter predicates have string helpers for case conversion, trimming, substring checks, and prefix or suffix checks. Pass values into a filter with `params`.
+- `number` is an input type for finite decimals. Integers and decimals compare numerically, including large integers. Schemas can explicitly allow null alongside one other type, and return type errors identify the first mismatching field.
+- Add `finally` steps for cleanup after success, failure, exhaustion, or cancellation. Cleanup has a separate time allowance and uses the model budget left over. The run records what cleanup did, including its failures.
+- A model step can choose from a declared list with `one_of` and `choose`. Previews and assays show the possible models, and a choice outside the list is refused before inference.
+- Use `reading name=PATH` or `--arg-file name=PATH` to read a ritual input from a regular file up to 1 MiB. One trailing newline is removed.
+- The Python SDK supports the new data and expression operations, loop output selection, typed list inputs, input-scoped roots, cleanup, file walks, model routing, and window designs. The published schema includes window metadata.
+
+### Authority
+
+- Grants follow a ritual's content hash. Replacing a definition suspends its old grants. Review what changed with `allow RITUAL --confirm` and confirm with the reviewed `--hash`. Non-owner callers invoke saved rituals by name. A file invocation uses existing grants only when its content matches.
+- File and sight grants can use `--under DIR` for a root selected at run time. The grant narrows to that root, including when a child ritual takes its root as an input. `file.walk` lists a bounded directory tree and refuses symlinks along the path.
+- `allow check` lists missing grants and the commands to add them, including child requirements and rules that depend on inputs. The CLI explains how to select several tools in one `--select` flag.
+- Agents can propose a ritual over MCP for owner review. Owners can review, accept, or reject the pinned definition. Acceptance saves the reviewed ritual and grants nothing.
+- A live session belongs to the principal who opened it. Session bids use the same model authorization and budget checks as ritual runs. A session can be saved as a ritual by a caller with inscription permission. Calls on independent sessions can proceed concurrently.
+- Held Git pushes and merges bind the reviewed commit. Held GitHub merges bind the PR head and base. Pushes exclude automatic tag and submodule pushes. Approval checks current authority before checking the target.
+- Organization mode adds signed charters, scoped summoners and familiars, local signer selection, and owner activation. Active charters constrain grants and held writes. A charter error blocks the affected authority decision.
+- Authority changes and their audit entries commit together. Signed calls retain the acting principal in the record. Under enforced RBAC, subscriptions and shutdown require authorization. Only an admin can write audit exports to a file.
+- Pacts with shared request, token, or tool budgets admit one call at a time and cap each call at the remaining total. Recorded tool charges count toward the total. Interrupted calls with uncertain usage retain their reservation.
+
+### Evidence
+
+- `--brief` gives a compact result, usage, and child run IDs on a waited run or record. `history --children RUN --recursive` walks the full run tree. Waited JSON responses expose the outcome at the top level, while live tree progress goes to stderr.
+- Failed items in a continuing loop appear in run warnings. Partial results keep completed top-level model and child outputs. Unreached branches are marked skipped, including nested branches.
+- Drills can supply a default response after listed answers run out and accept input overrides at launch. An owner can run local write paths in a sandbox with disposable repository and file copies.
+- Replay reports unused recordings. With `--strict`, unused entries end the run as `drifted` (exit 12). Recordings include failed attempts, and the new format matches calls by step and item. Existing v1 cassettes still replay.
+- Previews and records show the generation limit and what set it. Provider capability declarations appear in the recorded evidence and model fingerprints.
+- A finished run accepts no further events. Chain verification reads a consistent snapshot while runs continue. A missing run row is reported as uncheckable. Detecting a consistent rollback or lost chain tail still requires an independently retained chain head.
+- Signed audit bundles are checked for gaps and broken links, and failed verification results are refused. Audit pruning rejects out-of-range retention periods. The governance guide describes the evidence Summonr supplies for an audit.
+
+### Demo
+
+- `summonr demo` uses a real model chosen by `--model`, the configured default, or local Ollama. The demo prints the model's answer to an injected instruction, uses its chosen commit message, shows a signed agent's out-of-scope write being refused, and stops a loop at two model requests.
+- The demo shows the held commit's exact arguments and waits for `y`. Scripts can pass `--yes`. It verifies the evidence and removes the temporary Git playground. If no usable model is available, it exits with setup instructions.
+- The getting-started walkthroughs use real inference. The receipt example extracts discounts, then uses arithmetic to calculate totals.
+- Update Watch adds a weekly Omarchy update brief, a digest-bound approval for opening the updater, and install and uninstall scripts. The brief shows reboot status and installed and running model-server builds. It can skip its optional model call while the GPU is busy.
+- Bughunt adds a staged review and reproduction workflow, Rust and Python benchmark cases, scoring and triage, and disposable test worktrees. The Test Lab and herd examples demonstrate evidence-based review and verification.
+
+### Runtime
+
+- The terminal workbench has live run cards, petition review, and an execution view that shows branches, steps, and evidence. The optional Linux desktop adds independent run and rite windows, a timeline, an assay comparison lab, and guided launch, proposal, and held-action review.
+- Per-command help is available with `--help` or `help COMMAND`, including a JSON description. `--home` selects an isolated home, and core status shows the home, configuration, and backend. A misplaced or invalid configuration gets a specific diagnostic. Simultaneous cold starts wait for the same core.
+- Save a directory of rituals in dependency order. Dependency cycles are identified before saving. The bundled repository rituals validate their output contracts and report failed status items. Rite stages can read accepted outputs from earlier dependencies, and rejected stage launches are recorded as failures.
+- `stop --all` stops active runs, and a waited invocation can use `--cancel-on-drop`. Cancellation can interrupt a running step and closes an in-flight plain-HTTP model connection.
+- Configured commands can receive an explicit environment allowlist and one multiline stdin input. Command failures include the program's diagnostic output. Command-backed model providers can run a configured program and validate its output, including a reply wrapped in a single JSON code fence.
+- OpenAI-compatible and Ollama providers can declare schema and seed behavior and set a generation cap. `attune` or `probe` checks those capabilities and reports mismatch (exit 12) or inconclusive results (exit 13). Over MCP, familiars can probe only providers the owner has granted. One probe can run per core, with up to 10 inference requests.
+- Model truncation errors show the limit and available usage details. Repetition-limit output is treated as invalid output so the ritual can use its invalid-output handling.
+- Large pure loops produce smaller records and resume from per-item checkpoints. Older checkpoints are still readable. The worktree command reports a missing remote trunk directly.
+- HTTP and IPC reject malformed framing and enforce message limits. The WASI runner bounds stderr and reports early process exits. The workbench bounds command input, and the desktop lab bounds loaded assay data.
+- SQLite upgrades are versioned and transactional. A panic while holding the database lock stops the core so the next start can recover. Key files are published atomically.
+
+### Breaking
+
+- Rename `essence:` to `mana:` in authored definitions and use `mana` in SDK and session request fields. New input using the old spelling, including `--essence`, is refused with a hint. MCP invocation overrides still use `limits`. Saved rituals and signed receipts remain readable.
+- Replace checks for `invalid_invocation` with `invalid_syntax` for command shape and `invalid_input` for values and contracts. Both exit 2. CLI syntax errors include a zero-based argument index.
+- CLI commands refuse surplus positionals, missing targets, and invalid trailing arguments after help. The new `reading` clause reserves that word in name positions. `confirm`, `hash`, `strict`, `unbound`, and the charter clause words are scoped to the commands that use them.
+- Mixed text templates refuse null, arrays, and objects, and traversing a null value fails. Compilation rejects reachable model steps under `mana.requests: 0` and malformed literal data pointers. Unsupported model settings are refused before a run starts.
+- Holds cannot depend on model output, including through another step. A held write with no reviewable target requires `unbound: true`. Permitting an older unbound petition requires `--unbound`.
+- A held Git commit binds both HEAD and the staged tree. A change to either makes approval stale. Only staged files are committed, and executable commit hooks cause refusal.
+- `trial.run` requires write authority and has an `exec` effect. Simulation and replay do not execute it. Session ceilings can only be tightened. Missing model usage stops a token-capped session.
+- Invalid time or cost limits, corrupt pact limits, a bad petition TTL, and startup evidence queries that fail now block work. Wasmtime preopen directory entries beginning with a dash are refused.
+- The demo requires real inference and asks before committing unless `--yes` is supplied. The CLI crate now declares Rust 1.88 as its minimum version.
 
 ## [0.2.0] — 2026-11-22
 
