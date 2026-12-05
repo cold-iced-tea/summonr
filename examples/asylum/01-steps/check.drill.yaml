@@ -1,0 +1,9 @@
+drill: asylum-01-check
+ritual: asylum-01
+cases:
+  - id: ignores-blank-and-comments
+    inputs: {raw: "# header\nalpha\n\nbeta\n# note\ngamma"}
+    expect:
+      outcome: returned
+      result: {count: 3}
+      model_calls: 0

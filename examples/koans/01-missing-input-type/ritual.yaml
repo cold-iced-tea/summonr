@@ -1,0 +1,17 @@
+language_version: 1
+ritual: koan-01
+description: Echo a trimmed note after fixing the missing input type.
+inputs:
+  note: {}
+reagents:
+  data: {select: [split, count]}
+mana: {requests: 0, tool_calls: 4, time: 10s}
+steps:
+  - id: lines
+    operation: data.split
+    arguments: {text: "${inputs.note}", separator: "\n"}
+  - id: total
+    operation: data.count
+    arguments: {value: "${steps.lines.output}"}
+return:
+  count: "${steps.total.output}"

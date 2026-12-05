@@ -1,0 +1,134 @@
+# Install and `summonr demo`
+
+Summonr is a single Rust binary with SQLite bundled, supported on **Linux and other Unix systems** (Windows is not supported because the local core uses Unix domain sockets). You need **Rust 1.88 or newer** (edition 2021), a **C compiler and linker** (for bundled SQLite), **Git**, and a real model backend for rituals that call a model—local Ollama (`ollama serve` + `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic. (`cargo test` runs offline once the Cargo cache is populated.)
+
+## Build and install
+
+Clone the repository and build the binary (a cold build fetches Rust crate dependencies):
+
+```bash
+git clone https://github.com/cold-iced-tea/summonr
+cd summonr
+cargo build            # debug binary at target/debug/summonr
+cargo test             # full test suite (offline once Cargo cache is populated)
+```
+
+To use the debug binary in the current shell only: `export PATH="$PWD/target/debug:$PATH"`. To install `summonr` persistently onto your `PATH`:
+
+```bash
+cargo install --locked --path .     # installs to ~/.cargo/bin/summonr
+```
+
+Or install a release build to `~/.local/bin`:
+
+```bash
+cargo build --release
+install -m 755 target/release/summonr ~/.local/bin/summonr
+```
+
+Verify the binary:
+
+```console
+$ summonr version
+summonr 0.3.0
+```
+
+## Connect a model
+
+Bring a real model before running `summonr demo` or the tutorial. With Ollama, start the server (`ollama serve` if not already running) and pull the default model (`ollama pull qwen3:4b`). You can also use any OpenAI-compatible or Anthropic endpoint by passing `--model PROVIDER/MODEL` or setting `default_model` in `config.yaml`:
+
+| Model id | Backend |
+| --- | --- |
+| `ollama/MODEL` | Local or remote Ollama server (default `http://127.0.0.1:11434`, override with `ollama_url`, `SUMMONR_OLLAMA_URL`, or `OLLAMA_HOST`) |
+| `openai/MODEL` | OpenAI-compatible `/v1/chat/completions` endpoint (`openai_url` / `SUMMONR_OPENAI_URL` and `OPENAI_API_KEY`) |
+| `anthropic/MODEL` | Anthropic `/v1/messages` endpoint (`anthropic_url` / `SUMMONR_ANTHROPIC_URL` and `ANTHROPIC_API_KEY`) |
+| `PROVIDER/MODEL` | Named provider in `config.yaml` under `providers:` (`kind: openai \| anthropic \| ollama \| command`) |
+
+For a local OpenAI-compatible server (llama.cpp, vLLM, LiteLLM, etc.), write `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.yaml` when `SUMMONR_HOME` is unset) and export the key variable in your shell:
+
+```yaml
+default_model: local/qwen
+providers:
+  local:
+    kind: openai
+    url: http://127.0.0.1:8080
+    api_key_env: LOCAL_LLM_API_KEY
+```
+
+`summonr demo` checks the provider's model list before running. See [Configuration and providers](../runtime/config.md) for full provider configuration details.
+
+## Run `summonr demo`
+
+Run `summonr demo` inside any Git repository (outside a repo, it uses a small disposable playground). It reads recent Git history (`git.log`, read-only on that repo), counts and groups commits in deterministic `data` code, asks one bounded model step to draft release notes, holds writing `RELEASE-NOTES.draft.md` as a **petition**, prints what it was allowed to touch and spent, verifies the signed **epitaph**, and deletes its ephemeral `SUMMONR_HOME`.
+
+- **Interactive prompt:** at `Write this draft? [y/N]`, pressing **Enter** declines cleanly (`Draft declined. No file written.`). Type `y` to write `RELEASE-NOTES.draft.md`, or pass `--yes` for non-interactive scripts.
+- **No model available:** if no usable real model is found, `summonr demo` prints setup instructions and exits **`8`** (with `--json`, returns error code `backend_unavailable`). Run `summonr demo --boundaries` for the prompt-injection, budget-stop, and bound-commit scenario, or `summonr demo --help` for all flags.
+
+*(Pasted output below comes from Gemma 4 26B on a local OpenAI-compatible server configured as `gemma/local-worker`, run in a clone of the Summonr repo; run with `--model ollama/qwen3:4b` or omit `--model` to use your configured default or local Ollama.)*
+
+```console
+$ summonr demo --model gemma/local-worker
+SUMMONR DEMO · release notes for ~/code/summonr
+30 commits, 2 authors, 384 files (counted in code)
+Commit types: 10 other, 1 chore, 5 fix, 6 feat, 1 test, 6 docs, 1 bench
+
+Model (gemma/local-worker) drafted a held write to RELEASE-NOTES.draft.md:
+
+# Version 0.3.0 Release
+
+## Highlights
+
+- Renamed essence to mana
+- Introduced organizational tree features including charters and scopes
+- Added demo capabilities for model refusal and budget management
+- Implemented per-provider output caps and attunement
+
+## Fixes
+
+- Improved system robustness regarding limits, migrations, and lock safety
+- Refined grammar rules for keyword scopes and organizational charters
+- Resolved issues with authority and evidence fundamentals
+- Fixed flaky behavior in fake HTTP backends
+
+This release introduces organizational tree structures, renames essence to mana, and improves system robustness and grammar precision.
+
+Write this draft? [y/N]
+Draft declined. No file written.
+Allowed: read the git log of this repo; write one file (held). Nothing else.
+Spent: 1 of 1 model requests, 950 tokens.
+Receipt: verified.
+Next: have your agent write a ritual for you → https://github.com/cold-iced-tea/summonr/blob/master/book/src/tutorial/03-your-agent-writes-one.md
+```
+
+Pass `--json` (`summonr demo --yes --json`) to inspect the structured JSON envelope.
+
+## Isolate experiments with `SUMMONR_HOME`
+
+Without `SUMMONR_HOME`, Summonr uses your default user state and **grimoire** (your store of saved rituals). Whenever you experiment or follow a tutorial, point `SUMMONR_HOME` at a temporary directory so your real state is never touched:
+
+```bash
+export SUMMONR_HOME="$(mktemp -d)"
+```
+
+Commands that need the **core** (Summonr's background service) start it automatically on first use. Check or stop it explicitly with:
+
+```console
+$ summonr core status
+No core is running. Any command starts one.
+$ summonr core stop
+No core is running.
+```
+
+After rebuilding or reinstalling the binary, run `summonr core restart` to reload the core without losing state.
+
+## Build this book and run checks locally
+
+The book requires `mdbook`, and offline verification scripts live in `scripts/` (including `scripts/check_offline.py` and `scripts/release-check.sh`):
+
+```bash
+cargo install mdbook --locked
+mdbook build book
+python3 -B scripts/check_offline.py
+```
+
+Open `book/build/index.html`, or run `mdbook serve book` for live reload while editing.

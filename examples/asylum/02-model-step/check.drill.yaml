@@ -1,0 +1,11 @@
+drill: asylum-02-check
+ritual: asylum-02
+cases:
+  - id: accepts-high-severity
+    inputs: {note: "Primary database is down and replicas are lagging."}
+    model:
+      judge: [{severity: high, reason: "database outage"}]
+    expect:
+      outcome: returned
+      result: {severity: high}
+      model_calls: 1

@@ -1,0 +1,17 @@
+language_version: 1
+ritual: asylum-01
+description: Count non-empty, non-comment lines using only pure data operations.
+inputs:
+  raw: {type: string}
+reagents:
+  data: {select: [split, filter, count]}
+mana: {requests: 0, tool_calls: 10, items: 100, time: 10s}
+steps:
+  - id: lines
+    operation: data.split
+    arguments: {text: "${inputs.raw}", separator: "\n"}
+  - id: total
+    operation: data.count
+    arguments: {value: "${steps.lines.output}"}
+return:
+  count: "${steps.total.output}"

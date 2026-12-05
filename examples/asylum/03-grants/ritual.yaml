@@ -1,0 +1,16 @@
+language_version: 1
+ritual: asylum-03
+description: Read one note from /tmp/asylum-03/inbox under an exact grant.
+inputs:
+  name: {type: string}
+reagents:
+  file: {select: [read_text]}
+requires:
+  - {reagent: file, action: read_text, on: {root: /tmp/asylum-03/inbox}}
+mana: {requests: 0, tool_calls: 4, time: 10s}
+steps:
+  - id: body
+    operation: file.read_text
+    arguments: {root: /tmp/asylum-03/inbox, path: "${inputs.name}"}
+return:
+  text: "${steps.body.output.text}"

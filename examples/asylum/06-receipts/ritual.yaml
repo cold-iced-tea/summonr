@@ -1,0 +1,17 @@
+language_version: 1
+ritual: asylum-06
+description: Pure ritual used to verify, export, and tamper-test signed epitaphs.
+inputs:
+  items: {type: string}
+reagents:
+  data: {select: [split, count]}
+mana: {requests: 0, tool_calls: 4, time: 10s}
+steps:
+  - id: parts
+    operation: data.split
+    arguments: {text: "${inputs.items}", separator: ","}
+  - id: total
+    operation: data.count
+    arguments: {value: "${steps.parts.output}"}
+return:
+  count: "${steps.total.output}"

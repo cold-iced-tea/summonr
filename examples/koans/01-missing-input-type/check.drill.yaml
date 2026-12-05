@@ -1,0 +1,9 @@
+drill: koan-01-check
+ritual: koan-01
+cases:
+  - id: counts-two-lines
+    inputs: {note: "first\nsecond"}
+    expect:
+      outcome: returned
+      result: {count: 2}
+      model_calls: 0

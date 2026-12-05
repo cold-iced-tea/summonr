@@ -1,0 +1,100 @@
+# CLI reference
+
+Every Summonr command accepts two spellings: **keyword form** (`invoke tidy-note given name=monday.md`) and **plain/flag form** (`run tidy-note --arg name=monday.md`). Set `style: flag` or `style: keyword` in `config.yaml` to choose which spelling appears in help and suggestions.
+
+Run `summonr help --json` or `summonr <command> --help --json` for machine-readable descriptors.
+
+## Commands (generated from `summonr help --json`)
+
+| Plain / flag spelling | Keyword spelling | Meaning |
+| --- | --- | --- |
+| `compile` | `validate` | Check a ritual file offline and return its compiled contract |
+| `run` | `invoke` | Execute a saved ritual or a ritual file |
+| — | `rehearse` | Validate and preview an invocation without executing it |
+| `save` | `inscribe` | Save a ritual file (or live session) as a new versioned ritual |
+| `session` | `summon` | Open an interactive summon session (or `list` / `close ID`) |
+| `system` | `soul` | Set or inspect the system prompt of a live summon session |
+| `attach` | `bind` | Attach a file or text binding to a live summon session |
+| `configure` | `imbue` | Set model settings or mana limits on a live summon session |
+| `ask` | `bid` | Send a bounded prompt turn to a live summon session |
+| `forget` | `lethe` | Trim or clear conversation turns from a live summon session |
+| `experiment` | `sweep` | Run a parameter sweep over models, settings, or cases |
+| `score` | `judge` | Score an experiment's trials against expected outputs or a touchstone |
+| `rank` | `weigh` | Rank variants in an experiment or compare two experiments |
+| `reconcile` | `fence` | List or reconcile fenced external effects: list [SUMMON], apply KEY, clear KEY |
+| `rituals` | `grimoire` | List saved rituals; `read NAME` shows one |
+| `allow` | `grant` | Give a ritual standing permission to use selected tools within a scope until revoked |
+| `disallow` | `revoke` | Withdraw matching authority |
+| `list` | `circle` | List active summons |
+| `shell` | `console` | Open the persistent command workbench with live status |
+| `queue` | `job` | Shared result work: create FILE, work NAME, status NAME, item NAME ITEM, retry NAME ITEM |
+| `registry` | `reliquary` | Signed ritual packs: publish, retract, add/remove PEER, list, show, inscribe, export, import |
+| `workflow` | `rite` | Multi-stage rites with gates and assumptions: rehearse, start, advance, list, show, events, falsify, assert |
+| — | `audit` | Inspect or verify the tamper-evident administrative audit log |
+| — | `operator` | Manage RBAC operator keys and roles: new, add, list, revoke |
+| — | `org` | Signed org tree: init, charter, admit, activate, tree, show |
+| — | `rbac` | Manage RBAC roles, reagent permissions, and actor bindings |
+| `panel` | `daemon` | Open the daemon status panel; closing it leaves work running |
+| `watch` | `scry` | Open the observer; closing it never stops work |
+| `wait` | `await` | Block until a summon ends |
+| `stop` | `banish` | Request graceful termination of a summon |
+| `resume` | `revive` | Resume an exhausted, cancelled, or interrupted summon from its last checkpoint |
+| — | `recast` | Branch from an earlier checkpoint of an ended summon: RUN STEP |
+| `tail` | `follow` | Follow a summon's live events until it ends |
+| — | `key` | Manage keys: new FILE, init-root FILE, sign-grant ... |
+| — | `demo` | Watch an agent hit a grant boundary, exhaust its budget, and ask before committing |
+| `history` | `graveyard` | List ended summons |
+| `receipt` | `epitaph` | A run's signed epitaph: RUN, RUN reveal PART, or export FROM TO FILE |
+| — | `chain` | This core's epitaph chain: show the head, or `chain mark` to print a shareable mark |
+| — | `witness` | Witnessing: PEER to submit this chain, accept NAME key K, list, drop NAME, tsa URL |
+| — | `verify` | Check this chain, a chain mark, or an exported or revealed file |
+| `serve-signed` | `listen` | Accept signed requests from other devices: listen ADDRESS:PORT |
+| `whoami` | `identity` | Show this core's public key and fingerprint |
+| `record` | `elegy` | Read one summon's complete record |
+| `logs` | `ledger` | Read one summon's chronological events |
+| `test` | `assay` | Run an assay set; record a baseline or check drift |
+| `cases` | `drill` | Run scripted drill cases with optional input overrides for every case; writes are simulated |
+| `probe` | `attune` | Probe a model's declared provider capabilities |
+| `tools` | `satchel` | List available reagents and their tools |
+| `agent` | `familiar` | Manage signing identities and their grants for rituals, pacts, and provider probes |
+| `peers` | `peer` | Pinned remote cores: add NAME url URL key K, list, remove NAME |
+| `contract` | `pact` | Agent-to-agent contracts: offer PEER FILE, fetch PEER, list, show P, agree/decline P, call P given k=v, accept/reject P CALL, status P CALL, history P, export P FILE, admit NAME key K, limit P k=v, end P |
+| `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all |
+| `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |
+| `dataset export FILE` | `exhume FILE` | Export ended runs' model steps as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |
+| `sample` | `glean` | Sample real runs of a ritual as unlabeled assay cases |
+| — | `mcp` | Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR` |
+| — | `core` | Run the core; `daemon` observes it; `core stop` ends it; `core restart` reloads it |
+| — | `help` | Show this help |
+| — | `version` | Print the version |
+
+## Global flags
+
+| Flag | Keyword form | Effect |
+| --- | --- | --- |
+| `--json` | `returning json` | Print one machine-readable JSON envelope |
+| `--home PATH` | — | Override `SUMMONR_HOME` for this invocation (accepted anywhere on the line) |
+| `--help` | — | Print command help (with `--json`, returns a structured descriptor) |
+
+## JSON envelope
+
+Every command with `--json` returns one JSON object on stdout:
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "outcome": "returned",
+  "data": {},
+  "error": null,
+  "warnings": []
+}
+```
+
+- `ok` reports transport/command acceptance (`true` even when a completed run ends `exhausted`, `invalid`, or `drifted`).
+- `outcome` reports the run verdict when applicable (`returned`, `abstained`, `exhausted`, `invalid`, `drifted`, `failed`, `cancelled`, `unverified`, `interrupted`).
+- When `ok` is `false`, `error` holds `{code, message}` (for example `not_authorized`, with `data.grant_commands` listing the exact `summonr allow` commands).
+
+## Exit codes
+
+See [Outcomes and exit codes](../language/outcomes.md) for the complete exit code table (`0`, `1`, `2`, `3`, `4`, `5`, `7`, `8`, `10`, `11`, `12`, `13`, `14`, `15`).

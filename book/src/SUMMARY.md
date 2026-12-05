@@ -2,89 +2,140 @@
 
 [Introduction](introduction.md)
 
-# Part I — Foundations (Easy to Learn)
+# Start
 
-- [Installation & core lifecycle](getting-started/installation.md)
-- [Your first ritual](getting-started/first-ritual.md)
-- [Finding your way](getting-started/orientation.md)
-- [Glossary](getting-started/glossary.md)
+- [What Summonr is](start/what-summonr-is.md)
+- [Core ideas](start/core-ideas.md)
+- [Install and `summonr demo`](start/install.md)
+- [The words](start/words.md)
+- [For agents](start/for-agents.md)
+- [Isolating your agent](start/agent-isolation.md)
 
-# Part II — Learning by Example
+# The Asylum: prove the fundamentals
 
-- [The tutorial arc](examples/index.md)
-  - [1. Pure code and validation (no model)](examples/01-no-model.md)
-  - [2. Adding one bounded judgment](examples/02-first-judgment.md)
-  - [3. Model reads, code computes](examples/03-model-reads-code-adds.md)
-  - [4. Call a model only for ambiguous forms](examples/04-only-when-needed.md)
-  - [5. Batches, parallelism, and recovery](examples/05-batches-and-budgets.md)
-  - [6. Handing a ritual to your agent](examples/06-agents.md)
-  - [7. Measuring quality with assays](examples/07-assays.md)
-  - [8. What to build next](examples/08-ideas.md)
+- [Overview](asylum/index.md)
+  - [1. Steps](asylum/01-steps.md)
+  - [2. A model step](asylum/02-model-step.md)
+  - [3. Grants](asylum/03-grants.md)
+  - [4. Mana](asylum/04-mana.md)
+  - [5. Holds](asylum/05-holds.md)
+  - [6. Receipts](asylum/06-receipts.md)
+  - [7. The boss](asylum/07-boss.md)
 
-# Part III — Mastering the Architecture
+# Tutorial: build your vizier
 
-- [Deterministic work, deliberate inference](concepts/determinism.md)
-- [Language & compiler](concepts/rituals.md)
-  - [Tutorial: Composing a ritual](guides/composing-rituals.md)
-  - [Tutorial: Live summons & bindings](guides/live-sessions.md)
-  - [Tutorial: Research & model evaluation](guides/research-workflows.md)
-  - [Writing clean rituals](guides/writing-rituals.md)
-  - [Validating before inference](guides/validation.md)
-  - [Python authoring and strict JSON](guides/python-authoring.md)
-- [Runtime, authority & budgets](concepts/core.md)
-  - [Authority and capability narrowing](concepts/authority.md)
-  - [Mana: limits and atomic reservations](concepts/mana.md)
-  - [Durability, checkpoints, and `revive`](concepts/reliability.md)
-  - [Safe building: cassettes, simulation, drills](guides/safe-building.md)
-- [Operations, UI & evaluation](guides/workbench.md)
-  - [Watching runs (`scry`)](guides/observer.md)
-  - [Developing and testing](guides/development.md)
-  - [Provider attunement and probes](attune.md)
-  - [Assays, touchstones, and drift](concepts/assays.md)
-  - [Exporting a dataset from runs](schools/necromancy/dataset.md)
-  - [Efficiency and delegation evidence](concepts/evaluation.md)
-  - [Calling rituals from another agent (MCP)](guides/agents.md)
-  - [Shared jobs and workers](guides/shared-jobs.md)
-  - [Repositories: `git`, `gh`, and `trial`](guides/repositories.md)
-- [Cryptographic evidence & cross-party pacts](concepts/evidence.md)
-  - [Identity: keys, familiars, and peers](concepts/identity.md)
-  - [Organizations: the signed org tree](concepts/organizations.md)
-  - [Epitaphs, petition seals, and witnesses](concepts/epitaphs.md)
-  - [Pacts: agent-to-agent contracts](concepts/pacts.md)
-  - [Running pacts across three devices](guides/pacts-three-devices.md)
-  - [Reliquary: signed ritual packs](concepts/reliquary.md)
-  - [Rites: multi-stage workflows](concepts/rites.md)
+- [Overview](tutorial/index.md)
+  - [1. A ritual with no model](tutorial/01-first-ritual.md)
+  - [2. Grants: refused before you allow](tutorial/02-grants.md)
+  - [3. Have your agent write one](tutorial/03-your-agent-writes-one.md)
+  - [4. Asking a model](tutorial/04-asking-a-model.md)
+  - [5. Mana](tutorial/05-mana.md)
+  - [6. Petitions](tutorial/06-petitions.md)
+  - [7. Receipts and records](tutorial/07-receipts.md)
+  - [8. Testing](tutorial/08-testing.md)
+  - [9. Composition](tutorial/09-composition.md)
+  - [10. Your vizier](tutorial/10-your-vizier.md)
+- [After the tutorial: trust escalation](after-the-tutorial.md)
 
-# Part IV — Governance & Audit Evidence
+# Koans
 
-- [Governance & Audit Evidence](governance/index.md)
-  - [Deterministic Boundaries & Redaction](governance/deterministic-boundaries.md)
-  - [Access Control & Least Privilege](governance/access-control.md)
-  - [Tamper-Evident Audit Trails](governance/audit-trails.md)
+- [Overview](koans/index.md)
+  - [01. Missing input type](koans/01-missing-input-type.md)
+  - [02. Schema mismatch](koans/02-schema-mismatch.md)
+  - [03. Mana too small](koans/03-mana-too-small.md)
+  - [04. Missing grant](koans/04-missing-grant.md)
+  - [05. Use code, not a model](koans/05-use-code-not-model.md)
 
-# Part V — Reference & Horizon
+# By example
 
-- [Runtime capabilities](reference/capabilities.md)
-- [Ritual file format](reference/ritual-format.md)
-- [References and conditions](reference/expressions.md)
-- [Commands and clauses](reference/cli.md)
-- [The standard library](reference/standard-library.md)
-- [Pure `data` operations](reference/data.md)
-- [Scoped file operations](reference/file.md)
-- [The `sight` reagent](reference/sight.md)
-- [Scoped HTTP operations](reference/http.md)
-- [The `mail` reagent](reference/mail.md)
-- [The `git`, `gh`, and `trial` reagents](reference/git.md)
-- [MCP-backed stdio reagents](reference/mcp-reagents.md)
-- [Configuration and files](reference/config.md)
-- [Outcomes and exit codes](reference/outcomes.md)
+- [Overview](examples/index.md)
+  - [An AI on-call engineer](examples/on-call.md)
+  - [Check a service manifest](examples/check-manifest.md)
+  - [Read a receipt, add in code](examples/receipt-total.md)
+  - [Route a contact form](examples/route-form.md)
+  - [Redact a document](examples/redact-document.md)
 
----
+# The language
 
-- [Working with bounded intelligence (directions)](directions/index.md)
-  - [Live summons and persistent beings](directions/live-summons.md)
-  - [Directors and contracted work](directions/directors.md)
-  - [Research, harvesting, and laboratories](directions/laboratories.md)
-  - [Worlds and perspectives](directions/worlds.md)
-- [Proofs and cross-party contracts](planned-features.md)
-- [Implementation status (`not-built-yet`)](not-built-yet.md)
+- [Ritual format](language/ritual-format.md)
+- [Types](language/types.md)
+- [Expressions](language/expressions.md)
+- [Templates](language/templates.md)
+- [The `data` standard library](language/data.md)
+- [Schemas](language/schemas.md)
+- [Outcomes and exit codes](language/outcomes.md)
+
+# Reagents
+
+- [`file`](reagents/file.md)
+- [`http`](reagents/http.md)
+- [`git`](reagents/git.md)
+- [`gh`](reagents/gh.md)
+- [`mail`](reagents/mail.md)
+- [`cmd`](reagents/cmd.md)
+- [`sight`](reagents/sight.md)
+- [`trial`](reagents/trial.md)
+- [MCP reagents](reagents/mcp.md)
+- [WebAssembly (`wasm`) reagents](reagents/wasm.md)
+
+# Conjuration, the art of calling helpers
+
+- [Overview](schools/conjuration/index.md)
+- [Live sessions](schools/conjuration/sessions.md)
+- [Pacts](schools/conjuration/pacts.md)
+- [Reliquary](schools/conjuration/reliquary.md)
+
+# Abjuration, the study of wards
+
+- [Overview](schools/abjuration/index.md)
+- [Authority model](schools/abjuration/authority.md)
+- [Operators and RBAC](schools/abjuration/rbac.md)
+- [Org charters](schools/abjuration/org-charters.md)
+- [What Summonr does not claim](schools/abjuration/limits.md)
+
+# Evocation, the art of calling forth
+
+- [Overview](schools/evocation/index.md)
+- [Shared jobs](schools/evocation/jobs.md)
+- [Rites](schools/evocation/rites.md)
+- [Not built yet: triggers](schools/evocation/triggers.md)
+
+# Divination, the art of seeing
+
+- [Overview](schools/divination/index.md)
+- [Workbench, observer, and desktop](schools/divination/workbench.md)
+- [Audit log and evidence](schools/divination/audit-and-evidence.md)
+
+# Necromancy, the art of raising the dead
+
+- [Overview](schools/necromancy/index.md)
+- [Cassettes (record and replay)](schools/necromancy/cassettes.md)
+- [Exporting a dataset (`exhume`)](schools/necromancy/dataset.md)
+
+# Alchemy, the craft of testing and refining
+
+- [Overview](schools/alchemy/index.md)
+- [Drills](schools/alchemy/drills.md)
+- [Assays and drift](schools/alchemy/assays.md)
+- [Experiments and gleaning](schools/alchemy/experiments.md)
+- [Attune](schools/alchemy/attune.md)
+
+# Enchantment, the craft of imbuing
+
+- [Overview](schools/enchantment/index.md)
+
+# Transmutation, the art of change
+
+- [Overview](schools/transmutation/index.md)
+
+# Reference
+
+- [The core and its files](runtime/core.md)
+- [Configuration and providers](runtime/config.md)
+- [CLI reference](cli-mcp/cli.md)
+- [MCP reference](cli-mcp/mcp.md)
+
+# Status and contributing
+
+- [What is not built yet](not-built-yet.md)
+- [Architecture, source map, and tests](contributing/architecture.md)

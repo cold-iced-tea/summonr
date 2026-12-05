@@ -1,0 +1,32 @@
+language_version: 1
+ritual: koan-03
+description: Raise mana.requests so all three notes finish without exhausting.
+inputs:
+  raw_notes: {type: string}
+model: ollama/qwen3:4b
+settings: {temperature: 0}
+reagents:
+  data: {select: [split, filter]}
+mana: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}
+steps:
+  - id: lines
+    operation: data.split
+    arguments: {text: "${inputs.raw_notes}", separator: "\n"}
+  - id: items
+    operation: data.filter
+    arguments: {values: "${steps.lines.output}", predicate: "trim(item) != ''"}
+  - id: triaged
+    each: note in steps.items.output
+    steps:
+      - id: classify
+        model:
+          instructions: Classify as urgent or normal. Return JSON with priority.
+          prompt: "${note}"
+          schema:
+            type: object
+            additionalProperties: false
+            required: [priority]
+            properties:
+              priority: {type: string, enum: [urgent, normal]}
+return:
+  triaged: "${steps.triaged.output}"

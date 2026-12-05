@@ -1,0 +1,50 @@
+# Owner-configured commands for the AI on-call engineer example.
+# Copy or include this under $SUMMONR_HOME/config/config.yaml alongside your model provider.
+commands:
+  svc-status:
+    program: podman
+    args:
+      - inspect
+      - --format
+      - '{"image":"{{.ImageName}}","image_id":"{{.Image}}","status":"{{.State.Status}}","exit_code":{{.State.ExitCode}},"restarts":{{.RestartCount}}}'
+      - "${service}"
+    cwd: /tmp
+    effect: read
+    params:
+      service: {enum: [payments-api]}
+
+  svc-digest:
+    program: podman
+    args: [inspect, --format, "{{.Image}}", "${service}"]
+    cwd: /tmp
+    effect: read
+    params:
+      service: {enum: [payments-api]}
+
+  svc-logs:
+    program: podman
+    args: [logs, --tail, "${lines}", "${service}"]
+    cwd: /tmp
+    effect: read
+    params:
+      service: {enum: [payments-api]}
+      lines: {enum: ["20", "50", "100"]}
+
+  svc-restart:
+    program: podman
+    args: [restart, "${service}"]
+    cwd: /tmp
+    effect: write
+    digest_command: svc-digest
+    params:
+      service: {enum: [payments-api]}
+
+  svc-rollback:
+    program: podman
+    args: [run, --replace, -d, --name, "${service}", "localhost/${service}:${target_tag}"]
+    cwd: /tmp
+    effect: write
+    digest_command: svc-digest
+    params:
+      service: {enum: [payments-api]}
+      target_tag: {enum: [v1]}

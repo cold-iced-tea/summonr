@@ -1,0 +1,45 @@
+language_version: 1
+ritual: asylum-07
+description: Read notes, classify under a 2-request ceiling, and hold writing brief.md.
+model: ollama/qwen3:4b
+settings: {temperature: 0}
+reagents:
+  data: {select: [split, filter, count]}
+  file: {select: [read_text, write_text]}
+requires:
+  - {reagent: file, action: read_text, on: {root: /tmp/asylum-07/in}}
+  - {reagent: file, action: write_text, on: {root: /tmp/asylum-07/out}}
+mana: {requests: 2, tokens: 4000, tool_calls: 12, items: 50, time: 60s}
+steps:
+  - id: raw
+    operation: file.read_text
+    arguments: {root: /tmp/asylum-07/in, path: "notes.txt"}
+  - id: lines
+    operation: data.split
+    arguments: {text: "${steps.raw.output.text}", separator: "\n"}
+  - id: triaged
+    each: note in steps.lines.output
+    steps:
+      - id: classify
+        model:
+          instructions: Classify the note as urgent or normal. Return JSON with priority.
+          prompt: "${note}"
+          schema:
+            type: object
+            additionalProperties: false
+            required: [priority]
+            properties:
+              priority: {type: string, enum: [urgent, normal]}
+  - id: n
+    operation: data.count
+    arguments: {value: "${steps.triaged.output}"}
+  - id: save
+    operation: file.write_text
+    arguments:
+      root: /tmp/asylum-07/out
+      path: "brief.md"
+      text: "# Asylum brief\n\nTriaged ${steps.n.output} notes.\n"
+    hold: true
+return:
+  count: "${steps.n.output}"
+  petition: "${steps.save.output.petition}"

@@ -1,0 +1,25 @@
+language_version: 1
+ritual: asylum-02
+description: Classify an incident note into low, medium, or high severity.
+inputs:
+  note: {type: string}
+model: ollama/qwen3:4b
+settings: {temperature: 0}
+mana: {requests: 1, tokens: 2000, time: 60s}
+steps:
+  - id: judge
+    model:
+      instructions: >-
+        Classify the incident severity as low, medium, or high, with a short reason.
+        Return JSON with severity and reason.
+      prompt: "${inputs.note}"
+      schema:
+        type: object
+        additionalProperties: false
+        required: [severity, reason]
+        properties:
+          severity: {type: string, enum: [low, medium, high]}
+          reason: {type: string}
+return:
+  severity: "${steps.judge.output.severity}"
+  reason: "${steps.judge.output.reason}"

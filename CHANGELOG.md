@@ -39,11 +39,17 @@ All notable changes to Summonr are documented in this file.
 
 ### Demo
 
-- `summonr demo` uses a real model chosen by `--model`, the configured default, or local Ollama. The demo prints the model's answer to an injected instruction, uses its chosen commit message, shows a signed agent's out-of-scope write being refused, and stops a loop at two model requests.
-- The demo shows the held commit's exact arguments and waits for `y`. Scripts can pass `--yes`. It verifies the evidence and removes the temporary Git playground. If no usable model is available, it exits with setup instructions.
+- `summonr demo` does real work: run inside any Git repository, it reads recent history with the new read-only `git.log`, counts and groups the commits in code, and asks your real model to draft release notes. The draft is a held write of `RELEASE-NOTES.draft.md`: Enter declines and nothing is written; `--yes` approves. A footer shows what the ritual could touch, what it spent, and the verified receipt. Outside a repository it uses a small seeded playground.
+- `summonr demo --boundaries` keeps the attack scenario: the model reads a prompt injection, a signed agent's out-of-scope write is refused, a loop stops at its model-request budget, and a held commit bound to HEAD and the staged tree waits for `y`.
+- The demo uses a real model chosen by `--model`, the configured default, or local Ollama. If no usable model is available, it exits 8 with setup instructions; it never falls back to a fake model.
 - The getting-started walkthroughs use real inference. The receipt example extracts discounts, then uses arithmetic to calculate totals.
 - Update Watch adds a weekly Omarchy update brief, a digest-bound approval for opening the updater, and install and uninstall scripts. The brief shows reboot status and installed and running model-server builds. It can skip its optional model call while the GPU is busy.
 - Bughunt adds a staged review and reproduction workflow, Rust and Python benchmark cases, scoring and triage, and disposable test worktrees. The Test Lab and herd examples demonstrate evidence-based review and verification.
+
+### Evidence and data
+
+- `summonr dataset export FILE` (keyword: `summonr exhume FILE`) writes one JSONL line per model step of ended runs: the exact request, the parsed and raw response, usage, outcome, ritual hash, model fingerprint, and labels from your petition decisions, assay verdicts and drift. Filter by ritual, date or outcome; `--fingerprints-only` keeps digests instead of text. The export warns that it may contain file, mail and web contents, refuses to overwrite without `--replace`, and is owner-only.
+- Owner-only commands run inside a known agent process (`claude`, `codex`, `gemini` and others) print a warning that a same-user agent can act as you. They are never blocked; `SUMMONR_NO_AGENT_WARNING=1` silences it.
 
 ### Runtime
 
