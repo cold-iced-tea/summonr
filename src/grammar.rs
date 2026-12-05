@@ -60,6 +60,9 @@ pub struct Op {
     pub strict: bool,
     /// Approve the demo's held write without an interactive prompt.
     pub yes: bool,
+    pub demo_repo: Option<String>,
+    pub demo_since: Option<String>,
+    pub boundaries: bool,
     pub simulate: bool,
     pub baseline: bool,
     /// An assay that performs its writes for real.
@@ -314,7 +317,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "demo",
         "",
         false,
-        "Watch an agent hit a grant boundary, exhaust its budget, and ask before committing",
+        "Draft release notes from Git history and review the held write",
     ),
     ("graveyard", "history", false, "List ended summons"),
     (
@@ -680,7 +683,10 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ),
     ("confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
     ("hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
-    ("yes", "--yes", "Approve the demo commit without prompting"),
+    ("yes", "--yes", "Approve the held demo write without prompting"),
+    ("repo PATH", "--repo PATH", "Read history from this Git checkout"),
+    ("since DATE", "--since DATE", "Use a custom history window"),
+    ("boundaries", "--boundaries", "Run the prompt injection and budget demo"),
     ("unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
     (
         "against SET",
@@ -851,7 +857,7 @@ impl<'a> Cur<'a> {
             "grant" => matches!(tok, "confirm" | "hash"),
             "invoke" | "rehearse" => tok == "strict",
             "petition" => self.subcommand() == Some("permit") && tok == "unbound",
-            "demo" => tok == "yes",
+            "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries"),
             "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
             _ => false,
         }
@@ -1316,6 +1322,14 @@ fn check_response_timing(cur: &Cur, op: &Op, returning_seen: bool) -> Result<(),
     Ok(())
 }
 
+fn conflicting_demo_clause(cur: &Cur, op: &Op, clause: &str) -> bool {
+    cur.verb == "demo" && match clause {
+        "boundaries" => op.demo_repo.is_some() || op.demo_since.is_some(),
+        "repo" | "since" => op.boundaries,
+        _ => false,
+    }
+}
+
 fn parse_clauses(
     cur: &mut Cur,
     op: &mut Op,
@@ -1339,7 +1353,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1414,6 +1428,10 @@ fn parse_clauses(
             return Err(cur.err(pos, "expected a clause here", "summonr help"));
         };
         cur.clauses.insert(clause, pos);
+
+        if conflicting_demo_clause(cur, op, clause) {
+            return Err(cur.err(pos, "--boundaries cannot be combined with --repo or --since", ""));
+        }
 
         match clause {
             "help" => {
@@ -1632,6 +1650,20 @@ fn parse_clauses(
             "hash" => {
                 let v = value(cur, pos, attached, is_flag, "hash H")?;
                 set_once(&mut op.expected_hash, v, cur, pos, "the ritual hash")?;
+            }
+            "repo" => {
+                let v = value(cur, pos, attached, is_flag, "repo PATH")?;
+                set_once(&mut op.demo_repo, v, cur, pos, "the demo repository")?;
+            }
+            "since" => {
+                let v = value(cur, pos, attached, is_flag, "since DATE")?;
+                set_once(&mut op.demo_since, v, cur, pos, "the demo history window")?;
+            }
+            "boundaries" => {
+                if op.boundaries {
+                    return Err(cur.err(pos, "boundaries is given more than once", ""));
+                }
+                op.boundaries = true;
             }
             "yes" => {
                 if op.yes {
@@ -1860,6 +1892,11 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "against", "against", &op.against);
     pair(&mut out, "recording", "record", &op.record);
     pair(&mut out, "replaying", "replay", &op.replay);
+    pair(&mut out, "repo", "repo", &op.demo_repo);
+    pair(&mut out, "since", "since", &op.demo_since);
+    if op.boundaries {
+        out.push(if kw { "boundaries".into() } else { "--boundaries".into() });
+    }
     if op.yes {
         out.push(if kw { "yes".into() } else { "--yes".into() });
     }
@@ -1952,6 +1989,8 @@ mod tests {
     const PAIRS: &[(&str, &str)] = &[
         ("console", "shell"),
         ("demo yes", "demo --yes"),
+        ("demo repo ./checkout since 2026-12-01", "demo --repo ./checkout --since 2026-12-01"),
+        ("demo boundaries", "demo --boundaries"),
         ("job work sorting given count=8 lease=5m returning json", "queue work sorting --arg count=8 --arg lease=5m --json"),
         ("job create items.json returning json", "queue create items.json --json"),
         ("job status sorting given offset=100 returning json", "queue status sorting --arg offset=100 --json"),
@@ -2113,7 +2152,7 @@ mod tests {
 
     #[test]
     fn scoped_clause_words_are_valid_names() {
-        for name in ["confirm", "hash", "strict", "unbound", "yes"] {
+        for name in ["confirm", "hash", "strict", "unbound", "yes", "repo", "since", "boundaries"] {
             let commands = [
                 (format!("allow {name} --from file --select read_text --on root=/tmp"), vec![name]),
                 (format!("run {name}"), vec![name]),

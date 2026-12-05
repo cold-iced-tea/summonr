@@ -1,0 +1,13 @@
+drill: draft-release-notes
+ritual: demo-release-notes
+cases:
+  - id: journal
+    model:
+      draft:
+        - headline: Find journal entries
+          highlights: [Search by title or tag.]
+          fixes: [Preserve blank entries.]
+          notes: No migration required.
+    expect:
+      outcome: returned
+      model_calls: 1
