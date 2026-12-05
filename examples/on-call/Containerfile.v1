@@ -1,0 +1,2 @@
+FROM docker.io/library/busybox:musl
+CMD ["sh", "-c", "echo '2026-12-05T16:00:01Z INFO payments-api v1 listening on :8080'; echo '2026-12-05T16:00:02Z INFO GET /healthz 200 ok'; echo '2026-12-05T16:00:03Z INFO POST /charge 200 ok (14ms)'; while true; do sleep 60; done"]
