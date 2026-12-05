@@ -42,3 +42,12 @@ Contract negotiation fixes the version, deliverable, acceptance conditions, and 
 ## Pacts: built
 
 Agent-to-agent contracts are built as [pacts](concepts/pacts.md) (plain spelling `contract`), including optional TLS (`tls` in `config.yaml`) and asynchronous callee-to-caller/witness push with polling fallback. Still open: pacts between more than two parties and caller holds on steps inside child rituals.
+
+## Standard vocabularies: candidates
+
+Evidence and agreements are most useful when someone else's tools can read them. Two W3C vocabularies already describe what Summonr records, so exporting to them is a matter of mapping, not new evidence. Both are candidates, not commitments: each starts with a mapping study that reports what does not fit.
+
+- **PROV-O export of records.** An elegy already holds what PROV-O describes: entities (inputs, bindings, outputs, written resources), activities (the summon, each operation and model request, each petition decision) and agents (the owner, familiars, the core, the model and its backend fingerprint), with who-used-what and who-generated-what. A `summonr elegy ID --prov` export (JSON-LD) would let audit and lineage tools read a run without learning Summonr's format, and would sit beside the epitaph rather than replace it: the epitaph remains the signed record, the export a view of it. Acceptance: every element of the export traces to a field of the elegy; nothing is added that the record does not hold (in particular, no claim that a model's answer is correct); a model output stays typed as a model's claim.
+- **ODRL rendering of pacts and grants.** A pact's terms (permitted ritual by hash, budgets, deadlines, who approves held actions) and an owner's grants are policies in Summonr's own format. Rendering them as ODRL permissions, prohibitions, duties and constraints would let another organization review a pact's terms with standard tools. Enforcement stays in the core; the ODRL form is for reading, and a pact is never accepted from an ODRL document. Worth doing only once pacts routinely cross between organizations.
+
+Out of scope: a general ontology or knowledge-graph layer with OWL/SHACL reasoning inside Summonr. Rituals receive their facts as bindings; definitions that matter to a ritual belong in its instructions or a bound glossary file, checked by its assays.
