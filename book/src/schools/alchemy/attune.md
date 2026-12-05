@@ -1,6 +1,6 @@
 # Attune
 
-`summonr attune PROVIDER/MODEL` (flag/plain spelling: `summonr probe PROVIDER/MODEL`) probes a live OpenAI-compatible or Ollama backend to test whether its actual behavior matches the owner's `attunement:` declarations in [Configuration and providers](config.md#http-model-providers). The probe records observations and prints suggested YAML for owner review—editing `config.yaml` remains an explicit owner action.
+`summonr attune PROVIDER/MODEL` (flag/plain spelling: `summonr probe PROVIDER/MODEL`) probes a live OpenAI-compatible or Ollama backend to test whether its actual behavior matches the owner's `attunement:` declarations in [Configuration and providers](../../runtime/config.md#http-model-providers). The probe records observations and prints suggested YAML for owner review—editing `config.yaml` remains an explicit owner action.
 
 ## Run a probe
 

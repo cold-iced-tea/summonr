@@ -4,7 +4,7 @@ Every chapter so far built one piece of the boundary. **Today you build the firs
 
 What you build today:
 
-- a named familiar with its own Ed25519 key (and an optional signed [org charter](../governance/org-charters.md) when using organization mode);
+- a named familiar with its own Ed25519 key (and an optional signed [org charter](../schools/abjuration/org-charters.md) when using organization mode);
 - access to `morning-brief` (which classifies notes and holds writing `brief.md` as a **petition**);
 - access to `pending-brief` (a read-only ritual that summarizes what is waiting for your sign-off);
 - an MCP connection (`summonr mcp --name nightjar`) so your agent can run both rituals, inspect its own held actions (`list_held_actions`), and hand decisions back to you.
@@ -65,7 +65,7 @@ return:
    $ summonr familiar allow nightjar morning-brief pending-brief
    nightjar may call: ["morning-brief","pending-brief"]
    ```
-   *(If you run in organization mode, give `nightjar` a signed charter under your summoner key with `summonr org charter familiar nightjar ...` and `summonr org admit`—see [Org charters](../governance/org-charters.md).)*
+   *(If you run in organization mode, give `nightjar` a signed charter under your summoner key with `summonr org charter familiar nightjar ...` and `summonr org admit`—see [Org charters](../schools/abjuration/org-charters.md).)*
 2. **Connect your MCP client as `nightjar`:**
    ```bash
    claude mcp add --scope user summonr -- summonr mcp --name nightjar

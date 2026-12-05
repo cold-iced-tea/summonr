@@ -36,7 +36,7 @@ Live sessions belong to their creating principal. Because a session has no ritua
 
 ## Not built yet (Phases 2–5)
 
-> **Not built yet:** See [What is not built yet](../not-built-yet.md) for planned org-tree phases:
+> **Not built yet:** See [What is not built yet](../../not-built-yet.md) for planned org-tree phases:
 > - **Phase 2:** remote client over TLS / external signer (Phase 1 uses local `SUMMONR_SIGNER` key files over `core.sock`).
 > - **Phase 3:** out-of-scope approval routing and signed held-action approvals.
 > - **Phase 4:** offline `org verify`, `org export`, `signed_acts`, signed revocations, and `org recharter`.

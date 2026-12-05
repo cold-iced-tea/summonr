@@ -34,6 +34,14 @@
   - [04. Missing grant](koans/04-missing-grant.md)
   - [05. Use code, not a model](koans/05-use-code-not-model.md)
 
+# By example
+
+- [Overview](examples/index.md)
+  - [Check a service manifest](examples/check-manifest.md)
+  - [Read a receipt, add in code](examples/receipt-total.md)
+  - [Route a contact form](examples/route-form.md)
+  - [Redact a document](examples/redact-document.md)
+
 # The language
 
 - [Ritual format](language/ritual-format.md)
@@ -57,35 +65,59 @@
 - [MCP reagents](reagents/mcp.md)
 - [WebAssembly (`wasm`) reagents](reagents/wasm.md)
 
-# The runtime
+# Conjuration, the art of calling helpers
+
+- [Overview](schools/conjuration/index.md)
+- [Live sessions](schools/conjuration/sessions.md)
+- [Pacts](schools/conjuration/pacts.md)
+- [Reliquary](schools/conjuration/reliquary.md)
+
+# Abjuration, the study of wards
+
+- [Overview](schools/abjuration/index.md)
+- [Authority model](schools/abjuration/authority.md)
+- [Operators and RBAC](schools/abjuration/rbac.md)
+- [Org charters](schools/abjuration/org-charters.md)
+- [What Summonr does not claim](schools/abjuration/limits.md)
+
+# Evocation, the art of calling forth
+
+- [Overview](schools/evocation/index.md)
+- [Shared jobs](schools/evocation/jobs.md)
+- [Rites](schools/evocation/rites.md)
+- [Not built yet: triggers](schools/evocation/triggers.md)
+
+# Divination, the art of seeing
+
+- [Overview](schools/divination/index.md)
+- [Workbench, observer, and desktop](schools/divination/workbench.md)
+- [Audit log and evidence](schools/divination/audit-and-evidence.md)
+
+# Necromancy, the art of raising the dead
+
+- [Overview](schools/necromancy/index.md)
+- [Cassettes (record and replay)](schools/necromancy/cassettes.md)
+
+# Alchemy, the craft of testing and refining
+
+- [Overview](schools/alchemy/index.md)
+- [Drills](schools/alchemy/drills.md)
+- [Assays and drift](schools/alchemy/assays.md)
+- [Experiments and gleaning](schools/alchemy/experiments.md)
+- [Attune](schools/alchemy/attune.md)
+
+# Enchantment, the craft of imbuing
+
+- [Overview](schools/enchantment/index.md)
+
+# Transmutation, the art of change
+
+- [Overview](schools/transmutation/index.md)
+
+# Reference
 
 - [The core and its files](runtime/core.md)
 - [Configuration and providers](runtime/config.md)
-- [Attune](runtime/attune.md)
-- [Live sessions](runtime/sessions.md)
-- [Shared jobs](runtime/jobs.md)
-- [Rites (Advanced)](runtime/rites.md)
-- [Pacts (Advanced)](runtime/pacts.md)
-- [Reliquary (Advanced)](runtime/reliquary.md)
-- [Workbench, observer, and desktop](runtime/workbench.md)
-
-# Alchemy (Advanced)
-
-- [Drills](alchemy/drills.md)
-- [Cassettes (record and replay)](alchemy/cassettes.md)
-- [Assays and drift](alchemy/assays.md)
-- [Experiments and gleaning](alchemy/experiments.md)
-
-# Governance (Advanced)
-
-- [Authority model](governance/authority.md)
-- [Operators and RBAC](governance/rbac.md)
-- [Org charters (Advanced)](governance/org-charters.md)
-- [Audit log and evidence](governance/audit-and-evidence.md)
-- [What Summonr does not claim](governance/limits.md)
-
-# CLI and MCP reference
-
 - [CLI reference](cli-mcp/cli.md)
 - [MCP reference](cli-mcp/mcp.md)
 

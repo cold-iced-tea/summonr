@@ -4,7 +4,7 @@
 
 Summonr is a language and local daemon for processes that use LLMs. It is **not a library** you import: it runs as a separate background service (the **core**, listening on Unix socket `core.sock`, mode `0600`), and your CLI, scripts, or AI agents talk to it over the command line or MCP (Model Context Protocol). Keeping permission checks, budgets, and approvals outside the program being checked is the point.
 
-You write a task once as a **ritual** (a versioned YAML or JSON procedure): typed inputs, deterministic built-in steps, bounded model steps, allowed tool scopes, and per-run **mana** (the most a run may spend). Summonr enforces those boundaries in code—never in a prompt—and writes a hash-chained record signed with this core's local Ed25519 key (generated on first start).
+You write a task once as a **ritual** (a versioned YAML or JSON procedure): typed inputs, deterministic built-in steps, bounded model steps, allowed tool scopes, and per-run **mana** (the most a run may spend). Summonr enforces those boundaries in code—never in a prompt—and writes a hash-chained record signed with this core's local Ed25519 key (generated on first start). **Every run is data you keep:** inputs, exact model payloads, replies, and your approval decisions stay in your local SQLite store ready to inspect, replay offline, or sample into test sets.
 
 ## Quick start
 
@@ -142,16 +142,24 @@ Pass the same `--home PATH` to both CLI and `summonr mcp` if using a custom `SUM
 
 1. **[The Tutorial](book/src/tutorial/index.md)** — ten short chapters, one idea each, ending in [Chapter 10: Your vizier](book/src/tutorial/10-your-vizier.md) where you name your own familiar. *(Naming, rituals, and MCP work today; the always-on host, scheduled triggers, persistent memory, recurring **mana pool**, and **cantrips** are [not built yet](book/src/not-built-yet.md).)*
 2. **[Koans](book/src/koans/index.md)** — small broken rituals under `examples/koans/` you fix while the compiler and refusals teach you.
-3. **[By example](examples/README.md)** — complete runnable rituals, from receipt math to system-update checks.
-4. **[The Reference](book/src/introduction.md)** — [Language](book/src/language/ritual-format.md), [Reagents](book/src/reagents/file.md), [Runtime & providers](book/src/runtime/config.md), [CLI](book/src/cli-mcp/cli.md), [MCP](book/src/cli-mcp/mcp.md), and [For agents (`AGENTS.md`)](book/src/start/for-agents.md).
-5. **The deep end (Advanced)** — [Alchemy](book/src/alchemy/drills.md) (drills, **cassettes** for offline replay, assays & drift), [Rites](book/src/runtime/rites.md) (gated workflows), [Org charters](book/src/governance/org-charters.md) (signed principal trees), and [Pacts](book/src/runtime/pacts.md) / [Reliquary](book/src/runtime/reliquary.md) (cross-machine contracts and signed ritual packs—each core trusts only its own owner and pinned Ed25519 keys; grants never cross cores).
+3. **[By example](book/src/examples/index.md)** — short, complete rituals drawn from `examples/`.
+4. **[The Reference](book/src/introduction.md)** — [Language](book/src/language/ritual-format.md), [Reagents](book/src/reagents/file.md), [Core & config](book/src/runtime/config.md), [CLI](book/src/cli-mcp/cli.md), [MCP](book/src/cli-mcp/mcp.md), and [For agents (`AGENTS.md`)](book/src/start/for-agents.md).
+5. **The eight schools:**
+   - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, and external MCP/Wasm tools.
+   - **[Abjuration, the study of wards](book/src/schools/abjuration/index.md)** — grants, petitions, mana, fences, RBAC, org charters, and agent isolation.
+   - **[Evocation, the art of calling forth](book/src/schools/evocation/index.md)** — shared jobs, multi-stage rites, `listen`, and planned triggers.
+   - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — workbench, `scry`, desktop, audit log, chain marks, and `verify`.
+   - **[Necromancy, the art of raising the dead](book/src/schools/necromancy/index.md)** — records, receipts, cassettes/replay, `revive`/`recast`, and `glean`.
+   - **[Alchemy, the craft of testing and refining](book/src/schools/alchemy/index.md)** — `compile`, drills, assays, experiments (`sweep`/`judge`/`weigh`), and `attune`.
+   - **[Enchantment, the craft of imbuing](book/src/schools/enchantment/index.md)** — improving prompts and models with your data, gated by assays *(mostly next)*.
+   - **[Transmutation, the art of change](book/src/schools/transmutation/index.md)** — agent proposals today; evidence-backed escalation, model → code, and cantrips *(next)*.
 
 ## What Summonr enforces—and what it does not
 
 - **Per-run mana, not an agent's whole chat loop.** **Mana** caps `requests`, `tokens`, `cost`, `time`, `tool_calls`, and `items` per Summonr run (including `retry: 1..5` and `fallback:` blocks falling back to another model or deterministic step), stopping as `exhausted` (exit `10`). It does not cap an agent's own conversation with its model provider ([Mana](book/src/tutorial/05-mana.md), [Composition](book/src/tutorial/09-composition.md)).
-- **Same-user agents with shell access.** The local core authenticates `core.sock` by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you.** Familiar bounds hold under **MCP only (no shell)**, a **separate OS user**, or a **sandbox/container** isolated from `core.sock` and Summonr's config/state directories.
-- **Opt-in holds & path safety.** Granted writes without `hold: true` run immediately ([Authority](book/src/governance/authority.md)). `file` and `sight` open every component under `root` with `O_NOFOLLOW`, blocking `..`, absolute paths, and symlinks ([`file`](book/src/reagents/file.md)).
-- **Receipts, audit log, and limits.** Every started run commits an epitaph and `summon.finished` audit row in one SQLite transaction; administrative mutations (inscriptions, grants, operators, RBAC, config loads, exports, pruning, and auth/RBAC refusals) go to `audit_log`. Detecting whole-DB rollback or tail truncation requires an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). Summonr has not undergone a third-party security audit or compliance certification ([Audit log](book/src/governance/audit-and-evidence.md), [What Summonr does not claim](book/src/governance/limits.md)).
+- **Same-user agents with shell access.** The local core authenticates `core.sock` by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you.** Familiar bounds hold under **MCP only (no shell)**, a **separate OS user**, or a **sandbox/container** isolated from `core.sock` and Summonr's config/state directories ([Isolating your agent](book/src/start/agent-isolation.md)).
+- **Opt-in holds & path safety.** Granted writes without `hold: true` run immediately ([Authority](book/src/schools/abjuration/authority.md)). `file` and `sight` open every component under `root` with `O_NOFOLLOW`, blocking `..`, absolute paths, and symlinks ([`file`](book/src/reagents/file.md)).
+- **Receipts, audit log, and limits.** Every started run commits an epitaph and `summon.finished` audit row in one SQLite transaction; administrative mutations (inscriptions, grants, operators, RBAC, config loads, exports, pruning, and auth/RBAC refusals) go to `audit_log`. Detecting whole-DB rollback or tail truncation requires an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). Summonr has not undergone a third-party security audit or compliance certification ([Audit log](book/src/schools/divination/audit-and-evidence.md), [What Summonr does not claim](book/src/schools/abjuration/limits.md)).
 
 ## License
 

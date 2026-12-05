@@ -31,4 +31,4 @@ $ summonr run koan-04 --arg name=hello.txt --wait
 * ELEGY AT REST (returned) · 00:00 · 0 requests · 0 tokens
 ```
 
-**Concept:** [Authority model](../governance/authority.md) and [The `file` reagent](../reagents/file.md).
+**Concept:** [Authority model](../schools/abjuration/authority.md) and [The `file` reagent](../reagents/file.md).

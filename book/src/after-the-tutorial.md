@@ -5,9 +5,9 @@ Summonr is a **trust escalation** platform. You start as bounded as you can—pu
 ## What you can do today
 
 1. **Measure quality before widening anything (`assay`).**
-   Grow Chapter 8's 3-case toy set into a labeled assay set of 20+ real cases (gleaned with `summonr glean` so the 95% confidence interval narrows) and record a baseline on your real model (`summonr assay morning-brief --against set.yaml --baseline`). Watch accuracy, abstention rate, and backend fingerprints over time. See [Assays and drift](alchemy/assays.md).
+   Grow Chapter 8's 3-case toy set into a labeled assay set of 20+ real cases (gleaned with `summonr glean` so the 95% confidence interval narrows) and record a baseline on your real model (`summonr assay morning-brief --against set.yaml --baseline`). Watch accuracy, abstention rate, and backend fingerprints over time. See [Assays and drift](schools/alchemy/assays.md).
 2. **Lock down regressions offline (`--record` and `--replay --strict`).**
-   Record representative live runs to cassettes and replay them with `--strict` in CI so unexpected prompt or branch changes fail as `drifted` (exit `12`) before reaching production. See [Cassettes](alchemy/cassettes.md).
+   Record representative live runs to cassettes and replay them with `--strict` in CI so unexpected prompt or branch changes fail as `drifted` (exit `12`) before reaching production. See [Cassettes](schools/necromancy/cassettes.md).
 3. **Remove a `hold: true` only when the record justifies it.**
    Once receipts (`summonr record`, `summonr verify`) and assays show a write step is consistently safe within its granted scope:
    - Edit the ritual YAML to remove `hold: true` on that step.

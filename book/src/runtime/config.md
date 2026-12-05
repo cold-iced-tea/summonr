@@ -52,7 +52,7 @@ providers:
 ```
 
 - **`max_output_tokens`**: caps generated tokens per request across all models on this provider. Summonr applies the smallest of the provider cap, remaining token mana, and the ritual's generation setting.
-- **`attunement`**: declares how an `openai` or `ollama` provider handles `schema` (`enforced`, `prompt`, or `none`) and `seed` (`honored` or `ignored`), with optional per-model overrides under `models:`. Verify declarations with [Attune](attune.md).
+- **`attunement`**: declares how an `openai` or `ollama` provider handles `schema` (`enforced`, `prompt`, or `none`) and `seed` (`honored` or `ignored`), with optional per-model overrides under `models:`. Verify declarations with [Attune](../schools/alchemy/attune.md).
 
 ## Command providers (`kind: command`)
 

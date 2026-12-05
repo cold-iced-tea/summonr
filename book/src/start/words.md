@@ -67,6 +67,21 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **reliquary** (`registry`) | A signed, shareable pack of rituals and their pinned child closure. |
 | **sight** (`vision`) | Scoped image reading (`sight.read_image`) that passes digest-verified image handles to vision-capable models. |
 
+## The eight schools
+
+The book organizes advanced capabilities into eight schools, each paired with its plain meaning:
+
+| School | Plain meaning |
+| --- | --- |
+| **Conjuration** | the art of calling helpers (familiars, the vizier, MCP, sessions, pacts, peers, reliquaries, external MCP/Wasm tools) |
+| **Abjuration** | the study of wards (grants, petitions, mana, fences, path/egress/sandbox rules, authority, RBAC, org charters, limits) |
+| **Evocation** | the art of calling forth (shared jobs, rites, `listen`, and planned triggers) |
+| **Divination** | the art of seeing (`scry`, workbench, observer, desktop, `audit`, `chain`, `witness`, `verify`) |
+| **Necromancy** | the art of raising the dead (records, logs, history, epitaphs, cassettes/replay, `revive`, `recast`, `glean`, exports) |
+| **Alchemy** | the craft of testing and refining (`compile`, `rehearse`, drills, assays, experiments `sweep`/`judge`/`weigh`, `attune`, `trial`) |
+| **Enchantment** | the craft of imbuing (example banks, prompt tuning against assays, distillation/LoRA — mostly not built yet) |
+| **Transmutation** | the art of change (proposals today; evidence-backed escalation, model-step → code, and cantrips planned next) |
+
 ## Not built yet
 
 > **Not built yet:** The terms below are part of the planned language and runtime design, not implemented features. See [What is not built yet](../not-built-yet.md).
