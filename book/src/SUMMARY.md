@@ -5,7 +5,7 @@
 # Start
 
 - [What Summonr is](start/what-summonr-is.md)
-- [Install and connect a model](start/install.md)
+- [Install and `summonr demo`](start/install.md)
 - [The words](start/words.md)
 - [For agents](start/for-agents.md)
 
@@ -44,6 +44,42 @@
 - [`trial`](reagents/trial.md)
 - [MCP reagents](reagents/mcp.md)
 - [WebAssembly (`wasm`) reagents](reagents/wasm.md)
+
+# The runtime
+
+- [The core and its files](runtime/core.md)
+- [Configuration and providers](runtime/config.md)
+- [Attune](runtime/attune.md)
+- [Live sessions](runtime/sessions.md)
+- [Shared jobs](runtime/jobs.md)
+- [Rites](runtime/rites.md)
+- [Pacts](runtime/pacts.md)
+- [Reliquary](runtime/reliquary.md)
+- [Workbench, observer, and desktop](runtime/workbench.md)
+
+# Alchemy
+
+- [Drills](alchemy/drills.md)
+- [Cassettes (record and replay)](alchemy/cassettes.md)
+- [Assays and drift](alchemy/assays.md)
+- [Experiments and gleaning](alchemy/experiments.md)
+
+# Governance
+
+- [Authority model](governance/authority.md)
+- [Operators and RBAC](governance/rbac.md)
+- [Org charters](governance/org-charters.md)
+- [Audit log and evidence](governance/audit-and-evidence.md)
+- [What Summonr does not claim](governance/limits.md)
+
+# CLI and MCP reference
+
+- [CLI reference](cli-mcp/cli.md)
+- [MCP reference](cli-mcp/mcp.md)
+
+# Contributing
+
+- [Architecture, source map, and tests](contributing/architecture.md)
 
 # Part I — Foundations (Easy to Learn)
 

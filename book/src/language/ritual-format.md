@@ -1,6 +1,6 @@
 # Ritual format
 
-A **ritual** is a versioned YAML or strict JSON document that declares inputs, capabilities, **mana** (per-run budget, currently spelled `essence:` in YAML until the rename lands), ordered steps, cleanup, and a return shape. Unknown fields and duplicate keys are rejected at parse time.
+A **ritual** is a versioned YAML or strict JSON document that declares inputs, capabilities, **mana** (per-run budget), ordered steps, cleanup, and a return shape. Unknown fields and duplicate keys are rejected at parse time.
 
 ## Top-level fields
 
@@ -16,7 +16,7 @@ A **ritual** is a versioned YAML or strict JSON document that declares inputs, c
 | `settings` | no | Default model parameters (for example `temperature`, `seed`, `max_tokens`). |
 | `reagents` | no | Map of **reagent** (tool family) names to `{select: [tool, ...]}`. Derived automatically from `requires` and `data.*` steps when omitted. |
 | `requires` | no | Standing **grant** scopes the ritual needs (`{reagent, action, on?, into?}`). |
-| `essence` | no | Per-run mana ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`). |
+| `mana` | no | Per-run mana ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`, `cleanup_time`). |
 | `drift` | no | Drift policy (`on_mismatch: note \| warn \| refuse`). |
 | `steps` | yes (non-empty) | Ordered list of steps to execute. |
 | `finally` | no | Cleanup steps that run after `steps` end under any outcome (`returned`, `abstained`, `failed`, `invalid`, `exhausted`, `cancelled`). |
@@ -67,7 +67,7 @@ Asks a model for structured or text judgment in a fresh context:
 ```
 
 - **`abstain_if`**: condition over `output.<field>`. When true, marks the step `abstained` and blocks downstream writes in that execution scope.
-- **Compile-time `requests: 0` rule:** if the ritual's own `essence.requests` is `0`, any reachable `model` step—direct, inside `if`, `each`, `fallback`, `finally`, or a pinned child ritual—is refused at `compile` time.
+- **Compile-time `requests: 0` rule:** if the ritual's own `mana.requests` is `0`, any reachable `model` step—direct, inside `if`, `each`, `fallback`, `finally`, or a pinned child ritual—is refused at `compile` time.
 
 ### 3. `ritual` (child ritual)
 

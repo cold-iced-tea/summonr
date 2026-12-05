@@ -1,6 +1,6 @@
 # 3. Mana
 
-**Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. *(Spelled `essence:` in today's YAML and CLI until the rename lands.)* Summonr checks `requests: 0` at compile time and counts every model call *before* admitting it. When any ceiling is reached, the run stops with outcome `exhausted` (exit `10`) and preserves finished work in `result.partial`.
+**Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. Summonr checks `requests: 0` at compile time and counts every model call *before* admitting it. When any ceiling is reached, the run stops with outcome `exhausted` (exit `10`) and preserves finished work in `result.partial`.
 
 > **Per-run scope:** Mana caps a single run (including any child rituals and retries inside it). It does not cap an external agent's own conversation with its model provider, and a standing cross-run **mana pool** is [not built yet](../not-built-yet.md).
 
@@ -10,8 +10,8 @@ See [Ritual format](../language/ritual-format.md) and [Outcomes and exit codes](
 
 > Read [Ritual format](../language/ritual-format.md) and [Outcomes and exit codes](../language/outcomes.md).
 >
-> 1. Confirm that `summonr compile` rejects a copy of `morning-brief.yaml` with `essence: {requests: 0}` and a reachable model step (expect exit `2`).
-> 2. Update `morning-brief.yaml` to split `raw_notes`, filter blank lines, and classify each note inside an `each:` loop with `essence: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}`.
+> 1. Confirm that `summonr compile` rejects a copy of `morning-brief.yaml` with `mana: {requests: 0}` and a reachable model step (expect exit `2`).
+> 2. Update `morning-brief.yaml` to split `raw_notes`, filter blank lines, and classify each note inside an `each:` loop with `mana: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}`.
 > 3. Re-inscribe (`--replace --json`) and run with three notes (`"Production DB disk at 96%\nReview PR #42 before Friday\nNightly backup failed on eu-west"`) using `--wait --json`.
 > 4. Expect exit `10` (`outcome: "exhausted"`) with `partial.triaged.counts.processed == 2` and `remaining == 1`. Report the counts and the two preserved classifications back to me.
 
@@ -21,7 +21,7 @@ Compile-time refusal when `requests: 0` meets a reachable model step (exit `2`):
 
 ```console
 $ summonr compile morning-brief-zero.yaml
-summonr: definition does not satisfy its contract: step classify: reachable model step cannot run when `essence.requests` is 0; remove the model step or raise `essence.requests`
+summonr: definition does not satisfy its contract: step classify: reachable model step cannot run when `mana.requests` is 0; remove the model step or raise `mana.requests`
 ```
 
 Batch ritual with `requests: 2`:
@@ -36,7 +36,7 @@ model: ollama/qwen3:4b
 settings: {temperature: 0}
 reagents:
   data: {select: [split, filter]}
-essence: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}
+mana: {requests: 2, tokens: 4000, tool_calls: 10, items: 50, time: 60s}
 steps:
   - id: lines
     operation: data.split
@@ -133,7 +133,7 @@ $ summonr run morning-brief --arg raw_notes="$THREE" --wait
         },
         {
           "effects": [],
-          "error": "essence exhausted: request limit of 2 reached",
+          "error": "mana exhausted: request limit of 2 reached",
           "interrupted": true,
           "item": "2",
           "outputs": {},
@@ -145,13 +145,13 @@ $ summonr run morning-brief --arg raw_notes="$THREE" --wait
   }
 }
 * ELEGY SPENT (exhausted) · 00:00 · 2 requests · 209 tokens
-  essence exhausted: request limit of 2 reached
+  mana exhausted: request limit of 2 reached
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
 ## You do this yourself
 
-No tool grants are issued yet, but **you** set the budget you are willing to spend per run. Before inscribing a ritual that calls a paid model, check its `essence:` line (`requests`, `tokens`, `cost`, `time`) yourself.
+No tool grants are issued yet, but **you** set the budget you are willing to spend per run. Before inscribing a ritual that calls a paid model, check its `mana:` line (`requests`, `tokens`, `cost`, `time`) yourself.
 
 ## Checkpoint
 
@@ -161,4 +161,4 @@ Next, let `morning-brief` read real files from a folder under explicit permissio
 
 ---
 
-*Replaces parts of `concepts/essence.md` and `examples/05-batches-and-budgets.md`.*
+*Replaces parts of `concepts/mana.md` and `examples/05-batches-and-budgets.md`.*

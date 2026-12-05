@@ -33,7 +33,7 @@ reagents:
 requires:
   - {reagent: file, action: list, on: {root: "/tmp/notes"}}
   - {reagent: file, action: read_text, on: {root: "/tmp/notes"}}
-essence: {requests: 10, tokens: 8000, tool_calls: 20, items: 50, time: 60s}
+mana: {requests: 10, tokens: 8000, tool_calls: 20, items: 50, time: 60s}
 steps:
   - id: files
     operation: file.list
@@ -78,8 +78,8 @@ $ summonr rehearse morning-brief
   hash       1df8801b96f2ef29356a4ea935dbe10b8400c2b0269bff511a35db831343dc0d
   inputs     {}
   model      gemma/local-worker
-  essence    {"items":50,"requests":10,"time":"60s","tokens":8000,"tool_calls":20}
-  generation cap triaged/classify through gemma/local-worker · 8000 tokens (essence)
+  mana       {"items":50,"requests":10,"time":"60s","tokens":8000,"tool_calls":20}
+  generation cap triaged/classify through gemma/local-worker · 8000 tokens (mana)
   attunement triaged/classify through gemma/local-worker · undeclared
 * EFFECTS
   files                                  read              file.list · deterministic over live state

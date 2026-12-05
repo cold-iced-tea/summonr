@@ -60,7 +60,7 @@ inputs:
   extra: {type: boolean, default: false}
 model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence: {requests: 2, tokens: 4000, time: 60s}
+mana: {requests: 2, tokens: 4000, time: 60s}
 steps:
   - id: classify
     model:

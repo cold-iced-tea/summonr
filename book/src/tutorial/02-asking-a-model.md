@@ -8,7 +8,7 @@ See [Schemas and abstention](../language/schemas.md) and [Outcomes and exit code
 
 > Read [Schemas and abstention](../language/schemas.md) and [Outcomes and exit codes](../language/outcomes.md).
 >
-> 1. Replace `morning-brief.yaml` with a single-note classifier (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `essence: {requests: 1, tokens: 2000, time: 60s}`) whose `classify` model step enforces a JSON schema with required `priority` (`urgent | normal | abstain`) and `reason` (`string`), and sets `abstain_if: output.priority == "abstain"`.
+> 1. Replace `morning-brief.yaml` with a single-note classifier (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `mana: {requests: 1, tokens: 2000, time: 60s}`) whose `classify` model step enforces a JSON schema with required `priority` (`urgent | normal | abstain`) and `reason` (`string`), and sets `abstain_if: output.priority == "abstain"`.
 > 2. Compile and re-inscribe with `summonr inscribe morning-brief.yaml --replace --json`.
 > 3. Run two cases with `--wait --json` (adding `--model <provider>/<model>` if using a provider other than Ollama):
 >    - `"Production database root partition is at 96% and backups just failed."` → expect `outcome: "returned"`, `priority: "urgent"`.
@@ -25,7 +25,7 @@ inputs:
   note: {type: string}
 model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence: {requests: 1, tokens: 2000, time: 60s}
+mana: {requests: 1, tokens: 2000, time: 60s}
 steps:
   - id: classify
     model:

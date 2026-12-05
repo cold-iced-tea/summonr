@@ -1,6 +1,6 @@
 # 1. A ritual with no model
 
-Start without a model and without filesystem access. Deterministic work—splitting text, stripping blank lines and `#` comments, counting items—belongs in pure code, not in a prompt. A **ritual** (a saved YAML procedure) declares its typed inputs, its pure `data` **reagent** (scoped tool family), and a hard **mana** ceiling of `requests: 0` *(spelled `essence:` in today's YAML)* so Summonr proves at compile time it can never call a model.
+Start without a model and without filesystem access. Deterministic work—splitting text, stripping blank lines and `#` comments, counting items—belongs in pure code, not in a prompt. A **ritual** (a saved YAML procedure) declares its typed inputs, its pure `data` **reagent** (scoped tool family), and a hard **mana** ceiling of `requests: 0` so Summonr proves at compile time it can never call a model.
 
 For full field syntax and built-in `data.*` operations, see [Ritual format](../language/ritual-format.md) and [The `data` standard library](../language/data.md).
 
@@ -8,7 +8,7 @@ For full field syntax and built-in `data.*` operations, see [Ritual format](../l
 
 > Read [For agents](../start/for-agents.md), [Ritual format](../language/ritual-format.md), and [The `data` standard library](../language/data.md).
 >
-> 1. In a temporary `SUMMONR_HOME` (`export SUMMONR_HOME="$(mktemp -d)"`), write `morning-brief.yaml` (`language_version: 1`, `ritual: morning-brief`) that takes `raw_notes: {type: string}`, declares `reagents: {data: {select: [split, filter, count]}}` and `essence: {requests: 0, tool_calls: 10, items: 500, time: 10s}`, splits on `"\n"`, filters out blank lines and `#` comments, counts the remaining items, and returns `{count, items}`.
+> 1. In a temporary `SUMMONR_HOME` (`export SUMMONR_HOME="$(mktemp -d)"`), write `morning-brief.yaml` (`language_version: 1`, `ritual: morning-brief`) that takes `raw_notes: {type: string}`, declares `reagents: {data: {select: [split, filter, count]}}` and `mana: {requests: 0, tool_calls: 10, items: 500, time: 10s}`, splits on `"\n"`, filters out blank lines and `#` comments, counts the remaining items, and returns `{count, items}`.
 > 2. Run `summonr compile morning-brief.yaml` (expect `valid: true`), `summonr inscribe morning-brief.yaml --json`, `summonr rehearse morning-brief --arg raw_notes="$RAW" --json`, and `summonr run morning-brief --arg raw_notes="$RAW" --wait --json` using `# Monday inbox\nDisk space at 95%\n\nReview PR #42\nOrder coffee beans`.
 > 3. Fix any compile errors and report the `outcome` (`returned`, exit `0`), `count` (`3`), and `items` back to me.
 
@@ -22,7 +22,7 @@ inputs:
   raw_notes: {type: string}
 reagents:
   data: {select: [split, filter, count]}
-essence: {requests: 0, tool_calls: 10, items: 500, time: 10s}
+mana: {requests: 0, tool_calls: 10, items: 500, time: 10s}
 steps:
   - id: lines
     operation: data.split
@@ -58,7 +58,7 @@ $ summonr rehearse morning-brief --arg raw_notes="$RAW"
   hash       01a94bafe5c491ee34e5f8725b2883c583b057fa2f97c3e32f9d5ea2499e65fa
   inputs     {"raw_notes":"# Monday inbox\nDisk space at 95%\n\nReview PR #42\nOrder coffee beans"}
   model      none of its own
-  essence    {"items":500,"requests":0,"time":"10s","tool_calls":10}
+  mana       {"items":500,"requests":0,"time":"10s","tool_calls":10}
 * EFFECTS
   lines                                  pure              data.split · deterministic
   items                                  pure              data.filter · deterministic

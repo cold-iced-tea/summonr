@@ -27,7 +27,7 @@ reagents:
   file: {select: [write_text]}
 requires:
   - {reagent: file, action: write_text, on: {root: "/tmp/briefs"}}
-essence: {requests: 1, tokens: 2000, tool_calls: 4, time: 60s}
+mana: {requests: 1, tokens: 2000, tool_calls: 4, time: 60s}
 steps:
   - id: classify
     model:

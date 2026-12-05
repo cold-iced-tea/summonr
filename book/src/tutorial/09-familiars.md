@@ -31,7 +31,7 @@ claude mcp add --scope user summonr -- summonr mcp --name herald
 > Read [For agents](../start/for-agents.md) and [The `data` standard library](../language/data.md).
 >
 > 1. Over MCP (as familiar `herald`), call `list_rituals` and confirm that only `morning-brief` is exposed.
-> 2. Call `propose_ritual` with `{"definition": "<yaml>"}` proposing a pure ritual `count-lines` (`language_version: 1`, `inputs: {text: {type: string}}`, `reagents: {data: {select: [split, count]}}`, `essence: {requests: 0, tool_calls: 4, time: 10s}`, returning `{count}`).
+> 2. Call `propose_ritual` with `{"definition": "<yaml>"}` proposing a pure ritual `count-lines` (`language_version: 1`, `inputs: {text: {type: string}}`, `reagents: {data: {select: [split, count]}}`, `mana: {requests: 0, tool_calls: 4, time: 10s}`, returning `{count}`).
 > 3. **Stop and hand me the proposal ID (`pr-…`). Do not run `summonr proposal accept` or `summonr familiar allow` yourself.**
 
 ## You do this yourself (second: inspect and accept the proposal)
@@ -59,7 +59,7 @@ $ summonr proposal show pr-d3f8bc3390f7a43ec0f20d0f1e06a20d
   effects:
     - {"determinism":"deterministic","effect":"pure","kind":"operation","notes":[],"step":"lines","what":"data.split"}
     - {"determinism":"deterministic","effect":"pure","kind":"operation","notes":[],"step":"n","what":"data.count"}
-  essence:
+  mana:
     requests: 0
     time: 10s
     tool_calls: 4
@@ -88,7 +88,7 @@ inputs:
   text: {type: string}
 reagents:
   data: {select: [split, count]}
-essence: {requests: 0, tool_calls: 4, time: 10s}
+mana: {requests: 0, tool_calls: 4, time: 10s}
 steps:
   - id: lines
     operation: data.split

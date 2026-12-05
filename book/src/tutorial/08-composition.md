@@ -8,8 +8,8 @@ See [Ritual format](../language/ritual-format.md) for `ritual:`, `each:`, `if:`,
 
 > Read [For agents](../start/for-agents.md) and [Ritual format](../language/ritual-format.md).
 >
-> 1. Write `classify-note.yaml` (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `essence: {requests: 2, tokens: 2000, time: 60s}`) with `retry: 2` on `classify` and a `fallback:` using `data.get` that returns `{priority: "abstain", reason: "fallback"}`. Inscribe it (`--json`).
-> 2. Update `morning-brief.yaml` (`essence: {requests: 2, tokens: 4000, tool_calls: 20, items: 50, time: 60s}`) to split `raw_notes`, call `ritual: classify-note` inside `each:`, count urgent items, and branch with `if: steps.urgent_count.output > 0`. Inscribe with `--replace --json`.
+> 1. Write `classify-note.yaml` (`model: ollama/qwen3:4b`, `settings: {temperature: 0}`, `mana: {requests: 2, tokens: 2000, time: 60s}`) with `retry: 2` on `classify` and a `fallback:` using `data.get` that returns `{priority: "abstain", reason: "fallback"}`. Inscribe it (`--json`).
+> 2. Update `morning-brief.yaml` (`mana: {requests: 2, tokens: 4000, tool_calls: 20, items: 50, time: 60s}`) to split `raw_notes`, call `ritual: classify-note` inside `each:`, count urgent items, and branch with `if: steps.urgent_count.output > 0`. Inscribe with `--replace --json`.
 > 3. Run two tests with `--wait --json`:
 >    - Two notes (`"Production DB disk at 96%\nReview PR #42 before Friday"`) → expect exit `0`, `urgent_count: 1`, `2 requests`.
 >    - Three notes (adding `"Nightly backup failed on eu-west"`) → expect exit `10` (`exhausted` inside `classify-note` at request limit `2`).
@@ -29,7 +29,7 @@ model: ollama/qwen3:4b
 settings: {temperature: 0}
 reagents:
   data: {select: [get]}
-essence: {requests: 2, tokens: 2000, time: 60s}
+mana: {requests: 2, tokens: 2000, time: 60s}
 steps:
   - id: classify
     retry: 2
@@ -65,7 +65,7 @@ inputs:
   raw_notes: {type: string}
 reagents:
   data: {select: [split, filter, count]}
-essence: {requests: 2, tokens: 4000, tool_calls: 20, items: 50, time: 60s}
+mana: {requests: 2, tokens: 4000, tool_calls: 20, items: 50, time: 60s}
 steps:
   - id: lines
     operation: data.split
@@ -163,7 +163,7 @@ $ THREE=$'Production DB disk at 96%\nReview PR #42 before Friday\nNightly backup
 $ summonr run morning-brief --arg raw_notes="$THREE" --wait
 ...
 * ELEGY SPENT (exhausted) · 00:00 · 2 requests · 209 tokens
-  essence exhausted: in classify-note (s-ca5497a858e4095df97317545761307a): essence exhausted: request limit of 2 reached
+  mana exhausted: in classify-note (s-9f37c21dfc53e86f6118dcfc6174ceab): mana exhausted: request limit of 2 reached
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 

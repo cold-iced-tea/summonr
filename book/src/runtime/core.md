@@ -1,0 +1,52 @@
+# The core and its files
+
+Summonr is one binary playing two roles:
+
+- **The core** (`summonr core`): a long-lived local background daemon that owns every **summon** (bounded execution), the SQLite database, grants, petitions, epitaphs, and connections to model backends.
+- **Thin clients** (`run`, `petition`, `scry`, the workbench, `mcp`, and the desktop client): talk to the core over a private local Unix socket (`core.sock`, mode `0600`) using length-prefixed JSON-RPC 2.0 frames.
+
+`summonr compile` (keyword spelling: `validate`) is the offline exception: it parses and type-checks a ritual without starting the core.
+
+## Why a separate core
+
+- **Closing a client never stops work.** Start a long batch, close the terminal, and reconnect later with `summonr`, `summonr scry`, `summonr list` (`circle`), or `summonr wait ID` (`await`).
+- **One source of truth.** The CLI, workbench, observer, desktop client, and MCP agents all read and write through the same core.
+- **Stored before observed.** Every event is committed to SQLite before any client sees it. Terminal status and its `summon.finished` audit-log row commit in the same transaction.
+- **Fail-closed crash recovery.** The core acquires an exclusive lock (`core.lock`) before recovery. If the core dies while a summon is running, that summon is marked `interrupted` on the next start—never as `returned`.
+
+## Lifecycle and model lifetime
+
+- The core **starts automatically** on the first command that needs it.
+- `summonr core` runs it in the foreground; `summonr core status`, `summonr core stop`, and `summonr core restart` inspect, stop, or reload it.
+- **Admission cap:** the default active top-level run limit is `16` (`max_active_runs` in `config.yaml`); excess invocations receive `busy`.
+- **Model lifetime:** within a batch or an assay series, models stay loaded. When the last active summon ends, the core asks stateful backends (such as Ollama) to unload the model; if other summons are still active, it leaves the model loaded and records `left loaded: N other summon(s) active`. Stateless HTTP endpoints record `not applicable (stateless HTTP backend)`.
+
+## Where files live
+
+With `SUMMONR_HOME` set, or `--home PATH` anywhere on the command line, everything lives under that directory:
+
+| Path | Holds |
+| --- | --- |
+| `$SUMMONR_HOME/config/config.yaml` | Configuration ([Configuration and providers](config.md)) |
+| `$SUMMONR_HOME/config/mcp_token` | Bearer token for `summonr mcp http` |
+| `$SUMMONR_HOME/config/root.pub` | Optional Ed25519 root public key for offline-signed familiar grants (`familiar register-grant`) |
+| `$SUMMONR_HOME/state/summonr.db` | SQLite database: rituals, grants, summons, events, petitions, epitaphs, baselines, jobs, rites, pacts |
+| `$SUMMONR_HOME/state/core.log` | Core log |
+| `$SUMMONR_HOME/state/core.lock` | Exclusive lifetime lock; never delete to bypass a live core |
+| `$SUMMONR_HOME/run/core.sock` | Local Unix domain socket (mode `0600`) |
+
+If the socket path would exceed the Unix socket path limit (~100 bytes), Summonr places it under `$XDG_RUNTIME_DIR/summonr-<hash>/`, keyed by the home path so two homes never share a core.
+
+Without `SUMMONR_HOME`, XDG locations apply:
+
+| What | Default path |
+| --- | --- |
+| Config | `$XDG_CONFIG_HOME/summonr` (`~/.config/summonr`) |
+| State | `$XDG_STATE_HOME/summonr` (`~/.local/state/summonr`) |
+| Socket | `$XDG_RUNTIME_DIR/summonr/core.sock` (or under the state directory if unset) |
+
+There is no shared `/tmp` fallback for `core.sock`.
+
+---
+
+*Replaces `concepts/core.md` and the file-layout section of `reference/config.md`.*

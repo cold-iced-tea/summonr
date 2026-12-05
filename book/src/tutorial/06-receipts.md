@@ -25,11 +25,11 @@ $ summonr record s-392740916bff382236af4dec8af3899f
   ritual     morning-brief · version 1 · cf3e204eb5aa2e073c29df35ce8c01bf03490c269677ba46159c4f68ebbf8bb2
   model      gemma/local-worker
   inputs     {"note":"Production database root partition is at 96% and backups just failed."}
-  essence    {"requests":1,"time":"60s","tokens":2000,"tool_calls":4}
+  mana       {"requests":1,"time":"60s","tokens":2000,"tool_calls":4}
   petition   p-91a1c279891ee9881eca07be2aa51c11 file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n- Priority: urgent (Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).)\n"} (applied)
 * LEDGER
   +00:00.0 > morning-brief version 1 invoked
-  +00:00.0 - classify: inference admitted · generation cap 2000 (essence)
+  +00:00.0 - classify: inference admitted · generation cap 2000 (mana)
   +00:00.3 ~ classify through gemma/local-worker: 65 tokens in, 49 out, 0.3s
   +00:00.3 - file.write_text {"path":"brief.md","root":"/tmp/briefs","text":"# Morning brief\n\n-… held as petition p-91a1c279891ee9881eca07be2aa51c11
   +00:00.3 < gemma/local-worker: not applicable (stateless HTTP backend)

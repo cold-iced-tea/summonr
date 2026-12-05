@@ -8,7 +8,7 @@ Every **summon** (run) that starts ends in one of nine outcomes and commits an *
 | --- | --- | --- | --- |
 | `returned` | AT REST | Finished with its declared return value. | 0 |
 | `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. | 0 |
-| `exhausted` | SPENT | Reached a **mana** (`essence`) ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`). | 10 |
+| `exhausted` | SPENT | Reached a **mana** ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`). | 10 |
 | `cancelled` | BANISHED | Stopped by `banish` / `stop`. | 11 |
 | `invalid` | SPOKE AMISS | A model reply failed to parse as JSON or violated its schema. | 11 |
 | `failed` | FELL | Any other runtime failure (refused tool, failed condition/assertion, missing replay entry). | 11 |

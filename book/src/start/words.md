@@ -13,7 +13,7 @@ Summonr uses dedicated names so each concept means one exact thing and does not 
 | **satchel** (`tools`) | The inventory of available reagents and their tools. |
 | **grant** (`allow`) | Standing permission given by the owner to one ritual (bound to its content hash) for one tool within an explicit scope. |
 | **revoke** (`disallow`) | Withdraw a standing grant from a ritual. |
-| **mana** | The hard ceiling on what a run may spend: requests, tokens, cost, wall time, tool calls, and loop items. *(Spelled `essence` in today's YAML and CLI until the rename lands.)* |
+| **mana** | The hard ceiling on what a run may spend: requests, tokens, cost, wall time, tool calls, and loop items. |
 | **binding** | A local document embedded and hashed at inscription, supplied verbatim to the model steps that name it. |
 | **core** | The background service that owns the database and keys, enforces grants and mana, and executes runs. |
 
