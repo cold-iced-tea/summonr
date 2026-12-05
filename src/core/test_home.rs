@@ -3,6 +3,34 @@ use super::*;
 use crate::store::test_support::TempDir;
 use std::path::Path;
 
+/// Read one complete HTTP request before a loopback fixture sends its reply.
+pub(super) fn read_http_request_body(stream: &std::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use std::io::{self, BufRead, BufReader, Read};
+
+    let mut request = BufReader::new(stream);
+    let mut content_length = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if request.read_line(&mut line)? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete request headers"));
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, e)
+                })?;
+            }
+        }
+    }
+    let mut body = vec![0; content_length];
+    request.read_exact(&mut body)?;
+    Ok(body)
+}
+
 pub(super) struct Home {
     pub(super) core: Arc<Core>,
     pub(super) root: PathBuf,

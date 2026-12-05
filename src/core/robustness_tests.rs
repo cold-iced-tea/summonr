@@ -657,11 +657,13 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
     std::thread::spawn(move || {
         // Answer every request with an empty JSON body and count it.
         for stream in listener.incoming().flatten() {
-            use std::io::{Read, Write};
+            use std::io::Write;
             let mut stream = stream;
             counter.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            if super::test_home::read_http_request_body(&stream).is_err() {
+                continue;
+            }
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
             );
