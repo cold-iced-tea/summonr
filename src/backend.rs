@@ -386,6 +386,34 @@ pub fn payload(model_id: &str, req: &ChatReq) -> Result<Value, String> {
     }
 }
 
+/// Check settings with the same payload builders used for real requests.
+pub(crate) fn validate_model_settings(
+    model_id: &str,
+    settings: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let (provider, model) = split_model(model_id)?;
+    let (kind, _) = resolve_protocol(provider)?;
+    let req = ChatReq {
+        model,
+        system: "",
+        user: "",
+        schema: None,
+        settings,
+        timeout: None,
+        max_output_tokens: None,
+        images: &[],
+    };
+    let payload = match kind {
+        "ollama" => ollama_payload(model, &req, ImageMode::Placeholder),
+        "openai" => openai_payload(model, &req, ImageMode::Placeholder),
+        "anthropic" => anthropic_payload(model, &req, ImageMode::Placeholder),
+        // These backends have no backend-specific setting restrictions.
+        "mock" | "command" => return Ok(()),
+        _ => unreachable!(),
+    };
+    payload.map(|_| ())
+}
+
 /// Whether `model_id`'s backend can take images. Ollama is asked once per
 /// `(url, model)` and must list the `vision` capability.
 pub fn supports_images(base_url: &str, model_id: &str, timeout: Option<Duration>) -> Result<(), String> {
@@ -987,9 +1015,16 @@ fn mock_chat(req: ChatReq) -> ChatResp {
                         .or_else(|| options.first())
                         .cloned()
                         .unwrap_or(Value::Null),
-                    None => match spec.get("type").and_then(Value::as_str) {
+                    None => match spec
+                        .get("type")
+                        .and_then(|v| crate::schema::parse_type(v).ok())
+                        .map(|(t, _)| t)
+                    {
                         Some("boolean") => json!(false),
                         Some("integer") | Some("number") => json!(0),
+                        Some("array") => json!([]),
+                        Some("object") => json!({}),
+                        Some("null") => Value::Null,
                         _ => json!("mock"),
                     },
                 };

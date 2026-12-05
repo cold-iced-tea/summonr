@@ -326,6 +326,35 @@ impl Paths {
     }
 }
 
+/// Non-blocking exclusive lock on `path` via `flock(LOCK_EX | LOCK_NB)`.
+/// Returns `Ok(Some(file))` when acquired, `Ok(None)` when another process
+/// holds it, or `Err` on I/O failure.
+pub fn try_lock_file(path: &std::path::Path, create: bool) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = if create {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?
+    } else {
+        std::fs::File::open(path)?
+    };
+    // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {

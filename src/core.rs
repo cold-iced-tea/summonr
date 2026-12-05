@@ -1133,6 +1133,15 @@ impl Core {
             .map(|(k, v)| (k.clone(), setting_value(v)))
             .collect();
         backend::validate_settings(&settings).map_err(RpcErr::invalid)?;
+        if !spec.scripted {
+            crate::plan::validate_model_settings(
+                &def,
+                &self.resolver(),
+                spec.model.as_deref(),
+                &settings,
+            )
+            .map_err(RpcErr::invalid)?;
+        }
         let grants = self.grants_for(&def.ritual)?;
         let rendered_requires = Self::render_requires(&def.requires, &inputs)?;
         let missing: Vec<Grant> = rendered_requires

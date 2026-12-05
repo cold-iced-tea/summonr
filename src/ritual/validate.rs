@@ -485,6 +485,19 @@ impl V<'_> {
         Ty::Null
     }
 
+    fn check_get_path(&mut self, path: Option<&Value>, at: &str) {
+        let Some(path) = path
+            .and_then(Value::as_str)
+            .filter(|path| !path.contains("${") || template_refs(path).is_ok_and(|refs| refs.is_empty()))
+        else {
+            return;
+        };
+        if let Err(error) = crate::stdlib::validate_json_pointer(path) {
+            self.errors
+                .push(format!("step {at}: data.get path {path:?}: {error}"));
+        }
+    }
+
     fn operation(&mut self, s: &Step, at: &str) -> Ty {
         let op = s.operation.as_deref().unwrap_or("");
         let Some((reagent, tool)) = op.split_once('.') else {
@@ -575,6 +588,9 @@ impl V<'_> {
                 self.errors.push(format!("step {at}: {e}"));
             }
         }
+        if op == "data.get" {
+            self.check_get_path(args.get("path"), at);
+        }
         let elem_ty = match arg_types.get("values") {
             Some(Ty::List(e)) => (**e).clone(),
             _ => Ty::Any,
@@ -606,6 +622,9 @@ impl V<'_> {
                 }
                 if let Some(inner_args) = args.get("arguments").and_then(Value::as_object) {
                     let inner_op = format!("data.{inner}");
+                    if inner == "get" {
+                        self.check_get_path(inner_args.get("path"), at);
+                    }
                     let inner_schema = crate::reagent::input_schema(&inner_op);
                     self.vars.push(("item".into(), elem_ty));
                     self.vars.push(("index".into(), Ty::Int));
@@ -1109,33 +1128,24 @@ impl V<'_> {
             .keys()
             .map(|k| (k.clone(), Ty::Str))
             .collect();
-        // Runtime `BatchItem.outputs` includes only steps whose kind produces a
-        // result (not nested `each` steps).
-        let nested_each_ids: std::collections::HashSet<&str> = body
-            .iter()
-            .filter(|s| s.each.is_some())
-            .filter_map(|s| s.id.as_deref())
-            .collect();
-        if let Some(keep) = &s.keep {
-            // Only steps whose results the runtime records in an item:
-            // data operations, model steps and ritual steps, including
-            // those inside `if` branches (not `if` steps themselves, other
-            // operations, or nested loops).
-            let mut keepable = std::collections::HashSet::new();
-            let mut pending: Vec<_> = body.iter().collect();
-            while let Some(st) = pending.pop() {
-                let produces = st.model.is_some()
-                    || st.ritual.is_some()
-                    || st.operation.as_deref().is_some_and(|o| o.starts_with("data."));
-                if let (true, Some(id)) = (produces, st.id.as_deref()) {
-                    keepable.insert(id);
-                }
-                if st.each.is_none() {
-                    for branch in [&st.then, &st.otherwise].into_iter().flatten() {
-                        pending.extend(branch);
-                    }
+        // Each item only exposes data, model and child ritual results in
+        // its own frame. Branches share that frame; nested loops do not.
+        let mut keepable = std::collections::HashSet::new();
+        let mut pending: Vec<_> = body.iter().collect();
+        while let Some(st) = pending.pop() {
+            let produces = st.model.is_some()
+                || st.ritual.is_some()
+                || st.operation.as_deref().is_some_and(|o| o.starts_with("data."));
+            if let (true, Some(id)) = (produces, st.id.as_deref()) {
+                keepable.insert(id);
+            }
+            if st.each.is_none() {
+                for branch in [&st.then, &st.otherwise].into_iter().flatten() {
+                    pending.extend(branch);
                 }
             }
+        }
+        if let Some(keep) = &s.keep {
             for k in keep {
                 if !keepable.contains(k.as_str()) {
                     self.errors.push(format!(
@@ -1146,7 +1156,7 @@ impl V<'_> {
         }
         let body_outputs = body_all
             .into_iter()
-            .filter(|(k, _)| !nested_each_ids.contains(k.as_str()))
+            .filter(|(k, _)| keepable.contains(k.as_str()))
             .filter(|(k, _)| s.keep.as_ref().is_none_or(|ks| ks.contains(k)))
             .collect();
         Ty::List(Box::new(closed_obj([
@@ -1315,8 +1325,12 @@ fn validate_inner(
         fields: ret_fields.clone(),
         closed: true,
     };
-    if let (Some(schema), Some(Ty::Obj { fields: exp_fields, closed: exp_closed })) =
-        (&def.output_schema, &expected_out)
+    let expected_shape = match &expected_out {
+        Some(Ty::Nullable(inner)) => Some(inner.as_ref()),
+        other => other.as_ref(),
+    };
+    if let (Some(schema), Some(Ty::Obj { fields: exp_fields, .. })) =
+        (&def.output_schema, expected_shape)
     {
         if let Some(req) = schema.get("required").and_then(Value::as_array) {
             for r in req.iter().filter_map(Value::as_str) {
@@ -1329,14 +1343,20 @@ fn validate_inner(
         }
         for (k, actual_ty) in &ret_fields {
             match exp_fields.get(k) {
-                Some(exp_ty) if !actual_ty.compatible_with(exp_ty) => {
-                    v.errors.push(format!(
-                        "return `{k}`: has type {}, expected {} from output_schema",
-                        actual_ty.label(),
-                        exp_ty.label()
-                    ));
+                Some(exp_ty) => {
+                    if let Some((path, detail)) = actual_ty.first_mismatch(exp_ty, k, schema["properties"].get(k)) {
+                        if path == *k {
+                            v.errors.push(format!(
+                                "return `{k}`: {detail} from output_schema"
+                            ));
+                        } else {
+                            v.errors.push(format!(
+                                "return {path}: {detail} from output_schema"
+                            ));
+                        }
+                    }
                 }
-                None if *exp_closed && !exp_fields.is_empty() => {
+                None if schema["additionalProperties"] == false => {
                     v.errors.push(format!(
                         "return `{k}`: field is not allowed by output_schema"
                     ));

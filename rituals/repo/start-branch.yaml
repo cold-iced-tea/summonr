@@ -17,6 +17,14 @@ steps:
       observe: git.branch_exists
       arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
       expect: {exists: true}
+output_schema:
+  type: object
+  required: [path, branch, commit]
+  additionalProperties: false
+  properties:
+    path: {type: string}
+    branch: {type: string}
+    commit: {type: string}
 return:
   path: "${steps.add.output.path}"
   branch: "${steps.add.output.branch}"

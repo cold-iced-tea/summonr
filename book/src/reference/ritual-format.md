@@ -88,7 +88,7 @@ At parse time, definitions normalize into canonical form before hashing and vali
 
 - **References:** `$inputs.count`, `$steps.classify.folder`, and `$message.id` expand to `"${inputs.count}"`, `"${steps.classify.output.folder}"`, and `"${message.id}"`. Inside expressions and templates, `steps.<id>` and `steps.<id>.<field>` (for fields other than `output`, `status`, `kind`, `counts`) expand to `steps.<id>.output` / `steps.<id>.output.<field>`.
 - **Assertions and failures:** `- assert: <expr>` (with optional `message:`) and `- fail: <message>` desugar to guarded `data.assert` steps.
-- **Compact schemas:** In `output_schema`, `model.schema`, `inputs.*.schema`, and `data.parse_json` `schema`, you can write scalar names (`string`, `integer`, `number`, `boolean`, `array<T>`, `list<T>`), enum arrays (`[Receipts, Action]`), or closed object maps (`{folder: [Receipts, Action], note?: string}` where `?` marks optional fields).
+- **Compact schemas:** In `output_schema`, `model.schema`, `inputs.*.schema`, and `data.parse_json` `schema`, you can write scalar names (`string`, `integer`, `number`, `boolean`, `array<T>`, `list<T>`), nullable type pairs (`[string, "null"]`, `["null", integer]`), enum arrays (`[Receipts, Action]`), or closed object maps (`{folder: [Receipts, Action], note?: string}` where `?` marks optional fields).
 - **Schema reuse (`defs` / `$defs`):** Define shared subschemas at the top level under `defs:` (or `$defs:`) or inside a schema's `$defs`, and reference them via `{"$ref": "#/$defs/<name>"}`. References are validated for cycles and inlined during preparation.
 
 ## Steps
@@ -147,7 +147,7 @@ A step is exactly one of five kinds, chosen by which key it has. Modifiers for a
 - `through` / `--model` does not change a routed step; the set is fixed, as a pinned `name` is.
 - Records, cassettes and drills see the model that ran, as for any step.
 
-**Schema** supports the strict [documented subset](../guides/validation.md), including closed objects and numeric/length bounds. Unsupported keywords fail validation instead of being ignored. With a schema, output must be JSON that matches it, or the step is `invalid`. Without one, output is the raw string.
+**Schema** supports the strict [documented subset](../guides/validation.md), including closed objects, numeric/length bounds, and nullable two-element types (`type: [string, "null"]` or `type: ["null", string]`, where one element is `"null"` and the other is one supported non-null type; all other unions such as `[string, integer]`, three-element arrays, or `["null", "null"]` are refused). Unsupported keywords fail validation instead of being ignored. With a schema, output must be JSON that matches it, or the step is `invalid`. Without one, output is the raw string.
 
 **`abstain_if`** is a [condition](expressions.md) that may refer to the step's own output as `output.<field>`. When true, the step is marked abstained and writes in that execution scope are refused. Reads and pure computations may still run; abstention is not an implicit retry or fallback.
 

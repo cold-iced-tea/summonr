@@ -252,6 +252,53 @@ return:
         assert_eq!(Ty::from_decl(&def.inputs["delivery"]), Ty::Any);
     }
 
+    #[test]
+    fn data_get_checks_literal_pointer_syntax() {
+        let check = |path: &str, mapped: bool| {
+            let step = if mapped {
+                json!({
+                    "id": "lookup",
+                    "operation": "data.map",
+                    "arguments": {
+                        "values": ["/0"],
+                        "operation": "data.get",
+                        "arguments": {"value": [1, 2], "path": path}
+                    }
+                })
+            } else {
+                json!({
+                    "id": "lookup",
+                    "operation": "data.get",
+                    "arguments": {"value": [1, 2], "path": path}
+                })
+            };
+            let def = parse_file(&json!({
+                "ritual": "pointers",
+                "inputs": {"path": "string"},
+                "reagents": {"data": {"select": ["get", "map"]}},
+                "steps": [step],
+            }).to_string()).unwrap();
+            validate_with_cfg(&def, &|_, _| None, &crate::util::Config::default(), 3)
+        };
+        for mapped in [false, true] {
+            for path in ["0", "/a~2", "/a~", "/a~/b", "$${literal}"] {
+                let errors = check(path, mapped).unwrap_err();
+                assert!(
+                    errors.iter().any(|e| e.contains("step lookup")
+                        && e.contains(&format!("path {path:?}"))
+                        && e.contains("JSON pointer")),
+                    "{errors:?}"
+                );
+            }
+            for path in ["", "/", "/0", "/a~0~1", "/$${literal}"] {
+                assert!(check(path, mapped).is_ok(), "{path:?}");
+            }
+        }
+        assert!(check("${inputs.path}", false).is_ok());
+        assert!(check("prefix${inputs.path}", false).is_ok());
+        assert!(check("${item}", true).is_ok());
+    }
+
     fn env() -> E {
         E(
             json!({"inputs": {"apply": true, "count": 3}, "steps": {"c": {"output": {"folder": "Receipts"}}, "skipped": {"output": null}}, "message": {"id": "m-1"}}),
@@ -1694,5 +1741,121 @@ return: {kept: "${steps.kept.output}"}
             });
             assert!(refused.is_err(), "default {default} should be refused");
         }
+    }
+
+
+    #[test]
+    fn nullable_output_fields_can_be_null_but_required_fields_cannot_be_omitted() {
+        use crate::ritual::{parse_file, validate};
+        use serde_json::json;
+
+        let check = |row| {
+            let def = parse_file(&json!({
+                "ritual": "nullable-shape",
+                "reagents": {"data": {"select": ["get"]}},
+                "steps": [{"id": "noop", "operation": "data.get",
+                    "arguments": {"value": true, "path": ""}}],
+                "output_schema": {
+                    "type": ["object", "null"],
+                    "required": ["row"],
+                    "properties": {"row": {
+                        "type": "object",
+                        "required": ["branch"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "branch": {"type": ["string", "null"]},
+                            "note": {"type": "string"}
+                        }
+                    }}
+                },
+                "return": {"row": row}
+            }).to_string()).unwrap();
+            validate(&def, &|_, _| None, &crate::reagent::tool, 3)
+        };
+        assert!(check(json!({"branch": null})).is_ok());
+        let missing = check(json!({"note": "only optional"})).unwrap_err();
+        assert!(missing.iter().any(|e| e.contains("row.branch: missing required field")), "{missing:?}");
+        let extra = check(json!({"branch": null, "other": 1})).unwrap_err();
+        assert!(extra.iter().any(|e| e.contains("row.other: field is not allowed")), "{extra:?}");
+    }
+
+    #[test]
+    fn nullable_schemas_expand_type_check_and_pinpoint_nested_return_mismatches() {
+        use crate::ritual::{expand_schema, parse_file, prepare, validate, Ty};
+        use serde_json::json;
+        let none = |_: &str, _: Option<u32>| None;
+        // Compact `[string, "null"]` expands to `{"type": ["string", "null"]}` and maps to `Ty::Nullable(Str)`.
+        let expanded = expand_schema(json!({"branch": ["string", "null"]})).unwrap();
+        assert_eq!(
+            expanded["properties"]["branch"],
+            json!({"type": ["string", "null"]})
+        );
+        assert_eq!(
+            Ty::from_schema(&expanded["properties"]["branch"]),
+            Ty::Nullable(Box::new(Ty::Str))
+        );
+        // Incompatible nullable types are caught (`Nullable(Int)` vs `Nullable(Str)`).
+        assert!(!Ty::Nullable(Box::new(Ty::Int)).compatible_with(&Ty::Nullable(Box::new(Ty::Str))));
+
+        // Full ritual with nullable output_schema and data.parse_json compiles cleanly.
+        let mut def = parse_file(
+            r#"
+language_version: 1
+ritual: nullable-out
+inputs:
+  text: string
+steps:
+  - id: p
+    operation: data.parse_json
+    arguments:
+      text: "${inputs.text}"
+      schema:
+        type: object
+        required: [name]
+        additionalProperties: false
+        properties:
+          name: {type: [string, "null"]}
+output_schema:
+  type: object
+  required: [name]
+  additionalProperties: false
+  properties:
+    name: {type: [string, "null"]}
+return:
+  name: "${steps.p.output.name}"
+"#,
+        )
+        .unwrap();
+        prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+
+        // Nested return mismatch names the first differing path and both leaf types.
+        let mut bad = parse_file(
+            r#"
+language_version: 1
+ritual: mismatch
+inputs:
+  n: integer
+steps:
+  - id: n
+    operation: data.get
+    arguments: {value: "${inputs.n}", path: ""}
+output_schema:
+  type: object
+  required: [rows]
+  properties:
+    rows: {type: array, items: {type: object, required: [x], properties: {x: {type: string}}}}
+return:
+  rows: [{x: "${inputs.n}"}]
+"#,
+        )
+        .unwrap();
+        prepare(&mut bad, std::path::Path::new("."), &none).unwrap();
+        let errs = validate(&bad, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e == "return rows[].x: has type integer, expected string from output_schema"),
+            "{errs:?}"
+        );
     }
 }

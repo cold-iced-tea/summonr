@@ -147,6 +147,20 @@ fn equality_key(value: &Value) -> String {
     v.to_string()
 }
 
+/// Check JSON pointer syntax before attempting to resolve it against a value.
+pub(crate) fn validate_json_pointer(path: &str) -> Result<(), &'static str> {
+    if !path.is_empty() && !path.starts_with('/') {
+        return Err("path must be an empty or slash-prefixed JSON pointer");
+    }
+    let mut chars = path.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return Err("invalid JSON pointer escape");
+        }
+    }
+    Ok(())
+}
+
 pub fn call(name: &str, a: &Value) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap();
     let values = || a["values"].as_array().unwrap();
@@ -187,17 +201,7 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
         }
         "get" => {
             let path = s("path");
-            if !path.is_empty() && !path.starts_with('/') {
-                return Err("path must be an empty or slash-prefixed JSON pointer".into());
-            }
-            for part in path.split('/') {
-                let mut chars = part.chars();
-                while let Some(c) = chars.next() {
-                    if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
-                        return Err("invalid JSON pointer escape".into());
-                    }
-                }
-            }
+            validate_json_pointer(path)?;
             a["value"]
                 .pointer(path)
                 .or_else(|| a.get("default"))

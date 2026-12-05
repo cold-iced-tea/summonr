@@ -474,5 +474,122 @@
         "accent": "e9a879"
       }
     }
+  },
+  {
+    "name": "nullable_output_schema",
+    "structural": true,
+    "semantic": true,
+    "definition": {
+      "ritual": "sample",
+      "language_version": 1,
+      "inputs": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "reagents": {
+        "data": {
+          "select": [
+            "parse_json"
+          ]
+        }
+      },
+      "essence": {
+        "requests": 0,
+        "tool_calls": 1
+      },
+      "steps": [
+        {
+          "id": "p",
+          "operation": "data.parse_json",
+          "arguments": {
+            "text": "${inputs.text}",
+            "schema": {
+              "type": "object",
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ],
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "return": {
+        "name": "${steps.p.output.name}"
+      }
+    }
+  },
+  {
+    "name": "non_null_union_schema",
+    "structural": false,
+    "semantic": false,
+    "definition": {
+      "ritual": "sample",
+      "language_version": 1,
+      "reagents": {
+        "data": {
+          "select": [
+            "count"
+          ]
+        }
+      },
+      "essence": {
+        "requests": 0,
+        "tool_calls": 1
+      },
+      "steps": [
+        {
+          "id": "n",
+          "operation": "data.count",
+          "arguments": {
+            "value": [
+              1,
+              2
+            ]
+          }
+        }
+      ],
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "count"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        }
+      },
+      "return": {
+        "count": "${steps.n.output}"
+      }
+    }
   }
 ]

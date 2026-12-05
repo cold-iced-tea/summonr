@@ -58,7 +58,7 @@ impl CoreLink for SignedLink {
 
 /// Send a signed frame over this device's core socket.
 pub fn socket_send(paths: &Paths, frame: &Value) -> Result<Value, RpcErr> {
-    Client::connect(paths)?.send_frame(json!({"signed": frame["signed"]}))
+    crate::cli::core::connect_core(paths)?.send_frame(json!({"signed": frame["signed"]}))
 }
 
 /// POST a signed frame to a peer core's `listen` endpoint.
@@ -90,12 +90,14 @@ pub fn link_for(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result
         if peer.is_some() {
             return Err("a peer needs a familiar: give `as NAME` too".into());
         }
-        return Client::connect(paths).map(|c| Box::new(c) as Box<dyn CoreLink>).map_err(|e| e.message);
+        return crate::cli::core::connect_core(paths)
+            .map(|c| Box::new(c) as Box<dyn CoreLink>)
+            .map_err(|e| e.message);
     };
     let key_file = paths.config.join("familiars").join(format!("{name}.key"));
     let key = crate::keys::load(&key_file)?;
     // Pins come from this device's own core, over the owner's socket.
-    let mut owner = Client::connect(paths).map_err(|e| e.message)?;
+    let mut owner = crate::cli::core::connect_core(paths).map_err(|e| e.message)?;
     match peer {
         None => {
             let me = owner.call("identity", json!({})).map_err(|e| e.message)?;

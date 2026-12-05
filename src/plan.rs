@@ -67,6 +67,119 @@ impl Step {
         }
     }
 }
+/// Resolve an unrouted step's model using the same precedence at admission and execution.
+pub(crate) fn fixed_model<'a>(
+    step: &'a ModelStep,
+    def: &'a ritual::Ritual,
+    model_override: Option<&'a str>,
+) -> Option<&'a str> {
+    step.name
+        .as_deref()
+        .or(model_override)
+        .or(def.model.as_deref())
+}
+
+pub(crate) fn effective_settings(
+    step: &ModelStep,
+    def: &ritual::Ritual,
+    settings_override: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut settings = def.settings.clone();
+    settings.extend(settings_override.clone());
+    settings.extend(step.settings.clone());
+    settings
+}
+
+/// Check the settings of every model reachable from a structurally validated ritual.
+pub(crate) fn validate_model_settings(
+    def: &ritual::Ritual,
+    resolve: ritual::Resolver<'_>,
+    model_override: Option<&str>,
+    settings_override: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    fn check_steps(
+        steps: &[RawStep],
+        def: &ritual::Ritual,
+        resolve: ritual::Resolver<'_>,
+        model_override: Option<&str>,
+        settings_override: &BTreeMap<String, Value>,
+        prefix: &str,
+    ) -> Result<(), String> {
+        for (index, step) in steps.iter().enumerate() {
+            let at = match step.id.as_deref() {
+                Some(id) => format!("{prefix}{id}"),
+                None => format!("{prefix}#{}", index + 1),
+            };
+            if let Some(model_step) = &step.model {
+                let settings = effective_settings(model_step, def, settings_override);
+                let check = |model| {
+                    crate::backend::validate_model_settings(model, &settings)
+                        .map_err(|e| format!("step {at}, model `{model}`: {e}"))
+                };
+                if let Some(models) = &model_step.one_of {
+                    for model in models {
+                        check(model)?;
+                    }
+                } else if let Some(model) = fixed_model(model_step, def, model_override) {
+                    check(model)?;
+                }
+            }
+            if let Some(name) = &step.ritual {
+                let (version, _, child) = resolve(name, step.version)
+                    .ok_or_else(|| format!("step {at}: ritual `{name}` is not in the grimoire"))?;
+                let prefix = format!("{at} > {name} v{version} / ");
+                check_steps(
+                    &child.steps,
+                    &child,
+                    resolve,
+                    model_override,
+                    settings_override,
+                    &prefix,
+                )?;
+                check_steps(
+                    &child.finally,
+                    &child,
+                    resolve,
+                    model_override,
+                    settings_override,
+                    &format!("{prefix}finally/"),
+                )?;
+            }
+            for body in [&step.steps, &step.then, &step.otherwise, &step.fallback]
+                .into_iter()
+                .flatten()
+            {
+                check_steps(
+                    body,
+                    def,
+                    resolve,
+                    model_override,
+                    settings_override,
+                    &format!("{at}/"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    check_steps(
+        &def.steps,
+        def,
+        resolve,
+        model_override,
+        settings_override,
+        "",
+    )?;
+    check_steps(
+        &def.finally,
+        def,
+        resolve,
+        model_override,
+        settings_override,
+        "finally/",
+    )
+}
+
 pub fn compile(steps: &[RawStep]) -> Result<Vec<Step>, String> {
     steps.iter().map(Step::try_from).collect()
 }

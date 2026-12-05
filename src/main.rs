@@ -53,7 +53,7 @@ pub(crate) use reagents::{
 };
 
 use grammar::{Op, Style};
-use rpc::{Client, RpcErr};
+use rpc::RpcErr;
 use serde_json::{json, Value};
 use theme::{bold, paint, Ink};
 use util::{fmt_ago, fmt_dur, fmt_offset, now_ms, thousands, Config, Paths};
@@ -412,7 +412,7 @@ pub(crate) fn ledger(events: &Value, started: i64) {
 
 #[cfg(test)]
 use cli::core::stop_running_core;
-use cli::core::{core_command, help, validate_file};
+use cli::core::{connect_core, core_command, help, validate_file};
 use cli::eval::{assay, drill, experiment_judge, experiment_sweep, experiment_weigh};
 use cli::invoke::{fence_command, follow_command, invoke, petition, wait_for};
 use cli::proposal::proposal_command;
@@ -605,7 +605,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         }
         _ => {}
     }
-    let mut client = match Client::connect(paths) {
+    let mut client = match connect_core(paths) {
         Ok(c) => c,
         Err(e) => return finish(Err(e), json_out, |_| {}),
     };

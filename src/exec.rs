@@ -1326,11 +1326,8 @@ impl Run {
                     }
                 }
             }
-            _ => m
-                .name
-                .clone()
-                .or_else(|| self.model_override.clone())
-                .or_else(|| self.def.model.clone())
+            _ => plan::fixed_model(m, &self.def, self.model_override.as_deref())
+                .map(str::to_owned)
                 .ok_or_else(|| Fail::Failed(format!("step {sid}: no model")))?,
         };
 
@@ -1370,9 +1367,7 @@ impl Run {
                 .map_err(|e| Fail::Failed(format!("step {sid}: {e}")))?;
         }
 
-        let mut settings = self.def.settings.clone();
-        settings.extend(self.settings_override.clone());
-        settings.extend(m.settings.clone());
+        let settings = plan::effective_settings(m, &self.def, &self.settings_override);
 
         let (timeout, max_output_tokens) = self.request_limits();
         if let Some(remaining_tokens) = max_output_tokens {

@@ -4,6 +4,30 @@ use serde_json::{Map, Value};
 
 const MAX_REF_DEPTH: usize = 32;
 const MAX_SCHEMA_NODES: usize = 10_000;
+const NON_NULL_TYPES: &[&str] = &["object", "array", "string", "boolean", "integer", "number"];
+
+/// Parse a schema's `type` field into `(base_type, nullable)`.
+/// Accepts a single supported type string or a two-element array of one
+/// non-null supported type and `"null"` (in either order). Every other union
+/// (e.g. `["string", "integer"]`, three elements, `["null", "null"]`, unknown
+/// type names) is refused.
+pub(crate) fn parse_type(v: &Value) -> Result<(&str, bool), String> {
+    if let Some(t) = v.as_str().filter(|t| NON_NULL_TYPES.contains(t) || *t == "null") {
+        return Ok((t, false));
+    }
+    if let Some(t) = v.as_array().and_then(|types| nullable_type_pair(types)) {
+        return Ok((t, true));
+    }
+    Err("schema type must be a supported single type or [type, \"null\"]".into())
+}
+
+pub(crate) fn nullable_type_pair(types: &[Value]) -> Option<&str> {
+    let [a, b] = types else { return None };
+    match (a.as_str()?, b.as_str()?) {
+        (t, "null") | ("null", t) if NON_NULL_TYPES.contains(&t) => Some(t),
+        _ => None,
+    }
+}
 
 pub fn validate(s: &Value) -> Result<(), String> {
     let root_defs = match s.get("$defs") {
@@ -68,12 +92,7 @@ fn validate_with_defs(
                 visiting.pop();
             }
             "type" => {
-                if !matches!(
-                    v.as_str(),
-                    Some("object" | "array" | "string" | "boolean" | "integer" | "number" | "null")
-                ) {
-                    return Err("schema type must be a supported single type".into());
-                }
+                parse_type(v)?;
             }
             "enum" if v.as_array().is_some_and(|a| !a.is_empty()) => (),
             "properties" => {
@@ -214,8 +233,9 @@ fn check_with_defs(
         let (_, target) = resolve_ref(r, root_defs)?;
         check_with_defs(target, root_defs, v, path, depth + 1)?;
     }
-    if let Some(t) = s["type"].as_str() {
-        let ok = match t {
+    if let Some(type_val) = s.get("type") {
+        let (t, is_nullable) = parse_type(type_val)?;
+        let matches_base = match t {
             "object" => v.is_object(),
             "array" => v.is_array(),
             "string" => v.is_string(),
@@ -225,8 +245,12 @@ fn check_with_defs(
             "null" => v.is_null(),
             _ => false,
         };
-        if !ok {
-            return Err(format!("{at}: expected {t}"));
+        if !(matches_base || (is_nullable && v.is_null())) {
+            return Err(if is_nullable {
+                format!("{at}: expected {t} or null")
+            } else {
+                format!("{at}: expected {t}")
+            });
         }
     }
     if let Some(a) = s["enum"].as_array() {
@@ -283,12 +307,44 @@ mod tests {
     fn unsupported_assertions_never_pass_silently() {
         for s in [
             json!({"oneOf":[]}),
-            json!({"type":["null","string"]}),
             json!({"required":[3]}),
             json!({"enum":[]}),
             json!({"properties":{"nested":{"pattern":"x"}}}),
         ] {
             assert!(validate(&s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn nullable_type_pairs_are_accepted_and_other_unions_refused() {
+        for s in [
+            json!({"type": ["null", "string"]}),
+            json!({"type": ["string", "null"]}),
+            json!({"type": ["boolean", "null"]}),
+            json!({"type": ["integer", "null"]}),
+            json!({"type": ["number", "null"]}),
+            json!({"type": ["array", "null"], "items": {"type": "string"}}),
+            json!({"type": ["object", "null"], "additionalProperties": false, "properties": {"a": {"type": "integer"}}}),
+        ] {
+            assert!(validate(&s).is_ok(), "{s}");
+            assert!(check(&s, &json!(null), "").is_ok(), "null for {s}");
+        }
+        let s = json!({"type": ["string", "null"], "minLength": 1});
+        assert!(check(&s, &json!("ok"), "").is_ok());
+        assert!(check(&s, &json!(null), "").is_ok());
+        assert!(check(&s, &json!(3), "").is_err());
+        assert!(check(&s, &json!(""), "").is_err());
+
+        for bad in [
+            json!({"type": ["string", "integer"]}),
+            json!({"type": ["string", "null", "integer"]}),
+            json!({"type": ["null", "null"]}),
+            json!({"type": ["strng", "null"]}),
+            json!({"type": ["string"]}),
+            json!({"type": []}),
+            json!({"type": [1, "null"]}),
+        ] {
+            assert!(validate(&bad).is_err(), "{bad}");
         }
     }
     #[test]

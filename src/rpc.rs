@@ -94,11 +94,23 @@ impl Client {
         Ok(())
     }
 
+    /// Connect to an already-serving core socket without spawning a new one.
+    pub fn try_connect(paths: &Paths) -> Option<Client> {
+        UnixStream::connect(paths.socket())
+            .ok()
+            .map(|stream| Client { stream, next: 1 })
+    }
+
     pub fn connect(paths: &Paths) -> Result<Client, RpcErr> {
-        let sock = paths.socket();
-        if let Ok(stream) = UnixStream::connect(&sock) {
-            return Ok(Client { stream, next: 1 });
+        if let Some(client) = Self::try_connect(paths) {
+            return Ok(client);
         }
+        Self::spawn_and_connect(paths, Instant::now() + Duration::from_secs(5))
+    }
+
+    /// Spawn `summonr core` and wait for its socket until `deadline`.
+    pub(crate) fn spawn_and_connect(paths: &Paths, deadline: Instant) -> Result<Client, RpcErr> {
+        let sock = paths.socket();
         let exe = std::env::current_exe().map_err(|e| {
             RpcErr::new(
                 "backend_unavailable",
@@ -132,12 +144,14 @@ impl Client {
                     format!("cannot start the core: {e}"),
                 )
             })?;
-        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok(stream) = UnixStream::connect(&sock) {
-                return Ok(Client { stream, next: 1 });
+            if let Some(client) = Self::try_connect(paths) {
+                return Ok(client);
             }
             std::thread::sleep(Duration::from_millis(40));
+        }
+        if let Some(client) = Self::try_connect(paths) {
+            return Ok(client);
         }
         Err(RpcErr::new(
             "backend_unavailable",
