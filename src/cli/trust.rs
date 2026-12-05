@@ -487,6 +487,26 @@ pub(crate) fn epitaph_verify_command(op: &Op) -> i32 {
 pub(crate) fn key_command(op: &Op) -> i32 {
     let p = &op.positionals;
     let res = match (p.first().map(String::as_str), p.len()) {
+        (Some("new"), 2) => (|| -> Result<Value, RpcErr> {
+            let path = std::path::Path::new(&p[1]);
+            if path.exists() {
+                return Err(RpcErr::conflict(format!(
+                    "{} already exists; refusing to overwrite",
+                    path.display()
+                )));
+            }
+            let kp = keys::generate();
+            keys::save_new(path, &kp)
+                .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+            let pub_text = kp.public().text();
+            let id = kp.public().id();
+            Ok(json!({
+                "key_file": p[1],
+                "key": pub_text,
+                "id": id,
+                "fingerprint": keys::grouped(&id),
+            }))
+        })(),
         (Some("init-root"), 2) => (|| -> Result<Value, RpcErr> {
             let path = std::path::Path::new(&p[1]);
             let kp = keys::generate();
@@ -551,11 +571,16 @@ pub(crate) fn key_command(op: &Op) -> i32 {
             Ok(val)
         })(),
         _ => Err(RpcErr::syntax(
-            "use: key init-root FILE | key sign-grant ROOT_KEY FAMILIAR PUBKEY [given rituals=a,b pacts=p expires_days=30 out=grant.json]",
+            "use: key new FILE | key init-root FILE | key sign-grant ROOT_KEY FAMILIAR PUBKEY [given rituals=a,b pacts=p expires_days=30 out=grant.json]",
         )),
     };
     finish(res, op.json, |d| {
-        if d.get("key_file").is_some() {
+        if d.get("fingerprint").is_some() {
+            rubric("KEY");
+            row("key file", s(d, "key_file"));
+            row("public key", s(d, "key"));
+            row("fingerprint", s(d, "fingerprint"));
+        } else if d.get("key_file").is_some() {
             rubric("ROOT KEY");
             row("key file", s(d, "key_file"));
             row("pub file", s(d, "pub_file"));

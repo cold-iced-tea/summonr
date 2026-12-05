@@ -47,6 +47,7 @@
   - [Repositories: `git`, `gh`, and `trial`](guides/repositories.md)
 - [Cryptographic evidence & cross-party pacts](concepts/evidence.md)
   - [Identity: keys, familiars, and peers](concepts/identity.md)
+  - [Organizations: the signed org tree](concepts/organizations.md)
   - [Epitaphs, petition seals, and witnesses](concepts/epitaphs.md)
   - [Pacts: agent-to-agent contracts](concepts/pacts.md)
   - [Running pacts across three devices](guides/pacts-three-devices.md)

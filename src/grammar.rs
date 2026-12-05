@@ -78,6 +78,14 @@ pub struct Op {
     pub schema: Option<String>,
     pub session: Option<String>,
     pub format: Option<String>,
+    /// Org charter clauses.
+    pub parent: Option<String>,
+    pub scope: Option<String>,
+    pub signing: Option<String>,
+    pub custody: Option<String>,
+    pub template: Option<String>,
+    pub expires: Option<String>,
+    pub seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,6 +256,12 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Manage RBAC operator keys and roles: new, add, list, revoke",
     ),
     (
+        "org",
+        "",
+        false,
+        "Signed org tree: init, charter, admit, activate, tree, show",
+    ),
+    (
         "rbac",
         "",
         false,
@@ -294,7 +308,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "key",
         "",
         false,
-        "Manage offline root keys and delegated familiar grants",
+        "Manage keys: new FILE, init-root FILE, sign-grant ...",
     ),
     (
         "demo",
@@ -460,6 +474,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("rite", Arity::Dispatcher),
     ("audit", Arity::Dispatcher),
     ("operator", Arity::Dispatcher),
+    ("org", Arity::Dispatcher),
     ("rbac", Arity::Dispatcher),
     ("daemon", Arity::Max(0, "daemon takes no positional arguments")),
     ("scry", Arity::Max(1, "scry takes at most one summon")),
@@ -748,6 +763,13 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ("session ID", "--session ID", "Live summon session ID for inscribe"),
     ("format FMT", "--format FMT", "Output format (json or ndjson) for audit export"),
     ("to TASK", "--task TASK", "Prompt or task text for an interactive bid"),
+    ("parent P", "--parent P", "With org charter: parent principal name or `root`"),
+    ("scope FILE", "--scope FILE", "With org charter: JSON/YAML scope file"),
+    ("signing KEYFILE", "--signing KEYFILE", "With org charter: parent or root private key file"),
+    ("custody C", "--custody C", "With org charter: key custody (device, token, hosted)"),
+    ("template T", "--template T", "With org charter: role template (admin, reviewer, auditor, member)"),
+    ("expires DUR", "--expires DUR", "With org charter: charter lifetime duration (e.g. 30d)"),
+    ("seq N", "--seq N", "With org charter: charter sequence number (default 1)"),
 ];
 
 const KEYWORDS: &[&str] = &[
@@ -813,9 +835,9 @@ fn takes_target(canonical: &str) -> bool {
     VERBS.iter().any(|(r, _, t, _)| *r == canonical && *t)
 }
 
-fn is_clause_start(tok: &str) -> bool {
-    tok.starts_with("--") || KEYWORDS.contains(&tok)
-}
+const ORG_CHARTER_KEYWORDS: &[&str] = &[
+    "parent", "scope", "signing", "custody", "template", "expires", "seq",
+];
 
 struct Cur<'a> {
     a: &'a [String],
@@ -824,6 +846,19 @@ struct Cur<'a> {
 }
 
 impl<'a> Cur<'a> {
+    fn is_org_charter(&self) -> bool {
+        self.a.first().is_some_and(|verb| verb == "org")
+            && self.a.get(1).is_some_and(|subcommand| subcommand == "charter")
+    }
+
+    fn is_keyword(&self, tok: &str) -> bool {
+        KEYWORDS.contains(&tok) || (self.is_org_charter() && ORG_CHARTER_KEYWORDS.contains(&tok))
+    }
+
+    fn is_clause_start(&self, tok: &str) -> bool {
+        tok.starts_with("--") || self.is_keyword(tok)
+    }
+
     fn peek(&self) -> Option<&'a str> {
         self.a.get(self.i).map(|s| s.as_str())
     }
@@ -970,7 +1005,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         let before = &args[1..help_pos];
         op.positionals = before
             .iter()
-            .take_while(|t| !is_clause_start(t) && *t != "-h" && !(verb == "demo" && *t == "yes"))
+            .take_while(|t| !cur.is_clause_start(t) && *t != "-h" && !(verb == "demo" && *t == "yes"))
             .cloned()
             .collect();
         let mut returning_seen = false;
@@ -1005,7 +1040,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
                 if verb == "banish" && t == "all" {
                     // `banish all` is the keyword spelling of `stop --all`;
                     // let the clause loop parse `all` and reject stray words.
-                } else if KEYWORDS.contains(&t) {
+                } else if cur.is_keyword(t) {
                     if let Some(what) = required_target_kind(verb) {
                         let next = cur.a.get(cur.i + 1).map(String::as_str);
                         if is_flag_escaped_target(t, next) {
@@ -1029,7 +1064,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         }
     }
     while let Some(t) = cur.peek() {
-        if is_clause_start(t) || t == "-h" || (verb == "demo" && t == "yes") {
+        if cur.is_clause_start(t) || t == "-h" || (verb == "demo" && t == "yes") {
             break;
         }
         cur.next();
@@ -1115,6 +1150,80 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
             return Err(cur.err(max + 1, format!("unexpected word `{word}`: {why}"), ""));
         }
     }
+    if verb == "org" {
+        let sub = op.positionals.first().map(String::as_str);
+        let is_charter = sub == Some("charter");
+        if sub == Some("init") && op.key.is_none() {
+            return Err(cur.err(last, "`org init` requires `key ed25519:...` (`--key`)", ""));
+        }
+        if op.key.is_some() && !matches!(sub, Some("init" | "charter")) {
+            return Err(cur.err(cur.clause_index("key"), "key is valid only with org init or org charter", ""));
+        }
+        if !is_charter
+            && (op.parent.is_some()
+                || op.scope.is_some()
+                || op.signing.is_some()
+                || op.custody.is_some()
+                || op.template.is_some()
+                || op.expires.is_some()
+                || op.seq.is_some())
+        {
+            return Err(cur.err(
+                last,
+                "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
+                "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
+            ));
+        }
+        if is_charter {
+            if op.scope.is_some() && op.template.is_some() {
+                return Err(cur.err(
+                    last,
+                    "`scope` and `template` cannot both be given",
+                    "use either `scope FILE` or `template T`",
+                ));
+            }
+            if op.key.is_none() {
+                return Err(cur.err(last, "`org charter` requires `key ed25519:...` (`--key`)", ""));
+            }
+            if op.parent.is_none() {
+                return Err(cur.err(last, "`org charter` requires `parent P` (`--parent`)", ""));
+            }
+            if op.scope.is_none() && op.template.is_none() {
+                return Err(cur.err(
+                    last,
+                    "`org charter` requires either `scope FILE` (`--scope`) or `template T` (`--template`)",
+                    "",
+                ));
+            }
+            if op.custody.is_none() {
+                return Err(cur.err(
+                    last,
+                    "`org charter` requires `custody device|token|hosted` (`--custody`)",
+                    "",
+                ));
+            }
+            if op.signing.is_none() {
+                return Err(cur.err(
+                    last,
+                    "`org charter` requires `signing KEYFILE` (`--signing`)",
+                    "",
+                ));
+            }
+        }
+    } else if op.parent.is_some()
+        || op.scope.is_some()
+        || op.signing.is_some()
+        || op.custody.is_some()
+        || op.template.is_some()
+        || op.expires.is_some()
+        || op.seq.is_some()
+    {
+        return Err(cur.err(
+            last,
+            "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
+            "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
+        ));
+    }
     if verb == "attune" {
         if op.positionals.is_empty() {
             return Err(cur.err(usize::from(args.len() > 1), "attune takes one <provider>/<model>", ""));
@@ -1149,8 +1258,8 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
         ("strict", verb == "invoke", "strict is valid only with invoke"),
         ("simulating", verb == "invoke", "simulating is valid only with invoke"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
-        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary"),
-            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, or reliquary"),
+        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org"),
+            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, or org"),
         ("via", verb == "mcp", "via is valid only with mcp"),
         ("url", verb == "peer", "url is valid only with peer add"),
         ("live", matches!(verb, "assay" | "witness"), "live is valid only with assay or witness compare"),
@@ -1267,13 +1376,14 @@ fn parse_clauses(
                 "schema" => "schema",
                 "session" => "session",
                 "format" => "format",
+                name if cur.is_org_charter() && ORG_CHARTER_KEYWORDS.contains(&name) => name,
                 _ => {
                     return Err(cur.err(pos, "unknown flag", "summonr help"));
                 }
             }
         } else if tok == "-h" {
             "help"
-        } else if KEYWORDS.contains(&name) || (op.verb == "demo" && name == "yes") {
+        } else if cur.is_keyword(name) || (op.verb == "demo" && name == "yes") {
             name
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
             return Err(cur.err(
@@ -1377,6 +1487,42 @@ fn parse_clauses(
             "format" => {
                 let v = value(cur, pos, attached, is_flag, "--format json")?;
                 set_once(&mut op.format, v, cur, pos, "the output format")?;
+            }
+            "parent" => {
+                let v = value(cur, pos, attached, is_flag, "parent root")?;
+                set_once(&mut op.parent, v, cur, pos, "the parent")?;
+            }
+            "scope" => {
+                let v = value(cur, pos, attached, is_flag, "scope scope.json")?;
+                set_once(&mut op.scope, v, cur, pos, "the scope file")?;
+            }
+            "signing" => {
+                let v = value(cur, pos, attached, is_flag, "signing root.key")?;
+                set_once(&mut op.signing, v, cur, pos, "the signing key file")?;
+            }
+            "custody" => {
+                let v = value(cur, pos, attached, is_flag, "custody device")?;
+                set_once(&mut op.custody, v, cur, pos, "the custody")?;
+            }
+            "template" => {
+                let v = value(cur, pos, attached, is_flag, "template admin")?;
+                set_once(&mut op.template, v, cur, pos, "the template")?;
+            }
+            "expires" => {
+                let v = value(cur, pos, attached, is_flag, "expires 30d")?;
+                set_once(&mut op.expires, v, cur, pos, "the expiry duration")?;
+            }
+            "seq" => {
+                let v = value(cur, pos, attached, is_flag, "seq 1")?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| cur.err(pos, "seq must be a positive integer", "seq 1"))?;
+                if n == 0 {
+                    return Err(cur.err(pos, "seq must be at least 1", "seq 1"));
+                }
+                if op.seq.replace(n).is_some() {
+                    return Err(cur.err(pos, "seq is given more than once", ""));
+                }
             }
             "against" => {
                 let v = value(cur, pos, attached, is_flag, "against ./set.yaml")?;
@@ -1546,7 +1692,7 @@ fn parse_clauses(
                     names.extend(v.split(',').filter(|s| !s.is_empty()).map(String::from));
                 } else {
                     while let Some(t) = cur.peek() {
-                        if is_clause_start(t) {
+                        if cur.is_clause_start(t) {
                             break;
                         }
                         cur.next();
@@ -1682,6 +1828,16 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "attuning", "attune", &op.attune);
     pair(&mut out, "because", "reason", &op.reason);
     pair(&mut out, "key", "key", &op.key);
+    pair(&mut out, "parent", "parent", &op.parent);
+    pair(&mut out, "scope", "scope", &op.scope);
+    pair(&mut out, "template", "template", &op.template);
+    pair(&mut out, "custody", "custody", &op.custody);
+    pair(&mut out, "signing", "signing", &op.signing);
+    pair(&mut out, "expires", "expires", &op.expires);
+    if let Some(n) = op.seq {
+        out.push(if kw { "seq".into() } else { "--seq".into() });
+        out.push(n.to_string());
+    }
     pair(&mut out, "against", "against", &op.against);
     pair(&mut out, "recording", "record", &op.record);
     pair(&mut out, "replaying", "replay", &op.replay);
@@ -2212,6 +2368,65 @@ mod tests {
             let b = p(fl).unwrap();
             assert_eq!(a, b, "{kw} vs {fl}");
             assert!(a.help);
+        }
+    }
+
+    #[test]
+    fn org_clauses_have_both_spellings() {
+        let kw_tpl = "org charter summoner kash key ed25519:AAA parent root template admin custody device signing root.key expires 30d seq 2";
+        let fl_tpl = "org charter summoner kash --key ed25519:AAA --parent root --template admin --custody device --signing root.key --expires 30d --seq 2";
+        let a = p(kw_tpl).unwrap();
+        let b = p(fl_tpl).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.parent.as_deref(), Some("root"));
+        assert_eq!(a.template.as_deref(), Some("admin"));
+        assert_eq!(a.custody.as_deref(), Some("device"));
+        assert_eq!(a.signing.as_deref(), Some("root.key"));
+        assert_eq!(a.expires.as_deref(), Some("30d"));
+        assert_eq!(a.seq, Some(2));
+        for style in [Style::Keyword, Style::Flag] {
+            let rendered = render(&a, style);
+            assert_eq!(parse(&rendered).unwrap(), a);
+        }
+
+        let kw_scope = "org charter familiar codex key ed25519:BBB parent kash scope codex.json custody hosted signing kash.key";
+        let fl_scope = "org charter familiar codex --key ed25519:BBB --parent kash --scope codex.json --custody hosted --signing kash.key";
+        assert_eq!(p(kw_scope).unwrap(), p(fl_scope).unwrap());
+    }
+
+    #[test]
+    fn org_charter_needs_key_parent_and_one_of_scope_or_template() {
+        // Missing key
+        assert!(p("org charter summoner kash parent root template admin custody device signing root.key").is_err());
+        // Missing parent
+        assert!(p("org charter summoner kash key ed25519:AAA template admin custody device signing root.key").is_err());
+        // Missing scope and template
+        assert!(p("org charter summoner kash key ed25519:AAA parent root custody device signing root.key").is_err());
+        // Missing custody
+        assert!(p("org charter summoner kash key ed25519:AAA parent root template admin signing root.key").is_err());
+        // Missing signing
+        assert!(p("org charter summoner kash key ed25519:AAA parent root template admin custody device").is_err());
+    }
+
+    #[test]
+    fn scope_and_template_together_is_an_error() {
+        assert!(p("org charter summoner kash key ed25519:AAA parent root scope s.json template admin custody device signing root.key").is_err());
+        assert!(p("org charter summoner kash --key ed25519:AAA --parent root --scope s.json --template admin --custody device --signing root.key").is_err());
+    }
+
+    #[test]
+    fn org_charter_keywords_remain_names_elsewhere() {
+        let grant = p("allow parent --from mail --select locate").unwrap();
+        assert_eq!(grant.positionals, ["parent"]);
+        assert_eq!(grant.scopes[0].select, ["locate"]);
+        assert_eq!(p("run template").unwrap().positionals, ["template"]);
+        for name in ORG_CHARTER_KEYWORDS {
+            assert_eq!(p(&format!("run {name}")).unwrap().positionals, [*name]);
+            assert_eq!(p(&format!("org show {name}")).unwrap().positionals, ["show", *name]);
+            assert_eq!(p(&format!("familiar allow {name} template")).unwrap().positionals,
+                ["allow", *name, "template"]);
+            assert_eq!(p(&format!("peer remove {name}")).unwrap().positionals, ["remove", *name]);
+            assert!(p(&format!("org show alice --{name} unused")).is_err());
         }
     }
 }

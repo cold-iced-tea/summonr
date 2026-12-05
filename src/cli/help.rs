@@ -342,6 +342,43 @@ const SPECS: &[Spec] = &[
         exits: &[(4, "the familiar cannot sign")],
     },
     Spec {
+        verb: "key",
+        usage: "key new FILE | key init-root FILE | key sign-grant ROOT_KEY FAMILIAR PUBKEY [--json]",
+        flags: &["--arg", "--json"],
+        examples: &[
+            "summonr key new ./alice.key",
+            "summonr key new ./alice.key --json",
+            "summonr key init-root ./root.key",
+        ],
+        data: &[
+            ("key_file", "path written with mode 0600"),
+            ("key", "Ed25519 public key (ed25519:…)"),
+            ("id", "SHA-256 hex key id"),
+            ("fingerprint", "grouped key id for comparing by eye"),
+        ],
+        exits: &[(5, "key file already exists")],
+    },
+    Spec {
+        verb: "org",
+        usage: "org init --key K | org charter summoner|familiar NAME --key K --parent P (--scope FILE | --template T) --custody C --signing KEYFILE [--expires DUR] [--seq N] | org admit FILE | org activate | org tree | org show NAME [--json]",
+        flags: &["--key", "--parent", "--scope", "--template", "--custody", "--signing", "--expires", "--seq", "--json"],
+        examples: &[
+            "summonr org init --key ed25519:AAA --json",
+            "summonr org charter summoner kash --key ed25519:BBB --parent root --template admin --custody device --signing root.key",
+            "summonr org charter familiar codex key ed25519:CCC parent kash scope codex.json custody hosted signing kash.key",
+            "summonr org admit ./kash.charter.json --json",
+            "summonr org activate --json",
+            "summonr org tree",
+            "summonr org show kash --json",
+        ],
+        data: &[
+            ("status", "pending or active (init / activate)"),
+            ("nodes", "tree nodes with name, kind, parent, custody, scope, seq, hash (tree)"),
+            ("chain", "charter chain from principal to top-level summoner (show)"),
+        ],
+        exits: &[(4, "signature or scope not authorized"), (5, "stale seq or key conflict")],
+    },
+    Spec {
         verb: "help",
         usage: "help [COMMAND] [--json]",
         flags: &["--json"],

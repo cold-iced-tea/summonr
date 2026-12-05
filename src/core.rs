@@ -13,6 +13,7 @@ mod proposals;
 mod epitaphs;
 mod familiars;
 mod operators;
+pub(crate) mod org;
 pub(crate) mod rbac;
 mod signed;
 mod witness;
@@ -276,6 +277,20 @@ CREATE TABLE IF NOT EXISTS rbac_actor_roles (
   PRIMARY KEY (actor_id, role_name));
 CREATE INDEX IF NOT EXISTS idx_rbac_actor_roles_active
   ON rbac_actor_roles(actor_id) WHERE revoked_at IS NULL;
+CREATE TABLE IF NOT EXISTS org_state (
+  id INTEGER PRIMARY KEY CHECK (id=1),
+  root_key TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS charters (
+  name TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  sig TEXT NOT NULL,
+  hash TEXT NOT NULL UNIQUE,
+  admitted INTEGER NOT NULL,
+  PRIMARY KEY (name, seq));
 -- A run's tree (record, brief, children, warnings) walks parent links.
 CREATE INDEX IF NOT EXISTS idx_summons_parent ON summons(parent, started);
 CREATE INDEX IF NOT EXISTS idx_petitions_summon ON petitions(summon);
@@ -609,6 +624,8 @@ impl Core {
         add_column(&db, "sessions", "cost_unknown", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(&db, "pact_outbox", "actor", "TEXT")?;
         add_column(&db, "petitions", "decided_by", "TEXT")?;
+        add_column(&db, "operators", "parent", "TEXT")?;
+        add_column(&db, "familiars", "owner", "TEXT")?;
         // Work that was running when a previous core died cannot be shown as
         // done; its completion is unknown.
         let lost: Vec<String> = {
@@ -1478,9 +1495,15 @@ impl Core {
         }
         let root_ritual = r.def.ritual.clone();
         let cur_actor = audit::current_actor();
+        let org_active = !matches!(
+            self.org_mode(),
+            Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+        );
         let actor = if r.caller.starts_with("operator:") {
             Some(self.actor_context_for(&Self::normalize_actor_id(&r.caller)))
-        } else if cur_actor.starts_with("operator:") || self.cfg.rbac.enforce {
+        } else if org_active && r.caller.starts_with("familiar:") {
+            Some(self.actor_context_for(&r.caller))
+        } else if cur_actor.starts_with("operator:") || self.cfg.rbac.enforce || org_active {
             Some(self.actor_context_for(&Self::normalize_actor_id(&cur_actor)))
         } else {
             None
@@ -2721,6 +2744,7 @@ impl Core {
         let hash = ritual::content_hash(def);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
+        Self::org_authorize_grants(&tx, &audit::current_actor(), "inscribe", &def.ritual, [])?;
         let latest = Store::ritual_in(&tx, &def.ritual, None)?;
         let version = match &latest {
             Some((v, h, _)) if *h == hash => {
@@ -2872,6 +2896,7 @@ impl Core {
         let hash = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(storage_error)?;
+            Self::org_authorize_grants(&tx, &audit::current_actor(), "grant", ritual, &atoms)?;
             let (_, hash, _) = Store::ritual_in(&tx, ritual, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;
             Self::check_grant_hash(expected_hash.or(p.expected_hash.as_deref()), &hash)?;
@@ -2922,17 +2947,21 @@ impl Core {
 
     fn grant_confirm(&self, p: Value) -> Result<Value, RpcErr> {
         let actor = audit::current_actor();
-        if !actor.starts_with("local:") {
-            return Err(RpcErr::new("not_authorized", 4, "confirm ritual grants on the owner's local unsigned socket"));
-        }
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
         let ((_, hash, current), pending) = {
             let db = self.db.lock().unwrap();
+            if !actor.starts_with("local:")
+                && matches!(Self::org_mode_in(&db), Ok(org::OrgMode::Off | org::OrgMode::Initialized))
+            {
+                return Err(RpcErr::new("not_authorized", 4, "confirm ritual grants on the owner's local unsigned socket"));
+            }
+            Self::org_authorize_grants(&db, &actor, "grant_confirm", name, [])?;
             let current = Store::ritual_in(&db, name, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
             Self::check_grant_hash(p.expected_hash.as_deref(), &current.1)?;
             let pending = Self::pending_bindings(&db, name, &current.1)?;
+            Self::org_authorize_grants(&db, &actor, "grant_confirm", name, pending.iter().map(|(grant, _)| grant))?;
             (current, pending)
         };
         if pending.is_empty() {
@@ -2978,6 +3007,7 @@ impl Core {
                 "the grants changed. Review with `allow {name} --confirm` and retry."
             )).with(json!({"current_hash": latest_hash})));
         }
+        Self::org_authorize_grants(&tx, &actor, "grant_confirm", name, grants.iter().copied())?;
         for grant in &grants {
             tx.execute(
                 "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
@@ -3092,6 +3122,7 @@ impl Core {
                 })
             })
             .collect();
+        Self::org_authorize_grants(&tx, &audit::current_actor(), "revoke", ritual, hit.iter().copied())?;
         for g in &hit {
             tx.execute(
                 "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2",
@@ -3243,6 +3274,10 @@ impl Core {
             "operator_add" => self.operator_add(p),
             "operator_list" => self.operator_list(),
             "operator_revoke" => self.operator_revoke(p),
+            "org_init" => self.org_init(p),
+            "org_admit" => self.org_admit(p),
+            "org_activate" => self.org_activate(p),
+            "org_tree" => self.org_tree(),
             "rbac_role_create" => self.rbac_role_create(p),
             "rbac_permission_grant" => self.rbac_permission_grant(p),
             "rbac_permission_revoke" => self.rbac_permission_revoke(p),
@@ -3539,7 +3574,12 @@ impl Core {
                                 continue;
                             }
                             let method = req["method"].as_str().unwrap_or("").to_string();
-                            if core.cfg.rbac.enforce
+                            let require_signed = core.cfg.rbac.enforce
+                                || !matches!(
+                                    core.org_mode(),
+                                    Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+                                );
+                            if require_signed
                                 && !matches!(
                                     method.as_str(),
                                     "ping" | "identity" | "chain_verify" | "audit_verify"
@@ -3549,7 +3589,7 @@ impl Core {
                                     "rbac.unsigned_refused",
                                     &method,
                                     "denied",
-                                    json!({"reason": "rbac.enforce requires Ed25519-signed operator requests"}),
+                                    json!({"reason": "signed requests are required"}),
                                 );
                                 let message = if method == "propose_ritual" {
                                     proposals::REVIEW_UNAVAILABLE.to_string()
@@ -3758,5 +3798,7 @@ mod sight_tests;
 mod witness_tests;
 #[cfg(test)]
 mod pact_tests;
+#[cfg(test)]
+mod org_tests;
 #[cfg(test)]
 pub(crate) mod repo_tests;
