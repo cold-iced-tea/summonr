@@ -16,13 +16,6 @@ fn is_language_v1(v: &u32) -> bool {
     *v == 1
 }
 
-pub(crate) fn check_reserved_name(name: &str) -> Result<(), String> {
-    if matches!(name, "confirm" | "hash") {
-        return Err(format!("ritual name `{name}` is a reserved grant clause"));
-    }
-    Ok(())
-}
-
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Ritual {

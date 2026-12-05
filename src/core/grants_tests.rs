@@ -386,13 +386,24 @@ fn review_fingerprints_binding_text_when_the_stored_fingerprint_is_wrong() {
 }
 
 #[test]
-fn confirmation_clause_words_are_reserved_ritual_names() {
+fn confirmation_clause_words_can_be_granted_and_confirmed() {
     let home = Home::new("");
     for name in ["confirm", "hash"] {
         let mut def = definition("read");
         def["ritual"] = json!(name);
-        let err = home.call("compile", json!({"definition":def})).unwrap_err();
-        assert!(err.message.contains("reserved"), "{err:?}");
+        home.inscribe_def(def.clone(), false);
+        home.call("grant", json!({
+            "ritual": name, "scopes": [{"reagent":"mail","select":["search"]}],
+            "on": {"folder":"Inbox"},
+        })).unwrap();
+        assert!(!missing(&home, json!({"target":name})));
+
+        def["description"] = json!("new version");
+        home.inscribe_def(def, true);
+        assert!(missing(&home, json!({"target":name})));
+        let review = home.call("grant_confirm", json!({"ritual":name})).unwrap();
+        home.call("grant_confirm", json!({"ritual":name,"expected_hash":review["hash"]})).unwrap();
+        assert!(!missing(&home, json!({"target":name})));
     }
 }
 

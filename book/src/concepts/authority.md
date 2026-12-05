@@ -60,7 +60,7 @@ Run `summonr allow inbox-triage --confirm` to review the suspended grants and th
 
 Confirmation adds the reviewed grants for the new hash and records the decision in the audit log. Previous saved versions keep their reviewed grants. When you replace, rehearse, or describe the latest version, Summonr lists jobs and rite steps still pinned to older versions. Revocation removes matching grants across all versions.
 
-The ritual hash covers the saved definition and its pinned children and bindings. Config-defined `commands:` are outside that hash. Review changes to those commands separately. `confirm` and `hash` are reserved clause words and cannot be ritual names.
+The ritual hash covers the saved definition and its pinned children and bindings. Config-defined `commands:` are outside that hash. Review changes to those commands separately. For a ritual named `confirm`, review suspended grants with `allow confirm --confirm`.
 
 Only the owner's local unsigned socket can run or preview a ritual from a file path. The file receives standing grants only if its prepared content matches the hash they were issued for. Other callers use saved ritual names.
 
