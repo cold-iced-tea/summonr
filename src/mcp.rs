@@ -7,6 +7,7 @@
 //! different model, or approve held actions; those stay with the user.
 
 use crate::link::{CoreLink, LinkFactory};
+use crate::requests::MAX_PROPOSAL_DEFINITION_BYTES;
 use crate::rpc::RpcErr;
 use crate::util::Paths;
 use serde_json::{json, Value};
@@ -21,8 +22,8 @@ const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Summonr runs saved procedures called rituals on local models, with limits and permissions enforced outside the model. \
 Typical use: list_rituals (or call projected ritual_<name> tools directly), describe_ritual / preview_ritual to inspect inputs, effects, and missing permissions, then run_ritual (or simulate_ritual to dry-run writes). \
 A run returns a compact result; if it is still running, call check_run with its run_id, or use get_record to page through events and large results. \
-Use list_held_actions and list_fences to inspect pending approvals or fenced writes, and compile_ritual / drill_ritual for offline validation and testing. \
-You cannot grant permissions, reconcile fences, or approve held actions. When a result says the user must do something or an error has retryable=false, tell the user and do not retry.";
+Use list_held_actions and list_fences to inspect pending approvals or fenced writes, compile_ritual / drill_ritual for offline validation and testing, and propose_ritual to submit inline ritual definitions for owner review. \
+You cannot save or replace rituals, inspect or decide proposals, grant permissions, reconcile fences, or approve held actions. When a result says the user must do something or an error has retryable=false, tell the user and do not retry.";
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
@@ -163,6 +164,19 @@ pub fn tools() -> Value {
             "compile_ritual",
             "Validate and type-check an inline ritual definition (JSON object or YAML/JSON string) offline without saving it or reading host files.",
             json!({"definition": {"description": "Ritual definition as a JSON object or YAML/JSON string"}}),
+            &["definition"],
+        ),
+        tool(
+            "propose_ritual",
+            "Submit an inline ritual definition (YAML or JSON string) as a pending proposal for owner review. Cannot save, replace, grant permissions, run the ritual, or inspect/decide proposals.",
+            json!({
+                "definition": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_PROPOSAL_DEFINITION_BYTES,
+                    "description": "Inline ritual definition as a YAML or JSON string (at most 128 KiB; no file paths or host bindings)"
+                }
+            }),
             &["definition"],
         ),
         tool(
@@ -486,6 +500,22 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             return Err(RpcErr::invalid("use a saved ritual name, not a file path"));
         }
     }
+    if name == "propose_ritual" {
+        let def_str = args["definition"]
+            .as_str()
+            .ok_or_else(|| RpcErr::invalid("definition must be a string"))?;
+        if def_str.trim().is_empty() || def_str.len() > MAX_PROPOSAL_DEFINITION_BYTES {
+            return Err(RpcErr::invalid(format!(
+                "definition must be nonempty and at most {MAX_PROPOSAL_DEFINITION_BYTES} bytes"
+            )));
+        }
+        let parsed = crate::ritual::parse_file(def_str).map_err(RpcErr::invalid)?;
+        if !parsed.bindings.is_empty() {
+            return Err(RpcErr::invalid(
+                "inline propose_ritual cannot read host binding files",
+            ));
+        }
+    }
     let mut client = link()?;
     let text = |k: &str| args[k].as_str().unwrap_or("").to_string();
     let inputs = args["inputs"].as_object().cloned().unwrap_or_default();
@@ -637,6 +667,18 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 "output_schema": compiled["output_schema"],
             }))
         }
+        "propose_ritual" => {
+            let proposed = client.call(
+                "propose_ritual",
+                json!({"definition": args["definition"]}),
+            )?;
+            Ok(json!({
+                "id": proposed["id"],
+                "name": proposed["name"],
+                "hash": proposed["hash"],
+                "status": proposed["status"],
+            }))
+        }
         "drill_ritual" => {
             let target = text("ritual");
             if !valid_ritual_name(&target) {
@@ -676,6 +718,7 @@ pub fn handle(link: &LinkFactory, req: &Value) -> Option<Value> {
                                 "projected_ritual_tools",
                                 "get_record_pagination",
                                 "compile_ritual",
+                                "propose_ritual",
                                 "drill_ritual",
                                 "simulate_ritual",
                                 "record_ritual",
@@ -2411,5 +2454,165 @@ return: {out: "${steps.inc.output}"}
 
         let perm = failure(RpcErr::invalid("bad input"));
         assert_eq!(perm["retryable"], false);
+    }
+
+    #[test]
+    fn propose_ritual_wire_contract_and_pre_core_rejection() {
+        let p = paths();
+        let link = crate::link::factory(&p, None, None).unwrap();
+
+        let init = handle(
+            &link,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        )
+        .unwrap();
+        assert!(
+            init["result"]["capabilities"]["experimental"]["summonr"]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("propose_ritual"))
+        );
+
+        let listed = handle(&link, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let tools_arr = listed["result"]["tools"].as_array().unwrap();
+        let decl = tools_arr.iter().find(|t| t["name"] == "propose_ritual").unwrap();
+        assert_eq!(decl["inputSchema"]["required"], json!(["definition"]));
+        assert_eq!(decl["inputSchema"]["additionalProperties"], json!(false));
+        assert_eq!(decl["inputSchema"]["properties"]["definition"]["type"], "string");
+        assert_eq!(decl["inputSchema"]["properties"]["definition"]["minLength"], 1);
+        assert_eq!(
+            decl["inputSchema"]["properties"]["definition"]["maxLength"],
+            MAX_PROPOSAL_DEFINITION_BYTES
+        );
+        for owner_rpc in ["proposal_list", "proposal_show", "proposal_accept", "proposal_reject"] {
+            assert!(!tools_arr.iter().any(|t| t["name"] == owner_rpc));
+            assert!(call_tool(&link, owner_rpc, &json!({})).is_err());
+        }
+
+        let valid_yaml = "ritual: demo-draft\nreagents:\n  data: {select: [trim]}\nessence: {requests: 0, tool_calls: 1}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: hi}\nreturn: {out: \"${steps.t.output}\"}\n";
+        let valid_json = json!({
+            "ritual": "demo-json",
+            "reagents": {"data": {"select": ["trim"]}},
+            "essence": {"requests": 0, "tool_calls": 1},
+            "steps": [{"id": "t", "operation": "data.trim", "arguments": {"text": "hi"}}],
+            "return": {"out": "${steps.t.output}"},
+        })
+        .to_string();
+        let too_large_ascii = format!("ritual: big\ndescription: {}\nsteps: []\n", "a".repeat(MAX_PROPOSAL_DEFINITION_BYTES));
+        let too_large_utf8 = format!("ritual: big\ndescription: {}\nsteps: []\n", "é".repeat(MAX_PROPOSAL_DEFINITION_BYTES / 2));
+        let with_bindings = "ritual: bind\nbindings: {doc: {document: /etc/passwd}}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: hi}\n";
+
+        for bad_args in [
+            json!({}),
+            json!({"definition": {"ritual": "obj", "steps": []}}),
+            json!({"definition": ""}),
+            json!({"definition": " \n\t "}),
+            json!({"definition": too_large_ascii}),
+            json!({"definition": too_large_utf8}),
+            json!({"definition": valid_yaml, "path": "/etc/passwd"}),
+            json!({"definition": "/etc/passwd"}),
+            json!({"definition": with_bindings}),
+        ] {
+            assert!(call_tool(&link, "propose_ritual", &bad_args).is_err(), "{bad_args}");
+        }
+        assert!(!p.state.exists(), "invalid propose_ritual inputs must not start a core");
+
+        struct ProposalSpy(Arc<Mutex<Vec<(String, Value)>>>);
+        impl CoreLink for ProposalSpy {
+            fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcErr> {
+                self.0.lock().unwrap().push((method.to_string(), params));
+                Ok(json!({
+                    "id": "pr-123",
+                    "name": "demo-draft",
+                    "hash": "a".repeat(64),
+                    "status": "pending",
+                    "submitter": "should-not-leak",
+                    "source": "should-not-leak",
+                }))
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let spy_link: LinkFactory =
+            Arc::new(move || Ok(Box::new(ProposalSpy(seen2.clone())) as Box<dyn CoreLink>));
+
+        for def in [valid_yaml, &valid_json] {
+            let out = call_tool(&spy_link, "propose_ritual", &json!({"definition": def})).unwrap();
+            assert_eq!(
+                out,
+                json!({"id": "pr-123", "name": "demo-draft", "hash": "a".repeat(64), "status": "pending"})
+            );
+        }
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], ("propose_ritual".to_string(), json!({"definition": valid_yaml})));
+        assert_eq!(calls[1], ("propose_ritual".to_string(), json!({"definition": valid_json})));
+    }
+
+    #[test]
+    fn propose_ritual_signed_familiar_boundaries() {
+        let (p, mut w, _rx, core) = stalled();
+        drop(w.flush());
+
+        for name in ["allowed-child", "hidden-child"] {
+            let path = p.config.join(format!("{name}.yaml"));
+            std::fs::write(
+                &path,
+                format!("ritual: {name}\ninputs: {{x: integer}}\nreagents:\n  data: {{select: [arithmetic]}}\nessence: {{requests: 0, tool_calls: 1}}\nsteps:\n  - id: inc\n    operation: data.arithmetic\n    arguments: {{left: \"${{inputs.x}}\", right: 1, operator: add}}\nreturn: {{out: \"${{steps.inc.output}}\"}}\n"),
+            )
+            .unwrap();
+            core.dispatch("inscribe", json!({"path": path.to_str().unwrap()})).unwrap();
+        }
+        core.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
+        core.dispatch("familiar_allow", json!({"name": "alpha", "rituals": ["allowed-child"]})).unwrap();
+
+        let alpha = crate::link::factory(&p, Some("alpha"), None).unwrap();
+        let mcp_call = |name: &str, args: Value| {
+            handle(&alpha, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap()
+        };
+        let calling = |child: &str| {
+            format!("ritual: wrap-{child}\ninputs: {{x: integer}}\nessence: {{requests: 0, tool_calls: 2}}\nsteps:\n  - id: call\n    ritual: {child}\n    arguments: {{x: \"${{inputs.x}}\"}}\nreturn: {{out: \"${{steps.call.output.out}}\"}}\n")
+        };
+
+        // Hidden child outside allowlist is rejected identically to a nonexistent child.
+        let hidden = mcp_call("propose_ritual", json!({"definition": calling("hidden-child")}));
+        let missing = mcp_call("propose_ritual", json!({"definition": calling("nosuch-child")}));
+        assert_eq!(hidden["result"]["isError"], true, "{hidden}");
+        assert_eq!(missing["result"]["isError"], true, "{missing}");
+        assert_eq!(hidden["result"]["structuredContent"]["error"], missing["result"]["structuredContent"]["error"]);
+
+        // Allowed child submits under authenticated familiar identity with exact 4-key response.
+        let submitted = mcp_call("propose_ritual", json!({"definition": calling("allowed-child")}));
+        assert_eq!(submitted["result"]["isError"], false, "{submitted}");
+        let sc = &submitted["result"]["structuredContent"];
+        let mut keys: Vec<&str> = sc.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["hash", "id", "name", "status"]);
+        assert_eq!(sc["name"], "wrap-allowed-child");
+        assert_eq!(sc["status"], "pending");
+        let pid = sc["id"].as_str().unwrap().to_string();
+        assert_eq!(core.dispatch("proposal_show", json!({"id": pid})).unwrap()["submitter"], "familiar:alpha");
+
+        // Owner-only proposal RPCs remain blocked on the signed link.
+        let mut raw = alpha().unwrap();
+        for (method, params) in [
+            ("proposal_list", json!({})),
+            ("proposal_show", json!({"id": pid})),
+            ("proposal_accept", json!({"id": pid})),
+            ("proposal_reject", json!({"id": pid})),
+        ] {
+            assert_eq!(raw.call(method, params).unwrap_err().code, "not_authorized");
+        }
+
+        // Neither submission nor owner acceptance grants list/projection/run access without familiar_allow.
+        core.dispatch("proposal_accept", json!({"id": pid})).unwrap();
+        let listed = mcp_call("list_rituals", json!({}));
+        assert_eq!(listed["result"]["structuredContent"]["items"].as_array().unwrap().len(), 1);
+        let tools_list = handle(&alpha, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        assert!(!tools_list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "ritual_wrap-allowed-child"));
+        assert_eq!(mcp_call("run_ritual", json!({"name": "wrap-allowed-child", "inputs": {"x": 1}}))["result"]["isError"], true);
+
+        core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
     }
 }

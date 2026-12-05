@@ -6,6 +6,18 @@ This is the chapter that explains why Summonr exists.
 
 A model step in Summonr has no tools. It receives text and returns text (or JSON). Tools are called by **operation steps**, and every operation is checked by the reagent itself against the grants you have given. What the model says can influence the *arguments* of a later operation — which folder, which message — but it cannot widen what is allowed.
 
+## Scribe wants to save a redacted file
+
+Suppose the familiar `scribe` calls the saved ritual `redact-document`. The ritual proposes writing `case-4817.txt` under `/srv/redacted` and holds the write for review. Three decisions belong to the owner.
+
+| Command | What your decision permits | How long it lasts |
+| --- | --- | --- |
+| `summonr familiar allow scribe redact-document` | Scribe may call this ritual. The ritual supplies the tool steps. | Until that access is withdrawn or the identity is revoked |
+| `summonr grant redact-document from file selecting write_text on root=/srv/redacted` | The ritual may use the file writer with this root. Other required operations, such as reading the source, need their own grants. | Across runs until revoked |
+| `summonr petition permit ID`, where ID identifies the held `file.write_text` | The core may attempt that recorded write, with its exact arguments and applicable checks. A later held write needs its own decision. | One petition |
+
+Read the operation before permitting a petition. If it says `authority.grant`, your decision installs the specified standing permission for the named ritual. It performs no file write. If it says `file.write_text`, inspect the folder, file name and proposed text. The write must fit both the authority held when it was filed and the grants still in force when it is performed.
+
 ## Three layers
 
 A tool call must pass three independent checks.

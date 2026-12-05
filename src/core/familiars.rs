@@ -104,39 +104,40 @@ impl Core {
         .map_err(sql)
     }
 
-    pub(super) fn familiar_new(&self, p: Value) -> Result<Value, RpcErr> {
-        let Named { name } = parse(p)?;
+    pub(super) fn familiar_new(&self, request: Value) -> Result<Value, RpcErr> {
+        let Named { name } = parse(request)?;
         valid_name(&name)?;
-        let dir = self.paths.config.join("familiars");
-        let file = dir.join(format!("{name}.key"));
+        let familiar_dir = self.paths.config.join("familiars");
+        let key_file = familiar_dir.join(format!("{name}.key"));
         if self.familiar_exists(&name, "")? {
             return Err(RpcErr::conflict(format!("a familiar named `{name}` already exists; names are never reused")));
         }
-        if file.exists() {
+        if key_file.exists() {
             return Err(RpcErr::conflict(format!(
                 "{} exists but is not registered as a familiar; move it away (or delete it if you are sure it is unused), then try again",
-                file.display()
+                key_file.display()
             )));
         }
-        // Write the key beside its final name, register it, then link it into
-        // place; a failure at any step leaves neither a stray key nor a
-        // registered familiar without one.
-        let k = keys::generate();
-        let tmp = dir.join(format!(".{name}.key.{}", new_id("tmp")));
-        keys::save_new(&tmp, &k).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
-        if let Err(e) = self.insert_familiar(&name, "local", &k.public()) {
-            let _ = std::fs::remove_file(&tmp);
+        // A familiar begins with a name and a signing key. Its owner chooses
+        // which rituals it may call separately, with `familiar allow`.
+        let signing_key = keys::generate();
+        let staged_key = familiar_dir.join(format!(".{name}.key.{}", new_id("tmp")));
+        keys::save_new(&staged_key, &signing_key)
+            .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+        if let Err(e) = self.insert_familiar(&name, "local", &signing_key.public()) {
+            let _ = std::fs::remove_file(&staged_key);
             return Err(e);
         }
-        let placed = std::fs::hard_link(&tmp, &file);
-        let _ = std::fs::remove_file(&tmp);
-        if let Err(e) = placed {
+        // Linking preserves a key that appeared at the final path during registration.
+        let published = std::fs::hard_link(&staged_key, &key_file);
+        let _ = std::fs::remove_file(&staged_key);
+        if let Err(e) = published {
             let _ = self.db.lock().unwrap().execute("DELETE FROM familiars WHERE name=?1", params![name]);
-            return Err(RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", file.display())));
+            return Err(RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", key_file.display())));
         }
-        let public = k.public();
+        let public = signing_key.public();
         self.record_audit("familiar.new", &name, "ok", json!({"id": public.id(), "kind": "local"}));
-        Ok(json!({"name": name, "key": public.text(), "id": public.id(), "key_file": file}))
+        Ok(json!({"name": name, "key": public.text(), "id": public.id(), "key_file": key_file}))
     }
 
     pub(super) fn familiar_add(&self, p: Value) -> Result<Value, RpcErr> {

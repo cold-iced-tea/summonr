@@ -8,6 +8,7 @@ mod sandbox;
 mod experiments;
 mod job_service;
 mod petitions;
+mod proposals;
 mod epitaphs;
 mod familiars;
 mod operators;
@@ -41,6 +42,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+struct InlineContract {
+    def: Ritual,
+    effects: Vec<Effect>,
+    return_types: BTreeMap<String, String>,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS summons (
   id TEXT PRIMARY KEY, parent TEXT, series TEXT, ritual TEXT NOT NULL, version INTEGER NOT NULL,
@@ -54,6 +61,13 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS rituals (
   name TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL, def TEXT NOT NULL,
   created INTEGER NOT NULL, PRIMARY KEY (name, version));
+CREATE TABLE IF NOT EXISTS ritual_proposals (
+  id TEXT PRIMARY KEY, caller TEXT NOT NULL, submitter TEXT NOT NULL, source_hash TEXT NOT NULL,
+  name TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL, def TEXT NOT NULL,
+  review TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected')),
+  created INTEGER NOT NULL, UNIQUE (caller, source_hash));
+CREATE INDEX IF NOT EXISTS ritual_proposals_pending ON ritual_proposals (created DESC, id)
+  WHERE status='pending';
 CREATE TABLE IF NOT EXISTS grants (
   ritual TEXT NOT NULL, grant_json TEXT NOT NULL, created INTEGER NOT NULL,
   PRIMARY KEY (ritual, grant_json));
@@ -957,19 +971,37 @@ impl Core {
             Some(names) if !names.iter().any(|a| a == n) => None,
             _ => all(n, v),
         };
-        let mut def: Ritual = match p.definition {
+        let def: Ritual = match p.definition {
             Value::String(s) => ritual::parse_file(&s).map_err(RpcErr::invalid)?,
             other => serde_json::from_value(other).map_err(|e| RpcErr::invalid(e.to_string()))?,
         };
+        let InlineContract { def, effects, return_types } = self.prepare_inline(def, &resolver)?;
+        Ok(json!({
+            "valid": true,
+            "language_version": def.language_version,
+            "hash": ritual::content_hash(&def),
+            "effects": effects,
+            "warnings": ritual::lint(&def),
+            "return_types": return_types,
+            "output_schema": def.output_schema,
+            "definition": def,
+        }))
+    }
+
+    fn prepare_inline(
+        &self,
+        mut def: Ritual,
+        resolver: ritual::Resolver<'_>,
+    ) -> Result<InlineContract, RpcErr> {
         if !def.bindings.is_empty() {
             return Err(RpcErr::invalid(
                 "inline compile_ritual cannot read host binding files; use `summonr compile FILE` locally",
             ));
         }
-        ritual::prepare(&mut def, Path::new("."), &resolver).map_err(RpcErr::invalid)?;
+        ritual::prepare(&mut def, Path::new("."), resolver).map_err(RpcErr::invalid)?;
         let (effects, return_types) = ritual::validate_with_return_types_cfg(
             &def,
-            &resolver,
+            resolver,
             &self.cfg,
             self.cfg.max_depth(),
         )
@@ -981,16 +1013,7 @@ impl Core {
                 })).collect::<Vec<_>>()
             }))
         })?;
-        Ok(json!({
-            "valid": true,
-            "language_version": def.language_version,
-            "hash": ritual::content_hash(&def),
-            "effects": effects,
-            "warnings": ritual::lint(&def),
-            "return_types": return_types,
-            "output_schema": def.output_schema,
-            "definition": def,
-        }))
+        Ok(InlineContract { def, effects, return_types })
     }
 
     /// Where a caller's named cassettes live. The owner's are in
@@ -2714,7 +2737,19 @@ impl Core {
             "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| json!({"step":e.step,"model":e.what})).collect::<Vec<_>>(),
             "execution_class": if effects.iter().any(|e| e.kind == "model") {"model_dependent"} else if effects.iter().all(|e| e.effect == "pure") {"pure_deterministic"} else {"deterministic_with_io"},
             "authority": if missing.is_empty() { json!("granted") } else { json!({"missing": missing, "note": "Only the user can grant authority; ask them."}) },
-            "baseline": self.baseline(name, version)?.map(|b| json!({"accuracy": b["account"]["accuracy"], "cases": b["account"]["cases"]})),
+            "baseline": self.baseline(name, version)?.map(|baseline| {
+                let account = &baseline["account"];
+                json!({
+                    "accuracy": account["accuracy"],
+                    "accuracy_interval_95": account["accuracy_interval_95"],
+                    "abstention_rate": account["abstention_rate"],
+                    "cases": account["cases"],
+                    "mean_ms": account["mean_ms"],
+                    "tokens": account["tokens"],
+                    "mode": baseline["mode"],
+                    "recorded": baseline["created"],
+                })
+            }),
         }))
     }
 
@@ -2919,6 +2954,11 @@ impl Core {
             "assay" => self.assay(p),
             "assay_compare" => self.assay_compare(p),
             "compile" => self.compile(p),
+            "propose_ritual" => self.propose_ritual_as(p, None),
+            "proposal_list" => self.proposal_list(p),
+            "proposal_show" => self.proposal_show(p),
+            "proposal_accept" => self.proposal_decide(p, true),
+            "proposal_reject" => self.proposal_decide(p, false),
             "drill" => self.drill(p),
             "drill_inline" => self.drill_inline(p),
             "revive" => self.revive(p),
@@ -3110,11 +3150,12 @@ impl Core {
                                     "denied",
                                     json!({"reason": "rbac.enforce requires Ed25519-signed operator requests"}),
                                 );
-                                let e = RpcErr::new(
-                                    "not_authorized",
-                                    4,
-                                    format!("RBAC enforcement is active; `{method}` requires a signed operator request"),
-                                );
+                                let message = if method == "propose_ritual" {
+                                    proposals::REVIEW_UNAVAILABLE.to_string()
+                                } else {
+                                    format!("RBAC enforcement is active; `{method}` requires a signed operator request")
+                                };
+                                let e = RpcErr::new("not_authorized", 4, message);
                                 let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.message, "data": {"code": e.code, "exit": e.exit, "detail": e.data}}});
                                 if write_frame(&mut stream, &reply).is_err() {
                                     break;

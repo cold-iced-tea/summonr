@@ -155,6 +155,67 @@ fn owner_only_methods_refused() {
         let e = signed(&h, &a, method, json!({})).unwrap_err();
         assert_eq!(e.code, "not_authorized", "{method}");
     }
+    let operator = h.call("operator_new", json!({"name":"administrator","role":"admin"})).unwrap();
+    let admin = Agent { key: crate::keys::load(Path::new(operator["key_file"].as_str().unwrap())).unwrap() };
+    for actor in [&a, &admin] {
+        for method in ["proposal_list", "proposal_show", "proposal_accept", "proposal_reject"] {
+            let e = signed(&h, actor, method, json!({})).unwrap_err();
+            assert_eq!(e.code, "not_authorized", "{method}");
+        }
+    }
+}
+
+#[test]
+fn signed_only_mode_refuses_new_proposals_without_queuing_them() {
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let drafter = agent(&h, "drafter", &[]);
+    let params = json!({
+        "definition": "ritual: draft\nsteps:\n  - {id: trim, operation: data.trim, arguments: {text: sample}}\n"
+    });
+    signed(&h, &drafter, "compile", params.clone()).unwrap();
+    let refused = signed(&h, &drafter, "propose_ritual", params).unwrap_err();
+    assert_eq!(refused.code, "not_authorized");
+    assert!(refused.message.contains("local proposal review is unavailable in signed-only mode"));
+    let rows: i64 = h.core.db.lock().unwrap().query_row(
+        "SELECT COUNT(*) FROM ritual_proposals", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn signed_proposals_use_scoped_children_and_hold_the_reviewed_version() {
+    let h = Home::new("");
+    let leaf = |text: &str| json!({
+        "ritual": "leaf",
+        "steps": [{"id":"trim", "operation":"data.trim", "arguments":{"text":text}}],
+        "return": {"text":"${steps.trim.output}"},
+    });
+    h.inscribe_def(leaf("first"), false);
+    let drafter = agent(&h, "drafter", &["leaf"]);
+    let outsider = agent(&h, "outsider", &[]);
+    let definition = "ritual: draft\nsteps:\n  - {id: child, ritual: leaf}\n";
+    let params = || json!({"definition": definition});
+    let compiled = signed(&h, &drafter, "compile", params()).unwrap();
+    let proposed = signed(&h, &drafter, "propose_ritual", params()).unwrap();
+    assert_eq!(proposed["hash"], compiled["hash"]);
+    assert_eq!(proposed.as_object().unwrap().len(), 4);
+    let compile_error = signed(&h, &outsider, "compile", params()).unwrap_err();
+    let proposal_error = signed(&h, &outsider, "propose_ritual", params()).unwrap_err();
+    assert_eq!(proposal_error.message, compile_error.message);
+    let id = json!({"id": proposed["id"]});
+    let leaf_hash = h.core.load_ritual("leaf", None).unwrap().unwrap().1;
+    let shown = h.call("proposal_show", id.clone()).unwrap();
+    assert_eq!(shown["submitter"], "familiar:drafter");
+    assert_eq!(shown["review"]["children"], json!([{"name":"leaf","version":1,"hash":leaf_hash}]));
+
+    h.inscribe_def(leaf("replacement"), true);
+    assert_eq!(signed(&h, &drafter, "propose_ritual", params()).unwrap(), proposed);
+    assert_eq!(h.call("proposal_accept", id).unwrap()["hash"], proposed["hash"]);
+    let stored = h.call("ritual_read", json!({"name":"draft"})).unwrap();
+    assert_eq!(stored["definition"], compiled["definition"]);
+    assert_eq!(stored["grants"], json!([]));
+    let visible = signed(&h, &drafter, "rituals", json!({})).unwrap();
+    assert!(!visible.as_array().unwrap().iter().any(|ritual| ritual["ritual"] == "draft"));
 }
 
 #[test]

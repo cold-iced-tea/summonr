@@ -11,6 +11,35 @@ use std::sync::{LockResult, Mutex, MutexGuard};
 pub struct Store {
     connection: Mutex<Connection>,
 }
+
+pub(crate) struct Proposal {
+    pub id: String,
+    pub name: String,
+    pub hash: String,
+    pub status: String,
+}
+
+impl Proposal {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            hash: row.get(2)?,
+            status: row.get(3)?,
+        })
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({"id": self.id, "name": self.name, "hash": self.hash, "status": self.status})
+    }
+
+    fn owner_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+        let mut proposal = Self::from_row(row)?.summary();
+        proposal["submitter"] = json!(row.get::<_, String>(4)?);
+        proposal["created"] = json!(row.get::<_, i64>(5)?);
+        Ok(proposal)
+    }
+}
 pub fn error(e: rusqlite::Error) -> RpcErr {
     RpcErr::new("storage_failed", 11, e.to_string())
 }
@@ -41,7 +70,14 @@ impl Store {
         name: &str,
         version: Option<u32>,
     ) -> Result<Option<ritual::Resolved>, RpcErr> {
-        let db = self.lock().unwrap();
+        Self::ritual_in(&self.lock().unwrap(), name, version)
+    }
+
+    pub(crate) fn ritual_in(
+        db: &Connection,
+        name: &str,
+        version: Option<u32>,
+    ) -> Result<Option<ritual::Resolved>, RpcErr> {
         let row: Option<(u32, String, String)> = match version {
             Some(v) => db.query_row(
                 "SELECT version,hash,def FROM rituals WHERE name=?1 AND version=?2",
@@ -57,6 +93,48 @@ impl Store {
         .optional()
         .map_err(error)?;
         row.map(|(v, h, raw)| Ok((v, h, decode(&raw)?))).transpose()
+    }
+
+    pub(crate) fn proposal_replay(
+        db: &Connection,
+        caller: &str,
+        source_hash: &str,
+    ) -> Result<Option<Proposal>, RpcErr> {
+        db.query_row(
+            "SELECT id, name, hash, status FROM ritual_proposals WHERE caller=?1 AND source_hash=?2",
+            params![caller, source_hash],
+            Proposal::from_row,
+        )
+        .optional()
+        .map_err(error)
+    }
+
+    pub(crate) fn proposal(&self, id: &str) -> Result<Value, RpcErr> {
+        self.lock().unwrap().query_row(
+            "SELECT id, name, hash, status, submitter, created, source, review FROM ritual_proposals WHERE id=?1",
+            [id],
+            |row| {
+                let mut proposal = Proposal::owner_summary(row)?;
+                proposal["definition"] = json!(row.get::<_, String>(6)?);
+                proposal["review"] = json_value(Some(row.get(7)?))?;
+                Ok(proposal)
+            },
+        )
+        .optional()
+        .map_err(error)?
+        .ok_or_else(|| RpcErr::not_found(format!("no ritual proposal `{id}`")))
+    }
+
+    pub(crate) fn proposal_list(&self, limit: i64) -> Result<Value, RpcErr> {
+        let db = self.lock().unwrap();
+        let mut query = db
+            .prepare("SELECT id, name, hash, status, submitter, created
+                      FROM ritual_proposals WHERE status='pending' ORDER BY created DESC, id LIMIT ?1")
+            .map_err(error)?;
+        let rows = query.query_map([limit], Proposal::owner_summary).map_err(error)?;
+        rows.map(|row| row.map_err(error))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array)
     }
     pub fn grants(&self, ritual: &str) -> Result<Vec<Grant>, RpcErr> {
         let db = self.lock().unwrap();

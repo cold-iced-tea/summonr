@@ -23,6 +23,49 @@ fn assay(h: &Home, set: &str, extra: Value) -> Result<Value, RpcErr> {
 }
 
 #[test]
+fn describe_shows_baseline_measurements() {
+    let h = Home::new("");
+    let fixture = super::test_home::repo("tests/fixtures/inbox-set.yaml");
+    h.inscribe(
+        &super::test_home::repo("tests/fixtures/rituals/classify-message.yaml"),
+        false,
+    );
+    let describe = || h.call("contract", json!({"name": "classify-message"})).unwrap();
+    assert_eq!(describe().get("baseline"), Some(&Value::Null));
+
+    let assay = h
+        .call(
+            "assay",
+            json!({
+                "ritual": "classify-message",
+                "against": fixture,
+                "model": "mock/keyword",
+                "cwd": "/",
+                "baseline": true,
+            }),
+        )
+        .unwrap();
+    let stored = h.core.baseline("classify-message", 1).unwrap().unwrap();
+    let contract = describe();
+    let baseline = contract["baseline"].as_object().unwrap();
+    assert_eq!(baseline.len(), 8);
+    for field in [
+        "accuracy",
+        "accuracy_interval_95",
+        "abstention_rate",
+        "cases",
+        "mean_ms",
+        "tokens",
+    ] {
+        assert_eq!(&baseline[field], &assay["account"][field], "{field}");
+    }
+    assert_eq!(baseline["accuracy_interval_95"].as_array().unwrap().len(), 2);
+    assert_eq!(baseline["mode"], "simulated");
+    assert!(baseline["recorded"].as_i64().unwrap() > 0);
+    assert_eq!(baseline["recorded"], stored["created"]);
+}
+
+#[test]
 fn assay_simulates_writes_by_default() {
     let (h, mail) = Home::triage();
     let set = write_set(&h);

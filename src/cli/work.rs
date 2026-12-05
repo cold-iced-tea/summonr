@@ -487,8 +487,9 @@ pub(crate) fn demo_command(op: &Op) -> i32 {
             .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
 
         let git = |dir: &std::path::Path, args: &[&str]| -> Result<String, RpcErr> {
-            let out = std::process::Command::new("git")
-                .args(["-c", "user.name=Summonr Demo", "-c", "user.email=demo@summonr.local"])
+            let out = crate::git_reagent::command("git", true, None)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .current_dir(dir)
                 .output()
@@ -505,10 +506,19 @@ pub(crate) fn demo_command(op: &Op) -> i32 {
 
         std::fs::create_dir_all(&origin)
             .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        git(&origin, &["init", "--bare", "-b", "main"])?;
+        git(&origin, &["init", "--template=", "--bare", "-b", "main"])?;
         std::fs::create_dir_all(&repo)
             .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        git(&repo, &["init", "-b", "main"])?;
+        git(&repo, &["init", "--template=", "-b", "main"])?;
+        // The reagent uses this repository's settings when applying the petition.
+        for (key, value) in [
+            ("user.name", "Summonr Demo"),
+            ("user.email", "demo@summonr.local"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&repo, &["config", "--local", key, value])?;
+        }
         git(&repo, &["remote", "add", "origin", &origin.to_string_lossy()])?;
         std::fs::write(repo.join("README.md"), "# Playground Repo\n")
             .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
@@ -608,6 +618,14 @@ return:
             "petition_decide",
             json!({"ids": [pid], "permit": true}),
         )?;
+        let decision = &decided["decided"][0];
+        if decision["status"] != "applied" {
+            return Err(RpcErr::new(
+                "demo_commit_failed",
+                11,
+                format!("demo git.commit did not apply: {decision}"),
+            ));
+        }
         let log = git(&worktree, &["log", "-1", "--oneline"])?;
         let verified = core.dispatch("chain_verify", json!({}))?;
         drop(core);
@@ -625,7 +643,7 @@ return:
                 "arguments": petition["arguments"],
             },
             "after_permit": {
-                "status": decided["status"],
+                "status": decision["status"],
                 "git_head": log,
             },
             "chain_verified": verified["ok"],

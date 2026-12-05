@@ -415,6 +415,7 @@ use cli::core::stop_running_core;
 use cli::core::{core_command, help, validate_file};
 use cli::eval::{assay, drill, experiment_judge, experiment_sweep, experiment_weigh};
 use cli::invoke::{fence_command, follow_command, invoke, petition, wait_for};
+use cli::proposal::proposal_command;
 use cli::session::{session_bid, session_bind, session_imbue, session_lethe, session_soul, session_summon};
 use cli::trust::{audit_command, chain_command, epitaph_command, epitaph_verify_command, familiar_command, key_command, operator_command, peer_command, rbac_command, verify_command, witness_command};
 use cli::work::{demo_command, job_command, pact_command, reliquary_command, rite_command};
@@ -1060,6 +1061,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         "weigh" => experiment_weigh(&op, &mut client),
         "fence" => fence_command(&op, &mut client),
         "petition" => petition(&op, &mut client),
+        "offering" => proposal_command(&op, &mut client),
         "familiar" => familiar_command(&op, &mut client),
         "epitaph" => epitaph_command(&op, &mut client),
         "chain" => chain_command(&op, &mut client),

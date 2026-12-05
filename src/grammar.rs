@@ -199,7 +199,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "grant",
         "allow",
         true,
-        "Authorize a ritual to use reagent tools within a scope",
+        "Give a ritual standing permission to use selected tools within a scope until revoked",
     ),
     ("revoke", "disallow", true, "Withdraw matching authority"),
     ("circle", "list", false, "List active summons"),
@@ -360,7 +360,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "familiar",
         "agent",
         false,
-        "Agent identities: new NAME, add NAME key K, list, allow/disallow NAME RITUAL..., revoke NAME",
+        "Manage signing identities. Allow a familiar to call named rituals or pacts until access is withdrawn",
     ),
     (
         "peer",
@@ -378,7 +378,13 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "petition",
         "approval",
         false,
-        "List held operations; `permit` or `deny` them by ID or `all`",
+        "Review held actions and requests for standing permission. Permit or deny by ID or all",
+    ),
+    (
+        "offering",
+        "proposal",
+        false,
+        "Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID",
     ),
     (
         "glean",
@@ -401,6 +407,204 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
     ("help", "", false, "Show this help"),
     ("version", "", false, "Print the version"),
 ];
+
+/// Positional arity for every canonical verb in `VERBS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arity {
+    /// At most `n` positionals; anything past `n` is refused with this explanation.
+    Max(usize, &'static str),
+    /// Arity depends on a subcommand or on clauses that replace positionals.
+    Contextual,
+    /// Positional rules are enforced by the command's own dispatcher.
+    Dispatcher,
+}
+
+/// One entry per canonical verb in `VERBS`, kept in lockstep by a unit test.
+const ARITY: &[(&str, Arity)] = &[
+    ("validate", Arity::Max(1, "compile takes one ritual file")),
+    ("invoke", Arity::Max(1, "run takes one ritual name or file")),
+    ("rehearse", Arity::Max(1, "rehearse takes one ritual name or file")),
+    ("inscribe", Arity::Max(1, "inscribe takes one ritual file, directory, or name")),
+    ("summon", Arity::Contextual),
+    ("soul", Arity::Contextual),
+    ("bind", Arity::Contextual),
+    (
+        "imbue",
+        Arity::Max(
+            1,
+            "imbue takes one session ID; use `at k=v` (`--set`) or `given requests=N` (`--arg`)",
+        ),
+    ),
+    ("bid", Arity::Contextual),
+    ("lethe", Arity::Contextual),
+    ("sweep", Arity::Max(1, "sweep takes one ritual name")),
+    ("judge", Arity::Max(1, "judge takes one experiment ID")),
+    ("weigh", Arity::Max(1, "weigh takes one experiment ID")),
+    ("fence", Arity::Max(2, "fence takes an action and at most one target")),
+    ("grimoire", Arity::Contextual),
+    ("grant", Arity::Contextual),
+    ("revoke", Arity::Max(1, "revoke takes one ritual name")),
+    ("circle", Arity::Max(0, "circle takes no positional arguments")),
+    ("console", Arity::Max(0, "console takes no positional arguments")),
+    ("job", Arity::Dispatcher),
+    ("reliquary", Arity::Dispatcher),
+    ("rite", Arity::Dispatcher),
+    ("audit", Arity::Dispatcher),
+    ("operator", Arity::Dispatcher),
+    ("rbac", Arity::Dispatcher),
+    ("daemon", Arity::Max(0, "daemon takes no positional arguments")),
+    ("scry", Arity::Max(1, "scry takes at most one summon")),
+    ("await", Arity::Max(1, "wait takes one summon")),
+    ("banish", Arity::Contextual),
+    ("revive", Arity::Max(1, "revive takes one summon")),
+    ("recast", Arity::Max(2, "recast takes a run ID and a step ID")),
+    ("follow", Arity::Max(1, "follow takes one summon")),
+    ("key", Arity::Dispatcher),
+    ("demo", Arity::Max(0, "demo takes no positional arguments")),
+    ("graveyard", Arity::Max(0, "history takes no positional arguments; use `--children RUN` to list a run's children")),
+    ("epitaph", Arity::Contextual),
+    ("chain", Arity::Max(1, "chain takes no arguments or `mark`")),
+    ("witness", Arity::Dispatcher),
+    ("verify", Arity::Max(2, "verify takes at most a file and a chain mark")),
+    ("listen", Arity::Max(1, "listen takes one address")),
+    ("identity", Arity::Max(0, "identity takes no positional arguments")),
+    ("elegy", Arity::Max(1, "record takes one summon")),
+    ("ledger", Arity::Max(1, "logs takes one summon")),
+    ("assay", Arity::Contextual),
+    ("drill", Arity::Max(1, "drill takes one ritual name")),
+    ("satchel", Arity::Max(0, "satchel takes no positional arguments")),
+    ("familiar", Arity::Dispatcher),
+    ("peer", Arity::Dispatcher),
+    ("pact", Arity::Dispatcher),
+    ("petition", Arity::Contextual),
+    ("offering", Arity::Max(2, "proposal commands act on one ID at a time")),
+    ("glean", Arity::Max(2, "glean takes a ritual name and an optional count")),
+    ("mcp", Arity::Contextual),
+    ("core", Arity::Max(1, "core takes at most one action: status, stop, or restart")),
+    ("help", Arity::Max(1, "help takes at most one command name")),
+    ("version", Arity::Max(0, "version takes no positional arguments")),
+];
+
+fn positional_limit(verb: &str, op: &Op) -> Option<(usize, &'static str)> {
+    let arity = ARITY
+        .iter()
+        .find(|(v, _)| *v == verb)
+        .map(|(_, a)| *a)?;
+    match arity {
+        Arity::Max(n, why) => Some((n, why)),
+        Arity::Dispatcher => None,
+        Arity::Contextual => {
+            let sub = op.positionals.first().map(String::as_str);
+            match verb {
+                "banish" => {
+                    if op.all {
+                        Some((0, "stop --all takes no summon ID; name one summon or use --all"))
+                    } else {
+                        Some((1, "stop takes one summon; stop each, or use --all"))
+                    }
+                }
+                "grimoire" => match sub {
+                    Some("read") => Some((2, "grimoire read takes one ritual name")),
+                    _ => Some((1, "grimoire takes no extra arguments; use `grimoire` or `grimoire read NAME`")),
+                },
+                "grant" => match sub {
+                    Some("check") if op.scopes.is_empty() => {
+                        Some((2, "allow check takes at most one ritual name"))
+                    }
+                    _ => Some((1, "allow takes one ritual name")),
+                },
+                "assay" => match sub {
+                    Some("compare") => Some((3, "assay compare takes two series IDs or JSON files")),
+                    _ => Some((1, "assay takes one ritual name")),
+                },
+                "soul" | "bind" if op.file.is_some() || op.task.is_some() =>
+                    Some((1, "supply text positionally, with `to`, or with `file`")),
+                "bid" if op.task.is_some() =>
+                    Some((1, "supply the prompt positionally or with `to`")),
+                "lethe" if op.version.is_some() =>
+                    Some((1, "supply the turn count positionally or with `version`")),
+                "soul" => Some((2, "soul takes a session ID and optional system prompt")),
+                "bind" => Some((2, "bind takes a session ID and optional text")),
+                "bid" => Some((2, "bid takes a session ID and optional prompt")),
+                "lethe" => Some((2, "lethe takes a session ID and optional turn count")),
+                "epitaph" if sub == Some("verify") =>
+                    Some((2, "epitaph verify takes one proof file or `-` for stdin")),
+                "epitaph" => None, // The remaining forms check exact lengths in epitaph_command.
+                "summon" => match sub {
+                    Some("close" | "show") => Some((2, "summon close/show takes one session ID")),
+                    Some("list") => Some((1, "summon list takes no extra arguments")),
+                    _ if op.name.is_some() => Some((0, "supply a session name positionally or with `as`")),
+                    _ => Some((1, "summon takes at most one session name")),
+                },
+                "mcp" => match sub {
+                    Some("http") => Some((2, "mcp http takes at most one address")),
+                    _ => Some((1, "mcp takes `stdio` or `http ADDRESS:PORT`")),
+                },
+                "petition" => match sub {
+                    Some("permit" | "deny") if op.all =>
+                        Some((1, "petition takes IDs or `all`")),
+                    Some("permit" | "deny") => None,
+                    Some("request") => Some((2, "petition request takes one ritual name")),
+                    _ => Some((1, "petition list takes no extra arguments")),
+                },
+                _ => unreachable!("no positional rule for {verb}"),
+            }
+        }
+    }
+}
+
+/// What target a targeted verb requires in position 1, when a clause keyword
+/// there is an error rather than an optional omitted target.
+fn required_target_kind(verb: &str) -> Option<&'static str> {
+    match verb {
+        "invoke" | "rehearse" | "grant" | "revoke" | "assay" | "drill" | "glean" | "sweep" => {
+            Some("a ritual name")
+        }
+        "validate" | "inscribe" => Some("a ritual name or file"),
+        "await" | "banish" | "revive" | "recast" | "follow" | "elegy" | "ledger" | "epitaph" => {
+            Some("a summon ID")
+        }
+        "judge" | "weigh" => Some("an experiment ID"),
+        "soul" | "bind" | "imbue" | "bid" | "lethe" => Some("a session ID"),
+        // Optional-target verbs (`summon`, `fence`, `verify`, `witness`) may
+        // start directly with a clause keyword (e.g. `summon through ...`).
+        _ => None,
+    }
+}
+
+/// A value-taking keyword in position 1 followed immediately by a non-meta
+/// `--flag` (such as `invoke through --arg x=1`) cannot be a clause and is
+/// unambiguously a flag-escaped target name.
+fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
+    let is_value_kw = matches!(
+        tok,
+        "through"
+            | "as"
+            | "to"
+            | "within"
+            | "from"
+            | "version"
+            | "against"
+            | "recording"
+            | "replaying"
+            | "key"
+            | "url"
+            | "via"
+            | "children"
+            | "tsa-ca"
+            | "pact"
+            | "because"
+            | "file"
+            | "schema"
+            | "session"
+            | "format"
+    );
+    is_value_kw
+        && matches!(
+            next,
+            Some(n) if n.starts_with("--") && !matches!(n, "--json" | "--help")
+        )
+}
 
 /// (keyword, flag, meaning)
 pub const CLAUSES: &[(&str, &str, &str)] = &[
@@ -714,12 +918,33 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
             .ok_or_else(|| cur.err(0, "unknown command", "summonr help"))?,
     };
     op.verb = verb.to_string();
-    // `CMD --help` anywhere after the command shows that command's help,
-    // whatever else the line holds, so an agent can always ask.
-    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+    // `CMD --help` / `-h` shows that command's help. Tokens before the first
+    // `--help` / `-h` stay lenient so an invalid flag earlier on the line does
+    // not hide help; everything after it is validated by the normal clause
+    // parser so unknown flags, repeated clauses, and stray words fail (exit 2).
+    if let Some(rel) = args[1..].iter().position(|a| a == "--help" || a == "-h") {
+        let help_pos = 1 + rel;
         op.help = true;
-        op.json = args.iter().any(|a| a == "--json") || args.windows(2).any(|w| w[0] == "returning" && w[1] == "json");
-        op.positionals = args[1..].iter().take_while(|t| !is_clause_start(t) && *t != "-h").cloned().collect();
+        let before = &args[1..help_pos];
+        op.positionals = before
+            .iter()
+            .take_while(|t| !is_clause_start(t) && *t != "-h")
+            .cloned()
+            .collect();
+        let mut returning_seen = false;
+        if before.iter().any(|a| a == "--json") {
+            op.json = true;
+        }
+        if before.windows(2).any(|w| w[0] == "returning" && w[1] == "json") {
+            op.json = true;
+            returning_seen = true;
+        }
+        if before.windows(3).any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json") {
+            op.json = true;
+        }
+        cur.i = help_pos + 1;
+        parse_clauses(&mut cur, &mut op, &mut returning_seen)?;
+        check_response_timing(&cur, &op, returning_seen)?;
         return Ok(op);
     }
     if verb == "rehearse" {
@@ -727,18 +952,39 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
         op.dry_run = true;
     }
 
-    // The first token after a targeted verb is its target by position, even
-    // when it is spelled like a keyword.
-    if takes_target(verb) {
+    if verb == "help" && cur.peek().and_then(canonical_verb).is_some() {
+        op.positionals.extend(cur.next().map(str::to_owned));
+    } else if takes_target(verb) {
         if let Some(t) = cur.peek() {
             if !t.starts_with("--") {
-                cur.next();
-                op.positionals.push(t.to_string());
+                if verb == "banish" && t == "all" {
+                    // `banish all` is the keyword spelling of `stop --all`;
+                    // let the clause loop parse `all` and reject stray words.
+                } else if KEYWORDS.contains(&t) {
+                    if let Some(what) = required_target_kind(verb) {
+                        let next = cur.a.get(cur.i + 1).map(String::as_str);
+                        if is_flag_escaped_target(t, next) {
+                            cur.next();
+                            op.positionals.push(t.to_string());
+                        } else {
+                            return Err(cur.err(
+                                cur.i,
+                                format!("expected {what}, found the clause {t}"),
+                                format!("{first} NAME"),
+                            ));
+                        }
+                    }
+                    // Optional-target verbs (`summon`, `fence`, `verify`, ...)
+                    // leave a leading clause keyword for the clause loop.
+                } else {
+                    cur.next();
+                    op.positionals.push(t.to_string());
+                }
             }
         }
     }
     while let Some(t) = cur.peek() {
-        if is_clause_start(t) {
+        if is_clause_start(t) || t == "-h" {
             break;
         }
         cur.next();
@@ -746,6 +992,73 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
     }
 
     let mut returning_seen = false;
+    parse_clauses(&mut cur, &mut op, &mut returning_seen)?;
+
+    let last = args.len().saturating_sub(1);
+    check_response_timing(&cur, &op, returning_seen)?;
+    if op.timeout.is_some() && !op.wait && op.verb != "await" {
+        return Err(cur.err(
+            last,
+            "a wait timeout needs a wait",
+            "then return json within 5m",
+        ));
+    }
+    for s in &op.scopes {
+        if s.all && !s.select.is_empty() {
+            return Err(cur.err(
+                last,
+                format!("reagent `{}` has both `all` and a selection", s.reagent),
+                "",
+            ));
+        }
+    }
+    if op.pact.is_some() && op.verb != "familiar" {
+        return Err(cur.err(last, "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
+    }
+    if op.reason.is_some() && !matches!(op.verb.as_str(), "pact" | "reliquary" | "rite") {
+        return Err(cur.err(last, "`because` gives a reason only to pact, reliquary, or rite commands", "pact reject order-parts 3 because late"));
+    }
+    if op.cancel_on_drop && !op.wait {
+        return Err(cur.err(last, "`tethered` (`--cancel-on-drop`) ties a summon to a client that waits for it; add `then return` (`--wait`)", "run bench --wait --cancel-on-drop"));
+    }
+    if op.recursive && op.children.is_none() {
+        return Err(cur.err(last, "`recursive` lists the tree under `children RUN`", "history children s-1234 recursive"));
+    }
+    if op.children.is_some() && op.verb != "graveyard" {
+        return Err(cur.err(last, "`children` lists a run's child summons only with history", "history children s-1234"));
+    }
+    if let Some(k) = op.arg_files.keys().find(|k| op.args.contains_key(*k)) {
+        return Err(cur.err(
+            last,
+            format!("`{k}` is given both on the command line and from a file"),
+            "",
+        ));
+    }
+    if let Some((max, why)) = positional_limit(verb, &op) {
+        if let Some(word) = op.positionals.get(max) {
+            // Positionals occupy a contiguous prefix immediately after the verb.
+            return Err(cur.err(max + 1, format!("unexpected word `{word}`: {why}"), ""));
+        }
+    }
+    Ok(op)
+}
+
+fn check_response_timing(cur: &Cur, op: &Op, returning_seen: bool) -> Result<(), ParseError> {
+    if returning_seen && op.wait {
+        return Err(cur.err(
+            cur.a.len().saturating_sub(1),
+            "`returning` and `then return` cannot both appear",
+            "then return json",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_clauses(
+    cur: &mut Cur,
+    op: &mut Op,
+    returning_seen: &mut bool,
+) -> Result<(), ParseError> {
     let mut scope_open = false;
     // Where a `--select VALUE` ended, and its value: a bare tool name right
     // after it means the author wrote `--select a b` for `--select a,b`.
@@ -764,7 +1077,7 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "json" | "wait" | "dry-run" | "replace" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -773,6 +1086,7 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
                         format!("--{name}"),
                     ));
                 }
+                "help" => "help",
                 "model" => "through",
                 "set" => "at",
                 "arg" => "given",
@@ -815,6 +1129,8 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
                     return Err(cur.err(pos, "unknown flag", "summonr help"));
                 }
             }
+        } else if tok == "-h" {
+            "help"
         } else if KEYWORDS.contains(&name) {
             name
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
@@ -828,108 +1144,114 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
         };
 
         match clause {
+            "help" => {
+                if op.help {
+                    return Err(cur.err(pos, "help is given more than once", ""));
+                }
+                op.help = true;
+            }
             "through" => {
-                let v = value(&mut cur, pos, attached, is_flag, "through ollama/model")?;
-                set_once(&mut op.model, v, &cur, pos, "the model")?;
+                let v = value(cur, pos, attached, is_flag, "through ollama/model")?;
+                set_once(&mut op.model, v, cur, pos, "the model")?;
             }
             "at" => assignments(
-                &mut cur,
+                cur,
                 pos,
                 attached,
                 &mut op.settings,
                 "at temperature=0.2",
             )?,
-            "given" => assignments(&mut cur, pos, attached, &mut op.args, "given count=100")?,
-            "reading" => assignments(&mut cur, pos, attached, &mut op.arg_files, "reading gold=./gold.json")?,
-            "on" => assignments(&mut cur, pos, attached, &mut op.on, "on folder=Inbox")?,
+            "given" => assignments(cur, pos, attached, &mut op.args, "given count=100")?,
+            "reading" => assignments(cur, pos, attached, &mut op.arg_files, "reading gold=./gold.json")?,
+            "on" => assignments(cur, pos, attached, &mut op.on, "on folder=Inbox")?,
             "into" => assignments(
-                &mut cur,
+                cur,
                 pos,
                 attached,
                 &mut op.into,
                 "into folder=Receipts",
             )?,
             "as" => {
-                let v = value(&mut cur, pos, attached, is_flag, "as inbox-rite")?;
-                set_once(&mut op.name, v, &cur, pos, "the name")?;
+                let v = value(cur, pos, attached, is_flag, "as inbox-rite")?;
+                set_once(&mut op.name, v, cur, pos, "the name")?;
             }
             "to" => {
-                let v = value(&mut cur, pos, attached, is_flag, "to \"task text\"")?;
-                set_once(&mut op.task, v, &cur, pos, "the task")?;
+                let v = value(cur, pos, attached, is_flag, "to \"task text\"")?;
+                set_once(&mut op.task, v, cur, pos, "the task")?;
             }
             "key" => {
-                let v = value(&mut cur, pos, attached, is_flag, "key ed25519:…")?;
-                set_once(&mut op.key, v, &cur, pos, "the key")?;
+                let v = value(cur, pos, attached, is_flag, "key ed25519:…")?;
+                set_once(&mut op.key, v, cur, pos, "the key")?;
             }
             "tsa-ca" => {
-                let v = value(&mut cur, pos, attached, is_flag, "tsa-ca ./ca.pem")?;
-                set_once(&mut op.tsa_ca, v, &cur, pos, "the timestamp CA file")?;
+                let v = value(cur, pos, attached, is_flag, "tsa-ca ./ca.pem")?;
+                set_once(&mut op.tsa_ca, v, cur, pos, "the timestamp CA file")?;
             }
             // `--under DIR` is `--on under=DIR`: a file or sight grant for
             // any root beneath DIR.
             "under" => {
-                let v = value(&mut cur, pos, attached, is_flag, "--under /home/me/Work")?;
+                let v = value(cur, pos, attached, is_flag, "--under /home/me/Work")?;
                 if op.on.insert("under".into(), v).is_some() {
                     return Err(cur.err(pos, "name one directory with `--under`", "--under /home/me/Work"));
                 }
             }
             "via" => {
-                let v = value(&mut cur, pos, attached, is_flag, "via lab")?;
-                set_once(&mut op.via, v, &cur, pos, "the peer")?;
+                let v = value(cur, pos, attached, is_flag, "via lab")?;
+                set_once(&mut op.via, v, cur, pos, "the peer")?;
             }
             "children" => {
-                let v = value(&mut cur, pos, attached, is_flag, "children s-1234")?;
-                set_once(&mut op.children, v, &cur, pos, "the parent run")?;
+                let v = value(cur, pos, attached, is_flag, "children s-1234")?;
+                set_once(&mut op.children, v, cur, pos, "the parent run")?;
             }
             "url" => {
-                let v = value(&mut cur, pos, attached, is_flag, "url http://host:port")?;
-                set_once(&mut op.url, v, &cur, pos, "the URL")?;
+                let v = value(cur, pos, attached, is_flag, "url http://host:port")?;
+                set_once(&mut op.url, v, cur, pos, "the URL")?;
             }
             "pact" => {
-                let v = value(&mut cur, pos, attached, is_flag, "pact order-parts")?;
-                set_once(&mut op.pact, v, &cur, pos, "the pact")?;
+                let v = value(cur, pos, attached, is_flag, "pact order-parts")?;
+                set_once(&mut op.pact, v, cur, pos, "the pact")?;
             }
             "because" => {
-                let v = value(&mut cur, pos, attached, is_flag, "because \"the reason\"")?;
-                set_once(&mut op.reason, v, &cur, pos, "the reason")?;
+                let v = value(cur, pos, attached, is_flag, "because \"the reason\"")?;
+                set_once(&mut op.reason, v, cur, pos, "the reason")?;
             }
             "file" => {
-                let v = value(&mut cur, pos, attached, is_flag, "file ./notes.txt")?;
-                set_once(&mut op.file, v, &cur, pos, "the file path")?;
+                let v = value(cur, pos, attached, is_flag, "file ./notes.txt")?;
+                set_once(&mut op.file, v, cur, pos, "the file path")?;
             }
             "schema" => {
-                let v = value(&mut cur, pos, attached, is_flag, "schema '{\"type\":\"object\"}'")?;
-                set_once(&mut op.schema, v, &cur, pos, "the schema")?;
+                let v = value(cur, pos, attached, is_flag, "schema '{\"type\":\"object\"}'")?;
+                set_once(&mut op.schema, v, cur, pos, "the schema")?;
             }
             "session" => {
-                let v = value(&mut cur, pos, attached, is_flag, "session m-1234")?;
-                set_once(&mut op.session, v, &cur, pos, "the session ID")?;
+                let v = value(cur, pos, attached, is_flag, "session m-1234")?;
+                set_once(&mut op.session, v, cur, pos, "the session ID")?;
             }
             "format" => {
-                let v = value(&mut cur, pos, attached, is_flag, "--format json")?;
-                set_once(&mut op.format, v, &cur, pos, "the output format")?;
+                let v = value(cur, pos, attached, is_flag, "--format json")?;
+                set_once(&mut op.format, v, cur, pos, "the output format")?;
             }
             "against" => {
-                let v = value(&mut cur, pos, attached, is_flag, "against ./set.yaml")?;
-                set_once(&mut op.against, v, &cur, pos, "the assay set")?;
+                let v = value(cur, pos, attached, is_flag, "against ./set.yaml")?;
+                set_once(&mut op.against, v, cur, pos, "the assay set")?;
             }
             "replaying" => {
-                let v = value(&mut cur, pos, attached, is_flag, "replaying ./c.json")?;
-                set_once(&mut op.replay, v, &cur, pos, "the cassette path")?;
+                let v = value(cur, pos, attached, is_flag, "replaying ./c.json")?;
+                set_once(&mut op.replay, v, cur, pos, "the cassette path")?;
             }
             "recording" => {
-                let v = value(&mut cur, pos, attached, is_flag, "recording ./c.json")?;
-                set_once(&mut op.record, v, &cur, pos, "the cassette path")?;
+                let v = value(cur, pos, attached, is_flag, "recording ./c.json")?;
+                set_once(&mut op.record, v, cur, pos, "the cassette path")?;
             }
             "within" => {
-                let v = value(&mut cur, pos, attached, is_flag, "within 5m")?;
-                set_once(&mut op.timeout, v, &cur, pos, "the wait timeout")?;
+                let v = value(cur, pos, attached, is_flag, "within 5m")?;
+                set_once(&mut op.timeout, v, cur, pos, "the wait timeout")?;
             }
             "returning" => {
-                if returning_seen {
+                if *returning_seen {
                     return Err(cur.err(pos, "response timing is given more than once", ""));
                 }
-                returning_seen = true;
+                *returning_seen = true;
                 if cur.peek() == Some("json") {
                     cur.next();
                     op.json = true;
@@ -1014,7 +1336,7 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
                 op.cancel_on_drop = true;
             }
             "from" => {
-                let v = value(&mut cur, pos, attached, is_flag, "from mail selecting read")?;
+                let v = value(cur, pos, attached, is_flag, "from mail selecting read")?;
                 if op.scopes.iter().any(|s| s.reagent == v) {
                     return Err(cur.err(
                         pos,
@@ -1038,7 +1360,7 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
                 }
                 let mut names: Vec<String> = Vec::new();
                 if is_flag {
-                    let v = value(&mut cur, pos, attached, true, "--select read,search")?;
+                    let v = value(cur, pos, attached, true, "--select read,search")?;
                     after_select = Some((cur.i, v.clone()));
                     names.extend(v.split(',').filter(|s| !s.is_empty()).map(String::from));
                 } else {
@@ -1080,71 +1402,19 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
                 }
             }
             "version" => {
-                let v = value(&mut cur, pos, attached, is_flag, "version 3")?;
-                let n = number(&v, &cur, pos)?;
+                let v = value(cur, pos, attached, is_flag, "version 3")?;
+                let n = number(&v, cur, pos)?;
                 if scope_open {
                     let scope = op.scopes.last_mut().unwrap();
-                    set_once(&mut scope.version, n, &cur, pos, "the reagent version")?;
+                    set_once(&mut scope.version, n, cur, pos, "the reagent version")?;
                 } else {
-                    set_once(&mut op.version, n, &cur, pos, "the version")?;
+                    set_once(&mut op.version, n, cur, pos, "the version")?;
                 }
             }
             _ => unreachable!("clause table and match are out of step"),
         }
     }
-
-    let last = args.len().saturating_sub(1);
-    if returning_seen && op.wait {
-        return Err(cur.err(
-            last,
-            "`returning` and `then return` cannot both appear",
-            "then return json",
-        ));
-    }
-    if op.timeout.is_some() && !op.wait && op.verb != "await" {
-        return Err(cur.err(
-            last,
-            "a wait timeout needs a wait",
-            "then return json within 5m",
-        ));
-    }
-    for s in &op.scopes {
-        if s.all && !s.select.is_empty() {
-            return Err(cur.err(
-                last,
-                format!("reagent `{}` has both `all` and a selection", s.reagent),
-                "",
-            ));
-        }
-    }
-    if op.pact.is_some() && op.verb != "familiar" {
-        return Err(cur.err(last, "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
-    }
-    if op.reason.is_some() && !matches!(op.verb.as_str(), "pact" | "reliquary" | "rite") {
-        return Err(cur.err(last, "`because` gives a reason only to pact, reliquary, or rite commands", "pact reject order-parts 3 because late"));
-    }
-    // `banish all`: the target position holds `all`; no summon id is spelled so.
-    if op.verb == "banish" && op.positionals == ["all"] {
-        op.positionals.clear();
-        op.all = true;
-    }
-    if op.cancel_on_drop && !op.wait {
-        return Err(cur.err(last, "`tethered` (`--cancel-on-drop`) ties a summon to a client that waits for it; add `then return` (`--wait`)", "run bench --wait --cancel-on-drop"));
-    }
-    if op.recursive && op.children.is_none() {
-        return Err(cur.err(last, "`recursive` lists the tree under `children RUN`", "history children s-1234 recursive"));
-    }
-    if op.children.is_some() && op.verb != "graveyard" {
-        return Err(cur.err(last, "`children` lists a run's child summons only with history", "history children s-1234"));
-    }
-    if let Some(k) = op.arg_files.keys().find(|k| op.args.contains_key(*k)) {
-        return Err(cur.err(
-            last,
-            format!("`{k}` is given both on the command line and from a file"),
-            "",
-        ));
-    }
-    Ok(op)
+    Ok(())
 }
 
 fn push_assignments(out: &mut Vec<String>, lead: &str, map: &BTreeMap<String, String>) {
@@ -1193,6 +1463,7 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     push_assignments(&mut out, if kw { "reading" } else { "--arg-file" }, &op.arg_files);
     push_assignments(&mut out, if kw { "given" } else { "--arg" }, &op.args);
     pair(&mut out, "as", "name", &op.name);
+    pair(&mut out, "session", "session", &op.session);
     pair(&mut out, "to", "task", &op.task);
     for s in &op.scopes {
         if kw {
@@ -1370,6 +1641,12 @@ mod tests {
         ("pact status order-parts 3", "contract status order-parts 3"),
         ("peer add b url http://h:1 key ed25519:x", "peers add b --url http://h:1 --key ed25519:x"),
         ("petition deny p-1 p-2", "approval deny p-1 p-2"),
+        ("offering", "proposal"),
+        ("offering list returning json", "proposal list --json"),
+        ("offering show pr-1", "proposal show pr-1"),
+        ("offering show pr-1 returning json", "proposal show pr-1 --json"),
+        ("offering accept pr-1 returning json", "proposal accept pr-1 --json"),
+        ("offering reject pr-1", "proposal reject pr-1"),
         ("glean classify-message 10 against ./set.yaml", "sample classify-message 10 --against ./set.yaml"),
         ("drill route-form against ./d.yaml", "cases route-form --against ./d.yaml"),
         ("drill scan against ./d.yaml given root=/home/me/Work", "cases scan --against ./d.yaml --arg root=/home/me/Work"),
@@ -1415,6 +1692,18 @@ mod tests {
         let op = p("pact reject order-parts 3 because late").unwrap();
         assert_eq!(op.reason.as_deref(), Some("late"));
         assert_eq!(op.positionals, vec!["reject", "order-parts", "3"]);
+    }
+
+    #[test]
+    fn proposal_actions_are_positional() {
+        let op = p("proposal accept pr-1 --json").unwrap();
+        assert_eq!(op.verb, "offering");
+        assert_eq!(op.positionals, vec!["accept", "pr-1"]);
+        assert!(op.json);
+        // Review decides one proposal at a time and carries no reason.
+        assert!(p("proposal reject pr-1 because no").is_err());
+        assert!(p("proposal accept all").is_err(), "`all` is not a proposal clause");
+        assert!(p("proposal accept --all").is_err(), "`all` is not a proposal clause");
     }
 
     #[test]
@@ -1560,5 +1849,143 @@ mod tests {
             p("rite falsify rite-1 base_ok because broken returning json").unwrap(),
             p("workflow falsify rite-1 base_ok --reason broken --json").unwrap(),
         );
+    }
+
+    #[test]
+    fn every_verb_declares_positional_arity() {
+        let verb_names: Vec<&str> = VERBS.iter().map(|(r, _, _, _)| *r).collect();
+        let arity_names: Vec<&str> = ARITY.iter().map(|(r, _)| *r).collect();
+        assert_eq!(verb_names, arity_names);
+    }
+
+    #[test]
+    fn surplus_positionals_are_refused_in_both_spellings() {
+        for (kw, fl, bad_word, needle) in [
+            ("banish s-1 s-2", "stop s-1 s-2", "s-2", "stop takes one summon"),
+            ("banish s-1 all", "stop s-1 --all", "s-1", "stop --all"),
+            ("grimoire read a b", "rituals read a b", "b", "grimoire read takes one ritual name"),
+            ("invoke a b", "run a b", "b", "run takes one ritual name or file"),
+            ("validate a.yaml b.yaml", "compile a.yaml b.yaml", "b.yaml", "compile takes one ritual file"),
+            ("grant check r extra", "allow check r extra", "extra", "allow check takes at most one ritual name"),
+            ("grant a b from mail all", "allow a b --from mail --all", "b", "allow takes one ritual name"),
+            ("circle extra", "list extra", "extra", "circle takes no positional arguments"),
+            ("await s-1 s-2", "wait s-1 s-2", "s-2", "wait takes one summon"),
+            ("elegy s-1 s-2", "record s-1 s-2", "s-2", "record takes one summon"),
+            ("ledger s-1 s-2", "logs s-1 s-2", "s-2", "logs takes one summon"),
+        ] {
+            for cmd in [kw, fl] {
+                let e = p(cmd).expect_err(cmd);
+                assert_eq!(e.token, bad_word, "{cmd}: {e:?}");
+                assert!(
+                    e.msg.contains(bad_word) && e.msg.contains(needle),
+                    "{cmd}: {e:?}"
+                );
+            }
+        }
+        // Commands that accept multiple positionals still parse identically in both spellings.
+        for (kw, fl) in [
+            ("petition permit p-1 p-2", "approval permit p-1 p-2"),
+            ("petition deny p-1 p-2 p-3", "approval deny p-1 p-2 p-3"),
+            ("grant check r", "allow check r"),
+            ("grant check", "allow check"),
+            ("banish s-1", "stop s-1"),
+            ("grimoire read a", "rituals read a"),
+        ] {
+            assert_eq!(p(kw).unwrap(), p(fl).unwrap(), "{kw} vs {fl}");
+        }
+    }
+
+    #[test]
+    fn clause_keyword_in_target_position_is_refused_in_both_spellings() {
+        for (kw, fl, clause) in [
+            ("invoke given count=10", "run given count=10", "given"),
+            ("invoke reading form=./f.txt", "run reading form=./f.txt", "reading"),
+            ("invoke through ollama/qwen3:4b", "run through ollama/qwen3:4b", "through"),
+            ("invoke returning json", "run returning json", "returning"),
+            ("invoke simulating", "run simulating", "simulating"),
+            ("grant from mail all", "allow from mail --all", "from"),
+            ("drill against ./d.yaml", "cases against ./d.yaml", "against"),
+            ("assay against ./set.yaml", "test against ./set.yaml", "against"),
+        ] {
+            for cmd in [kw, fl] {
+                let e = p(cmd).expect_err(cmd);
+                assert_eq!(e.pos, 1, "{cmd}: {e:?}");
+                assert_eq!(e.token, clause, "{cmd}: {e:?}");
+                assert_eq!(
+                    e.msg,
+                    format!("expected a ritual name, found the clause {clause}"),
+                    "{cmd}: {e:?}"
+                );
+            }
+        }
+        // Also refused on rehearse, stop/banish, and stray keyword after flags.
+        let e = p("rehearse given count=10").unwrap_err();
+        assert_eq!(e.msg, "expected a ritual name, found the clause given");
+        let e = p("banish returning json").unwrap_err();
+        assert_eq!(e.msg, "expected a summon ID, found the clause returning");
+        let e = p("stop returning json").unwrap_err();
+        assert_eq!(e.msg, "expected a summon ID, found the clause returning");
+        assert!(p("run --arg count=10 given").is_err());
+        assert!(p("invoke given count=10").is_err());
+        // Optional-target verbs (`summon`/`session`) and `banish all` keep working.
+        assert_eq!(
+            p("summon through mock/keyword returning json").unwrap(),
+            p("session --model mock/keyword --json").unwrap(),
+        );
+        assert_eq!(p("banish all").unwrap(), p("stop --all").unwrap());
+    }
+
+    #[test]
+    fn arity_tracks_operands_the_dispatcher_actually_uses() {
+        for cmd in [
+            "history ritual",
+            "graveyard ritual",
+            "epitaph verify proof.json surplus",
+            "receipt verify proof.json surplus",
+            "petition permit p-1 all",
+            "approval deny p-1 --all",
+            "session first --name second",
+            "bid m-1 first to second",
+            "ask m-1 first --task second",
+        ] {
+            assert!(p(cmd).is_err(), "{cmd}");
+        }
+        for cmd in ["help version --json", "--help session", "help pact"] {
+            assert_eq!(p(cmd).unwrap().positionals.len(), 1, "{cmd}");
+        }
+        assert!(p("invoke x then return json --help --json").is_err());
+        assert!(p("invoke --help returning json then return json").is_err());
+        assert!(p("run --help --wait returning json").is_err());
+        assert!(p("epitaph verify proof.json").is_ok());
+        assert!(p("petition permit p-1 p-2").is_ok());
+    }
+
+    #[test]
+    fn words_after_help_follow_normal_clause_errors_in_both_spellings() {
+        for (kw, fl, needle) in [
+            ("invoke --help extra", "run --help extra", "expected a clause"),
+            ("invoke --help --help", "run --help --help", "more than once"),
+            ("invoke -h -h", "run --help -h", "more than once"),
+            ("invoke --help --help-cases-unknown", "run --help --help-cases-unknown", "unknown flag"),
+            ("invoke --help returning json returning json", "run --help --json --json", "more than once"),
+            ("invoke --json --help --json", "run --json --help --json", "more than once"),
+            ("invoke --help=1", "run --help=1", "does not take a value"),
+        ] {
+            for cmd in [kw, fl] {
+                let e = p(cmd).expect_err(cmd);
+                assert!(e.msg.contains(needle), "{cmd}: {e:?}");
+            }
+        }
+        // Plain `--help` / `-h` and valid `--json` / `returning json` after `--help` still succeed.
+        for (kw, fl) in [
+            ("invoke --help", "run --help"),
+            ("invoke -h", "run -h"),
+            ("invoke --help returning json", "run --help --json"),
+        ] {
+            let a = p(kw).unwrap();
+            let b = p(fl).unwrap();
+            assert_eq!(a, b, "{kw} vs {fl}");
+            assert!(a.help);
+        }
     }
 }

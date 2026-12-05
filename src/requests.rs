@@ -149,6 +149,8 @@ impl Validate for PetitionRequest {}
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 impl Validate for Empty {}
+pub const MAX_PROPOSAL_DEFINITION_BYTES: usize = 128 * 1024;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compile {

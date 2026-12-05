@@ -16,6 +16,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `invoke` | `run` | Execute a saved ritual, or a ritual file |
 | `rehearse` | `run --dry-run` | Validate and preview an invocation, executing nothing |
 | `inscribe` | `save` | Save a ritual file as a new version; given a directory, save every ritual in it (`*.yaml`, `*.yml`, not drills or rites) with children before the parents that call them, refusing a cycle before saving anything |
+| `offering` | `proposal` | Review agent drafts with `list` and `show ID`. Use `accept ID` to save the reviewed ritual or `reject ID` to decline it. [Walkthrough](../guides/agents.md#let-an-agent-draft-a-ritual) |
 | `grimoire` | `rituals` | List saved rituals; `grimoire read NAME` shows one |
 | `grant` | `allow` | Authorize a ritual to use reagent tools within a scope; several tools go comma-separated (`--select list,read_text`). `allow check [RITUAL]` lists what a ritual and the children it calls declare under `requires` but have not been granted, with the `allow` command for each (no name: every ritual). A child runs under its caller's grants, so it needs its own only to be invoked directly |
 | `revoke` | `disallow` | Withdraw matching authority |
@@ -42,7 +43,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `assay` | `test` | Run an assay set; record a baseline or check drift |
 | `assay compare A B` | | Compare two assay accounts `A` and `B` side by side |
 | `satchel` | `tools` | List reagents and their tools |
-| `petition` | `approval` | List held operations; `permit` / `deny` by id or `all` |
+| `petition` | `approval` | Review pending requests by ID. Permitting `authority.grant` gives the ritual standing permission. Permitting a held tool call authorizes that one call. `all` selects every pending request |
 | `glean` | `sample` | Sample real runs as unlabeled assay cases |
 | `drill R against FILE [given k=v ...]` | `cases R --against FILE [--arg k=v ...]` | Run a ritual against scripted model answers and expected outcomes; never contacts a model, never performs a write. Each repeatable input override applies to every case and takes precedence over the case’s input. A missing drill file is exit 3. Exit 14 if any case fails |
 | `mcp` | | Serve rituals over MCP: `mcp` (stdio) or `mcp http ADDR:PORT` |
@@ -109,7 +110,7 @@ summonr run classify-message --version 1 --arg text="..." --set temperature=0 --
 
 # grants
 summonr grant inbox-triage from mail selecting search read on folder=Inbox
-summonr allow inbox-triage --from mail --all --on folder=Inbox
+summonr allow inbox-triage --from mail --select search,read --on folder=Inbox
 summonr revoke inbox-triage from mail selecting move
 
 # petitions

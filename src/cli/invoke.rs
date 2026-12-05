@@ -349,7 +349,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                     println!("{} already has all required authority.", s(d, "ritual"));
                 } else {
                     println!(
-                        "filed {} authority petition(s) for {}: {}",
+                        "requested {} standing permission(s) for {}: {}",
                         pids.len(),
                         s(d, "ritual"),
                         pids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
@@ -363,26 +363,43 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 println!("{}", paint(Ink::Dim, "No petitions await. Nothing is held."));
                 return;
             }
-            // The digest first: what is being asked, in bulk.
-            let mut groups: std::collections::BTreeMap<String, usize> = Default::default();
-            for p in &list {
-                let dest = p["arguments"].as_object().map(|a| a.iter().filter(|(k, _)| *k != "message").map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(&v.to_string()))).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                *groups.entry(format!("{} · {} {dest}", s(p, "ritual"), s(p, "operation"))).or_default() += 1;
-            }
             rubric(&format!("{} PETITIONS AWAIT", list.len()));
-            for (g, n) in &groups {
-                println!("  {} {g}", paint(Ink::Gold, &format!("{n:>3} ×")));
+            if list.len() > 1 {
+                let mut counts = std::collections::BTreeMap::new();
+                for petition in &list {
+                    let group = (s(petition, "ritual"), s(petition, "operation"));
+                    *counts.entry(group).or_insert(0) += 1;
+                }
+                for ((ritual, operation), count) in counts {
+                    println!("  {count:>3} × {ritual} · {operation}");
+                }
+                println!();
             }
-            println!();
             for p in &list {
                 let why = p["because"].as_object().and_then(|b| b.values().next()).map(|v| v["reason"].as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-                println!(
-                    "  {} {} {} {}",
-                    bold(Ink::Bone, s(p, "id")),
-                    paint(Ink::Ember, s(p, "operation")),
-                    p["arguments"],
-                    paint(Ink::Dim, &format!("· {} · {}", s(p, "summon"), fmt_ago(p["created"].as_i64().unwrap_or(0))))
-                );
+                let ritual = &p["ritual"];
+                let operation = s(p, "operation");
+                let arguments = &p["arguments"];
+                println!("  {}  ·  {}", bold(Ink::Bone, s(p, "id")), fmt_ago(p["created"].as_i64().unwrap_or(0)));
+                match operation {
+                    "authority.grant" => {
+                        println!("    Standing permission for {ritual} until revoked");
+                        println!("    Tool: {}.{}   Resource: {}   Destination: {}",
+                            s(arguments, "reagent"), s(arguments, "action"), arguments["on"], arguments["into"]);
+                        if ["on", "into"].iter().any(|key| arguments[key].as_object().is_some_and(|scope| scope.is_empty())) {
+                            println!("    {{}} means this grant adds no restriction for that scope.");
+                        }
+                    }
+                    "rite.gate" | "pact.decide" | "pact.accept" => {
+                        println!("    Forward this decision to {operation} for {ritual}");
+                        println!("    Arguments: {arguments}");
+                    }
+                    _ => {
+                        println!("    One held action by {ritual} in run {}: {operation}", p["summon"]);
+                        println!("    Arguments: {arguments}");
+                        println!("    Permitting authorizes this request only. The core checks the recorded and current grants before acting.");
+                    }
+                }
                 match p["digest"].as_str() {
                     Some(d) => {
                         println!("             {}", paint(Ink::Dim, &format!("bound to {}", &d[..d.len().min(12)])));
@@ -393,7 +410,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                             }
                         }
                     }
-                    None => println!("             {}", paint(Ink::Dim, "not bound to a resource version")),
+                    None if operation != "authority.grant" => println!("             {}", paint(Ink::Dim, "not bound to a resource version")),
+                    None => {}
                 }
                 if !why.is_empty() {
                     println!("             {}", paint(Ink::Dim, &why));
@@ -411,7 +429,11 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             let stale = count(&["stale"]);
             let shown = finish(res, op.json, |d| {
                 let list = d["decided"].as_array().cloned().unwrap_or_default();
-                if list.is_empty() {
+                let waiting = d["waiting"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for id in waiting {
+                    println!("  {id} · Approval recorded. Waiting for the other party.");
+                }
+                if list.is_empty() && waiting.is_empty() {
                     println!("Nothing was pending.");
                 }
                 for x in list {

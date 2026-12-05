@@ -538,54 +538,52 @@ impl Core {
         }))
     }
 
-    pub(super) fn session_inscribe(&self, p: Value) -> Result<Value, RpcErr> {
-        let p: requests::SessionInscribe = decode(p)?;
-        let s = self.load_session(&p.session)?;
-        if s.turns.is_empty() {
+    pub(super) fn session_inscribe(&self, request: Value) -> Result<Value, RpcErr> {
+        let request: requests::SessionInscribe = decode(request)?;
+        let session = self.load_session(&request.session)?;
+        if session.turns.is_empty() {
             return Err(RpcErr::invalid(format!(
                 "session `{}` has no turns; run `bid` before inscribing",
-                s.id
+                session.id
             )));
         }
-        let mut steps = Vec::with_capacity(s.turns.len());
-        let mut last_id = String::new();
-        for (idx, turn) in s.turns.iter().enumerate() {
-            let sid = format!("turn_{}", idx + 1);
-            let prompt = turn["prompt"].as_str().unwrap_or("").to_string();
-            let schema = turn.get("schema").filter(|v| v.is_object()).cloned();
-            let mut model_obj = json!({"prompt": prompt});
-            if !s.bindings.is_empty() && idx == 0 {
-                let binds: Vec<&String> = s.bindings.keys().collect();
-                model_obj["bind"] = json!(binds);
+        let mut steps = Vec::with_capacity(session.turns.len());
+        // Each retained bid becomes a fresh model call when the ritual is invoked.
+        for (index, turn) in session.turns.iter().enumerate() {
+            let step_id = format!("turn_{}", index + 1);
+            let prompt = turn["prompt"].as_str().unwrap_or("");
+            let mut model_call = json!({"prompt": prompt});
+            if !session.bindings.is_empty() && index == 0 {
+                model_call["bind"] = json!(session.bindings.keys().collect::<Vec<_>>());
             }
-            if !s.system_prompt.is_empty() {
-                model_obj["instructions"] = json!(s.system_prompt);
+            if !session.system_prompt.is_empty() {
+                model_call["instructions"] = json!(session.system_prompt);
             }
-            if let Some(sc) = schema {
-                model_obj["schema"] = sc;
+            if turn["schema"].is_object() {
+                model_call["schema"] = turn["schema"].clone();
             }
-            steps.push(json!({"id": sid, "model": model_obj}));
-            last_id = sid;
+            steps.push(json!({"id": step_id, "model": model_call}));
         }
-        let mut def: Ritual = serde_json::from_value(json!({
+        let final_step = format!("turn_{}", steps.len());
+        let mut definition: Ritual = serde_json::from_value(json!({
             "language_version": 1,
-            "ritual": p.ritual,
-            "description": format!("Inscribed from live summon session {}", s.id),
-            "bindings": s.bindings,
-            "model": s.model,
-            "settings": s.settings,
-            "essence": s.essence,
+            "ritual": request.ritual,
+            "description": format!("Inscribed from live summon session {}", session.id),
+            "bindings": session.bindings,
+            "model": session.model,
+            "settings": session.settings,
+            "essence": session.essence,
             "steps": steps,
-            "return": {"output": format!("${{steps.{last_id}.output}}")},
+            "return": {"output": format!("${{steps.{final_step}.output}}")},
         }))
         .map_err(|e| RpcErr::invalid(e.to_string()))?;
-        ritual::prepare(&mut def, Path::new("."), &self.resolver()).map_err(RpcErr::invalid)?;
+        ritual::prepare(&mut definition, Path::new("."), &self.resolver()).map_err(RpcErr::invalid)?;
         let effects =
-            ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
+            ritual::validate_with_cfg(&definition, &self.resolver(), &self.cfg, self.cfg.max_depth())
                 .map_err(|errs| RpcErr::invalid(errs.join("\n  ")))?;
-        let mut out = self.save_ritual_version(&def, p.replace, &effects)?;
-        out["session"] = json!(s.id);
-        Ok(out)
+        let mut saved = self.save_ritual_version(&definition, request.replace, &effects)?;
+        saved["session"] = json!(session.id);
+        Ok(saved)
     }
 }
 
@@ -595,7 +593,7 @@ mod tests {
     use crate::core::test_home::Home;
 
     #[test]
-    fn manual_summon_lifecycle_and_inscribe() {
+    fn a_saved_ritual_runs_the_bids_its_session_kept() {
         let h = Home::new("");
         let c = &h.core;
 
@@ -671,6 +669,13 @@ mod tests {
             .unwrap();
         assert_eq!(ins["ritual"], "from-live");
         assert_eq!(ins["version"], 1);
+
+        let saved = c.dispatch("ritual_read", json!({"name": "from-live", "version": 1})).unwrap();
+        let steps = saved["definition"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["model"]["prompt"], "Follow-up note");
+        assert_eq!(steps[0]["model"]["instructions"], "You classify messages.");
+        assert_eq!(steps[0]["model"]["bind"], json!(["policy"]));
 
         let run_id = c
             .dispatch("invoke", json!({"target": "from-live"}))

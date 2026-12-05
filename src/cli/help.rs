@@ -44,6 +44,8 @@ const SPECS: &[Spec] = &[
             "summonr run inbox-triage --arg count=10 --wait --json",
             "summonr run route-form --arg-file form=./form.txt --simulate --wait",
             "summonr run r --dry-run --json",
+            "summonr invoke inbox-triage given count=10 then return json",
+            "summonr invoke route-form reading form=./form.txt simulating then return",
         ],
         data: RUN_DATA,
         exits: RUN_EXITS,
@@ -88,7 +90,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "graveyard",
-        usage: "history [RITUAL] [--children RUN [--recursive]] [--json]",
+        usage: "history [--children RUN [--recursive]] [--json]",
         flags: &["--children", "--recursive", "--json"],
         examples: &["summonr history --json", "summonr history --children s-1234 --recursive"],
         data: &[("[]", "summons: {id, ritual, status, outcome, started, ended, …}")],
@@ -136,11 +138,51 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "inscribe",
-        usage: "save FILE|DIR [--name NAME] [--replace] [--json]",
+        usage: "save FILE|DIR [--name NAME] [--replace] [--json] | save RITUAL --session ID [--replace] [--json]",
         flags: &["--name", "--replace", "--file", "--session", "--json"],
-        examples: &["summonr save ./r.yaml", "summonr save ./rituals/"],
-        data: &[("ritual", "name"), ("version", "the saved version"), ("hash", "content hash")],
-        exits: &[(5, "a ritual with this name has different content; add --replace")],
+        examples: &[
+            "summonr save ./r.yaml",
+            "summonr save ./rituals/",
+            "summonr save from-live --session m-1234",
+            "summonr inscribe from-live session m-1234",
+        ],
+        data: &[
+            ("ritual", "name"),
+            ("version", "the saved version"),
+            ("hash", "content hash"),
+            ("session", "with --session: the session saved; each of its turns became one model step"),
+        ],
+        exits: &[
+            (2, "with --session: the session has no turns yet; ask it something first (ask ID --task TEXT)"),
+            (3, "with --session: no such session"),
+            (5, "a ritual with this name has different content; add --replace"),
+        ],
+    },
+    Spec {
+        verb: "summon",
+        usage: "session [NAME] [--name NAME] [--model M] [--set k=v ...] [--arg requests=N|tokens=N|time=5m|tool_calls=N|items=N ...] [--json] | session list | session show ID | session close ID",
+        flags: &["--name", "--model", "--set", "--arg", "--json"],
+        examples: &[
+            "summonr session triage --model mock/keyword --arg requests=2 --json",
+            "summonr summon triage through mock/keyword given requests=2 returning json",
+            "summonr session triage --model mock/keyword --arg time=5m",
+            "summonr summon triage through mock/keyword given time=5m",
+            "summonr session list --json",
+            "summonr session close m-1234",
+        ],
+        data: &[
+            ("session", "the session ID (m-…), for ask, attach, system, configure, forget and save --session"),
+            ("name", "the name given, or null"),
+            ("model", "the session's model, or null (ask then needs one)"),
+            ("essence", "the limits given with --arg (time=5m bounds the session's time)"),
+            ("status", "open, or closed after session close"),
+            ("[]", "list: sessions {session, name, status, used_requests, used_tokens}"),
+        ],
+        exits: &[
+            (2, "an --arg other than requests, tokens, time, tool_calls or items"),
+            (3, "no such session"),
+            (5, "the session is already closed (close, and every command that changes it)"),
+        ],
     },
     Spec {
         verb: "grimoire",
@@ -171,12 +213,46 @@ const SPECS: &[Spec] = &[
         exits: &[],
     },
     Spec {
+        verb: "familiar",
+        usage: "agent [list | new NAME | add NAME --key KEY | register-grant FILE [--key ROOT_KEY] | allow NAME TARGET... | disallow NAME TARGET... | revoke NAME] [--json]",
+        flags: &["--key", "--pact", "--json"],
+        examples: &[
+            "summonr agent list --json",
+            "summonr familiar new codex",
+            "summonr familiar allow codex classify-message route-form",
+            "summonr familiar allow codex pact order-parts",
+            "summonr agent allow codex --pact order-parts",
+        ],
+        data: &[
+            ("[]", "list: familiars {name, kind, id, allowed, revoked}"),
+            ("name", "new, add, allow, disallow, revoke: the familiar"),
+            ("id", "new, add: the key fingerprint to compare out of band"),
+            ("allowed", "allow, disallow: the rituals and pact entries the familiar may call"),
+        ],
+        exits: &[(3, "no such familiar, ritual or pact"), (5, "the name or key already exists; names and keys are never reused")],
+    },
+    Spec {
         verb: "petition",
-        usage: "approval [permit|deny ID|--all] [--reason TEXT] [--json]",
-        flags: &["--all", "--reason", "--json"],
-        examples: &["summonr approval --json", "summonr approval permit p-12"],
-        data: &[("[]", "petitions: {id, operation, arguments, state, …}")],
+        usage: "approval [list | request RITUAL [--arg k=v ...] | permit ID... | deny ID... | permit --all | deny --all] [--json]",
+        flags: &["--arg", "--all", "--json"],
+        examples: &["summonr approval --json", "summonr petition request redact-document given intake=/srv/intake out=/srv/redacted", "summonr petition permit p-12"],
+        data: &[("[]", "list: pending petitions with id, ritual, operation, arguments and status"),
+            ("petitions", "request: IDs for missing standing grants"),
+            ("decided", "permit or deny: recorded results for the selected petitions"),
+            ("waiting", "IDs awaiting the other party under a pact")],
         exits: &[(3, "no such petition")],
+    },
+    Spec {
+        verb: "offering",
+        usage: "proposal [list | show ID | accept ID | reject ID] [--json]",
+        flags: &["--json"],
+        examples: &["summonr proposal list --json", "summonr proposal show pr-3", "summonr proposal accept pr-3"],
+        data: &[
+            ("[]", "list: proposals awaiting review"),
+            ("definition", "show: the ritual exactly as proposed"),
+            ("review", "show: the core's deterministic review of that definition"),
+        ],
+        exits: &[(3, "no such proposal"), (5, "the opposite decision was already recorded, or the reviewed ritual cannot be saved")],
     },
     Spec {
         verb: "fence",
@@ -370,6 +446,21 @@ mod tests {
         // `help CMD` names a command by either spelling.
         let op = grammar::parse(&args("help run --json")).unwrap();
         assert_eq!((op.verb.as_str(), op.positionals.as_slice()), ("help", &["run".to_string()][..]));
+    }
+
+    #[test]
+    fn ritual_and_flag_examples_round_trip() {
+        for verb in ["familiar", "invoke", "summon", "inscribe"] {
+            for example in spec(verb).unwrap().examples {
+                let words = args(example.strip_prefix("summonr ").unwrap());
+                let operation = grammar::parse(&words).unwrap_or_else(|e| panic!("{example}: {e}"));
+                assert_eq!(operation.verb, verb);
+                for style in [Style::Keyword, Style::Flag] {
+                    let rendered = grammar::render(&operation, style);
+                    assert_eq!(grammar::parse(&rendered).unwrap(), operation, "{example}");
+                }
+            }
+        }
     }
 
     #[test]

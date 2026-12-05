@@ -7,7 +7,7 @@ use crate::envelope::{self, Refusal};
 /// owner's, at the terminal.
 const SIGNED_METHODS: &[&str] = &[
     "rituals", "contract", "rehearse", "invoke", "get", "wait", "events", "cancel", "petitions",
-    "fence_list", "compile", "drill_inline",
+    "fence_list", "compile", "drill_inline", "propose_ritual",
     "pact_list", "pact_show", "pact_call", "pact_call_status",
 ];
 
@@ -77,7 +77,14 @@ impl Core {
         let outcome = match envelope::open_request(frame, &lookup, &audience, now, &mut seen) {
             Ok(opened) => {
                 if let Some((name, role, _)) = operator.into_inner().filter(|(_, _, k)| k.id() == opened.key) {
-                    let result = self.dispatch_operator(&name, role, &opened.method, opened.params);
+                    let result = if matches!(
+                        opened.method.as_str(),
+                        "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
+                    ) {
+                        Err(RpcErr::new("not_authorized", 4, format!("`{}` belongs to the owner of this core", opened.method)))
+                    } else {
+                        self.dispatch_operator(&name, role, &opened.method, opened.params)
+                    };
                     return envelope::seal_reply(&self.key, &opened.nonce, &result);
                 }
                 let party = party.into_inner().filter(|(_, k)| k.id() == opened.key);
@@ -215,6 +222,7 @@ impl Core {
                 self.dispatch(method, params)
             }
             "compile" => self.compile_as(params, Some(allowed)),
+            "propose_ritual" => self.propose_ritual_as(params, Some((caller, allowed))),
             "fence_list" => {
                 let all = self.dispatch("fence_list", params)?;
                 Ok(self.filter_owned_by_summon(caller, all))

@@ -255,6 +255,8 @@ impl Core {
             let (status, result) = if !permit {
                 (PetitionState::Denied, json!(null))
             } else if pet.operation == "authority.grant" {
+                // The petition names the ritual that receives the standing grant.
+                // No held tool call is performed by this branch.
                 let reagent = pet.arguments["reagent"].as_str().unwrap_or("");
                 let action = pet.arguments["action"].as_str().unwrap_or("");
                 let on = pet.arguments.get("on").cloned().unwrap_or_else(|| json!({}));
@@ -286,6 +288,8 @@ impl Core {
                         json!({"error": "petition has no authority snapshot; reconcile or deny it"}),
                     ),
                     (Ok(current), Some(snapshot)) => {
+                        // Permission for one held call survives only where its original
+                        // authority and the ritual’s current grants still overlap.
                         let grants = ritual::intersect_grants(&current, snapshot);
                         let selected = pet.selection;
                         let selected = Mutex::new(selected);
