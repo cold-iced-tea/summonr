@@ -495,3 +495,29 @@ fn brief_wait_and_get_drop_the_bulk_but_keep_the_result() {
         assert!(brief.get("children").is_some(), "child run ids are listed");
     }
 }
+
+#[test]
+fn chain_verification_can_finish_while_the_writer_connection_is_locked() {
+    let (h, _) = four_runs();
+    let c = h.core.clone();
+    let hold = h.core.db.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || tx.send(c.dispatch("chain_verify", json!({}))).unwrap());
+    let verified = rx.recv_timeout(Duration::from_secs(2));
+    drop(hold);
+    worker.join().unwrap();
+    assert_eq!(verified.expect("verification used the writer mutex").unwrap()["ok"], true);
+}
+
+#[test]
+fn a_retained_mark_identifies_tail_loss_that_local_verification_cannot() {
+    let (h, _) = four_runs();
+    let rows = epitaphs(&h.core);
+    let (seq, _, _, _, _, hash) = rows.last().unwrap();
+    let mark = crate::epitaph::mark(*seq, hash);
+    exec(&h, &format!("DELETE FROM epitaphs WHERE seq={seq}"));
+    let local = h.call("chain_verify", json!({})).unwrap();
+    assert_eq!(local["ok"], true, "{local}");
+    let anchored = h.call("chain_verify", json!({"mark":mark})).unwrap();
+    assert_eq!(anchored["ok"], false, "{anchored}");
+}

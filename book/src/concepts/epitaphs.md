@@ -46,7 +46,7 @@ A **chain mark** is a one-line snapshot of your chain at a moment. Anywhere you 
 - every link to the one before;
 - every fingerprint against the elegy still on disk.
 
-It names the first epitaph with a problem and exits **15**. If you've deleted an old elegy, its epitaph still verifies as signed and chained, but its contents can no longer be re-checked; that run is listed as *not checkable*, never as tampered.
+It names the first epitaph with a problem and exits **15**. Verification reads a consistent snapshot while new runs continue. A missing run row is listed as `not_checkable` even if its signed epitaph remains valid. The database has no tombstone that distinguishes intentional pruning from deletion. Local verification can also pass after a consistent database rollback or removal of a valid chain tail. A mark, witness receipt, or timestamp retained outside that database can establish a later head.
 
 ## Showing someone a run without showing everything
 

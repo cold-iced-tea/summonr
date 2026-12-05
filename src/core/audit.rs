@@ -248,22 +248,17 @@ impl Core {
     /// Verify both `epitaphs` and `audit_log` integrity on startup; if either chain
     /// was tampered with while the core was offline, fail closed via `storage_error`.
     pub(super) fn verify_integrity_on_startup(&self) {
-        if let Ok(av) = self.audit_verify() {
-            if av["ok"] != true {
-                self.note_storage_error(format!(
-                    "startup audit_log verification failed: {}",
-                    av["problem"]
-                ));
-                return;
-            }
-        }
-        if let Ok(cv) = self.chain_verify(json!({})) {
-            if cv["ok"] != true {
-                self.note_storage_error(format!(
-                    "startup epitaph chain verification failed: {}",
-                    cv["problem"]
-                ));
-            }
+        let checked = |chain, result: Result<Value, RpcErr>| {
+            let problem = match result {
+                Ok(report) if report["ok"] == true => return true,
+                Ok(report) => report["problem"].to_string(),
+                Err(error) => error.message,
+            };
+            self.note_storage_error(format!("startup {chain} verification failed: {problem}"));
+            false
+        };
+        if checked("audit_log", self.audit_verify()) {
+            checked("epitaph chain", self.chain_verify(json!({})));
         }
     }
 
@@ -993,6 +988,16 @@ mod tests {
         drop(db);
 
         drop(core);
+    }
+
+    #[test]
+    fn startup_verification_fails_closed_when_a_query_errors() {
+        let (_temp, paths) = test_paths("failed-query");
+        let core = Core::open(paths).unwrap();
+        core.db.lock().unwrap().execute_batch("CREATE TEMP TABLE audit_log (broken)").unwrap();
+        core.verify_integrity_on_startup();
+        let error = core.storage_health().unwrap_err();
+        assert!(error.message.contains("startup audit_log verification"), "{error:?}");
     }
 
     #[test]

@@ -285,7 +285,7 @@ fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
         None,
         true,
         None,
-    );
+    ).unwrap();
     assert!(c
         .petition_decide(json!({"ids":[id,id],"permit":true}))
         .is_err());
@@ -334,7 +334,7 @@ fn concurrent_decisions_claim_once() {
         None,
         true,
         None,
-    );
+    ).unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(3));
     let handles: Vec<_> = (0..2)
         .map(|_| {
@@ -762,7 +762,8 @@ fn principals_from_an_earlier_build_become_familiars() {
     {
         let db = rusqlite::Connection::open(p.db()).unwrap();
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS principals (name TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, revoked INTEGER, allowed TEXT NOT NULL DEFAULT '[]');
+            "PRAGMA user_version=0;
+             CREATE TABLE IF NOT EXISTS principals (name TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, revoked INTEGER, allowed TEXT NOT NULL DEFAULT '[]');
              INSERT INTO principals VALUES ('old', 'remote', 'ed25519:x', 'kid', 1, NULL, '[]');
              ALTER TABLE summons ADD COLUMN principal TEXT;
              INSERT INTO summons (id, ritual, version, hash, status, started, principal) VALUES ('s-old', 'r', 1, 'h', 'ended', 1, 'principal:old');",
@@ -787,7 +788,8 @@ fn patrons_from_an_earlier_build_become_familiars() {
     {
         let db = rusqlite::Connection::open(p.db()).unwrap();
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS patrons (name TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, revoked INTEGER, allowed TEXT NOT NULL DEFAULT '[]');
+            "PRAGMA user_version=0;
+             CREATE TABLE IF NOT EXISTS patrons (name TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, revoked INTEGER, allowed TEXT NOT NULL DEFAULT '[]');
              INSERT INTO patrons VALUES ('mid', 'local', 'ed25519:y', 'kid2', 2, NULL, '[\"r\"]');
              ALTER TABLE summons ADD COLUMN patron TEXT;
              INSERT INTO summons (id, ritual, version, hash, status, started, patron) VALUES ('s-mid', 'r', 1, 'h', 'ended', 1, 'patron:mid');",
@@ -1302,7 +1304,7 @@ fn operator_fence_reconciliation_and_petition_ttl_expiry() {
         None,
         true,
         None,
-    );
+    ).unwrap();
     {
         let db = c.db.lock().unwrap();
         db.execute("UPDATE petitions SET expires = 1 WHERE id=?1", rusqlite::params![pid]).unwrap();
@@ -2293,4 +2295,66 @@ fn ping_names_the_home_config_and_backend_the_core_loaded() {
     assert_eq!(ping["ollama_url"], json!(c.cfg.ollama_url()), "{ping}");
     assert!(ping["ollama_url"].as_str().unwrap().starts_with("http"), "{ping}");
     drop(c);
+}
+
+#[test]
+fn malformed_petition_ttl_is_refused() {
+    let (_temp, paths) = paths();
+    std::fs::create_dir_all(&paths.config).unwrap();
+    for ttl in ["tomorrow", "18446744073709551615ms"] {
+        std::fs::write(paths.config.join("config.yaml"), format!("petition_ttl: {ttl}\n")).unwrap();
+        let error = Core::open(paths.clone()).err().expect("bad TTL must stop startup");
+        assert!(error.contains("petition_ttl"), "{error}");
+    }
+}
+
+#[test]
+fn version_zero_upgrade_is_atomic_and_runs_only_once() {
+    let (_temp, paths) = paths();
+    drop(Core::open(paths.clone()).unwrap());
+    let db = Connection::open(paths.db()).unwrap();
+    db.pragma_update(None, "user_version", 0).unwrap();
+    db.execute_batch(
+        "CREATE TABLE principals (name, kind, key, key_id, created, revoked, allowed);
+         INSERT INTO principals VALUES ('old','remote','key','kid',0,NULL,'[]');
+         CREATE TABLE patrons (unexpected);"
+    ).unwrap();
+    assert!(Core::open(paths.clone()).is_err());
+    assert_eq!(db.query_row("SELECT name FROM principals", [], |r| r.get::<_, String>(0)).unwrap(), "old");
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM familiars", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    db.execute("DROP TABLE patrons", []).unwrap();
+    let c = Core::open(paths.clone()).unwrap();
+    let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
+    assert!(version > 0);
+    drop(c);
+    db.execute("CREATE TABLE patrons (unexpected)", []).unwrap();
+    let reopened = Core::open(paths.clone()).unwrap();
+    assert_eq!(reopened.dispatch("familiar_list", json!({})).unwrap()[0]["name"], "old");
+    drop(reopened);
+    db.pragma_update(None, "user_version", i32::MAX).unwrap();
+    assert!(Core::open(paths).is_err());
+}
+
+#[test]
+fn a_panic_with_the_database_lock_exits_and_reopens_cleanly() {
+    const CHILD_HOME: &str = "SUMMONR_TEST_DB_PANIC_HOME";
+    if let Some(root) = std::env::var_os(CHILD_HOME) {
+        let root = PathBuf::from(root);
+        let paths = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
+        let core = Core::open(paths).unwrap();
+        let mut db = core.db.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO rituals VALUES ('partial',1,'hash','{}',0)", []).unwrap();
+        panic!("test panic inside a database transaction");
+    }
+    let (temp, paths) = paths();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "core::robustness_tests::a_panic_with_the_database_lock_exits_and_reopens_cleanly"])
+        .env(CHILD_HOME, temp.to_path_buf())
+        .output().unwrap();
+    assert_eq!(status.status.code(), Some(70), "{status:?}");
+    let core = Core::open(paths).unwrap();
+    assert!(core.load_ritual("partial", None).unwrap().is_none());
+    assert_eq!(core.dispatch("chain_verify", json!({})).unwrap()["ok"], true);
+    assert!(core.dispatch("identity", json!({})).is_ok());
 }
