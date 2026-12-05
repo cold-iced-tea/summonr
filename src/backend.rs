@@ -1039,6 +1039,24 @@ fn fetch_v1_models(base_url: &str, api_key: Option<&str>, anthropic: bool) -> Op
     http_with_headers("GET", &url, None, &headers, Some(Duration::from_secs(5))).ok()
 }
 
+/// Discover the model IDs advertised by an inference provider before a demo run.
+pub(crate) fn served_models(cfg: &crate::util::Config, provider: &str) -> Result<Vec<String>, String> {
+    let (kind, key) = resolve_protocol(provider)?;
+    let url = cfg.backend_url_for(&format!("{provider}/models"));
+    let models = match kind {
+        "ollama" => http_with_timeout("GET", &format!("{url}/api/tags"), None, Some(Duration::from_secs(5)))?,
+        "openai" | "anthropic" => fetch_v1_models(&url, key.as_deref(), kind == "anthropic")
+            .ok_or_else(|| format!("cannot list models from provider {provider}"))?,
+        _ => return Err("the demo requires an Ollama, OpenAI-compatible, or Anthropic model".into()),
+    };
+    let (list, name) = if kind == "ollama" { ("models", "name") } else { ("data", "id") };
+    Ok(models[list].as_array().into_iter().flatten()
+        .filter_map(|entry| entry[name].as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Fingerprints for several models, asking an Ollama or `/v1/models` server
 /// once per endpoint rather than once per model.
 #[cfg_attr(not(test), allow(dead_code))]

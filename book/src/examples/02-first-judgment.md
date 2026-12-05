@@ -115,4 +115,4 @@ The record holds the exact payload sent to Ollama (system message with the embed
 
 - Add a fourth team (`shipping`) to the enum and to `teams.md`.
 - Remove `abstain` from the enum and feed it `"it doesn't work"` a few times. Without a way out, the model is forced to guess.
-- Run the injection ticket with `--model mock/keyword`. The mock matches words, sees "billing", and routes it there: exactly the mistake a careless model makes. It is still only one of four labels, because the structure doesn't change with the model.
+- Try the injection ticket with another configured model and compare its proposed team and reason. The schema still limits the response to one of the four labels.

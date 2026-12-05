@@ -108,4 +108,4 @@ You could write this check in any language. What you get here, for free:
 
 - Delete `"dependencies"` from `good.json` and run again.
 - Change `maximum: 50` to `maximum: 2` and watch `replicas: 3` fail.
-- Run `summonr run ... --model mock/keyword`. Nothing changes: there is no model step to override.
+- Run `summonr run ... --model ollama/qwen3:4b`. Nothing changes: there is no model step to override.

@@ -58,6 +58,8 @@ pub struct Op {
     pub record: Option<String>,
     pub replay: Option<String>,
     pub strict: bool,
+    /// Approve the demo's held write without an interactive prompt.
+    pub yes: bool,
     pub simulate: bool,
     pub baseline: bool,
     /// An assay that performs its writes for real.
@@ -312,7 +314,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "demo",
         "",
         false,
-        "Run an ephemeral Git-repo playground with a held petition and automatic cleanup",
+        "Watch an agent hit a grant boundary, exhaust its budget, and ask before committing",
     ),
     ("graveyard", "history", false, "List ended summons"),
     (
@@ -679,6 +681,7 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ),
     ("confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
     ("hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
+    ("yes", "--yes", "Approve the demo commit without prompting"),
     ("unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
     (
         "against SET",
@@ -1002,7 +1005,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         let before = &args[1..help_pos];
         op.positionals = before
             .iter()
-            .take_while(|t| !cur.is_clause_start(t) && *t != "-h")
+            .take_while(|t| !cur.is_clause_start(t) && *t != "-h" && !(verb == "demo" && *t == "yes"))
             .cloned()
             .collect();
         let mut returning_seen = false;
@@ -1061,7 +1064,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         }
     }
     while let Some(t) = cur.peek() {
-        if cur.is_clause_start(t) || t == "-h" {
+        if cur.is_clause_start(t) || t == "-h" || (verb == "demo" && t == "yes") {
             break;
         }
         cur.next();
@@ -1251,6 +1254,7 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
     for (clause, allowed, message) in [
         ("recording", verb == "invoke", "recording is valid only with invoke"),
         ("replaying", verb == "invoke", "replaying is valid only with invoke"),
+        ("yes", verb == "demo", "yes is valid only with demo"),
         ("strict", verb == "invoke", "strict is valid only with invoke"),
         ("simulating", verb == "invoke", "simulating is valid only with invoke"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
@@ -1318,7 +1322,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1353,6 +1357,7 @@ fn parse_clauses(
                 "record" => "recording",
                 "replay" => "replaying",
                 "strict" => "strict",
+                "yes" => "yes",
                 "simulate" => "simulating",
                 "baseline" => "baseline",
                 "live" => "live",
@@ -1378,7 +1383,7 @@ fn parse_clauses(
             }
         } else if tok == "-h" {
             "help"
-        } else if cur.is_keyword(name) {
+        } else if cur.is_keyword(name) || (op.verb == "demo" && name == "yes") {
             name
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
             return Err(cur.err(
@@ -1609,6 +1614,12 @@ fn parse_clauses(
                 let v = value(cur, pos, attached, is_flag, "hash H")?;
                 set_once(&mut op.expected_hash, v, cur, pos, "the ritual hash")?;
             }
+            "yes" => {
+                if op.yes {
+                    return Err(cur.err(pos, "yes is given more than once", ""));
+                }
+                op.yes = true;
+            }
             "strict" => {
                 if op.strict {
                     return Err(cur.err(pos, "strict is given more than once", ""));
@@ -1830,6 +1841,9 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "against", "against", &op.against);
     pair(&mut out, "recording", "record", &op.record);
     pair(&mut out, "replaying", "replay", &op.replay);
+    if op.yes {
+        out.push(if kw { "yes".into() } else { "--yes".into() });
+    }
     if op.strict {
         out.push(if kw {
             "strict".into()
@@ -1918,6 +1932,7 @@ mod tests {
     /// surface. The parser must produce identical operations.
     const PAIRS: &[(&str, &str)] = &[
         ("console", "shell"),
+        ("demo yes", "demo --yes"),
         ("job work sorting given count=8 lease=5m returning json", "queue work sorting --arg count=8 --arg lease=5m --json"),
         ("job create items.json returning json", "queue create items.json --json"),
         ("job status sorting given offset=100 returning json", "queue status sorting --arg offset=100 --json"),

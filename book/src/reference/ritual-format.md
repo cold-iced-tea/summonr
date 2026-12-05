@@ -28,7 +28,7 @@ return: {NAME: VALUE, ...}
 | `output_schema` | Optional schema checked against the final return value. |
 | `ritual` | Letters, digits, `-` and `_` only. |
 | `description` | Shown by `grimoire` and to agents. |
-| `model` | Default model for model steps. `ollama/<name>` or `mock/keyword`. |
+| `model` | Default model for model steps. For example, `ollama/qwen3:4b`. |
 | `settings` | Default model settings. See [Settings](#settings). |
 | `essence` | All fields optional; an omitted field is unlimited. See [Essence](../concepts/essence.md). |
 | `drift.on_mismatch` | What an invocation does when the backend fingerprint differs from the baseline. Default `warn`. |

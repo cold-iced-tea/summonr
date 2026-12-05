@@ -22,7 +22,7 @@ inputs:
     enum: [support, billing, other]
   message:
     type: string
-model: mock/keyword
+model: ollama/qwen3:4b
 settings: {temperature: 0}
 essence:
   requests: 1

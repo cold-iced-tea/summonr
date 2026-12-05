@@ -564,7 +564,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             )
         }
         "key" => return key_command(&op),
-        "demo" => return demo_command(&op),
+        "demo" => return demo_command(&op, paths),
         "epitaph" if op.positionals.first().map(String::as_str) == Some("verify") => {
             return epitaph_verify_command(&op);
         }

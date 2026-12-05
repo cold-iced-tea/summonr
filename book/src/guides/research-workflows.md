@@ -44,8 +44,8 @@ When you want to compare multiple models, temperatures, or prompt variants at on
 ```yaml
 ritual: route-form
 models:
-  - mock/keyword
   - ollama/qwen3:4b
+  - ollama/qwen3:8b
 settings:
   - {temperature: "0"}
   - {temperature: "0.2"}

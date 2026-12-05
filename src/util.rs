@@ -360,6 +360,8 @@ pub fn try_lock_file(path: &std::path::Path, create: bool) -> std::io::Result<Op
 pub struct Config {
     /// `keyword` or `flag`: the spelling used in help and suggestions.
     pub style: Option<String>,
+    /// Preferred inference model for the interactive demo.
+    pub default_model: Option<String>,
     pub ollama_url: Option<String>,
     pub openai_url: Option<String>,
     pub anthropic_url: Option<String>,
@@ -625,7 +627,7 @@ pub struct AttunementLevel {
     pub seed: Option<SeedMode>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attunement {
     #[serde(flatten)]
@@ -635,7 +637,7 @@ pub struct Attunement {
 }
 
 /// A named model backend provider configured by the owner.
-#[derive(Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     /// Protocol family: `openai` (default), `anthropic`, `ollama`, or
@@ -649,7 +651,7 @@ pub struct ProviderConfig {
     /// Summonr never stores raw API keys in config.yaml.
     pub api_key_env: Option<String>,
     /// Maximum generated tokens per request for an HTTP provider.
-    #[serde(default, deserialize_with = "deserialize_provider_output_cap")]
+    #[serde(default, deserialize_with = "deserialize_provider_output_cap", skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<std::num::NonZeroU64>,
     /// Declared capabilities for an OpenAI-compatible or Ollama provider.
     pub attunement: Option<Attunement>,

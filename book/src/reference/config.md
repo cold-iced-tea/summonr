@@ -38,6 +38,7 @@ style: keyword
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `default_model` | unset | Model for `summonr demo` when no `--model` is supplied. |
 | `ollama_url` | see below | Ollama server. `http://` is added if no scheme is given. |
 | `openai_url` | `https://api.openai.com` | OpenAI-compatible endpoint for `openai/<model>` (or `SUMMONR_OPENAI_URL`) |
 | `anthropic_url` | `https://api.anthropic.com` | Anthropic Messages endpoint for `anthropic/<model>` (or `SUMMONR_ANTHROPIC_URL`) |

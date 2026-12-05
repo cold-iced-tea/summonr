@@ -810,6 +810,7 @@ pub fn target_digest_with_config(
         }
         "cmd.write" => crate::cmd_reagent::target_digest(cfg, args, deadline),
         "git.push" | "git.merge_ff" => crate::git_reagent::target_digest(cfg, args, deadline).map(Some),
+        "git.commit" => crate::git_reagent::commit_digest(cfg, args, deadline).map(Some),
         "gh.pr_merge" => crate::gh_reagent::target_digest(cfg, args, deadline).map(Some),
         "file.write_text" | "file.append_jsonl" | "file.delete" => {
             crate::file_reagent::target_digest(args)
@@ -825,7 +826,7 @@ pub fn target_digest_with_config(
 /// name supplied via a template is unknown until the step runs.
 pub(crate) fn can_bind(cfg: Option<&crate::util::Config>, operation: &str, args: &Value) -> bool {
     match operation {
-        "git.push" | "git.merge_ff" | "gh.pr_merge" | "mail.move"
+        "git.push" | "git.merge_ff" | "git.commit" | "gh.pr_merge" | "mail.move"
         | "file.write_text" | "file.append_jsonl" | "file.delete"
         | "http.post" | "http.put" | "http.patch" | "http.delete" => true,
         "cmd.write" => args["command"].as_str()

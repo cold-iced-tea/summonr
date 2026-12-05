@@ -45,7 +45,7 @@ Step modifiers are specific to their kind. `hold` and `verify` belong to operati
 ```yaml
 language_version: 1
 ritual: classify
-model: mock/keyword
+model: ollama/qwen3:4b
 inputs:
   text: {type: string}
 essence: {requests: 1, tokens: 2000, time: 10s}
@@ -69,4 +69,4 @@ return:
   intent: "${steps.answer.output.intent}"
 ```
 
-This example tests mechanics. A mock classification is not quality evidence.
+Compile this definition to check the return contract before calling the model.

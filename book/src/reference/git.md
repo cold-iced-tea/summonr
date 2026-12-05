@@ -24,11 +24,13 @@ All three act only on repositories listed under `repos:` in `config.yaml`, by na
 | `delete_branch` | write | `repo`, `branch` | merged branches only; never the trunk or a checked-out branch |
 | `remove_worktree` | write | `repo`, `path` | clean, listed, non-main worktrees only |
 | `worktree_add` | write | `repo`, `branch` | new branch at an up-to-date trunk, in `<main>-<branch>` beside the main checkout |
-| `commit` | write | `repo`, `branch`, `message` | that branch's own worktree only; refuses secrets, files over 5 MiB, empty commits |
+| `commit` | write | `repo`, `branch`, `message` | that branch's own worktree only; held commits use staged changes; refuses secrets, files over 5 MiB, empty commits |
 
 Held pushes and fast-forward merges record the source branch's commit SHA. On approval, they check the branch head and use the reviewed commit SHA for the Git operation.
 
 `git.push` disables automatic tag and submodule pushes. A `merge_ff` ends at the reviewed source SHA. If the trunk was rewound to an earlier ancestor while approval was pending, the fast-forward can include additional ancestor commits.
+
+Stage the files you want reviewed before filing a held `git.commit`. The petition records HEAD and the staged tree. A changed HEAD or staged tree makes approval stale (exit 5). A successful approval commits the exact reviewed tree and leaves unstaged edits in the worktree. Repositories with executable commit hooks must use their normal Git commit workflow. A live `git.commit` stages the worktree.
 
 ## `gh`
 

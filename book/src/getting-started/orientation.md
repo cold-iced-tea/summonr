@@ -27,7 +27,7 @@ For exploratory work, use a live summon to shape context, instructions, and capa
 
 ## Start without real effects
 
-The first tutorial uses the repository's demo setup and a fixture mailbox. Mock inference exercises execution mechanics without requiring Ollama. Its keyword answers are not evidence about a real model's judgment or resistance to misleading text.
+The first tutorial shows a real model responding to a prompt injection in a temporary Git repository. It then walks through mailbox triage on fixture messages. Start with `ollama pull qwen3:4b` or configure your own model provider.
 
 The separate example sequence uses a temporary home. Keep experiments isolated from your actual grimoire and resources until you understand the permissions you are granting. Setup scripts can rebuild fixture state; follow each tutorial's setup instructions rather than combining them casually.
 
