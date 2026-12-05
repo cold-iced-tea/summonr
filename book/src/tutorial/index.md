@@ -30,17 +30,17 @@ Every pasted model output in Chapters 2–8 comes from a real run against Gemma 
 ## Chapters
 
 1. [A ritual with no model](01-first-ritual.md) — inputs, steps, pure `data` operations, `compile`, `rehearse`, `run`
-2. [Asking a model](02-asking-a-model.md) — model steps, JSON schemas, and `abstain_if`
-3. [Mana](03-mana.md) — hard per-run limits, compile-time `requests: 0`, and `exhausted` runs with partial results
-4. [Grants](04-grants.md) — reagents, scopes, `allow`, deny-by-default refusal, and `--confirm` after an edit
-5. [Petitions](05-petitions.md) — `hold: true`, `petition`, `permit`, `deny`, and stale targets
-6. [Receipts and records](06-receipts.md) — epitaphs, `verify`, export, elegies, and ledgers
-7. [Testing](07-testing.md) — drills, record and replay (`--strict` / `drifted`), and assays with baselines
-8. [Composition](08-composition.md) — child rituals, `each`, `if`, `retry`, `fallback`, and shared mana
-9. [Familiars](09-familiars.md) — Ed25519 identity, MCP tools, proposals, and the same-user shell boundary
+2. [Grants: refused before you allow](02-grants.md) — reagents, scopes, deny-by-default refusal (exit `4`), `allow`, and `--confirm` after an edit
+3. [Have your agent write one](03-your-agent-writes-one.md) — Ed25519 familiar identity, MCP tools, `propose_ritual`, and owner-only acceptance
+4. [Asking a model](04-asking-a-model.md) — model steps, JSON schemas, and `abstain_if`
+5. [Mana](05-mana.md) — hard per-run limits, compile-time `requests: 0`, and `exhausted` runs with partial results
+6. [Petitions](06-petitions.md) — `hold: true`, `petition`, `permit`, `deny`, and stale targets
+7. [Receipts and records](07-receipts.md) — epitaphs, `verify`, export, elegies, and ledgers
+8. [Testing](08-testing.md) — drills, record and replay (`--strict` / `drifted`), and assays with baselines
+9. [Composition](09-composition.md) — child rituals, `each`, `if`, `retry`, `fallback`, and shared mana
 10. [Your vizier](10-your-vizier.md) — naming your familiar, charter, morning-brief + pending-brief capstone, and what comes next
 
-After Chapter 10, continue to [After the tutorial: trust escalation](../after-the-tutorial.md).
+After Chapter 10, continue to [After the tutorial: trust escalation](../after-the-tutorial.md), or practice fixing broken rituals in [Koans](../koans/index.md).
 
 ---
 

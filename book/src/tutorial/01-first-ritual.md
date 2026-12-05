@@ -87,7 +87,7 @@ No authority decision is needed yet: `data.*` is pure and blind to files, networ
 
 Verify that the rehearsal lists only `pure` effects with `requests: 0`, and that the run exits `0` (`returned`) with `count: 3`, `0 requests`, and `0 tokens`.
 
-Next, add one bounded model judgment in [Chapter 2: Asking a model](02-asking-a-model.md).
+Next, run a ritual that reads files **before** granting it permission—and watch Summonr refuse it—in [Chapter 2: Grants](02-grants.md).
 
 ---
 

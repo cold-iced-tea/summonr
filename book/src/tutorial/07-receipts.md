@@ -1,4 +1,4 @@
-# 6. Receipts and records
+# 7. Receipts and records
 
 Every **summon** (run) that starts leaves two kinds of records in the local **core** (daemon), regardless of outcome (`returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, or `drifted`), and every petition decision appends its own sealed entry:
 
@@ -11,13 +11,13 @@ See [Outcomes and exit codes](../language/outcomes.md) for receipt verification 
 
 > Read [For agents](../start/for-agents.md) and [Outcomes and exit codes](../language/outcomes.md).
 >
-> 1. Using the run ID `s-…` from Chapter 5, run `summonr record <RUN> --json`, `summonr receipt <RUN> --json`, and `summonr verify --json` (expect exit `0`).
+> 1. Using the run ID `s-…` from Chapter 6, run `summonr record <RUN> --json`, `summonr receipt <RUN> --json`, and `summonr verify --json` (expect exit `0`).
 > 2. Export a verifiable slice (`summonr receipt export 1 2 chain-export.json`), verify it (`summonr verify chain-export.json --json`), and print the current chain mark (`summonr chain mark`).
 > 3. Report the token usage from the ledger, the verification result, and the chain mark string back to me.
 
 ## What the commands and outputs look like
 
-*(Outputs below from the Gemma 4 26B run in Chapter 5)*:
+*(Outputs below from the Gemma 4 26B run in Chapter 6)*:
 
 ```console
 $ summonr record s-392740916bff382236af4dec8af3899f
@@ -72,7 +72,7 @@ Run `summonr verify` yourself if you want independent confirmation of the chain,
 
 Verify that `summonr receipt <RUN>` shows `✓ verifies`, `summonr verify` passes with exit `0`, and `chain-export.json` verifies independently.
 
-Next, test your ritual offline with drills, cassettes, and drift assays in [Chapter 7: Testing](07-testing.md).
+Next, test your ritual offline with drills, cassettes, and drift assays in [Chapter 8: Testing](08-testing.md).
 
 ---
 

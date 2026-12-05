@@ -1,0 +1,16 @@
+language_version: 1
+ritual: koan-04
+description: Read a file only after the owner grants file.read_text on /tmp/koan-04.
+inputs:
+  name: {type: string}
+reagents:
+  file: {select: [read_text]}
+requires:
+  - {reagent: file, action: read_text, on: {root: /tmp/koan-04}}
+mana: {requests: 0, tool_calls: 4, time: 10s}
+steps:
+  - id: body
+    operation: file.read_text
+    arguments: {root: /tmp/koan-04, path: "${inputs.name}"}
+return:
+  text: "${steps.body.output.text}"

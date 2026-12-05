@@ -1,4 +1,4 @@
-# 5. Petitions
+# 6. Petitions
 
 Reading notes is safe once granted; writing files is where mistakes stick. Mark a write step `hold: true` and Summonr pauses that write as a **petition** (an approval request waiting for the owner's hand), recording the full JSON arguments and the target file's digest. If the target changes before you approve, permitting is refused as **stale** (exit `5`).
 
@@ -9,7 +9,7 @@ Reading notes is safe once granted; writing files is where mistakes stick. Mark 
 > Read [For agents](../start/for-agents.md) and [The `file` reagent](../reagents/file.md).
 >
 > 1. Create `/tmp/briefs` and update `morning-brief.yaml` to classify one `note` and write `/tmp/briefs/brief.md` via `file.write_text` with `hold: true`, returning `{priority, petition}`.
-> 2. Run `summonr inscribe morning-brief.yaml --replace --json`. If continuing in the same `SUMMONR_HOME` from Chapter 4, note that Chapter 4's read grants will show as suspended—**stop and hand me the commands to revoke the old `/tmp/notes` grants and grant `file.write_text` on `root=/tmp/briefs`. Do not run `disallow` or `allow` yourself.**
+> 2. Run `summonr inscribe morning-brief.yaml --replace --json`. If continuing in the same `SUMMONR_HOME` from Chapter 2, note that Chapter 2's read grants will show as suspended—**stop and hand me the commands to revoke the old `/tmp/notes` grants and grant `file.write_text` on `root=/tmp/briefs`. Do not run `disallow` or `allow` yourself.**
 > 3. After I grant it, run `summonr run morning-brief --arg note="Production database root partition is at 96% and backups just failed." --wait --json` (expect exit `0`, `brief.md` not yet written).
 > 4. **Stop and hand me the `petition` ID (`p-…`) and `run` ID (`s-…`). Do not run `summonr petition permit` or `deny` yourself.**
 
@@ -73,7 +73,7 @@ $ summonr run morning-brief --arg note="Production database root partition is at
 
 **Granting writes and permitting petitions are strictly owner decisions.** Even if your agent has a same-user shell and *could* run `summonr allow` or `summonr petition permit` (see [issue #35](https://github.com/cold-iced-tea/summonr/issues/35)), run these yourself:
 
-1. **Clear Chapter 4's suspended grants (if continuing in the same `SUMMONR_HOME`) and grant `file.write_text` on `/tmp/briefs`** before your agent runs the ritual (Summonr refuses new `allow` calls with exit `5` while older grants on `morning-brief` are suspended):
+1. **Clear Chapter 2's suspended grants (if continuing in the same `SUMMONR_HOME`) and grant `file.write_text` on `/tmp/briefs`** before your agent runs the ritual (Summonr refuses new `allow` calls with exit `5` while older grants on `morning-brief` are suspended):
    ```bash
    summonr disallow morning-brief --from file --all --on root=/tmp/notes
    summonr allow morning-brief --from file --select write_text --on root=/tmp/briefs
@@ -110,7 +110,7 @@ $ summonr run morning-brief --arg note="Production database root partition is at
 
 ## Checkpoint
 
-Verify that `/tmp/briefs/brief.md` did not exist until *you* ran `summonr petition permit`, and save the run ID (`s-…`) for [Chapter 6: Receipts and records](06-receipts.md).
+Verify that `/tmp/briefs/brief.md` did not exist until *you* ran `summonr petition permit`, and save the run ID (`s-…`) for [Chapter 7: Receipts and records](07-receipts.md).
 
 ---
 

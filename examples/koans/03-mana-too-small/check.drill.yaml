@@ -1,0 +1,13 @@
+drill: koan-03-check
+ritual: koan-03
+cases:
+  - id: three-notes-complete
+    inputs: {raw_notes: "DB disk at 96%\nReview PR #42\nBackup failed"}
+    model:
+      classify:
+        - {priority: urgent}
+        - {priority: normal}
+        - {priority: urgent}
+    expect:
+      outcome: returned
+      model_calls: 3

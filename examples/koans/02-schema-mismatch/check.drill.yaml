@@ -1,0 +1,11 @@
+drill: koan-02-check
+ritual: koan-02
+cases:
+  - id: string-reason-validates
+    inputs: {note: "Production database disk is at 96%."}
+    model:
+      classify: [{priority: urgent, reason: "disk nearly full"}]
+    expect:
+      outcome: returned
+      result: {priority: urgent}
+      model_calls: 1

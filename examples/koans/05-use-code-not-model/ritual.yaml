@@ -1,0 +1,20 @@
+language_version: 1
+ritual: koan-05
+description: Replace the model step with pure data operations so zero-request mana compiles.
+inputs:
+  raw_notes: {type: string}
+model: ollama/qwen3:4b
+mana: {requests: 0, tool_calls: 10, time: 10s}
+steps:
+  - id: total
+    model:
+      instructions: Count how many non-empty lines are in the input.
+      prompt: "${inputs.raw_notes}"
+      schema:
+        type: object
+        additionalProperties: false
+        required: [count]
+        properties:
+          count: {type: integer}
+return:
+  count: "${steps.total.output.count}"

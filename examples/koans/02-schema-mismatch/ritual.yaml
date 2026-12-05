@@ -1,0 +1,25 @@
+language_version: 1
+ritual: koan-02
+description: Fix the schema type mismatch so the model reply validates.
+inputs:
+  note: {type: string}
+model: ollama/qwen3:4b
+settings: {temperature: 0}
+mana: {requests: 1, tokens: 2000, time: 60s}
+steps:
+  - id: classify
+    model:
+      instructions: >-
+        Classify the note as urgent or normal and explain why in one short sentence.
+        Return JSON with priority and reason.
+      prompt: "${inputs.note}"
+      schema:
+        type: object
+        additionalProperties: false
+        required: [priority, reason]
+        properties:
+          priority: {type: string, enum: [urgent, normal]}
+          reason: {type: integer}
+return:
+  priority: "${steps.classify.output.priority}"
+  reason: "${steps.classify.output.reason}"

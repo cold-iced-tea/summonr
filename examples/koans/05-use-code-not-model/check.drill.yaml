@@ -1,0 +1,9 @@
+drill: koan-05-check
+ritual: koan-05
+cases:
+  - id: pure-line-count
+    inputs: {raw_notes: "one\n\ntwo\nthree"}
+    expect:
+      outcome: returned
+      result: {count: 3}
+      model_calls: 0

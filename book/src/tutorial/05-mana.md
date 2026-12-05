@@ -1,4 +1,4 @@
-# 3. Mana
+# 5. Mana
 
 **Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. Summonr checks `requests: 0` at compile time and counts every model call *before* admitting it. When any ceiling is reached, the run stops with outcome `exhausted` (exit `10`) and preserves finished work in `result.partial`.
 
@@ -157,7 +157,7 @@ No tool grants are issued yet, but **you** set the budget you are willing to spe
 
 Verify that the 3-note run exits with code `10` (`ELEGY SPENT (exhausted)`), stopped before making a 3rd model call, and preserved the first 2 classifications in `partial.triaged.items` (`processed: 2, remaining: 1`).
 
-Next, let `morning-brief` read real files from a folder under explicit permissions in [Chapter 4: Grants](04-grants.md).
+Next, hold a file write for your sign-off in [Chapter 6: Petitions](06-petitions.md).
 
 ---
 

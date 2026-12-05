@@ -1,4 +1,4 @@
-# 2. Asking a model
+# 4. Asking a model
 
 Parsing lines belongs in code. Deciding whether a note is urgent belongs to a model—bounded by a JSON schema and allowed to **abstain** (explicitly decline to decide, which blocks any downstream writes in its scope). When a reply violates the schema, Summonr stops the run as `invalid` (exit `11`); when `abstain_if` triggers, it stops cleanly as `abstained` (`KEPT SILENCE`, exit `0`) instead of forcing a guess.
 
@@ -81,7 +81,7 @@ No authority decision is needed yet: `morning-brief` still holds zero tool grant
 
 Verify that the clear outage note ends `returned` (`priority: "urgent"`) and the vague note ends `abstained` (`ELEGY KEPT SILENCE`, exit `0`), both using `1 requests`.
 
-*(To unit-test ritual branching offline without hitting a model server, see [Chapter 7: Testing](07-testing.md).)* Next, see how hard per-run ceilings stop runaway batches in [Chapter 3: Mana](03-mana.md).
+*(To unit-test ritual branching offline without hitting a model server, see [Chapter 8: Testing](08-testing.md).)* Next, see how hard per-run ceilings stop runaway batches in [Chapter 5: Mana](05-mana.md).
 
 ---
 

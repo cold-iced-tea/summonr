@@ -1,6 +1,6 @@
-# 9. Familiars
+# 3. Have your agent write one
 
-A **familiar** is a named agent identity with its own Ed25519 keypair. When an AI agent connects over MCP (Model Context Protocol) as a familiar, Summonr signs every request with that familiar's key, verifies the signature in the **core** (daemon), and exposes only the rituals **you** allowed for it. A familiar can also draft new rituals via `propose_ritual`, which wait in your proposal queue until you inspect and accept them—and accepted proposals start with **zero grants**.
+Now let your agent build a ritual for you—without giving it the authority to grant itself anything. A **familiar** is a named agent identity with its own Ed25519 keypair. When an AI agent connects over MCP (Model Context Protocol) as a familiar, Summonr signs every request with that familiar's key, verifies the signature in the **core** (daemon), and exposes only the rituals **you** allowed for it. Your agent can draft a new ritual via `propose_ritual`, which waits in your proposal queue until you inspect and accept it—and accepted proposals start with **zero grants**.
 
 > **Warning — same-user agents with shell access ([issue #35](https://github.com/cold-iced-tea/summonr/issues/35)):** The local core authenticates local Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you**, including running `summonr allow`, `summonr familiar allow`, or `summonr proposal accept`. Familiar bounds hold when the agent reaches Summonr **only through MCP (no shell)**, or runs as a **separate OS user** or inside a **sandbox/container** that cannot access `core.sock` or Summonr's config/state directories.
 
@@ -112,6 +112,8 @@ Accepting a proposal inscribes `count-lines` with **zero grants** and does not a
 ## Checkpoint
 
 Verify that `herald` sees only `morning-brief` over MCP, its `count-lines` proposal stayed `pending` until *you* accepted it, and `count-lines` was inscribed with zero grants.
+
+Next, add a schema-checked model judgment with `abstain_if` in [Chapter 4: Asking a model](04-asking-a-model.md).
 
 ---
 

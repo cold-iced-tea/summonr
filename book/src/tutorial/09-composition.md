@@ -1,4 +1,4 @@
-# 8. Composition
+# 9. Composition
 
 A saved **ritual** can be called as a step inside another ritual. When you **inscribe** the parent, Summonr pins the child's version, type-checks arguments against the child's inputs, verifies the child asks for no more authority than the parent declares, and shares **every ancestor's mana meter** across every child call—including `retry` and `fallback` blocks. A child ritual can never escape its parent's budget or widen its grants.
 
@@ -175,7 +175,7 @@ No grants are needed for these pure + model rituals, but **you** should read the
 
 Verify that the 2-note run returns `urgent_count: 1` (`2 requests`) and the 3-note run exits `10` (`ELEGY SPENT (exhausted)`) inside `classify-note` when the parent's `requests: 2` ceiling is hit.
 
-Next, hand `morning-brief` to a named AI agent in [Chapter 9: Familiars](09-familiars.md).
+Next, pull everything together into your named resident familiar in [Chapter 10: Your vizier](10-your-vizier.md).
 
 ---
 

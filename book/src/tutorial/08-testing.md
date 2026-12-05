@@ -1,4 +1,4 @@
-# 7. Testing
+# 8. Testing
 
 Summonr gives you three testing tools—two that run offline without a model server, and one that scores a real model against a labeled baseline:
 
@@ -22,7 +22,7 @@ See [Outcomes and exit codes](../language/outcomes.md) for exit codes `12` and `
 
 ### 1. Update `morning-brief.yaml` first, then run the offline drill
 
-Inscribe this version of `morning-brief.yaml` before running the drill (Chapter 5's version returns `steps.save.output.petition`, which does not exist when writes are simulated in a drill):
+Inscribe this version of `morning-brief.yaml` before running the drill (Chapter 6's version returns `steps.save.output.petition`, which does not exist when writes are simulated in a drill):
 
 ```yaml
 language_version: 1
@@ -170,7 +170,7 @@ $ summonr assay morning-brief --against morning-brief.assay.yaml
 
 Verify that the drill passes `2/2`, the strict replay exits `12` (`ELEGY DRIFTED`), and the assay reports `within tolerance` against the baseline you recorded.
 
-Next, split `morning-brief` into composable child rituals in [Chapter 8: Composition](08-composition.md).
+Next, split `morning-brief` into composable child rituals in [Chapter 9: Composition](09-composition.md).
 
 ---
 

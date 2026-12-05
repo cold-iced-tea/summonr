@@ -1,4 +1,4 @@
-# 4. Grants
+# 2. Grants: refused before you allow
 
 Real work reads files, repositories, mail, or web pages through **reagents** (scoped tool families). Every non-pure reagent is deny-by-default: a ritual gets nothing until **you** issue a **grant** (`summonr allow`) for one tool within an explicit scope, bound to the ritual's content hash. If the ritual is edited later, its grants pause until you review the diff and confirm the new hash (`--confirm`).
 
@@ -185,7 +185,7 @@ Withdraw grants at any time with `summonr disallow morning-brief --from file --a
 
 Verify that the ungranted run exited `4`, the granted run triaged `coffee.txt` (`abstained`) and `disk.txt` (`urgent`), and editing the ritual paused grants until you confirmed the new hash.
 
-Next, hold a file write for your sign-off in [Chapter 5: Petitions](05-petitions.md).
+Next, hand your agent a task to write and propose a ritual of its own in [Chapter 3: Have your agent write one](03-your-agent-writes-one.md).
 
 ---
 

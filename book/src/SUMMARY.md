@@ -13,16 +13,25 @@
 
 - [Overview](tutorial/index.md)
   - [1. A ritual with no model](tutorial/01-first-ritual.md)
-  - [2. Asking a model](tutorial/02-asking-a-model.md)
-  - [3. Mana](tutorial/03-mana.md)
-  - [4. Grants](tutorial/04-grants.md)
-  - [5. Petitions](tutorial/05-petitions.md)
-  - [6. Receipts and records](tutorial/06-receipts.md)
-  - [7. Testing](tutorial/07-testing.md)
-  - [8. Composition](tutorial/08-composition.md)
-  - [9. Familiars](tutorial/09-familiars.md)
+  - [2. Grants: refused before you allow](tutorial/02-grants.md)
+  - [3. Have your agent write one](tutorial/03-your-agent-writes-one.md)
+  - [4. Asking a model](tutorial/04-asking-a-model.md)
+  - [5. Mana](tutorial/05-mana.md)
+  - [6. Petitions](tutorial/06-petitions.md)
+  - [7. Receipts and records](tutorial/07-receipts.md)
+  - [8. Testing](tutorial/08-testing.md)
+  - [9. Composition](tutorial/09-composition.md)
   - [10. Your vizier](tutorial/10-your-vizier.md)
 - [After the tutorial: trust escalation](after-the-tutorial.md)
+
+# Koans
+
+- [Overview](koans/index.md)
+  - [01. Missing input type](koans/01-missing-input-type.md)
+  - [02. Schema mismatch](koans/02-schema-mismatch.md)
+  - [03. Mana too small](koans/03-mana-too-small.md)
+  - [04. Missing grant](koans/04-missing-grant.md)
+  - [05. Use code, not a model](koans/05-use-code-not-model.md)
 
 # The language
 
@@ -54,23 +63,23 @@
 - [Attune](runtime/attune.md)
 - [Live sessions](runtime/sessions.md)
 - [Shared jobs](runtime/jobs.md)
-- [Rites](runtime/rites.md)
-- [Pacts](runtime/pacts.md)
-- [Reliquary](runtime/reliquary.md)
+- [Rites (Advanced)](runtime/rites.md)
+- [Pacts (Advanced)](runtime/pacts.md)
+- [Reliquary (Advanced)](runtime/reliquary.md)
 - [Workbench, observer, and desktop](runtime/workbench.md)
 
-# Alchemy
+# Alchemy (Advanced)
 
 - [Drills](alchemy/drills.md)
 - [Cassettes (record and replay)](alchemy/cassettes.md)
 - [Assays and drift](alchemy/assays.md)
 - [Experiments and gleaning](alchemy/experiments.md)
 
-# Governance
+# Governance (Advanced)
 
 - [Authority model](governance/authority.md)
 - [Operators and RBAC](governance/rbac.md)
-- [Org charters](governance/org-charters.md)
+- [Org charters (Advanced)](governance/org-charters.md)
 - [Audit log and evidence](governance/audit-and-evidence.md)
 - [What Summonr does not claim](governance/limits.md)
 
