@@ -16,6 +16,7 @@ const LIVE: &str = "deterministic over live state";
 
 pub(crate) const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "git", name: "repos", effect: READ, determinism: LIVE, description: "The configured repository names" },
+    ToolSpec { reagent: "git", name: "log", effect: READ, determinism: LIVE, description: "Recent commits reachable from HEAD, with subjects, authors, types and changed paths" },
     ToolSpec { reagent: "git", name: "status", effect: READ, determinism: LIVE, description: "Branch and uncommitted changes of the main checkout or a listed worktree" },
     ToolSpec { reagent: "git", name: "ahead_behind", effect: READ, determinism: LIVE, description: "Commits only in `from` (ahead) and only in `to` (behind)" },
     ToolSpec { reagent: "git", name: "merged", effect: READ, determinism: LIVE, description: "Whether a branch is fully contained in the trunk" },
@@ -714,6 +715,91 @@ fn cleanup_plan(cfg: &Config, r: &RepoConfig, d: Option<Instant>) -> Result<Valu
     Ok(json!({"worktrees": worktrees, "branches": branches}))
 }
 
+/// Git quotes unusual path bytes in line-oriented output. Preserve that
+/// spelling so distinct paths (including non-UTF-8 paths) stay distinct.
+fn history(cfg: &Config, cwd: &Path, since: Option<&str>, deadline: Option<Instant>) -> Result<Value, Fail> {
+    const MAX_OUTPUT: usize = 256 * 1024;
+    let window = format!("--since-as-filter={}", since.unwrap_or("7 days ago"));
+    let limit = if since.is_some() { "--max-count=101" } else { "--max-count=30" };
+    let env = [
+        ("GIT_NO_LAZY_FETCH".into(), "1".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("LC_ALL".into(), "C".into()),
+    ];
+    let launch = Launch {
+        env: Some(env.into_iter().chain(std::env::var("PATH").ok().map(|path| ("PATH".into(), path))).collect()),
+        stdin: None,
+    };
+    let run = |args: &[&str]| {
+        run_bounded_inner(
+            cfg.git.as_deref().unwrap_or("git"), args, cwd, deadline, true,
+            Some(MAX_OUTPUT + 1), Some(cfg), &launch, None,
+        )
+    };
+    let (code, head, err) = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    if code == 1 {
+        return Ok(json!([]));
+    }
+    if code != 0 {
+        return Err(Fail::Failed(format!("git rev-parse: {}", err.trim())));
+    }
+    let head = head.trim();
+    let malformed = || Fail::Failed("git log returned malformed history".into());
+    let valid_id = |id: &str| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_id(head) {
+        return Err(malformed());
+    }
+
+    let args = [
+        "--no-replace-objects", "-c", "core.quotepath=true", "log", limit, &window,
+        "--format=%x00%H%x00%an <%ae>%x00%s%x00", "--encoding=UTF-8",
+        "--name-only", "--diff-merges=first-parent", "--no-renames", "--no-notes",
+        "--no-decorate", "--no-color", "--no-show-signature", "--no-ext-diff",
+        "--no-textconv", "--full-diff", head, "--",
+    ];
+    let (code, out, err) = run(&args)?;
+    if code != 0 {
+        return Err(Fail::Failed(format!("git log: {}", err.trim())));
+    }
+    if out.len() > MAX_OUTPUT {
+        return Err(Fail::Invalid("git log exceeds 256 KiB; use a shorter history window".into()));
+    }
+    let mut fields = out.split('\0');
+    if fields.next() != Some("") {
+        return Err(malformed());
+    }
+    let mut commits = Vec::new();
+    while let Some(id) = fields.next() {
+        if !valid_id(id) {
+            return Err(malformed());
+        }
+        let author = fields.next().ok_or_else(malformed)?;
+        let subject = fields.next().ok_or_else(malformed)?;
+        let files: Vec<_> = fields.next().ok_or_else(malformed)?
+            .split('\n').filter(|path| !path.is_empty()).collect();
+        commits.push(json!({
+            "id": id, "author": author, "subject": subject, "files": files,
+            "kind": conventional_kind(subject).unwrap_or("other"),
+        }));
+    }
+    if commits.len() > 100 {
+        return Err(Fail::Invalid("git log window exceeds 100 commits; use a more recent --since".into()));
+    }
+    Ok(json!(commits))
+}
+
+fn conventional_kind(subject: &str) -> Option<&str> {
+    let (prefix, _) = subject.split_once(": ")?;
+    let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
+    let kind = match prefix.split_once('(') {
+        Some((kind, scope)) if scope.ends_with(')') && scope.len() > 1 => kind,
+        Some(_) => return None,
+        None => prefix,
+    };
+    (!kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphabetic())).then_some(kind)
+}
+
 impl Reagent for Git {
     fn name(&self) -> &'static str {
         "git"
@@ -727,6 +813,7 @@ impl Reagent for Git {
         let name_s = json!({"type": "string", "minLength": 1, "maxLength": 200});
         Some(match name {
             "repos" => s(json!({}), &[]),
+            "log" => s(json!({"repo": repo, "since": {"type": "string", "minLength": 1, "maxLength": 100}}), &["repo"]),
             "status" => s(json!({"repo": repo, "worktree": {"type": "string", "minLength": 1, "maxLength": 4096}}), &["repo"]),
             "ahead_behind" => s(json!({"repo": repo, "from": name_s, "to": name_s}), &["repo", "from", "to"]),
             "merge_ff" => s(json!({"repo": repo, "branch": name_s, "expect": {"type": "string", "minLength": 40, "maxLength": 64}}), &["repo", "branch"]),
@@ -764,6 +851,7 @@ impl Reagent for Git {
         let r = repo(auth, arg(args, "repo")?)?;
         let main = Path::new(&r.path);
         match name {
+            "log" => history(cfg, main, args["since"].as_str(), d),
             "status" => {
                 let path = checkout_path(cfg, r, args, d)?;
                 let (branch, changed) = checkout_state(cfg, &path, d)?;

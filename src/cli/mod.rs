@@ -1,4 +1,5 @@
 pub(crate) mod core;
+mod release_demo;
 pub(crate) mod eval;
 pub(crate) mod help;
 pub(crate) mod invoke;

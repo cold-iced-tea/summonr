@@ -613,6 +613,13 @@ pub(super) fn operation_output_type(
             ("petition", nullable(Ty::Str)),
         ]),
         "git.repos" => Ty::List(Box::new(Ty::Str)),
+        "git.log" => Ty::List(Box::new(closed_obj([
+            ("id", Ty::Str),
+            ("author", Ty::Str),
+            ("subject", Ty::Str),
+            ("kind", Ty::Str),
+            ("files", Ty::List(Box::new(Ty::Str))),
+        ]))),
         "git.status" => closed_obj([
             ("branch", nullable(Ty::Str)),
             ("clean", Ty::Bool),

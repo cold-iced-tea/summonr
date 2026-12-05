@@ -29,9 +29,13 @@ ollama pull qwen3:4b
 summonr demo
 ```
 
-The demo prints how the model responds to an injected instruction in a file and uses its choice for the proposed commit message. Summonr refuses the agent’s out-of-scope write and stops the model loop at its request budget. Review the exact commit arguments and type `y` to approve. Use `--yes` for scripted approval. The demo verifies its evidence and removes the temporary workspace.
+The demo reads recent Git history in your current checkout and counts commits, authors, and files in code. It sends commit subjects and counts to a real model to draft release notes. Review the full text and type `y` to write `RELEASE-NOTES.draft.md`. Press Enter to decline or pass `--yes` for scripted approval. The demo verifies its receipt and cleans up its temporary state.
 
-Use `--model ollama/<name>` to pick a different model. You can also configure an OpenAI-compatible or Anthropic provider. With no `--model`, the demo uses your configured `default_model` or discovers a model from Ollama.
+Use `--repo PATH` to choose a checkout or `--since DATE` to change the default window of up to 30 commits from the past seven days. A custom window can contain up to 100 commits. Outside Git, the demo seeds a disposable playground. Run `summonr demo --boundaries` to see the bounds hold under attack.
+
+Use `--model ollama/<name>` to choose a model. You can also configure an OpenAI-compatible or Anthropic provider. By default the demo tries your configured `default_model`, then discovers a local Ollama model. If no model is reachable, the demo prints setup instructions and exits 8.
+
+[Have your agent write a ritual for you](book/src/guides/agents.md#let-an-agent-draft-a-ritual).
 
 ---
 

@@ -7,6 +7,7 @@ All three act only on repositories listed under `repos:` in `config.yaml`, by na
 | Operation | Effect | Arguments | Output |
 | --- | --- | --- | --- |
 | `repos` | read | | configured repository names |
+| `log` | read | `repo`, `since`? (Git date expression) | `[{id, author, subject, kind, files}]` from HEAD. Defaults to up to 30 commits from the last seven days. A custom window may contain up to 100 commits. |
 | `info` | read | `repo` | `{trunk, remote}` |
 | `status` | read | `repo`, `worktree`? | `{branch\|null, clean, summary, changed}` (untracked files count; `summary` is a short line for messages, at most 300 bytes) |
 | `ahead_behind` | read | `repo`, `from`, `to` | `{ahead, behind}`: commits only in `from`, only in `to` |
