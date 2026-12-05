@@ -313,16 +313,52 @@ impl Core {
         op: &str,
         action: PermissionAction,
     ) -> RbacDecision {
+        match self.org_mode() {
+            Ok(super::org::OrgMode::Active) => {
+                let effect = match action {
+                    PermissionAction::Read => "read",
+                    _ => "write",
+                };
+                return self.authorize_reagent_in_ritual(actor, "*", op, effect, &[], action);
+            }
+            Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {}
+            Err(e) => {
+                return RbacDecision::Deny {
+                    reason: format!("org state unavailable: {e}"),
+                };
+            }
+        }
         let db = self.db.lock().unwrap();
         self.authorize_reagent_in(&db, actor, op, action)
     }
 
     pub(crate) fn authorize_model(
-        &self, actor: Option<&ActorContext>, model: &str,
+        &self, actor: Option<&ActorContext>, ritual: Option<&str>, model: &str,
     ) -> Result<(), (String, String)> {
+        use super::org::{OrgMode, OrgPerm};
         let db = self.db.lock().unwrap();
-        for op in ["model.call".to_owned(), format!("model.{model}")] {
-            if let RbacDecision::Deny { reason } =
+        let check_chain = |principal: &str| {
+            let chain = Self::org_chain_live_in(&db, principal)?;
+            if let Some(ritual) = ritual {
+                Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual))?;
+            }
+            Ok::<_, String>(chain)
+        };
+        let chain = match Self::org_mode_in(&db) {
+            Ok(OrgMode::Off | OrgMode::Initialized) => None,
+            Ok(OrgMode::Active) => Some(check_chain(actor.map_or("anonymous", |a| a.actor_id.as_str()))
+                .map_err(|reason| ("model.call".into(), reason))?),
+            Err(e) => return Err(("model.call".into(), format!("org state unavailable: {e}"))),
+        };
+        for (op, name) in [("model.call".to_owned(), "call"), (format!("model.{model}"), model)] {
+            if let Some(chain) = &chain {
+                let need = reagent::need("model", name, &[], &[]);
+                let permission = match ritual {
+                    Some(ritual) => OrgPerm::Grant { ritual, need: &need },
+                    None => OrgPerm::SessionModel(&need),
+                };
+                Self::org_scope_allows(chain, permission).map_err(|reason| (op, reason))?;
+            } else if let RbacDecision::Deny { reason } =
                 self.authorize_reagent_in(&db, actor, &op, PermissionAction::Write)
             {
                 return Err((op, reason));
@@ -419,6 +455,101 @@ impl Core {
                 active_roles.join(", "),
                 action.as_str()
             ),
+        }
+    }
+
+    /// Pre-execution reagent guard with ritual and standing-grant context.
+    /// When org mode is active, consults the principal's live charter chain
+    /// (`org_allows`) instead of RBAC role bindings.
+    pub(crate) fn authorize_reagent_in_ritual(
+        &self,
+        actor: Option<&ActorContext>,
+        ritual: &str,
+        op: &str,
+        effect: &str,
+        grants: &[Grant],
+        action: PermissionAction,
+    ) -> RbacDecision {
+        match self.org_mode() {
+            Ok(super::org::OrgMode::Active) => {}
+            Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {
+                return self.authorize_reagent(actor, op, action);
+            }
+            Err(e) => {
+                return RbacDecision::Deny {
+                    reason: format!("org state unavailable: {e}"),
+                };
+            }
+        }
+        let Some(ctx) = actor else {
+            return RbacDecision::Deny {
+                reason: "org mode is active but no authenticated principal is bound to this run"
+                    .into(),
+            };
+        };
+        if !ctx.actor_id.starts_with("operator:") && !ctx.actor_id.starts_with("familiar:") {
+            return RbacDecision::Deny {
+                reason: format!(
+                    "outside your scope: `{}` is not a chartered principal",
+                    ctx.actor_id
+                ),
+            };
+        }
+        if ritual != "*" {
+            if let Err(reason) =
+                self.org_allows(&ctx.actor_id, super::org::OrgPerm::Ritual(ritual))
+            {
+                return RbacDecision::Deny { reason };
+            }
+        }
+        if effect == "pure" {
+            return RbacDecision::Allow {
+                matched_role: "org:charter".into(),
+            };
+        }
+        let Some((reagent, op_action)) = op.split_once('.') else {
+            return RbacDecision::Deny {
+                reason: format!("bad reagent operation `{op}`"),
+            };
+        };
+        let matching: Vec<&Grant> = grants
+            .iter()
+            .filter(|g| g.reagent == reagent && g.action == op_action)
+            .collect();
+        if !matching.is_empty() {
+            let mut last_err = String::new();
+            for g in matching {
+                match self.org_allows(
+                    &ctx.actor_id,
+                    super::org::OrgPerm::Grant { ritual, need: g },
+                ) {
+                    Ok(()) => {
+                        return RbacDecision::Allow {
+                            matched_role: "org:charter".into(),
+                        };
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            return RbacDecision::Deny { reason: last_err };
+        }
+        let need = Grant {
+            reagent: reagent.to_string(),
+            action: op_action.to_string(),
+            on: BTreeMap::new(),
+            into: BTreeMap::new(),
+        };
+        match self.org_allows(
+            &ctx.actor_id,
+            super::org::OrgPerm::Grant {
+                ritual,
+                need: &need,
+            },
+        ) {
+            Ok(()) => RbacDecision::Allow {
+                matched_role: "org:charter".into(),
+            },
+            Err(reason) => RbacDecision::Deny { reason },
         }
     }
 

@@ -78,13 +78,23 @@ impl Core {
         let outcome = match envelope::open_request(frame, &lookup, &audience, now, &mut seen) {
             Ok(opened) => {
                 if let Some((name, role, _)) = operator.into_inner().filter(|(_, _, k)| k.id() == opened.key) {
-                    let result = if matches!(
-                        opened.method.as_str(),
-                        "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
-                    ) {
-                        Err(RpcErr::new("not_authorized", 4, format!("`{}` belongs to the owner of this core", opened.method)))
-                    } else {
-                        self.dispatch_operator(&name, role, &opened.method, opened.params)
+                    let result = match self.org_mode() {
+                        Err(e) => Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("org state unavailable: {e}"),
+                        )),
+                        Ok(mode) => {
+                            if matches!(
+                                opened.method.as_str(),
+                                "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
+                            ) && mode != super::org::OrgMode::Active
+                            {
+                                Err(RpcErr::new("not_authorized", 4, format!("`{}` belongs to the owner of this core", opened.method)))
+                            } else {
+                                self.dispatch_operator(&name, role, &opened.method, opened.params)
+                            }
+                        }
                     };
                     return envelope::seal_reply(&self.key, &opened.nonce, &result);
                 }
@@ -202,6 +212,27 @@ impl Core {
         if !params.is_object() {
             return Err(RpcErr::invalid("params must be an object"));
         }
+        let org_active = match self.org_mode() {
+            Ok(super::org::OrgMode::Active) => true,
+            Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => false,
+            Err(e) => {
+                let reason = format!("org state unavailable: {e}");
+                self.record_audit_as(caller, "org.denied", method, "denied", json!({"reason": reason}));
+                return Err(RpcErr::new("not_authorized", 4, reason));
+            }
+        };
+        if org_active {
+            if let Err(reason) = self.org_chain_live(caller) {
+                self.record_audit_as(
+                    caller,
+                    "org.denied",
+                    method,
+                    "denied",
+                    json!({"reason": reason}),
+                );
+                return Err(RpcErr::new("not_authorized", 4, reason));
+            }
+        }
         let unknown_ritual = |name: &str| RpcErr::not_found(format!("no ritual `{name}` in the grimoire"));
         match method {
             "rituals" => {
@@ -210,14 +241,33 @@ impl Core {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|r| r["ritual"].as_str().is_some_and(|n| allowed.iter().any(|a| a == n)))
+                    .filter(|r| {
+                        r["ritual"].as_str().is_some_and(|n| {
+                            if org_active {
+                                self.org_allows(caller, super::org::OrgPerm::Ritual(n)).is_ok()
+                            } else {
+                                allowed.iter().any(|a| a == n)
+                            }
+                        })
+                    })
                     .cloned()
                     .collect();
                 Ok(Value::Array(visible))
             }
             "contract" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
-                if !allowed.contains(&name) {
+                if org_active {
+                    if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&name)) {
+                        self.record_audit_as(
+                            caller,
+                            "org.denied",
+                            &name,
+                            "denied",
+                            json!({"method": method, "reason": reason}),
+                        );
+                        return Err(RpcErr::new("not_authorized", 4, reason));
+                    }
+                } else if !allowed.contains(&name) {
                     return Err(unknown_ritual(&name));
                 }
                 self.dispatch(method, params)
@@ -230,7 +280,18 @@ impl Core {
             }
             "drill_inline" => {
                 let name = params["ritual"].as_str().unwrap_or("").to_string();
-                if !allowed.contains(&name) {
+                if org_active {
+                    if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&name)) {
+                        self.record_audit_as(
+                            caller,
+                            "org.denied",
+                            &name,
+                            "denied",
+                            json!({"method": method, "reason": reason}),
+                        );
+                        return Err(RpcErr::new("not_authorized", 4, reason));
+                    }
+                } else if !allowed.contains(&name) {
                     return Err(unknown_ritual(&name));
                 }
                 self.drill_inline_as(params, Some((caller, allowed)))
@@ -238,7 +299,18 @@ impl Core {
             "rehearse" | "invoke" => {
                 let target = params["target"].as_str().unwrap_or("").to_string();
                 Self::check_path_target(&target, caller)?;
-                if !allowed.contains(&target) {
+                if org_active {
+                    if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&target)) {
+                        self.record_audit_as(
+                            caller,
+                            "org.denied",
+                            &target,
+                            "denied",
+                            json!({"method": method, "reason": reason}),
+                        );
+                        return Err(RpcErr::new("not_authorized", 4, reason));
+                    }
+                } else if !allowed.contains(&target) {
                     return Err(unknown_ritual(&target));
                 }
                 if let Some((field, _)) = params
