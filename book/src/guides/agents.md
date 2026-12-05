@@ -110,3 +110,10 @@ This remains a small custom transport, not a claim of complete MCP conformance. 
 ## Integration checks
 
 After building, run `python3 -B scripts/check_offline.py`. It exercises the production MCP server with a mock ritual, hash guards and idempotency, user-only input rejection, and documentation links. It runs no real model.
+
+
+## Isolating your agent
+
+An agent with a shell under your OS user can use your files, keys, and local Summonr socket directly. Give the agent a separate OS user or a container and expose Summonr through a familiar with the grants it needs. Run owner commands in your own terminal.
+
+On Linux, the CLI checks process ancestry when you run an owner command. It warns if it sees one of these executable names: `claude`, `codex`, `gemini`, `antigravity`, `cursor-agent`, `aider`, `opencode`, or `goose`. The warning is advisory and appears in `warnings` with `--json`. Set `SUMMONR_NO_AGENT_WARNING=1` to silence it. Ancestry may be unavailable, and wrappers can obscure the executable name.

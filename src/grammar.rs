@@ -63,6 +63,11 @@ pub struct Op {
     pub demo_repo: Option<String>,
     pub demo_since: Option<String>,
     pub boundaries: bool,
+    pub dataset_ritual: Option<String>,
+    pub dataset_since: Option<String>,
+    pub dataset_until: Option<String>,
+    pub dataset_outcome: Option<String>,
+    pub fingerprints_only: bool,
     pub simulate: bool,
     pub baseline: bool,
     /// An assay that performs its writes for real.
@@ -319,6 +324,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         false,
         "Draft release notes from Git history and review the held write",
     ),
+    ("exhume", "dataset", false, "Export ended runs' model steps to a local JSONL dataset"),
     ("graveyard", "history", false, "List ended summons"),
     (
         "epitaph",
@@ -488,6 +494,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("follow", Arity::Max(1, "follow takes one summon")),
     ("key", Arity::Dispatcher),
     ("demo", Arity::Max(0, "demo takes no positional arguments")),
+    ("exhume", Arity::Max(1, "dataset export takes one output file")),
     ("graveyard", Arity::Max(0, "history takes no positional arguments; use `--children RUN` to list a run's children")),
     ("epitaph", Arity::Contextual),
     ("chain", Arity::Max(1, "chain takes no arguments or `mark`")),
@@ -683,9 +690,13 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ),
     ("confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
     ("hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
+    ("ritual NAME", "--ritual NAME", "Export runs of this ritual"),
+    ("since DATE", "--since DATE", "Start of the Git history or dataset window"),
+    ("until DATE", "--until DATE", "Include runs ended through this UTC date"),
+    ("outcome STATE", "--outcome STATE", "Export runs with this outcome"),
+    ("fingerprints-only", "--fingerprints-only", "Replace each recorded request and response with a SHA-256 digest"),
     ("yes", "--yes", "Approve the held demo write without prompting"),
     ("repo PATH", "--repo PATH", "Read history from this Git checkout"),
-    ("since DATE", "--since DATE", "Use a custom history window"),
     ("boundaries", "--boundaries", "Run the prompt injection and budget demo"),
     ("unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
     (
@@ -858,6 +869,7 @@ impl<'a> Cur<'a> {
             "invoke" | "rehearse" => tok == "strict",
             "petition" => self.subcommand() == Some("permit") && tok == "unbound",
             "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries"),
+            "exhume" => matches!(tok, "ritual" | "since" | "until" | "outcome" | "fingerprints-only"),
             "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
             _ => false,
         }
@@ -1052,6 +1064,10 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         }
         return Ok(op);
     }
+    if first == "dataset" && cur.next() != Some("export") {
+        return Err(cur.err(1, "expected dataset export", "dataset export FILE"));
+    }
+    let positional_start = cur.i;
     if verb == "rehearse" {
         op.verb = "invoke".into();
         op.dry_run = true;
@@ -1172,8 +1188,11 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     if let Some((max, why)) = positional_limit(verb, &op) {
         if let Some(word) = op.positionals.get(max) {
             // Positionals occupy a contiguous prefix immediately after the verb.
-            return Err(cur.err(max + 1, format!("unexpected word `{word}`: {why}"), ""));
+            return Err(cur.err(positional_start + max, format!("unexpected word `{word}`: {why}"), ""));
         }
+    }
+    if verb == "exhume" && op.positionals.is_empty() {
+        return Err(cur.err(last, "give an output file", "dataset export FILE"));
     }
     if verb == "org" {
         let sub = op.positionals.first().map(String::as_str);
@@ -1353,7 +1372,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "fingerprints-only"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1657,7 +1676,23 @@ fn parse_clauses(
             }
             "since" => {
                 let v = value(cur, pos, attached, is_flag, "since DATE")?;
-                set_once(&mut op.demo_since, v, cur, pos, "the demo history window")?;
+                let slot = if op.verb == "exhume" { &mut op.dataset_since } else { &mut op.demo_since };
+                set_once(slot, v, cur, pos, "the start date")?;
+            }
+            "ritual" | "until" | "outcome" => {
+                let v = value(cur, pos, attached, is_flag, "ritual NAME / until DATE / outcome STATE")?;
+                let slot = match clause {
+                    "ritual" => &mut op.dataset_ritual,
+                    "until" => &mut op.dataset_until,
+                    _ => &mut op.dataset_outcome,
+                };
+                set_once(slot, v, cur, pos, clause)?;
+            }
+            "fingerprints-only" => {
+                if op.fingerprints_only {
+                    return Err(cur.err(pos, "fingerprints-only is given more than once", ""));
+                }
+                op.fingerprints_only = true;
             }
             "boundaries" => {
                 if op.boundaries {
@@ -1814,6 +1849,9 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     } else {
         plain_verb(&op.verb).to_string()
     });
+    if op.verb == "exhume" && !kw {
+        out.push("export".into());
+    }
     out.extend(op.positionals.iter().cloned());
     let pair = |out: &mut Vec<String>, k: &str, f: &str, v: &Option<String>| {
         if let Some(v) = v {
@@ -1892,6 +1930,13 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "against", "against", &op.against);
     pair(&mut out, "recording", "record", &op.record);
     pair(&mut out, "replaying", "replay", &op.replay);
+    pair(&mut out, "ritual", "ritual", &op.dataset_ritual);
+    pair(&mut out, "since", "since", &op.dataset_since);
+    pair(&mut out, "until", "until", &op.dataset_until);
+    pair(&mut out, "outcome", "outcome", &op.dataset_outcome);
+    if op.fingerprints_only {
+        out.push(if kw { "fingerprints-only".into() } else { "--fingerprints-only".into() });
+    }
     pair(&mut out, "repo", "repo", &op.demo_repo);
     pair(&mut out, "since", "since", &op.demo_since);
     if op.boundaries {
@@ -1991,6 +2036,10 @@ mod tests {
         ("demo yes", "demo --yes"),
         ("demo repo ./checkout since 2026-12-01", "demo --repo ./checkout --since 2026-12-01"),
         ("demo boundaries", "demo --boundaries"),
+        (
+            "exhume ./runs.jsonl ritual classify since 2026-01-01 until 2026-02-01 outcome returned fingerprints-only replacement returning json",
+            "dataset export ./runs.jsonl --ritual classify --since 2026-01-01 --until 2026-02-01 --outcome returned --fingerprints-only --replace --json",
+        ),
         ("job work sorting given count=8 lease=5m returning json", "queue work sorting --arg count=8 --arg lease=5m --json"),
         ("job create items.json returning json", "queue create items.json --json"),
         ("job status sorting given offset=100 returning json", "queue status sorting --arg offset=100 --json"),

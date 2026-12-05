@@ -5,6 +5,7 @@ mod assays;
 mod attune;
 pub(crate) mod audit;
 mod drills;
+mod dataset;
 mod sandbox;
 mod experiments;
 mod job_service;
@@ -3225,6 +3226,7 @@ impl Core {
             "audit_list" => self.audit_list(p),
             "audit_verify" => self.audit_verify(),
             "audit_export" => self.audit_export(p),
+            "dataset_export" => self.dataset_export(p),
             "audit_prune" => self.audit_prune(p),
             "witness_accept" => self.witness_accept(p),
             "witness_list" => self.witness_list(),
@@ -3652,12 +3654,12 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
     Ok(key)
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
     for (version, migrate) in [(1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
-        (2, record_pact_tool_usage)] {
+        (2, record_pact_tool_usage), (3, record_assay_dataset_metadata)] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
         if current > SCHEMA_VERSION {
@@ -3708,6 +3710,11 @@ fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "operators", "parent", "TEXT")?;
     add_column(tx, "familiars", "owner", "TEXT")?;
     Ok(())
+}
+
+fn record_assay_dataset_metadata(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "assay_trials", "fingerprint", "TEXT")?;
+    add_column(tx, "assay_trials", "drift", "TEXT")
 }
 
 fn record_pact_tool_usage(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {

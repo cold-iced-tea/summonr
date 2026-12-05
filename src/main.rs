@@ -80,8 +80,7 @@ fn main() {
     }
     let paths = Paths::resolve();
     if let Some(w) = misplaced_config(&paths) {
-        eprintln!("summonr: warning: {w}");
-        let _ = ENV_WARNINGS.set(vec![w]);
+        note_warning(w, false);
     }
     if args.is_empty() {
         if theme::tty() {
@@ -107,6 +106,9 @@ fn main() {
         }
     };
     let _ = VERB.set(op.verb.clone());
+    if let Some(warning) = cli::agent_warning::warning(&op) {
+        note_warning(warning, op.json);
+    }
     if let Err(e) = read_arg_files(&mut op) {
         std::process::exit(finish(Err(e), wants_json, |_| {}));
     }
@@ -197,10 +199,17 @@ fn read_arg_files(op: &mut grammar::Op) -> Result<(), RpcErr> {
 }
 
 /// Warnings about the environment, added to every envelope (and stderr).
-static ENV_WARNINGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+static ENV_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn note_warning(warning: String, as_json: bool) {
+    if !as_json {
+        eprintln!("warning: {warning}");
+    }
+    ENV_WARNINGS.lock().unwrap().push(warning);
+}
 
 fn env_warnings() -> Value {
-    json!(ENV_WARNINGS.get().cloned().unwrap_or_default())
+    json!(*ENV_WARNINGS.lock().unwrap())
 }
 
 fn merged_warnings(own: Option<&Value>) -> Value {
@@ -1087,6 +1096,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         "epitaph" => epitaph_command(&op, &mut client),
         "chain" => chain_command(&op, &mut client),
         "audit" => audit_command(&op, &mut client),
+        "exhume" => cli::trust::dataset_command(&op, &mut client),
         "operator" => operator_command(&op, &mut client),
         "org" => org_command(&op, paths, &mut client),
         "rbac" => rbac_command(&op, &mut client),

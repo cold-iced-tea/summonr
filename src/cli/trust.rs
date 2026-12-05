@@ -592,6 +592,26 @@ pub(crate) fn key_command(op: &Op) -> i32 {
     })
 }
 
+pub(crate) fn dataset_command(op: &Op, client: &mut Client) -> i32 {
+    if !op.fingerprints_only {
+        crate::note_warning(
+            "this dataset may contain file, mail and web contents the rituals read. Review it before sharing it.".into(),
+            op.json,
+        );
+    }
+    let file = std::path::Path::new(&op.positionals[0]);
+    let result = std::path::absolute(file)
+        .map_err(|e| RpcErr::invalid(format!("cannot resolve output path: {e}")))
+        .and_then(|file| client.call("dataset_export", json!({
+            "file":file, "ritual":op.dataset_ritual, "since":op.dataset_since,
+            "until":op.dataset_until, "outcome":op.dataset_outcome,
+            "replace":op.replace, "fingerprints_only":op.fingerprints_only,
+        })));
+    finish(result, op.json, |d| {
+        println!("Exported {} model steps to {}", d["lines"], s(d, "file"));
+    })
+}
+
 pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
     let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
@@ -610,6 +630,9 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
             })
     };
     let sub = p.first().map(String::as_str).unwrap_or("list");
+    if sub == "prune" {
+        crate::note_warning("Export first with summonr dataset export if you want this data.".into(), op.json);
+    }
     let res = match (sub, p.len()) {
         ("list", 0 | 1) => client.call("audit_list", json!({})),
         ("verify", 1) => client.call("audit_verify", json!({})),
