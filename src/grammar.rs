@@ -624,7 +624,6 @@ fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
             | "schema"
             | "session"
             | "format"
-            | "hash"
     );
     is_value_kw
         && matches!(
@@ -789,13 +788,9 @@ const KEYWORDS: &[&str] = &[
     "reading",
     "version",
     "replacement",
-    "confirm",
-    "unbound",
-    "hash",
     "against",
     "recording",
     "replaying",
-    "strict",
     "simulating",
     "baseline",
     "live",
@@ -842,21 +837,43 @@ const ORG_CHARTER_KEYWORDS: &[&str] = &[
 struct Cur<'a> {
     a: &'a [String],
     i: usize,
+    verb: &'static str,
     clauses: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> Cur<'a> {
-    fn is_org_charter(&self) -> bool {
-        self.a.first().is_some_and(|verb| verb == "org")
-            && self.a.get(1).is_some_and(|subcommand| subcommand == "charter")
+    fn subcommand(&self) -> Option<&str> {
+        self.a.get(1).map(String::as_str)
     }
 
-    fn is_keyword(&self, tok: &str) -> bool {
-        KEYWORDS.contains(&tok) || (self.is_org_charter() && ORG_CHARTER_KEYWORDS.contains(&tok))
+    fn allows_scoped_clause(&self, tok: &str) -> bool {
+        match self.verb {
+            "grant" => matches!(tok, "confirm" | "hash"),
+            "invoke" | "rehearse" => tok == "strict",
+            "petition" => self.subcommand() == Some("permit") && tok == "unbound",
+            "demo" => tok == "yes",
+            "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
+            _ => false,
+        }
     }
 
-    fn is_clause_start(&self, tok: &str) -> bool {
-        tok.starts_with("--") || self.is_keyword(tok)
+    fn is_keyword(&self, tok: &str, pos: usize) -> bool {
+        if KEYWORDS.contains(&tok) {
+            return true;
+        }
+        // A bare word fills the required ritual name before it can be a
+        // command-local clause. The optional name in `allow check` also
+        // takes precedence. Use `allow check --confirm` for a ritual named check.
+        let name_operand = match self.verb {
+            "grant" => pos == 1 || (pos == 2 && self.subcommand() == Some("check")),
+            "invoke" | "rehearse" => pos == 1,
+            _ => false,
+        };
+        !name_operand && self.allows_scoped_clause(tok)
+    }
+
+    fn is_clause_start(&self, tok: &str, pos: usize) -> bool {
+        tok.starts_with("--") || self.is_keyword(tok, pos)
     }
 
     fn peek(&self) -> Option<&'a str> {
@@ -982,7 +999,7 @@ pub fn parse_cli(args: &[String]) -> Result<Op, ParseError> {
 }
 
 fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
-    let mut cur = Cur { a: args, i: 0, clauses: BTreeMap::new() };
+    let mut cur = Cur { a: args, i: 0, verb: "", clauses: BTreeMap::new() };
     let mut op = Op::default();
     let first = match cur.next() {
         Some(f) => f,
@@ -994,6 +1011,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         other => canonical_verb(other)
             .ok_or_else(|| cur.err(0, "unknown command", "summonr help"))?,
     };
+    cur.verb = verb;
     op.verb = verb.to_string();
     // `CMD --help` / `-h` shows that command's help. Tokens before the first
     // `--help` / `-h` stay lenient so an invalid flag earlier on the line does
@@ -1005,8 +1023,9 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         let before = &args[1..help_pos];
         op.positionals = before
             .iter()
-            .take_while(|t| !cur.is_clause_start(t) && *t != "-h" && !(verb == "demo" && *t == "yes"))
-            .cloned()
+            .enumerate()
+            .take_while(|(i, t)| !cur.is_clause_start(t, i + 1) && *t != "-h")
+            .map(|(_, token)| token.clone())
             .collect();
         let mut returning_seen = false;
         if before.iter().any(|a| a == "--json") {
@@ -1040,7 +1059,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
                 if verb == "banish" && t == "all" {
                     // `banish all` is the keyword spelling of `stop --all`;
                     // let the clause loop parse `all` and reject stray words.
-                } else if cur.is_keyword(t) {
+                } else if cur.is_keyword(t, cur.i) {
                     if let Some(what) = required_target_kind(verb) {
                         let next = cur.a.get(cur.i + 1).map(String::as_str);
                         if is_flag_escaped_target(t, next) {
@@ -1064,7 +1083,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         }
     }
     while let Some(t) = cur.peek() {
-        if cur.is_clause_start(t) || t == "-h" || (verb == "demo" && t == "yes") {
+        if cur.is_clause_start(t, cur.i) || t == "-h" {
             break;
         }
         cur.next();
@@ -1254,8 +1273,6 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
     for (clause, allowed, message) in [
         ("recording", verb == "invoke", "recording is valid only with invoke"),
         ("replaying", verb == "invoke", "replaying is valid only with invoke"),
-        ("yes", verb == "demo", "yes is valid only with demo"),
-        ("strict", verb == "invoke", "strict is valid only with invoke"),
         ("simulating", verb == "invoke", "simulating is valid only with invoke"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
         ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org"),
@@ -1356,15 +1373,10 @@ fn parse_clauses(
                 "into" => "into",
                 "version" => "version",
                 "replace" => "replacement",
-                "confirm" => "confirm",
-                "unbound" => "unbound",
-                "hash" => "hash",
                 "dry-run" => "dry-run",
                 "against" => "against",
                 "record" => "recording",
                 "replay" => "replaying",
-                "strict" => "strict",
-                "yes" => "yes",
                 "simulate" => "simulating",
                 "baseline" => "baseline",
                 "live" => "live",
@@ -1383,14 +1395,14 @@ fn parse_clauses(
                 "schema" => "schema",
                 "session" => "session",
                 "format" => "format",
-                name if cur.is_org_charter() && ORG_CHARTER_KEYWORDS.contains(&name) => name,
+                name if cur.allows_scoped_clause(name) => name,
                 _ => {
                     return Err(cur.err(pos, "unknown flag", "summonr help"));
                 }
             }
         } else if tok == "-h" {
             "help"
-        } else if cur.is_keyword(name) || (op.verb == "demo" && name == "yes") {
+        } else if cur.is_keyword(name, pos) {
             name
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
             return Err(cur.err(
@@ -1699,7 +1711,7 @@ fn parse_clauses(
                     names.extend(v.split(',').filter(|s| !s.is_empty()).map(String::from));
                 } else {
                     while let Some(t) = cur.peek() {
-                        if cur.is_clause_start(t) {
+                        if cur.is_clause_start(t, cur.i) {
                             break;
                         }
                         cur.next();
@@ -1969,6 +1981,10 @@ mod tests {
         ("grant inbox-rite from mail version 2 all", "allow inbox-rite --from mail --version 2 --all"),
         ("grant inbox-rite confirm", "allow inbox-rite --confirm"),
         ("grant inbox-rite confirm hash reviewed", "allow inbox-rite --confirm --hash reviewed"),
+        ("grant confirm confirm hash reviewed", "allow confirm --confirm --hash reviewed"),
+        ("grant hash from file selecting read_text on root=/tmp hash reviewed",
+         "allow hash --from file --select read_text --on root=/tmp --hash reviewed"),
+        ("invoke strict replaying ./c.json strict", "run strict --replay ./c.json --strict"),
         ("petition permit p-123 unbound", "approval permit p-123 --unbound"),
         ("grant scan from file selecting read_text on under=/home/me/Work", "allow scan --from file --select read_text --under /home/me/Work"),
         ("revoke inbox-rite from mail selecting move", "disallow inbox-rite --from=mail --select=move"),
@@ -2093,6 +2109,41 @@ mod tests {
         assert!(p("proposal reject pr-1 because no").is_err());
         assert!(p("proposal accept all").is_err(), "`all` is not a proposal clause");
         assert!(p("proposal accept --all").is_err(), "`all` is not a proposal clause");
+    }
+
+    #[test]
+    fn scoped_clause_words_are_valid_names() {
+        for name in ["confirm", "hash", "strict", "unbound", "yes"] {
+            let commands = [
+                (format!("allow {name} --from file --select read_text --on root=/tmp"), vec![name]),
+                (format!("run {name}"), vec![name]),
+                (format!("allow check {name}"), vec!["check", name]),
+                (format!("familiar show {name}"), vec!["show", name]),
+                (format!("peer remove {name}"), vec!["remove", name]),
+                (format!("org show {name}"), vec!["show", name]),
+            ];
+            for (command, positionals) in commands {
+                let op = p(&command).unwrap_or_else(|e| panic!("{command}: {e}"));
+                assert_eq!(op.positionals, positionals, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_clause_spellings_reject_other_commands() {
+        assert!(p("allow check --confirm").unwrap().confirm);
+        assert!(!p("allow check confirm").unwrap().confirm);
+        let deny = p("petition deny p-1 unbound").unwrap();
+        assert_eq!(deny.positionals, ["deny", "p-1", "unbound"]);
+        assert!(!deny.unbound);
+        for command in [
+            "run r confirm", "run r --confirm", "run r hash H", "run r --hash H",
+            "drill r strict", "drill r --strict",
+            "run r unbound", "petition deny p-1 --unbound",
+            "run r yes", "run r --yes",
+        ] {
+            assert!(p(command).is_err(), "{command}");
+        }
     }
 
     #[test]

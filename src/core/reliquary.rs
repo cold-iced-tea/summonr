@@ -564,7 +564,6 @@ impl Core {
 
         // Check for hash conflicts before writing anything.
         for pr in &all_rituals {
-            ritual::check_reserved_name(&pr.name).map_err(RpcErr::invalid)?;
             if let Some((existing_v, existing_h, _)) = self.load_ritual(&pr.name, None)? {
                 if existing_h != pr.hash && !replace {
                     return Err(RpcErr::conflict(format!(
@@ -690,8 +689,8 @@ mod tests {
     }
 
     #[test]
-    fn cannot_inscribe_reserved_grant_clause_as_bundled_ritual() {
-        let tmp = tempfile_dir("reliquary-reserved-name");
+    fn can_inscribe_bundled_ritual_named_hash() {
+        let tmp = tempfile_dir("reliquary-keyword-name");
         let core = test_core(&tmp);
         let file = tmp.join("root.yaml");
         std::fs::write(&file, "ritual: root\nsteps:\n  - id: val\n    operation: data.get\n    arguments: {value: true, path: ''}\n").unwrap();
@@ -704,9 +703,11 @@ mod tests {
         child.hash = ritual::content_hash(&child.definition);
         manifest.children.push(child);
         let pack = reliquary::sign_pack(&core.key, manifest);
-        let err = core.inscribe_verified_pack(&pack, &core.key.public(), false).unwrap_err();
-        assert!(err.message.contains("reserved grant clause"), "{err:?}");
-        assert!(core.load_ritual("hash", None).unwrap().is_none());
+        let result = core.inscribe_verified_pack(&pack, &core.key.public(), false).unwrap();
+        assert_eq!(result["grants_transferred"], false);
+        let (_, hash, saved) = core.load_ritual("hash", None).unwrap().unwrap();
+        assert_eq!(saved.ritual, "hash");
+        assert_eq!(hash, pack.manifest.children[0].hash);
     }
 
     #[test]

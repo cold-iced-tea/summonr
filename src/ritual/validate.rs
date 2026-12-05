@@ -1461,9 +1461,6 @@ fn validate_inner(
             def.ritual
         ));
     }
-    if let Err(error) = check_reserved_name(&def.ritual) {
-        v.errors.push(error);
-    }
     for (name, d) in &def.inputs {
         if name.is_empty()
             || !name

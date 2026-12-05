@@ -18,7 +18,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `inscribe` | `save` | Save a ritual file as a new version; given a directory, save every ritual in it (`*.yaml`, `*.yml`, not drills or rites) with children before the parents that call them, refusing a cycle before saving anything |
 | `offering` | `proposal` | Review agent drafts with `list` and `show ID`. Use `accept ID` to save the reviewed ritual or `reject ID` to decline it. [Walkthrough](../guides/agents.md#let-an-agent-draft-a-ritual) |
 | `grimoire` | `rituals` | List saved rituals; `grimoire read NAME` shows one |
-| `grant` | `allow` | Authorize the current ritual content to use reagent tools within a scope. Use comma-separated tool names with `--select`. `allow check [RITUAL]` lists missing grants. `allow RITUAL --confirm` reviews suspended grants and shows what changed. Add `--hash H` with the reviewed hash to confirm |
+| `grant` | `allow` | Authorize the current ritual content to use reagent tools within a scope. Use comma-separated tool names with `--select`. `allow check [RITUAL]` lists missing grants. `allow RITUAL --confirm` reviews suspended grants and shows what changed. Add `--hash H` with the reviewed hash to confirm. For a ritual named `check`, use the explicit flag in `allow check --confirm` |
 | `revoke` | `disallow` | Withdraw matching authority |
 | `circle` | `list` | List active summons |
 | `console` | `shell` | Open the persistent command workbench |
