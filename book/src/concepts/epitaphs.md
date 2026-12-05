@@ -51,9 +51,11 @@ It names the first epitaph with a problem and exits **15**. If you've deleted an
 ## Showing someone a run without showing everything
 
 ```bash
-summonr epitaph s-4f2a… reveal inputs > inputs.json     # or result, error, essence, cleanup, event:3
+summonr epitaph s-4f2a… reveal inputs > inputs.json     # or result, error, mana, cleanup, event:3
 summonr epitaph export 4100 4200 chain.json             # a chain segment
 ```
+
+For an older epitaph whose signed fingerprint is named `essence`, use `reveal essence`. The label stays part of the signed receipt.
 
 A reveal file contains the epitaph and one piece of the elegy with its salt. Anyone with your core's public key can run `summonr verify inputs.json key ed25519:…` to confirm the piece is exactly what the epitaph fingerprinted, and learn nothing else about the run. An export can be checked the same way, and `summonr verify chain.json MARK` checks a mark against it.
 

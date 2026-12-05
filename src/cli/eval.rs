@@ -31,7 +31,7 @@ pub(crate) fn attune(op: &Op, client: &mut Client) -> i32 {
         }
         match code {
             8 => row("status", "engine unreachable"),
-            10 => row("status", "essence exhausted"),
+            10 => row("status", "mana exhausted"),
             11 => row("status", "cancelled"),
             _ => {}
         }

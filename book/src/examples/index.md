@@ -8,7 +8,7 @@ Eight small workings, each one no longer than a page, and each adding a single d
 | 2 | [Route a support ticket](02-first-judgment.md) | One bounded judgment, a closed schema, and an explicit way to keep silence. |
 | 3 | [Total a receipt](03-model-reads-code-adds.md) | The model reads; deterministic code adds; two readings must agree. |
 | 4 | [Route a contact form](04-only-when-needed.md) | Known rules run first; inference is spent only where the rules fall silent. |
-| 5 | [Label reviews on a budget](05-batches-and-budgets.md) | Batches, hard essence ceilings, partial results, and reading the record. |
+| 5 | [Label reviews on a budget](05-batches-and-budgets.md) | Batches, hard mana ceilings, partial results, and reading the record. |
 | 6 | [Hand a ritual to your agent](06-agents.md) | Another agent receives a pinned capability, never an open hand. |
 | 7 | [Know when it gets worse](07-assays.md) | Measure against a baseline and catch drift before it compounds. |
 | 8 | [What to build next](08-ideas.md) | Patterns to carry into larger systems. |
@@ -30,7 +30,7 @@ ollama pull qwen3:4b                         # needed for workings 2–7
 
 These chapters use the flag spelling (`run`, `--arg`, `--wait`). Every command also has a keyword spelling; see [Commands and clauses](../reference/cli.md).
 
-Without Ollama, pass `--model mock/keyword` to exercise the machinery—grants, holds, limits, and records—without real inference.
+Use `ollama pull qwen3:4b` before running the chapters that call a model. To use an OpenAI-compatible or Anthropic provider, pass `--model PROVIDER/NAME`.
 
 When you finish:
 

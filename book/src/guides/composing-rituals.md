@@ -8,9 +8,9 @@ This walkthrough builds a small ritual that:
 3. Summons a model *only* when the category is ambiguous, with a strict schema and `abstain_if`,
 4. Compiles, drills offline, and inscribes into your grimoire.
 
-## 1. Declare inputs, bindings, and essence
+## 1. Declare inputs, bindings, and mana
 
-Every ritual starts with typed `inputs`, optional pinned `bindings`, a `model` (if any step uses inference), and an `essence` budget:
+Every ritual starts with typed `inputs`, optional pinned `bindings`, a `model` (if any step uses inference), and an `mana` budget:
 
 ```yaml
 language_version: 1
@@ -22,9 +22,9 @@ inputs:
     enum: [support, billing, other]
   message:
     type: string
-model: mock/keyword
+model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence:
+mana:
   requests: 1
   tokens: 8000
   time: 30s

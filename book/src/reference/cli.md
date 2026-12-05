@@ -18,7 +18,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `inscribe` | `save` | Save a ritual file as a new version; given a directory, save every ritual in it (`*.yaml`, `*.yml`, not drills or rites) with children before the parents that call them, refusing a cycle before saving anything |
 | `offering` | `proposal` | Review agent drafts with `list` and `show ID`. Use `accept ID` to save the reviewed ritual or `reject ID` to decline it. [Walkthrough](../guides/agents.md#let-an-agent-draft-a-ritual) |
 | `grimoire` | `rituals` | List saved rituals; `grimoire read NAME` shows one |
-| `grant` | `allow` | Authorize the current ritual content to use reagent tools within a scope. Use comma-separated tool names with `--select`. `allow check [RITUAL]` lists missing grants. `allow RITUAL --confirm` reviews suspended grants and shows what changed. Add `--hash H` with the reviewed hash to confirm |
+| `grant` | `allow` | Authorize the current ritual content to use reagent tools within a scope. Use comma-separated tool names with `--select`. `allow check [RITUAL]` lists missing grants. `allow RITUAL --confirm` reviews suspended grants and shows what changed. Add `--hash H` with the reviewed hash to confirm. For a ritual named `check`, use the explicit flag in `allow check --confirm` |
 | `revoke` | `disallow` | Withdraw matching authority |
 | `circle` | `list` | List active summons |
 | `console` | `shell` | Open the persistent command workbench |
@@ -37,7 +37,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `epitaph verify FILE` | | Verify a saved Merkle inclusion proof `FILE` |
 | `witness compare [PEERS...] [--live]` | | Compare epitaph chain views across peer witnesses (stored witnessings or `--live` endpoints) against split views |
 | `key init-root FILE` | | Generate an offline Ed25519 root key at `FILE` |
-| `demo` | | Run an ephemeral `/tmp` Git playground with a held `git.commit` petition and automatic cleanup |
+| `demo` | | Show a real model responding to a prompt injection, a refused agent write, an exhausted request budget, and a held Git commit. Use `--model` to select the model. Type `y` to approve or use `--yes`. The demo removes its temporary workspace |
 | `key sign-grant ROOT_KEY FAMILIAR PUBKEY` | | Sign an offline familiar grant for `FAMILIAR` and `PUBKEY` using `ROOT_KEY` |
 | `familiar register-grant FILE` | | Register an offline-signed familiar grant `FILE` (verified against `config/root.pub`) |
 | `assay` | `test` | Run an assay set; record a baseline or check drift |

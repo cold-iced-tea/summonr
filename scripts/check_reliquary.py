@@ -66,14 +66,14 @@ def main():
             # Inscribe child + parent ritual on Core A, grant mail.locate on A, publish pack.
             leaf = tmp / "leaf.yaml"
             leaf.write_text(
-                "ritual: leaf\ninputs:\n  x: {type: string}\nessence: {requests: 0, time: 1m}\n"
+                "ritual: leaf\ninputs:\n  x: {type: string}\nmana: {requests: 0, time: 1m}\n"
                 "steps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"${inputs.x}\"}\n"
                 "return:\n  out: \"${steps.s1.output}\"\n"
             )
             parent = tmp / "parent.yaml"
             parent.write_text(
                 "ritual: parent\ninputs:\n  x: {type: string}\nrequires:\n  - reagent: mail\n    action: locate\n"
-                "essence: {requests: 0, time: 1m}\nsteps:\n  - id: c1\n    ritual: leaf\n    arguments: {x: \"${inputs.x}\"}\n"
+                "mana: {requests: 0, time: 1m}\nsteps:\n  - id: c1\n    ritual: leaf\n    arguments: {x: \"${inputs.x}\"}\n"
                 "  - id: loc\n    operation: mail.locate\n    arguments: {message: \"${steps.c1.output.out}\"}\n"
                 "return:\n  out: \"${steps.c1.output.out}\"\n"
             )

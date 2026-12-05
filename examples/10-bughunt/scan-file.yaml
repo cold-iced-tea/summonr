@@ -19,7 +19,7 @@ model: ollama/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
 settings: {temperature: 0, num_ctx: 16384, num_predict: 4096}
 requires:
   - {reagent: file, action: read_text, on: {root: "${inputs.root}"}}
-essence: {requests: 40, time: 30m}
+mana: {requests: 40, time: 30m}
 defs:
   finding:
     type: object

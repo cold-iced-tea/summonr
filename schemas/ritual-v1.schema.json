@@ -72,8 +72,8 @@
         "$ref": "#/$defs/requirement"
       }
     },
-    "essence": {
-      "$ref": "#/$defs/essence"
+    "mana": {
+      "$ref": "#/$defs/mana"
     },
     "drift": {
       "$ref": "#/$defs/drift"
@@ -258,7 +258,7 @@
       ],
       "additionalProperties": false
     },
-    "essence": {
+    "mana": {
       "type": "object",
       "properties": {
         "requests": {

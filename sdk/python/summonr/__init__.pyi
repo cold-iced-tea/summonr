@@ -108,7 +108,7 @@ class Ritual:
     data: _Data
     file: _File
     def __init__(self, name: str, *, description: str = ..., model: str | None = ...,
-                 settings: dict[str, Any] | None = ..., essence: dict[str, Any] | None = ...,
+                 settings: dict[str, Any] | None = ..., mana: dict[str, Any] | None = ...,
                  reagents: dict[str, Any] | None = ..., requires: list[dict[str, Any]] | None = ...,
                  bindings: dict[str, Any] | None = ..., drift: dict[str, Any] | None = ...,
                  window: _Window | None = ...) -> None: ...

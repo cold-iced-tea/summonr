@@ -13,7 +13,7 @@ window:
 description: Touchstone gate for the bughunt rite; passes when gather says the batch is big enough.
 inputs:
   output: object
-essence: {requests: 0, time: 10s}
+mana: {requests: 0, time: 10s}
 steps:
   - id: ready
     operation: data.get

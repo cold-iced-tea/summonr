@@ -43,7 +43,7 @@ summonr core stop               # when finished
 Prefer deterministic methods whenever the task has explicit rules: parsing, calculation, validation, authority, and execution belong in code. Reserve bounded model calls for reasoning and judgment that those methods cannot supply, then return to deterministic checks. Do not equate deterministic output with semantic correctness, or model confidence with authority.
 
 - `data` operations are pure: no filesystem, network, clock, randomness, or model calls. Preserve that boundary.
-- A deterministic-only ritual can enforce `essence.requests: 0`, including through child rituals.
+- A deterministic-only ritual can enforce `mana.requests: 0`, including through child rituals.
 - Expose the deterministic/probabilistic boundary in contracts and evidence; do not silently substitute a model for an algorithm or vice versa.
 - `summonr compile FILE --json` validates offline. `python3 -B scripts/check_offline.py` uses mock inference and isolated state.
 

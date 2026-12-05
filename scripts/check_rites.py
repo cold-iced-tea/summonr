@@ -32,13 +32,13 @@ def main():
         try:
             stage_r = tmp / "echo-stage.yaml"
             stage_r.write_text(
-                "ritual: echo-stage\ninputs:\n  text: {type: string}\nessence: {requests: 0, time: 1m}\n"
+                "ritual: echo-stage\ninputs:\n  text: {type: string}\nmana: {requests: 0, time: 1m}\n"
                 "steps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"${inputs.text}\"}\n"
                 "return:\n  out: \"${steps.s1.output}\"\n"
             )
             ts_r = tmp / "check-ok.yaml"
             ts_r.write_text(
-                "ritual: check-ok\ninputs:\n  output: {type: object}\nessence: {requests: 0, time: 1m}\n"
+                "ritual: check-ok\ninputs:\n  output: {type: object}\nmana: {requests: 0, time: 1m}\n"
                 "steps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"ok\"}\n"
                 "return:\n  pass: true\n"
             )

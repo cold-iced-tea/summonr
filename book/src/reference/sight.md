@@ -70,4 +70,4 @@ Ollama receives the images in a separate `images` field on the user message (the
 
 Each image step holds the raw bytes, a base64 copy and the serialized request body at once. Many large images combined with a high `parallel` use proportionally more memory, so size `parallel` for the images, not just the model.
 
-Image tokens count under the `tokens` essence; see [Essence](../concepts/essence.md).
+Image tokens count under the `tokens` mana; see [Mana](../concepts/mana.md).

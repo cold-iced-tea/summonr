@@ -890,7 +890,7 @@ stages:
         let stage_r = tmp.join("echo-stage.yaml");
         std::fs::write(
             &stage_r,
-            "ritual: echo-stage\ninputs:\n  text: {type: string}\nessence: {requests: 0, time: 1m}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"${inputs.text}\"}\nreturn:\n  out: \"${steps.s1.output}\"\n",
+            "ritual: echo-stage\ninputs:\n  text: {type: string}\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"${inputs.text}\"}\nreturn:\n  out: \"${steps.s1.output}\"\n",
         )
         .unwrap();
         core.inscribe(json!({"path": stage_r.to_str().unwrap()})).unwrap();
@@ -898,7 +898,7 @@ stages:
         let ts_r = tmp.join("check-ok.yaml");
         std::fs::write(
             &ts_r,
-            "ritual: check-ok\ninputs:\n  output: {type: object}\nessence: {requests: 0, time: 1m}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"ok\"}\nreturn:\n  pass: true\n",
+            "ritual: check-ok\ninputs:\n  output: {type: object}\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"ok\"}\nreturn:\n  pass: true\n",
         )
         .unwrap();
         core.inscribe(json!({"path": ts_r.to_str().unwrap()})).unwrap();

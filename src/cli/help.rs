@@ -37,6 +37,21 @@ const RUN_EXITS: &[(i32, &str)] = &[
 
 const SPECS: &[Spec] = &[
     Spec {
+        verb: "demo",
+        usage: "demo [--yes] [--json] [--model M]",
+        flags: &["--yes", "--json", "--model"],
+        examples: &["summonr demo --model ollama/qwen3:4b", "summonr demo --yes --json"],
+        data: &[
+            ("model_response", "the model's actual response to the instruction in the file"),
+            ("refusal", "the agent's denied file request and whether the target was written"),
+            ("budget", "the loop's outcome and model request counts"),
+            ("held_petition", "the commit arguments shown for review"),
+            ("after_permit", "the decision and whether Git HEAD changed"),
+            ("cleaned_up", "whether the temporary workspace was removed"),
+        ],
+        exits: &[(8, "no usable real model was found")],
+    },
+    Spec {
         verb: "invoke",
         usage: "run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]",
         flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--wait", "--timeout", "--json", "--dry-run", "--record", "--replay", "--simulate", "--brief", "--cancel-on-drop"],
@@ -128,7 +143,7 @@ const SPECS: &[Spec] = &[
         exits: &[
             (3, "unknown provider"),
             (8, "the engine or core is unreachable"),
-            (10, "essence exhausted"),
+            (10, "mana exhausted"),
             (11, "cancelled or storage failed"),
             (12, "a declared capability mismatched"),
             (13, "a declared capability was inconclusive"),
@@ -193,10 +208,10 @@ const SPECS: &[Spec] = &[
         usage: "session [NAME] [--name NAME] [--model M] [--set k=v ...] [--arg requests=N|tokens=N|time=5m|tool_calls=N|items=N ...] [--json] | session list | session show ID | session close ID",
         flags: &["--name", "--model", "--set", "--arg", "--json"],
         examples: &[
-            "summonr session triage --model mock/keyword --arg requests=2 --json",
-            "summonr summon triage through mock/keyword given requests=2 returning json",
-            "summonr session triage --model mock/keyword --arg time=5m",
-            "summonr summon triage through mock/keyword given time=5m",
+            "summonr session triage --model ollama/qwen3:4b --arg requests=2 --json",
+            "summonr summon triage through ollama/qwen3:4b given requests=2 returning json",
+            "summonr session triage --model ollama/qwen3:4b --arg time=5m",
+            "summonr summon triage through ollama/qwen3:4b given time=5m",
             "summonr session list --json",
             "summonr session close m-1234",
         ],
@@ -204,7 +219,7 @@ const SPECS: &[Spec] = &[
             ("session", "the session ID (m-…), for ask, attach, system, configure, forget and save --session"),
             ("name", "the name given, or null"),
             ("model", "the session's model, or null (ask then needs one)"),
-            ("essence", "the limits given with --arg (time=5m bounds the session's time)"),
+            ("mana", "the limits given with --arg (time=5m bounds the session's time)"),
             ("status", "open, or closed after session close"),
             ("[]", "list: sessions {session, name, status, used_requests, used_tokens}"),
         ],
@@ -325,6 +340,43 @@ const SPECS: &[Spec] = &[
         examples: &["summonr mcp --name codex", "summonr mcp --home ./lab"],
         data: &[],
         exits: &[(4, "the familiar cannot sign")],
+    },
+    Spec {
+        verb: "key",
+        usage: "key new FILE | key init-root FILE | key sign-grant ROOT_KEY FAMILIAR PUBKEY [--json]",
+        flags: &["--arg", "--json"],
+        examples: &[
+            "summonr key new ./alice.key",
+            "summonr key new ./alice.key --json",
+            "summonr key init-root ./root.key",
+        ],
+        data: &[
+            ("key_file", "path written with mode 0600"),
+            ("key", "Ed25519 public key (ed25519:…)"),
+            ("id", "SHA-256 hex key id"),
+            ("fingerprint", "grouped key id for comparing by eye"),
+        ],
+        exits: &[(5, "key file already exists")],
+    },
+    Spec {
+        verb: "org",
+        usage: "org init --key K | org charter summoner|familiar NAME --key K --parent P (--scope FILE | --template T) --custody C --signing KEYFILE [--expires DUR] [--seq N] | org admit FILE | org activate | org tree | org show NAME [--json]",
+        flags: &["--key", "--parent", "--scope", "--template", "--custody", "--signing", "--expires", "--seq", "--json"],
+        examples: &[
+            "summonr org init --key ed25519:AAA --json",
+            "summonr org charter summoner kash --key ed25519:BBB --parent root --template admin --custody device --signing root.key",
+            "summonr org charter familiar codex key ed25519:CCC parent kash scope codex.json custody hosted signing kash.key",
+            "summonr org admit ./kash.charter.json --json",
+            "summonr org activate --json",
+            "summonr org tree",
+            "summonr org show kash --json",
+        ],
+        data: &[
+            ("status", "pending or active (init / activate)"),
+            ("nodes", "tree nodes with name, kind, parent, custody, scope, seq, hash (tree)"),
+            ("chain", "charter chain from principal to top-level summoner (show)"),
+        ],
+        exits: &[(4, "signature or scope not authorized"), (5, "stale seq or key conflict")],
     },
     Spec {
         verb: "help",

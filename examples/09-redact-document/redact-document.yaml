@@ -13,7 +13,7 @@ requires:
   - {reagent: file, action: read_text, on: {root: "${inputs.intake}"}}
   - {reagent: file, action: write_text, on: {root: "${inputs.out}"}}
   - {reagent: file, action: stat, on: {root: "${inputs.out}"}}
-essence: {requests: 0, time: 1m}
+mana: {requests: 0, time: 1m}
 steps:
   - id: read_in
     operation: file.read_text

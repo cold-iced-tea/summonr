@@ -14,7 +14,7 @@ model: BACKEND/MODEL
 settings: {KEY: VALUE, ...}
 reagents: {REAGENT: {select: [TOOL, ...], version: N}, ...}
 requires: [REQUIREMENT, ...]
-essence: {requests: N, tokens: N, time: DURATION, tool_calls: N, items: N, cleanup_time: DURATION}
+mana: {requests: N, tokens: N, time: DURATION, tool_calls: N, items: N, cleanup_time: DURATION}
 drift: {on_mismatch: note | warn | refuse}
 steps: [STEP, ...]           # required, at least one
 finally: [STEP, ...]         # optional cleanup, runs however `steps` end
@@ -28,9 +28,9 @@ return: {NAME: VALUE, ...}
 | `output_schema` | Optional schema checked against the final return value. |
 | `ritual` | Letters, digits, `-` and `_` only. |
 | `description` | Shown by `grimoire` and to agents. |
-| `model` | Default model for model steps. `ollama/<name>` or `mock/keyword`. |
+| `model` | Default model for model steps. For example, `ollama/qwen3:4b`. |
 | `settings` | Default model settings. See [Settings](#settings). |
-| `essence` | All fields optional; an omitted field is unlimited. See [Essence](../concepts/essence.md). |
+| `mana` | All fields optional; an omitted field is unlimited. See [Mana](../concepts/mana.md). |
 | `drift.on_mismatch` | What an invocation does when the backend fingerprint differs from the baseline. Default `warn`. |
 | `finally` | Cleanup steps that run after `steps`, whatever the outcome. See [Finally](#finally). |
 | `return` | Values rendered after the last step. Strings may contain references; they cannot name a `finally` step. |
@@ -176,7 +176,7 @@ Runs a saved ritual as a linked child summon. Arguments must be inputs the child
   steps: [...]
 ```
 
-Runs the body once per element of a list, binding the element to `VAR`. The loop variable may not be named `inputs`, `steps` or `output`. Ids defined in the body are visible only inside it. Items run one after another unless `parallel: N` (1 to 32) is given, in which case up to N items run at once; results, checkpoints and the output list stay in item order, and essence is reserved atomically across workers (see [Essence](../concepts/essence.md)).
+Runs the body once per element of a list, binding the element to `VAR`. The loop variable may not be named `inputs`, `steps` or `output`. Ids defined in the body are visible only inside it. Items run one after another unless `parallel: N` (1 to 32) is given, in which case up to N items run at once; results, checkpoints and the output list stay in item order, and mana is reserved atomically across workers (see [Mana](../concepts/mana.md)).
 
 Output: a list of items, each `{item, status, error, outputs, steps, effects, interrupted}`, where `item` is the element's `id` field if it has one, or its index. The step also carries `counts`:
 
@@ -237,7 +237,7 @@ return: {passed: "${steps.tested.output.passed}"}
 
 - **What cleanup can see.** Every main step. A step the run never reached reads as `skipped` with a `null` output, so test `steps.ID.status == "returned"` before using what a step made. Neither `return` nor a main step can name a `finally` step, and ids are unique across both lists.
 - **Checked like main steps.** Cleanup steps are validated and typed like any other step. Their effects need `requires` and grants, and they appear in `describe` and `preview`.
-- **Its own limits.** A stopped run still cleans up: cleanup has a cancel flag of its own, so a second `stop` does not interrupt it. It gets `essence.cleanup_time` (default `30s`, at most `10m`), counted from when it starts, in place of whatever was left of `time`. It gets a fresh allowance of `tool_calls` and `items`, but only the requests, tokens and cost the main steps left over. What it uses still counts toward the run's totals and its ancestors'.
+- **Its own limits.** A stopped run still cleans up: cleanup has a cancel flag of its own, so a second `stop` does not interrupt it. It gets `mana.cleanup_time` (default `30s`, at most `10m`), counted from when it starts, in place of whatever was left of `time`. It gets a fresh allowance of `tool_calls` and `items`, but only the requests, tokens and cost the main steps left over. What it uses still counts toward the run's totals and its ancestors'.
 - **Outcomes.** A cleanup failure turns a `returned` run into that failure, with an error starting `finally:`, and keeps the computed return under `result.return`. Any other outcome is kept as it was: cleanup never hides why a run stopped.
 - **Where to see it.** The outcome is recorded in the run's `cleanup` (`{"finally": {"outcome", "error", "ran", "ms"}}`) and in `finally` / `finally.end` events. `summonr graveyard ID` prints it as a `finally` row.
 
@@ -260,20 +260,20 @@ Unknown settings, invalid types and out-of-range values are rejected during defi
 ### Generation limits
 
 Ollama receives `num_predict`. OpenAI-compatible and Anthropic providers
-receive `max_tokens`. Summonr sends the smallest of the remaining token essence
+receive `max_tokens`. Summonr sends the smallest of the remaining token mana
 across the run and its ancestors, the provider's optional
 [`max_output_tokens`](config.md#http-model-providers), and the effective
 generation setting (`max_tokens` takes precedence over `num_predict`).
 Negative Ollama `num_predict` values provide no numeric limit for this
 calculation. With none of these limits, Anthropic uses Summonr's default of
-4096 and the other HTTP backends use their own defaults. Essence still charges
+4096 and the other HTTP backends use their own defaults. Mana still charges
 actual reported prompt and output tokens.
 
 `summonr rehearse NAME --json` and MCP `preview_ritual` show
-`generation_caps` per model step and route. These caps use starting essence,
+`generation_caps` per model step and route. These caps use starting mana,
 so earlier calls can lower a cap during execution. Each model attempt and
-response records `essence_enforcement.generation_cap` and
-`generation_cap_source`. The source is `essence`, `provider`, or `ritual`,
+response records `mana_enforcement.generation_cap` and
+`generation_cap_source`. The source is `mana`, `provider`, or `ritual`,
 in that order for ties. `backend_default` identifies the Anthropic default.
 A mock run shows the calculated cap for inspection. The mock backend does
 not enforce it.

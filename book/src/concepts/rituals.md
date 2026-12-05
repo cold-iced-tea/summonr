@@ -11,7 +11,7 @@ bindings:
   rules: {document: rules.md}
 model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence: {requests: 1, tokens: 20000, time: 5m}
+mana: {requests: 1, tokens: 20000, time: 5m}
 steps:
   - id: classify
     model:
@@ -108,7 +108,7 @@ Invocations run the latest version unless pinned with `version N`. Baselines are
 `invoke` also accepts a path to a ritual file: any target containing `/` or ending in `.yaml` or `.yml`. The file is validated and run as version 0 without being saved:
 
 ```bash
-summonr run tests/fixtures/rituals/classify-message.yaml --arg text="Your receipt for order 12" --model mock/keyword --wait --json
+summonr run tests/fixtures/rituals/classify-message.yaml --arg text="Your receipt for order 12" --model ollama/qwen3:4b --wait --json
 ```
 
 Over MCP, an agent can only run saved rituals by name, never a file. See [Calling rituals from another agent](../guides/agents.md).

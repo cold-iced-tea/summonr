@@ -14,6 +14,10 @@ Summonr implements one complete path through its design. These parts of the spec
 | Local detection of database rollback and tail truncation | A locally consistent older copy can pass chain verification. Detecting rollback or tail truncation requires a previously retained chain head or other independent evidence. See [Audit trails](governance/audit-trails.md). |
 | Removing individual saved rituals | The CLI can withdraw a ritual's grants. It has no command to remove just that inscription from a shared core. |
 | Attunement for other backend kinds | [Provider attunement](attune.md) supports OpenAI-compatible and Ollama backends. Anthropic, command, and built-in mock backends do not expose this probe suite. |
+| Org mode: remote client and external signer (Phase 2) | [Organization mode](concepts/organizations.md) currently supports local key files (`SUMMONR_SIGNER`) over the local Unix socket. Remote operator envelopes over TLS, master key pinning, and external signer commands (`gpg.program`-style) are not built yet. |
+| Org mode: requests and review routing (Phase 3) | Out-of-scope calls in org mode are refused rather than filed as `authority.request` petitions routed to the nearest covering ancestor or designated reviewer. Digest-signed approvals, per-subtree `review` settings (`self`/`other`/`two`), and `org requests` are not built yet. |
+| Org mode: offline verification and revocation (Phase 4) | Append-only `signed_acts`, `org verify`, `org export`, signed revocations (`org revoke`), and compromised-key subtree re-issuance (`org recharter`) are not built yet. |
+| Org mode: attestation, signed settings, UI, IdP (Phase 5) | Hardware-token custody attestation, admin-signed `config.yaml`, desktop org screens, and OIDC/SCIM charter issuance are not built yet. |
 
 One deliberate deviation from the design: the core uses threads and blocking I/O rather than an async runtime. The socket protocol does not depend on it.
 

@@ -103,7 +103,7 @@ fn a_cassette_recorded_while_simulating_replays_without_simulating() {
 fn counting(values: Value, items: u64) -> Value {
     json!({"ritual":"counting","model":"mock/keyword",
         "reagents":{"data":{"select":["count","map","arithmetic"]}},
-        "essence":{"requests":1,"tool_calls":10,"items":items,"time":"10s"},
+        "mana":{"requests":1,"tool_calls":10,"items":items,"time":"10s"},
         "steps":[
             {"id":"answer","model":{"prompt":"your receipt"}},
             {"id":"n","operation":"data.count","arguments":{"value":values}},
@@ -308,7 +308,7 @@ fn branching_ritual() -> Value {
         "ritual": "branching",
         "model": "mock/keyword",
         "inputs": {"extra": {"type": "boolean", "default": true}},
-        "essence": {"requests": 4, "time": "10s"},
+        "mana": {"requests": 4, "time": "10s"},
         "steps": [
             {"id": "first", "model": {"prompt": "your receipt"}},
             {

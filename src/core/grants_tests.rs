@@ -303,7 +303,7 @@ fn review_reports_definition_changes_even_with_identical_effects() {
 fn replace_and_latest_views_report_older_job_and_rite_pins() {
     let home = Home::new("");
     let mut before = definition("reviewed");
-    before["essence"] = json!({"requests":0,"time":"1m"});
+    before["mana"] = json!({"requests":0,"time":"1m"});
     home.inscribe_def(before, false);
     grant_search(&home);
     home.call("job_create", json!({
@@ -334,7 +334,7 @@ fn replace_and_latest_views_report_older_job_and_rite_pins() {
 }
 
 #[test]
-fn review_includes_model_settings_essence_requirements_bindings_and_child_pins() {
+fn review_includes_model_settings_mana_requirements_bindings_and_child_pins() {
     let home = Home::new("");
     let child = |value| json!({
         "ritual":"helper", "steps":[{"id":"read","operation":"data.get",
@@ -344,7 +344,7 @@ fn review_includes_model_settings_essence_requirements_bindings_and_child_pins()
     let mut parent = definition("search");
     parent["model"] = json!("mock/keyword");
     parent["settings"] = json!({"temperature":0});
-    parent["essence"] = json!({"requests":1});
+    parent["mana"] = json!({"requests":1});
     parent["bindings"] = json!({"guide":{"content":"first guide"}});
     parent["steps"].as_array_mut().unwrap().extend([
         json!({"id":"classify","model":{"prompt":"classify","bind":["guide"]}}),
@@ -355,7 +355,7 @@ fn review_includes_model_settings_essence_requirements_bindings_and_child_pins()
     home.inscribe_def(child(2), true);
     parent["model"] = json!("mock/second");
     parent["settings"]["temperature"] = json!(0.2);
-    parent["essence"]["requests"] = json!(2);
+    parent["mana"]["requests"] = json!(2);
     parent["bindings"]["guide"]["content"] = json!("second guide");
     parent["reagents"]["mail"]["select"] = json!(["search", "read"]);
     parent["requires"].as_array_mut().unwrap().push(json!({"reagent":"mail","action":"read"}));
@@ -364,7 +364,7 @@ fn review_includes_model_settings_essence_requirements_bindings_and_child_pins()
     let diff = &review["effect_diff"][0];
     let changes = diff["definition_diff"].as_array().unwrap();
     for expected in [
-        "/model", "/settings/temperature", "/essence/requests", "/bindings/guide/hash",
+        "/model", "/settings/temperature", "/mana/requests", "/bindings/guide/hash",
         "/requires/1", "/steps/2/version", "/steps/2/hash",
     ] {
         assert!(changes.iter().any(|change| change["path"] == expected), "{expected}: {changes:?}");
@@ -386,13 +386,24 @@ fn review_fingerprints_binding_text_when_the_stored_fingerprint_is_wrong() {
 }
 
 #[test]
-fn confirmation_clause_words_are_reserved_ritual_names() {
+fn confirmation_clause_words_can_be_granted_and_confirmed() {
     let home = Home::new("");
     for name in ["confirm", "hash"] {
         let mut def = definition("read");
         def["ritual"] = json!(name);
-        let err = home.call("compile", json!({"definition":def})).unwrap_err();
-        assert!(err.message.contains("reserved"), "{err:?}");
+        home.inscribe_def(def.clone(), false);
+        home.call("grant", json!({
+            "ritual": name, "scopes": [{"reagent":"mail","select":["search"]}],
+            "on": {"folder":"Inbox"},
+        })).unwrap();
+        assert!(!missing(&home, json!({"target":name})));
+
+        def["description"] = json!("new version");
+        home.inscribe_def(def, true);
+        assert!(missing(&home, json!({"target":name})));
+        let review = home.call("grant_confirm", json!({"ritual":name})).unwrap();
+        home.call("grant_confirm", json!({"ritual":name,"expected_hash":review["hash"]})).unwrap();
+        assert!(!missing(&home, json!({"target":name})));
     }
 }
 

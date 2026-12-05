@@ -11,7 +11,7 @@ The seven examples use only a handful of moves. Almost every useful ritual is a 
 | **Read, then compute** | 3 | Text holds numbers or facts; the model copies them, code works with them |
 | **Two readings must agree** | 3 | You can get the same fact two independent ways; `if` + `data.assert` |
 | **Deterministic first** | 4 | Most inputs are already clear; branch so only the unclear ones reach a model |
-| **Bounded batch** | 5 | Many items; `each` + a child ritual + essence on the parent |
+| **Bounded batch** | 5 | Many items; `each` + a child ritual + mana on the parent |
 | **Read the record** | 5 | An answer surprises you; the exact payload and response are kept |
 | **Capability, not prompt** | 6 | An agent needs this job done; give it a saved ritual over MCP |
 | **Measure and watch** | 7 | The ritual matters; an assay set, a baseline, a scheduled check |

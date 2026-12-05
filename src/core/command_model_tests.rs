@@ -19,7 +19,7 @@ fn ritual(model: &str, retry: bool) -> Value {
         step["retry"] = json!(2);
     }
     json!({"ritual": format!("cmd-{}", model.replace('/', "-")), "inputs": {"text": {"type": "string"}},
-           "essence": {"requests": 5, "time": "30s"}, "steps": [step], "return": {"label": "${steps.c.output.label}"}})
+           "mana": {"requests": 5, "time": "30s"}, "steps": [step], "return": {"label": "${steps.c.output.label}"}})
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn a_drill_checks_a_routed_step_and_its_refused_choices() {
     h.inscribe_def(json!({
         "ritual": "router",
         "inputs": {"model": {"type": "string"}},
-        "essence": {"requests": 1},
+        "mana": {"requests": 1},
         "steps": [{"id": "c", "model": {"one_of": ["ollama/small", "ollama/big"], "choose": "${inputs.model}",
                    "prompt": "Classify", "schema": {"type": "object", "required": ["label"], "properties": {"label": {"type": "string"}}}}}],
         "return": {"label": "${steps.c.output.label}"}

@@ -11,7 +11,7 @@ Both layers must allow an operation for it to execute. Neither alone is sufficie
 
 ## 1. Enterprise Role Model
 
-Built-in roles are defined in `src/core/operators.rs` (`OperatorRole`) and seeded into SQLite on `Core::open` (`src/core/rbac.rs`, `seed_rbac`):
+Built-in roles are defined in `src/core/operators.rs` (`OperatorRole`) and seeded into SQLite on `Core::open` (`src/core/rbac.rs`, `seed_rbac`). Operator RPC access is a fixed allow-list per built-in role (`OperatorRole::allows`, `src/core/operators.rs`), and custom roles do not change it:
 
 | Role | Reagent Management | Ritual Management | Execution | Governance & Audit |
 |---|---|---|---|---|
@@ -31,7 +31,7 @@ Role definitions, resource permissions, and actor bindings live in four normaliz
 - **`operators`** — Ed25519 public key identity (`name`, `role`, `key`, `key_id`, `created`, `revoked`). Operator names are never reused; revocation sets a non-null `revoked` timestamp.
 - **`rbac_roles`** — Built-in and custom enterprise roles (`name`, `description`, `builtin`, `created`).
 - **`rbac_role_permissions`** — Explicit allow tuples `(role_name, resource_type, resource_pattern, action)` where:
-  - `resource_type` ∈ `{ rpc, reagent, ritual }`. **Only `reagent` permissions are enforced** (`Core::authorize_reagent`, `src/core/rbac.rs`). `rpc` and `ritual` permissions are stored and listed by `rbac_list`, but nothing checks them yet: an operator's RPC access comes from its built-in role, and custom roles do not change it.
+  - `resource_type` ∈ `{ rpc, reagent, ritual }`. `rpc` and `ritual` permissions in `rbac_role_permissions` are stored and listed by `rbac_list`, but **not enforced**. **Only `reagent` permissions are enforced** (`Core::authorize_reagent`, `src/core/rbac.rs`); operator RPC access comes from the built-in role allow-list (`OperatorRole::allows`, `src/core/operators.rs`), and custom roles do not change it.
   - `resource_pattern` supports exact names (`mail.locate`), prefix wildcards (`mail.*`), or `*`
   - `action` ∈ `{ invoke, read, write, manage, approve, audit, * }`
 - **`rbac_actor_roles`** — Many-to-many bindings `(actor_id, role_name, granted_by, granted_at, revoked_at)` indexed on active bindings (`WHERE revoked_at IS NULL`). Creating or revoking an operator via `operator_new` / `operator_add` / `operator_revoke` automatically syncs `rbac_actor_roles`.
@@ -51,9 +51,9 @@ Before **any** reagent call executes—and before `target_digest`, petition `pro
    - Emits a `rbac.denied` event on the summon ledger.
    - Returns `Err(Fail::Denied(...))`, aborting execution with zero side effects.
 
-The same guard also runs in `Run::load_images()` (`src/exec.rs`) before `sight.read_image` reads any image file from disk.
+The same guard also runs in `Run::step_images()` (`src/exec.rs`) before `sight.read_image` reads any image file from disk.
 
-With RBAC, ritual model steps and live session bids require reagent `write` permission on both `model.call` and the selected model, for example `model.ollama/qwen3`. A bid denied by either check does not spend request essence.
+With RBAC, ritual model steps and live session bids require reagent `write` permission on both `model.call` and the selected model, for example `model.ollama/qwen3`. A bid denied by either check does not spend request mana.
 
 ## 4. Production Hardening & Separation of Duties
 

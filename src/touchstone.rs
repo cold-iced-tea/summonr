@@ -17,9 +17,9 @@ pub enum Expected {
 /// children included.
 pub fn eligible(touchstone: &Ritual, effects: &[Effect], candidate: &Ritual) -> Result<(), String> {
     let name = &touchstone.ritual;
-    if touchstone.essence.requests != Some(0) {
+    if touchstone.mana.requests != Some(0) {
         return Err(format!(
-            "touchstone `{name}` must declare `essence: {{requests: 0}}` so it can never call a model"
+            "touchstone `{name}` must declare `mana: {{requests: 0}}` so it can never call a model"
         ));
     }
     if let Some(e) = effects.iter().find(|e| e.kind == "model") {
@@ -72,7 +72,7 @@ mod tests {
 
     #[test]
     fn touchstone_must_be_pure() {
-        let t = def(json!({"ritual":"t","model":"mock/a","inputs":{"form":{"type":"string"}},"essence":{"requests":0},"steps":[{"id":"m","model":{"prompt":"p"}}]}));
+        let t = def(json!({"ritual":"t","model":"mock/a","inputs":{"form":{"type":"string"}},"mana":{"requests":0},"steps":[{"id":"m","model":{"prompt":"p"}}]}));
         let model = Effect { kind: "model".into(), effect: "read".into(), determinism: "probabilistic".into(), ..pure_effect() };
         let err = eligible(&t, &[model], &candidate()).unwrap_err();
         assert!(err.contains("model"), "{err}");
@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn touchstone_must_not_write() {
-        let t = def(json!({"ritual":"t","inputs":{"form":{"type":"string"}},"essence":{"requests":0},"steps":[]}));
+        let t = def(json!({"ritual":"t","inputs":{"form":{"type":"string"}},"mana":{"requests":0},"steps":[]}));
         let write = Effect { what: "mail.move".into(), effect: "write".into(), ..pure_effect() };
         let err = eligible(&t, &[write], &candidate()).unwrap_err();
         assert!(err.contains("mail.move"), "{err}");
@@ -95,16 +95,16 @@ mod tests {
 
     #[test]
     fn touchstone_inputs_must_match() {
-        let t = def(json!({"ritual":"t","inputs":{"form":{"type":"integer"}},"essence":{"requests":0},"steps":[]}));
+        let t = def(json!({"ritual":"t","inputs":{"form":{"type":"integer"}},"mana":{"requests":0},"steps":[]}));
         let err = eligible(&t, &[pure_effect()], &candidate()).unwrap_err();
         assert!(err.contains("`form`"), "{err}");
-        let t = def(json!({"ritual":"t","inputs":{},"essence":{"requests":0},"steps":[]}));
+        let t = def(json!({"ritual":"t","inputs":{},"mana":{"requests":0},"steps":[]}));
         assert!(eligible(&t, &[], &candidate()).unwrap_err().contains("`form`"));
     }
 
     #[test]
     fn eligible_touchstone_passes() {
-        let t = def(json!({"ritual":"t","inputs":{"form":{"type":"string"}},"essence":{"requests":0},"steps":[]}));
+        let t = def(json!({"ritual":"t","inputs":{"form":{"type":"string"}},"mana":{"requests":0},"steps":[]}));
         assert_eq!(eligible(&t, &[pure_effect()], &candidate()), Ok(()));
     }
 }

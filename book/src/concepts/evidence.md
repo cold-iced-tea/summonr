@@ -61,7 +61,7 @@ summonr petition deny p-bd5c4a92      # discard it
 
 Permitting checks the intersection of the original and current grants before reading the target's digest. The adapter checks that digest once at the write boundary. A changed or vanished resource can make the approval `stale` (exit 5).
 
-Filing also authorizes the write before reading the digest. Supported bindings include Git branch heads for `push` and `merge_ff`, the pull request's head commit and base for `gh.pr_merge`, file and mail state, HTTP observations, and commands with a configured `digest_command`. A supported probe that fails prevents filing. A step without a binding must explicitly say `unbound: true`. Preview and the petition show that policy. A legacy petition with no recorded binding requires `permit --unbound` (keyword spelling `permit ID unbound`). `summonr petition permit --all --unbound` gives blanket approval to every pending petition, including all pending legacy unbound petitions. A permitted write has ten minutes to finish.
+Filing also authorizes the write before reading the digest. Supported bindings include Git branch heads for `push` and `merge_ff`, HEAD and the staged tree for `git.commit`, the pull request's head commit and base for `gh.pr_merge`, file and mail state, HTTP observations, and commands with a configured `digest_command`. A supported probe that fails prevents filing. A step without a binding must explicitly say `unbound: true`. Preview and the petition show that policy. A legacy petition with no recorded binding requires `permit --unbound` (keyword spelling `permit ID unbound`). `summonr petition permit --all --unbound` gives blanket approval to every pending petition, including all pending legacy unbound petitions. A permitted write has ten minutes to finish.
 
 Otherwise permitting runs the operation under the ritual's **current** grants and runs its verification. Each petition is atomically claimed as `executing` before action, then becomes `applied`, `unverified`, `failed`, `stale`, or `denied`. An interrupted claim becomes `unknown` on recovery and is never automatically retried. When you name several ids, all of them must be pending before any is acted on.
 
@@ -80,7 +80,7 @@ summonr ledger s-68df2d99         # just the event log
 It contains:
 
 - ritual name, version and content hash; the effective model;
-- the resolved inputs and essence;
+- the resolved inputs and mana;
 - for each model request: the **exact payload** sent to the backend; a context manifest (instructions, each binding with its hash and size, the task); the response; reported usage and whether it is exact or estimated; load, prompt, eval and total timing; and how structure was enforced;
 - every operation, refusal, check, hold, child summon, abstention, and release of a model;
 - the outcome, result or partial result, and error.

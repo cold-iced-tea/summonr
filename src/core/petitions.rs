@@ -331,6 +331,18 @@ impl Core {
                 Fail::Denied("petition has no authority snapshot. Reconcile or deny it.".into())
             })?;
             let grants = ritual::intersect_grants(&current, snapshot);
+            let grants = match self.org_mode() {
+                Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => grants,
+                Err(e) => return Err(Fail::Denied(format!("org state unavailable: {e}"))),
+                Ok(super::org::OrgMode::Active) => {
+                    let actor = self.owner_of(&pet.summon).flatten()
+                        .ok_or_else(|| Fail::Denied("this petition has no chartered originating principal".into()))?;
+                    let ritual: String = self.db.lock().unwrap().query_row(
+                        "SELECT ritual FROM summons WHERE id=?1", params![pet.summon], |row| row.get(0),
+                    ).map_err(|e| Fail::Failed(e.to_string()))?;
+                    self.org_limit_grants(&actor, &ritual, &grants).map_err(Fail::Denied)?
+                }
+            };
             let selected = Mutex::new(pet.selection.clone());
             let auth = reagent::Authority {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,

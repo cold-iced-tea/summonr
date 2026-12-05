@@ -1,5 +1,5 @@
 //! Strict socket request DTOs. Arbitrary ritual inputs remain task-owned JSON.
-use crate::{ritual::Essence, rpc::RpcErr};
+use crate::{ritual::Mana, rpc::RpcErr};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -10,7 +10,14 @@ pub trait Validate {
     }
 }
 pub fn decode<T: DeserializeOwned + Validate>(value: Value) -> Result<T, RpcErr> {
-    let request: T = serde_json::from_value(value).map_err(|e| RpcErr::invalid(e.to_string()))?;
+    let request: T = serde_json::from_value(value).map_err(|e| {
+        let message = e.to_string();
+        if message.contains("unknown field `essence`") && message.contains("`mana`") {
+            RpcErr::invalid(format!("{message}. Send `mana` instead of `essence`."))
+        } else {
+            RpcErr::invalid(message)
+        }
+    })?;
     request.validate().map_err(RpcErr::invalid)?;
     Ok(request)
 }
@@ -84,7 +91,7 @@ pub struct Invoke {
     pub cassette_replay: Option<String>,
     pub idempotency_key: Option<String>,
     #[serde(default)]
-    pub limits: Essence,
+    pub limits: Mana,
     /// Set only inside the core for drills: model answers are scripted, so
     /// no backend is consulted for drift. Never read from a request.
     #[serde(skip)]
@@ -194,7 +201,7 @@ pub struct SessionOpen {
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
     #[serde(default)]
-    pub essence: Essence,
+    pub mana: Mana,
 }
 impl Validate for SessionOpen {
     fn validate(&self) -> Result<(), String> {
@@ -238,7 +245,7 @@ pub struct SessionImbue {
     pub model: Option<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
-    pub essence: Option<Essence>,
+    pub mana: Option<Mana>,
 }
 impl Validate for SessionImbue {}
 #[derive(Deserialize)]

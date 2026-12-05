@@ -132,7 +132,7 @@ impl ChatReq<'_> {
 
     fn wire_generation_cap(&self, protocol: &str) -> Result<Option<u64>, String> {
         match self.generation_cap(protocol)?.map(|cap| cap.tokens) {
-            Some(0) => Err("no token essence remains for generation".into()),
+            Some(0) => Err("no token mana remains for generation".into()),
             cap => Ok(cap),
         }
     }
@@ -737,7 +737,7 @@ fn resolve_generation_cap(
         }
         (None, None) => None,
     };
-    let cap = [(remaining_tokens, "essence"), (provider_tokens, "provider"), (explicit, "ritual")]
+    let cap = [(remaining_tokens, "mana"), (provider_tokens, "provider"), (explicit, "ritual")]
         .into_iter()
         .filter_map(|(tokens, source)| tokens.map(|tokens| (tokens, source)))
         .min_by_key(|(tokens, _)| *tokens)
@@ -1039,6 +1039,24 @@ fn fetch_v1_models(base_url: &str, api_key: Option<&str>, anthropic: bool) -> Op
     http_with_headers("GET", &url, None, &headers, Some(Duration::from_secs(5))).ok()
 }
 
+/// Discover the model IDs advertised by an inference provider before a demo run.
+pub(crate) fn served_models(cfg: &crate::util::Config, provider: &str) -> Result<Vec<String>, String> {
+    let (kind, key) = resolve_protocol(provider)?;
+    let url = cfg.backend_url_for(&format!("{provider}/models"));
+    let models = match kind {
+        "ollama" => http_with_timeout("GET", &format!("{url}/api/tags"), None, Some(Duration::from_secs(5)))?,
+        "openai" | "anthropic" => fetch_v1_models(&url, key.as_deref(), kind == "anthropic")
+            .ok_or_else(|| format!("cannot list models from provider {provider}"))?,
+        _ => return Err("the demo requires an Ollama, OpenAI-compatible, or Anthropic model".into()),
+    };
+    let (list, name) = if kind == "ollama" { ("models", "name") } else { ("data", "id") };
+    Ok(models[list].as_array().into_iter().flatten()
+        .filter_map(|entry| entry[name].as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Fingerprints for several models, asking an Ollama or `/v1/models` server
 /// once per endpoint rather than once per model.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1217,13 +1235,13 @@ mod tests {
 
     #[test]
     fn provider_output_cap_uses_the_smallest_limit_in_every_http_payload() {
-        for (essence, provider, ritual, expected, source) in [
+        for (mana, provider, ritual, expected, source) in [
             (Some(7), Some(6), Some(5), 5, "ritual"),
             (Some(7), Some(5), Some(6), 5, "provider"),
-            (Some(5), Some(6), Some(7), 5, "essence"),
-            (Some(5), Some(5), Some(5), 5, "essence"),
+            (Some(5), Some(6), Some(7), 5, "mana"),
+            (Some(5), Some(5), Some(5), 5, "mana"),
             (Some(7), None, Some(5), 5, "ritual"),
-            (Some(7), None, None, 7, "essence"),
+            (Some(7), None, None, 7, "mana"),
             (None, Some(5), None, 5, "provider"),
         ] {
             for setting in ["max_tokens", "num_predict"] {
@@ -1232,7 +1250,7 @@ mod tests {
                     .unwrap_or_default();
                 let req = ChatReq {
                     model: "test", system: "", user: "hello", schema: None,
-                    settings: &settings, timeout: None, max_output_tokens: essence,
+                    settings: &settings, timeout: None, max_output_tokens: mana,
                     provider_output_tokens: provider,
                     images: &[],
                 };
@@ -1269,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_cap_respects_remaining_essence_and_explicit_smaller_limits() {
+    fn generation_cap_respects_remaining_mana_and_explicit_smaller_limits() {
         for (requested, expected) in [(None, 7), (Some(-1), 7), (Some(100), 7), (Some(3), 3)] {
             let settings = requested
                 .map(|n| BTreeMap::from([("num_predict".into(), json!(n))]))
@@ -1335,13 +1353,13 @@ mod tests {
         };
         assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None)
             .unwrap_err()
-            .contains("no token essence"));
+            .contains("no token mana"));
         assert!(openai_payload("openai", "test", &req, ImageMode::Inline, None)
             .unwrap_err()
-            .contains("no token essence"));
+            .contains("no token mana"));
         assert!(anthropic_payload("test", &req, ImageMode::Inline)
             .unwrap_err()
-            .contains("no token essence"));
+            .contains("no token mana"));
     }
 
     #[test]
@@ -1910,7 +1928,7 @@ mod tests {
         std::fs::write(&ritual, json!({
             "ritual": name,
             "model": format!("{name}/m"),
-            "essence": {"requests": 1, "time": "5s"},
+            "mana": {"requests": 1, "time": "5s"},
             "steps": [{"id": "answer", "model": {"prompt": "hello"}}],
             "return": {"answer": "${steps.answer.output}"},
         }).to_string()).unwrap();
@@ -1974,7 +1992,7 @@ mod tests {
         std::fs::write(&ritual, r#"
 ritual: attune-evidence
 model: attune-evidence/m
-essence: {tokens: 500, requests: 2, time: 5s}
+mana: {tokens: 500, requests: 2, time: 5s}
 steps:
   - id: prompted
     model:
@@ -2032,7 +2050,7 @@ return: {answer: '${steps.prompted.output}'}
         std::fs::write(&ritual, r#"
 ritual: cap-test
 model: cap-test/test
-essence: {tokens: 1200, requests: 2, time: 5s}
+mana: {tokens: 1200, requests: 2, time: 5s}
 steps:
   - id: first
     model: {prompt: hello}
@@ -2059,9 +2077,9 @@ return: {answer: '${steps.second.output}'}
                 .filter(|event| event["kind"] == kind)
                 .collect::<Vec<_>>();
             assert_eq!(events.len(), 2);
-            for (event, (tokens, source)) in events.into_iter().zip([(1024, "provider"), (1000, "essence")]) {
+            for (event, (tokens, source)) in events.into_iter().zip([(1024, "provider"), (1000, "mana")]) {
                 assert_eq!(event["data"]["payload"]["max_tokens"], tokens);
-                let enforcement = &event["data"]["essence_enforcement"];
+                let enforcement = &event["data"]["mana_enforcement"];
                 assert_eq!(enforcement["generation_cap"], tokens);
                 assert_eq!(enforcement["generation_cap_source"], source);
             }

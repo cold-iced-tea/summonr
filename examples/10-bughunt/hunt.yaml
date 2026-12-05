@@ -17,7 +17,7 @@ inputs:
 requires:
   - {reagent: file, action: walk, on: {root: "${inputs.root}"}}
   - {reagent: file, action: read_text, on: {root: "${inputs.root}"}}
-essence: {requests: 400, time: 3h}
+mana: {requests: 400, time: 3h}
 steps:
   - id: walked
     each: dir in inputs.dirs

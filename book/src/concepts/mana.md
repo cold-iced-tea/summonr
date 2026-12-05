@@ -1,9 +1,9 @@
-# Essence: limits
+# Mana: limits
 
-**Essence** is a summon's resource budget. A ritual declares it:
+A ritual declares **mana** (the most a run may spend) with a top-level `mana:` field:
 
 ```yaml
-essence: {requests: 60, tokens: 400000, time: 30m}
+mana: {requests: 60, tokens: 400000, time: 30m}
 ```
 
 | Field | Counts | Notes |
@@ -15,9 +15,13 @@ essence: {requests: 60, tokens: 400000, time: 30m}
 
 Every field is optional. A field you leave out is unlimited.
 
+If an older ritual declares `essence:`, rename that field to `mana:` before compiling. For session limits, use `given requests=2` or `--arg requests=2`. MCP invocation overrides still use `limits`.
+
+Saved versions keep their existing hashes and grants. Inscribing a translated definition records a new hash. The records API displays the stored budget as `mana`. Earlier signed receipts still use the field name they originally signed.
+
 ## Shared with every ancestor
 
-A child ritual has its own essence **and** draws on every ancestor's. Each model request is charged to the child's meter and to each parent's. A descendant can never exceed a parent's ceiling, however generous its own declaration.
+A child ritual has its own mana **and** draws on every ancestor's. Each model request is charged to the child's meter and to each parent's. A descendant can never exceed a parent's ceiling, however generous its own declaration.
 
 In the demo, each `classify-message` call allows 1 request and 20,000 tokens, and all of them together are bounded by `inbox-triage`'s 60 requests and 400,000 tokens.
 
@@ -43,7 +47,7 @@ Mock token counts are estimates (characters ÷ 4) and are labeled `estimated`.
 
 ## Exhaustion in a batch
 
-When essence runs out inside an `each`, the batch stops and reports exactly where it got to:
+When mana runs out inside an `each`, the batch stops and reports exactly where it got to:
 
 ```json
 "counts": {

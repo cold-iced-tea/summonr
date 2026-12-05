@@ -27,7 +27,7 @@ requires:
   - reagent: file
     action: read_text
     on: {root: /absolute/documents}
-essence: {requests: 0, tool_calls: 1, time: 5s}
+mana: {requests: 0, tool_calls: 1, time: 5s}
 steps:
   - id: document
     operation: file.read_text

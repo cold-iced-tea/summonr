@@ -26,7 +26,7 @@ mkdir -p "$SUMMONR_HOME/config"
 echo 'ollama_url: "http://127.0.0.1:11434"' > "$SUMMONR_HOME/config/config.yaml"
 ```
 
-Examples 02–05 name `ollama/qwen3:4b`. Use another model with `--model ollama/<name>`, or `--model mock/keyword` to exercise enum-based mechanics without a model (note: `03-receipt-total` asks the model to extract structured numeric line items, which requires a real model or a scripted `drill`).
+Examples 02–05 name `ollama/qwen3:4b`. Start Ollama and run `ollama pull qwen3:4b`, or select another configured model with `--model PROVIDER/NAME`.
 
 `08-sight` and `09-redact-document` take their directories as inputs, so they are saved as they are, and you grant the directory those inputs may lie under with `--under`. The run then holds only the root it was given. Drill `08-sight` with no vision model:
 

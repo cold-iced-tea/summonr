@@ -38,11 +38,12 @@ style: keyword
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `default_model` | unset | Model for `summonr demo` when no `--model` is supplied. |
 | `ollama_url` | see below | Ollama server. `http://` is added if no scheme is given. |
 | `openai_url` | `https://api.openai.com` | OpenAI-compatible endpoint for `openai/<model>` (or `SUMMONR_OPENAI_URL`) |
 | `anthropic_url` | `https://api.anthropic.com` | Anthropic Messages endpoint for `anthropic/<model>` (or `SUMMONR_ANTHROPIC_URL`) |
 | `providers` | none | [Named model providers](#http-model-providers) for `<provider>/<model>`. `kind: command` runs a [local program](#command-providers). |
-| `pricing` | none | Per-model USD/Mtok rate card (`<provider>/<model>` or `<provider>/*`: `{input_per_mtok_usd, output_per_mtok_usd}`) used by `essence.cost` |
+| `pricing` | none | Per-model USD/Mtok rate card (`<provider>/<model>` or `<provider>/*`: `{input_per_mtok_usd, output_per_mtok_usd}`) used by `mana.cost` |
 | `mail_root` | none | Mailbox root for the `mail` reagent. Required to use it. |
 | `max_active_runs` | `16` | Maximum admitted active top-level invocations; excess requests receive `busy` |
 | `repos` | none | Repositories the `git`, `gh` and `trial` reagents may act on: `NAME: {path, trunk, remote, test, disposable}`. See [Repositories](../guides/repositories.md). |
@@ -80,7 +81,7 @@ providers:
 | `max_output_tokens` | Optional positive integer. Caps generated tokens per request across all models on this provider. |
 | `attunement` | Optional schema and seed declarations for `openai` and `ollama` providers. |
 
-Summonr applies the smallest of the provider cap, remaining token essence, and
+Summonr applies the smallest of the provider cap, remaining token mana, and
 the ritual's generation setting. See [Generation limits](ritual-format.md#generation-limits)
 for the preview and record fields. Command providers have no generation-limit
 argument and reject `max_output_tokens` in their configuration.
@@ -163,7 +164,7 @@ How a call works:
   first, since agent CLIs often print one. Prose around it, a second fence, or
   a mismatch make the step `invalid`, which `retry` and `fallback` handle as
   for any model.
-- **Limits.** Each call is one request against `essence.requests`. Token counts
+- **Limits.** Each call is one request against `mana.requests`. Token counts
   are estimated (about four bytes per token), since a program reports none.
   `num_predict`-style caps cannot be applied. On timeout or `stop`, the
   program's whole process group is killed.

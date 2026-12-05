@@ -29,7 +29,7 @@ An agent can call a saved ritual over MCP, but it cannot inscribe, grant, pick a
 
 The contract:
 
-- **A shared, pinned contract.** Both sides agree on a ritual by content hash. Its inputs, return schema, model sites, effects and essence are visible to both through `rehearse`, before work starts.
+- **A shared, pinned contract.** Both sides agree on a ritual by content hash. Its inputs, return schema, model sites, effects and mana are visible to both through `rehearse`, before work starts.
 - **Authority on each side stays local.** The caller's grants never transfer. The callee runs the work under its own grants, narrowed to what the contract requires, as child rituals are narrowed.
 - **Budgets enforced in between.** Requests, tokens, time, tool calls and items are capped by whichever side is stricter, and exhaustion ends the work with a recorded account rather than a partial claim of success.
 - **Evidence returned with the result.** The callee returns a ritual proof alongside the answer, so the caller can check what was done instead of trusting the reply.

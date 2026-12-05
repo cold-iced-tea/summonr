@@ -5,7 +5,7 @@ inputs:
   delivery: {type: object}
 reagents:
   data: {select: [compare]}
-essence: {requests: 0, tool_calls: 2, time: 5s}
+mana: {requests: 0, tool_calls: 2, time: 5s}
 steps:
   - id: small
     operation: data.compare

@@ -36,7 +36,7 @@ fn trial_home(f: &Fixture) -> Home {
     ));
     h.inscribe_def(json!({
         "ritual": "run-trial",
-        "essence": {"requests":0,"time":"10s"},
+        "mana": {"requests":0,"time":"10s"},
         "reagents": {"trial":{"select":["run"]}},
         "requires": [{"reagent":"trial","action":"run","on":{"repo":"demo"}}],
         "steps": [{"id":"test","operation":"trial.run","arguments":{"repo":"demo"}}],

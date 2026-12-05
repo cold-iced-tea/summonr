@@ -158,7 +158,7 @@ impl Render for Drafts {
                     INK,
                 ));
             }
-            for (key, value) in review["essence"].as_object().into_iter().flatten() {
+            for (key, value) in review["mana"].as_object().into_iter().flatten() {
                 content = content.child(type_line(format!("{key}   {}", label(value)), 14., DIM));
             }
             content = content.child(

@@ -16,13 +16,6 @@ fn is_language_v1(v: &u32) -> bool {
     *v == 1
 }
 
-pub(crate) fn check_reserved_name(name: &str) -> Result<(), String> {
-    if matches!(name, "confirm" | "hash") {
-        return Err(format!("ritual name `{name}` is a reserved grant clause"));
-    }
-    Ok(())
-}
-
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Ritual {
@@ -50,7 +43,7 @@ pub struct Ritual {
     #[serde(default)]
     pub requires: Vec<Requirement>,
     #[serde(default)]
-    pub essence: Essence,
+    pub mana: Mana,
     #[serde(default)]
     pub drift: DriftPolicy,
     pub steps: Vec<Step>,
@@ -451,7 +444,7 @@ impl Requirement {
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Essence {
+pub struct Mana {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -698,3 +691,5 @@ pub fn contract_message(errors: &[String]) -> String {
         ),
     }
 }
+
+pub(crate) use parse::{canonical_value, decode_stored, decode_stored_value, definition_error, legacy_content_hash};

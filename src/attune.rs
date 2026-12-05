@@ -38,7 +38,7 @@ impl ProbeErr {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Unreachable(message) | Self::Failed(message) => message,
-            Self::Exhausted => "probe essence exhausted",
+            Self::Exhausted => "probe mana exhausted",
         }
     }
 }

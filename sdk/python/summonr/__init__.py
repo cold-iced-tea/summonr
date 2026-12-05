@@ -252,7 +252,7 @@ class _File:
 
 
 class Ritual:
-    def __init__(self, name, *, description='', model=None, settings=None, essence=None,
+    def __init__(self, name, *, description='', model=None, settings=None, mana=None,
                  reagents=None, requires=None, bindings=None, drift=None, window=None):
         _segment(name)
         self._definition = {'language_version':1, 'ritual':name, 'steps':[], 'inputs':{},
@@ -263,7 +263,7 @@ class Ritual:
         self.data = _Data(self)
         self.file = _File(self)
         for key,value in [('description',description), ('model',model), ('settings',settings),
-                          ('essence',essence), ('requires',requires), ('bindings',bindings), ('drift',drift), ('window',window)]:
+                          ('mana',mana), ('requires',requires), ('bindings',bindings), ('drift',drift), ('window',window)]:
             if value is not None and value != '':
                 self._definition[key] = copy.deepcopy(value)
         for key,value in (reagents or {}).items():

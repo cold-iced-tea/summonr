@@ -7,7 +7,7 @@ bindings:
   teams: {document: teams.md}
 model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence: {requests: 1, tokens: 8000, time: 2m}
+mana: {requests: 1, tokens: 8000, time: 2m}
 steps:
   - id: route
     model:

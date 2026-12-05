@@ -18,7 +18,7 @@ bindings:
   teams: {document: teams.md}
 model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence: {requests: 1, tokens: 8000, time: 2m}
+mana: {requests: 1, tokens: 8000, time: 2m}
 steps:
   - id: route
     model:
@@ -50,7 +50,7 @@ Four choices make this judgment safe to rely on:
 | `schema` with an `enum` | The model can only answer from your list. Ollama constrains decoding to the schema, and Summonr checks the result again. |
 | `abstain` in the enum, plus `abstain_if` | "Too vague to route" is a real answer. It becomes the `abstained` outcome, not a guess dressed up as a decision. |
 | `bindings: teams.md` | The routing rules live in a document, embedded and hashed when the ritual is saved. Change the rules, and you get a new version, not silent drift. |
-| `essence: {requests: 1}` | One ticket, one model call. No retries, loops, or surprises. |
+| `mana: {requests: 1}` | One ticket, one model call. No retries, loops, or surprises. |
 
 `teams.md` is plain Markdown:
 
@@ -115,4 +115,4 @@ The record holds the exact payload sent to Ollama (system message with the embed
 
 - Add a fourth team (`shipping`) to the enum and to `teams.md`.
 - Remove `abstain` from the enum and feed it `"it doesn't work"` a few times. Without a way out, the model is forced to guess.
-- Run the injection ticket with `--model mock/keyword`. The mock matches words, sees "billing", and routes it there: exactly the mistake a careless model makes. It is still only one of four labels, because the structure doesn't change with the model.
+- Try the injection ticket with another configured model and compare its proposed team and reason. The schema still limits the response to one of the four labels.

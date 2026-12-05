@@ -1,6 +1,6 @@
 # Pure data operations
 
-The `data` reagent contains deterministic functions over explicit arguments. It has no ambient access to files, network, time, randomness, or models. Declare selected operations under `reagents.data.select`; pure operations need no external-resource grant. They consume `essence.tool_calls`, not model-request or token essence. Collection operators also consume `essence.items`. All data arguments must fit within 1 MiB of encoded JSON. New standard-library results have the same byte cap; arrays are bounded to 10,000 elements.
+The `data` reagent contains deterministic functions over explicit arguments. It has no ambient access to files, network, time, randomness, or models. Declare selected operations under `reagents.data.select`; pure operations need no external-resource grant. They consume `mana.tool_calls`, not model-request or token mana. Collection operators also consume `mana.items`. All data arguments must fit within 1 MiB of encoded JSON. New standard-library results have the same byte cap; arrays are bounded to 10,000 elements.
 
 | Operation | Arguments | Output and failure behavior |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ list, or no element is certain, the result stays nullable.
 ```yaml
 reagents:
   data: {select: [parse_json, sum_integers]}
-essence: {requests: 0, tool_calls: 2, time: 5s}
+mana: {requests: 0, tool_calls: 2, time: 5s}
 ```
 
 Run it in an isolated home:
@@ -107,7 +107,7 @@ Unstructured receipt interpretation would be a separate judgment step. If a mode
 ```yaml
 reagents:
   data: {select: [map, filter, fold, arithmetic]}
-essence: {requests: 0, items: 100, tool_calls: 100, time: 5s}
+mana: {requests: 0, items: 100, tool_calls: 100, time: 5s}
 steps:
   - id: doubled
     operation: data.map

@@ -58,6 +58,8 @@ pub struct Op {
     pub record: Option<String>,
     pub replay: Option<String>,
     pub strict: bool,
+    /// Approve the demo's held write without an interactive prompt.
+    pub yes: bool,
     pub simulate: bool,
     pub baseline: bool,
     /// An assay that performs its writes for real.
@@ -76,6 +78,14 @@ pub struct Op {
     pub schema: Option<String>,
     pub session: Option<String>,
     pub format: Option<String>,
+    /// Org charter clauses.
+    pub parent: Option<String>,
+    pub scope: Option<String>,
+    pub signing: Option<String>,
+    pub custody: Option<String>,
+    pub template: Option<String>,
+    pub expires: Option<String>,
+    pub seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,7 +167,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "imbue",
         "configure",
         true,
-        "Set model settings or essence limits on a live summon session",
+        "Set model settings or mana limits on a live summon session",
     ),
     (
         "bid",
@@ -246,6 +256,12 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Manage RBAC operator keys and roles: new, add, list, revoke",
     ),
     (
+        "org",
+        "",
+        false,
+        "Signed org tree: init, charter, admit, activate, tree, show",
+    ),
+    (
         "rbac",
         "",
         false,
@@ -292,13 +308,13 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "key",
         "",
         false,
-        "Manage offline root keys and delegated familiar grants",
+        "Manage keys: new FILE, init-root FILE, sign-grant ...",
     ),
     (
         "demo",
         "",
         false,
-        "Run an ephemeral Git-repo playground with a held petition and automatic cleanup",
+        "Watch an agent hit a grant boundary, exhaust its budget, and ask before committing",
     ),
     ("graveyard", "history", false, "List ended summons"),
     (
@@ -458,6 +474,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("rite", Arity::Dispatcher),
     ("audit", Arity::Dispatcher),
     ("operator", Arity::Dispatcher),
+    ("org", Arity::Dispatcher),
     ("rbac", Arity::Dispatcher),
     ("daemon", Arity::Max(0, "daemon takes no positional arguments")),
     ("scry", Arity::Max(1, "scry takes at most one summon")),
@@ -607,7 +624,6 @@ fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
             | "schema"
             | "session"
             | "format"
-            | "hash"
     );
     is_value_kw
         && matches!(
@@ -664,6 +680,7 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ),
     ("confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
     ("hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
+    ("yes", "--yes", "Approve the demo commit without prompting"),
     ("unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
     (
         "against SET",
@@ -745,6 +762,13 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ("session ID", "--session ID", "Live summon session ID for inscribe"),
     ("format FMT", "--format FMT", "Output format (json or ndjson) for audit export"),
     ("to TASK", "--task TASK", "Prompt or task text for an interactive bid"),
+    ("parent P", "--parent P", "With org charter: parent principal name or `root`"),
+    ("scope FILE", "--scope FILE", "With org charter: JSON/YAML scope file"),
+    ("signing KEYFILE", "--signing KEYFILE", "With org charter: parent or root private key file"),
+    ("custody C", "--custody C", "With org charter: key custody (device, token, hosted)"),
+    ("template T", "--template T", "With org charter: role template (admin, reviewer, auditor, member)"),
+    ("expires DUR", "--expires DUR", "With org charter: charter lifetime duration (e.g. 30d)"),
+    ("seq N", "--seq N", "With org charter: charter sequence number (default 1)"),
 ];
 
 const KEYWORDS: &[&str] = &[
@@ -764,13 +788,9 @@ const KEYWORDS: &[&str] = &[
     "reading",
     "version",
     "replacement",
-    "confirm",
-    "unbound",
-    "hash",
     "against",
     "recording",
     "replaying",
-    "strict",
     "simulating",
     "baseline",
     "live",
@@ -810,17 +830,52 @@ fn takes_target(canonical: &str) -> bool {
     VERBS.iter().any(|(r, _, t, _)| *r == canonical && *t)
 }
 
-fn is_clause_start(tok: &str) -> bool {
-    tok.starts_with("--") || KEYWORDS.contains(&tok)
-}
+const ORG_CHARTER_KEYWORDS: &[&str] = &[
+    "parent", "scope", "signing", "custody", "template", "expires", "seq",
+];
 
 struct Cur<'a> {
     a: &'a [String],
     i: usize,
+    verb: &'static str,
     clauses: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> Cur<'a> {
+    fn subcommand(&self) -> Option<&str> {
+        self.a.get(1).map(String::as_str)
+    }
+
+    fn allows_scoped_clause(&self, tok: &str) -> bool {
+        match self.verb {
+            "grant" => matches!(tok, "confirm" | "hash"),
+            "invoke" | "rehearse" => tok == "strict",
+            "petition" => self.subcommand() == Some("permit") && tok == "unbound",
+            "demo" => tok == "yes",
+            "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
+            _ => false,
+        }
+    }
+
+    fn is_keyword(&self, tok: &str, pos: usize) -> bool {
+        if KEYWORDS.contains(&tok) {
+            return true;
+        }
+        // A bare word fills the required ritual name before it can be a
+        // command-local clause. The optional name in `allow check` also
+        // takes precedence. Use `allow check --confirm` for a ritual named check.
+        let name_operand = match self.verb {
+            "grant" => pos == 1 || (pos == 2 && self.subcommand() == Some("check")),
+            "invoke" | "rehearse" => pos == 1,
+            _ => false,
+        };
+        !name_operand && self.allows_scoped_clause(tok)
+    }
+
+    fn is_clause_start(&self, tok: &str, pos: usize) -> bool {
+        tok.starts_with("--") || self.is_keyword(tok, pos)
+    }
+
     fn peek(&self) -> Option<&'a str> {
         self.a.get(self.i).map(|s| s.as_str())
     }
@@ -944,7 +999,7 @@ pub fn parse_cli(args: &[String]) -> Result<Op, ParseError> {
 }
 
 fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
-    let mut cur = Cur { a: args, i: 0, clauses: BTreeMap::new() };
+    let mut cur = Cur { a: args, i: 0, verb: "", clauses: BTreeMap::new() };
     let mut op = Op::default();
     let first = match cur.next() {
         Some(f) => f,
@@ -956,6 +1011,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         other => canonical_verb(other)
             .ok_or_else(|| cur.err(0, "unknown command", "summonr help"))?,
     };
+    cur.verb = verb;
     op.verb = verb.to_string();
     // `CMD --help` / `-h` shows that command's help. Tokens before the first
     // `--help` / `-h` stay lenient so an invalid flag earlier on the line does
@@ -967,8 +1023,9 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         let before = &args[1..help_pos];
         op.positionals = before
             .iter()
-            .take_while(|t| !is_clause_start(t) && *t != "-h")
-            .cloned()
+            .enumerate()
+            .take_while(|(i, t)| !cur.is_clause_start(t, i + 1) && *t != "-h")
+            .map(|(_, token)| token.clone())
             .collect();
         let mut returning_seen = false;
         if before.iter().any(|a| a == "--json") {
@@ -1002,7 +1059,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
                 if verb == "banish" && t == "all" {
                     // `banish all` is the keyword spelling of `stop --all`;
                     // let the clause loop parse `all` and reject stray words.
-                } else if KEYWORDS.contains(&t) {
+                } else if cur.is_keyword(t, cur.i) {
                     if let Some(what) = required_target_kind(verb) {
                         let next = cur.a.get(cur.i + 1).map(String::as_str);
                         if is_flag_escaped_target(t, next) {
@@ -1026,7 +1083,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         }
     }
     while let Some(t) = cur.peek() {
-        if is_clause_start(t) || t == "-h" {
+        if cur.is_clause_start(t, cur.i) || t == "-h" {
             break;
         }
         cur.next();
@@ -1112,6 +1169,80 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
             return Err(cur.err(max + 1, format!("unexpected word `{word}`: {why}"), ""));
         }
     }
+    if verb == "org" {
+        let sub = op.positionals.first().map(String::as_str);
+        let is_charter = sub == Some("charter");
+        if sub == Some("init") && op.key.is_none() {
+            return Err(cur.err(last, "`org init` requires `key ed25519:...` (`--key`)", ""));
+        }
+        if op.key.is_some() && !matches!(sub, Some("init" | "charter")) {
+            return Err(cur.err(cur.clause_index("key"), "key is valid only with org init or org charter", ""));
+        }
+        if !is_charter
+            && (op.parent.is_some()
+                || op.scope.is_some()
+                || op.signing.is_some()
+                || op.custody.is_some()
+                || op.template.is_some()
+                || op.expires.is_some()
+                || op.seq.is_some())
+        {
+            return Err(cur.err(
+                last,
+                "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
+                "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
+            ));
+        }
+        if is_charter {
+            if op.scope.is_some() && op.template.is_some() {
+                return Err(cur.err(
+                    last,
+                    "`scope` and `template` cannot both be given",
+                    "use either `scope FILE` or `template T`",
+                ));
+            }
+            if op.key.is_none() {
+                return Err(cur.err(last, "`org charter` requires `key ed25519:...` (`--key`)", ""));
+            }
+            if op.parent.is_none() {
+                return Err(cur.err(last, "`org charter` requires `parent P` (`--parent`)", ""));
+            }
+            if op.scope.is_none() && op.template.is_none() {
+                return Err(cur.err(
+                    last,
+                    "`org charter` requires either `scope FILE` (`--scope`) or `template T` (`--template`)",
+                    "",
+                ));
+            }
+            if op.custody.is_none() {
+                return Err(cur.err(
+                    last,
+                    "`org charter` requires `custody device|token|hosted` (`--custody`)",
+                    "",
+                ));
+            }
+            if op.signing.is_none() {
+                return Err(cur.err(
+                    last,
+                    "`org charter` requires `signing KEYFILE` (`--signing`)",
+                    "",
+                ));
+            }
+        }
+    } else if op.parent.is_some()
+        || op.scope.is_some()
+        || op.signing.is_some()
+        || op.custody.is_some()
+        || op.template.is_some()
+        || op.expires.is_some()
+        || op.seq.is_some()
+    {
+        return Err(cur.err(
+            last,
+            "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
+            "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
+        ));
+    }
     if verb == "attune" {
         if op.positionals.is_empty() {
             return Err(cur.err(usize::from(args.len() > 1), "attune takes one <provider>/<model>", ""));
@@ -1142,11 +1273,10 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
     for (clause, allowed, message) in [
         ("recording", verb == "invoke", "recording is valid only with invoke"),
         ("replaying", verb == "invoke", "replaying is valid only with invoke"),
-        ("strict", verb == "invoke", "strict is valid only with invoke"),
         ("simulating", verb == "invoke", "simulating is valid only with invoke"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
-        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary"),
-            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, or reliquary"),
+        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org"),
+            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, or org"),
         ("via", verb == "mcp", "via is valid only with mcp"),
         ("url", verb == "peer", "url is valid only with peer add"),
         ("live", matches!(verb, "assay" | "witness"), "live is valid only with assay or witness compare"),
@@ -1209,7 +1339,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1222,6 +1352,13 @@ fn parse_clauses(
                 "model" => "through",
                 "set" => "at",
                 "arg" => "given",
+                "essence" => {
+                    return Err(cur.err(
+                        pos,
+                        "use `mana:` in ritual definitions or pass session limits with `given` / `--arg`",
+                        "mana: {requests: 2} or --arg requests=2",
+                    ));
+                }
                 "arg-file" => "reading",
                 "name" => "as",
                 "task" => "to",
@@ -1236,14 +1373,10 @@ fn parse_clauses(
                 "into" => "into",
                 "version" => "version",
                 "replace" => "replacement",
-                "confirm" => "confirm",
-                "unbound" => "unbound",
-                "hash" => "hash",
                 "dry-run" => "dry-run",
                 "against" => "against",
                 "record" => "recording",
                 "replay" => "replaying",
-                "strict" => "strict",
                 "simulate" => "simulating",
                 "baseline" => "baseline",
                 "live" => "live",
@@ -1262,13 +1395,14 @@ fn parse_clauses(
                 "schema" => "schema",
                 "session" => "session",
                 "format" => "format",
+                name if cur.allows_scoped_clause(name) => name,
                 _ => {
                     return Err(cur.err(pos, "unknown flag", "summonr help"));
                 }
             }
         } else if tok == "-h" {
             "help"
-        } else if KEYWORDS.contains(&name) {
+        } else if cur.is_keyword(name, pos) {
             name
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
             return Err(cur.err(
@@ -1373,6 +1507,42 @@ fn parse_clauses(
                 let v = value(cur, pos, attached, is_flag, "--format json")?;
                 set_once(&mut op.format, v, cur, pos, "the output format")?;
             }
+            "parent" => {
+                let v = value(cur, pos, attached, is_flag, "parent root")?;
+                set_once(&mut op.parent, v, cur, pos, "the parent")?;
+            }
+            "scope" => {
+                let v = value(cur, pos, attached, is_flag, "scope scope.json")?;
+                set_once(&mut op.scope, v, cur, pos, "the scope file")?;
+            }
+            "signing" => {
+                let v = value(cur, pos, attached, is_flag, "signing root.key")?;
+                set_once(&mut op.signing, v, cur, pos, "the signing key file")?;
+            }
+            "custody" => {
+                let v = value(cur, pos, attached, is_flag, "custody device")?;
+                set_once(&mut op.custody, v, cur, pos, "the custody")?;
+            }
+            "template" => {
+                let v = value(cur, pos, attached, is_flag, "template admin")?;
+                set_once(&mut op.template, v, cur, pos, "the template")?;
+            }
+            "expires" => {
+                let v = value(cur, pos, attached, is_flag, "expires 30d")?;
+                set_once(&mut op.expires, v, cur, pos, "the expiry duration")?;
+            }
+            "seq" => {
+                let v = value(cur, pos, attached, is_flag, "seq 1")?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| cur.err(pos, "seq must be a positive integer", "seq 1"))?;
+                if n == 0 {
+                    return Err(cur.err(pos, "seq must be at least 1", "seq 1"));
+                }
+                if op.seq.replace(n).is_some() {
+                    return Err(cur.err(pos, "seq is given more than once", ""));
+                }
+            }
             "against" => {
                 let v = value(cur, pos, attached, is_flag, "against ./set.yaml")?;
                 set_once(&mut op.against, v, cur, pos, "the assay set")?;
@@ -1463,6 +1633,12 @@ fn parse_clauses(
                 let v = value(cur, pos, attached, is_flag, "hash H")?;
                 set_once(&mut op.expected_hash, v, cur, pos, "the ritual hash")?;
             }
+            "yes" => {
+                if op.yes {
+                    return Err(cur.err(pos, "yes is given more than once", ""));
+                }
+                op.yes = true;
+            }
             "strict" => {
                 if op.strict {
                     return Err(cur.err(pos, "strict is given more than once", ""));
@@ -1535,7 +1711,7 @@ fn parse_clauses(
                     names.extend(v.split(',').filter(|s| !s.is_empty()).map(String::from));
                 } else {
                     while let Some(t) = cur.peek() {
-                        if is_clause_start(t) {
+                        if cur.is_clause_start(t, cur.i) {
                             break;
                         }
                         cur.next();
@@ -1671,9 +1847,22 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "attuning", "attune", &op.attune);
     pair(&mut out, "because", "reason", &op.reason);
     pair(&mut out, "key", "key", &op.key);
+    pair(&mut out, "parent", "parent", &op.parent);
+    pair(&mut out, "scope", "scope", &op.scope);
+    pair(&mut out, "template", "template", &op.template);
+    pair(&mut out, "custody", "custody", &op.custody);
+    pair(&mut out, "signing", "signing", &op.signing);
+    pair(&mut out, "expires", "expires", &op.expires);
+    if let Some(n) = op.seq {
+        out.push(if kw { "seq".into() } else { "--seq".into() });
+        out.push(n.to_string());
+    }
     pair(&mut out, "against", "against", &op.against);
     pair(&mut out, "recording", "record", &op.record);
     pair(&mut out, "replaying", "replay", &op.replay);
+    if op.yes {
+        out.push(if kw { "yes".into() } else { "--yes".into() });
+    }
     if op.strict {
         out.push(if kw {
             "strict".into()
@@ -1762,6 +1951,7 @@ mod tests {
     /// surface. The parser must produce identical operations.
     const PAIRS: &[(&str, &str)] = &[
         ("console", "shell"),
+        ("demo yes", "demo --yes"),
         ("job work sorting given count=8 lease=5m returning json", "queue work sorting --arg count=8 --arg lease=5m --json"),
         ("job create items.json returning json", "queue create items.json --json"),
         ("job status sorting given offset=100 returning json", "queue status sorting --arg offset=100 --json"),
@@ -1791,6 +1981,10 @@ mod tests {
         ("grant inbox-rite from mail version 2 all", "allow inbox-rite --from mail --version 2 --all"),
         ("grant inbox-rite confirm", "allow inbox-rite --confirm"),
         ("grant inbox-rite confirm hash reviewed", "allow inbox-rite --confirm --hash reviewed"),
+        ("grant confirm confirm hash reviewed", "allow confirm --confirm --hash reviewed"),
+        ("grant hash from file selecting read_text on root=/tmp hash reviewed",
+         "allow hash --from file --select read_text --on root=/tmp --hash reviewed"),
+        ("invoke strict replaying ./c.json strict", "run strict --replay ./c.json --strict"),
         ("petition permit p-123 unbound", "approval permit p-123 --unbound"),
         ("grant scan from file selecting read_text on under=/home/me/Work", "allow scan --from file --select read_text --under /home/me/Work"),
         ("revoke inbox-rite from mail selecting move", "disallow inbox-rite --from=mail --select=move"),
@@ -1918,6 +2112,41 @@ mod tests {
     }
 
     #[test]
+    fn scoped_clause_words_are_valid_names() {
+        for name in ["confirm", "hash", "strict", "unbound", "yes"] {
+            let commands = [
+                (format!("allow {name} --from file --select read_text --on root=/tmp"), vec![name]),
+                (format!("run {name}"), vec![name]),
+                (format!("allow check {name}"), vec!["check", name]),
+                (format!("familiar show {name}"), vec!["show", name]),
+                (format!("peer remove {name}"), vec!["remove", name]),
+                (format!("org show {name}"), vec!["show", name]),
+            ];
+            for (command, positionals) in commands {
+                let op = p(&command).unwrap_or_else(|e| panic!("{command}: {e}"));
+                assert_eq!(op.positionals, positionals, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_clause_spellings_reject_other_commands() {
+        assert!(p("allow check --confirm").unwrap().confirm);
+        assert!(!p("allow check confirm").unwrap().confirm);
+        let deny = p("petition deny p-1 unbound").unwrap();
+        assert_eq!(deny.positionals, ["deny", "p-1", "unbound"]);
+        assert!(!deny.unbound);
+        for command in [
+            "run r confirm", "run r --confirm", "run r hash H", "run r --hash H",
+            "drill r strict", "drill r --strict",
+            "run r unbound", "petition deny p-1 --unbound",
+            "run r yes", "run r --yes",
+        ] {
+            assert!(p(command).is_err(), "{command}");
+        }
+    }
+
+    #[test]
     fn spellings_agree() {
         for (kw, fl) in PAIRS {
             let a = p(kw).unwrap_or_else(|e| panic!("{kw}: {e}"));
@@ -1935,6 +2164,14 @@ mod tests {
                     parse(&render(&op, style)).unwrap_or_else(|e| panic!("{kw} as {style:?}: {e}"));
                 assert_eq!(op, again, "{kw} as {style:?}");
             }
+        }
+    }
+
+    #[test]
+    fn retired_essence_flag_points_to_session_mana_spelling() {
+        for cmd in ["session scratch --essence requests=2", "imbue m-1 --essence=requests=2"] {
+            let message = p(cmd).unwrap_err().to_string();
+            assert!(message.contains("mana:") && message.contains("--arg"), "{message}");
         }
     }
 
@@ -2013,8 +2250,8 @@ mod tests {
             p("attach m-1 --name notes --file ./notes.txt").unwrap(),
         );
         assert_eq!(
-            p("imbue m-1 at temperature=0.2 given time=2m").unwrap(),
-            p("configure m-1 --set temperature=0.2 --arg time=2m").unwrap(),
+            p("imbue m-1 at temperature=0.2 given time=2m requests=2").unwrap(),
+            p("configure m-1 --set temperature=0.2 --arg time=2m --arg requests=2").unwrap(),
         );
         assert_eq!(
             p("bid m-1 to summarize schema '{\"type\":\"object\"}' returning json").unwrap(),
@@ -2197,6 +2434,65 @@ mod tests {
             let b = p(fl).unwrap();
             assert_eq!(a, b, "{kw} vs {fl}");
             assert!(a.help);
+        }
+    }
+
+    #[test]
+    fn org_clauses_have_both_spellings() {
+        let kw_tpl = "org charter summoner kash key ed25519:AAA parent root template admin custody device signing root.key expires 30d seq 2";
+        let fl_tpl = "org charter summoner kash --key ed25519:AAA --parent root --template admin --custody device --signing root.key --expires 30d --seq 2";
+        let a = p(kw_tpl).unwrap();
+        let b = p(fl_tpl).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.parent.as_deref(), Some("root"));
+        assert_eq!(a.template.as_deref(), Some("admin"));
+        assert_eq!(a.custody.as_deref(), Some("device"));
+        assert_eq!(a.signing.as_deref(), Some("root.key"));
+        assert_eq!(a.expires.as_deref(), Some("30d"));
+        assert_eq!(a.seq, Some(2));
+        for style in [Style::Keyword, Style::Flag] {
+            let rendered = render(&a, style);
+            assert_eq!(parse(&rendered).unwrap(), a);
+        }
+
+        let kw_scope = "org charter familiar codex key ed25519:BBB parent kash scope codex.json custody hosted signing kash.key";
+        let fl_scope = "org charter familiar codex --key ed25519:BBB --parent kash --scope codex.json --custody hosted --signing kash.key";
+        assert_eq!(p(kw_scope).unwrap(), p(fl_scope).unwrap());
+    }
+
+    #[test]
+    fn org_charter_needs_key_parent_and_one_of_scope_or_template() {
+        // Missing key
+        assert!(p("org charter summoner kash parent root template admin custody device signing root.key").is_err());
+        // Missing parent
+        assert!(p("org charter summoner kash key ed25519:AAA template admin custody device signing root.key").is_err());
+        // Missing scope and template
+        assert!(p("org charter summoner kash key ed25519:AAA parent root custody device signing root.key").is_err());
+        // Missing custody
+        assert!(p("org charter summoner kash key ed25519:AAA parent root template admin signing root.key").is_err());
+        // Missing signing
+        assert!(p("org charter summoner kash key ed25519:AAA parent root template admin custody device").is_err());
+    }
+
+    #[test]
+    fn scope_and_template_together_is_an_error() {
+        assert!(p("org charter summoner kash key ed25519:AAA parent root scope s.json template admin custody device signing root.key").is_err());
+        assert!(p("org charter summoner kash --key ed25519:AAA --parent root --scope s.json --template admin --custody device --signing root.key").is_err());
+    }
+
+    #[test]
+    fn org_charter_keywords_remain_names_elsewhere() {
+        let grant = p("allow parent --from mail --select locate").unwrap();
+        assert_eq!(grant.positionals, ["parent"]);
+        assert_eq!(grant.scopes[0].select, ["locate"]);
+        assert_eq!(p("run template").unwrap().positionals, ["template"]);
+        for name in ORG_CHARTER_KEYWORDS {
+            assert_eq!(p(&format!("run {name}")).unwrap().positionals, [*name]);
+            assert_eq!(p(&format!("org show {name}")).unwrap().positionals, ["show", *name]);
+            assert_eq!(p(&format!("familiar allow {name} template")).unwrap().positionals,
+                ["allow", *name, "template"]);
+            assert_eq!(p(&format!("peer remove {name}")).unwrap().positionals, ["remove", *name]);
+            assert!(p(&format!("org show alice --{name} unused")).is_err());
         }
     }
 }

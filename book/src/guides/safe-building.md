@@ -6,7 +6,7 @@ A ritual that calls a model is slow to iterate on, and one that writes is risky 
 - **Simulate** runs a ritual for real, except that writes are authorized and then not performed.
 - **Drills** run a ritual's test cases against scripted model answers. No model is contacted and no write happens.
 
-All of these are command-line features. The MCP server offers none of them. Output below comes from real runs with `mock/keyword`, with colour off; IDs and hashes vary.
+All of these are command-line features. The MCP server offers none of them. Start Ollama and run `ollama pull qwen3:4b` for the recording and simulation examples.
 
 ## Setup
 
@@ -21,31 +21,14 @@ $ mkdir cassettes
 
 Recording captures what a run actually did, so you can replay it without a model.
 
-```console
-$ summonr invoke route-form given 'form={"category":"other","message":"I write for a magazine and would like an interview"}' through mock/keyword recording cassettes/rf.json then return
-{
-  "from_form": "other",
-  "from_model": "abstain"
-}
-* ELEGY KEPT SILENCE (abstained) · 00:00 · 1 requests · 82 tokens
+```bash
+summonr invoke route-form given 'form={"category":"other","message":"I write for a magazine and would like an interview"}' through ollama/qwen3:4b recording cassettes/rf.json then return
 ```
 
 The flag spelling is `--record cassettes/rf.json`. The cassette is a JSON file, written with mode 0600, atomically after every entry:
 
-```console
-$ ls -l cassettes
--rw------- 1 you you 1226 Nov 14 21:23 rf.json
-```
-
-```json
-{
-  "cassette_version": 2,
-  "entries": [
-    { "kind": "model", "step": "judged", "model": "mock/keyword", "request_hash": "25fecc…",
-      "payload": { "...": "..." }, "content": "{\"category\":\"abstain\"}",
-      "prompt_tokens": 76, "output_tokens": 6, "status": "ok" }
-  ]
-}
+```bash
+ls -l cassettes/rf.json
 ```
 
 Every model attempt (both successes and failures, with `status` and `error`) and every read or write tool call is recorded in order. Pure `data.*` operations are not recorded: they depend only on their arguments, so a replay computes them again. Each entry carries a hash of its request: for `cassette_version: 2`, model calls hash the step site (including `each` item index such as `batch[2]/ask`, so parallel loops with identical prompts keep each item's own answer), model id, prompts, schema, settings, image digests and attunement; tool calls hash the operation and arguments. Timeouts and token caps are left out of the hash, so changing a limit does not invalidate a cassette. Older `cassette_version: 1` cassettes still replay using v1 hashes (without step/item identity), and mixing v1 and v2 entry formats in one file is refused. If a save fails after the run has started, that step fails with "cassette could not be saved: …"; a run is never silently left with an incomplete cassette. Recording to the path of an existing cassette replaces it. An existing file that is not a cassette is never replaced: the invoke fails with exit 2, as it does for an unwritable path, before anything runs. A cassette may also be written by hand as YAML; Summonr loads `.yaml` and `.yml` files but always saves JSON.
@@ -54,18 +37,11 @@ Every model attempt (both successes and failures, with `status` and `error`) and
 
 Replay lets you change the parts of a ritual that are not the model or a tool read, and run it again, with no backend at all. Editing a `data` step is fine: its new value is computed.
 
-```console
-$ summonr invoke route-form given 'form={"category":"other","message":"I write for a magazine and would like an interview"}' through mock/keyword replaying cassettes/rf.json then return
-  warning drift not checked during replay
-{
-  "from_form": "other",
-  "from_model": "abstain"
-}
-* ELEGY KEPT SILENCE (abstained) · 00:00 · 1 requests · 82 tokens
-  release    mock/keyword: not applicable (replay)
+```bash
+summonr invoke route-form given 'form={"category":"other","message":"I write for a magazine and would like an interview"}' through ollama/qwen3:4b replaying cassettes/rf.json then return
 ```
 
-Replay makes no backend request of any kind: no model, no unload, no drift fingerprint, hence the warning. Tool calls that need a grant are authorized before the cassette is consulted, so a recorded call the ritual is no longer allowed to make is still refused. Pure `data.*` operations are computed live, exactly as in a live run: they are charged against `items`, `tool_calls` and the deadline the same way, so tightening `essence.items` and replaying is exhausted where a live run would be. Any entry an older cassette holds for a pure operation is ignored. Replayed model responses are marked as not decoder-constrained, since no decoder ran.
+Replay makes no backend request of any kind: no model, no unload, no drift fingerprint, hence the warning. Tool calls that need a grant are authorized before the cassette is consulted, so a recorded call the ritual is no longer allowed to make is still refused. Pure `data.*` operations are computed live, exactly as in a live run: they are charged against `items`, `tool_calls` and the deadline the same way, so tightening `mana.items` and replaying is exhausted where a live run would be. Any entry an older cassette holds for a pure operation is ignored. Replayed model responses are marked as not decoder-constrained, since no decoder ran.
 
 **Replay always simulates writes.** A write is authorized as usual and then not performed, and the cassette is never consulted for it. It is recorded as `simulated` with evidence "simulated by the runtime", and a held write files no petition. You do not need `simulating` for this; a cassette recorded with or without `simulating` replays the same way.
 
@@ -75,17 +51,8 @@ Replay makes no backend request of any kind: no model, no unload, no drift finge
 
 A request with no matching entry fails the step. It never falls back to a live call:
 
-```console
-$ summonr invoke route-form given 'form={"category":"other","message":"different"}' through mock/keyword replaying cassettes/rf.json then return
-  warning drift not checked during replay
-{
-  "partial": {}
-}
-* ELEGY FELL (failed) · 00:00 · 1 requests · 0 tokens
-  step judged: no recording for model step `judged` (request 773af9888830); re-record the cassette
-  release    mock/keyword: not applicable (replay)
-$ echo $?
-11
+```bash
+summonr invoke route-form given 'form={"category":"other","message":"different"}' through ollama/qwen3:4b replaying cassettes/rf.json then return
 ```
 
 Recorded tool errors replay as the same error kind; an error kind Summonr does not know makes the cassette invalid (exit 2). A cassette path that does not exist is exit 3; a file that does not parse as a cassette is exit 2. Mail replay still needs the fixture mailbox present, because mail authorization looks up folders.
@@ -104,32 +71,10 @@ $ echo $?
 Simulation answers "what would this change?" against real data. It reads and runs pure operations normally; a write is authorized, then *not performed*.
 
 ```console
-$ summonr invoke inbox-triage given count=6 apply=true hold=false through mock/keyword simulating then return
+$ summonr invoke inbox-triage given count=6 apply=true hold=false through ollama/qwen3:4b simulating then return
 ```
 
-The keyword mock files one of the six messages. Its move is recorded like this:
-
-```json
-{
-  "evidence": {
-    "class": "simulated by the runtime",
-    "would": { "operation": "mail.move", "simulated": true,
-               "arguments": { "folder": "Action", "message": "2026-11-11" } }
-  },
-  "operation": "mail.move",
-  "state": "simulated",
-  "step": "move"
-}
-```
-
-The ledger records that the read-back was skipped, because there is nothing to read back:
-
-```console
-$ summonr ledger s-f35dbebc3cad
-  +00:00.0 - move: dispatch mail.move
-  +00:00.0 - mail.move {"folder":"Action","message":"2026-11-11"} → {"arguments":…,"simulated":tru…
-  +00:00.0 - move check skipped: simulated
-```
+For any proposed move, the record shows `state: simulated` and evidence with the exact arguments. The ledger reports that the read-back was skipped.
 
 The mailbox still holds all sixteen messages in `Inbox`. Batch counts gain a `simulated` entry next to `applied` and `held`.
 
@@ -194,7 +139,7 @@ A case also fails if a model step has no scripted answer, or if scripted answers
 
 ### Drills with a touchstone
 
-A drill file may name a `touchstone`: a saved ritual with `essence: {requests: 0}` and only pure `data` operations, taking the same inputs as the ritual under test. For every case expected to return, it computes the expected result, so the case needs no hand-written `result`. `outcome`, `counts` and `model_calls` still apply. The complete example is `examples/04-route-form/route-form.touchstone-drill.yaml`, with its touchstone `route-form-touchstone.yaml` beside it:
+A drill file may name a `touchstone`: a saved ritual with `mana: {requests: 0}` and only pure `data` operations, taking the same inputs as the ritual under test. For every case expected to return, it computes the expected result, so the case needs no hand-written `result`. `outcome`, `counts` and `model_calls` still apply. The complete example is `examples/04-route-form/route-form.touchstone-drill.yaml`, with its touchstone `route-form-touchstone.yaml` beside it:
 
 ```yaml
 drill: route-form-touchstone-cases

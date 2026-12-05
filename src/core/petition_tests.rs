@@ -102,6 +102,107 @@ fn file_tool(home: &Home, def: Value) -> Value {
     home.call("petitions", json!({})).unwrap()[0].clone()
 }
 
+fn staged_git_commit() -> (Home, crate::git_fixture::Fixture, Value) {
+    let f = crate::git_fixture::fixture();
+    crate::git_fixture::sh(&f.main(), &["config", "commit.gpgsign", "false"]);
+    std::fs::write(f.feature().join("reviewed.txt"), "reviewed bytes").unwrap();
+    crate::git_fixture::sh(&f.feature(), &["add", "reviewed.txt"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    let held = file_tool(&h, held_tool("git.commit", json!({
+        "repo":"demo","branch":"feature","message":"Reviewed",
+    })));
+    (h, f, held)
+}
+
+#[test]
+fn held_git_commit_refuses_a_changed_head_with_the_same_index() {
+    use crate::git_fixture::sh;
+    let (h, f, petition) = staged_git_commit();
+    let wt = f.feature();
+    let head = sh(&wt, &["rev-parse", "HEAD"]);
+    let tree = sh(&wt, &["write-tree"]);
+    let binding: Value = serde_json::from_str(petition["digest"].as_str().unwrap()).unwrap();
+    assert_eq!(binding, json!({"head":head,"tree":tree}));
+    let current = sh(&wt, &["commit-tree", &format!("{head}^{{tree}}"), "-p", &head, "-m", "unrelated"]);
+    sh(&wt, &["update-ref", "refs/heads/feature", &current, &head]);
+    assert_eq!(sh(&wt, &["write-tree"]), tree);
+    let decided = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(decided["decided"][0]["status"], "stale", "{decided}");
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), current);
+}
+
+#[test]
+fn held_git_commit_refuses_a_changed_index_with_the_same_head() {
+    use crate::git_fixture::sh;
+    let (h, f, petition) = staged_git_commit();
+    let wt = f.feature();
+    let head = sh(&wt, &["rev-parse", "HEAD"]);
+    std::fs::write(wt.join("reviewed.txt"), "different bytes").unwrap();
+    sh(&wt, &["add", "reviewed.txt"]);
+    let tree = sh(&wt, &["write-tree"]);
+    let decided = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(decided["decided"][0]["status"], "stale", "{decided}");
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(sh(&wt, &["write-tree"]), tree);
+}
+
+#[test]
+fn held_git_commit_applies_the_reviewed_tree_without_unstaged_changes() {
+    use crate::git_fixture::sh;
+    let (h, f, petition) = staged_git_commit();
+    let wt = f.feature();
+    let head = sh(&wt, &["rev-parse", "HEAD"]);
+    let tree = sh(&wt, &["write-tree"]);
+    std::fs::write(wt.join("reviewed.txt"), "edited after staging").unwrap();
+    std::fs::write(wt.join("untracked.txt"), "not reviewed").unwrap();
+    let decided = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD^"]), head);
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD^{tree}"]), tree);
+    assert_eq!(sh(&wt, &["show", "HEAD:reviewed.txt"]), "reviewed bytes");
+    assert_eq!(std::fs::read_to_string(wt.join("reviewed.txt")).unwrap(), "edited after staging");
+    assert!(sh(&wt, &["ls-tree", "HEAD", "untracked.txt"]).is_empty());
+}
+
+#[test]
+fn held_git_commit_does_not_bypass_commit_hooks() {
+    use crate::git_fixture::sh;
+    use std::os::unix::fs::PermissionsExt;
+    let (h, f, petition) = staged_git_commit();
+    let hooks = f.root.join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    sh(&f.main(), &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let head = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    let decided = permit(&h, petition["id"].as_str().unwrap());
+    let decision = &decided["decided"][0];
+    assert_eq!(decision["status"], "failed", "{decision}");
+    assert!(decision["result"]["error"].as_str().unwrap().contains("pre-commit"));
+    assert_eq!(sh(&f.feature(), &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn held_git_commit_checks_staged_paths_even_if_the_file_was_removed_locally() {
+    use crate::git_fixture::sh;
+    let f = crate::git_fixture::fixture();
+    let wt = f.feature();
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    std::fs::write(wt.join(".env"), "fixture").unwrap();
+    sh(&wt, &["add", "-f", ".env"]);
+    let held = file_tool(&h, held_tool("git.commit", json!({
+        "repo":"demo","branch":"feature","message":"Reviewed",
+    })));
+    std::fs::remove_file(wt.join(".env")).unwrap();
+    let head = sh(&wt, &["rev-parse", "HEAD"]);
+    let decided = permit(&h, held["id"].as_str().unwrap());
+    let decision = &decided["decided"][0];
+    assert_eq!(decision["status"], "failed", "{decision}");
+    assert!(decision["result"]["error"].as_str().unwrap().contains("looks like a secret"));
+    assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), head);
+}
+
 #[test]
 fn held_git_push_binds_head_sha() {
     let f = crate::git_fixture::fixture();
@@ -253,7 +354,7 @@ fn permit_authorizes_before_probing_and_probes_once() {
 
 /// A home whose `write-state` command is held, with `read-state` (or the
 /// given program) as its digest command, and a ritual `poke` granted it.
-fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, crate::store::test_support::TempDir) {
+fn cmd_home(digest_program: &str, digest_args: &str, mana: &str) -> (Home, crate::store::test_support::TempDir) {
     let dir = crate::store::test_support::TempDir::new("summonr-held-cmd");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("state.txt"), "old").unwrap();
@@ -263,7 +364,7 @@ fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, cr
          write-state: {{program: sh, args: [\"-c\", \"echo new > state.txt\"], cwd: \"{d}\", effect: write, digest_command: read-state}}\n"
     ));
     h.inscribe_def(
-        json!({"ritual": "poke", "reagents": {"cmd": {"select": ["write"]}}, "requires": [{"reagent": "cmd", "action": "write", "on": {"command": "write-state"}}], "essence": serde_yaml::from_str::<Value>(essence).unwrap(),
+        json!({"ritual": "poke", "reagents": {"cmd": {"select": ["write"]}}, "requires": [{"reagent": "cmd", "action": "write", "on": {"command": "write-state"}}], "mana": serde_yaml::from_str::<Value>(mana).unwrap(),
                "steps": [{"id": "w", "operation": "cmd.write", "hold": true,
                           "arguments": {"command": "write-state", "params": {}}}],
                "return": {"v": "${steps.w.output}"}}),

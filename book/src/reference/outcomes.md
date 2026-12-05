@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `returned` | Finished with its return value | 0 |
 | `abstained` | Finished; a top-level model or ritual step abstained | 0 |
-| `exhausted` | An essence limit was reached | 10 |
+| `exhausted` | A mana limit was reached | 10 |
 | `cancelled` | Stopped by banish | 11 |
 | `invalid` | A model's output was not JSON or did not match its schema | 11 |
 | `failed` | Anything else, including a refused tool call or a failed condition | 11 |
@@ -14,7 +14,7 @@
 | `interrupted` | The core stopped while it was running | 11 |
 | `drifted` | A `replay --strict` run finished with unused recorded entries | 12 |
 
-When a summon does not return, its result is `{"partial": ...}`: the per-item record and counts of every batch that ran, including interrupted items and their recorded prior effects, and the `status` and `output` of every top-level child ritual and model step that completed, so a later step running out of essence does not discard costly finished work. Each `each` that kept going past failed items (`on_failure: continue`) also adds a warning to the run's record, with the count and the first error, including loops inside child rituals. Unknown external outcomes still require reconciliation.
+When a summon does not return, its result is `{"partial": ...}`: the per-item record and counts of every batch that ran, including interrupted items and their recorded prior effects, and the `status` and `output` of every top-level child ritual and model step that completed, so a later step running out of mana does not discard costly finished work. Each `each` that kept going past failed items (`on_failure: continue`) also adds a warning to the run's record, with the count and the first error, including loops inside child rituals. Unknown external outcomes still require reconciliation.
 
 An abstention inside an `each` makes that *item* `abstained`; it does not make the whole summon abstained.
 

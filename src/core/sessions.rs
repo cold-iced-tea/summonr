@@ -30,7 +30,7 @@ struct SessionRow {
     model: Option<String>,
     system_prompt: String,
     settings: BTreeMap<String, Value>,
-    essence: Essence,
+    mana: Mana,
     bindings: BTreeMap<String, BindingDecl>,
     turns: Vec<Value>,
     used_requests: u64,
@@ -64,7 +64,7 @@ fn tighten_limit<T>(
         let cap = amount(&proposed).map_err(RpcErr::invalid)?;
         if let Some(old) = current {
             if cap > amount(old).map_err(RpcErr::invalid)? {
-                return Err(RpcErr::invalid(format!("imbue can only tighten session essence.{name}")));
+                return Err(RpcErr::invalid(format!("imbue can only tighten session mana.{name}")));
             }
         }
         *current = Some(proposed);
@@ -72,7 +72,7 @@ fn tighten_limit<T>(
     Ok(())
 }
 
-fn tighten_essence(current: &mut Essence, proposed: Essence) -> Result<(), RpcErr> {
+fn tighten_mana(current: &mut Mana, proposed: Mana) -> Result<(), RpcErr> {
     for (name, old, new) in [
         ("requests", &mut current.requests, proposed.requests),
         ("tokens", &mut current.tokens, proposed.tokens),
@@ -141,7 +141,7 @@ impl Core {
             model: row.2,
             system_prompt: row.3,
             settings: serde_json::from_str(&row.4).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
-            essence: serde_json::from_str(&row.5).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
+            mana: serde_json::from_str(&row.5).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
             bindings: serde_json::from_str(&row.6).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
             turns: serde_json::from_str(&row.7).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
             used_requests: row.8.max(0) as u64,
@@ -174,7 +174,7 @@ impl Core {
             "model": s.model,
             "system_prompt": s.system_prompt,
             "settings": s.settings,
-            "essence": s.essence,
+            "mana": s.mana,
             "bindings": s.bindings.keys().collect::<Vec<_>>(),
             "turn_count": s.turns.len(),
             "turns": s.turns,
@@ -200,15 +200,15 @@ impl Core {
         }
         let now = now_ms();
         let settings_s = serde_json::to_string(&settings).unwrap();
-        let mut essence = Essence::default();
-        tighten_essence(&mut essence, p.essence)?;
-        let essence_s = serde_json::to_string(&essence).unwrap();
+        let mut mana = Mana::default();
+        tighten_mana(&mut mana, p.mana)?;
+        let mana_s = serde_json::to_string(&mana).unwrap();
         self.db
             .lock()
             .unwrap()
             .execute(
                 "INSERT INTO sessions (id, name, model, settings, essence, created, owner, status) VALUES (?1,?2,?3,?4,?5,?6,?7,'open')",
-                params![id, p.name, model, settings_s, essence_s, now, owner],
+                params![id, p.name, model, settings_s, mana_s, now, owner],
             )
             .map_err(storage_error)?;
         Ok(json!({
@@ -216,7 +216,7 @@ impl Core {
             "owner": owner,
             "name": p.name,
             "model": model,
-            "essence": essence,
+            "mana": mana,
             "status": "open",
         }))
     }
@@ -327,25 +327,25 @@ impl Core {
         for (k, v) in p.settings {
             if matches!(k.as_str(), "requests" | "tokens" | "time" | "tool_calls" | "items") {
                 return Err(RpcErr::invalid(format!(
-                    "`{k}` is an essence limit, not a model setting; pass it under `given {k}=...` (`--arg {k}=...`)"
+                    "`{k}` is a mana limit, not a model setting; pass it under `given {k}=...` (`--arg {k}=...`)"
                 )));
             }
             s.settings.insert(k, parse_setting_val(&v));
         }
-        if let Some(e) = p.essence {
-            tighten_essence(&mut s.essence, e)?;
+        if let Some(e) = p.mana {
+            tighten_mana(&mut s.mana, e)?;
         }
         let settings_s = serde_json::to_string(&s.settings).unwrap();
-        let essence_s = serde_json::to_string(&s.essence).unwrap();
+        let mana_s = serde_json::to_string(&s.mana).unwrap();
         self.db
             .lock()
             .unwrap()
             .execute(
                 "UPDATE sessions SET model=?2, settings=?3, essence=?4 WHERE id=?1",
-                params![s.id, s.model, settings_s, essence_s],
+                params![s.id, s.model, settings_s, mana_s],
             )
             .map_err(storage_error)?;
-        Ok(json!({"session": s.id, "model": s.model, "settings": s.settings, "essence": s.essence}))
+        Ok(json!({"session": s.id, "model": s.model, "settings": s.settings, "mana": s.mana}))
     }
 
     pub(super) fn session_bid(&self, p: Value) -> Result<Value, RpcErr> {
@@ -362,35 +362,35 @@ impl Core {
         } else {
             None
         };
-        exec::check_model_authority(self, actor.as_ref(), &model, json!({"session":s.id}))
+        exec::check_model_authority(self, actor.as_ref(), None, &model, json!({"session":s.id}))
             .map_err(|e| match e {
                 reagent::Fail::Denied(message) => RpcErr::new("not_authorized", 4, message),
                 other => RpcErr::new("failed", 11, other.message()),
             })?;
-        let usage_capped = s.essence.tokens.is_some() || s.essence.cost.is_some();
-        if (s.usage_unknown && usage_capped) || (s.cost_unknown && s.essence.cost.is_some()) {
-            return Err(RpcErr::new("exhausted", 10, "session token/cost essence cannot be checked after unreported usage"));
+        let usage_capped = s.mana.tokens.is_some() || s.mana.cost.is_some();
+        if (s.usage_unknown && usage_capped) || (s.cost_unknown && s.mana.cost.is_some()) {
+            return Err(RpcErr::new("exhausted", 10, "session token/cost mana cannot be checked after unreported usage"));
         }
-        if let Some(max_req) = s.essence.requests {
+        if let Some(max_req) = s.mana.requests {
             if s.used_requests >= max_req {
                 return Err(RpcErr::new(
                     "exhausted",
                     10,
-                    format!("session request essence exhausted ({}/{})", s.used_requests, max_req),
+                    format!("session request mana exhausted ({}/{})", s.used_requests, max_req),
                 ));
             }
         }
-        if let Some(max_tok) = s.essence.tokens {
+        if let Some(max_tok) = s.mana.tokens {
             if s.used_tokens >= max_tok {
                 return Err(RpcErr::new(
                     "exhausted",
                     10,
-                    format!("session token essence exhausted ({}/{})", s.used_tokens, max_tok),
+                    format!("session token mana exhausted ({}/{})", s.used_tokens, max_tok),
                 ));
             }
         }
         let max_cost_microusd = s
-            .essence
+            .mana
             .cost
             .as_deref()
             .map(crate::util::parse_cost_microusd)
@@ -410,18 +410,18 @@ impl Core {
                     "exhausted",
                     10,
                     format!(
-                        "session cost essence exhausted ({}/{})",
+                        "session cost mana exhausted ({}/{})",
                         crate::util::fmt_cost_microusd(s.used_cost_microusd),
                         crate::util::fmt_cost_microusd(max_cost)
                     ),
                 ));
             }
         }
-        let timeout = if let Some(ref t) = s.essence.time {
+        let timeout = if let Some(ref t) = s.mana.time {
             let ms = crate::util::parse_duration(t).map_err(RpcErr::invalid)?;
             let elapsed = (now_ms() - s.created).max(0) as u64;
             if elapsed >= ms {
-                return Err(RpcErr::new("exhausted", 10, "session time essence exhausted"));
+                return Err(RpcErr::new("exhausted", 10, "session time mana exhausted"));
             }
             Some(Duration::from_millis(ms - elapsed))
         } else {
@@ -457,14 +457,14 @@ impl Core {
         } else {
             user_parts.join("\n\n")
         };
-        let remaining_tokens = s.essence.tokens.map(|m| m.saturating_sub(s.used_tokens));
+        let remaining_tokens = s.mana.tokens.map(|m| m.saturating_sub(s.used_tokens));
         if let Some((estimated, remaining)) = exec::estimated_prompt_overrun(&system, &user, remaining_tokens) {
             return Err(RpcErr::new("exhausted", 10, format!(
-                "estimated prompt size (~{estimated} tokens) exceeds remaining session token essence ({remaining})"
+                "estimated prompt size (~{estimated} tokens) exceeds remaining session token mana ({remaining})"
             )));
         }
 
-        // Failed backend attempts still consume request essence.
+        // Failed backend attempts still consume request mana.
         s.used_requests += 1;
         self.db
             .lock()
@@ -517,13 +517,13 @@ impl Core {
                 reagent::Fail::Invalid(message) => RpcErr::invalid(message),
                 other => RpcErr::new("failed", 11, other.message()),
             })?;
-        if let Some(max_tok) = s.essence.tokens {
+        if let Some(max_tok) = s.mana.tokens {
             if s.used_tokens > max_tok {
                 return Err(RpcErr::new(
                     "exhausted",
                     10,
                     format!(
-                        "session token essence exhausted ({}/{})",
+                        "session token mana exhausted ({}/{})",
                         s.used_tokens, max_tok
                     ),
                 ));
@@ -535,7 +535,7 @@ impl Core {
                     "exhausted",
                     10,
                     format!(
-                        "session cost essence exceeded ({}/{})",
+                        "session cost mana exceeded ({}/{})",
                         crate::util::fmt_cost_microusd(s.used_cost_microusd),
                         crate::util::fmt_cost_microusd(max_cost)
                     ),
@@ -651,7 +651,7 @@ impl Core {
             "bindings": session.bindings,
             "model": session.model,
             "settings": session.settings,
-            "essence": session.essence,
+            "mana": session.mana,
             "steps": steps,
             "return": {"output": format!("${{steps.{final_step}.output}}")},
         }))
@@ -669,7 +669,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::test_home::Home;
+    use crate::core::test_home::{read_http_request_body, Home};
 
     #[test]
     fn runner_cannot_inscribe_over_an_owner_ritual() {
@@ -703,7 +703,7 @@ mod tests {
         let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let h = Home::new(&format!("ollama_url: http://{}\n", backend.local_addr().unwrap()));
         let slow = h.call("session_open", json!({
-            "model":"ollama/test","essence":{"time":"10s"}
+            "model":"ollama/test","mana":{"time":"10s"}
         })).unwrap()["session"].as_str().unwrap().to_string();
         // Exercise two IDs that shared a stripe in the old implementation.
         let stripe = |id: &str| {
@@ -721,6 +721,8 @@ mod tests {
         let (release, wait) = mpsc::channel();
         let serve = std::thread::spawn(move || {
             let (mut socket, _) = backend.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            read_http_request_body(&socket).unwrap();
             accepted.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             let response = r#"{"message":{"content":"receipt"},"done":true}"#;
@@ -779,7 +781,7 @@ mod tests {
         let sid = &opened["session"];
         for (method, args) in [
             ("session_bid", json!({"session":sid,"prompt":"receipt"})),
-            ("session_imbue", json!({"session":sid,"essence":{"requests":0}})),
+            ("session_imbue", json!({"session":sid,"mana":{"requests":0}})),
             ("session_lethe", json!({"session":sid})),
             ("session_get", json!({"session":sid})),
         ] {
@@ -791,41 +793,53 @@ mod tests {
     }
 
     #[test]
+    fn new_session_requests_refuse_the_old_mana_key() {
+        let h = Home::new("");
+        let old = h.call("session_open", json!({"model":"mock/keyword","essence":{"requests":2}})).unwrap_err();
+        assert_eq!(old.exit, 2);
+        assert!(old.message.contains("Send `mana` instead of `essence`"), "{old:?}");
+    }
+
+    #[test]
     fn imbue_can_only_tighten() {
         let h = Home::new("");
         let opened = h.call("session_open", json!({
-            "model":"mock/keyword","essence":{"requests":5,"time":"1m","cost":"$0.05"}
+            "model":"mock/keyword","mana":{"requests":5,"time":"1m","cost":"$0.05"}
         })).unwrap();
         let sid = &opened["session"];
-        let imbue = |essence| h.call("session_imbue", json!({"session":sid,"essence":essence}));
+        let imbue = |mana| h.call("session_imbue", json!({"session":sid,"mana":mana}));
         for ceilings in [
             json!({"requests":6}), json!({"time":"61s"}), json!({"cost":"$0.06"}),
         ] {
             assert_eq!(imbue(ceilings).unwrap_err().exit, 2);
         }
         let tightened = imbue(json!({"requests":4,"time":"59s","cost":"$0.04","tokens":100})).unwrap();
-        assert_eq!(tightened["essence"], json!({"requests":4,"time":"59s","cost":"$0.04","tokens":100}));
+        assert_eq!(tightened["mana"], json!({"requests":4,"time":"59s","cost":"$0.04","tokens":100}));
         assert_eq!(imbue(json!({"requests":3,"tokens":101})).unwrap_err().exit, 2);
-        assert_eq!(h.call("session_get", json!({"session":sid})).unwrap()["essence"], tightened["essence"]);
+        assert_eq!(h.call("session_get", json!({"session":sid})).unwrap()["mana"], tightened["mana"]);
     }
 
     #[test]
     fn missing_usage_trips_token_limit() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let h = Home::new(&format!("ollama_url: http://{}\n", backend.local_addr().unwrap()));
         let serve = std::thread::spawn(move || {
             let (mut socket, _) = backend.accept().unwrap();
-            let mut request = [0; 4096];
-            let _ = socket.read(&mut request).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let body = read_http_request_body(&socket).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages.last().unwrap()["content"], "receipt ".repeat(1024));
             let response = r#"{"message":{"content":"receipt"},"done":true}"#;
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         });
         let opened = h.call("session_open", json!({
-            "model":"ollama/test","essence":{"tokens":100,"time":"5s"}
+            "model":"ollama/test","mana":{"tokens":10000,"time":"5s"}
         })).unwrap();
         let sid = &opened["session"];
-        let err = h.call("session_bid", json!({"session":sid,"prompt":"receipt"})).unwrap_err();
+        // The prompt exceeds the old fixture’s 4 KiB read buffer.
+        let err = h.call("session_bid", json!({"session":sid,"prompt":"receipt ".repeat(1024)})).unwrap_err();
         serve.join().unwrap();
         assert_eq!(err.code, "failed");
         assert!(err.message.contains("did not report token usage"), "{err:?}");
@@ -844,7 +858,7 @@ mod tests {
         let opened = c
             .dispatch(
                 "session_open",
-                json!({"name":"triage","model":"mock/keyword","essence":{"requests":2}}),
+                json!({"name":"triage","model":"mock/keyword","mana":{"requests":2}}),
             )
             .unwrap();
         let sid = opened["session"].as_str().unwrap().to_string();
@@ -891,7 +905,7 @@ mod tests {
         assert_eq!(t2["turn"], 2);
         assert_eq!(t2["used_requests"], 2);
 
-        // Request essence exhausted on 3rd bid
+        // Request mana exhausted on 3rd bid
         let err = c
             .dispatch("session_bid", json!({"session": sid, "prompt": "Too many"}))
             .unwrap_err();

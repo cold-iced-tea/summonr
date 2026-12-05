@@ -7,7 +7,7 @@ A **rite** (plain spelling: `workflow`) coordinates multiple pinned rituals acro
 Every stage tracks execution (`status`: `pending`, `running`, `completed`, `failed`, `reopened`) separately from acceptance (`gate_status`: `waiting`, `pending_owner`, `accepted`, `rejected`, `invalidated`). A downstream stage only becomes ready once every upstream stage in `after:` is both `completed` and `accepted`.
 
 - **`type: owner` gate:** Files an ordinary `petition` (`operation: rite.gate`) so the owner approves or denies the stage through `summonr petition permit/deny`.
-- **`type: touchstone` gate:** Runs a pinned pure ritual (`essence.requests: 0`) against the stage output.
+- **`type: touchstone` gate:** Runs a pinned pure ritual (`mana.requests: 0`) against the stage output.
 - **`type: assay` gate:** Runs `summonr assay` against the stage's ritual and accepts only when within tolerance.
 
 ## Assumptions as dependencies

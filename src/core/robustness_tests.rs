@@ -7,11 +7,11 @@ fn attune_refuses_unpriced_with_cost_limit() {
     let error = core
         .attune_model(
             "openai/unpriced-attune-test",
-            Essence {
+            Mana {
                 requests: Some(10),
                 tokens: Some(4000),
                 cost: Some("$0.01".into()),
-                ..Essence::default()
+                ..Mana::default()
             },
             None,
         )
@@ -170,7 +170,7 @@ fn second_core_cannot_recover_live_runs() {
         "h",
         None,
         &json!({}),
-        &Essence::default(),
+        &Mana::default(),
         None,
     );
     assert!(Core::open(p.clone()).is_err());
@@ -210,7 +210,7 @@ fn terminal_event_and_state_commit_together() {
         "h",
         None,
         &json!({}),
-        &Essence::default(),
+        &Mana::default(),
         None,
     );
     c.db.lock().unwrap().execute_batch("CREATE TRIGGER no_finish BEFORE UPDATE ON summons BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
@@ -375,8 +375,8 @@ fn caller_hash_and_limits_are_checked_without_inference() {
             .unwrap(),
         )
         .unwrap();
-    assert_eq!(r.def.essence.requests, Some(0));
-    assert_eq!(r.def.essence.tokens, Some(10));
+    assert_eq!(r.def.mana.requests, Some(0));
+    assert_eq!(r.def.mana.tokens, Some(10));
     drop(c);
 }
 
@@ -486,7 +486,7 @@ fn cancellation_is_visible_until_terminal_outcome() {
         "h",
         None,
         &json!({}),
-        &Essence::default(),
+        &Mana::default(),
         None,
     );
     c.active
@@ -594,7 +594,7 @@ fn cancel_rechecks_the_root_before_recording_a_child_request() {
     let home = super::test_home::Home::new("");
     let core = &home.core;
     for (id, parent) in [("root", None), ("child", Some("root"))] {
-        core.insert_summon(id, parent, "test", 1, "h", None, &json!({}), &Essence::default(), None);
+        core.insert_summon(id, parent, "test", 1, "h", None, &json!({}), &Mana::default(), None);
     }
     // Completion seals the root before removing its active entry.
     let flag = Arc::new(AtomicBool::new(false));
@@ -657,11 +657,13 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
     std::thread::spawn(move || {
         // Answer every request with an empty JSON body and count it.
         for stream in listener.incoming().flatten() {
-            use std::io::{Read, Write};
+            use std::io::Write;
             let mut stream = stream;
             counter.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            if super::test_home::read_http_request_body(&stream).is_err() {
+                continue;
+            }
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
             );
@@ -814,7 +816,7 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
         json!({
             "ritual": "batch-inc",
             "reagents": {"data": {"select": ["arithmetic"]}},
-            "essence": {"requests": 0, "tool_calls": 2, "time": "10s"},
+            "mana": {"requests": 0, "tool_calls": 2, "time": "10s"},
             "steps": [{
                 "id": "batch",
                 "each": "x in [10, 20, 30]",
@@ -891,7 +893,7 @@ fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
             "language_version": 1,
             "ritual": "two-step",
             "reagents": {"data": {"select": ["arithmetic"]}},
-            "essence": {"requests": 0, "tool_calls": 2, "time": "10s"},
+            "mana": {"requests": 0, "tool_calls": 2, "time": "10s"},
             "steps": [
                 {
                     "id": "first",
@@ -980,7 +982,7 @@ requires:
   - reagent: file
     action: read_text
     on: {{root: "{root_s}"}}
-essence: {{requests: 0, tool_calls: 10}}
+mana: {{requests: 0, tool_calls: 10}}
 steps:
   - id: append
     operation: file.append_jsonl
@@ -1036,7 +1038,7 @@ requires:
   - reagent: file
     action: append_jsonl
     on: {{root: "{root_s}"}}
-essence: {{requests: 0, tool_calls: 4}}
+mana: {{requests: 0, tool_calls: 4}}
 steps:
   - id: append
     operation: file.append_jsonl
@@ -1115,7 +1117,7 @@ requires:
   - reagent: file
     action: write_text
     on: {{root: "{root_s}"}}
-essence: {{requests: 0, tool_calls: 4}}
+mana: {{requests: 0, tool_calls: 4}}
 steps:
   - id: save
     operation: file.write_text
@@ -1219,7 +1221,7 @@ requires:
   - reagent: file
     action: write_text
     on: {{root: "{root_s}"}}
-essence: {{requests: 0, tool_calls: 2}}
+mana: {{requests: 0, tool_calls: 2}}
 steps:
   - id: w
     operation: file.write_text
@@ -1363,7 +1365,7 @@ requires:
   - reagent: file
     action: append_jsonl
     on: {{root: "{root_s}"}}
-essence: {{requests: 0, tool_calls: 4}}
+mana: {{requests: 0, tool_calls: 4}}
 steps:
   - id: first
     operation: file.append_jsonl
@@ -1388,7 +1390,7 @@ requires:
   - reagent: file
     action: append_jsonl
     on: {{root: "{root_s}"}}
-essence: {{requests: 0, tool_calls: 1}}
+mana: {{requests: 0, tool_calls: 1}}
 steps:
   - id: call
     ritual: kid
@@ -1451,7 +1453,7 @@ requires:
   - reagent: file
     action: append_jsonl
     on: {{root: "{root_s}"}}
-essence: {{requests: 0, tool_calls: 10, items: 10}}
+mana: {{requests: 0, tool_calls: 10, items: 10}}
 steps:
   - id: loop
     each: x in inputs.items
@@ -1512,7 +1514,7 @@ fn revive_preserves_child_model_limits_and_caller() {
         r#"
 ritual: child-m
 model: mock/child-model
-essence: {requests: 2}
+mana: {requests: 2}
 steps:
   - id: ask
     model:
@@ -1529,7 +1531,7 @@ return: {out: "${steps.ask.output}"}
         r#"
 ritual: parent-m
 model: mock/parent-model
-essence: {requests: 2}
+mana: {requests: 2}
 steps:
   - id: call
     ritual: child-m
@@ -1585,7 +1587,7 @@ fn session_bid_charges_tokens_even_when_schema_check_fails() {
     let sid = c
         .dispatch(
             "session_open",
-            json!({"model": "mock/s", "essence": {"requests": 5, "tokens": 10000}}),
+            json!({"model": "mock/s", "mana": {"requests": 5, "tokens": 10000}}),
         )
         .unwrap()["session"]
         .as_str()
@@ -1762,7 +1764,7 @@ fn cost_budget_fails_closed_on_unpriced_model_before_dispatch() {
         r#"
 ritual: unpriced-check
 model: openai/gpt-4.1-mini
-essence: {requests: 1, cost: "$0.01", time: 1m}
+mana: {requests: 1, cost: "$0.01", time: 1m}
 steps:
   - id: ask
     model:
@@ -1783,7 +1785,7 @@ return:
             .unwrap()
             .iter()
             .any(|w| w.as_str().unwrap_or("").contains("pricing:")),
-        "rehearse should warn on unpriced model with essence.cost: {reh}"
+        "rehearse should warn on unpriced model with mana.cost: {reh}"
     );
     let started = c
         .dispatch("invoke", json!({"target": f.to_str().unwrap()}))
@@ -1818,7 +1820,7 @@ fn cost_budget_charges_rate_card_and_exhausts_on_overrun() {
         r#"
 ritual: priced-check
 model: mock/keyword
-essence: {requests: 2, cost: "$0.0001", time: 1m}
+mana: {requests: 2, cost: "$0.0001", time: 1m}
 steps:
   - id: ask
     model:
@@ -1861,7 +1863,7 @@ fn session_cost_budget_enforces_pricing_and_cap() {
     let opened = c
         .dispatch(
             "session_open",
-            json!({"model": "mock/keyword", "essence": {"requests": 5, "cost": "$0.0001"}}),
+            json!({"model": "mock/keyword", "mana": {"requests": 5, "cost": "$0.0001"}}),
         )
         .unwrap();
     let sid = opened["session"].as_str().unwrap().to_string();
@@ -2206,7 +2208,7 @@ inputs:
   path: {type: string, default: x.txt}
 requires:
   - {reagent: file, action: read_text, on: {root: "${inputs.target}"}}
-essence: {requests: 0, tool_calls: 2}
+mana: {requests: 0, tool_calls: 2}
 steps:
   - id: read
     operation: file.read_text
@@ -2220,7 +2222,7 @@ inputs:
   path: {type: string, default: x.txt}
 requires:
   - {reagent: file, action: read_text, on: {root: "${inputs.target}"}}
-essence: {requests: 0, tool_calls: 4}
+mana: {requests: 0, tool_calls: 4}
 steps:
   - id: direct
     operation: file.read_text

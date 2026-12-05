@@ -26,7 +26,7 @@ requires:
   - {reagent: http, action: get_text, on: {origin: "${inputs.news_origin}"}}
   - {reagent: http, action: get_json, on: {origin: "${inputs.llama_origin}"}}
   - {reagent: file, action: write_text, on: {root: "${inputs.brief_root}"}}
-essence: {requests: 1, tokens: 8000, time: 3m, tool_calls: 180, items: 50000}
+mana: {requests: 1, tokens: 8000, time: 3m, tool_calls: 180, items: 50000}
 steps:
   - id: pending_repo
     operation: cmd.read

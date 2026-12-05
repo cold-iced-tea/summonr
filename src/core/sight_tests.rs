@@ -12,7 +12,7 @@ fn b64(data: &[u8]) -> String {
 
 /// A home with a `scans/a.png` and a ritual that reads it, then asks the
 /// model about it after `pad` extra tool steps.
-fn sight_home(name: &str, essence: Value, pad: usize) -> (Home, PathBuf) {
+fn sight_home(name: &str, mana: Value, pad: usize) -> (Home, PathBuf) {
     let h = Home::new("");
     let dir = h.root.join("scans");
     std::fs::create_dir_all(&dir).unwrap();
@@ -25,7 +25,7 @@ fn sight_home(name: &str, essence: Value, pad: usize) -> (Home, PathBuf) {
     steps.push(json!({"id":"look","model":{"prompt":"what is this","images":["${steps.page.output}"]}}));
     h.inscribe_def(
         json!({
-            "ritual": name, "model": "mock/keyword", "essence": essence,
+            "ritual": name, "model": "mock/keyword", "mana": mana,
             "reagents": {"sight": {"select": ["read_image"]}, "data": {"select": ["arithmetic"]}},
             "requires": [{"reagent":"sight","action":"read_image","on":{"root":&root}}],
             "steps": steps,
@@ -82,13 +82,13 @@ fn replay_with_changed_image_is_stale_not_matched_by_bytes() {
 #[test]
 fn revive_rechecks_image_digest() {
     // tool_calls 2: read_image + n0 fit, n1 exhausts; revive needs only n1.
-    let essence = json!({"tool_calls":2,"time":"10s"});
+    let mana = json!({"tool_calls":2,"time":"10s"});
     let model_events = |h: &Home| -> i64 {
         h.core.db.lock().unwrap().query_row("SELECT COUNT(*) FROM events WHERE kind='model'", [], |r| r.get(0)).unwrap()
     };
     let wait = |h: &Home, id: &Value| h.call("wait", json!({"summon": id, "timeout_ms": 20000})).unwrap();
 
-    let (h, dir) = sight_home("see", essence.clone(), 2);
+    let (h, dir) = sight_home("see", mana.clone(), 2);
     let first = h.run(json!({"target":"see"}));
     assert_eq!(first["outcome"], "exhausted", "{first}");
     std::fs::write(dir.join("a.png"), b"edited").unwrap();
@@ -98,7 +98,7 @@ fn revive_rechecks_image_digest() {
     assert!(done["error"].as_str().unwrap_or_default().contains("stale image"), "{done}");
     assert_eq!(model_events(&h), 0, "stale image must not be dispatched");
 
-    let (h, _dir) = sight_home("see", essence, 2);
+    let (h, _dir) = sight_home("see", mana, 2);
     let first = h.run(json!({"target":"see"}));
     assert_eq!(first["outcome"], "exhausted", "{first}");
     let r = h.call("revive", json!({"summon": first["id"]})).unwrap();
@@ -148,7 +148,7 @@ fn revive_never_adopts_a_fallback_made_handle() {
         "kind":{"enum":["image"]},"root":{"enum":[&root]},"path":{"enum":["a.png"]},
         "sha256":{"enum":[crate::util::sha256_hex(PNG_1X1)]}}});
     h.inscribe_def(json!({
-        "ritual":"forge","model":"mock/keyword","essence":{"tool_calls":2,"time":"10s"},
+        "ritual":"forge","model":"mock/keyword","mana":{"tool_calls":2,"time":"10s"},
         "reagents":{"sight":{"select":["read_image"]},"data":{"select":["arithmetic"]}},
         "requires":[{"reagent":"sight","action":"read_image","on":{"root":&root}}],
         "steps":[

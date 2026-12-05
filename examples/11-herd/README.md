@@ -18,7 +18,7 @@ Given two inputs:
 }
 ```
 
-- **No model, no writes:** `essence.requests` is `0`, `model_sites` is empty, and every tool call is `read` or `pure`.
+- **No model, no writes:** `mana.requests` is `0`, `model_sites` is empty, and every tool call is `read` or `pure`.
 - **Nonzero exits return data:** a failing check command returns `{passed: false, exit: <code>, tail: <end of output>, changed: [...]}` instead of failing the run.
 - **Unknown or write commands are refused:** an unconfigured command name, shell string, or `effect: write` command fails the run before executing anything.
 

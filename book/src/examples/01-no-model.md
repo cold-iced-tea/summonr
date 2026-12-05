@@ -18,7 +18,7 @@ inputs:
   text: {type: string}
 reagents:
   data: {select: [parse_json, project, count]}
-essence: {requests: 0, tool_calls: 3, time: 5s}
+mana: {requests: 0, tool_calls: 3, time: 5s}
 steps:
   - id: manifest
     operation: data.parse_json
@@ -55,7 +55,7 @@ Read it top to bottom:
 
 - **`inputs`** declares exactly what the ritual takes. Anything else is refused.
 - **`reagents.data`** selects three pure operations. They cannot touch files, the network, the clock, or a model.
-- **`essence: {requests: 0}`** makes it *impossible* for this ritual to call a model, even by mistake.
+- **`mana: {requests: 0}`** makes it *impossible* for this ritual to call a model, even by mistake.
 - **Three steps** parse and validate, pick two fields, and count the dependencies. Each step refers to earlier ones with `${steps.ID.output}`.
 - **`output_schema`** is a contract on what the ritual returns.
 
@@ -108,4 +108,4 @@ You could write this check in any language. What you get here, for free:
 
 - Delete `"dependencies"` from `good.json` and run again.
 - Change `maximum: 50` to `maximum: 2` and watch `replicas: 3` fail.
-- Run `summonr run ... --model mock/keyword`. Nothing changes: there is no model step to override.
+- Run `summonr run ... --model ollama/qwen3:4b`. Nothing changes: there is no model step to override.

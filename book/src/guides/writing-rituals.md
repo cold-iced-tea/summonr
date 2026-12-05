@@ -13,7 +13,7 @@ inputs:
   text: {type: string}
 model: ollama/qwen3:4b
 settings: {temperature: 0}
-essence: {requests: 1, tokens: 20000, time: 5m}
+mana: {requests: 1, tokens: 20000, time: 5m}
 steps:
   - id: classify
     model:
@@ -36,13 +36,13 @@ Decisions worth making on purpose:
 
 - **Give it a schema.** Without one, the output is a raw string and the effect plan says *"no structure declared"*. With an `enum`, the model can only answer from your list.
 - **Give it a way to decline.** Include an `abstain` option and an `abstain_if`. A model that is allowed to say "I don't know" makes fewer confident mistakes, and abstentions are counted separately in assays.
-- **Set essence.** One request is the honest budget for one classification.
+- **Set mana.** One request is the honest budget for one classification.
 - **Pin determinism where you can.** `temperature: 0` (and `seed`, if your model supports it) makes runs easier to compare.
 
 Try it without saving:
 
 ```bash
-summonr run ./classify-message.yaml --arg text="Your order has shipped" --model mock/keyword --wait
+summonr run ./classify-message.yaml --arg text="Your order has shipped" --model ollama/qwen3:4b --wait
 ```
 
 ## Stage 2: bind the rules
@@ -85,7 +85,7 @@ reagents:
 requires:
   - {reagent: mail, action: search, on: {folder: Inbox}}
   - {reagent: mail, action: read, on: {folder: Inbox}}
-essence: {requests: 60, tokens: 400000, time: 30m}
+mana: {requests: 60, tokens: 400000, time: 30m}
 steps:
   - id: select
     operation: mail.search
@@ -109,9 +109,9 @@ Things to notice:
 - **`reagents` and `requires` both list each tool.** `reagents.select` says which tools the ritual uses; `requires` says which scopes it needs. Validation fails if a step uses a tool missing from either.
 - **`"${inputs.count}"` stays an integer.** A string that is exactly one reference keeps the referenced value's type.
 - **`each` is bounded by its source.** It iterates over a list that already exists. Here the list is bounded by `max: 500` on `count`.
-- **`on_failure: continue`** records a failed item and moves on. The default, `stop`, ends the batch at the first failure. Running out of essence or being cancelled always stops.
-- **The child ritual runs as its own summon,** in a fresh context, with no more authority than this ritual declares, drawing on this ritual's essence.
-- **The batch result** is a list of items with per-item status, outputs and effects, plus counts. See [Essence](../concepts/essence.md#exhaustion-in-a-batch).
+- **`on_failure: continue`** records a failed item and moves on. The default, `stop`, ends the batch at the first failure. Running out of mana or being cancelled always stops.
+- **The child ritual runs as its own summon,** in a fresh context, with no more authority than this ritual declares, drawing on this ritual's mana.
+- **The batch result** is a list of items with per-item status, outputs and effects, plus counts. See [Mana](../concepts/mana.md#exhaustion-in-a-batch).
 
 ## Stage 4: guarded writes
 
@@ -169,7 +169,7 @@ Several shorthands keep definitions terse without changing the compiled contract
 ## Checklist before inscribing
 
 1. `summonr rehearse NAME given ...` shows the effect plan and any missing authority. Read the effects: is every write verified or held?
-2. Run it against `mock/keyword` to exercise the mechanics.
+2. Run it against the model you plan to use and inspect the result and evidence.
 3. Build an assay set with real, labeled cases, including ones that should abstain and at least one hostile one. Record a baseline with a real model.
 4. Grant the narrowest scopes that work.
 

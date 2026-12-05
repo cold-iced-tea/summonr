@@ -239,7 +239,7 @@ fn changed_touchstone_makes_comparison_inconclusive() {
     let v2 = h.path("touchstone-v2.yaml");
     std::fs::write(
         &v2,
-        "ritual: route-form-touchstone\ninputs: {form: {type: string}}\nreagents: {data: {select: [trim]}}\nessence: {requests: 0}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: x}\nreturn: {from_form: sales}\n",
+        "ritual: route-form-touchstone\ninputs: {form: {type: string}}\nreagents: {data: {select: [trim]}}\nmana: {requests: 0}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: x}\nreturn: {from_form: sales}\n",
     )
     .unwrap();
     h.inscribe(Path::new(&v2), true);

@@ -3,6 +3,20 @@ use super::*;
 
 #[cfg(test)]
 mod core_tests {
+    #[test]
+    fn legacy_mana_name_is_refused_with_a_fix_in_yaml_and_json() {
+        use std::path::Path;
+
+        let yaml = "ritual: budget\nessence: {requests: 0}\nsteps: []\n";
+        let json = r#"{"ritual":"budget","essence":{"requests":0},"steps":[]}"#;
+        for (path, old) in [("budget.yaml", yaml), ("budget.json", json)] {
+            let message = super::parse_definition(Path::new(path), old).unwrap_err();
+            assert!(message.contains("Rename `essence:` to `mana:`"), "{message}");
+            let valid = super::parse_definition(Path::new(path), &old.replace("essence", "mana")).unwrap();
+            assert_eq!(valid.mana.requests, Some(0));
+        }
+    }
+
     use super::*;
     use super::super::inputs::coerce;
 
@@ -191,7 +205,7 @@ return:
             parse_file(&serde_json::to_string(&json!({
                 "ritual": "route",
                 "inputs": {"size": {"type": "string"}, "n": {"type": "integer"}},
-                "essence": {"requests": 1},
+                "mana": {"requests": 1},
                 "steps": [{"id": "c", "model": model}],
                 "return": {"out": "${steps.c.output}"}
             })).unwrap())
@@ -561,7 +575,7 @@ steps:
             r#"
 ritual: zero-direct
 model: mock/keyword
-essence: {requests: 0}
+mana: {requests: 0}
 steps:
   - id: ask
     model: {prompt: "hi"}
@@ -571,7 +585,7 @@ steps:
         let errs = validate(&direct, &none, &crate::reagent::tool, 3).unwrap_err();
         assert!(
             errs.iter()
-                .any(|e| e.contains("step ask") && e.contains("essence.requests")),
+                .any(|e| e.contains("step ask") && e.contains("mana.requests")),
             "{errs:?}"
         );
 
@@ -580,7 +594,7 @@ steps:
             r#"
 ritual: child-ask
 model: mock/keyword
-essence: {requests: 1}
+mana: {requests: 1}
 steps:
   - id: classify
     model: {prompt: "hi"}
@@ -592,7 +606,7 @@ return:
         let parent = parse_file(
             r#"
 ritual: zero-parent
-essence: {requests: 0}
+mana: {requests: 0}
 steps:
   - id: call
     ritual: child-ask
@@ -612,7 +626,7 @@ return:
         let errs = validate(&parent, &resolve_child, &crate::reagent::tool, 3).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("call > child-ask v1 / classify")
-                && e.contains("essence.requests")),
+                && e.contains("mana.requests")),
             "{errs:?}"
         );
 
@@ -623,7 +637,7 @@ ritual: zero-branch
 model: mock/keyword
 inputs:
   flag: {type: boolean}
-essence: {requests: 0}
+mana: {requests: 0}
 steps:
   - if: inputs.flag
     then:
@@ -635,7 +649,7 @@ steps:
         let errs = validate(&branched, &none, &crate::reagent::tool, 3).unwrap_err();
         assert!(
             errs.iter()
-                .any(|e| e.contains("maybe_ask") && e.contains("essence.requests")),
+                .any(|e| e.contains("maybe_ask") && e.contains("mana.requests")),
             "{errs:?}"
         );
 
@@ -645,7 +659,7 @@ steps:
 ritual: zero-pure
 reagents:
   data: {select: [trim]}
-essence: {requests: 0}
+mana: {requests: 0}
 steps:
   - id: t
     operation: data.trim
@@ -1695,9 +1709,10 @@ return:
 "#;
 
     #[test]
-    fn ritual_without_images_hash_unchanged() {
+    fn canonical_hashes_for_new_and_legacy_rituals_without_images() {
         let parsed = parse_file(IMAGES_HASH_RITUAL).unwrap();
-        assert_eq!(content_hash(&parsed), "37b41b37668d5e7cd6ea75c7306647c43f8e38882342954a9ce4b3280f0c897c");
+        assert_eq!(super::legacy_content_hash(&parsed), "37b41b37668d5e7cd6ea75c7306647c43f8e38882342954a9ce4b3280f0c897c");
+        assert_eq!(content_hash(&parsed), "6acc03380f6563ff69fcbf508f2f051538aa9cdcb9c2794db5f3d74f3735d26c");
     }
 
     fn images_ritual(images: &str) -> String {

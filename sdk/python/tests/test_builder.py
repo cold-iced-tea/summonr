@@ -21,7 +21,7 @@ class BuilderTests(unittest.TestCase):
                 self.fail('runtime iteration became a Python loop')
 
     def test_filter_params_are_arguments_not_predicate_text(self):
-        r=Ritual('test', essence={'requests':0})
+        r=Ritual('test', mana={'requests':0})
         floor=r.input('floor',Int)
         values=r.input('values',List)
         kept=r.filter(values,lambda item: item['score'] >= 1,params={'floor':floor},id='kept')
@@ -31,7 +31,7 @@ class BuilderTests(unittest.TestCase):
         self.assertNotIn('${',step['arguments']['predicate'])
 
     def test_cleanup_steps_go_to_finally_and_can_test_what_ran(self):
-        r=Ritual('test', essence={'cleanup_time':'1m'})
+        r=Ritual('test', mana={'cleanup_time':'1m'})
         branch=r.input('branch',Str)
         wt=r.op('git.worktree_add',repo='demo',branch=branch,id='wt')
         with r.cleanup():
@@ -50,7 +50,7 @@ class BuilderTests(unittest.TestCase):
         self.assertNotIn('finally',Ritual('plain').definition())
 
     def test_scopes_expressions_and_literal_types(self):
-        r=Ritual('test', essence={'requests':0})
+        r=Ritual('test', mana={'requests':0})
         values=r.input('values',List)
         with r.each(values,id='items',as_='entry') as item:
             with r.when((item > 0) & (item < 10)):
