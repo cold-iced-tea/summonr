@@ -41,7 +41,7 @@ style: keyword
 | `ollama_url` | see below | Ollama server. `http://` is added if no scheme is given. |
 | `openai_url` | `https://api.openai.com` | OpenAI-compatible endpoint for `openai/<model>` (or `SUMMONR_OPENAI_URL`) |
 | `anthropic_url` | `https://api.anthropic.com` | Anthropic Messages endpoint for `anthropic/<model>` (or `SUMMONR_ANTHROPIC_URL`) |
-| `providers` | none | Named model providers (`NAME: {kind, url, api_key_env}`) for `<provider>/<model>`; `kind: command` runs a local program instead ([below](#command-providers)) |
+| `providers` | none | [Named model providers](#http-model-providers) for `<provider>/<model>`. `kind: command` runs a [local program](#command-providers). |
 | `pricing` | none | Per-model USD/Mtok rate card (`<provider>/<model>` or `<provider>/*`: `{input_per_mtok_usd, output_per_mtok_usd}`) used by `essence.cost` |
 | `mail_root` | none | Mailbox root for the `mail` reagent. Required to use it. |
 | `max_active_runs` | `16` | Maximum admitted active top-level invocations; excess requests receive `busy` |
@@ -61,6 +61,62 @@ style: keyword
 | `mcp_auth` | none | Optional OAuth 2.1 Bearer JWT verification settings for `summonr mcp http` |
 | `mcp_allowed_hosts` | `[]` | Additional allowed `Host` header values (host or `host:port`) for `summonr mcp http` |
 | `rbac` | `{enforce: false, require_independent_reviewer: false}` | Operator RBAC settings: require Ed25519-signed operator requests and block self-approval of held petitions |
+
+### HTTP model providers
+
+```yaml
+providers:
+  loom:
+    kind: openai
+    url: http://127.0.0.1:8080
+    max_output_tokens: 1024
+```
+
+| Key | Meaning |
+| --- | --- |
+| `kind` | `openai` (default), `anthropic`, or `ollama` |
+| `url` | Server URL. Required. |
+| `api_key_env` | Optional name of the environment variable holding the API key. |
+| `max_output_tokens` | Optional positive integer. Caps generated tokens per request across all models on this provider. |
+| `attunement` | Optional schema and seed declarations for `openai` and `ollama` providers. |
+
+Summonr applies the smallest of the provider cap, remaining token essence, and
+the ritual's generation setting. See [Generation limits](ritual-format.md#generation-limits)
+for the preview and record fields. Command providers have no generation-limit
+argument and reject `max_output_tokens` in their configuration.
+
+#### Provider attunement
+
+The owner sets a provider's baseline behavior in `attunement`. A model override
+inherits each field it leaves out. Use the exact model identifier after the
+provider prefix as the override key.
+
+```yaml
+providers:
+  local:
+    kind: ollama
+    url: http://127.0.0.1:11434
+    attunement:
+      schema: enforced
+      seed: honored
+      models:
+        qwen3:
+          seed: ignored
+```
+
+| Field | Values and runtime behavior |
+| --- | --- |
+| `schema` | `enforced` sends the schema through the backend's structured-output parameter. `prompt` puts it in the prompt, and Summonr validates the generated JSON locally. `none` refuses model steps that require a schema at preview and run start. |
+| `seed` | `honored` declares reproducibility with a fixed seed. `ignored` produces a warning in preview and run evidence when a step sets a seed. |
+| `models` | A map of model names to optional `schema` and `seed` overrides. |
+
+Schema-free steps run in every mode. Summonr validates structured results
+locally in both `enforced` and `prompt` modes. An omitted schema declaration
+preserves the provider's default behavior. A provider without the entire
+block, including a built-in endpoint without a provider entry, appears as
+`undeclared` in preview and run evidence. Unsupported keys and values are
+configuration errors. Use a live probe to check a declaration before relying on it.
+[Provider attunement and probes](../attune.md)
 
 ### Command providers
 

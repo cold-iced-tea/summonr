@@ -73,7 +73,7 @@ impl Meter {
         }
     }
 
-    fn check(&self) -> Result<(), Fail> {
+    pub(crate) fn check(&self) -> Result<(), Fail> {
         if let Some(limit) = self
             .max_requests
             .filter(|&m| self.requests.load(Ordering::SeqCst) >= m)
@@ -111,7 +111,7 @@ impl Meter {
 
     /// Unlike request admission, equality is valid for a completed response.
     /// Reject an overrun even on the final request, before its output is used.
-    fn check_usage(&self) -> Result<(), Fail> {
+    pub(crate) fn check_usage(&self) -> Result<(), Fail> {
         if let Some(limit) = self
             .max_tokens
             .filter(|&m| self.tokens.load(Ordering::SeqCst) > m)
@@ -130,6 +130,28 @@ impl Meter {
             )));
         }
         self.check_time()
+    }
+
+    pub(crate) fn record_inference(&self, tokens: u64, cost: Option<u64>) {
+        self.tokens.fetch_add(tokens, Ordering::SeqCst);
+        if let Some(cost) = cost {
+            self.cost_microusd.fetch_add(cost, Ordering::SeqCst);
+        } else {
+            self.cost_known.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(crate) fn model_turn_cost(
+    pricing: Option<&crate::util::PricingConfig>,
+    resp: &backend::ChatResp,
+) -> Result<(Option<u64>, &'static str), String> {
+    match pricing {
+        Some(rate) => Ok((Some(rate.cost_microusd(resp.prompt_tokens, resp.output_tokens)?), "rate_card")),
+        None => match resp.provider_cost_microusd {
+            Some(cost) => Ok((Some(cost), "provider")),
+            None => Ok((None, "unpriced")),
+        },
     }
 }
 
@@ -1392,7 +1414,10 @@ impl Run {
                 return Err(Fail::Exhausted(msg));
             }
         }
-        let (_, model_name) = backend::split_model(&model).map_err(Fail::Failed)?;
+        let (provider, model_name) = backend::split_model(&model).map_err(Fail::Failed)?;
+        let level = backend::attunement_for(provider, model_name);
+        let attunement = backend::attunement_evidence(level);
+        let seed_warning = backend::attunement_seed_warning(provider, level, &settings);
         let cost_capped = self.meters.iter().any(|m| m.max_cost_microusd.is_some());
         let pricing = self.core.cfg.price_for(&model);
         if cost_capped && pricing.is_none() {
@@ -1416,6 +1441,7 @@ impl Run {
             settings: &settings,
             timeout,
             max_output_tokens,
+            provider_output_tokens: self.core.cfg.provider_output_cap(&model),
             images: &images,
         };
         let current_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
@@ -1430,10 +1456,29 @@ impl Run {
             current_cost,
         );
         let payload = backend::payload(&model, &req).map_err(Fail::Failed)?;
+        let cap = backend::model_generation_cap(&self.core.cfg, &model, &settings, max_output_tokens)
+            .ok()
+            .flatten();
+        let enforcement = json!({
+            "generation_cap": cap.map(|cap| cap.tokens),
+            "generation_cap_source": cap.map(|cap| cap.source),
+            "request_timeout_ms": timeout.map(|t| t.as_millis() as u64),
+            "total_tokens": "reported after inference; an overrun rejects the result before dependent work",
+        });
+        let mut attempt = match cap {
+            Some(cap) => format!("{sid}: inference admitted · generation cap {} ({})", cap.tokens, cap.source),
+            None => format!("{sid}: inference admitted"),
+        };
+        if let Some(warning) = &seed_warning {
+            attempt.push_str(" · ");
+            attempt.push_str(warning);
+        }
+        let problems: Vec<_> = seed_warning.into_iter().collect();
         self.emit(
             "model.attempt",
-            format!("{sid}: inference admitted"),
-            json!({"step":sid,"model":model,"payload":payload,"usage":"unknown until response"}),
+            attempt,
+            json!({"step":sid,"model":model,"payload":payload,"usage":"unknown until response",
+                "essence_enforcement": enforcement, "attunement": attunement, "problems": problems}),
         );
         self.check_live()?;
         let resp = self
@@ -1448,28 +1493,9 @@ impl Run {
                 self.check_live().err().unwrap_or_else(|| chat_failure(sid, &e))
             })?;
         let tokens = resp.prompt_tokens + resp.output_tokens;
-        let (turn_cost, cost_source) = match &pricing {
-            Some(rate) => {
-                let c = rate
-                    .cost_microusd(resp.prompt_tokens, resp.output_tokens)
-                    .map_err(Fail::Failed)?;
-                (Some(c), "rate_card")
-            }
-            None => match resp.provider_cost_microusd {
-                Some(c) => (Some(c), "provider"),
-                None => (None, "unpriced"),
-            },
-        };
+        let (turn_cost, cost_source) = model_turn_cost(pricing.as_ref(), &resp).map_err(Fail::Failed)?;
         for meter in &self.meters {
-            meter.tokens.fetch_add(tokens, Ordering::SeqCst);
-            match turn_cost {
-                Some(c) => {
-                    meter.cost_microusd.fetch_add(c, Ordering::SeqCst);
-                }
-                None => {
-                    meter.cost_known.store(false, Ordering::SeqCst);
-                }
-            }
+            meter.record_inference(tokens, turn_cost);
         }
         let persisted_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
             Some(self.meters[0].cost_microusd.load(Ordering::SeqCst))
@@ -1482,6 +1508,15 @@ impl Run {
             self.meters[0].tokens.load(Ordering::SeqCst),
             persisted_cost,
         );
+        let structure = if m.schema.is_none() {
+            "none declared"
+        } else if resp.schema_carried == "prompt" {
+            "carried in the prompt by attunement, then checked"
+        } else if resp.constrained {
+            "enforced by decoder, then checked"
+        } else {
+            "checked afterward only"
+        };
         self.emit(
             "model",
             format!("{sid} through {model}: {} tokens in, {} out, {:.1}s", resp.prompt_tokens, resp.output_tokens, resp.total_ms as f64 / 1000.0),
@@ -1498,16 +1533,13 @@ impl Run {
                     "provider_cost_microusd": resp.provider_cost_microusd,
                 },
                 "timing_ms": {"load": resp.load_ms, "prompt": resp.prompt_ms, "eval": resp.eval_ms, "total": resp.total_ms},
-                "structure": if m.schema.is_none() { "none declared" } else if resp.constrained { "enforced by decoder, then checked" } else { "checked afterward only" },
-                "essence_enforcement": {
-                    "generation_cap": max_output_tokens,
-                    "request_timeout_ms": timeout.map(|t| t.as_millis() as u64),
-                    "total_tokens": "reported after inference; an overrun rejects the result before dependent work",
-                },
+                "structure": structure, "schema_carried": resp.schema_carried, "attunement": attunement,
+                "problems": problems,
+                "essence_enforcement": enforcement,
             }),
         );
         if resp.done_reason.as_deref() == Some("length") {
-            return Err(Fail::Invalid(truncation_message(sid, &model, &settings, max_output_tokens, &resp)));
+            return Err(Fail::Invalid(truncation_message(sid, &model, &settings, cap, &resp)));
         }
         if (max_output_tokens.is_some() || cost_capped) && resp.token_confidence == "unknown" {
             return Err(Fail::Failed("backend did not report token usage; cannot check token/cost essence or continue dependent work".into()));
@@ -2092,18 +2124,17 @@ fn truncation_message(
     sid: &str,
     model: &str,
     settings: &BTreeMap<String, Value>,
-    max_output_tokens: Option<u64>,
+    cap: Option<backend::GenerationCap>,
     resp: &backend::ChatResp,
 ) -> String {
-    let explicit = ["max_tokens", "num_predict"].into_iter().find(|k| settings.contains_key(*k));
-    let cap = match backend::resolve_generation_cap(settings, max_output_tokens).ok().flatten() {
-        Some(cap) if explicit.is_some() && max_output_tokens != Some(cap) => {
-            format!("generation cap of {cap} from `{}`", explicit.unwrap_or_default())
-        }
-        Some(cap) if explicit.is_some() => {
-            format!("generation cap of {cap}, the token essence left (below `{}`)", explicit.unwrap_or_default())
-        }
-        Some(cap) => format!("generation cap of {cap}, the token essence left"),
+    let cap = match cap {
+        Some(cap) => format!("generation cap of {} from {}", cap.tokens, match cap.source {
+            "provider" => "provider `max_output_tokens`",
+            "essence" => "remaining token essence",
+            "ritual" if settings.contains_key("max_tokens") => "`max_tokens`",
+            "ritual" => "`num_predict`",
+            _ => "the backend default",
+        }),
         None => "no generation cap set, so the backend's own limit".into(),
     };
     let mut parts = vec![format!("prompt {} tokens", resp.prompt_tokens), cap];
@@ -2115,7 +2146,7 @@ fn truncation_message(
         parts.push(if on { "thinking on".into() } else { "thinking off".into() });
     }
     format!(
-        "step {sid}: backend truncated generation after {} output tokens ({}); dependent work refused. Raise `num_predict` or the token essence, raise `num_ctx`, or set `think: false`",
+        "step {sid}: backend truncated generation after {} output tokens ({}); dependent work refused. Review the active cap, context size, and thinking settings",
         resp.output_tokens,
         parts.join("; ")
     )

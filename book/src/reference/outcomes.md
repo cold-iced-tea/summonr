@@ -47,11 +47,11 @@ Batch counts gain a `simulated` entry. A simulated write is never verified; the 
 | 4 | Not authorized: missing grants, an agent changing a `user_only` input, or an agent asking to record, replay or simulate |
 | 5 | Conflict: ritual exists with different content, summon already ended, drift policy refuses, no baseline |
 | 7 | The wait timed out; the summon is still running |
-| 8 | The core is unavailable |
+| 8 | The core is unavailable or the probed engine is unreachable |
 | 10 | Exhausted |
 | 11 | Failed, invalid, cancelled, interrupted, unverified, or durable storage failure |
-| 12 | Assay: drifted |
-| 13 | Assay: inconclusive |
+| 12 | Assay drift or a provider capability mismatch |
+| 13 | Inconclusive assay or provider capability probe |
 | 14 | Drill: one or more cases failed |
 | 15 | Verify: an epitaph, mark, export or reveal did not verify |
 

@@ -74,6 +74,19 @@ fn allow_requires_existing_ritual_and_disallow_removes() {
 }
 
 #[test]
+fn allow_attuning_unknown_provider_errors() {
+    let h = Home::new("");
+    h.call("familiar_new", json!({"name": "codex"})).unwrap();
+    let err = h.call("familiar_allow", json!({
+        "name": "codex",
+        "providers": ["ollama", "no-such-provider"],
+    })).unwrap_err();
+    assert_eq!(err.exit, 3, "{err:?}");
+    assert!(err.message.contains("no-such-provider"));
+    assert_eq!(h.call("familiar_list", json!({})).unwrap()[0]["allowed"], json!([]));
+}
+
+#[test]
 fn revoke_hides_from_lookup() {
     let h = Home::new("");
     let out = h.call("familiar_new", json!({"name": "codex"})).unwrap();

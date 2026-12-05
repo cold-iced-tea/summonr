@@ -148,7 +148,7 @@ summonr familiar allow claude redact-document
 claude mcp add --scope user summonr -- ~/.cargo/bin/summonr mcp --name claude
 ```
 
-The agent receives a signed `familiar` identity and sees only its allowlisted rituals (including projected `ritual_<name>` tools). It can tighten `limits` (requests, tokens, cost, time), never loosen them, and cannot inscribe definitions, grant authority, pick a different model, or approve petitions.
+The agent receives a signed `familiar` identity and sees only its allowlisted rituals (including projected `ritual_<name>` tools). It can tighten `limits` (requests, tokens, cost, time), never loosen them, and cannot inscribe definitions, grant authority, change a ritual's model, or approve petitions.
 
 An agent can also draft a new ritual through `propose_ritual`. The owner uses `summonr proposal show ID` to inspect the definition and its effects, then `summonr proposal accept ID` to save the reviewed version. Grants and familiar access have their own approval steps. [Agent authoring walkthrough](book/src/guides/agents.md#let-an-agent-draft-a-ritual)
 
@@ -160,6 +160,7 @@ An agent can also draft a new ritual through `propose_ritual`. The owner uses `s
 | --- | --- | --- |
 | **Daemon & state** | [src/core.rs](src/core.rs), [src/store.rs](src/store.rs) | Single persistent core over a private Unix socket (`core.sock`) with exclusive `core.lock` ownership, transactional SQLite state, and crash recovery (`interrupted` marking). |
 | **Step executor & meters** | [src/exec.rs](src/exec.rs) | Fresh model contexts per step, shared ancestor `Meter` ceilings (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`), `effect_fence` deduplication, checkpoints (`revive` / `recast`), and bounded `retry` / `fallback`. |
+| **Provider attunement** | [src/attune.rs](src/attune.rs), [src/core/attune.rs](src/core/attune.rs) | Owner-declared schema and seed behavior for OpenAI-compatible and Ollama providers. `summonr attune` checks schema, seed, and output-cap behavior with a bounded, recorded probe. Familiars need a provider grant. [Provider attunement guide](book/src/attune.md) |
 | **Capability reagents** | [src/reagent.rs](src/reagent.rs), [src/reagents/](src/reagents/) | Scoped `data` (pure), `file`, `http` (DNS-pinned egress allow/deny + private-IP blocking), `sight` (issued image handles + digest-only records + base64 error scrubbing), `mail`, `git`, `gh`, `trial`, `cmd`, and owner-configured stdio `mcp_reagents`. |
 | **Cryptographic receipts** | [src/epitaph.rs](src/epitaph.rs), [src/core/witness.rs](src/core/witness.rs) | Ed25519 hash-chained `epitaphs` (salted fingerprints, selective disclosure), Merkle inclusion proofs, peer witness countersignatures with fork detection, and optional RFC 3161 timestamps. |
 | **Cross-core & multi-stage** | [src/core/pacts/](src/core/pacts/), [src/core/reliquary.rs](src/core/reliquary.rs), [src/core/rites.rs](src/core/rites.rs) | Bilateral `pacts` (pinned contracts with dual-party holds and separate completion vs. acceptance), `reliquary` signed ritual packs (zero-grant transfer), and `rites` (DAG workflows with `owner`/`touchstone`/`assay` gates and assumption reopening). |

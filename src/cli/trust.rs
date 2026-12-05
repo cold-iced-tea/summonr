@@ -351,13 +351,20 @@ pub(crate) fn familiar_command(op: &Op, client: &mut Client) -> i32 {
                 Err(e) => Err(e),
             }
         }
-        (Some(verb @ ("allow" | "disallow")), n) if n >= 3 || (n == 2 && op.pact.is_some()) => client.call(
-            if verb == "allow" { "familiar_allow" } else { "familiar_disallow" },
-            json!({"name": name, "rituals": &p[2..], "pacts": op.pact.iter().collect::<Vec<_>>()}),
-        ),
+        (Some(verb @ ("allow" | "disallow" | "withdraw")), n)
+            if n >= 3 || (n == 2 && (op.pact.is_some() || op.attune.is_some())) =>
+        {
+            let mut params = json!({
+                "name": name, "rituals": &p[2..], "pacts": op.pact.iter().collect::<Vec<_>>(),
+            });
+            if let Some(provider) = &op.attune {
+                params["providers"] = json!([provider]);
+            }
+            client.call(if verb == "allow" { "familiar_allow" } else { "familiar_disallow" }, params)
+        }
         (Some("revoke"), 2) => client.call("familiar_revoke", json!({"name": name})),
         _ => Err(RpcErr::invalid(
-            "use: familiar [list] | new NAME | add NAME key K | allow NAME RITUAL... | disallow NAME RITUAL... | revoke NAME",
+            "use: familiar [list] | new NAME | add NAME key K | allow NAME RITUAL... | withdraw NAME RITUAL... | allow NAME attuning PROVIDER | withdraw NAME attuning PROVIDER | revoke NAME",
         )),
     };
     let verb = p.first().cloned().unwrap_or_default();
@@ -379,7 +386,7 @@ pub(crate) fn familiar_command(op: &Op, client: &mut Client) -> i32 {
             row("root", s(d, "root_key_id"));
             row("allowed", &d["allowed"].to_string());
         }
-        "allow" | "disallow" => println!("{} may call: {}", s(d, "name"), d["allowed"]),
+        "allow" | "disallow" | "withdraw" => println!("{} may call: {}", s(d, "name"), d["allowed"]),
         _ => println!("{} revoked; its next request will be refused.", s(d, "name")),
     })
 }

@@ -4,6 +4,7 @@
 
 mod window_design;
 mod ipc_frame;
+mod attune;
 mod backend;
 mod cancel;
 mod cancellable_http;
@@ -413,7 +414,7 @@ pub(crate) fn ledger(events: &Value, started: i64) {
 #[cfg(test)]
 use cli::core::stop_running_core;
 use cli::core::{connect_core, core_command, help, validate_file};
-use cli::eval::{assay, drill, experiment_judge, experiment_sweep, experiment_weigh};
+use cli::eval::{assay, attune, drill, experiment_judge, experiment_sweep, experiment_weigh};
 use cli::invoke::{fence_command, follow_command, invoke, petition, wait_for};
 use cli::proposal::proposal_command;
 use cli::session::{session_bid, session_bind, session_imbue, session_lethe, session_soul, session_summon};
@@ -1049,6 +1050,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             })
         }
         "assay" => assay(&op, &mut client),
+        "attune" => attune(&op, &mut client),
         "drill" => drill(&op, &mut client),
         "summon" => session_summon(&op, &mut client),
         "soul" => session_soul(&op, &mut client),

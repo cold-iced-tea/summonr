@@ -2,6 +2,7 @@
 //! thin clients of its socket. Closing a client never stops work.
 
 mod assays;
+mod attune;
 pub(crate) mod audit;
 mod drills;
 mod sandbox;
@@ -815,7 +816,19 @@ impl Core {
         self.db.grants(name)
     }
     fn baseline(&self, name: &str, version: u32) -> Result<Option<Value>, RpcErr> {
-        self.db.baseline(name, version)
+        let mut baseline = self.db.baseline(name, version)?;
+        let sites = baseline.as_mut()
+            .and_then(|baseline| baseline.get_mut("fingerprint"))
+            .and_then(|fingerprint| fingerprint.get_mut("sites"))
+            .and_then(Value::as_object_mut);
+        if let Some(sites) = sites {
+            // Earlier baselines predate declarations. Treat their absent field
+            // as undeclared so enabling attunement can still register as drift.
+            for site in sites.values_mut().filter_map(Value::as_object_mut) {
+                site.entry("attunement").or_insert_with(|| json!("undeclared"));
+            }
+        }
+        Ok(baseline)
     }
     fn summons(
         &self,
@@ -2150,6 +2163,22 @@ impl Core {
             ));
         }
         let r = self.resolve(&spec)?;
+        let generation_caps = crate::plan::preview_generation_caps(
+            &r.def,
+            &self.resolver(),
+            &self.cfg,
+            spec.model.as_deref(),
+            &r.settings,
+        )
+        .map_err(RpcErr::invalid)?;
+        let attunement = crate::plan::preview_attunement(
+            &r.def,
+            &self.resolver(),
+            &self.cfg,
+            spec.model.as_deref(),
+            &r.settings,
+        )
+        .map_err(RpcErr::invalid)?;
         let bindings: Vec<Value> = r
             .def
             .bindings
@@ -2157,6 +2186,15 @@ impl Core {
             .map(|(n, b)| json!({"name": n, "source": b.document, "hash": b.hash, "chars": b.content.as_deref().map(|c| c.chars().count())}))
             .collect();
         let mut warnings = r.warnings;
+        for site in &attunement {
+            for problem in site["problems"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                warnings.push(format!(
+                    "step {}, model `{}`: {problem}",
+                    site["step"].as_str().unwrap_or_default(),
+                    site["model"].as_str().unwrap_or_default(),
+                ));
+            }
+        }
         let mut pricing_info = serde_json::Map::new();
         for m in r
             .effects
@@ -2184,6 +2222,8 @@ impl Core {
             "ritual": r.def.ritual, "version": r.version, "hash": r.hash,
             "inputs": r.inputs, "model": r.model, "settings": r.settings,
             "bindings": bindings, "essence": r.def.essence, "effects": r.effects,
+            "generation_caps": generation_caps,
+            "attunement": attunement,
             "pricing": pricing_info,
             "authority": {"granted": r.grants, "missing": r.missing},
             "warnings": warnings, "refused": r.refuse,
@@ -2903,6 +2943,7 @@ impl Core {
             "peer_list" => self.peer_list(),
             "peer_remove" => self.peer_remove(p),
             "invoke" => self.invoke(p),
+            "attune.probe" => self.attune_probe(p),
             "rehearse" => self.rehearse(p),
             "wait" => self.wait(p),
             "get" => {

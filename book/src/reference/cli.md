@@ -42,6 +42,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `familiar register-grant FILE` | | Register an offline-signed familiar grant `FILE` (verified against `config/root.pub`) |
 | `assay` | `test` | Run an assay set; record a baseline or check drift |
 | `assay compare A B` | | Compare two assay accounts `A` and `B` side by side |
+| `attune PROVIDER/MODEL` | `probe PROVIDER/MODEL` | Probe live schema, seed, and output-cap behavior and record the report. [Provider attunement](../attune.md) |
 | `satchel` | `tools` | List reagents and their tools |
 | `petition` | `approval` | Review pending requests by ID. Permitting `authority.grant` gives the ritual standing permission. Permitting a held tool call authorizes that one call. `all` selects every pending request |
 | `glean` | `sample` | Sample real runs as unlabeled assay cases |
@@ -62,6 +63,7 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `given k=v ...` | `--arg k=v ...` | Ritual inputs |
 | `reading k=PATH ...` | `--arg-file k=PATH ...` | Ritual inputs whose values are a regular file's UTF-8 text, read by the CLI (at most 1 MiB each), with one trailing newline dropped (as `$(cat FILE)` would), then converted like `given` values; an input may not come from both |
 | `as NAME` | `--name NAME` | Assign a name (for example, when inscribing) |
+| `attuning PROVIDER` | `--attune PROVIDER` | Grant or withdraw permission to probe a provider with `familiar allow` or `familiar withdraw` |
 | `returning json` | `--json` | Answer as a JSON envelope |
 | `then return [json]` | `--wait [--json]` | Wait for completion |
 | `within 5m` | `--timeout 5m` | Bound the wait, not the work |

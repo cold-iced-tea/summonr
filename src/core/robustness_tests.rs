@@ -1,4 +1,36 @@
 use super::*;
+
+#[test]
+fn attune_refuses_unpriced_with_cost_limit() {
+    let (_temp, p) = paths();
+    let core = Core::open(p).unwrap();
+    let error = core
+        .attune_model(
+            "openai/unpriced-attune-test",
+            Essence {
+                requests: Some(10),
+                tokens: Some(4000),
+                cost: Some("$0.01".into()),
+                ..Essence::default()
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(error.message.contains("pricing:"), "{error:?}");
+    assert!(error.message.contains("cost limit"), "{error:?}");
+    assert_eq!(core.dispatch("ping", json!({})).unwrap()["ended"], 0);
+}
+
+#[test]
+fn attune_rpc_refuses_familiars_before_dispatch() {
+    let (_temp, p) = paths();
+    let core = Core::open(p).unwrap();
+    let error = core
+        .dispatch("attune.probe", json!({"model": "ollama/test", "familiar": "agent"}))
+        .unwrap_err();
+    assert_eq!(error.exit, 4, "{error:?}");
+}
+
 fn paths() -> (crate::store::test_support::TempDir, Paths) {
     let root = crate::store::test_support::TempDir::new("summonr-core-test");
     let paths = Paths {
@@ -501,6 +533,7 @@ impl crate::io::Io for CannedChat {
             total_ms: 0,
             payload: json!({"canned": true}),
             constrained: false,
+            schema_carried: "none",
             token_confidence: "exact",
             provider_cost_microusd: None,
         })
@@ -1481,6 +1514,79 @@ fn session_bid_charges_tokens_even_when_schema_check_fails() {
     assert_eq!(state["used_requests"], 1);
 
     drop(c);
+}
+
+#[test]
+fn legacy_undeclared_fingerprint_does_not_refuse_preview() {
+    let h = super::test_home::Home::new("");
+    h.inscribe_def(json!({
+        "ritual": "attune-legacy-fingerprint",
+        "model": "mock/keyword",
+        "drift": {"on_mismatch": "refuse"},
+        "steps": [{"id": "answer", "model": {"prompt": "hello"}}],
+    }), false);
+    let old_fingerprint = json!({
+        "sites": {"mock/keyword": {"backend": "mock", "model": "keyword", "digest": "mock"}},
+    });
+    h.core.db.lock().unwrap().execute(
+        "INSERT INTO baselines (ritual, version, model, set_name, set_hash, set_json, fingerprint, account, created)
+         VALUES ('attune-legacy-fingerprint', 1, 'mock/keyword', 's', 'h', '{}', ?1, '{}', 0)",
+        rusqlite::params![old_fingerprint.to_string()],
+    ).unwrap();
+    let preview = h.call("rehearse", json!({"target": "attune-legacy-fingerprint"})).unwrap();
+    assert_eq!(preview["refused"], Value::Null, "{preview}");
+}
+
+#[test]
+fn preview_refuses_schema_step_on_schema_none() {
+    let h = super::test_home::Home::new(
+        "providers:\n  attune-refuse: {url: 'http://127.0.0.1:9', attunement: {schema: none}}\n",
+    );
+    h.inscribe_def(json!({
+        "ritual": "attune-schema-child",
+        "model": "openai/test",
+        "steps": [{"id": "structured", "model": {"prompt": "hello", "schema": {"type": "object"}}}],
+    }), false);
+    h.inscribe_def(json!({
+        "ritual": "attune-schema-parent",
+        "steps": [{"id": "call-child", "ritual": "attune-schema-child"}],
+    }), false);
+    let params = json!({"target": "attune-schema-parent", "model": "attune-refuse/m"});
+    for command in ["rehearse", "invoke"] {
+        let err = h.call(command, params.clone()).unwrap_err();
+        assert_eq!((err.code.as_str(), err.exit), ("invalid_invocation", 2));
+        for expected in ["call-child", "structured", "provider `attune-refuse`", "schema: none"] {
+            assert!(err.message.contains(expected), "{}", err.message);
+        }
+    }
+    let count: u64 = h.core.db.lock().unwrap()
+        .query_row("SELECT COUNT(*) FROM summons", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn builtin_model_is_undeclared() {
+    let h = super::test_home::Home::new("");
+    h.inscribe_def(json!({
+        "ritual": "attune-routes",
+        "inputs": {"route": {"type": "string"}},
+        "steps": [{
+            "id": "answer",
+            "model": {
+                "prompt": "hello",
+                "schema": {"type": "object"},
+                "one_of": ["openai/x", "ollama/x"],
+                "choose": "${inputs.route}",
+            },
+        }],
+    }), false);
+    let preview = h.call("rehearse", json!({
+        "target": "attune-routes", "args": {"route": "openai/x"},
+    })).unwrap();
+    assert_eq!(preview["attunement"], json!([
+        {"step": "answer", "model": "openai/x", "attunement": "undeclared", "problems": []},
+        {"step": "answer", "model": "ollama/x", "attunement": "undeclared", "problems": []},
+    ]));
 }
 
 #[test]

@@ -33,6 +33,9 @@ struct Allow {
     /// Pacts the familiar may call under, stored as `pact:NAME`.
     #[serde(default)]
     pacts: Vec<String>,
+    /// Providers the familiar may probe, stored as `attune:PROVIDER`.
+    #[serde(default)]
+    providers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -286,11 +289,8 @@ impl Core {
         rows.collect::<Result<Vec<_>, _>>().map(Value::Array).map_err(sql)
     }
 
-    fn allowed_of(&self, name: &str) -> Result<Vec<String>, RpcErr> {
-        let raw: Option<String> = self
-            .db
-            .lock()
-            .unwrap()
+    fn allowed_of(db: &Connection, name: &str) -> Result<Vec<String>, RpcErr> {
+        let raw: Option<String> = db
             .query_row("SELECT allowed FROM familiars WHERE name=?1 AND revoked IS NULL", params![name], |r| r.get(0))
             .optional()
             .map_err(sql)?;
@@ -298,51 +298,55 @@ impl Core {
         Ok(serde_json::from_str(&raw).unwrap_or_default())
     }
 
-    fn set_allowed(&self, name: &str, allowed: &[String]) -> Result<(), RpcErr> {
-        self.db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE familiars SET allowed=?2 WHERE name=?1",
-                params![name, serde_json::to_string(allowed).unwrap()],
-            )
-            .map(|_| ())
-            .map_err(sql)
-    }
-
     pub(super) fn familiar_allow(&self, p: Value, allow: bool) -> Result<Value, RpcErr> {
-        let Allow { name, rituals, pacts } = parse(p)?;
-        let mut allowed = self.allowed_of(&name)?;
+        let Allow { name, rituals, pacts, providers } = parse(p)?;
+        let mut entries = rituals;
+        let ritual_count = entries.len();
         for pact in &pacts {
-            let entry = format!("pact:{pact}");
             if allow {
                 let row = self.pact_row(pact).map_err(|_| RpcErr::not_found(format!("no pact `{pact}`; nothing was allowed")))?;
                 if row.side != "caller" {
                     return Err(RpcErr::invalid(format!("this core is the callee of `{pact}`; familiars call only under pacts where this core is the caller")));
                 }
-                let entry = format!("pact:{}", row.name);
-                if !allowed.contains(&entry) {
-                    allowed.push(entry);
-                }
+                entries.push(format!("pact:{}", row.name));
             } else {
-                let resolved = self.pact_row(pact).ok().map(|r| format!("pact:{}", r.name));
-                allowed.retain(|a| a != &entry && Some(a) != resolved.as_ref());
+                entries.push(format!("pact:{pact}"));
+                if let Ok(row) = self.pact_row(pact) {
+                    entries.push(format!("pact:{}", row.name));
+                }
             }
         }
-        for r in &rituals {
-            if allow {
+        if allow {
+            for r in &entries[..ritual_count] {
                 if self.load_ritual(r, None)?.is_none() {
                     return Err(RpcErr::not_found(format!("no ritual `{r}` in the grimoire; nothing was allowed")));
                 }
-                if !allowed.contains(r) {
-                    allowed.push(r.clone());
-                }
-            } else {
-                allowed.retain(|a| a != r);
             }
         }
-        allowed.sort();
-        self.set_allowed(&name, &allowed)?;
+        for provider in &providers {
+            if allow {
+                self.require_attune_provider(provider)?;
+            }
+            entries.push(format!("attune:{provider}"));
+        }
+        let allowed = {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(sql)?;
+            let mut allowed = Self::allowed_of(&tx, &name)?;
+            if allow {
+                allowed.extend(entries);
+            } else {
+                allowed.retain(|entry| !entries.contains(entry));
+            }
+            allowed.sort();
+            allowed.dedup();
+            tx.execute(
+                "UPDATE familiars SET allowed=?2 WHERE name=?1",
+                params![name, serde_json::to_string(&allowed).unwrap()],
+            ).map_err(sql)?;
+            tx.commit().map_err(sql)?;
+            allowed
+        };
         self.record_audit(
             if allow { "familiar.allow" } else { "familiar.disallow" },
             &name,
@@ -367,7 +371,7 @@ impl Core {
         Ok(json!({"name": name, "revoked": true}))
     }
 
-    /// An active familiar by key id: its name, key and allowed rituals.
+    /// An active familiar by key id: its name, key and allowed entries.
     pub(crate) fn familiar_by_key(&self, key_id: &str) -> Option<(String, PublicKey, Vec<String>)> {
         let now = now_ms();
         let row: Option<(String, String, String)> = self

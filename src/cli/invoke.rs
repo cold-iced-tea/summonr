@@ -177,6 +177,22 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             row("inputs", &d["inputs"].to_string());
             row("model", d["model"].as_str().unwrap_or("none of its own"));
             row("essence", &d["essence"].to_string());
+            for site in d["generation_caps"].as_array().into_iter().flatten() {
+                if let Some(cap) = site["generation_cap"].as_u64() {
+                    row("generation cap", &format!(
+                        "{} through {} · {} tokens ({})",
+                        s(site, "step"), s(site, "model"), cap, s(site, "generation_cap_source"),
+                    ));
+                }
+            }
+            for site in d["attunement"].as_array().into_iter().flatten() {
+                let declaration = &site["attunement"];
+                row("attunement", &format!(
+                    "{} through {} · {}",
+                    s(site, "step"), s(site, "model"),
+                    declaration.as_str().map(str::to_owned).unwrap_or_else(|| declaration.to_string()),
+                ));
+            }
             for b in d["bindings"].as_array().into_iter().flatten() {
                 row(
                     "binding",

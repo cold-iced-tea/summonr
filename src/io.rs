@@ -276,6 +276,7 @@ impl Io for Scripted {
             total_ms: 0,
             payload: serde_json::json!({"backend": "scripted", "step": step}),
             constrained: false,
+            schema_carried: "none",
             token_confidence: "exact",
             provider_cost_microusd: None,
         })
@@ -459,20 +460,34 @@ impl Io for Replay {
                 prompt_tokens,
                 output_tokens,
                 ..
-            }) => Ok(backend::ChatResp {
-                content,
-                done_reason: None,
-                prompt_tokens,
-                output_tokens,
-                load_ms: 0,
-                prompt_ms: 0,
-                eval_ms: 0,
-                total_ms: 0,
-                payload,
-                constrained: false,
-                token_confidence: "exact",
-                provider_cost_microusd: None,
-            }),
+            }) => {
+                // A matching key includes the resolved declaration, so the
+                // current prompt mode is also the recorded prompt mode.
+                let attunement = backend::split_model(model).ok()
+                    .and_then(|(provider, label)| backend::attunement_for(provider, label));
+                let schema_carried = if req.schema.is_some()
+                    && attunement.and_then(|level| level.schema) == Some(crate::util::SchemaMode::Prompt)
+                {
+                    "prompt"
+                } else {
+                    "none"
+                };
+                Ok(backend::ChatResp {
+                    content,
+                    done_reason: None,
+                    prompt_tokens,
+                    output_tokens,
+                    load_ms: 0,
+                    prompt_ms: 0,
+                    eval_ms: 0,
+                    total_ms: 0,
+                    payload,
+                    constrained: false,
+                    schema_carried,
+                    token_confidence: "exact",
+                    provider_cost_microusd: None,
+                })
+            }
             _ => Err(format!(
                 "no recording for model step `{step}` (request {}); re-record the cassette",
                 &hash[..12]
@@ -532,6 +547,7 @@ mod tests {
             settings: &settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         };
         let resp = Live
@@ -567,6 +583,7 @@ mod tests {
             settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         }
     }
@@ -763,6 +780,7 @@ mod tests {
             settings: &settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         };
         let hash = cassette::model_hash("mock/keyword", &mk("original"));
@@ -991,6 +1009,7 @@ mod tests {
             settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         }
     }

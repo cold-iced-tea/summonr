@@ -39,6 +39,7 @@
 - [Operations, UI & evaluation](guides/workbench.md)
   - [Watching runs (`scry`)](guides/observer.md)
   - [Developing and testing](guides/development.md)
+  - [Provider attunement and probes](attune.md)
   - [Assays, touchstones, and drift](concepts/assays.md)
   - [Efficiency and delegation evidence](concepts/evaluation.md)
   - [Calling rituals from another agent (MCP)](guides/agents.md)

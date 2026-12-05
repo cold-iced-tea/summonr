@@ -252,9 +252,31 @@ The Ollama backend accepts:
 | Setting | Passed to Ollama as |
 | --- | --- |
 | `temperature`, `seed`, `top_p`, `top_k`, `num_ctx`, `num_predict` | `options` |
+| `max_tokens` | `options.num_predict` |
 | `think` | top-level `think` (default `false`) |
 
-Unknown settings, invalid types and out-of-range values are rejected during definition validation and for invocation overrides. `num_predict` is further capped by the remaining token essence.
+Unknown settings, invalid types and out-of-range values are rejected during definition validation and for invocation overrides.
+
+### Generation limits
+
+Ollama receives `num_predict`. OpenAI-compatible and Anthropic providers
+receive `max_tokens`. Summonr sends the smallest of the remaining token essence
+across the run and its ancestors, the provider's optional
+[`max_output_tokens`](config.md#http-model-providers), and the effective
+generation setting (`max_tokens` takes precedence over `num_predict`).
+Negative Ollama `num_predict` values provide no numeric limit for this
+calculation. With none of these limits, Anthropic uses Summonr's default of
+4096 and the other HTTP backends use their own defaults. Essence still charges
+actual reported prompt and output tokens.
+
+`summonr rehearse NAME --json` and MCP `preview_ritual` show
+`generation_caps` per model step and route. These caps use starting essence,
+so earlier calls can lower a cap during execution. Each model attempt and
+response records `essence_enforcement.generation_cap` and
+`generation_cap_source`. The source is `essence`, `provider`, or `ritual`,
+in that order for ties. `backend_default` identifies the Anthropic default.
+A mock run shows the calculated cap for inspection. The mock backend does
+not enforce it.
 
 ### Thinking models
 
@@ -274,7 +296,9 @@ A model step whose backend stops because it ran out of room (Ollama's `done_reas
 step test: backend truncated generation after 512 output tokens (prompt 900 tokens; generation cap of 512 from `num_predict`; num_ctx 16384; thinking on); dependent work refused. ...
 ```
 
-The output count includes thinking tokens. A cap described as "the token essence left" means the run's `essence.tokens` is what ran out, not the setting. Output well below the cap with a large prompt usually means `num_ctx` filled up.
+The output count includes thinking tokens. The error identifies the source of
+the cap. Output well below the cap with a large prompt usually means
+`num_ctx` filled up.
 
 The `mock` backend does not use sampling settings, but compiled definitions still validate them so a spelling error cannot hide behind a mock run.
 

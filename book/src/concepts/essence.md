@@ -25,7 +25,7 @@ In the demo, each `classify-message` call allows 1 request and 20,000 tokens, an
 
 **Before a request.** A request is admitted only if no meter in the chain is spent. The request count is charged at admission.
 
-**During a request.** The HTTP call to the backend gets a timeout equal to the *earliest* remaining deadline among all ancestors. That bound covers connecting and reading the response body, not just the gap between calls. For Ollama, generation is capped (`num_predict`) at the *smallest* remaining token budget, or at a smaller `num_predict` you set yourself.
+**During a request.** The HTTP call to the backend gets a timeout equal to the *earliest* remaining deadline among all ancestors. That bound covers connecting and reading the response body, not just the gap between calls. HTTP model providers receive a [generation limit](../reference/ritual-format.md#generation-limits) set by the smallest remaining token budget, configured provider cap, or explicit generation setting.
 
 **After a request.** Reported usage is added to every meter. If any meter is now over its token limit or past its deadline, the result is **rejected before any dependent step can use it**. A response that arrives late or over budget is recorded, but nothing acts on it.
 

@@ -108,7 +108,8 @@ impl RecordedError {
     }
 }
 
-/// Hash of what a model sees: timeout and token cap are excluded.
+/// Identify the recorded input and its declared capabilities. Timeout and
+/// token cap are excluded so tighter execution budgets can still replay.
 pub fn model_hash(model: &str, req: &ChatReq) -> String {
     let mut v = json!({
         "model": model,
@@ -119,6 +120,11 @@ pub fn model_hash(model: &str, req: &ChatReq) -> String {
     });
     if !req.images.is_empty() {
         v["images"] = json!(req.images.iter().map(|i| &i.sha256).collect::<Vec<_>>());
+    }
+    if let Ok((provider, label)) = crate::backend::split_model(model) {
+        if let Some(level) = crate::backend::attunement_for(provider, label) {
+            v["attunement"] = json!(level);
+        }
     }
     canonical_sha256(&v)
 }
@@ -192,6 +198,7 @@ mod tests {
             settings,
             timeout,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         }
     }

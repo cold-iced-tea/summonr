@@ -90,94 +90,134 @@ pub(crate) fn effective_settings(
     settings
 }
 
-/// Check the settings of every model reachable from a structurally validated ritual.
+/// Check settings and schema compatibility at every reachable model site.
 pub(crate) fn validate_model_settings(
     def: &ritual::Ritual,
     resolve: ritual::Resolver<'_>,
     model_override: Option<&str>,
     settings_override: &BTreeMap<String, Value>,
 ) -> Result<(), String> {
-    fn check_steps(
-        steps: &[RawStep],
-        def: &ritual::Ritual,
-        resolve: ritual::Resolver<'_>,
-        model_override: Option<&str>,
-        settings_override: &BTreeMap<String, Value>,
-        prefix: &str,
-    ) -> Result<(), String> {
-        for (index, step) in steps.iter().enumerate() {
-            let at = match step.id.as_deref() {
-                Some(id) => format!("{prefix}{id}"),
-                None => format!("{prefix}#{}", index + 1),
-            };
-            if let Some(model_step) = &step.model {
-                let settings = effective_settings(model_step, def, settings_override);
-                let check = |model| {
-                    crate::backend::validate_model_settings(model, &settings)
-                        .map_err(|e| format!("step {at}, model `{model}`: {e}"))
-                };
-                if let Some(models) = &model_step.one_of {
-                    for model in models {
-                        check(model)?;
-                    }
-                } else if let Some(model) = fixed_model(model_step, def, model_override) {
-                    check(model)?;
-                }
-            }
-            if let Some(name) = &step.ritual {
-                let (version, _, child) = resolve(name, step.version)
-                    .ok_or_else(|| format!("step {at}: ritual `{name}` is not in the grimoire"))?;
-                let prefix = format!("{at} > {name} v{version} / ");
-                check_steps(
-                    &child.steps,
-                    &child,
-                    resolve,
-                    model_override,
-                    settings_override,
-                    &prefix,
-                )?;
-                check_steps(
-                    &child.finally,
-                    &child,
-                    resolve,
-                    model_override,
-                    settings_override,
-                    &format!("{prefix}finally/"),
-                )?;
-            }
-            for body in [&step.steps, &step.then, &step.otherwise, &step.fallback]
-                .into_iter()
-                .flatten()
-            {
-                check_steps(
-                    body,
-                    def,
-                    resolve,
-                    model_override,
-                    settings_override,
-                    &format!("{at}/"),
-                )?;
-            }
-        }
+    visit_model_sites(def, resolve, model_override, |at, def, step, model, _| {
+        let settings = effective_settings(step, def, settings_override);
+        crate::backend::validate_model_settings(model, &settings, step.schema.as_ref())
+            .map_err(|e| format!("step {at}, model `{model}`: {e}"))
+    })
+}
+
+pub(crate) fn preview_generation_caps(
+    def: &ritual::Ritual,
+    resolve: ritual::Resolver<'_>,
+    cfg: &crate::util::Config,
+    model_override: Option<&str>,
+    settings_override: &BTreeMap<String, Value>,
+) -> Result<Vec<Value>, String> {
+    let mut caps = Vec::new();
+    visit_model_sites(def, resolve, model_override, |at, def, step, model, tokens| {
+        let settings = effective_settings(step, def, settings_override);
+        let cap = crate::backend::model_generation_cap(cfg, model, &settings, tokens)
+            .map_err(|e| format!("step {at}, model `{model}`: {e}"))?;
+        caps.push(serde_json::json!({
+            "step": at,
+            "model": model,
+            "generation_cap": cap.map(|cap| cap.tokens),
+            "generation_cap_source": cap.map(|cap| cap.source),
+        }));
         Ok(())
+    })?;
+    Ok(caps)
+}
+
+pub(crate) fn preview_attunement(
+    def: &ritual::Ritual,
+    resolve: ritual::Resolver<'_>,
+    cfg: &crate::util::Config,
+    model_override: Option<&str>,
+    settings_override: &BTreeMap<String, Value>,
+) -> Result<Vec<Value>, String> {
+    let mut sites = Vec::new();
+    visit_model_sites(def, resolve, model_override, |at, def, step, model, _| {
+        let (provider, label) = crate::backend::split_model(model)
+            .map_err(|e| format!("step {at}: {e}"))?;
+        let attunement = cfg.providers.get(provider).and_then(|p| p.resolved_attunement(label));
+        let settings = effective_settings(step, def, settings_override);
+        let problems: Vec<_> = crate::backend::attunement_seed_warning(provider, attunement, &settings)
+            .into_iter().collect();
+        sites.push(serde_json::json!({
+            "step": at,
+            "model": model,
+            "attunement": crate::backend::attunement_evidence(attunement),
+            "problems": problems,
+        }));
+        Ok(())
+    })?;
+    Ok(sites)
+}
+
+fn visit_model_sites(
+    def: &ritual::Ritual,
+    resolve: ritual::Resolver<'_>,
+    model_override: Option<&str>,
+    mut visit: impl FnMut(&str, &ritual::Ritual, &ModelStep, &str, Option<u64>) -> Result<(), String>,
+) -> Result<(), String> {
+    struct ModelSites<'a, F> {
+        resolve: ritual::Resolver<'a>,
+        model_override: Option<&'a str>,
+        visit: F,
     }
 
-    check_steps(
-        &def.steps,
-        def,
-        resolve,
-        model_override,
-        settings_override,
-        "",
-    )?;
-    check_steps(
-        &def.finally,
-        def,
-        resolve,
-        model_override,
-        settings_override,
-        "finally/",
-    )
+    impl<F> ModelSites<'_, F>
+    where
+        F: FnMut(&str, &ritual::Ritual, &ModelStep, &str, Option<u64>) -> Result<(), String>,
+    {
+        fn ritual(
+            &mut self,
+            def: &ritual::Ritual,
+            ancestor_tokens: Option<u64>,
+            prefix: &str,
+        ) -> Result<(), String> {
+            let tokens = ancestor_tokens.into_iter().chain(def.essence.tokens).min();
+            self.steps(&def.steps, def, tokens, prefix)?;
+            self.steps(&def.finally, def, tokens, &format!("{prefix}finally/"))
+        }
+
+        fn steps(
+            &mut self,
+            steps: &[RawStep],
+            def: &ritual::Ritual,
+            tokens: Option<u64>,
+            prefix: &str,
+        ) -> Result<(), String> {
+            for (index, step) in steps.iter().enumerate() {
+                let at = match step.id.as_deref() {
+                    Some(id) => format!("{prefix}{id}"),
+                    None => format!("{prefix}#{}", index + 1),
+                };
+                if let Some(model_step) = &step.model {
+                    if let Some(models) = &model_step.one_of {
+                        for model in models {
+                            (self.visit)(&at, def, model_step, model, tokens)?;
+                        }
+                    } else if let Some(model) = fixed_model(model_step, def, self.model_override) {
+                        (self.visit)(&at, def, model_step, model, tokens)?;
+                    }
+                }
+                if let Some(name) = &step.ritual {
+                    let (version, _, child) = (self.resolve)(name, step.version)
+                        .ok_or_else(|| format!("step {at}: ritual `{name}` is not in the grimoire"))?;
+                    self.ritual(&child, tokens, &format!("{at} > {name} v{version} / "))?;
+                }
+                for body in [&step.steps, &step.then, &step.otherwise, &step.fallback]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.steps(body, def, tokens, &format!("{at}/"))?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    ModelSites { resolve, model_override, visit: &mut visit }.ritual(def, None, "")
 }
 
 pub fn compile(steps: &[RawStep]) -> Result<Vec<Step>, String> {

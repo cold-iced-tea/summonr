@@ -64,6 +64,21 @@ fn home() -> Home {
 }
 
 #[test]
+fn familiar_without_attune_grant_refused() {
+    let h = home();
+    let a = agent(&h, "alpha", &["total-receipt"]);
+    for params in [
+        json!({"model": "ollama/m"}),
+        json!({"model": "ollama/m", "familiar": "owner"}),
+    ] {
+        let error = signed(&h, &a, "attune.probe", params).unwrap_err();
+        assert_eq!(error.exit, 4, "{error:?}");
+        assert_eq!(error.message, "familiar `alpha` may not attune provider `ollama`");
+    }
+    assert_eq!(h.call("list", json!({"scope": "ended"})).unwrap(), json!([]));
+}
+
+#[test]
 fn signed_invoke_records_familiar() {
     let h = home();
     let a = agent(&h, "alpha", &["total-receipt"]);

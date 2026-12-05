@@ -48,6 +48,8 @@ pub struct Op {
     pub recursive: bool,
     /// A pact a familiar may call under, for `familiar allow`.
     pub pact: Option<String>,
+    /// A provider a familiar may probe.
+    pub attune: Option<String>,
     /// Why, for `pact decline`, `reject` or `end`.
     pub reason: Option<String>,
     pub record: Option<String>,
@@ -350,6 +352,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         true,
         "Run scripted drill cases with optional input overrides for every case; writes are simulated",
     ),
+    ("attune", "probe", true, "Probe a model's declared provider capabilities"),
     (
         "satchel",
         "tools",
@@ -360,7 +363,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "familiar",
         "agent",
         false,
-        "Manage signing identities. Allow a familiar to call named rituals or pacts until access is withdrawn",
+        "Manage signing identities and their grants for rituals, pacts, and provider probes",
     ),
     (
         "peer",
@@ -472,6 +475,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("ledger", Arity::Max(1, "logs takes one summon")),
     ("assay", Arity::Contextual),
     ("drill", Arity::Max(1, "drill takes one ritual name")),
+    ("attune", Arity::Max(1, "attune takes one <provider>/<model>")),
     ("satchel", Arity::Max(0, "satchel takes no positional arguments")),
     ("familiar", Arity::Dispatcher),
     ("peer", Arity::Dispatcher),
@@ -561,6 +565,7 @@ fn required_target_kind(verb: &str) -> Option<&'static str> {
             Some("a ritual name")
         }
         "validate" | "inscribe" => Some("a ritual name or file"),
+        "attune" => Some("a <provider>/<model>"),
         "await" | "banish" | "revive" | "recast" | "follow" | "elegy" | "ledger" | "epitaph" => {
             Some("a summon ID")
         }
@@ -684,6 +689,7 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ),
     ("url U", "--url U", "A peer core's URL for peer add"),
     ("pact P", "--pact P", "With familiar allow: a pact the familiar may call under"),
+    ("attuning PROVIDER", "--attune PROVIDER", "With familiar allow or withdraw: a provider the familiar may probe"),
     ("because TEXT", "--reason TEXT", "With pact decline, reject or end: the reason"),
     (
         "tsa-ca F",
@@ -760,6 +766,7 @@ const KEYWORDS: &[&str] = &[
     "recursive",
     "tsa-ca",
     "pact",
+    "attuning",
     "because",
     "file",
     "schema",
@@ -1015,6 +1022,11 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
     if op.pact.is_some() && op.verb != "familiar" {
         return Err(cur.err(last, "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
     }
+    if op.attune.is_some() && (op.verb != "familiar" || !matches!(
+        op.positionals.first().map(String::as_str), Some("allow" | "disallow" | "withdraw")
+    )) {
+        return Err(cur.err(last, "`attuning` belongs to `familiar allow` or `familiar withdraw`", "familiar allow codex attuning loom"));
+    }
     if op.reason.is_some() && !matches!(op.verb.as_str(), "pact" | "reliquary" | "rite") {
         return Err(cur.err(last, "`because` gives a reason only to pact, reliquary, or rite commands", "pact reject order-parts 3 because late"));
     }
@@ -1038,6 +1050,19 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
         if let Some(word) = op.positionals.get(max) {
             // Positionals occupy a contiguous prefix immediately after the verb.
             return Err(cur.err(max + 1, format!("unexpected word `{word}`: {why}"), ""));
+        }
+    }
+    if verb == "attune" {
+        if op.positionals.is_empty() {
+            return Err(cur.err(last, "attune takes one <provider>/<model>", ""));
+        }
+        if op != (Op {
+            verb: op.verb.clone(),
+            positionals: op.positionals.clone(),
+            json: op.json,
+            ..Op::default()
+        }) {
+            return Err(cur.err(last, "attune accepts only the JSON output clause", "probe PROVIDER/MODEL --json"));
         }
     }
     Ok(op)
@@ -1120,6 +1145,7 @@ fn parse_clauses(
                 "recursive" => "recursive",
                 "tsa-ca" => "tsa-ca",
                 "pact" => "pact",
+                "attune" => "attuning",
                 "reason" => "because",
                 "file" => "file",
                 "schema" => "schema",
@@ -1210,6 +1236,10 @@ fn parse_clauses(
             "pact" => {
                 let v = value(cur, pos, attached, is_flag, "pact order-parts")?;
                 set_once(&mut op.pact, v, cur, pos, "the pact")?;
+            }
+            "attuning" => {
+                let v = value(cur, pos, attached, is_flag, "attuning PROVIDER")?;
+                set_once(&mut op.attune, v, cur, pos, "the attunement provider")?;
             }
             "because" => {
                 let v = value(cur, pos, attached, is_flag, "because \"the reason\"")?;
@@ -1498,6 +1528,7 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "tsa-ca", "tsa-ca", &op.tsa_ca);
     pair(&mut out, "url", "url", &op.url);
     pair(&mut out, "pact", "pact", &op.pact);
+    pair(&mut out, "attuning", "attune", &op.attune);
     pair(&mut out, "because", "reason", &op.reason);
     pair(&mut out, "key", "key", &op.key);
     pair(&mut out, "against", "against", &op.against);
@@ -1623,6 +1654,8 @@ mod tests {
         ("familiar add codex key ed25519:x", "agent add codex --key ed25519:x"),
         ("familiar allow codex total-receipt route-form", "agent allow codex total-receipt route-form"),
         ("familiar allow codex pact order-parts", "agent allow codex --pact order-parts"),
+        ("familiar allow codex attuning loom", "agent allow codex --attune loom"),
+        ("familiar withdraw codex attuning loom", "agent withdraw codex --attune loom"),
         ("pact offer b ./terms.yaml", "contract offer b ./terms.yaml"),
         ("pact offer b ./terms.yaml as orders", "contract offer b ./terms.yaml --name orders"),
         ("pact fetch b", "contract fetch b"),
@@ -1649,6 +1682,8 @@ mod tests {
         ("offering reject pr-1", "proposal reject pr-1"),
         ("glean classify-message 10 against ./set.yaml", "sample classify-message 10 --against ./set.yaml"),
         ("drill route-form against ./d.yaml", "cases route-form --against ./d.yaml"),
+        ("attune loom/qwen", "probe loom/qwen"),
+        ("attune loom/qwen returning json", "probe loom/qwen --json"),
         ("drill scan against ./d.yaml given root=/home/me/Work", "cases scan --against ./d.yaml --arg root=/home/me/Work"),
         ("invoke bench reading gold=./g.json", "run bench --arg-file gold=./g.json"),
         ("invoke bench then return json brief", "run bench --wait --json --brief"),
@@ -1660,6 +1695,14 @@ mod tests {
         ("banish all", "stop --all"),
         ("graveyard children s-1 recursive", "history --children s-1 --recursive"),
     ];
+
+    #[test]
+    fn attune_takes_exactly_one_model() {
+        for cmd in ["attune", "probe --json", "attune loom/qwen loom/other"] {
+            assert!(p(cmd).unwrap_err().msg.contains("attune takes one <provider>/<model>"));
+        }
+        assert!(p("probe loom/qwen --dry-run").unwrap_err().msg.contains("only the JSON"));
+    }
 
     #[test]
     fn a_second_bare_tool_after_select_suggests_commas() {
@@ -1692,6 +1735,16 @@ mod tests {
         let op = p("pact reject order-parts 3 because late").unwrap();
         assert_eq!(op.reason.as_deref(), Some("late"));
         assert_eq!(op.positionals, vec!["reject", "order-parts", "3"]);
+    }
+
+    #[test]
+    fn attuning_requires_familiar_grant_action() {
+        assert!(p("familiar allow codex attuning loom").is_ok());
+        assert!(p("familiar withdraw codex --attune loom").is_ok());
+        assert!(p("familiar disallow codex --attune loom").is_ok());
+        assert!(p("familiar new codex --attune loom").is_err());
+        assert!(p("run recipe attuning loom").is_err());
+        assert!(p("familiar allow codex attuning loom --attune openai").is_err());
     }
 
     #[test]

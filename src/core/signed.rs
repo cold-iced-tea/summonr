@@ -8,7 +8,7 @@ use crate::envelope::{self, Refusal};
 const SIGNED_METHODS: &[&str] = &[
     "rituals", "contract", "rehearse", "invoke", "get", "wait", "events", "cancel", "petitions",
     "fence_list", "compile", "drill_inline", "propose_ritual",
-    "pact_list", "pact_show", "pact_call", "pact_call_status",
+    "pact_list", "pact_show", "pact_call", "pact_call_status", "attune.probe",
 ];
 
 /// What a signed caller may say about a run. The model, settings, version
@@ -275,6 +275,16 @@ impl Core {
                 params["status"] = json!("pending");
                 let all = self.dispatch("petitions", params)?;
                 Ok(self.filter_owned_by_summon(caller, all))
+            }
+            "attune.probe" => {
+                let p: super::attune::AttuneProbe = decode(params)?;
+                let (provider, _) = backend::split_model(&p.model).map_err(RpcErr::invalid)?;
+                if !allowed.contains(&format!("attune:{provider}")) {
+                    let name = caller.strip_prefix("familiar:").unwrap_or(caller);
+                    return Err(RpcErr::new("not_authorized", 4,
+                        format!("familiar `{name}` may not attune provider `{provider}`")));
+                }
+                self.attune_probe_model(&p.model, Some(caller))
             }
             "pact_list" => {
                 let all = self.dispatch("pact_list", json!({}))?;

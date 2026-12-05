@@ -409,6 +409,7 @@ impl Core {
                 settings: &s.settings,
                 timeout,
                 max_output_tokens: remaining_tokens,
+                provider_output_tokens: self.cfg.provider_output_cap(&model),
                 images: &[],
             },
         )

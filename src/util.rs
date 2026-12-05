@@ -603,6 +603,37 @@ fn default_mcp_effect() -> String {
     "write".into()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SchemaMode {
+    None,
+    Prompt,
+    Enforced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeedMode {
+    Ignored,
+    Honored,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttunementLevel {
+    pub schema: Option<SchemaMode>,
+    pub seed: Option<SeedMode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attunement {
+    #[serde(flatten)]
+    pub base: AttunementLevel,
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<String, AttunementLevel>,
+}
+
 /// A named model backend provider configured by the owner.
 #[derive(Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
@@ -617,6 +648,11 @@ pub struct ProviderConfig {
     /// Name of the environment variable holding the API key, if required.
     /// Summonr never stores raw API keys in config.yaml.
     pub api_key_env: Option<String>,
+    /// Maximum generated tokens per request for an HTTP provider.
+    #[serde(default, deserialize_with = "deserialize_provider_output_cap")]
+    pub max_output_tokens: Option<std::num::NonZeroU64>,
+    /// Declared capabilities for an OpenAI-compatible or Ollama provider.
+    pub attunement: Option<Attunement>,
     /// `kind: command`: the program to run (never through a shell).
     #[serde(default)]
     pub program: Option<String>,
@@ -641,8 +677,26 @@ pub struct ProviderConfig {
     pub timeout_ms: Option<u64>,
 }
 
+impl ProviderConfig {
+    /// Resolve declarations for the exact model label, with field-wise inheritance.
+    pub fn resolved_attunement(&self, model: &str) -> Option<AttunementLevel> {
+        let attunement = self.attunement.as_ref()?;
+        let overrides = attunement.models.get(model).copied().unwrap_or_default();
+        Some(AttunementLevel {
+            schema: overrides.schema.or(attunement.base.schema),
+            seed: overrides.seed.or(attunement.base.seed),
+        })
+    }
+}
+
 fn default_provider_kind() -> String {
     "openai".into()
+}
+
+fn deserialize_provider_output_cap<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<std::num::NonZeroU64>, D::Error> {
+    std::num::NonZeroU64::deserialize(deserializer).map(Some)
 }
 
 /// One scoped command the owner lets rituals invoke via the `cmd` reagent.
@@ -768,7 +822,19 @@ impl Config {
             }
         }
         for (name, provider) in &cfg.providers {
+            if provider.attunement.is_some() && !matches!(provider.kind.as_str(), "openai" | "ollama") {
+                return Err(format!(
+                    "{}: providers.{name}: attunement applies to openai and ollama providers",
+                    p.display()
+                ));
+            }
             if provider.kind == "command" {
+                if provider.max_output_tokens.is_some() {
+                    return Err(format!(
+                        "{}: providers.{name}: max_output_tokens requires an HTTP model provider",
+                        p.display()
+                    ));
+                }
                 crate::command_backend::validate(name, provider, &cfg)
                     .map_err(|e| format!("{}: providers.{name}: {e}", p.display()))?;
             } else if provider.url.trim().is_empty() {
@@ -833,6 +899,11 @@ impl Config {
             },
             Err(_) => self.ollama_url(),
         }
+    }
+
+    pub(crate) fn provider_output_cap(&self, model_id: &str) -> Option<u64> {
+        let (provider, _) = crate::backend::split_model(model_id).ok()?;
+        self.providers.get(provider)?.max_output_tokens.map(|cap| cap.get())
     }
 
     pub fn max_depth(&self) -> u32 {
@@ -950,6 +1021,97 @@ mod tests {
             assert!(e.contains("sight limits can only be lowered"), "{e}");
         }
         load_yaml("sight: {max_bytes: 10485760, max_per_step: 8}\n").unwrap();
+    }
+
+    #[test]
+    fn provider_output_cap_must_be_a_positive_integer() {
+        let provider = "providers:\n  cap-config: {url: 'http://localhost:9'";
+        for value in ["0", "-1", "1.5", "1.0", "'1024'", "true", "null", "[]"] {
+            let yaml = format!("{provider}, max_output_tokens: {value}}}");
+            let error = load_yaml(&yaml).unwrap_err();
+            assert!(error.contains("max_output_tokens"), "{value}: {error}");
+        }
+        assert!(load_yaml(&format!("{provider}, max_output_token: 1}}")).is_err());
+        load_yaml(&format!("{provider}, max_output_tokens: 1}}")).unwrap();
+        load_yaml(&format!("{provider}}}")).unwrap();
+    }
+
+    #[test]
+    fn attunement_parses_provider_and_model_levels() {
+        let cfg = load_yaml(r#"
+providers:
+  attunement-levels:
+    kind: ollama
+    url: http://localhost:9
+    attunement:
+      schema: prompt
+      seed: honored
+      models:
+        qwen: {seed: ignored}
+        org/other: {schema: none}
+"#).unwrap();
+        let provider = &cfg.providers["attunement-levels"];
+        assert_eq!(
+            provider.resolved_attunement("qwen"),
+            Some(AttunementLevel { schema: Some(SchemaMode::Prompt), seed: Some(SeedMode::Ignored) }),
+        );
+        assert_eq!(
+            provider.resolved_attunement("other"),
+            Some(AttunementLevel { schema: Some(SchemaMode::Prompt), seed: Some(SeedMode::Honored) }),
+        );
+        assert_eq!(
+            provider.resolved_attunement("org/other"),
+            Some(AttunementLevel { schema: Some(SchemaMode::None), seed: Some(SeedMode::Honored) }),
+        );
+    }
+
+    #[test]
+    fn attunement_rejects_unknown_key() {
+        for profile in ["{schema_mode: x}", "{models: {qwen: {schema_mode: x}}}"] {
+            let error = load_yaml(&format!(
+                "providers:\n  test-provider: {{url: 'http://localhost:9', attunement: {profile}}}",
+            )).unwrap_err();
+            assert!(error.contains("unknown field") && error.contains("schema_mode"), "{error}");
+        }
+    }
+
+    #[test]
+    fn attunement_rejects_unknown_value() {
+        for (profile, value) in [
+            ("{schema: strict}", "strict"),
+            ("{seed: maybe}", "maybe"),
+            ("{models: {qwen: {schema: strict}}}", "strict"),
+        ] {
+            let error = load_yaml(&format!(
+                "providers:\n  test-provider: {{url: 'http://localhost:9', attunement: {profile}}}",
+            )).unwrap_err();
+            assert!(error.contains("unknown variant") && error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn attunement_only_on_openai_and_ollama() {
+        for kind in ["anthropic", "command"] {
+            let error = load_yaml(&format!(
+                "providers:\n  test-provider: {{kind: {kind}, url: 'http://localhost:9', attunement: {{}}}}",
+            )).unwrap_err();
+            assert!(error.contains("attunement applies to openai and ollama providers"), "{error}");
+        }
+        load_yaml("providers:\n  attunement-default-kind: {url: 'http://localhost:9', attunement: {schema: enforced}}").unwrap();
+    }
+
+    #[test]
+    fn no_attunement_is_undeclared() {
+        let cfg = load_yaml("providers:\n  attunement-absent: {url: 'http://localhost:9'}").unwrap();
+        assert_eq!(cfg.providers["attunement-absent"].resolved_attunement("qwen"), None);
+        assert!(!cfg.providers.contains_key("openai"));
+    }
+
+    #[test]
+    fn attunement_modes_are_ordered_by_capability() {
+        assert!(SchemaMode::None < SchemaMode::Prompt);
+        assert!(SchemaMode::Prompt < SchemaMode::Enforced);
+        assert!(SeedMode::Ignored < SeedMode::Honored);
     }
 
     #[test]

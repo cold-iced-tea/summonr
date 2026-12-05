@@ -71,6 +71,12 @@ pub fn tools() -> Value {
             &["name"],
         ),
         tool(
+            "attune_provider",
+            "Probe a model's schema, seed, and output-cap behavior. A familiar needs a grant for the provider. Returns the probe report and summon ID.",
+            json!({"model": {"type": "string", "description": "Model identifier as provider/model"}}),
+            &["model"],
+        ),
+        tool(
             "run_ritual",
             "Run a ritual. Waits up to wait_seconds (default 60, at most 300) and returns the result, or a run_id to check later if it is still running.",
             invoke_schema(&[(
@@ -540,6 +546,8 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             )?;
             Ok(json!({
                 "ritual": p["ritual"], "inputs": p["inputs"], "effects": p["effects"],
+                "generation_caps": p["generation_caps"],
+                "attunement": p["attunement"],
                 "missing_permissions": p["authority"]["missing"], "warnings": p["warnings"], "note": p["note"],
             }))
         }
@@ -641,6 +649,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 "note": "Only the user can reconcile fenced writes: summonr fence apply KEY, or summonr fence clear KEY.",
             }))
         }
+        "attune_provider" => client.call("attune.probe", json!({"model": text("model")})),
         // `caller: agent` marks an anonymous agent, which pacts refuse; a
         // familiar's signed request is answered as that familiar instead.
         "list_pacts" => client.call("pact_list", json!({"caller": "agent"})),
@@ -695,6 +704,10 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
 
 /// Handle one JSON-RPC message. Notifications produce no reply.
 pub fn handle(link: &LinkFactory, req: &Value) -> Option<Value> {
+    handle_mcp(link, req, false)
+}
+
+fn handle_mcp(link: &LinkFactory, req: &Value, anonymous: bool) -> Option<Value> {
     let id = req.get("id").cloned()?;
     let reply = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     match req["method"].as_str().unwrap_or("") {
@@ -739,7 +752,12 @@ pub fn handle(link: &LinkFactory, req: &Value) -> Option<Value> {
         "tools/list" => reply(json!({"tools": tools_for(link)})),
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("");
-            let (body, is_error) = match call_tool(link, name, &req["params"]["arguments"]) {
+            let result = if anonymous && name == "attune_provider" {
+                Err(RpcErr::new("not_authorized", 4, "attune_provider requires an owner session or an authorized familiar"))
+            } else {
+                call_tool(link, name, &req["params"]["arguments"])
+            };
+            let (body, is_error) = match result {
                 Ok(v) => (v, false),
                 Err(e) => (failure(e), true),
             };
@@ -1327,7 +1345,7 @@ fn serve_connection_with_hosts(
         let out_stream = &mut reader.get_mut().stream;
         let sent = match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Array(batch)) => {
-                let replies: Vec<Value> = batch.iter().filter_map(|r| handle(&link, r)).collect();
+                let replies: Vec<Value> = batch.iter().filter_map(|r| handle_mcp(&link, r, true)).collect();
                 if replies.is_empty() {
                     respond(out_stream, "202 Accepted", b"", "")
                 } else {
@@ -1339,7 +1357,7 @@ fn serve_connection_with_hosts(
                     )
                 }
             }
-            Ok(req) => match handle(&link, &req) {
+            Ok(req) => match handle_mcp(&link, &req, true) {
                 Some(r) => respond(out_stream, "200 OK", r.to_string().as_bytes(), ""),
                 None => respond(out_stream, "202 Accepted", b"", ""),
             },
@@ -1821,6 +1839,24 @@ mod tests {
     }
 
     #[test]
+    fn attune_provider_routes_only_owner_or_signed_sessions() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let spy = seen.clone();
+        let link: LinkFactory = Arc::new(move || Ok(Box::new(Spy(spy.clone()))));
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "attune_provider", "arguments": {"model": "ollama/m"}}});
+        let remote = handle_mcp(&link, &req, true).unwrap();
+        assert_eq!(remote["result"]["isError"], true);
+        assert_eq!(remote["result"]["structuredContent"]["error"], "not_authorized");
+        assert!(seen.lock().unwrap().is_empty());
+        let owner = handle(&link, &req).unwrap();
+        assert_eq!(owner["result"]["isError"], false);
+        assert_eq!(seen.lock().unwrap().as_slice(), [
+            ("attune.probe".to_string(), json!({"model": "ollama/m"})),
+        ]);
+    }
+
+    #[test]
     fn tools_do_not_send_the_agents_directory() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
@@ -1859,6 +1895,16 @@ mod tests {
             desc["result"]["structuredContent"]["return_types"],
             json!({"folder": "string", "note": "string"})
         );
+        let preview = call_tool(&link, "preview_ritual", &json!({
+            "name": "classify-conformance", "inputs": {"text": "receipt"},
+        })).unwrap();
+        assert_eq!(preview["generation_caps"], json!([{
+            "step": "c", "model": "mock/keyword",
+            "generation_cap": 500, "generation_cap_source": "essence",
+        }]));
+        assert_eq!(preview["attunement"], json!([{
+            "step": "c", "model": "mock/keyword", "attunement": "undeclared", "problems": [],
+        }]));
 
         // 2. Wrong expected_hash is refused before execution
         let bad_hash = handle(
