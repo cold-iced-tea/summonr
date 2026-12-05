@@ -27,6 +27,7 @@ pub const DEFAULT_CLEANUP_MS: u64 = 30_000;
 pub const MAX_CLEANUP_MS: u64 = 600_000;
 
 pub struct Meter {
+    limit_error: Option<String>,
     pub max_requests: Option<u64>,
     pub max_tool_calls: Option<u64>,
     pub max_items: Option<u64>,
@@ -45,22 +46,35 @@ pub struct Meter {
     pub impure: AtomicU64,
 }
 
+#[cfg(test)]
+#[test]
+fn malformed_meter_limits_refuse_work() {
+    for (mana, field) in [
+        (ritual::Mana { time: Some("tomorrow".into()), ..Default::default() }, "time"),
+        (ritual::Mana { cost: Some("cheap".into()), ..Default::default() }, "cost"),
+    ] {
+        let meter = Meter::new(&mana);
+        for error in [meter.check().unwrap_err(), meter.check_usage().unwrap_err()] {
+            assert!(error.message().contains(field), "{error:?}");
+        }
+    }
+}
+
 impl Meter {
     pub fn new(e: &ritual::Mana) -> Meter {
-        let time = e.time.as_deref().and_then(|t| parse_duration(t).ok());
-        let max_cost_microusd = e
-            .cost
-            .as_deref()
-            .and_then(|c| crate::util::parse_cost_microusd(c).ok());
+        let time = e.time_ms();
+        let cost = e.cost_microusd();
+        let limit_error = time.as_ref().err().or_else(|| cost.as_ref().err()).cloned();
         Meter {
+            limit_error,
             max_requests: e.requests,
             max_tool_calls: e.tool_calls,
             max_items: e.items,
             tool_calls: AtomicU64::new(0),
             items: AtomicU64::new(0),
             max_tokens: e.tokens,
-            max_cost_microusd,
-            deadline: time.map(|ms| {
+            max_cost_microusd: cost.ok().flatten(),
+            deadline: time.ok().flatten().map(|ms| {
                 Instant::now()
                     .checked_add(Duration::from_millis(ms))
                     .unwrap_or_else(Instant::now)
@@ -73,7 +87,15 @@ impl Meter {
         }
     }
 
+    pub(crate) fn check_limits(&self) -> Result<(), Fail> {
+        match &self.limit_error {
+            Some(error) => Err(Fail::Invalid(error.clone())),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<(), Fail> {
+        self.check_limits()?;
         if let Some(limit) = self
             .max_requests
             .filter(|&m| self.requests.load(Ordering::SeqCst) >= m)
@@ -112,6 +134,7 @@ impl Meter {
     /// Unlike request admission, equality is valid for a completed response.
     /// Reject an overrun even on the final request, before its output is used.
     pub(crate) fn check_usage(&self) -> Result<(), Fail> {
+        self.check_limits()?;
         if let Some(limit) = self
             .max_tokens
             .filter(|&m| self.tokens.load(Ordering::SeqCst) > m)
@@ -262,6 +285,7 @@ pub struct Finished {
 }
 
 pub struct Run {
+    pub pact_call: bool,
     pub job_claim: Option<crate::jobs::Claim>,
     pub core: Arc<Core>,
     pub id: String,
@@ -461,6 +485,7 @@ impl Run {
 
     fn fork_worker(&self) -> Self {
         Self {
+            pact_call: self.pact_call,
             job_claim: self.job_claim.clone(),
             core: self.core.clone(),
             id: self.id.clone(),
@@ -532,6 +557,11 @@ impl Run {
             inputs: self.inputs.clone(),
             frames: vec![Frame::default()],
         };
+        for meter in &self.meters {
+            if let Err(error) = meter.check_limits() {
+                return self.finish_main(Err(error), &scope);
+            }
+        }
         if self.depth == 0 {
             match self.core.load_checkpoints(&self.id) {
                 Ok(map) => {
@@ -629,14 +659,17 @@ impl Run {
     /// kept, and the cleanup's own outcome is in `finally_report`.
     fn run_finally(&mut self, fin: Finished, scope: &mut Scope) -> Finished {
         let started = Instant::now();
-        let window = self
-            .def
-            .mana
-            .cleanup_time
-            .as_deref()
-            .and_then(|t| parse_duration(t).ok())
-            .unwrap_or(DEFAULT_CLEANUP_MS)
-            .min(MAX_CLEANUP_MS);
+        let window = match self.def.mana.cleanup_time.as_deref().map(parse_duration).transpose() {
+            Ok(ms) => ms.unwrap_or(DEFAULT_CLEANUP_MS).min(MAX_CLEANUP_MS),
+            Err(e) => {
+                self.finally_report = Some(json!({"status":"failed","error":format!("mana.cleanup_time: {e}")}));
+                return Finished {
+                    outcome: Outcome::Failed,
+                    error: Some(format!("invalid cleanup time: {e}")),
+                    result: fin.result,
+                };
+            }
+        };
         let root = self.meters[0].clone();
         let remaining = |limit: fn(&Meter) -> Option<u64>, used: fn(&Meter) -> u64| {
             self.meters
@@ -647,10 +680,15 @@ impl Run {
         let load = |a: &AtomicU64| a.load(Ordering::SeqCst);
         let start = (load(&root.requests), load(&root.tokens), load(&root.cost_microusd), load(&root.impure));
         let cleanup = Arc::new(Meter {
+            limit_error: None,
             max_requests: remaining(|m| m.max_requests, |m| m.requests.load(Ordering::SeqCst)).map(|r| start.0 + r),
             max_tokens: remaining(|m| m.max_tokens, |m| m.tokens.load(Ordering::SeqCst)).map(|r| start.1 + r),
             max_cost_microusd: remaining(|m| m.max_cost_microusd, |m| m.cost_microusd.load(Ordering::SeqCst)).map(|r| start.2 + r),
-            max_tool_calls: self.def.mana.tool_calls,
+            max_tool_calls: if self.pact_call {
+                remaining(|m| m.max_tool_calls, |m| m.tool_calls.load(Ordering::SeqCst))
+            } else {
+                self.def.mana.tool_calls
+            },
             max_items: self.def.mana.items,
             tool_calls: AtomicU64::new(0),
             items: AtomicU64::new(0),
@@ -1063,10 +1101,7 @@ impl Run {
                 digest.as_deref(),
                 unbound,
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
-            );
-            self.core
-                .storage_health()
-                .map_err(|e| Fail::Failed(e.message))?;
+            ).map_err(|e| Fail::Failed(e.message))?;
             self.emit(
                 "held",
                 format!("{op} {} held as petition {pid}", brief(&args)),
@@ -1724,6 +1759,7 @@ impl Run {
         let child_requires = crate::core::Core::render_requires(&def.requires, &inputs).map_err(|e| Fail::Invalid(e.message))?;
         let child_grants = ritual::narrow_grants(&self.grants, &child_requires);
         let mut run = Run {
+            pact_call: self.pact_call,
             job_claim: self.job_claim.clone(),
             core: self.core.clone(),
             id: child_id.clone(),
@@ -2295,6 +2331,7 @@ mod tests {
                 None,
             );
             Run {
+                pact_call: false,
                 job_claim: None,
                 core: self.core.clone(),
                 root_id: id.clone(),

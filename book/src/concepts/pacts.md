@@ -15,7 +15,7 @@ The terms are a small YAML file (see `examples/07-pacts/order-parts.yaml`):
   A call can't change a fixed input or pass anything else.
 - **Ceilings:**
   - per call (requests, tokens, time, tool calls);
-  - for the whole pact (number of calls, total requests and tokens);
+  - for the whole pact (number of calls, total requests, tokens, and tool calls);
   - a `deadline` for the buyer's decisions.
 - **Held by the caller:** steps of the ritual the caller must also approve, optionally only when a true/false value the ritual itself computes is true (for example `over_threshold`). Summonr adds no expression language; the condition is ordinary ritual code both sides can read.
 - **Acceptance:**
@@ -30,7 +30,7 @@ The terms are a small YAML file (see `examples/07-pacts/order-parts.yaml`):
 ## What stays local
 
 - **Authority never crosses.** The callee runs under its own grants for the pinned ritual, narrowed to the pact; the caller's grants mean nothing there.
-- **The stricter budget wins.** The run's limits are the smallest of the ritual's mana, the pact's per-call ceilings, and anything the callee's owner tightened with `pact limit`. Both sides refuse a call over the pact's totals.
+- **The stricter budget wins.** The run's limits are the smallest of the ritual's mana, the pact's per-call ceilings, the remaining pact totals, and any limits the callee sets with `pact limit`. With an aggregate request, token, or tool-call limit, the callee admits one call at a time so it can account for the first call before admitting the next. If a run is interrupted and its usage is uncertain, its reserved share still counts.
 - **Approvals stay with the party that owns them.**
   - A held write needs the callee owner's approval if the ritual holds it.
   - It also needs the caller owner's approval if the pact does.

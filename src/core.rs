@@ -388,6 +388,7 @@ pub struct Core {
     pub(crate) last_refusal: Mutex<Option<String>>,
     /// One witness submission at a time from this core, so two never race.
     pub(crate) witnessing: Mutex<()>,
+    attuning: Mutex<()>,
     pub db: crate::store::Store,
     pub paths: Paths,
     pub cfg: Config,
@@ -586,47 +587,13 @@ impl Core {
             return Err("another core owns this state directory".into());
         }
         let cfg = Config::load(&paths)?;
-        let db = Connection::open(paths.db())
+        let mut db = Connection::open(paths.db())
             .map_err(|e| format!("cannot open the state database: {e}"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| e.to_string())?;
-        db.execute_batch(SCHEMA)
-            .map_err(|e| format!("cannot prepare the state database: {e}"))?;
-        Store::migrate_grant_hashes(&db)
-            .map_err(|e| format!("cannot bind existing ritual grants: {e}"))?;
-        db.execute_batch(jobs::SCHEMA).map_err(|e| e.to_string())?;
+        migrate_schema(&mut db)?;
+        migrate_principal_key_folders(&paths)?;
         jobs::recover(&db).map_err(|e| e.message)?;
-        add_column(&db, "petitions", "authority", "TEXT")?;
-        add_column(&db, "petitions", "digest", "TEXT")?;
-        add_column(&db, "petitions", "unbound", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column(&db, "summons", "familiar", "TEXT")?;
-        // Petitions filed by a run under a pact; the caller may also decide them.
-        for (column, decl) in [
-            ("pact", "TEXT"),
-            ("pact_call", "INTEGER"),
-            ("needs_caller", "INTEGER NOT NULL DEFAULT 0"),
-            ("needs_callee", "INTEGER NOT NULL DEFAULT 1"),
-            ("caller_decision", "TEXT"),
-            ("callee_decision", "TEXT"),
-            ("expires", "INTEGER"),
-        ] {
-            add_column(&db, "petitions", column, decl)?;
-        }
-        migrate_principals(&db, &paths)?;
-        add_column(&db, "familiars", "expires_at", "INTEGER")?;
-        // Baselines recorded before assays were isolated ran live.
-        add_column(&db, "baselines", "mode", "TEXT NOT NULL DEFAULT 'live'")?;
-        // The touchstone {name, version, hash} a baseline's expectations came from.
-        add_column(&db, "baselines", "touchstone", "TEXT")?;
-        add_column(&db, "summons", "cost_microusd", "INTEGER")?;
-        add_column(&db, "sessions", "used_cost_microusd", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column(&db, "sessions", "owner", "TEXT NOT NULL DEFAULT 'local:owner'")?;
-        add_column(&db, "sessions", "usage_unknown", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column(&db, "sessions", "cost_unknown", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column(&db, "pact_outbox", "actor", "TEXT")?;
-        add_column(&db, "petitions", "decided_by", "TEXT")?;
-        add_column(&db, "operators", "parent", "TEXT")?;
-        add_column(&db, "familiars", "owner", "TEXT")?;
         // Work that was running when a previous core died cannot be shown as
         // done; its completion is unknown.
         let lost: Vec<String> = {
@@ -651,6 +618,7 @@ impl Core {
             key,
             last_refusal: Mutex::new(None),
             witnessing: Mutex::new(()),
+            attuning: Mutex::new(()),
             session_locks: Mutex::new(HashMap::new()),
             db: crate::store::Store::new(db),
             paths,
@@ -691,17 +659,7 @@ impl Core {
             "UPDATE petitions SET status='unknown', result=?1 WHERE status='executing'",
             params![json!({"error":"core interrupted after claim; effect outcome unknown; reconcile before retry"}).to_string()],
         ).map_err(|e| e.to_string())?;
-        let ended_pact_runs: Vec<String> = {
-            let db = core.db.lock().unwrap();
-            let mut q = db
-                .prepare("SELECT c.run FROM pact_calls c JOIN summons s ON s.id=c.run WHERE c.state='running' AND s.status='ended' AND c.run IS NOT NULL")
-                .map_err(|e| e.to_string())?;
-            let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-            rows.filter_map(Result::ok).collect()
-        };
-        for run in ended_pact_runs {
-            core.on_run_end(&run);
-        }
+        core.recover_pact_admissions().map_err(|e| e.message)?;
         for id in unk_pets {
             let _ = core.settle_if_pact(&id);
         }
@@ -879,6 +837,10 @@ impl Core {
     }
 
     pub fn finish_summon(&self, id: &str, fin: &Finished, cleanup: Value) {
+        self.finish_summon_with_tools(id, fin, cleanup, None);
+    }
+
+    fn finish_summon_with_tools(&self, id: &str, fin: &Finished, cleanup: Value, tool_calls: Option<u64>) {
         let text = match &fin.error {
             Some(e) => format!("{}: {e}", fin.outcome),
             None => fin.outcome.to_string(),
@@ -888,8 +850,8 @@ impl Core {
             let tx = db.transaction()?;
             tx.execute("INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE summon=?1), ?2, 'summon.end', ?3, ?4)",
                 params![id, now_ms(), text, json!({"outcome":fin.outcome,"cleanup":cleanup}).to_string()])?;
-            let n = tx.execute("UPDATE summons SET status='ended', outcome=?2, ended=?3, result=?4, error=?5, cleanup=?6 WHERE id=?1",
-                params![id, fin.outcome.as_str(), now_ms(), fin.result.to_string(), fin.error, cleanup.to_string()])?;
+            let n = tx.execute("UPDATE summons SET status='ended', outcome=?2, ended=?3, result=?4, error=?5, cleanup=?6, tool_calls=?7 WHERE id=?1",
+                params![id, fin.outcome.as_str(), now_ms(), fin.result.to_string(), fin.error, cleanup.to_string(), tool_calls])?;
             // No run ends without its epitaph: both commit together or not at all.
             epitaphs::write_epitaph(&tx, &self.key, id)?;
             // Cross-anchor every completed execution record into the hash-chained audit_log.
@@ -1510,6 +1472,7 @@ impl Core {
             None
         };
         let run = Run {
+            pact_call: r.caller.starts_with("pact:"),
             job_claim: None,
             core: self.clone(),
             id: id.clone(),
@@ -1653,7 +1616,12 @@ impl Core {
         if let Some(report) = run.finally_report.take() {
             cleanup.push(json!({"finally": report}));
         }
-        self.finish_summon(&run.id, &fin, Value::Array(cleanup));
+        self.finish_summon_with_tools(
+            &run.id,
+            &fin,
+            Value::Array(cleanup),
+            Some(run.meters[0].tool_calls.load(Ordering::SeqCst)),
+        );
         if run.depth == 0 {
             self.on_run_end(&run.id);
         }
@@ -2298,7 +2266,7 @@ impl Core {
         };
         if let Err(mut e) = Self::check_authority(&r) {
             if spec.petition_missing && !r.missing.is_empty() {
-                let pids = self.propose_missing_authority(&r);
+                let pids = self.propose_missing_authority(&r)?;
                 e.data["petitions"] = json!(pids);
             }
             return Err(e);
@@ -3684,9 +3652,71 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
     Ok(key)
 }
 
+const SCHEMA_VERSION: i64 = 2;
+
+fn migrate_schema(db: &mut Connection) -> Result<(), String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    for (version, migrate) in [(1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
+        (2, record_pact_tool_usage)] {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
+        if current > SCHEMA_VERSION {
+            return Err(format!("state database schema version {current} is newer than supported version {SCHEMA_VERSION}"));
+        }
+        if current < version {
+            migrate(&tx).map_err(|e| format!("state migration {version}: {e}"))?;
+            tx.pragma_update(None, "user_version", version).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+    }
+    Ok(())
+}
+
+fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    Store::bind_legacy_grants(tx).map_err(|e| e.to_string())?;
+    tx.execute_batch(jobs::SCHEMA).map_err(|e| e.to_string())?;
+    add_column(tx, "petitions", "authority", "TEXT")?;
+    add_column(tx, "petitions", "digest", "TEXT")?;
+    add_column(tx, "petitions", "unbound", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(tx, "summons", "familiar", "TEXT")?;
+    // Petitions filed by a run under a pact; the caller may also decide them.
+    for (column, decl) in [
+        ("pact", "TEXT"),
+        ("pact_call", "INTEGER"),
+        ("needs_caller", "INTEGER NOT NULL DEFAULT 0"),
+        ("needs_callee", "INTEGER NOT NULL DEFAULT 1"),
+        ("caller_decision", "TEXT"),
+        ("callee_decision", "TEXT"),
+        ("expires", "INTEGER"),
+    ] {
+        add_column(tx, "petitions", column, decl)?;
+    }
+    migrate_principals(tx)?;
+    add_column(tx, "familiars", "expires_at", "INTEGER")?;
+    // Baselines recorded before assays were isolated ran live.
+    add_column(tx, "baselines", "mode", "TEXT NOT NULL DEFAULT 'live'")?;
+    // The touchstone {name, version, hash} a baseline's expectations came from.
+    add_column(tx, "baselines", "touchstone", "TEXT")?;
+    add_column(tx, "summons", "cost_microusd", "INTEGER")?;
+    add_column(tx, "sessions", "used_cost_microusd", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(tx, "sessions", "owner", "TEXT NOT NULL DEFAULT 'local:owner'")?;
+    add_column(tx, "sessions", "usage_unknown", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(tx, "sessions", "cost_unknown", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(tx, "pact_outbox", "actor", "TEXT")?;
+    add_column(tx, "petitions", "decided_by", "TEXT")?;
+    add_column(tx, "operators", "parent", "TEXT")?;
+    add_column(tx, "familiars", "owner", "TEXT")?;
+    Ok(())
+}
+
+fn record_pact_tool_usage(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "summons", "tool_calls", "INTEGER")
+}
+
 /// Earlier builds called familiars "principals", then "patrons": carry their
 /// tables, run attribution and key folders forward. Idempotent.
-fn migrate_principals(db: &rusqlite::Connection, paths: &Paths) -> Result<(), String> {
+fn migrate_principals(db: &rusqlite::Transaction<'_>) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
     for old in ["principals", "patrons"] {
         let has_table: bool = db
@@ -3717,6 +3747,10 @@ fn migrate_principals(db: &rusqlite::Connection, paths: &Paths) -> Result<(), St
             .map_err(err)?;
         }
     }
+    Ok(())
+}
+
+fn migrate_principal_key_folders(paths: &Paths) -> Result<(), String> {
     let new = paths.config.join("familiars");
     for old in ["principals", "patrons"] {
         let old = paths.config.join(old);

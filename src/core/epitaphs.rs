@@ -167,22 +167,28 @@ pub(super) fn write_petition_epitaph(
     Ok(())
 }
 
+enum Recheck {
+    Matches,
+    Changed(String),
+    Missing,
+}
+
 /// Whether a pact epitaph still matches the stored entry.
-fn recheck_pact(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Option<String>, ()> {
+fn recheck_pact(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck, RpcErr> {
     let (pact, n) = (body["pact"].as_str().unwrap_or(""), body["n"].as_i64().unwrap_or(0));
     let bytes: Option<String> =
-        db.query_row("SELECT bytes FROM pact_entries WHERE pact=?1 AND n=?2", params![pact, n], |r| r.get(0)).optional().map_err(|_| ())?;
-    let Some(bytes) = bytes else { return Ok(Some(format!("pact entry {n} was removed"))) };
+        db.query_row("SELECT bytes FROM pact_entries WHERE pact=?1 AND n=?2", params![pact, n], |r| r.get(0)).optional().map_err(sql)?;
+    let Some(bytes) = bytes else { return Ok(Recheck::Changed(format!("pact entry {n} was removed"))) };
     let salt: Option<String> =
-        db.query_row("SELECT salt FROM epitaph_salts WHERE run=?1 AND part='entry'", params![run], |r| r.get(0)).optional().map_err(|_| ())?;
+        db.query_row("SELECT salt FROM epitaph_salts WHERE run=?1 AND part='entry'", params![run], |r| r.get(0)).optional().map_err(sql)?;
     match salt.as_deref().and_then(epitaph::unhex16) {
-        Some(salt) if body["fingerprint"].as_str() == Some(epitaph::fingerprint(&salt, bytes.as_bytes()).as_str()) => Ok(None),
-        _ => Ok(Some(format!("pact entry {n} differs from its fingerprint"))),
+        Some(salt) if body["fingerprint"].as_str() == Some(epitaph::fingerprint(&salt, bytes.as_bytes()).as_str()) => Ok(Recheck::Matches),
+        _ => Ok(Recheck::Changed(format!("pact entry {n} differs from its fingerprint"))),
     }
 }
 
 /// Whether a petition epitaph still matches the stored decision.
-fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Option<String>, ()> {
+fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck, RpcErr> {
     let petition_id = body["petition"].as_str().unwrap_or("");
     let row: Option<(String, String, Option<i64>, Option<String>)> = db
         .query_row(
@@ -191,9 +197,9 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
-        .map_err(|_| ())?;
+        .map_err(sql)?;
     let Some((summon, status, decided, result_raw)) = row else {
-        return Ok(Some(format!("petition {petition_id} was removed")));
+        return Ok(Recheck::Changed(format!("petition {petition_id} was removed")));
     };
     let result_val: Value = result_raw
         .as_deref()
@@ -214,10 +220,10 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
             |r| r.get(0),
         )
         .optional()
-        .map_err(|_| ())?;
+        .map_err(sql)?;
     match salt.as_deref().and_then(epitaph::unhex16) {
-        Some(salt) if body["fingerprint"].as_str() == Some(epitaph::fingerprint(&salt, payload.as_bytes()).as_str()) => Ok(None),
-        _ => Ok(Some(format!("petition {petition_id} differs from its fingerprint"))),
+        Some(salt) if body["fingerprint"].as_str() == Some(epitaph::fingerprint(&salt, payload.as_bytes()).as_str()) => Ok(Recheck::Matches),
+        _ => Ok(Recheck::Changed(format!("petition {petition_id} differs from its fingerprint"))),
     }
 }
 
@@ -283,8 +289,8 @@ fn shown(r: &Row) -> Value {
 }
 
 /// Why a stored run no longer matches its epitaph, or `None` if it matches.
-/// `Err(())` means the run's record is gone, so it cannot be re-checked.
-fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Option<String>, ()> {
+/// A missing run is reported separately from SQL errors and changed evidence.
+fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck, RpcErr> {
     #[allow(clippy::type_complexity)]
     let row: Option<(Option<String>, String, i64, String, i64, Option<i64>, Option<String>, Vec<Option<String>>)> = db
         .query_row(
@@ -296,10 +302,11 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Option<
             },
         )
         .optional()
-        .ok()
-        .flatten();
-    let Some((parent, ritual, version, hash, started, ended, outcome, pieces)) = row else { return Err(()) };
-    let differs = |what: &str| Ok(Some(format!("run {run}: its recorded {what} differs from its epitaph")));
+        .map_err(sql)?;
+    let Some((parent, ritual, version, hash, started, ended, outcome, pieces)) = row else {
+        return Ok(Recheck::Missing);
+    };
+    let differs = |what: &str| Ok(Recheck::Changed(format!("run {run}: its recorded {what} differs from its epitaph")));
     // What the run's record claims must be what was signed.
     if body["parent"] != json!(parent) {
         return differs("parent");
@@ -313,14 +320,15 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Option<
     if body["outcome"] != json!(outcome) {
         return differs("outcome");
     }
-    if root_caller(db, run).ok().as_deref() != body["caller"].as_str() {
+    if Some(root_caller(db, run).map_err(sql)?.as_str()) != body["caller"].as_str() {
         return differs("caller");
     }
-    let salt_of = |part: &str| -> Option<Option<[u8; 16]>> {
-        let hex: Option<String> =
-            db.query_row("SELECT salt FROM epitaph_salts WHERE run=?1 AND part=?2", params![run, part], |r| r.get(0)).optional().ok()?;
-        // Outer None: no salt row. Inner None: a malformed one.
-        Some(hex.map(|h| epitaph::unhex16(&h)).unwrap_or(None))
+    let salt_of = |part: &str| -> Result<Option<Option<[u8; 16]>>, RpcErr> {
+        let hex: Option<String> = db.query_row(
+            "SELECT salt FROM epitaph_salts WHERE run=?1 AND part=?2", params![run, part], |r| r.get(0),
+        ).optional().map_err(sql)?;
+        // Outer None: no salt row. Inner None: a malformed salt.
+        Ok(hex.map(|hex| epitaph::unhex16(&hex)))
     };
     for (part, text) in PIECES.into_iter().zip(pieces) {
         // The original label and salt are part of the historical receipt.
@@ -332,35 +340,35 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Option<
         let want = body["fingerprints"][part].as_str();
         match (want, text) {
             (None, None) => {}
-            (None, Some(_)) => return Ok(Some(format!("run {run}: its {part} was written after its epitaph"))),
-            (Some(_), None) => return Ok(Some(format!("run {run}: its {part} was removed"))),
-            (Some(w), Some(t)) => match salt_of(part).flatten() {
+            (None, Some(_)) => return Ok(Recheck::Changed(format!("run {run}: its {part} was written after its epitaph"))),
+            (Some(_), None) => return Ok(Recheck::Changed(format!("run {run}: its {part} was removed"))),
+            (Some(w), Some(t)) => match salt_of(part)?.flatten() {
                 Some(salt) if epitaph::fingerprint(&salt, t.as_bytes()) == w => {}
-                _ => return Ok(Some(format!("run {run}: its {part} differs from its fingerprint"))),
+                _ => return Ok(Recheck::Changed(format!("run {run}: its {part} differs from its fingerprint"))),
             },
         }
     }
     let events: Vec<(i64, String, Option<String>)> = {
-        let Ok(mut q) = db.prepare("SELECT seq, kind, data FROM events WHERE summon=?1 ORDER BY seq") else { return Err(()) };
-        let Ok(rows) = q.query_map(params![run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else { return Err(()) };
-        rows.filter_map(Result::ok).collect()
+        let mut q = db.prepare("SELECT seq, kind, data FROM events WHERE summon=?1 ORDER BY seq").map_err(sql)?;
+        let rows = q.query_map(params![run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(sql)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
     };
     let count = body["fingerprints"]["events"]["count"].as_u64().unwrap_or(0);
     if events.is_empty() && count > 0 {
-        return Ok(Some(format!("run {run}: its events were deleted")));
+        return Ok(Recheck::Changed(format!("run {run}: its events were deleted")));
     }
     let mut fps = Vec::new();
     for (seq, kind, data) in &events {
-        match salt_of(&format!("event:{seq}")) {
-            None => return Ok(Some(format!("run {run}: event {seq} was added after its epitaph"))),
-            Some(None) => return Ok(Some(format!("run {run}: event {seq}'s salt is damaged"))),
+        match salt_of(&format!("event:{seq}"))? {
+            None => return Ok(Recheck::Changed(format!("run {run}: event {seq} was added after its epitaph"))),
+            Some(None) => return Ok(Recheck::Changed(format!("run {run}: event {seq}'s salt is damaged"))),
             Some(Some(salt)) => fps.push(epitaph::fingerprint(&salt, &epitaph::event_bytes(*seq, kind, data.as_deref().unwrap_or("")))),
         }
     }
     if fps.len() as u64 != count || body["fingerprints"]["events"]["root"].as_str() != Some(epitaph::events_root(&fps).as_str()) {
-        return Ok(Some(format!("run {run}: its events differ from their fingerprints")));
+        return Ok(Recheck::Changed(format!("run {run}: its events differ from their fingerprints")));
     }
-    Ok(None)
+    Ok(Recheck::Matches)
 }
 
 impl Core {
@@ -474,7 +482,10 @@ impl Core {
     pub(super) fn chain_verify(&self, p: Value) -> Result<Value, RpcErr> {
         let args: VerifyArgs = if p.as_object().is_some_and(|m| m.is_empty()) { VerifyArgs::default() } else { parse(p)? };
         let key = self.key.public();
-        let db = self.db.lock().unwrap();
+        // WAL gives the verifier one consistent read snapshot while runs continue writing.
+        let mut reader = Connection::open_with_flags(self.paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql)?;
+        let db = reader.transaction().map_err(sql)?;
         let all = rows(&db, "", &[])?;
         let (mut prev, mut expected, mut problem, mut unchecked, mut hashes) =
             (ZEROS.to_string(), 1i64, None::<(i64, String)>, Vec::<String>::new(), HashMap::<i64, String>::new());
@@ -515,13 +526,13 @@ impl Core {
                 Some("petition") => recheck_petition(&db, &r.run, &body),
                 _ => recheck(&db, &r.run, &body),
             };
-            match again {
-                Ok(None) => {}
-                Ok(Some(why)) => {
+            match again? {
+                Recheck::Matches => {}
+                Recheck::Changed(why) => {
                     problem = fail(r.seq, why);
                     break;
                 }
-                Err(()) => unchecked.push(r.run.clone()),
+                Recheck::Missing => unchecked.push(r.run.clone()),
             }
             prev = epitaph::hash(&r.link);
             if r.hash != prev {
@@ -531,11 +542,13 @@ impl Core {
             hashes.insert(r.seq, prev.clone());
             expected += 1;
         }
-        drop(db);
+        let witnesses = self.witness_status(&db)?;
+        let timestamps = self.timestamp_status(&db, args.tsa_ca.as_deref())?;
+        db.commit().map_err(sql)?;
         let mut out = json!({
             "ok": problem.is_none(), "checked": hashes.len(), "not_checkable": unchecked,
             "problem": problem.map(|(seq, reason)| json!({"seq": seq, "reason": reason})),
-            "witnesses": self.witness_status(), "timestamps": self.timestamp_status(args.tsa_ca.as_deref()),
+            "witnesses": witnesses, "timestamps": timestamps,
         });
         // Countersignatures or timestamps for heads this chain no longer has,
         // invalid countersignatures, or failed timestamp checks mean verification failed.

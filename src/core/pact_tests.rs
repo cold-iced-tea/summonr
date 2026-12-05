@@ -1369,3 +1369,59 @@ fn chain_verify_catches_stale_hash_column_and_bad_countersignature_and_odd_merkl
     assert_eq!(v2["ok"], false, "{v2}");
     assert!(v2["problem"]["reason"].as_str().unwrap().contains("hash column"), "{v2}");
 }
+
+#[test]
+fn malformed_local_pact_limits_refuse_dispatch() {
+    let (a, b) = agreed("");
+    for (i, local) in ["{broken", r#"{"time":"tomorrow"}"#, r#"{"cost":"cheap"}"#].into_iter().enumerate() {
+        b.core.db.lock().unwrap().execute("UPDATE pacts SET local_limits=?1", [local]).unwrap();
+        let number = i as i64 + 1;
+        a.call("pact_call", json!({"pact":"order-parts","args":{"amount":number}})).unwrap();
+        let last = entries(&b, "order-parts").pop().unwrap();
+        assert_eq!(last.kind, Kind::Deliver, "{last:?}");
+        assert_eq!(last.data["outcome"], "refused", "{last:?}");
+        assert!(last.data["error"].as_str().unwrap().contains("local limits"), "{last:?}");
+    }
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn a_running_call_reserves_the_shared_pact_budget() {
+    let (a, b) = agreed_with("", &[("total: {calls: 5}", "total: {calls: 5, tool_calls: 3}")]);
+    let row = b.core.pact_row("order-parts").unwrap();
+    b.core.db.lock().unwrap().execute(
+        "INSERT INTO pact_calls (pact,call,state,deadline) VALUES (?1,99,'running',?2)",
+        params![row.id, now_ms() + 30000],
+    ).unwrap();
+    a.call("pact_call", json!({"pact":"order-parts","args":{"amount":1}})).unwrap();
+    let last = entries(&b, "order-parts").pop().unwrap();
+    assert_eq!(last.kind, Kind::Deliver, "{last:?}");
+    assert_eq!(last.data["outcome"], "refused", "{last:?}");
+    assert!(last.data["error"].as_str().unwrap().contains("in-flight"), "{last:?}");
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn a_pact_call_uses_only_the_remaining_total_and_reports_actual_tool_charges() {
+    let (a, b) = agreed_with("", &[("total: {calls: 5}", "total: {calls: 5, tool_calls: 5}")]);
+    a.call("pact_call", json!({"pact":"order-parts","args":{"amount":1}})).unwrap();
+    let first = callee_run(&b, 1);
+    assert_eq!(first["mana"]["tool_calls"], 5);
+    // The run row can end just before the signed delivery is committed.
+    let until = Instant::now() + Duration::from_secs(2);
+    let delivered = loop {
+        if let Some(entry) = entries(&b, "order-parts").into_iter()
+            .find(|e| e.kind == Kind::Deliver && e.call == Some(1))
+        {
+            break entry;
+        }
+        assert!(Instant::now() < until, "call 1 did not deliver");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(delivered.data["usage"]["tool_calls"], 4, "{delivered:?}");
+    a.call("pact_call", json!({"pact":"order-parts","args":{"amount":1}})).unwrap();
+    let second = callee_run(&b, 2);
+    assert_eq!(second["mana"]["tool_calls"], 1);
+    assert_eq!(second["outcome"], "exhausted");
+    stop(&[&a, &b]);
+}

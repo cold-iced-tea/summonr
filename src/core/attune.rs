@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const MAX_PROBE_REQUESTS: u64 = 10;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
@@ -44,7 +45,7 @@ impl Core {
         self.attune_model(
             model,
             Mana {
-                requests: Some(10),
+                requests: Some(MAX_PROBE_REQUESTS),
                 tokens: Some(
                     4000u64.saturating_add(self.cfg.provider_output_cap(model).unwrap_or(0)),
                 ),
@@ -71,10 +72,13 @@ impl Core {
     pub(super) fn attune_model(
         &self,
         model: &str,
-        mana: Mana,
+        mut mana: Mana,
         caller: Option<&str>,
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
+        mana.requests = Some(mana.requests.unwrap_or(MAX_PROBE_REQUESTS).min(MAX_PROBE_REQUESTS));
+        let meter = Meter::new(&mana);
+        meter.check_limits().map_err(|e| RpcErr::invalid(e.message()))?;
         let (provider, model_name) = backend::split_model(model).map_err(RpcErr::invalid)?;
         self.require_attune_provider(provider)?;
         let config = self.cfg.providers.get(provider);
@@ -91,6 +95,14 @@ impl Core {
         let declared_cap = self.cfg.provider_output_cap(model);
         let base_url = self.cfg.backend_url_for(model);
 
+        let _probe = match self.attuning.try_lock() {
+            Ok(probe) => probe,
+            // This mutex only controls admission and carries no mutable state.
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(RpcErr::new("busy", 5, "an attunement probe is already running"));
+            }
+        };
         let id = new_id("s");
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -139,7 +151,7 @@ impl Core {
             base_url: &base_url,
             provider_cap: declared_cap,
             pricing,
-            meter: Meter::new(&mana),
+            meter,
         };
         let report = attune::probe(declared.as_ref(), declared_cap, &mut |req| run.send(req));
         let engine = if report.unreachable || cancel.load(Ordering::SeqCst) {
@@ -367,4 +379,25 @@ impl ProbeRun<'_> {
         }
         Ok(response.content)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_one_attunement_probe_can_be_in_flight() {
+    use crate::core::test_home::Home;
+    use std::net::TcpListener;
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let h = Home::new(&format!("ollama_url: http://{}\n", server.local_addr().unwrap()));
+    let m = Mana { requests: Some(1), time: Some("2s".into()), ..Default::default() };
+    let c = h.core.clone();
+    let first = std::thread::spawn(move || c.attune_model("ollama/probe", m, None));
+    let (connection, _) = server.accept().unwrap();
+    let other = h.core.attune_model("ollama/probe", Mana {
+        requests: Some(1), time: Some("50ms".into()), ..Default::default()
+    }, None);
+    drop(connection);
+    drop(server);
+    first.join().unwrap().unwrap();
+    assert_eq!(other.unwrap_err().code, "busy");
 }

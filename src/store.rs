@@ -8,13 +8,43 @@ use crate::{
     ritual::{self, Grant},
     rpc::RpcErr,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use std::sync::{LockResult, Mutex, MutexGuard};
+use std::ops::{Deref, DerefMut};
+use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
 
 pub struct Store {
     connection: Mutex<Connection>,
+}
+
+/// The core cannot safely keep serving after a panic interrupts a critical
+/// section. Stop before handing the connection to another request. SQLite
+/// recovers committed transactions on the next start; Core::open reconciles
+/// in-flight work.
+pub(crate) struct DbGuard<'a>(MutexGuard<'a, Connection>);
+
+impl Deref for DbGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for DbGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for DbGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("core stopped after a panic while holding the database lock");
+            std::process::exit(70);
+        }
+    }
 }
 
 pub(crate) struct Proposal {
@@ -67,8 +97,8 @@ impl Store {
         }
     }
     /// Explicit transactions and migrations may borrow the connection; ordinary reads use named methods.
-    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Connection>> {
-        self.connection.lock()
+    pub(crate) fn lock(&self) -> LockResult<DbGuard<'_>> {
+        self.connection.lock().map(DbGuard).map_err(|e| PoisonError::new(DbGuard(e.into_inner())))
     }
     pub fn ritual(
         &self,
@@ -189,8 +219,14 @@ impl Store {
 
     /// Upgrade only once. A name with no saved definition has no known
     /// contract to bind, so its legacy grants stay inactive.
+    #[cfg(test)]
     pub(crate) fn migrate_grant_hashes(db: &Connection) -> rusqlite::Result<()> {
-        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        Self::bind_legacy_grants(&tx)?;
+        tx.commit()
+    }
+
+    pub(crate) fn bind_legacy_grants(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         let hash_key: Option<u32> = tx.query_row(
             "SELECT pk FROM pragma_table_info('grants') WHERE name='ritual_hash'",
             [], |row| row.get(0),
@@ -214,7 +250,7 @@ impl Store {
                  ALTER TABLE grants_by_hash RENAME TO grants;",
             )?;
         }
-        tx.commit()
+        Ok(())
     }
 
     pub(crate) fn older_pinned_work(

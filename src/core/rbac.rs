@@ -923,6 +923,7 @@ mod tests {
             None,
         );
         let mut run = Run {
+            pact_call: false,
             job_claim: None,
             core: core.clone(),
             id: id.clone(),
