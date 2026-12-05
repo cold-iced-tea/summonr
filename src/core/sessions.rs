@@ -669,7 +669,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::test_home::Home;
+    use crate::core::test_home::{read_http_request_body, Home};
 
     #[test]
     fn runner_cannot_inscribe_over_an_owner_ritual() {
@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn bid_waiting_for_one_backend_does_not_block_another_session() {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Write;
         use std::sync::mpsc;
         let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let h = Home::new(&format!("ollama_url: http://{}\n", backend.local_addr().unwrap()));
@@ -722,22 +722,7 @@ mod tests {
         let serve = std::thread::spawn(move || {
             let (mut socket, _) = backend.accept().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut request = BufReader::new(&mut socket);
-            let mut content_len = None;
-            loop {
-                let mut line = String::new();
-                assert!(request.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_len = Some(value.trim().parse().unwrap());
-                    }
-                }
-            }
-            let mut body = vec![0; content_len.expect("the client sends a JSON body")];
-            request.read_exact(&mut body).unwrap();
+            read_http_request_body(&socket).unwrap();
             accepted.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             let response = r#"{"message":{"content":"receipt"},"done":true}"#;
@@ -828,21 +813,25 @@ mod tests {
 
     #[test]
     fn missing_usage_trips_token_limit() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let h = Home::new(&format!("ollama_url: http://{}\n", backend.local_addr().unwrap()));
         let serve = std::thread::spawn(move || {
             let (mut socket, _) = backend.accept().unwrap();
-            let mut request = [0; 4096];
-            let _ = socket.read(&mut request).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let body = read_http_request_body(&socket).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages.last().unwrap()["content"], "receipt ".repeat(1024));
             let response = r#"{"message":{"content":"receipt"},"done":true}"#;
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         });
         let opened = h.call("session_open", json!({
-            "model":"ollama/test","essence":{"tokens":100,"time":"5s"}
+            "model":"ollama/test","essence":{"tokens":10000,"time":"5s"}
         })).unwrap();
         let sid = &opened["session"];
-        let err = h.call("session_bid", json!({"session":sid,"prompt":"receipt"})).unwrap_err();
+        // The prompt exceeds the old fixture’s 4 KiB read buffer.
+        let err = h.call("session_bid", json!({"session":sid,"prompt":"receipt ".repeat(1024)})).unwrap_err();
         serve.join().unwrap();
         assert_eq!(err.code, "failed");
         assert!(err.message.contains("did not report token usage"), "{err:?}");
