@@ -118,9 +118,9 @@ impl Laboratory {
             baseline: None,
             trial: None,
             pairs: HashMap::new(),
-            model: cx.new(|cx| InputState::new(w, cx).placeholder("Ritual default")),
+            model: cx.new(|cx| InputState::new(w, cx).placeholder("Use workflow model")),
             version: cx.new(|cx| InputState::new(w, cx).placeholder("Version")),
-            inputs: cx.new(|cx| InputState::new(w, cx).placeholder("Input object")),
+            inputs: cx.new(|cx| InputState::new(w, cx).placeholder("Input parameters")),
             criterion: cx
                 .new(|cx| InputState::new(w, cx).placeholder("Expected fields (optional)")),
             assay_name: cx.new(|cx| InputState::new(w, cx).placeholder("Saved ritual name")),
