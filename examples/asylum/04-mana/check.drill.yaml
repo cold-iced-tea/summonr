@@ -1,0 +1,12 @@
+drill: asylum-04-check
+ritual: asylum-04
+cases:
+  - id: two-real-notes-fit-in-two-requests
+    inputs: {raw_notes: "# morning inbox\nDB disk at 96%\n\nReview PR #42"}
+    model:
+      classify:
+        - {priority: urgent}
+        - {priority: normal}
+    expect:
+      outcome: returned
+      model_calls: 2

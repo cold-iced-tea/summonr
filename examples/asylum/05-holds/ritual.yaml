@@ -1,0 +1,20 @@
+language_version: 1
+ritual: asylum-05
+description: Hold two writes; permit keep.txt and deny drop.txt.
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/asylum-05/out}}
+mana: {requests: 0, tool_calls: 4, time: 10s}
+steps:
+  - id: write_keep
+    operation: file.write_text
+    arguments: {root: /tmp/asylum-05/out, path: "keep.txt", text: "approved\n"}
+    hold: true
+  - id: write_drop
+    operation: file.write_text
+    arguments: {root: /tmp/asylum-05/out, path: "drop.txt", text: "should not be written\n"}
+    hold: true
+return:
+  keep: "${steps.write_keep.output.petition}"
+  drop: "${steps.write_drop.output.petition}"

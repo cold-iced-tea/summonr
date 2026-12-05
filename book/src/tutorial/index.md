@@ -1,6 +1,6 @@
 # Tutorial: build your vizier
 
-This tutorial builds one **ritual** (a saved YAML procedure), `morning-brief`, from scratch. It assumes you are working **with an AI agent** (Claude Code, Codex, Gemini, or another assistant) alongside you.
+This tutorial assumes you have cleared [The Asylum](../asylum/index.md) and already know how `compile`, `inscribe`, `allow`, `mana`, `petition`, and `verify` work—it does not re-explain those basics. Here you build `morning-brief` alongside an AI agent and assemble the first version of your **vizier** (a named familiar with two rituals).
 
 > **If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.**
 

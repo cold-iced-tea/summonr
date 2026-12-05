@@ -5,10 +5,22 @@
 # Start
 
 - [What Summonr is](start/what-summonr-is.md)
+- [Core ideas](start/core-ideas.md)
 - [Install and `summonr demo`](start/install.md)
 - [The words](start/words.md)
 - [For agents](start/for-agents.md)
 - [Isolating your agent](start/agent-isolation.md)
+
+# The Asylum: prove the fundamentals
+
+- [Overview](asylum/index.md)
+  - [1. Steps](asylum/01-steps.md)
+  - [2. A model step](asylum/02-model-step.md)
+  - [3. Grants](asylum/03-grants.md)
+  - [4. Mana](asylum/04-mana.md)
+  - [5. Holds](asylum/05-holds.md)
+  - [6. Receipts](asylum/06-receipts.md)
+  - [7. The boss](asylum/07-boss.md)
 
 # Tutorial: build your vizier
 

@@ -1,8 +1,6 @@
 # 1. A ritual with no model
 
-Start without a model and without filesystem access. Deterministic work—splitting text, stripping blank lines and `#` comments, counting items—belongs in pure code, not in a prompt. A **ritual** (a saved YAML procedure) declares its typed inputs, its pure `data` **reagent** (scoped tool family), and a hard **mana** ceiling of `requests: 0` so Summonr proves at compile time it can never call a model.
-
-For full field syntax and built-in `data.*` operations, see [Ritual format](../language/ritual-format.md) and [The `data` standard library](../language/data.md).
+Assuming you have cleared [The Asylum](../asylum/index.md) and isolated your agent in [Step Zero](../start/agent-isolation.md), start `morning-brief` with zero grants and `mana.requests: 0` so Summonr proves at compile time it can never call a model. See [Ritual format](../language/ritual-format.md) and [The `data` standard library](../language/data.md) for field details.
 
 ## Hand this to your agent
 

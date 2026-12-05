@@ -29,7 +29,9 @@ Summonr is designed for **trust escalation**:
 
 ## Where to go next
 
+- [Core ideas](core-ideas.md) — philosophy, how the nouns fit together, and confusing pairs (reagent vs. rite, grant vs. petition).
 - [Install and `summonr demo`](install.md) — build the binary and run `summonr demo` on your own Git repository.
+- [The Asylum](../asylum/index.md) — seven gated trials that prove the fundamentals before the tutorial.
 - [The words](words.md) — plain glosses for every Summonr term.
 - [Isolating your agent](agent-isolation.md) — how to run an agent as a separate OS user or MCP-only.
 - [Tutorial: build your vizier](../tutorial/index.md) — ten short chapters from zero-model code to a named familiar.
