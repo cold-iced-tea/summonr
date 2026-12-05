@@ -22,6 +22,8 @@ A **reliquary** (plain spelling: `registry`) packages a saved **ritual**, its co
 | `reliquary export NAME FILE` | `registry export …` | Write a signed `.pack.json` bundle for offline transfer |
 | `reliquary import FILE [key K]` | `registry import …` | Verify and inscribe an offline `.pack.json` bundle |
 
+Next: [Abjuration, the study of wards](../abjuration/index.md).
+
 ---
 
 *Replaces `concepts/reliquary.md`.*

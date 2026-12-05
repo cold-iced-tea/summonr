@@ -58,6 +58,8 @@ Familiar MCP tools: `list_pacts`, `describe_pact`, `call_pact`, `check_pact_call
 - **Execution happens on the callee:** its epitaph proves what its core recorded, not that its model backend was honest.
 - **Two parties per pact:** multi-party workflows use separate pacts; witnesses prove existence of entries without seeing contents.
 
+Next: [Reliquary](reliquary.md) · Back to [Conjuration, the art of calling helpers](index.md).
+
 ---
 
 *Replaces `concepts/pacts.md` and `guides/pacts-three-devices.md`.*

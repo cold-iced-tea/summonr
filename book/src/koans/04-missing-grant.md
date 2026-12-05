@@ -32,3 +32,5 @@ $ summonr run koan-04 --arg name=hello.txt --wait
 ```
 
 **Concept:** [Authority model](../schools/abjuration/authority.md) and [The `file` reagent](../reagents/file.md).
+
+Next: [Koan 05: Use code, not a model](05-use-code-not-model.md).

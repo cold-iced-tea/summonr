@@ -62,3 +62,5 @@ return:
 summonr inscribe examples/03-receipt-total/receipt-total.yaml
 summonr run receipt-total --arg text="$(cat examples/03-receipt-total/cafe.txt)" --wait
 ```
+
+Next: [Route a contact form](route-form.md) · Reference: [Schemas](../language/schemas.md).

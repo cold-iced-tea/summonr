@@ -49,3 +49,5 @@ return:
 summonr inscribe examples/04-route-form/route-form.yaml
 summonr drill route-form --against examples/04-route-form/route-form.drill.yaml
 ```
+
+Next: [Redact a document](redact-document.md) · Reference: [Drills](../schools/alchemy/drills.md).

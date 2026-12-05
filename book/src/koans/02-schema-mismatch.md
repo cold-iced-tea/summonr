@@ -36,3 +36,5 @@ $ summonr run koan-02 --model ollama/qwen3:4b --arg note="Production database di
 ```
 
 **Concept:** [Schemas](../language/schemas.md) and [Outcomes and exit codes](../language/outcomes.md).
+
+Next: [Koan 03: Mana too small](03-mana-too-small.md).

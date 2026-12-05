@@ -54,6 +54,8 @@ Every argument must be a string; numbers, booleans, lists, objects, and `null` a
 
 Expressions are capped at **4,096 bytes** and **256 tokens**.
 
+Next: [Templates](templates.md) · [The `data` standard library](data.md).
+
 ---
 
 *Replaces `reference/expressions.md`.*

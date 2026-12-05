@@ -23,3 +23,5 @@ $ summonr drill koan-05 --against examples/koans/05-use-code-not-model/check.dri
 ```
 
 **Concept:** [The `data` standard library](../language/data.md) and [Ritual format](../language/ritual-format.md).
+
+Next: browse complete recipes in [By example](../examples/index.md).

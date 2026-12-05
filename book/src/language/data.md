@@ -72,6 +72,8 @@
 | `data.case` | pure | Unicode lowercase or uppercase conversion. |
 | `data.lines` | pure | Split text into bounded lines, optionally numbered. |
 
+Next: [Schemas](schemas.md) · [Ritual format](ritual-format.md).
+
 ---
 
 *Replaces `reference/data.md` and `reference/standard-library.md`.*

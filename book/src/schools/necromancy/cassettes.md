@@ -27,6 +27,8 @@ summonr run morning-brief --arg note="Production DB disk at 96%" --arg extra=fal
 - **Missing entries:** if the ritual asks for a model call or tool read that is not in the cassette, replay fails rather than silently hitting the live backend.
 - **Drift checks:** replay warns `drift not checked during replay` because no live model backend is contacted.
 
+Next: [Alchemy, the craft of testing and refining](../alchemy/index.md) · Back to [Necromancy, the art of raising the dead](index.md).
+
 ---
 
 *Replaces the record/replay walkthrough in `guides/safe-building.md`.*

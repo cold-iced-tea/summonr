@@ -46,6 +46,8 @@ When a summon ends without returning, `result` holds `{"partial": ...}` with com
 | 14 | Drill failed (one or more cases failed). |
 | 15 | Verification failed (`summonr verify` on chain, mark, or export). |
 
+Next: [Reagents (`file`)](../reagents/file.md) · [CLI reference](../cli-mcp/cli.md).
+
 ---
 
 *Replaces `reference/outcomes.md`.*

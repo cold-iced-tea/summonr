@@ -49,3 +49,5 @@ summonr allow redact-document --from file --select write_text,stat --under "$OUT
 summonr run redact-document --arg intake="$PWD/examples/09-redact-document/intake" --arg out="$OUT" --arg path=case-4817.txt --wait
 summonr petition
 ```
+
+Next: explore [The language](../language/ritual-format.md) or [Abjuration, the study of wards](../schools/abjuration/index.md).

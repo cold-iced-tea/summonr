@@ -45,6 +45,8 @@ Every claim records a worker ID, generation number, input version, and expiry. S
 
 Job commands are available over CLI and local RPC; MCP tools for shared jobs are not exposed yet.
 
+Next: [Rites](rites.md) · Back to [Evocation, the art of calling forth](index.md).
+
 ---
 
 *Replaces `guides/shared-jobs.md`.*

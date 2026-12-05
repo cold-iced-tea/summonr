@@ -26,6 +26,8 @@ summonr allow update-watch --from cmd --select write --on command=run-update
 - **Bound (`cmd.write` with `digest_command`):** if the command entry in `config.yaml` declares a read-only `digest_command`, Summonr runs that probe when holding the write and re-runs it right before executing on permit. If the digest changed, the petition is refused as `stale` (exit 5).
 - **Unbound (`cmd.write` without `digest_command`):** holding the write requires explicit `unbound: true` on the step.
 
+Next: [`sight`](sight.md) · See [Authority model](../schools/abjuration/authority.md).
+
 ---
 
 *Replaces `cmd` sections of `guides/repositories.md` and `reference/config.md`.*

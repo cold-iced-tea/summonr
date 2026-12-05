@@ -29,6 +29,8 @@ summonr allow my-ritual --from file --select read_text --on under=/home/me/proje
 
 All three write operations (`file.write_text`, `file.append_jsonl`, `file.delete`) are bound to the target file's SHA-256 digest at hold time (or `missing` if the file did not exist). Permitting the petition re-checks the digest right before writing; if the file changed or appeared/disappeared, approval is refused as `stale` (exit 5).
 
+Next: [`http`](http.md) · See [Authority model](../schools/abjuration/authority.md).
+
 ---
 
 *Replaces `reference/file.md`.*

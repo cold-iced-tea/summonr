@@ -47,6 +47,8 @@ cargo build --manifest-path desktop/Cargo.toml --locked
 
 Always use a temporary `SUMMONR_HOME` (`export SUMMONR_HOME="$(mktemp -d)"`) when running manual CLI checks so your personal grimoire is untouched.
 
+See also: [The core and its files](../runtime/core.md) · [What is not built yet](../not-built-yet.md).
+
 ---
 
 *Replaces `guides/development.md` and `architecture/`.*

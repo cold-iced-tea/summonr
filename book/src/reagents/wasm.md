@@ -28,3 +28,5 @@ Wasm reagent writes have **no built-in target-digest binding adapter**. Holding 
 ---
 
 *New reference page (previously undocumented in the book).*
+
+Next: [Conjuration, the art of calling helpers](../schools/conjuration/index.md).

@@ -23,3 +23,5 @@ $ summonr drill koan-01 --against examples/koans/01-missing-input-type/check.dri
 ```
 
 **Concept:** [Types](../language/types.md) and [Ritual format](../language/ritual-format.md).
+
+Next: [Koan 02: Schema mismatch](02-schema-mismatch.md).

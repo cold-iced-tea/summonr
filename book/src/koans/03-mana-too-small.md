@@ -32,3 +32,5 @@ summonr run koan-03 --model ollama/qwen3:4b --arg raw_notes="$THREE" --wait
 ```
 
 **Concept:** [Mana](../tutorial/05-mana.md) and [Outcomes and exit codes](../language/outcomes.md).
+
+Next: [Koan 04: Missing grant](04-missing-grant.md).

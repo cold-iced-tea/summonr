@@ -57,6 +57,8 @@ The baseline stores the account (accuracy with a Wilson 95% interval, abstention
 
 At normal invocation time, if the backend fingerprint differs from the recorded baseline, the ritual's `drift.on_mismatch` setting applies: `warn` (default), `note` (silent), or `refuse` (exit `5` until a new assay clears it).
 
+Next: [Experiments and gleaning](experiments.md) · Back to [Alchemy, the craft of testing and refining](index.md).
+
 ---
 
 *Replaces `concepts/assays.md`.*

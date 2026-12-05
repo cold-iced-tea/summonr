@@ -47,3 +47,5 @@ return:
 summonr inscribe examples/01-check-manifest/check-manifest.yaml
 summonr run check-manifest --arg text="$(cat examples/01-check-manifest/good.json)" --wait
 ```
+
+Next: [Read a receipt, add in code](receipt-total.md) · Reference: [The `data` standard library](../language/data.md).
