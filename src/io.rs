@@ -245,16 +245,17 @@ impl Io for Scripted {
         step: &str,
         _req: backend::ChatReq,
     ) -> Result<backend::ChatResp, String> {
+        let key = step.rsplit(['/', '>']).next().unwrap_or(step);
         let answer = self
             .answers
             .lock()
             .unwrap()
-            .get_mut(step)
+            .get_mut(key)
             .and_then(VecDeque::pop_front)
-            .or_else(|| self.defaults.get(step).cloned());
+            .or_else(|| self.defaults.get(key).cloned());
         let Some(answer) = answer else {
-            self.missed.lock().unwrap().push(step.to_string());
-            return Err(format!("drill gave no answer for model step `{step}`"));
+            self.missed.lock().unwrap().push(key.to_string());
+            return Err(format!("drill gave no answer for model step `{key}`"));
         };
         let content = match answer {
             Value::Object(m) if m.len() == 1 && m.get("error").is_some_and(Value::is_string) => {
@@ -383,18 +384,37 @@ impl Io for Recording {
         step: &str,
         req: backend::ChatReq,
     ) -> Result<backend::ChatResp, String> {
-        let hash = cassette::model_hash(model, &req);
-        let resp = self.inner.chat(base_url, model, step, req)?;
-        self.append(Entry::Model {
-            step: step.to_string(),
-            model: model.to_string(),
-            request_hash: hash,
-            payload: resp.payload.clone(),
-            content: resp.content.clone(),
-            prompt_tokens: resp.prompt_tokens,
-            output_tokens: resp.output_tokens,
-        })?;
-        Ok(resp)
+        let hash = cassette::model_hash_v2(step, model, &req);
+        let result = self.inner.chat(base_url, model, step, req);
+        match &result {
+            Ok(resp) => {
+                self.append(Entry::Model {
+                    step: step.to_string(),
+                    model: model.to_string(),
+                    request_hash: hash,
+                    payload: resp.payload.clone(),
+                    content: resp.content.clone(),
+                    prompt_tokens: resp.prompt_tokens,
+                    output_tokens: resp.output_tokens,
+                    status: Some("ok".into()),
+                    error: None,
+                })?;
+            }
+            Err(err) => {
+                self.append(Entry::Model {
+                    step: step.to_string(),
+                    model: model.to_string(),
+                    request_hash: hash,
+                    payload: Value::Null,
+                    content: String::new(),
+                    prompt_tokens: 0,
+                    output_tokens: 0,
+                    status: Some("error".into()),
+                    error: Some(err.clone()),
+                })?;
+            }
+        }
+        result
     }
 
     fn call(
@@ -431,11 +451,13 @@ impl Io for Recording {
 /// metering a live run applies, and any recorded entry for them is ignored.
 /// The core always wraps a replay in `Simulate`, so writes are never looked up.
 pub struct Replay {
+    version: u32,
     queues: Mutex<HashMap<String, VecDeque<Entry>>>,
 }
 
 impl Replay {
     pub fn new(cassette: Cassette) -> Self {
+        let version = cassette.cassette_version;
         let mut queues: HashMap<String, VecDeque<Entry>> = HashMap::new();
         for entry in cassette.entries {
             let key = match &entry {
@@ -446,6 +468,7 @@ impl Replay {
             queues.entry(key).or_default().push_back(entry);
         }
         Replay {
+            version,
             queues: Mutex::new(queues),
         }
     }
@@ -457,6 +480,44 @@ impl Replay {
     fn pop(&self, hash: &str) -> Option<Entry> {
         self.queues.lock().unwrap().get_mut(hash)?.pop_front()
     }
+
+    /// Recorded model calls and read tool calls that were never consumed
+    /// during this replay, grouped by step id (or operation name) and count.
+    /// Recorded writes (always simulated on replay) and pure tools (computed
+    /// live on replay) are excluded.
+    pub fn unused_entries(&self, cfg: Option<&crate::util::Config>) -> BTreeMap<String, usize> {
+        let queues = self.queues.lock().unwrap();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for q in queues.values() {
+            for entry in q {
+                match entry {
+                    Entry::Model { step, .. } => {
+                        *counts.entry(step.clone()).or_default() += 1;
+                    }
+                    Entry::Tool { operation, .. }
+                        if !is_write(cfg, operation) && !is_pure(cfg, operation) =>
+                    {
+                        *counts.entry(operation.clone()).or_default() += 1;
+                    }
+                    Entry::Tool { .. } => {}
+                }
+            }
+        }
+        counts
+    }
+}
+
+pub fn format_unused_warning(unused: &BTreeMap<String, usize>) -> String {
+    let total: usize = unused.values().sum();
+    let noun = if total == 1 { "entry" } else { "entries" };
+    let list: Vec<String> = unused
+        .iter()
+        .map(|(step, count)| format!("{step} ({count})"))
+        .collect();
+    format!(
+        "replay did not use {total} recorded {noun}: {}",
+        list.join(", ")
+    )
 }
 
 impl Io for Replay {
@@ -475,13 +536,21 @@ impl Io for Replay {
         step: &str,
         req: backend::ChatReq,
     ) -> Result<backend::ChatResp, String> {
-        let hash = cassette::model_hash(model, &req);
+        let hash = if self.version == cassette::CASSETTE_VERSION_V1 {
+            cassette::model_hash(model, &req)
+        } else {
+            cassette::model_hash_v2(step, model, &req)
+        };
         match self.pop(&hash) {
+            Some(Entry::Model {
+                error: Some(err), ..
+            }) => Err(err),
             Some(Entry::Model {
                 payload,
                 content,
                 prompt_tokens,
                 output_tokens,
+                error: None,
                 ..
             }) => {
                 // A matching key includes the resolved declaration, so the
@@ -807,7 +876,7 @@ mod tests {
             provider_output_tokens: None,
             images: &[],
         };
-        let hash = cassette::model_hash("mock/keyword", &mk("original"));
+        let hash = cassette::model_hash_v2("classify", "mock/keyword", &mk("original"));
         let c = Cassette {
             entries: vec![Entry::Model {
                 step: "classify".into(),
@@ -817,6 +886,8 @@ mod tests {
                 content: "{\"a\":1}".into(),
                 prompt_tokens: 7,
                 output_tokens: 3,
+                status: Some("ok".into()),
+                error: None,
             }],
             ..Cassette::default()
         };
@@ -1092,5 +1163,44 @@ mod tests {
     fn offline_flags() {
         assert!(!Live.offline());
         assert!(Replay::new(Cassette::default()).offline());
+    }
+
+    #[test]
+    fn recording_captures_failed_model_attempts_and_replays_in_order() {
+        let dir = std::env::temp_dir().join(format!("rec-fail-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fail.json");
+
+        let answers = BTreeMap::from([(
+            "ask".to_string(),
+            vec![json!({"error": "transient timeout"}), json!("recovered")],
+        )]);
+        let scripted = Arc::new(Scripted::new(answers, Arc::new(Live)));
+        let rec = Recording::new(scripted, path.clone()).unwrap();
+        let settings = BTreeMap::new();
+        let req = || ChatReq {
+            model: "m",
+            system: "s",
+            user: "hi",
+            schema: None,
+            settings: &settings,
+            timeout: None,
+            max_output_tokens: None,
+            provider_output_tokens: None,
+            images: &[],
+        };
+
+        let first = rec.chat("u", "mock/m", "ask", req());
+        assert_eq!(first.err().unwrap(), "transient timeout");
+        let second = rec.chat("u", "mock/m", "ask", req()).unwrap();
+        assert_eq!(second.content, "recovered");
+
+        let replay = Replay::load(&path).unwrap();
+        let r1 = replay.chat("u", "mock/m", "ask", req());
+        assert_eq!(r1.err().unwrap(), "transient timeout");
+        let r2 = replay.chat("u", "mock/m", "ask", req()).unwrap();
+        assert_eq!(r2.content, "recovered");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

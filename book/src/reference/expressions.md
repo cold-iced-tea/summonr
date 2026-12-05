@@ -7,7 +7,7 @@ A reference names a value with a dotted path inside `${ ... }`.
 | Starts with | Refers to |
 | --- | --- |
 | `inputs.NAME` | A resolved input |
-| `steps.ID` | A step's record: `{status, kind, output}` |
+| `steps.ID` | Shorthand for `steps.ID.output` (`steps.ID.FIELD` also expands to `steps.ID.output.FIELD` except for `output`, `status`, `kind`, `counts`) |
 | `steps.ID.output...` | That step's output, and fields inside it |
 | `VAR...` | The current loop element, inside an `each` |
 
@@ -19,12 +19,12 @@ A step can only refer to steps **defined earlier** in its own scope or an enclos
 
 ### Typed or textual
 
-- A string that is **exactly one** reference yields the value with its type: `newest: "${inputs.count}"` passes the integer `6`.
-- Any other string has each reference substituted as text: `"Folder: ${steps.c.output.folder}"`.
+- A string that is **exactly one** reference yields the value with its type (including `null`, objects, and lists): `newest: "${inputs.count}"` passes the integer `6`.
+- Any other string (mixing text and references) substitutes only **strings, numbers, and booleans**: `"Folder: ${steps.c.output.folder}"`. Interpolating `null`, an object, or a list into a mixed template is an error (at compile time when the static type is known, and at run time otherwise). Use `data.get` with a default for nullable values, or `data.canonical_json` to embed JSON.
 
 ### Nulls and missing fields
 
-A `null` along a path stays `null`. That is how a skipped step's output behaves: `steps.move.output.moved` is `null` if `move` was skipped. A missing key in an object, or an out-of-range index, is an error at run time.
+Reading a field or index into `null`, a missing key in an object, or an out-of-range index is an error at run time. The one exception is a **skipped step's output**: if `move` was skipped, `steps.move.output` and `steps.move.output.moved` evaluate to `null` so conditions on skipped steps still work.
 
 ## Conditions
 
@@ -37,8 +37,8 @@ abstain_if: output.folder == "abstain"
 
 | Syntax | Meaning |
 | --- | --- |
-| `a == b`, `a != b` | Equality of any two values |
-| `a < b`, `a <= b`, `a > b`, `a >= b` | Ordering of two integers, two floating-point numbers, or two strings; no implicit conversion |
+| `a == b`, `a != b` | Equality of two values (mismatched runtime types where static types were unknown evaluate to `false`, with a compile warning) |
+| `a < b`, `a <= b`, `a > b`, `a >= b` | Ordering of two numbers (integers and decimals compare numerically) or two strings; no implicit string/number conversion |
 | `a and b`, `a or b`, `not a` | Boolean logic; operands must be `true` or `false` |
 | `( ... )` | Grouping |
 | `"text"`, `'text'` | Strings |

@@ -681,7 +681,10 @@ pub use template::{render_template, render_value, template_refs};
 pub use types::{Effect, Ty};
 pub use validate::{
     model_sites, validate, validate_with_cfg, validate_with_return_types_cfg,
+    validate_with_warnings_cfg,
 };
+#[cfg(test)]
+pub use validate::validate_with_warnings;
 
 /// The error message for a definition that fails validation: the first
 /// problem in full, so a caller reading only `error.message` can act on it.

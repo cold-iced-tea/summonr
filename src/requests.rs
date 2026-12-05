@@ -69,6 +69,9 @@ pub struct Invoke {
     pub record: Option<String>,
     /// Absolute path of a cassette to replay this run from.
     pub replay: Option<String>,
+    /// Turn unused recorded entries during replay into a `drifted` outcome (exit 12).
+    #[serde(default)]
+    pub strict: bool,
     /// Answer writes with what they would do instead of doing them.
     #[serde(default)]
     pub simulate: bool,

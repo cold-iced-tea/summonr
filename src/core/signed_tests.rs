@@ -531,10 +531,10 @@ fn named_cassettes_belong_to_their_caller() {
     let b = agent(&h, "beta", &["total-receipt"]);
     receipt(&h, &a, json!({"cassette_record": "mine"}));
     // Another familiar can neither replay nor overwrite it.
-    let p = json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[9]}"},"cassette_replay":"mine"});
-    assert!(signed(&h, &b, "invoke", p).is_err(), "beta replayed alpha's cassette");
+    let p = json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[9]}"},"cassette_replay":"mine","strict":true});
+    assert_eq!(signed(&h, &b, "invoke", p).unwrap_err().exit, 3, "beta replayed alpha's cassette");
     receipt(&h, &b, json!({"cassette_record": "mine", "args": {"text": "{\"amounts_minor\":[9]}"}}));
-    let started = signed(&h, &a, "invoke", json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[100,25]}"},"cassette_replay":"mine"})).unwrap();
+    let started = signed(&h, &a, "invoke", json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[100,25]}"},"cassette_replay":"mine","strict":true})).unwrap();
     let done = signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
     assert_eq!(done["result"]["total_minor"], 125, "{done}");
     // The owner's names are the owner's.

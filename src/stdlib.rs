@@ -713,7 +713,19 @@ mod tests {
             .unwrap(),
             json!([-1, 9007199254740992u64, 9007199254740993u64])
         );
-        assert!(run("sort", json!({"values":[1,1.0]})).is_err());
+        assert_eq!(
+            run("sort", json!({"values":[1, 0.5, 2]})).unwrap(),
+            json!([0.5, 1, 2])
+        );
+        assert_eq!(
+            run("min", json!({"values":[1, 0.5, 2]})).unwrap(),
+            json!(0.5)
+        );
+        assert_eq!(
+            run("max", json!({"values":[1, 0.5, 2]})).unwrap(),
+            json!(2)
+        );
+        assert!(run("sort", json!({"values":[1, "1"]})).is_err());
         assert_eq!(
             run("unique", json!({"values":[-0.0,0.0]}))
                 .unwrap()
@@ -755,7 +767,8 @@ mod tests {
             assert!(ritual::eval_condition(expression, &env).unwrap());
         }
         assert!(ritual::eval_condition("1 < '2'", &env).is_err());
-        assert!(ritual::eval_condition("1 < 2.0", &env).is_err());
+        assert!(ritual::eval_condition("1 < 2.0", &env).unwrap());
+        assert!(ritual::eval_condition("9007199254740993 > 9007199254740992.0", &env).unwrap());
         assert!(ritual::parse_expr(&"not ".repeat(300)).is_err());
     }
     #[test]

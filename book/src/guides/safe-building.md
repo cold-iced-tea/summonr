@@ -39,16 +39,16 @@ $ ls -l cassettes
 
 ```json
 {
-  "cassette_version": 1,
+  "cassette_version": 2,
   "entries": [
     { "kind": "model", "step": "judged", "model": "mock/keyword", "request_hash": "25fecc…",
       "payload": { "...": "..." }, "content": "{\"category\":\"abstain\"}",
-      "prompt_tokens": 76, "output_tokens": 6 }
+      "prompt_tokens": 76, "output_tokens": 6, "status": "ok" }
   ]
 }
 ```
 
-Every successful model call and every read or write tool call is an entry. Pure `data.*` operations are not recorded: they depend only on their arguments, so a replay computes them again. Each entry carries a hash of its request: model id, prompts, schema and settings for a model call; the operation and arguments for a tool call. Timeouts and token caps are left out of the hash, so changing a limit does not invalidate a cassette. Failed model calls are not recorded. If a save fails after the run has started, that step fails with "cassette could not be saved: …"; a run is never silently left with an incomplete cassette. Recording to the path of an existing cassette replaces it. An existing file that is not a cassette is never replaced: the invoke fails with exit 2, as it does for an unwritable path, before anything runs. A cassette may also be written by hand as YAML; Summonr loads `.yaml` and `.yml` files but always saves JSON.
+Every model attempt (both successes and failures, with `status` and `error`) and every read or write tool call is recorded in order. Pure `data.*` operations are not recorded: they depend only on their arguments, so a replay computes them again. Each entry carries a hash of its request: for `cassette_version: 2`, model calls hash the step site (including `each` item index such as `batch[2]/ask`, so parallel loops with identical prompts keep each item's own answer), model id, prompts, schema, settings, image digests and attunement; tool calls hash the operation and arguments. Timeouts and token caps are left out of the hash, so changing a limit does not invalidate a cassette. Older `cassette_version: 1` cassettes still replay using v1 hashes (without step/item identity), and mixing v1 and v2 entry formats in one file is refused. If a save fails after the run has started, that step fails with "cassette could not be saved: …"; a run is never silently left with an incomplete cassette. Recording to the path of an existing cassette replaces it. An existing file that is not a cassette is never replaced: the invoke fails with exit 2, as it does for an unwritable path, before anything runs. A cassette may also be written by hand as YAML; Summonr loads `.yaml` and `.yml` files but always saves JSON.
 
 ## 2. Replay
 
@@ -70,6 +70,8 @@ Replay makes no backend request of any kind: no model, no unload, no drift finge
 **Replay always simulates writes.** A write is authorized as usual and then not performed, and the cassette is never consulted for it. It is recorded as `simulated` with evidence "simulated by the runtime", and a held write files no petition. You do not need `simulating` for this; a cassette recorded with or without `simulating` replays the same way.
 
 `trial.run` has an `exec` effect. Simulation and replay refuse the step with `not simulated: exec effect`, even if a cassette contains a passing trial. Preview and ritual descriptions show the effect as `exec`.
+
+**Matching, failed attempts, and unused entries.** Entries are matched by request hash in FIFO order: a failed model attempt followed by a retry replays the failure first and then the retry, so attempt counts match the recorded run. At the end of a replay, any recorded model calls or read tool calls that were never consumed (for example, when a replay takes a shorter branch) are reported as a warning listing their step ids (or read operations) and counts; recorded writes (always simulated) and pure operations (computed live) are not counted as unused. Pass `strict` (`--strict`) with `replaying` (`--replay`) to turn unused recorded entries into a `drifted` outcome (exit 12).
 
 A request with no matching entry fails the step. It never falls back to a live call:
 

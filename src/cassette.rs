@@ -9,6 +9,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+pub const CASSETTE_VERSION_V1: u32 = 1;
+pub const CASSETTE_VERSION_CURRENT: u32 = 2;
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Cassette {
@@ -19,7 +22,7 @@ pub struct Cassette {
 impl Default for Cassette {
     fn default() -> Self {
         Cassette {
-            cassette_version: 1,
+            cassette_version: CASSETTE_VERSION_CURRENT,
             entries: Vec::new(),
         }
     }
@@ -32,10 +35,18 @@ pub enum Entry {
         step: String,
         model: String,
         request_hash: String,
+        #[serde(default)]
         payload: Value,
+        #[serde(default)]
         content: String,
+        #[serde(default)]
         prompt_tokens: u64,
+        #[serde(default)]
         output_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Tool {
         operation: String,
@@ -109,9 +120,21 @@ impl RecordedError {
     }
 }
 
-/// Identify the recorded input and its declared capabilities. Timeout and
-/// token cap are excluded so tighter execution budgets can still replay.
+/// Identify the recorded input and its declared capabilities (v1 format,
+/// without step/item identity). Timeout and token cap are excluded so tighter
+/// execution budgets can still replay.
 pub fn model_hash(model: &str, req: &ChatReq) -> String {
+    model_hash_inner(None, model, req)
+}
+
+/// Identify the recorded input, its declared capabilities, and its step/item
+/// site (v2 format). Including `step` (e.g. `batch[2]/ask`) ensures parallel
+/// `each` items with identical prompts never swap recorded answers.
+pub fn model_hash_v2(step: &str, model: &str, req: &ChatReq) -> String {
+    model_hash_inner(Some(step), model, req)
+}
+
+fn model_hash_inner(step: Option<&str>, model: &str, req: &ChatReq) -> String {
     let mut v = json!({
         "model": model,
         "system": req.system,
@@ -119,6 +142,9 @@ pub fn model_hash(model: &str, req: &ChatReq) -> String {
         "schema": req.schema,
         "settings": req.settings,
     });
+    if let Some(step) = step {
+        v["step"] = json!(step);
+    }
     if !req.images.is_empty() {
         v["images"] = json!(req.images.iter().map(|i| &i.sha256).collect::<Vec<_>>());
     }
@@ -147,11 +173,40 @@ pub fn load(path: &Path) -> Result<Cassette, LoadError> {
     } else {
         serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?
     };
-    if c.cassette_version != 1 {
+    if !matches!(c.cassette_version, CASSETTE_VERSION_V1 | CASSETTE_VERSION_CURRENT) {
         return Err(invalid(format!(
             "unsupported cassette_version {}",
             c.cassette_version
         )));
+    }
+    for entry in &c.entries {
+        if let Entry::Model { status, error, .. } = entry {
+            if c.cassette_version == CASSETTE_VERSION_V1
+                && (status.is_some() || error.is_some())
+            {
+                return Err(invalid(
+                    "cassette_version 1 cannot contain v2 model status/error fields".into(),
+                ));
+            }
+            match (status.as_deref(), error.as_ref()) {
+                (Some("error"), None) => {
+                    return Err(invalid(
+                        "model entry with status `error` requires an `error` message".into(),
+                    ));
+                }
+                (Some("ok"), Some(_)) => {
+                    return Err(invalid(
+                        "model entry with status `ok` cannot also carry an `error`".into(),
+                    ));
+                }
+                (Some(other), _) if other != "ok" && other != "error" => {
+                    return Err(invalid(format!(
+                        "unknown model entry status `{other}`"
+                    )));
+                }
+                _ => {}
+            }
+        }
     }
     Ok(c)
 }
@@ -290,6 +345,41 @@ mod tests {
         let back = load(&path).unwrap();
         assert_eq!(back.entries.len(), 1);
         assert_eq!(back.cassette_version, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v2_hash_includes_step_and_refuses_mixed_v1_v2() {
+        let st = BTreeMap::new();
+        let h0 = model_hash_v2("batch[0]/ask", "mock/x", &req("same", &st, None));
+        let h1 = model_hash_v2("batch[1]/ask", "mock/x", &req("same", &st, None));
+        let h_other = model_hash_v2("other", "mock/x", &req("same", &st, None));
+        assert_ne!(h0, h1);
+        assert_ne!(h0, h_other);
+
+        let dir = std::env::temp_dir().join(format!("cas-mix-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mixed.json");
+        std::fs::write(
+            &path,
+            json!({
+                "cassette_version": 1,
+                "entries": [{
+                    "kind": "model",
+                    "step": "ask",
+                    "model": "mock/x",
+                    "request_hash": h0,
+                    "status": "error",
+                    "error": "boom"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            load(&path),
+            Err(LoadError::Invalid(ref m)) if m.contains("cassette_version 1")
+        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

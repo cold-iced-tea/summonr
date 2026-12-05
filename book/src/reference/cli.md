@@ -220,7 +220,7 @@ With `--json`, every command prints one envelope:
 
 | Command | Top-level `outcome` |
 | --- | --- |
-| `run --wait`, `wait`, `record` | the same as `data.outcome`: `returned`, `abstained`, `exhausted`, `cancelled`, `invalid`, `failed`, `unverified` or `interrupted` |
+| `run --wait`, `wait`, `record` | the same as `data.outcome`: `returned`, `abstained`, `exhausted`, `cancelled`, `invalid`, `failed`, `unverified`, `interrupted`, or `drifted` (exit 12, from `replay --strict` with unused recorded entries) |
 | `run` without `--wait`, `record` of a running summon | `null` |
 | `cases` (drill) | `passed` if every case passed, else `failed` |
 | every other command, and every `ok: false` envelope | `null` |

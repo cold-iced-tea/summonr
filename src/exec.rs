@@ -224,11 +224,18 @@ impl Env for Scope {
                     .ok_or_else(|| format!("`{}` must name a step", shown()))?;
                 let found = self.frames.iter().rev().find_map(|f| f.steps.get(id));
                 match found {
-                    Some(v) => ritual::descend(
-                        serde_json::to_value(v).expect("step record serializes"),
-                        &path[2..],
-                        path,
-                    ),
+                    Some(v) => {
+                        if v.status == StepStatus::Skipped
+                            && path.get(2).map(String::as_str) == Some("output")
+                        {
+                            return Ok(Value::Null);
+                        }
+                        ritual::descend(
+                            serde_json::to_value(v).expect("step record serializes"),
+                            &path[2..],
+                            path,
+                        )
+                    }
                     None => Err(format!(
                         "`{}`: step `{id}` has not produced a value",
                         shown()
@@ -1535,9 +1542,14 @@ impl Run {
                 "essence_enforcement": enforcement, "attunement": attunement, "problems": problems}),
         );
         self.check_live()?;
+        let site = if self.fence_prefix.is_empty() {
+            sid.to_string()
+        } else {
+            format!("{}{sid}", self.fence_prefix)
+        };
         let resp = self
             .io
-            .chat(&base_url, &model, sid, req)
+            .chat(&base_url, &model, &site, req)
             .map_err(|e| {
                 self.emit(
                     "model.error",
@@ -3826,5 +3838,294 @@ return: {kept: "${steps.kept.output}"}
             json!({"backend":"mock","model":"keyword","system":"","user":"hello","format":null,"options":{}})
         );
         assert_eq!(ev["manifest"], json!([{"part":"task","chars":5}]));
+    }
+
+    #[test]
+    fn decimal_input_integer_value_compares_in_if() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: decimal-if
+inputs:
+  o:
+    type: object
+    schema:
+      type: object
+      required: [score]
+      additionalProperties: false
+      properties:
+        score: {type: number}
+reagents:
+  data: {select: [select]}
+steps:
+  - if: inputs.o.score > 0.5
+    then:
+      - id: hit
+        operation: data.select
+        arguments: {condition: true, then: "ran", else: "no"}
+return:
+  hit: "${steps.hit.output}"
+"#,
+        )
+        .unwrap();
+        ritual::validate(&def, &|_, _| None, &crate::reagent::tool, 3).unwrap();
+        let mut run = f.run(def, None);
+        run.inputs = json!({"o": {"score": 1}});
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        assert_eq!(fin.result["hit"], "ran");
+    }
+
+    #[test]
+    fn abstain_if_compares_integer_output_against_float() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: decimal-abstain
+model: mock/keyword
+steps:
+  - id: score
+    model:
+      prompt: "score it"
+      schema:
+        type: object
+        required: [score]
+        additionalProperties: false
+        properties:
+          score: {type: number}
+      abstain_if: output.score < 0.5
+return:
+  score: "${steps.score.output.score}"
+"#,
+        )
+        .unwrap();
+        ritual::validate(&def, &|_, _| None, &crate::reagent::tool, 3).unwrap();
+
+        let mut run = f.run(def.clone(), None);
+        let answers = BTreeMap::from([("score".to_string(), vec![json!({"score": 1})])]);
+        run.io = Arc::new(crate::io::Scripted::new(answers, Arc::new(crate::io::Live)));
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        assert_eq!(fin.result["score"], 1);
+
+        let mut low = f.run(def, None);
+        let low_answers = BTreeMap::from([("score".to_string(), vec![json!({"score": 0})])]);
+        low.io = Arc::new(crate::io::Scripted::new(
+            low_answers,
+            Arc::new(crate::io::Live),
+        ));
+        let fin_low = low.execute();
+        assert_eq!(fin_low.outcome, Outcome::Abstained, "{:?}", fin_low.error);
+    }
+
+    #[test]
+    fn skipped_step_output_path_stays_null_while_non_skipped_null_errors() {
+        let f = Fixture::new();
+        // Skipped step: descending into its output stays null so conditions work.
+        let skipped_def = ritual::parse_file(
+            r#"
+ritual: skipped-null-ok
+reagents:
+  data: {select: [select]}
+steps:
+  - if: false
+    then:
+      - id: skipped_s
+        operation: data.select
+        arguments: {condition: true, then: {folder: "A"}, else: {folder: "B"}}
+  - if: steps.skipped_s.output.folder == null
+    then:
+      - id: ok
+        operation: data.select
+        arguments: {condition: true, then: "yes", else: "no"}
+return:
+  ok: "${steps.ok.output}"
+"#,
+        )
+        .unwrap();
+        ritual::validate(&skipped_def, &|_, _| None, &crate::reagent::tool, 3).unwrap();
+        let fin = f.run(skipped_def, None).execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        assert_eq!(fin.result["ok"], "yes");
+
+        // Non-skipped step whose output is null: descending into it is an error.
+        let ran_null_def = ritual::parse_file(
+            r#"
+ritual: ran-null-err
+reagents:
+  data: {select: [get, select]}
+steps:
+  - id: ran_null
+    operation: data.get
+    arguments: {value: {}, path: /missing, default: null}
+  - if: steps.ran_null.output.folder == null
+    then:
+      - id: ok
+        operation: data.select
+        arguments: {condition: true, then: "yes", else: "no"}
+return:
+  ok: "${steps.ok.output}"
+"#,
+        )
+        .unwrap();
+        let fin_err = f.run(ran_null_def, None).execute();
+        assert_eq!(fin_err.outcome, Outcome::Failed, "{:?}", fin_err.error);
+        let msg = fin_err.error.unwrap_or_default();
+        assert!(msg.contains("steps.ran_null.output.folder"), "{msg}");
+        assert!(msg.contains("null"), "{msg}");
+    }
+
+    #[test]
+    fn mixed_template_with_runtime_null_is_refused() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: mixed-null-err
+model: mock/keyword
+reagents:
+  data: {select: [get]}
+steps:
+  - id: t
+    operation: data.get
+    arguments: {value: {}, path: /missing, default: null}
+  - id: ask
+    model:
+      prompt: "score ${steps.t.output}"
+return:
+  ans: "${steps.ask.output}"
+"#,
+        )
+        .unwrap();
+        let fin = f.run(def, None).execute();
+        assert_eq!(fin.outcome, Outcome::Failed, "{:?}", fin.error);
+        let msg = fin.error.unwrap_or_default();
+        assert!(msg.contains("${steps.t.output}"), "{msg}");
+        assert!(msg.contains("is null"), "{msg}");
+        assert!(msg.contains("data.get"), "{msg}");
+    }
+
+    #[test]
+    fn failed_then_retried_recording_replays_with_same_attempt_count() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: retry-rec
+model: mock/keyword
+essence: {requests: 4, time: 10s}
+steps:
+  - id: ask
+    retry: 2
+    model: {prompt: "hello"}
+return:
+  ans: "${steps.ask.output}"
+"#,
+        )
+        .unwrap();
+        let path = f.root.join("retry.json");
+        let answers = BTreeMap::from([(
+            "ask".to_string(),
+            vec![json!({"error": "temporary failure"}), json!("final answer")],
+        )]);
+        let scripted = Arc::new(crate::io::Scripted::new(answers, Arc::new(crate::io::Live)));
+        let rec = Arc::new(crate::io::Recording::new(scripted, path.clone()).unwrap());
+        let mut r1 = f.run(def.clone(), None);
+        r1.io = rec;
+        let fin1 = r1.execute();
+        assert_eq!(fin1.outcome, Outcome::Returned, "{:?}", fin1.error);
+        assert_eq!(fin1.result["ans"], "final answer");
+        assert_eq!(requests(&r1), 2);
+
+        let replay = Arc::new(crate::io::Replay::load(&path).unwrap());
+        let mut r2 = f.run(def, None);
+        r2.io = replay;
+        let fin2 = r2.execute();
+        assert_eq!(fin2.outcome, Outcome::Returned, "{:?}", fin2.error);
+        assert_eq!(fin2.result["ans"], "final answer");
+        assert_eq!(requests(&r2), 2);
+    }
+
+    #[test]
+    fn parallel_each_identical_prompts_replays_each_items_own_answer() {
+        struct PerSiteIo;
+        impl crate::io::Io for PerSiteIo {
+            fn offline(&self) -> bool {
+                true
+            }
+            fn chat(
+                &self,
+                _base_url: &str,
+                model: &str,
+                step: &str,
+                _req: crate::backend::ChatReq,
+            ) -> Result<crate::backend::ChatResp, String> {
+                Ok(crate::backend::ChatResp {
+                    content: format!("ans:{step}"),
+                    done_reason: None,
+                    prompt_tokens: 1,
+                    output_tokens: 1,
+                    load_ms: 0,
+                    prompt_ms: 0,
+                    eval_ms: 0,
+                    total_ms: 0,
+                    payload: json!({"model": model, "step": step}),
+                    constrained: false,
+                    schema_carried: "none",
+                    token_confidence: "exact",
+                    provider_cost_microusd: None,
+                })
+            }
+            fn call(
+                &self,
+                root: Option<&str>,
+                operation: &str,
+                args: &Value,
+                auth: &crate::reagent::Authority,
+            ) -> Result<Value, crate::reagent::Fail> {
+                crate::io::Live.call(root, operation, args, auth)
+            }
+        }
+
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: par-replay
+model: mock/keyword
+essence: {requests: 8, items: 16, time: 10s}
+steps:
+  - id: batch
+    each: "x in [0, 1, 2, 3]"
+    parallel: 4
+    steps:
+      - id: ask
+        model: {prompt: "identical prompt"}
+return:
+  batch: "${steps.batch.output}"
+"#,
+        )
+        .unwrap();
+        let path = f.root.join("par.json");
+        let rec = Arc::new(crate::io::Recording::new(Arc::new(PerSiteIo), path.clone()).unwrap());
+        let mut r1 = f.run(def.clone(), None);
+        r1.io = rec;
+        let fin1 = r1.execute();
+        assert_eq!(fin1.outcome, Outcome::Returned, "{:?}", fin1.error);
+
+        // Replay multiple times to verify parallel scheduling never swaps items.
+        for _ in 0..3 {
+            let replay = Arc::new(crate::io::Replay::load(&path).unwrap());
+            let mut r2 = f.run(def.clone(), None);
+            r2.io = replay;
+            let fin2 = r2.execute();
+            assert_eq!(fin2.outcome, Outcome::Returned, "{:?}", fin2.error);
+            let items = fin2.result["batch"].as_array().unwrap();
+            assert_eq!(items.len(), 4);
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(
+                    item["outputs"]["ask"],
+                    format!("ans:batch[{i}]/ask"),
+                    "item {i} got wrong replayed answer: {items:?}"
+                );
+            }
+        }
     }
 }

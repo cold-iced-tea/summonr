@@ -123,7 +123,9 @@ impl Core {
             def,
             effects,
             return_types,
+            mut warnings,
         } = self.prepare_inline(def, &|name, version| resolve(name, version).ok().flatten())?;
+        warnings.extend(ritual::lint(&def));
         let children = check_pins(&def, &|name, version| resolve(name, Some(version)))?;
         let canonical = ritual::canonical_json(&def);
         let review = json!({
@@ -138,7 +140,7 @@ impl Core {
             "settings": def.settings,
             "return_types": return_types,
             "output_schema": def.output_schema,
-            "warnings": ritual::lint(&def),
+            "warnings": warnings,
             "max_depth": self.cfg.max_depth(),
         })
         .to_string();
@@ -311,7 +313,7 @@ impl Core {
             let children = check_pins(&def, &|name, version| {
                 Store::ritual_in(&tx, name, Some(version))
             })?;
-            let (effects, return_types) = ritual::validate_with_return_types_cfg(
+            let (effects, return_types, _warnings) = ritual::validate_with_return_types_cfg(
                 &def,
                 &|name, version| Store::ritual_in(&tx, name, version).ok().flatten(),
                 &self.cfg,

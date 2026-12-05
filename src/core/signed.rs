@@ -24,6 +24,7 @@ const SIGNED_RUN_FIELDS: &[&str] = &[
     "simulate",
     "cassette_record",
     "cassette_replay",
+    "strict",
     "petition_missing",
 ];
 

@@ -40,10 +40,12 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     )
     .map_err(RpcErr::invalid)?;
     let cfg = load_config(paths)?;
-    let effects = ritual::validate_with_cfg(&def, &resolve, &cfg, cfg.max_depth())
-        .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)).with(json!({"diagnostics": errors.into_iter().map(|message|json!({"code":"invalid_definition","file":file,"message":message})).collect::<Vec<_>>()})))?;
+    let (effects, mut warnings) =
+        ritual::validate_with_warnings_cfg(&def, &resolve, &cfg, cfg.max_depth())
+            .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)).with(json!({"diagnostics": errors.into_iter().map(|message|json!({"code":"invalid_definition","file":file,"message":message})).collect::<Vec<_>>()})))?;
+    warnings.extend(ritual::lint(&def));
     Ok(
-        json!({"valid":true,"language_version":def.language_version,"hash":ritual::content_hash(&def),"effects":effects,"warnings":ritual::lint(&def),"definition":def}),
+        json!({"valid":true,"language_version":def.language_version,"hash":ritual::content_hash(&def),"effects":effects,"warnings":warnings,"definition":def}),
     )
 }
 

@@ -103,10 +103,10 @@ pub fn tools() -> Value {
         tool(
             "replay_ritual",
             "Replay a saved ritual offline from a previously recorded named cassette (all writes simulated).",
-            invoke_schema(&[(
-                "cassette",
-                json!({"type": "string", "minLength": 1, "maxLength": 128, "description": "Alphanumeric/dash/underscore cassette name"}),
-            )]),
+            invoke_schema(&[
+                ("cassette", json!({"type": "string", "minLength": 1, "maxLength": 128, "description": "Alphanumeric/dash/underscore cassette name"})),
+                ("strict", json!({"type": "boolean", "description": "Return drifted when recorded entries go unused"})),
+            ]),
             &["name", "cassette"],
         ),
         tool(
@@ -579,6 +579,9 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 }
                 "replay_ritual" => {
                     req["cassette_replay"] = json!(text("cassette"));
+                    if args["strict"].as_bool() == Some(true) {
+                        req["strict"] = json!(true);
+                    }
                 }
                 _ => {}
             }

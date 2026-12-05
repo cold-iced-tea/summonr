@@ -12,6 +12,7 @@
 | `failed` | Anything else, including a refused tool call or a failed condition | 11 |
 | `unverified` | A completed operation could not be verified | 11 |
 | `interrupted` | The core stopped while it was running | 11 |
+| `drifted` | A `replay --strict` run finished with unused recorded entries | 12 |
 
 When a summon does not return, its result is `{"partial": ...}`: the per-item record and counts of every batch that ran, including interrupted items and their recorded prior effects, and the `status` and `output` of every top-level child ritual and model step that completed, so a later step running out of essence does not discard costly finished work. Each `each` that kept going past failed items (`on_failure: continue`) also adds a warning to the run's record, with the count and the first error, including loops inside child rituals. Unknown external outcomes still require reconciliation.
 
@@ -50,7 +51,7 @@ Batch counts gain a `simulated` entry. A simulated write is never verified; the 
 | 8 | The core is unavailable or the probed engine is unreachable |
 | 10 | Exhausted |
 | 11 | Failed, invalid, cancelled, interrupted, unverified, or durable storage failure |
-| 12 | Assay drift or a provider capability mismatch |
+| 12 | `drifted` run outcome (`replay --strict` with unused recorded entries), assay drift (`assay` / `eval`), or a provider capability mismatch (`attune`) |
 | 13 | Inconclusive assay or provider capability probe |
 | 14 | Drill: one or more cases failed |
 | 15 | Verify: an epitaph, mark, export or reveal did not verify |
