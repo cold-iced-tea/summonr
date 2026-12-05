@@ -38,20 +38,10 @@ fn lower_u(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// The stricter of two sets of limits, field by field.
-pub(in crate::core) fn stricter(a: &crate::ritual::Mana, b: &crate::ritual::Mana) -> crate::ritual::Mana {
-    let ms = |t: &Option<String>| t.as_deref().and_then(|t| crate::util::parse_duration(t).ok());
-    let time = match (ms(&a.time), ms(&b.time)) {
-        (Some(x), Some(y)) => if x <= y { a.time.clone() } else { b.time.clone() },
-        (Some(_), None) => a.time.clone(),
-        _ => b.time.clone(),
-    };
-    let micro = |c: &Option<String>| c.as_deref().and_then(|c| crate::util::parse_cost_microusd(c).ok());
-    let cost = match (micro(&a.cost), micro(&b.cost)) {
-        (Some(x), Some(y)) => if x <= y { a.cost.clone() } else { b.cost.clone() },
-        (Some(_), None) => a.cost.clone(),
-        _ => b.cost.clone(),
-    };
-    crate::ritual::Mana {
+fn stricter(a: &ritual::Mana, b: &ritual::Mana) -> Result<ritual::Mana, String> {
+    let time = lower_u(a.time_ms()?, b.time_ms()?).map(|ms| format!("{ms}ms"));
+    let cost = lower_u(a.cost_microusd()?, b.cost_microusd()?).map(crate::util::fmt_cost_microusd);
+    Ok(ritual::Mana {
         tool_calls: lower_u(a.tool_calls, b.tool_calls),
         items: lower_u(a.items, b.items),
         requests: lower_u(a.requests, b.requests),
@@ -59,7 +49,42 @@ pub(in crate::core) fn stricter(a: &crate::ritual::Mana, b: &crate::ritual::Mana
         time,
         cost,
         cleanup_time: a.cleanup_time.clone(),
+    })
+}
+
+fn local_limits(raw: Option<String>) -> Result<ritual::Mana, String> {
+    let limits: ritual::Mana = raw.as_deref().map(serde_json::from_str).transpose()
+        .map_err(|e| e.to_string())?.unwrap_or_default();
+    limits.time_ms()?;
+    limits.cost_microusd()?;
+    Ok(limits)
+}
+
+fn limited_totals(total: &pact::Totals) -> bool {
+    total.requests.is_some() || total.tokens.is_some() || total.tool_calls.is_some()
+}
+
+fn remaining_mana(total: &pact::Totals, (_, requests, tokens, tool_calls): (u64, u64, u64, u64)) -> ritual::Mana {
+    ritual::Mana {
+        requests: total.requests.map(|limit| limit.saturating_sub(requests)),
+        tokens: total.tokens.map(|limit| limit.saturating_sub(tokens)),
+        tool_calls: total.tool_calls.map(|limit| limit.saturating_sub(tool_calls)),
+        ..ritual::Mana::default()
     }
+}
+
+#[derive(Default, Deserialize)]
+struct PactUsage {
+    requests: Option<u64>,
+    tokens: Option<u64>,
+    tool_calls: Option<u64>,
+}
+
+fn read_usage(raw: Option<String>) -> Result<PactUsage, RpcErr> {
+    // Older delivered refusals stored JSON null for usage.
+    raw.as_deref().map(serde_json::from_str::<Option<PactUsage>>).transpose()
+        .map(|usage| usage.flatten().unwrap_or_default())
+        .map_err(|e| RpcErr::new("storage_failed", 11, format!("invalid stored pact usage: {e}")))
 }
 
 /// Usage counted so far under a pact, from recorded calls.
@@ -69,10 +94,10 @@ pub(super) fn used(conn: &rusqlite::Connection, pact: &str) -> Result<(u64, u64,
     let (mut calls, mut requests, mut tokens, mut tool_calls) = (0u64, 0u64, 0u64, 0u64);
     for u in rows {
         calls = calls.saturating_add(1);
-        let u: Value = u.and_then(|u| serde_json::from_str(&u).ok()).unwrap_or_default();
-        requests = requests.saturating_add(u["requests"].as_u64().unwrap_or(0));
-        tokens = tokens.saturating_add(u["tokens"].as_u64().unwrap_or(0));
-        tool_calls = tool_calls.saturating_add(u["tool_calls"].as_u64().unwrap_or(0));
+        let u = read_usage(u)?;
+        requests = requests.saturating_add(u.requests.unwrap_or(0));
+        tokens = tokens.saturating_add(u.tokens.unwrap_or(0));
+        tool_calls = tool_calls.saturating_add(u.tool_calls.unwrap_or(0));
     }
     Ok((calls, requests, tokens, tool_calls))
 }
@@ -204,13 +229,13 @@ impl Core {
         let tx = db.transaction().map_err(sql)?;
         let t = terms_of(&tx, &row.id)?;
         let per = &t.ceilings.per_call;
-        let ms = |t: &Option<String>| t.as_deref().and_then(|t| crate::util::parse_duration(t).ok());
         let looser = |mine: Option<u64>, theirs: Option<u64>| matches!((mine, theirs), (Some(m), Some(p)) if m > p);
         if looser(limits.tool_calls, per.tool_calls)
             || looser(limits.items, per.items)
             || looser(limits.requests, per.requests)
             || looser(limits.tokens, per.tokens)
-            || looser(ms(&limits.time), ms(&per.time))
+            || looser(limits.time_ms().map_err(RpcErr::invalid)?, per.time_ms().map_err(RpcErr::invalid)?)
+            || looser(limits.cost_microusd().map_err(RpcErr::invalid)?, per.cost_microusd().map_err(RpcErr::invalid)?)
         {
             return Err(RpcErr::invalid("local limits may only tighten the pact's per-call ceilings; loosening needs a revised pact"));
         }
@@ -222,12 +247,14 @@ impl Core {
 
     /// Sign a delivery for `call` and record the call's new state.
     pub(in crate::core) fn deliver(self: &Arc<Self>, pact: &str, call: i64, data: Value) -> Result<(), RpcErr> {
+        let usage = data.get("usage").map(Value::to_string);
         let closed = data["outcome"] != "returned" && data["held"].as_array().is_none_or(|h| h.is_empty());
         let s = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
             let s = append_own(&tx, &self.key, pact, Kind::Deliver, Some(call), data)?;
-            tx.execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, call, if closed { "closed" } else { "delivered" }]).map_err(sql)?;
+            tx.execute("UPDATE pact_calls SET state=?3, usage=COALESCE(?4,usage) WHERE pact=?1 AND call=?2",
+                params![pact, call, if closed { "closed" } else { "delivered" }, usage]).map_err(sql)?;
             tx.commit().map_err(sql)?;
             s
         };
@@ -239,38 +266,63 @@ impl Core {
     pub(super) fn start_call(self: &Arc<Self>, pact: &str, e: &Entry) -> Result<(), RpcErr> {
         let call = e.call.ok_or_else(|| RpcErr::invalid("a call entry needs a call number"))?;
         let row = self.pact_row(pact)?;
-        let t = terms_of(&self.db.lock().unwrap(), pact)?;
-        let deadline = now_ms().saturating_add(crate::util::parse_duration(&t.ceilings.deadline).unwrap_or(0).min(i64::MAX as u64) as i64);
-        let refused = {
-            let db = self.db.lock().unwrap();
-            let so_far = used(&db, pact)?;
-            db.execute(
-                "INSERT OR IGNORE INTO pact_calls (pact, call, state, asked_by, deadline) VALUES (?1, ?2, 'running', ?3, ?4)",
-                params![pact, call, e.data["asked_by"].as_str(), deadline],
-            )
-            .map_err(sql)?;
-            let inputs = e.data["inputs"].as_object().cloned().unwrap_or_default();
-            if row.state != "agreed" {
-                Some(format!("the pact is {}, not agreed", row.state))
+        let (t, limits) = {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(sql)?;
+            let t = terms_of(&tx, pact)?;
+            let (state, raw_limits) = tx.query_row(
+                "SELECT state, local_limits FROM pacts WHERE id=?1",
+                [pact], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            ).map_err(sql)?;
+            let so_far = used(&tx, pact)?;
+            let in_flight = limited_totals(&t.ceilings.total) && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pact_calls WHERE pact=?1 AND state='running')",
+                [pact], |r| r.get::<_, bool>(0),
+            ).map_err(sql)?;
+            let deadline = now_ms().saturating_add(
+                crate::util::parse_duration(&t.ceilings.deadline).map_err(RpcErr::invalid)?
+                    .min(i64::MAX as u64) as i64,
+            );
+            let limits = if state != "agreed" {
+                Err(format!("the pact is {state}, not agreed"))
             } else if expired(&t) {
-                Some(format!("the pact expired on {}", t.expires))
+                Err(format!("the pact expired on {}", t.expires))
+            } else if in_flight {
+                Err("another in-flight call is using the pact's shared resource budget".into())
             } else if let Some(why) = over_totals(&t, so_far) {
-                Some(why)
+                Err(why)
+            } else if let Some(k) = e.data["inputs"].as_object().into_iter()
+                .flat_map(|inputs| inputs.keys()).find(|k| !t.inputs.contains(k))
+            {
+                Err(format!("input `{k}` is not one this pact lets a call give"))
             } else {
-                inputs.keys().find(|k| !t.inputs.contains(k)).map(|k| format!("input `{k}` is not one this pact lets a call give"))
+                local_limits(raw_limits).map_err(|e| format!("invalid local limits: {e}")).and_then(|local| {
+                    let per_call = stricter(&t.ceilings.per_call, &local)?;
+                    stricter(&per_call, &remaining_mana(&t.ceilings.total, so_far))
+                })
+            };
+            // Keep the budget reserved until the signed delivery commits. If
+            // the run is interrupted, the reserved shares cover unknown usage.
+            let reservation = limits.as_ref().ok().filter(|_| limited_totals(&t.ceilings.total))
+                .map(|limits| json!({
+                    "requests": limits.requests.filter(|_| t.ceilings.total.requests.is_some()),
+                    "tokens": limits.tokens.filter(|_| t.ceilings.total.tokens.is_some()),
+                    "tool_calls": limits.tool_calls.filter(|_| t.ceilings.total.tool_calls.is_some()),
+                }).to_string());
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO pact_calls (pact, call, state, asked_by, deadline, usage) VALUES (?1, ?2, 'running', ?3, ?4, ?5)",
+                params![pact, call, e.data["asked_by"].as_str(), deadline, reservation],
+            ).map_err(sql)?;
+            tx.commit().map_err(sql)?;
+            if inserted == 0 {
+                return Ok(());
             }
+            (t, limits)
         };
-        if let Some(why) = refused {
-            return self.deliver(pact, call, json!({"outcome": "refused", "error": why}));
-        }
-        let local: crate::ritual::Mana = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row("SELECT local_limits FROM pacts WHERE id=?1", params![pact], |r| r.get::<_, Option<String>>(0))
-            .map_err(sql)?
-            .and_then(|l| serde_json::from_str(&l).ok())
-            .unwrap_or_default();
+        let limits = match limits {
+            Ok(limits) => limits,
+            Err(why) => return self.deliver(pact, call, json!({"outcome":"refused","error":why})),
+        };
         let version: Option<u32> = self
             .db
             .lock()
@@ -279,13 +331,13 @@ impl Core {
             .optional()
             .map_err(sql)?;
         let Some(version) = version else {
-            return self.deliver(pact, call, json!({"outcome": "refused", "error": "the pinned ritual version is no longer saved here"}));
+            return self.deliver(pact, call, json!({"outcome": "refused", "error": "the pinned ritual version is no longer saved here", "usage": {}}));
         };
         let mut args = t.fixed.clone();
         args.extend(e.data["inputs"].as_object().cloned().unwrap_or_default());
         let spec = json!({
             "target": t.ritual.name, "version": version, "args": args, "caller": format!("pact:{}", row.name),
-            "expected_hash": t.ritual.hash, "limits": stricter(&t.ceilings.per_call, &local), "cwd": "/",
+            "expected_hash": t.ritual.hash, "limits": limits, "cwd": "/",
             // Ties the run to this call before it starts, so a hold inside it
             // can find its pact; also makes a repeated call entry start nothing new.
             "idempotency_key": format!("pact:{pact}:{call}"),
@@ -299,7 +351,7 @@ impl Core {
                     .map_err(sql)?;
                 Ok(())
             }
-            Err(err) => self.deliver(pact, call, json!({"outcome": "refused", "error": err.message})),
+            Err(err) => self.deliver(pact, call, json!({"outcome":"refused","error":err.message,"usage":{}})),
         }
     }
 }
@@ -498,6 +550,32 @@ impl Core {
         }
     }
 
+    /// Find admissions interrupted between reserving the budget and recording a
+    /// delivery. The invocation key is durable before the run thread starts.
+    pub(crate) fn recover_pact_admissions(self: &Arc<Self>) -> Result<(), RpcErr> {
+        let pending = {
+            let db = self.db.lock().unwrap();
+            let mut q = db.prepare(
+                "SELECT c.pact, c.call, COALESCE(c.run,i.summon) FROM pact_calls c
+                 JOIN pacts p ON p.id=c.pact
+                 LEFT JOIN invocations i ON i.caller='pact:' || p.name AND i.key='pact:' || c.pact || ':' || c.call
+                 WHERE p.side='callee' AND c.state='running'"
+            ).map_err(sql)?;
+            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))).map_err(sql)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+        };
+        for (pact, call, run) in pending {
+            if let Some(run) = run {
+                self.deliver_run(&pact, call, &run)?;
+            } else {
+                self.deliver(&pact, call, json!({
+                    "outcome":"refused", "error":"the core stopped before starting the pact call", "usage":{}
+                }))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Callee: a run started for a call has ended; deliver it.
     pub(crate) fn on_run_end(self: &Arc<Self>, run: &str) {
         let call: Option<(String, i64)> =
@@ -529,12 +607,12 @@ impl Core {
         if delivered > 0 {
             return Ok(());
         }
-        let (outcome, result, error, requests, tokens, tool_calls): (Option<String>, Option<String>, Option<String>, i64, i64, i64) = self
+        let (outcome, result, error, requests, tokens, tool_calls): (Option<String>, Option<String>, Option<String>, u64, u64, Option<u64>) = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT outcome, result, error, requests, tokens, (SELECT COUNT(*) FROM events WHERE summon=?1 AND kind LIKE 'tool.%') FROM summons WHERE id=?1",
+                "SELECT outcome, result, error, requests, tokens, tool_calls FROM summons WHERE id=?1",
                 params![run],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
@@ -557,13 +635,25 @@ impl Core {
                 .map_err(sql)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
         };
+        let reserved = if tool_calls.is_none() {
+            let raw = self.db.lock().unwrap().query_row(
+                "SELECT usage FROM pact_calls WHERE pact=?1 AND call=?2", params![pact, call],
+                |row| row.get::<_, Option<String>>(0),
+            ).map_err(sql)?;
+            read_usage(raw)?
+        } else {
+            PactUsage::default()
+        };
+        let usage = json!({
+            "requests": requests.max(reserved.requests.unwrap_or(0)),
+            "tokens": tokens.max(reserved.tokens.unwrap_or(0)),
+            "tool_calls": tool_calls.or(reserved.tool_calls).unwrap_or(0),
+        });
         let outcome = match outcome.as_deref() {
             Some("returned" | "abstained") => "returned",
             Some("exhausted") => "exhausted",
             _ => "failed",
         };
-        let usage = json!({"requests": requests, "tokens": tokens, "tool_calls": tool_calls});
-        self.db.lock().unwrap().execute("UPDATE pact_calls SET usage=?3 WHERE pact=?1 AND call=?2", params![pact, call, usage.to_string()]).map_err(sql)?;
         let parse = |t: Option<String>| t.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
         self.deliver(pact, call, json!({
             "outcome": outcome, "result": parse(result), "error": parse(error), "run": run, "usage": usage, "held": held,

@@ -502,7 +502,8 @@ fn upgrade_keeps_grants_for_current_hash() {
     {
         let db = home.core.db.lock().unwrap();
         db.execute_batch(
-            "DROP TABLE grants;
+            "PRAGMA user_version=0;
+             DROP TABLE grants;
              CREATE TABLE grants (ritual TEXT NOT NULL, grant_json TEXT NOT NULL,
                created INTEGER NOT NULL, PRIMARY KEY (ritual, grant_json));"
         ).unwrap();

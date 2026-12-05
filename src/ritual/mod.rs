@@ -463,6 +463,18 @@ pub struct Mana {
     pub cleanup_time: Option<String>,
 }
 
+impl Mana {
+    pub(crate) fn time_ms(&self) -> Result<Option<u64>, String> {
+        self.time.as_deref().map(crate::util::parse_duration).transpose()
+            .map_err(|e| format!("mana.time: {e}"))
+    }
+
+    pub(crate) fn cost_microusd(&self) -> Result<Option<u64>, String> {
+        self.cost.as_deref().map(crate::util::parse_cost_microusd).transpose()
+            .map_err(|e| format!("mana.cost: {e}"))
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct DriftPolicy {

@@ -329,23 +329,20 @@ impl Core {
     }
 
     /// Each stored timestamp, checked with `openssl` when a CA file is given.
-    pub(super) fn timestamp_status(&self, ca: Option<&str>) -> Vec<Value> {
+    pub(super) fn timestamp_status(&self, db: &rusqlite::Connection, ca: Option<&str>) -> Result<Vec<Value>, RpcErr> {
         /// seq, hash timestamped, authority URL, response, this chain's hash at that seq.
         type Stamp = (i64, String, String, Vec<u8>, Option<String>);
         let rows: Vec<Stamp> = {
-            let db = self.db.lock().unwrap();
-            let Ok(mut q) = db.prepare(
+            let mut q = db.prepare(
                 "SELECT t.seq, t.hash, t.url, t.response, e.hash FROM timestamps t LEFT JOIN epitaphs e ON e.seq = t.seq ORDER BY t.seq",
-            ) else {
-                return vec![];
-            };
-            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?)))
-                .map(|rows| rows.filter_map(Result::ok).collect())
-                .unwrap_or_default()
+            ).map_err(sql)?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?)))
+                .map_err(sql)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
         };
         let prog = crate::tsa::program(self.cfg.openssl.as_deref());
         let have = !rows.is_empty() && ca.is_some() && crate::tsa::available(&prog);
-        rows.into_iter()
+        Ok(rows.into_iter()
             .map(|(seq, hash, url, response, ours)| {
                 let matches = ours.as_deref() == Some(hash.as_str());
                 let verdict = match (ca, have) {
@@ -358,22 +355,19 @@ impl Core {
                 };
                 json!({"seq": seq, "url": url, "verdict": verdict, "matches": matches})
             })
-            .collect()
+            .collect())
     }
 
     /// The latest countersignature from each witness, checked against its pinned key.
-    pub(super) fn witness_status(&self) -> Vec<Value> {
-        let db = self.db.lock().unwrap();
-        let Ok(mut q) = db.prepare(
+    pub(super) fn witness_status(&self, db: &rusqlite::Connection) -> Result<Vec<Value>, RpcErr> {
+        let mut q = db.prepare(
             "SELECT w.peer, w.seq, w.hash, w.time, w.sig, p.key, e.hash FROM witnessings w LEFT JOIN peers p ON p.name = w.peer
              LEFT JOIN epitaphs e ON e.seq = w.seq
              WHERE w.seq = (SELECT MAX(seq) FROM witnessings x WHERE x.peer = w.peer) ORDER BY w.peer",
-        ) else {
-            return vec![];
-        };
+        ).map_err(sql)?;
         let me = self.key.public().id();
         let now = now_ms();
-        q.query_map([], |r| {
+        let rows = q.query_map([], |r| {
             let (peer, seq, hash, time, sig, key, ours): (String, i64, String, i64, String, Option<String>, Option<String>) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
             // A countersignature for a head this chain no longer has is evidence of a rewrite.
@@ -382,9 +376,8 @@ impl Core {
                 .and_then(|k| PublicKey::parse(&k).ok())
                 .is_some_and(|k| epitaph::check_countersign(&k, &me, seq, &hash, time, &sig));
             Ok(json!({"peer": peer, "seq": seq, "time": time, "age_ms": now - time, "valid": valid, "matches": matches}))
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        }).map_err(sql)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
     }
 
     fn peer_link(&self, peer: &str) -> Result<(String, PublicKey, SignedLink), RpcErr> {

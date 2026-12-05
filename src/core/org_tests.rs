@@ -1091,6 +1091,7 @@ fn narrowed_parent_stops_running_familiar() {
         None,
     );
     let mut run = Run {
+        pact_call: false,
         job_claim: None,
         core: h.core.clone(),
         id: sid.clone(),

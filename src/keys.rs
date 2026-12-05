@@ -337,9 +337,8 @@ pub fn save_new_with_passphrase(
     k: &Keypair,
     passphrase: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let pem = k
         .signing
         .to_pkcs8_pem(LineEnding::LF)
@@ -348,14 +347,21 @@ pub fn save_new_with_passphrase(
         Some(p) => encrypt_pem(pem.as_bytes(), p),
         None => pem.to_string(),
     };
+    let staged = dir.join(crate::util::new_id(".summonr-key"));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("cannot create key file {}: {e}", path.display()))?;
-    f.write_all(body.as_bytes())
-        .and_then(|_| f.sync_all())
+        .open(&staged)
+        .map_err(|e| format!("cannot stage key file {}: {e}", path.display()))?;
+    let written = f.write_all(body.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    // A same-directory hard link publishes the complete file atomically and
+    // fails if a concurrent creator already published the destination.
+    let published = written.and_then(|_| std::fs::hard_link(&staged, path));
+    let removed = std::fs::remove_file(&staged);
+    published.and(removed)
+        .and_then(|_| std::fs::File::open(dir)?.sync_all())
         .map_err(|e| format!("cannot write key file {}: {e}", path.display()))
 }
 
@@ -449,6 +455,31 @@ mod tests {
         assert!(PublicKey::parse("ssh-ed25519:AAAA").is_err());
         assert!(PublicKey::parse("ed25519:AAAA").is_err());
         assert!(PublicKey::parse("ed25519:!!!").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_short_key_write_never_publishes_a_partial_file() {
+        const KEY_PATH: &str = "SUMMONR_TEST_SHORT_KEY_PATH";
+        if let Some(path) = std::env::var_os(KEY_PATH) {
+            // Limit only the subprocess. Ignore the signal so write returns an error.
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &libc::rlimit {
+                    rlim_cur: 8, rlim_max: 8,
+                }), 0);
+            }
+            assert!(save_new_with_passphrase(Path::new(&path), &generate(), None).is_err());
+            return;
+        }
+        let temp = crate::store::test_support::TempDir::new("summonr-short-key");
+        let path = temp.join("identity.key");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "keys::tests::a_short_key_write_never_publishes_a_partial_file"])
+            .env(KEY_PATH, &path).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!path.exists(), "a failed write published an incomplete key");
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
     }
 
     #[test]

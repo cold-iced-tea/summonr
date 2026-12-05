@@ -48,7 +48,7 @@ Stronger observed behavior is reported as `exceeds` in the orders
 `mismatch`. These small trials provide evidence about the tested engine and
 model. The owner's declaration governs future runs.
 
-The probe uses at most 10 inference requests. Its token mana is 4,000 plus
+Each core admits one attunement probe at a time. A second probe gets exit 5 while the current probe runs. A probe uses at most 10 inference requests. Its token mana is 4,000 plus
 the configured output cap, when present. The report contains the engine
 fingerprint, request count, reported token usage, and cost in microdollars when
 known. Failed attempts count against request mana. Use `summonr elegy SUMMON`

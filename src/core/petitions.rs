@@ -21,19 +21,14 @@ impl Core {
         digest: Option<&str>,
         unbound: bool,
         pact: Option<(&super::pacts::PactTag, bool, bool)>,
-    ) -> String {
+    ) -> Result<String, RpcErr> {
         let id = new_id("p");
         let (tag, needs_callee, needs_caller) = match pact {
             Some((t, callee, caller)) => (Some(t), callee, caller),
             None => (None, true, false),
         };
         let now = now_ms();
-        let default_expires = self
-            .cfg
-            .petition_ttl
-            .as_deref()
-            .and_then(|t| crate::util::parse_duration(t).ok())
-            .map(|ms| now + ms as i64);
+        let default_expires = self.cfg.petition_expires(now).map_err(RpcErr::invalid)?;
         let expires = tag.map(|t| t.expires).or(default_expires);
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
@@ -43,7 +38,8 @@ impl Core {
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
                 tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound],
         ));
-        id
+        self.storage_health()?;
+        Ok(id)
     }
 
     pub(super) fn petitions(&self, p: &requests::Petitions) -> Result<Vec<Petition>, RpcErr> {
@@ -379,7 +375,7 @@ impl Core {
         self.grants_for(&petition.ritual, &hash)
     }
 
-    fn propose_missing_grants(&self, ritual: &str, hash: &str, missing: &[Grant]) -> Vec<String> {
+    fn propose_missing_grants(&self, ritual: &str, hash: &str, missing: &[Grant]) -> Result<Vec<String>, RpcErr> {
         let mut pids = Vec::new();
         for g in missing {
             let args = json!({
@@ -417,14 +413,14 @@ impl Core {
                     None,
                     false,
                     None,
-                ),
+                )?,
             };
             pids.push(pid);
         }
-        pids
+        Ok(pids)
     }
 
-    pub(crate) fn propose_missing_authority(&self, r: &Resolved) -> Vec<String> {
+    pub(crate) fn propose_missing_authority(&self, r: &Resolved) -> Result<Vec<String>, RpcErr> {
         self.propose_missing_grants(&r.def.ritual, &r.hash, &r.missing)
     }
 
@@ -444,7 +440,7 @@ impl Core {
         if missing.is_empty() {
             return Ok(json!({"ritual": def.ritual, "petitions": [], "missing": []}));
         }
-        let pids = self.propose_missing_grants(&def.ritual, &hash, &missing);
+        let pids = self.propose_missing_grants(&def.ritual, &hash, &missing)?;
         let desc: Vec<String> = missing.iter().map(Grant::describe).collect();
         Ok(json!({
             "ritual": def.ritual,

@@ -792,6 +792,14 @@ fn normalize_url(raw: &str) -> String {
 }
 
 impl Config {
+    pub(crate) fn petition_expires(&self, now: i64) -> Result<Option<i64>, String> {
+        self.petition_ttl.as_deref().map(|raw| {
+            let ttl = parse_duration(raw).map_err(|e| format!("petition_ttl: {e}"))?;
+            i64::try_from(ttl).ok().and_then(|ttl| now.checked_add(ttl))
+                .ok_or_else(|| "petition_ttl exceeds the supported timestamp range".to_owned())
+        }).transpose()
+    }
+
     pub fn load(paths: &Paths) -> Result<Config, String> {
         let p = paths.config.join("config.yaml");
         let cfg: Config = match std::fs::read_to_string(&p) {
@@ -800,6 +808,7 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
         };
+        cfg.petition_expires(now_ms()).map_err(|e| format!("{}: {e}", p.display()))?;
         if let Some(auth) = &cfg.mcp_auth {
             if auth.issuer.trim().is_empty() || auth.audience.trim().is_empty() {
                 return Err(format!("{}: mcp_auth requires non-empty issuer and audience", p.display()));
