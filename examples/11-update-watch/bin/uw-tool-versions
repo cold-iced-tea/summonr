@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import tool_versions, run
+
+raise SystemExit(run(tool_versions))

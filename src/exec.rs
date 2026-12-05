@@ -73,7 +73,7 @@ impl Meter {
         }
     }
 
-    fn check(&self) -> Result<(), Fail> {
+    pub(crate) fn check(&self) -> Result<(), Fail> {
         if let Some(limit) = self
             .max_requests
             .filter(|&m| self.requests.load(Ordering::SeqCst) >= m)
@@ -111,7 +111,7 @@ impl Meter {
 
     /// Unlike request admission, equality is valid for a completed response.
     /// Reject an overrun even on the final request, before its output is used.
-    fn check_usage(&self) -> Result<(), Fail> {
+    pub(crate) fn check_usage(&self) -> Result<(), Fail> {
         if let Some(limit) = self
             .max_tokens
             .filter(|&m| self.tokens.load(Ordering::SeqCst) > m)
@@ -131,6 +131,69 @@ impl Meter {
         }
         self.check_time()
     }
+
+    pub(crate) fn record_inference(&self, tokens: u64, cost: Option<u64>) {
+        self.tokens.fetch_add(tokens, Ordering::SeqCst);
+        if let Some(cost) = cost {
+            self.cost_microusd.fetch_add(cost, Ordering::SeqCst);
+        } else {
+            self.cost_known.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(crate) fn model_turn_cost(
+    pricing: Option<&crate::util::PricingConfig>,
+    resp: &backend::ChatResp,
+) -> Result<(Option<u64>, &'static str), String> {
+    match pricing {
+        Some(rate) => Ok((Some(rate.cost_microusd(resp.prompt_tokens, resp.output_tokens)?), "rate_card")),
+        None => match resp.provider_cost_microusd {
+            Some(cost) => Ok((Some(cost), "provider")),
+            None => Ok((None, "unpriced")),
+        },
+    }
+}
+
+pub(crate) fn check_model_authority(
+    core: &Core,
+    actor: Option<&crate::core::rbac::ActorContext>,
+    model: &str,
+    context: Value,
+) -> Result<(), Fail> {
+    backend::split_model(model).map_err(Fail::Failed)?;
+    if let Err((op, reason)) = core.authorize_model(actor, model) {
+        let actor = actor.map_or("anonymous", |a| a.actor_id.as_str());
+        core.record_audit_as(
+            actor, "rbac.reagent_denied", &op, "denied",
+            json!({"model": model, "context": context, "reason": reason}),
+        );
+        return Err(Fail::Denied(format!(
+            "actor `{actor}` is not permitted to invoke `{op}`: {reason}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn estimated_prompt_overrun(
+    system: &str, user: &str, remaining: Option<u64>,
+) -> Option<(u64, u64)> {
+    // Conservative lower bound so obviously oversized prompts fail before inference.
+    let estimated = ((system.len() + user.len()) as u64) / 8;
+    remaining.filter(|&remaining| estimated > remaining).map(|remaining| (estimated, remaining))
+}
+
+pub(crate) fn check_model_response(
+    sid: &str, model: &str, settings: &BTreeMap<String, Value>,
+    cap: Option<backend::GenerationCap>, resp: &backend::ChatResp, capped: bool,
+) -> Result<(), Fail> {
+    if resp.done_reason.as_deref() == Some("length") {
+        return Err(Fail::Invalid(truncation_message(sid, model, settings, cap, resp)));
+    }
+    if capped && resp.token_confidence == "unknown" {
+        return Err(Fail::Failed("backend did not report token usage; cannot check token/cost essence or continue dependent work".into()));
+    }
+    Ok(())
 }
 
 #[derive(Default, Clone)]
@@ -161,11 +224,18 @@ impl Env for Scope {
                     .ok_or_else(|| format!("`{}` must name a step", shown()))?;
                 let found = self.frames.iter().rev().find_map(|f| f.steps.get(id));
                 match found {
-                    Some(v) => ritual::descend(
-                        serde_json::to_value(v).expect("step record serializes"),
-                        &path[2..],
-                        path,
-                    ),
+                    Some(v) => {
+                        if v.status == StepStatus::Skipped
+                            && path.get(2).map(String::as_str) == Some("output")
+                        {
+                            return Ok(Value::Null);
+                        }
+                        ritual::descend(
+                            serde_json::to_value(v).expect("step record serializes"),
+                            &path[2..],
+                            path,
+                        )
+                    }
                     None => Err(format!(
                         "`{}`: step `{id}` has not produced a value",
                         shown()
@@ -265,6 +335,7 @@ impl Run {
         use crate::core::rbac::{PermissionAction, RbacDecision};
         let action = match effect {
             "pure" | "read" => PermissionAction::Read,
+            // An exec can change external state through the program it starts.
             _ => PermissionAction::Write,
         };
         match self
@@ -667,7 +738,7 @@ impl Run {
             self.check_live()?;
             match attempt(self, scope) {
                 Ok(res) => return Ok(res),
-                Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_))) => {
+                Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_) | Fail::Stale { .. })) => {
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
                     return Err(f);
                 }
@@ -945,6 +1016,12 @@ impl Run {
                     other.message()
                 )),
             })?;
+            let unbound = digest.is_none();
+            if unbound && !s.unbound {
+                return Err(Fail::Invalid(format!(
+                    "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
+                )));
+            }
             self.check_live()?;
             let frame = scope.frames.last().unwrap();
             let because: Map<String, Value> = frame
@@ -966,6 +1043,7 @@ impl Run {
                 &Value::Object(because),
                 &self.grants,
                 digest.as_deref(),
+                unbound,
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
             );
             self.core
@@ -974,7 +1052,7 @@ impl Run {
             self.emit(
                 "held",
                 format!("{op} {} held as petition {pid}", brief(&args)),
-                json!({"step": sid, "petition": pid, "operation": op, "arguments": args,"state":"held"}),
+                json!({"step": sid, "petition": pid, "operation": op, "arguments": args,"state":"held","unbound":unbound}),
             );
             scope
                 .frames
@@ -1180,7 +1258,7 @@ impl Run {
                 self.emit(
                     kind,
                     format!("{op} {}: {}", brief(&args), f.message()),
-                    json!({"operation": op, "arguments": args, "effect": effect}),
+                    json!({"step": sid, "operation": op, "arguments": args, "effect": effect}),
                 );
                 if matches!(f, Fail::Unverified(_)) {
                     scope
@@ -1326,13 +1404,19 @@ impl Run {
                     }
                 }
             }
-            _ => m
-                .name
-                .clone()
-                .or_else(|| self.model_override.clone())
-                .or_else(|| self.def.model.clone())
+            _ => plan::fixed_model(m, &self.def, self.model_override.as_deref())
+                .map(str::to_owned)
                 .ok_or_else(|| Fail::Failed(format!("step {sid}: no model")))?,
         };
+
+        check_model_authority(
+            &self.core, self.actor.as_ref(), &model,
+            json!({"summon": self.id, "ritual": self.root_ritual, "step": sid}),
+        ).inspect_err(|err| {
+            if matches!(err, Fail::Denied(_)) {
+                self.emit("rbac.denied", err.message(), json!({"step": sid, "model": model}));
+            }
+        })?;
 
         // Stable content first, so a backend can reuse its evaluation of the
         // shared prefix across fresh contexts.
@@ -1370,34 +1454,31 @@ impl Run {
                 .map_err(|e| Fail::Failed(format!("step {sid}: {e}")))?;
         }
 
-        let mut settings = self.def.settings.clone();
-        settings.extend(self.settings_override.clone());
-        settings.extend(m.settings.clone());
+        let settings = plan::effective_settings(m, &self.def, &self.settings_override);
 
         let (timeout, max_output_tokens) = self.request_limits();
-        if let Some(remaining_tokens) = max_output_tokens {
-            // Conservative pre-flight lower bound (~8 bytes/token) so obviously oversized
-            // prompts fail closed before contacting an external backend without false-positiving
-            // on tight-budget tests.
-            let estimated_prompt_tokens = ((system.len() + user.len()) as u64) / 8;
-            if estimated_prompt_tokens > remaining_tokens {
-                let msg = format!(
-                    "step {sid}: estimated prompt size (~{estimated_prompt_tokens} tokens) exceeds remaining token essence ({remaining_tokens})"
-                );
-                self.emit(
-                    "model.refused",
-                    msg.clone(),
-                    json!({
-                        "step": sid,
-                        "model": model,
-                        "estimated_prompt_tokens": estimated_prompt_tokens,
-                        "remaining_tokens": remaining_tokens,
-                    }),
-                );
-                return Err(Fail::Exhausted(msg));
-            }
+        if let Some((estimated_prompt_tokens, remaining_tokens)) =
+            estimated_prompt_overrun(&system, &user, max_output_tokens)
+        {
+            let msg = format!(
+                "step {sid}: estimated prompt size (~{estimated_prompt_tokens} tokens) exceeds remaining token essence ({remaining_tokens})"
+            );
+            self.emit(
+                "model.refused",
+                msg.clone(),
+                json!({
+                    "step": sid,
+                    "model": model,
+                    "estimated_prompt_tokens": estimated_prompt_tokens,
+                    "remaining_tokens": remaining_tokens,
+                }),
+            );
+            return Err(Fail::Exhausted(msg));
         }
-        let (_, model_name) = backend::split_model(&model).map_err(Fail::Failed)?;
+        let (provider, model_name) = backend::split_model(&model).map_err(Fail::Failed)?;
+        let level = backend::attunement_for(provider, model_name);
+        let attunement = backend::attunement_evidence(level);
+        let seed_warning = backend::attunement_seed_warning(provider, level, &settings);
         let cost_capped = self.meters.iter().any(|m| m.max_cost_microusd.is_some());
         let pricing = self.core.cfg.price_for(&model);
         if cost_capped && pricing.is_none() {
@@ -1421,6 +1502,7 @@ impl Run {
             settings: &settings,
             timeout,
             max_output_tokens,
+            provider_output_tokens: self.core.cfg.provider_output_cap(&model),
             images: &images,
         };
         let current_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
@@ -1435,15 +1517,39 @@ impl Run {
             current_cost,
         );
         let payload = backend::payload(&model, &req).map_err(Fail::Failed)?;
+        let cap = backend::model_generation_cap(&self.core.cfg, &model, &settings, max_output_tokens)
+            .ok()
+            .flatten();
+        let enforcement = json!({
+            "generation_cap": cap.map(|cap| cap.tokens),
+            "generation_cap_source": cap.map(|cap| cap.source),
+            "request_timeout_ms": timeout.map(|t| t.as_millis() as u64),
+            "total_tokens": "reported after inference; an overrun rejects the result before dependent work",
+        });
+        let mut attempt = match cap {
+            Some(cap) => format!("{sid}: inference admitted · generation cap {} ({})", cap.tokens, cap.source),
+            None => format!("{sid}: inference admitted"),
+        };
+        if let Some(warning) = &seed_warning {
+            attempt.push_str(" · ");
+            attempt.push_str(warning);
+        }
+        let problems: Vec<_> = seed_warning.into_iter().collect();
         self.emit(
             "model.attempt",
-            format!("{sid}: inference admitted"),
-            json!({"step":sid,"model":model,"payload":payload,"usage":"unknown until response"}),
+            attempt,
+            json!({"step":sid,"model":model,"payload":payload,"usage":"unknown until response",
+                "essence_enforcement": enforcement, "attunement": attunement, "problems": problems}),
         );
         self.check_live()?;
+        let site = if self.fence_prefix.is_empty() {
+            sid.to_string()
+        } else {
+            format!("{}{sid}", self.fence_prefix)
+        };
         let resp = self
             .io
-            .chat(&base_url, &model, sid, req)
+            .chat(&base_url, &model, &site, req)
             .map_err(|e| {
                 self.emit(
                     "model.error",
@@ -1453,28 +1559,9 @@ impl Run {
                 self.check_live().err().unwrap_or_else(|| chat_failure(sid, &e))
             })?;
         let tokens = resp.prompt_tokens + resp.output_tokens;
-        let (turn_cost, cost_source) = match &pricing {
-            Some(rate) => {
-                let c = rate
-                    .cost_microusd(resp.prompt_tokens, resp.output_tokens)
-                    .map_err(Fail::Failed)?;
-                (Some(c), "rate_card")
-            }
-            None => match resp.provider_cost_microusd {
-                Some(c) => (Some(c), "provider"),
-                None => (None, "unpriced"),
-            },
-        };
+        let (turn_cost, cost_source) = model_turn_cost(pricing.as_ref(), &resp).map_err(Fail::Failed)?;
         for meter in &self.meters {
-            meter.tokens.fetch_add(tokens, Ordering::SeqCst);
-            match turn_cost {
-                Some(c) => {
-                    meter.cost_microusd.fetch_add(c, Ordering::SeqCst);
-                }
-                None => {
-                    meter.cost_known.store(false, Ordering::SeqCst);
-                }
-            }
+            meter.record_inference(tokens, turn_cost);
         }
         let persisted_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
             Some(self.meters[0].cost_microusd.load(Ordering::SeqCst))
@@ -1487,6 +1574,15 @@ impl Run {
             self.meters[0].tokens.load(Ordering::SeqCst),
             persisted_cost,
         );
+        let structure = if m.schema.is_none() {
+            "none declared"
+        } else if resp.schema_carried == "prompt" {
+            "carried in the prompt by attunement, then checked"
+        } else if resp.constrained {
+            "enforced by decoder, then checked"
+        } else {
+            "checked afterward only"
+        };
         self.emit(
             "model",
             format!("{sid} through {model}: {} tokens in, {} out, {:.1}s", resp.prompt_tokens, resp.output_tokens, resp.total_ms as f64 / 1000.0),
@@ -1503,20 +1599,12 @@ impl Run {
                     "provider_cost_microusd": resp.provider_cost_microusd,
                 },
                 "timing_ms": {"load": resp.load_ms, "prompt": resp.prompt_ms, "eval": resp.eval_ms, "total": resp.total_ms},
-                "structure": if m.schema.is_none() { "none declared" } else if resp.constrained { "enforced by decoder, then checked" } else { "checked afterward only" },
-                "essence_enforcement": {
-                    "generation_cap": max_output_tokens,
-                    "request_timeout_ms": timeout.map(|t| t.as_millis() as u64),
-                    "total_tokens": "reported after inference; an overrun rejects the result before dependent work",
-                },
+                "structure": structure, "schema_carried": resp.schema_carried, "attunement": attunement,
+                "problems": problems,
+                "essence_enforcement": enforcement,
             }),
         );
-        if resp.done_reason.as_deref() == Some("length") {
-            return Err(Fail::Invalid(truncation_message(sid, &model, &settings, max_output_tokens, &resp)));
-        }
-        if (max_output_tokens.is_some() || cost_capped) && resp.token_confidence == "unknown" {
-            return Err(Fail::Failed("backend did not report token usage; cannot check token/cost essence or continue dependent work".into()));
-        }
+        check_model_response(sid, &model, &settings, cap, &resp, max_output_tokens.is_some() || cost_capped)?;
         self.check_live()?;
 
         let output = match &m.schema {
@@ -2097,18 +2185,17 @@ fn truncation_message(
     sid: &str,
     model: &str,
     settings: &BTreeMap<String, Value>,
-    max_output_tokens: Option<u64>,
+    cap: Option<backend::GenerationCap>,
     resp: &backend::ChatResp,
 ) -> String {
-    let explicit = ["max_tokens", "num_predict"].into_iter().find(|k| settings.contains_key(*k));
-    let cap = match backend::resolve_generation_cap(settings, max_output_tokens).ok().flatten() {
-        Some(cap) if explicit.is_some() && max_output_tokens != Some(cap) => {
-            format!("generation cap of {cap} from `{}`", explicit.unwrap_or_default())
-        }
-        Some(cap) if explicit.is_some() => {
-            format!("generation cap of {cap}, the token essence left (below `{}`)", explicit.unwrap_or_default())
-        }
-        Some(cap) => format!("generation cap of {cap}, the token essence left"),
+    let cap = match cap {
+        Some(cap) => format!("generation cap of {} from {}", cap.tokens, match cap.source {
+            "provider" => "provider `max_output_tokens`",
+            "essence" => "remaining token essence",
+            "ritual" if settings.contains_key("max_tokens") => "`max_tokens`",
+            "ritual" => "`num_predict`",
+            _ => "the backend default",
+        }),
         None => "no generation cap set, so the backend's own limit".into(),
     };
     let mut parts = vec![format!("prompt {} tokens", resp.prompt_tokens), cap];
@@ -2120,7 +2207,7 @@ fn truncation_message(
         parts.push(if on { "thinking on".into() } else { "thinking off".into() });
     }
     format!(
-        "step {sid}: backend truncated generation after {} output tokens ({}); dependent work refused. Raise `num_predict` or the token essence, raise `num_ctx`, or set `think: false`",
+        "step {sid}: backend truncated generation after {} output tokens ({}); dependent work refused. Review the active cap, context size, and thinking settings",
         resp.output_tokens,
         parts.join("; ")
     )
@@ -2141,7 +2228,7 @@ mod tests {
 
     struct Fixture {
         core: Arc<Core>,
-        root: PathBuf,
+        root: crate::store::test_support::TempDir,
     }
 
     impl Fixture {
@@ -2150,7 +2237,7 @@ mod tests {
         }
 
         fn with_config(yaml: &str) -> Self {
-            let root = std::env::temp_dir().join(new_id("summonr-exec"));
+            let root = crate::store::test_support::TempDir::new("summonr-exec");
             let paths = Paths {
                 runtime: root.join("run"),
                 state: root.join("state"),
@@ -2224,12 +2311,6 @@ mod tests {
                 .unwrap()
                 .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
                 .collect()
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
@@ -3169,7 +3250,7 @@ return: {kept: "${steps.kept.output}"}
         let def = definition(json!({"ritual":"mcp-sim",
             "requires":[{"reagent":"ext","action":"send"}],
             "steps":[{"id":"send","operation":"ext.send","arguments":{"to":"x"}},
-                     {"id":"held","operation":"ext.send","hold":true,"arguments":{"to":"y"}}]}));
+                     {"id":"held","operation":"ext.send","hold":true,"unbound":true,"arguments":{"to":"y"}}]}));
         let mut run = simulated_run(&f, def);
         let id = run.id.clone();
         let fin = run.execute();
@@ -3757,5 +3838,294 @@ return: {kept: "${steps.kept.output}"}
             json!({"backend":"mock","model":"keyword","system":"","user":"hello","format":null,"options":{}})
         );
         assert_eq!(ev["manifest"], json!([{"part":"task","chars":5}]));
+    }
+
+    #[test]
+    fn decimal_input_integer_value_compares_in_if() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: decimal-if
+inputs:
+  o:
+    type: object
+    schema:
+      type: object
+      required: [score]
+      additionalProperties: false
+      properties:
+        score: {type: number}
+reagents:
+  data: {select: [select]}
+steps:
+  - if: inputs.o.score > 0.5
+    then:
+      - id: hit
+        operation: data.select
+        arguments: {condition: true, then: "ran", else: "no"}
+return:
+  hit: "${steps.hit.output}"
+"#,
+        )
+        .unwrap();
+        ritual::validate(&def, &|_, _| None, &crate::reagent::tool, 3).unwrap();
+        let mut run = f.run(def, None);
+        run.inputs = json!({"o": {"score": 1}});
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        assert_eq!(fin.result["hit"], "ran");
+    }
+
+    #[test]
+    fn abstain_if_compares_integer_output_against_float() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: decimal-abstain
+model: mock/keyword
+steps:
+  - id: score
+    model:
+      prompt: "score it"
+      schema:
+        type: object
+        required: [score]
+        additionalProperties: false
+        properties:
+          score: {type: number}
+      abstain_if: output.score < 0.5
+return:
+  score: "${steps.score.output.score}"
+"#,
+        )
+        .unwrap();
+        ritual::validate(&def, &|_, _| None, &crate::reagent::tool, 3).unwrap();
+
+        let mut run = f.run(def.clone(), None);
+        let answers = BTreeMap::from([("score".to_string(), vec![json!({"score": 1})])]);
+        run.io = Arc::new(crate::io::Scripted::new(answers, Arc::new(crate::io::Live)));
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        assert_eq!(fin.result["score"], 1);
+
+        let mut low = f.run(def, None);
+        let low_answers = BTreeMap::from([("score".to_string(), vec![json!({"score": 0})])]);
+        low.io = Arc::new(crate::io::Scripted::new(
+            low_answers,
+            Arc::new(crate::io::Live),
+        ));
+        let fin_low = low.execute();
+        assert_eq!(fin_low.outcome, Outcome::Abstained, "{:?}", fin_low.error);
+    }
+
+    #[test]
+    fn skipped_step_output_path_stays_null_while_non_skipped_null_errors() {
+        let f = Fixture::new();
+        // Skipped step: descending into its output stays null so conditions work.
+        let skipped_def = ritual::parse_file(
+            r#"
+ritual: skipped-null-ok
+reagents:
+  data: {select: [select]}
+steps:
+  - if: false
+    then:
+      - id: skipped_s
+        operation: data.select
+        arguments: {condition: true, then: {folder: "A"}, else: {folder: "B"}}
+  - if: steps.skipped_s.output.folder == null
+    then:
+      - id: ok
+        operation: data.select
+        arguments: {condition: true, then: "yes", else: "no"}
+return:
+  ok: "${steps.ok.output}"
+"#,
+        )
+        .unwrap();
+        ritual::validate(&skipped_def, &|_, _| None, &crate::reagent::tool, 3).unwrap();
+        let fin = f.run(skipped_def, None).execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        assert_eq!(fin.result["ok"], "yes");
+
+        // Non-skipped step whose output is null: descending into it is an error.
+        let ran_null_def = ritual::parse_file(
+            r#"
+ritual: ran-null-err
+reagents:
+  data: {select: [get, select]}
+steps:
+  - id: ran_null
+    operation: data.get
+    arguments: {value: {}, path: /missing, default: null}
+  - if: steps.ran_null.output.folder == null
+    then:
+      - id: ok
+        operation: data.select
+        arguments: {condition: true, then: "yes", else: "no"}
+return:
+  ok: "${steps.ok.output}"
+"#,
+        )
+        .unwrap();
+        let fin_err = f.run(ran_null_def, None).execute();
+        assert_eq!(fin_err.outcome, Outcome::Failed, "{:?}", fin_err.error);
+        let msg = fin_err.error.unwrap_or_default();
+        assert!(msg.contains("steps.ran_null.output.folder"), "{msg}");
+        assert!(msg.contains("null"), "{msg}");
+    }
+
+    #[test]
+    fn mixed_template_with_runtime_null_is_refused() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: mixed-null-err
+model: mock/keyword
+reagents:
+  data: {select: [get]}
+steps:
+  - id: t
+    operation: data.get
+    arguments: {value: {}, path: /missing, default: null}
+  - id: ask
+    model:
+      prompt: "score ${steps.t.output}"
+return:
+  ans: "${steps.ask.output}"
+"#,
+        )
+        .unwrap();
+        let fin = f.run(def, None).execute();
+        assert_eq!(fin.outcome, Outcome::Failed, "{:?}", fin.error);
+        let msg = fin.error.unwrap_or_default();
+        assert!(msg.contains("${steps.t.output}"), "{msg}");
+        assert!(msg.contains("is null"), "{msg}");
+        assert!(msg.contains("data.get"), "{msg}");
+    }
+
+    #[test]
+    fn failed_then_retried_recording_replays_with_same_attempt_count() {
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: retry-rec
+model: mock/keyword
+essence: {requests: 4, time: 10s}
+steps:
+  - id: ask
+    retry: 2
+    model: {prompt: "hello"}
+return:
+  ans: "${steps.ask.output}"
+"#,
+        )
+        .unwrap();
+        let path = f.root.join("retry.json");
+        let answers = BTreeMap::from([(
+            "ask".to_string(),
+            vec![json!({"error": "temporary failure"}), json!("final answer")],
+        )]);
+        let scripted = Arc::new(crate::io::Scripted::new(answers, Arc::new(crate::io::Live)));
+        let rec = Arc::new(crate::io::Recording::new(scripted, path.clone()).unwrap());
+        let mut r1 = f.run(def.clone(), None);
+        r1.io = rec;
+        let fin1 = r1.execute();
+        assert_eq!(fin1.outcome, Outcome::Returned, "{:?}", fin1.error);
+        assert_eq!(fin1.result["ans"], "final answer");
+        assert_eq!(requests(&r1), 2);
+
+        let replay = Arc::new(crate::io::Replay::load(&path).unwrap());
+        let mut r2 = f.run(def, None);
+        r2.io = replay;
+        let fin2 = r2.execute();
+        assert_eq!(fin2.outcome, Outcome::Returned, "{:?}", fin2.error);
+        assert_eq!(fin2.result["ans"], "final answer");
+        assert_eq!(requests(&r2), 2);
+    }
+
+    #[test]
+    fn parallel_each_identical_prompts_replays_each_items_own_answer() {
+        struct PerSiteIo;
+        impl crate::io::Io for PerSiteIo {
+            fn offline(&self) -> bool {
+                true
+            }
+            fn chat(
+                &self,
+                _base_url: &str,
+                model: &str,
+                step: &str,
+                _req: crate::backend::ChatReq,
+            ) -> Result<crate::backend::ChatResp, String> {
+                Ok(crate::backend::ChatResp {
+                    content: format!("ans:{step}"),
+                    done_reason: None,
+                    prompt_tokens: 1,
+                    output_tokens: 1,
+                    load_ms: 0,
+                    prompt_ms: 0,
+                    eval_ms: 0,
+                    total_ms: 0,
+                    payload: json!({"model": model, "step": step}),
+                    constrained: false,
+                    schema_carried: "none",
+                    token_confidence: "exact",
+                    provider_cost_microusd: None,
+                })
+            }
+            fn call(
+                &self,
+                root: Option<&str>,
+                operation: &str,
+                args: &Value,
+                auth: &crate::reagent::Authority,
+            ) -> Result<Value, crate::reagent::Fail> {
+                crate::io::Live.call(root, operation, args, auth)
+            }
+        }
+
+        let f = Fixture::new();
+        let def = ritual::parse_file(
+            r#"
+ritual: par-replay
+model: mock/keyword
+essence: {requests: 8, items: 16, time: 10s}
+steps:
+  - id: batch
+    each: "x in [0, 1, 2, 3]"
+    parallel: 4
+    steps:
+      - id: ask
+        model: {prompt: "identical prompt"}
+return:
+  batch: "${steps.batch.output}"
+"#,
+        )
+        .unwrap();
+        let path = f.root.join("par.json");
+        let rec = Arc::new(crate::io::Recording::new(Arc::new(PerSiteIo), path.clone()).unwrap());
+        let mut r1 = f.run(def.clone(), None);
+        r1.io = rec;
+        let fin1 = r1.execute();
+        assert_eq!(fin1.outcome, Outcome::Returned, "{:?}", fin1.error);
+
+        // Replay multiple times to verify parallel scheduling never swaps items.
+        for _ in 0..3 {
+            let replay = Arc::new(crate::io::Replay::load(&path).unwrap());
+            let mut r2 = f.run(def.clone(), None);
+            r2.io = replay;
+            let fin2 = r2.execute();
+            assert_eq!(fin2.outcome, Outcome::Returned, "{:?}", fin2.error);
+            let items = fin2.result["batch"].as_array().unwrap();
+            assert_eq!(items.len(), 4);
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(
+                    item["outputs"]["ask"],
+                    format!("ans:batch[{i}]/ask"),
+                    "item {i} got wrong replayed answer: {items:?}"
+                );
+            }
+        }
     }
 }

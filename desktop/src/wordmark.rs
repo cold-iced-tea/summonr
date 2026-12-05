@@ -147,21 +147,21 @@ pub fn strips() -> &'static [Strip] {
             for x in 0..W {
                 let color = if face[y][x] {
                     if y == 0 || !face[y - 1][x] {
-                        0xe9ffd4
+                        0xe2ebb7
                     } else if y == 31 || !face[y + 1][x] {
-                        0x759a58
+                        0x687445
                     } else {
                         match y {
-                            0..=7 => 0xd3f69d,
-                            8..=13 => 0xb7e37d,
-                            14..=16 => 0x8bae63,
-                            17..=19 => 0x597c50,
-                            20..=25 => 0x94c56a,
-                            _ => 0xbfe882,
+                            0..=7 => 0xc6d59c,
+                            8..=13 => 0xb2c48c,
+                            14..=16 => 0xa0b37b,
+                            17..=19 => 0x94a56e,
+                            20..=25 => 0x819460,
+                            _ => 0x728456,
                         }
                     }
                 } else if (1..=5).any(|n| x >= n && y >= n && face[y - n][x - n]) {
-                    if (x + y) % 5 == 0 { 0x716778 } else { 0x453f54 }
+                    if (x + y) % 5 == 0 { 0x48523b } else { 0x313929 }
                 } else {
                     continue;
                 };
@@ -193,7 +193,7 @@ mod tests {
     fn lettering_has_seven_separate_faces_before_extrusion() {
         let mut face = [[false; W]; H];
         for strip in strips() {
-            if !matches!(strip.ink, 0x453f54 | 0x716778) {
+            if !matches!(strip.ink, 0x313929 | 0x48523b) {
                 face[strip.y][strip.x..strip.x + strip.width].fill(true);
             }
         }

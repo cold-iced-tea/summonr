@@ -297,12 +297,8 @@ fn verify_expected_digest_in(
     expected: Option<&str>,
 ) -> Result<(), Fail> {
     if let Some(exp) = expected {
-        let current = digest_of_open_parent(parent, leaf)?;
-        if current != exp {
-            return Err(Fail::Failed(format!(
-                "file `{path}` changed since held (expected {exp}, found {current})"
-            )));
-        }
+        reagent::verify_digest(exp, digest_of_open_parent(parent, leaf).map(Some),
+            format!("file `{path}` changed since held"))?;
     } else if let Some((kind, _)) = stat_leaf(parent, leaf)? {
         if kind != "file" {
             return Err(Fail::Denied(format!(
@@ -682,7 +678,7 @@ mod tests {
     use std::{collections::HashSet, sync::Mutex};
     #[test]
     fn directory_authority_and_descriptor_walk_fail_closed() {
-        let root = std::env::temp_dir().join(crate::util::new_id("summonr-files"));
+        let root = crate::store::test_support::TempDir::new("summonr-files");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/a.txt"), "é🙂").unwrap();
         std::os::unix::fs::symlink("sub/a.txt", root.join("link")).unwrap();
@@ -796,7 +792,8 @@ mod tests {
         assert!(call_all("write_text", json!({"root":path,"path":"dir-link/x.txt","text":"nope"})).is_err());
         assert!(call_all("stat", json!({"root":path,"path":"link"})).is_err());
         // Writing to a hard-linked file is refused
-        let outside = std::env::temp_dir().join(format!("summonr-hl-{}", std::process::id()));
+        let outside_dir = crate::store::test_support::TempDir::new("summonr-hl");
+        let outside = outside_dir.join("target.txt");
         std::fs::write(&outside, "secret").unwrap();
         std::fs::hard_link(&outside, root.join("sub/hardlink.txt")).unwrap();
         assert!(matches!(
@@ -807,7 +804,6 @@ mod tests {
             call_all("append_jsonl", json!({"root":path,"path":"sub/hardlink.txt","record":{"x":1}})),
             Err(Fail::Denied(_))
         ));
-        let _ = std::fs::remove_file(&outside);
         // Append JSONL lines deterministically
         call_all("append_jsonl", json!({"root":path,"path":"sub/log.jsonl","record":{"b":2,"a":1}})).unwrap();
         call_all("append_jsonl", json!({"root":path,"path":"sub/log.jsonl","record":{"b":4,"a":3}})).unwrap();
@@ -819,6 +815,5 @@ mod tests {
         assert!(!root.join("sub/new.json").exists());
         assert!(call_all("delete", json!({"root":path,"path":"sub"})).is_err());
         assert!(call_all("delete", json!({"root":path,"path":"sub/new.json"})).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

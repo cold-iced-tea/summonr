@@ -358,14 +358,59 @@
       "type": "object",
       "properties": {
         "type": {
-          "enum": [
-            "object",
-            "array",
-            "string",
-            "boolean",
-            "integer",
-            "number",
-            "null"
+          "anyOf": [
+            {
+              "enum": [
+                "object",
+                "array",
+                "string",
+                "boolean",
+                "integer",
+                "number",
+                "null"
+              ]
+            },
+            {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "oneOf": [
+                {
+                  "prefixItems": [
+                    {
+                      "enum": [
+                        "object",
+                        "array",
+                        "string",
+                        "boolean",
+                        "integer",
+                        "number"
+                      ]
+                    },
+                    {
+                      "const": "null"
+                    }
+                  ]
+                },
+                {
+                  "prefixItems": [
+                    {
+                      "const": "null"
+                    },
+                    {
+                      "enum": [
+                        "object",
+                        "array",
+                        "string",
+                        "boolean",
+                        "integer",
+                        "number"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
           ]
         },
         "$defs": {

@@ -20,7 +20,7 @@ The optional [GPUI desktop client](desktop/README.md) opens independent windows 
 
 ## Quick start
 
-Run from the repository root with Rust (1.87+) and Git installed:
+Run from the repository root with Rust (1.88+) and Git installed:
 
 ```bash
 cargo build
@@ -114,7 +114,7 @@ summonr rehearse redact-document --arg path=case-4817.txt
 
 # Owner explicitly grants separated read and write roots (no write grant on /srv/intake)
 summonr allow redact-document --from file --select read_text --on root=/srv/intake
-summonr allow redact-document --from file --select write_text stat --on root=/srv/redacted
+summonr allow redact-document --from file --select write_text,stat --on root=/srv/redacted
 ```
 
 Every boundary is enforced in the core before and during execution:
@@ -148,7 +148,9 @@ summonr familiar allow claude redact-document
 claude mcp add --scope user summonr -- ~/.cargo/bin/summonr mcp --name claude
 ```
 
-The agent receives a signed `familiar` identity and sees only its allowlisted rituals (including projected `ritual_<name>` tools). It can tighten `limits` (requests, tokens, cost, time), never loosen them, and cannot inscribe definitions, grant authority, pick a different model, or approve petitions.
+The agent receives a signed `familiar` identity and sees only its allowlisted rituals (including projected `ritual_<name>` tools). It can tighten `limits` (requests, tokens, cost, time), never loosen them, and cannot inscribe definitions, grant authority, change a ritual's model, or approve petitions.
+
+An agent can also draft a new ritual through `propose_ritual`. The owner uses `summonr proposal show ID` to inspect the definition and its effects, then `summonr proposal accept ID` to save the reviewed version. Grants and familiar access have their own approval steps. [Agent authoring walkthrough](book/src/guides/agents.md#let-an-agent-draft-a-ritual)
 
 ---
 
@@ -158,6 +160,7 @@ The agent receives a signed `familiar` identity and sees only its allowlisted ri
 | --- | --- | --- |
 | **Daemon & state** | [src/core.rs](src/core.rs), [src/store.rs](src/store.rs) | Single persistent core over a private Unix socket (`core.sock`) with exclusive `core.lock` ownership, transactional SQLite state, and crash recovery (`interrupted` marking). |
 | **Step executor & meters** | [src/exec.rs](src/exec.rs) | Fresh model contexts per step, shared ancestor `Meter` ceilings (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`), `effect_fence` deduplication, checkpoints (`revive` / `recast`), and bounded `retry` / `fallback`. |
+| **Provider attunement** | [src/attune.rs](src/attune.rs), [src/core/attune.rs](src/core/attune.rs) | Owner-declared schema and seed behavior for OpenAI-compatible and Ollama providers. `summonr attune` checks schema, seed, and output-cap behavior with a bounded, recorded probe. Familiars need a provider grant. [Provider attunement guide](book/src/attune.md) |
 | **Capability reagents** | [src/reagent.rs](src/reagent.rs), [src/reagents/](src/reagents/) | Scoped `data` (pure), `file`, `http` (DNS-pinned egress allow/deny + private-IP blocking), `sight` (issued image handles + digest-only records + base64 error scrubbing), `mail`, `git`, `gh`, `trial`, `cmd`, and owner-configured stdio `mcp_reagents`. |
 | **Cryptographic receipts** | [src/epitaph.rs](src/epitaph.rs), [src/core/witness.rs](src/core/witness.rs) | Ed25519 hash-chained `epitaphs` (salted fingerprints, selective disclosure), Merkle inclusion proofs, peer witness countersignatures with fork detection, and optional RFC 3161 timestamps. |
 | **Cross-core & multi-stage** | [src/core/pacts/](src/core/pacts/), [src/core/reliquary.rs](src/core/reliquary.rs), [src/core/rites.rs](src/core/rites.rs) | Bilateral `pacts` (pinned contracts with dual-party holds and separate completion vs. acceptance), `reliquary` signed ritual packs (zero-grant transfer), and `rites` (DAG workflows with `owner`/`touchstone`/`assay` gates and assumption reopening). |
@@ -170,10 +173,10 @@ Every CLI clause has two spellings—keyword (`invoke ... given ... then return 
 
 ## v0.2: verifiable enterprise governance
 
-v0.2 ships production enterprise governance controls mapped directly to SOC 2 (Security & Processing Integrity) and ISO/IEC 27001:2022 (see [Enterprise Governance & Compliance](book/src/governance/index.md)):
+v0.2 ships governance controls that produce evidence for SOC 2 (Security & Processing Integrity) and ISO/IEC 27001:2022 audits. Summonr itself has not been audited or certified; [Governance & Audit Evidence](book/src/governance/index.md) lists which criteria each control supports, with the code and commands an auditor can check:
 
-- **SOC 2 / ISO 27001 evidence & retention:** Signed compliance evidence bundles (`summonr audit export --format json`), line-delimited SIEM streaming (`--format ndjson`), offline third-party bundle verification (`summonr audit verify-bundle`), and chain-preserving retention pruning (`summonr audit prune`).
-- **Dual-layer RBAC & separation of duties:** Ed25519 operator roles (`admin`, `policy_author`, `agent_runner`, `reviewer`, `auditor`, `security_admin`), normalized SQLite RBAC tables (`summonr rbac ...`), pre-execution reagent guards in `src/exec.rs`, `rbac.enforce`, and `rbac.require_independent_reviewer` to block self-approval of held petitions.
+- **Audit evidence & retention:** Signed evidence bundles (`summonr audit export --format json`), line-delimited SIEM streaming (`--format ndjson`), offline third-party bundle verification (`summonr audit verify-bundle`), and chain-preserving retention pruning (`summonr audit prune`).
+- **Dual-layer RBAC & separation of duties:** Ed25519 operator roles (`admin`, `policy_author`, `agent_runner`, `reviewer`, `auditor`, `security_admin`), normalized SQLite RBAC tables (`summonr rbac ...`; role permissions are enforced for reagent operations, while RPC access follows each built-in role), pre-execution reagent guards in `src/exec.rs`, `rbac.enforce`, and `rbac.require_independent_reviewer` to block self-approval of held petitions.
 - **Tamper-evident SQLite audit logs:** Append-only `audit_log` with SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers, SHA-256 hash chaining, Ed25519 signatures (`summonr-audit-v1\0`), `SO_PEERCRED` actor attribution, `config.yaml` boot anchoring, atomic `summon.finished` cross-anchoring, fail-closed startup verification, and `summonr audit verify`.
 - **Capability-sandboxed WASI `wasm_reagents`:** SHA-256-pinned WebAssembly reagents with unconditional `env_clear()`, explicit directory preopens (`preopen_dirs`), process-group timeout kills, bounded stdout, and fail-closed write classification (`src/reagents/wasm_reagent.rs`).
 
@@ -196,7 +199,7 @@ python3 -B scripts/check_rites.py
 mdbook build book
 ```
 
-- **Book:** [Introduction](book/src/introduction.md) · [Enterprise Governance & Compliance](book/src/governance/index.md) · [First ritual](book/src/getting-started/first-ritual.md) · [Determinism boundary](book/src/concepts/determinism.md) · [Authority](book/src/concepts/authority.md) · [Essence](book/src/concepts/essence.md) · [Sight](book/src/reference/sight.md) · [Configuration](book/src/reference/config.md) · [Robustness roadmap](book/src/roadmap.md)
+- **Book:** [Introduction](book/src/introduction.md) · [Governance & Audit Evidence](book/src/governance/index.md) · [First ritual](book/src/getting-started/first-ritual.md) · [Determinism boundary](book/src/concepts/determinism.md) · [Authority](book/src/concepts/authority.md) · [Essence](book/src/concepts/essence.md) · [Sight](book/src/reference/sight.md) · [Configuration](book/src/reference/config.md) · [Robustness roadmap](book/src/roadmap.md)
 - **Worked examples:** [examples/README.md](examples/README.md) (including [09-redact-document](examples/09-redact-document/README.md) for active boundary enforcement)
 
 ## License

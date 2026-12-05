@@ -39,16 +39,16 @@ $ ls -l cassettes
 
 ```json
 {
-  "cassette_version": 1,
+  "cassette_version": 2,
   "entries": [
     { "kind": "model", "step": "judged", "model": "mock/keyword", "request_hash": "25fecc…",
       "payload": { "...": "..." }, "content": "{\"category\":\"abstain\"}",
-      "prompt_tokens": 76, "output_tokens": 6 }
+      "prompt_tokens": 76, "output_tokens": 6, "status": "ok" }
   ]
 }
 ```
 
-Every successful model call and every read or write tool call is an entry. Pure `data.*` operations are not recorded: they depend only on their arguments, so a replay computes them again. Each entry carries a hash of its request: model id, prompts, schema and settings for a model call; the operation and arguments for a tool call. Timeouts and token caps are left out of the hash, so changing a limit does not invalidate a cassette. Failed model calls are not recorded. If a save fails after the run has started, that step fails with "cassette could not be saved: …"; a run is never silently left with an incomplete cassette. Recording to the path of an existing cassette replaces it. An existing file that is not a cassette is never replaced: the invoke fails with exit 2, as it does for an unwritable path, before anything runs. A cassette may also be written by hand as YAML; Summonr loads `.yaml` and `.yml` files but always saves JSON.
+Every model attempt (both successes and failures, with `status` and `error`) and every read or write tool call is recorded in order. Pure `data.*` operations are not recorded: they depend only on their arguments, so a replay computes them again. Each entry carries a hash of its request: for `cassette_version: 2`, model calls hash the step site (including `each` item index such as `batch[2]/ask`, so parallel loops with identical prompts keep each item's own answer), model id, prompts, schema, settings, image digests and attunement; tool calls hash the operation and arguments. Timeouts and token caps are left out of the hash, so changing a limit does not invalidate a cassette. Older `cassette_version: 1` cassettes still replay using v1 hashes (without step/item identity), and mixing v1 and v2 entry formats in one file is refused. If a save fails after the run has started, that step fails with "cassette could not be saved: …"; a run is never silently left with an incomplete cassette. Recording to the path of an existing cassette replaces it. An existing file that is not a cassette is never replaced: the invoke fails with exit 2, as it does for an unwritable path, before anything runs. A cassette may also be written by hand as YAML; Summonr loads `.yaml` and `.yml` files but always saves JSON.
 
 ## 2. Replay
 
@@ -68,6 +68,10 @@ $ summonr invoke route-form given 'form={"category":"other","message":"I write f
 Replay makes no backend request of any kind: no model, no unload, no drift fingerprint, hence the warning. Tool calls that need a grant are authorized before the cassette is consulted, so a recorded call the ritual is no longer allowed to make is still refused. Pure `data.*` operations are computed live, exactly as in a live run: they are charged against `items`, `tool_calls` and the deadline the same way, so tightening `essence.items` and replaying is exhausted where a live run would be. Any entry an older cassette holds for a pure operation is ignored. Replayed model responses are marked as not decoder-constrained, since no decoder ran.
 
 **Replay always simulates writes.** A write is authorized as usual and then not performed, and the cassette is never consulted for it. It is recorded as `simulated` with evidence "simulated by the runtime", and a held write files no petition. You do not need `simulating` for this; a cassette recorded with or without `simulating` replays the same way.
+
+`trial.run` has an `exec` effect. Simulation and replay refuse the step with `not simulated: exec effect`, even if a cassette contains a passing trial. Preview and ritual descriptions show the effect as `exec`.
+
+**Matching, failed attempts, and unused entries.** Entries are matched by request hash in FIFO order: a failed model attempt followed by a retry replays the failure first and then the retry, so attempt counts match the recorded run. At the end of a replay, any recorded model calls or read tool calls that were never consumed (for example, when a replay takes a shorter branch) are reported as a warning listing their step ids (or read operations) and counts; recorded writes (always simulated) and pure operations (computed live) are not counted as unused. Pass `strict` (`--strict`) with `replaying` (`--replay`) to turn unused recorded entries into a `drifted` outcome (exit 12).
 
 A request with no matching entry fails the step. It never falls back to a live call:
 
@@ -234,7 +238,7 @@ Before any case runs, Summonr makes a temporary directory and, there:
 - copies every file root the ritual `requires` (`cp -a --reflink=auto`); a root that does not exist yet, such as the worktree the ritual will add, is only mapped;
 - rewrites every path under those repositories' parent directories and roots, in the ritual, the children it calls, its grants and each case's inputs, to the copies.
 
-The cases then run in a throwaway core whose configuration names only the copies, with scripted model answers as usual. `git`, `file`, `trial` and `cmd` writes are performed; any other write (`gh`, `http`, `mail`, MCP, wasm) is still simulated, and a `cmd` whose working directory is outside the copies is not configured at all. Because the throwaway core's grants cover only the copies, a path the rewrite missed is refused, not written. Afterwards the directory, with the cases' records, is deleted; the report says what was copied (`sandbox`). Only the owner can run a sandboxed drill (not a calling agent), and paths are rewritten only where a string is a whole path or a path under one.
+The cases run in a throwaway core configured for the copies, with scripted model answers. Local `git`, `file` and `cmd` writes use the copies, and a live `trial.run` starts its command in the copied checkout. A trial backed by a replay cassette is refused. Other writes (`gh`, `http`, `mail`, MCP, wasm) are simulated. The core only configures commands with working directories inside the copies. Only the owner can run these drills. Afterwards the report lists what was copied and the temporary directory is deleted.
 
 ## Which one to use
 

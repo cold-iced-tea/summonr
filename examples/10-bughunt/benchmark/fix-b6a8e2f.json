@@ -1,0 +1,23 @@
+{
+ "target": "07a3ef3",
+ "source": "fix commits b6a8e2f",
+ "total": 1,
+ "by_file": {
+  "src/reagents/git_reagent.rs": [
+   {
+    "id": "b6a8e2f:src/reagents/git_reagent.rs:1",
+    "text": "return Err(Fail::Invalid(format!(\"{} already exists\", path.display())));\n}\ngit(cfg, main, &[\"fetch\", \"--quiet\", &r.remote], d)?;\nlet range = format!(\"{}..{}/{}\", r.trunk, r.remote, r.trunk);\nlet behind = git(cfg, main, &[\"rev-list\", \"--count\", &range], d)?;\nif behind.trim() != \"0\" {"
+   }
+  ]
+ },
+ "fix_commit": "b6a8e2f",
+ "dirs": [
+  "src/reagents"
+ ],
+ "category": "logic-state",
+ "tags": [
+  "git",
+  "worktree-diagnostics"
+ ],
+ "summary": "Worktree creation reported a generic rev-list failure when the fetched remote lacked the trunk ref."
+}

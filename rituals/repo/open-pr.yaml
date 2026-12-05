@@ -47,6 +47,13 @@ steps:
   - id: pr
     operation: gh.pr_open
     arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}", title: "${inputs.title}", body: "${inputs.body}"}
+output_schema:
+  type: object
+  required: [url, existing]
+  additionalProperties: false
+  properties:
+    url: {type: string}
+    existing: {type: boolean}
 return:
   url: "${steps.pr.output.url}"
   existing: "${steps.pr.output.existing}"

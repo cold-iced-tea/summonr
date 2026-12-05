@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import news, run
+
+raise SystemExit(run(news))

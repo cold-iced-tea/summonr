@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>Arch Linux News</title>
+<item>
+<title>Old Mesa note</title><link>https://archlinux.org/news/old-mesa-note/</link>
+<pubDate>Tue, 10 Nov 2026 15:00:00 +0000</pubDate><description>Old information.</description>
+</item>
+<item>
+<title>Mesa manual intervention</title><link>https://archlinux.org/news/mesa-manual-intervention/</link>
+<pubDate>Wed, 18 Nov 2026 19:00:00 +0000</pubDate>
+<description>&lt;p&gt;Before upgrading &lt;code&gt;mesa&lt;/code&gt;, remove the conflicting test package.&lt;/p&gt;</description>
+</item>
+</channel></rss>

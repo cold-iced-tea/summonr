@@ -227,7 +227,7 @@ fn read_bounded(r: &mut impl Read, limit: usize, stream: &str, overflow: &Atomic
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::{new_id, WasmToolConfig};
+    use crate::util::WasmToolConfig;
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 
@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_magic_and_sha256_mismatch() {
-        let dir = std::env::temp_dir().join(format!("summonr-wasm-test-{}", new_id("t")));
+        let dir = crate::store::test_support::TempDir::new("summonr-wasm-test");
         std::fs::create_dir_all(&dir).unwrap();
 
         let bad_magic = dir.join("not.wasm");
@@ -272,12 +272,11 @@ mod tests {
         let cfg_wrong_hash = make_wasm_cfg(&good_wasm, "0".repeat(64), "true".into());
         assert!(verify_module(&cfg_wrong_hash).unwrap_err().contains("SHA-256 mismatch"));
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn verified_module_runs_with_scrubbed_env_and_json_stdio() {
-        let dir = std::env::temp_dir().join(format!("summonr-wasm-run-{}", new_id("t")));
+        let dir = crate::store::test_support::TempDir::new("summonr-wasm-run");
         std::fs::create_dir_all(&dir).unwrap();
 
         let wasm_file = dir.join("calc.wasm");
@@ -298,12 +297,11 @@ mod tests {
         assert_eq!(out["tool"], "calc");
         assert_eq!(out["arguments"]["x"], 42);
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rejects_dash_preopen_dir_and_handles_early_exit_cleanly() {
-        let dir = std::env::temp_dir().join(format!("summonr-wasm-hard-{}", new_id("t")));
+        let dir = crate::store::test_support::TempDir::new("summonr-wasm-hard");
         std::fs::create_dir_all(&dir).unwrap();
 
         let wasm_file = dir.join("calc.wasm");
@@ -325,12 +323,11 @@ mod tests {
         let err2 = call_tool(&cfg_early, "calc", &json!({"big": "x".repeat(4096)}), None).unwrap_err();
         assert!(err2.contains("boom"), "expected stderr message, got: {err2}");
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn too_much_stderr_is_an_error_not_a_silent_success() {
-        let dir = std::env::temp_dir().join(format!("summonr-wasm-stderr-{}", new_id("t")));
+        let dir = crate::store::test_support::TempDir::new("summonr-wasm-stderr");
         std::fs::create_dir_all(&dir).unwrap();
         let wasm_file = dir.join("calc.wasm");
         std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();
@@ -366,6 +363,5 @@ mod tests {
         let err = call_tool(&cfg, "calc", &json!({}), None).unwrap_err();
         assert!(err.contains("stdout") && !err.contains("timed out"), "unexpected: {err}");
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,12 +3,12 @@ use super::test_home::Home;
 use super::*;
 
 /// Hold the fixture receipt's move and return (home, mail root, petition id).
-fn held() -> (Home, PathBuf, String) {
+fn held() -> (Home, crate::store::test_support::TempDir, String) {
     let (h, root) = Home::triage();
     h.run(json!({"target":"inbox-triage","model":"mock/keyword","args":{"count":1,"apply":true,"hold":true}}));
     let list = h.call("petitions", json!({"status":"pending"})).unwrap();
     let id = list[0]["id"].as_str().unwrap().to_string();
-    (h, root.join("mail"), id)
+    (h, root, id)
 }
 
 fn permit(h: &Home, id: &str) -> Value {
@@ -17,55 +17,54 @@ fn permit(h: &Home, id: &str) -> Value {
 
 #[test]
 fn petition_records_a_digest() {
-    let (h, mail, _) = held();
+    let (h, _mail, _) = held();
     let list = h.call("petitions", json!({"status":"pending"})).unwrap();
     assert_eq!(list[0]["digest"].as_str().map(str::len), Some(64), "{list}");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_succeeds_when_unchanged() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "applied", "{out}");
     assert!(mail.join("Receipts/001.eml").exists());
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_refuses_changed_message() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     std::fs::write(mail.join("Inbox/001.eml"), "From: someone-else@example.com\n\nchanged").unwrap();
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert!(out["decided"][0]["result"]["recorded"].is_string(), "{out}");
     assert!(mail.join("Inbox/001.eml").exists(), "a stale petition must not act");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_refuses_message_moved_by_hand() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     std::fs::create_dir_all(mail.join("Elsewhere")).unwrap();
     std::fs::rename(mail.join("Inbox/001.eml"), mail.join("Elsewhere/001.eml")).unwrap();
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert!(mail.join("Elsewhere/001.eml").exists());
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
 fn permit_refuses_missing_message() {
-    let (h, mail, id) = held();
+    let (h, root, id) = held();
+    let mail = root.join("mail");
     std::fs::remove_file(mail.join("Inbox/001.eml")).unwrap();
     let out = permit(&h, &id);
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert!(out["decided"][0]["result"]["now"].is_null(), "{out}");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
 }
 
 #[test]
-fn legacy_petition_without_digest_permits_with_warning() {
+fn legacy_petition_requires_unbound_flag() {
     let (h, mail, id) = held();
     h.core
         .db
@@ -73,16 +72,189 @@ fn legacy_petition_without_digest_permits_with_warning() {
         .unwrap()
         .execute("UPDATE petitions SET digest = NULL", [])
         .unwrap();
-    let out = permit(&h, &id);
+    let denied = h.call("petition_decide", json!({"permit":true,"ids":[id]})).unwrap_err();
+    assert_eq!(denied.exit, 5);
+    assert!(denied.message.contains("--unbound"), "{denied:?}");
+    assert!(mail.join("mail/Inbox/001.eml").exists());
+    assert_eq!(h.call("petitions", json!({})).unwrap()[0]["unbound"], true);
+    let out = h.call("petition_decide", json!({"permit":true,"ids":[id],"unbound":true})).unwrap();
     assert_eq!(out["decided"][0]["status"], "applied", "{out}");
     assert!(out["decided"][0]["warning"].as_str().unwrap().contains("not bound"), "{out}");
-    let _ = std::fs::remove_dir_all(mail.parent().unwrap());
+}
+
+fn held_tool(operation: &str, args: Value) -> Value {
+    let (reagent, action) = operation.split_once('.').unwrap();
+    json!({
+        "ritual":"held-tool", "reagents":{(reagent):{"select":[action]}},
+        "requires":[{"reagent":reagent,"action":action}],
+        "steps":[{"id":"write","operation":operation,"hold":true,"arguments":args}]
+    })
+}
+
+fn file_tool(home: &Home, def: Value) -> Value {
+    let operation = def["steps"][0]["operation"].as_str().unwrap();
+    let (reagent, action) = operation.split_once('.').unwrap();
+    let grant = json!({"ritual":"held-tool","scopes":[{"reagent":reagent,"select":[action]}]});
+    home.inscribe_def(def, false);
+    home.call("grant", grant).unwrap();
+    let run = home.run(json!({"target":"held-tool"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    home.call("petitions", json!({})).unwrap()[0].clone()
+}
+
+#[test]
+fn held_git_push_binds_head_sha() {
+    let f = crate::git_fixture::fixture();
+    use crate::git_fixture::{commit, sh};
+    let previous = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    sh(&f.main(), &["push", "-q", "origin", "feature"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    let petition = file_tool(&h, held_tool("git.push", json!({"repo":"demo","branch":"feature"})));
+    assert_eq!(petition["digest"], previous);
+    commit(&f.feature(), "changed.txt", "later");
+    let out = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+    assert_eq!(sh(&f.origin(), &["rev-parse", "refs/heads/feature"]), previous);
+}
+
+#[test]
+fn held_git_push_does_not_follow_annotated_tags() {
+    let f = crate::git_fixture::fixture();
+    use crate::git_fixture::sh;
+    sh(&f.main(), &["config", "push.followTags", "true"]);
+    sh(&f.feature(), &["tag", "-a", "unreviewed", "-m", "fixture tag"]);
+    let reviewed = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    let petition = file_tool(&h, held_tool("git.push", json!({"repo":"demo","branch":"feature"})));
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "applied");
+    assert_eq!(sh(&f.origin(), &["rev-parse", "refs/heads/feature"]), reviewed);
+    assert!(sh(&f.origin(), &["for-each-ref", "--format=%(refname)", "refs/tags"]).is_empty());
+}
+
+#[test]
+fn held_git_merge_binds_head_sha() {
+    let f = crate::git_fixture::fixture();
+    use crate::git_fixture::{commit, sh};
+    let trunk = sh(&f.main(), &["rev-parse", "HEAD"]);
+    let previous = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    let petition = file_tool(&h, held_tool("git.merge_ff", json!({"repo":"demo","branch":"feature"})));
+    assert_eq!(petition["digest"], previous);
+    commit(&f.feature(), "changed.txt", "later");
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "stale");
+    assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), trunk);
+}
+
+fn gh_merge_home() -> (Home, crate::git_fixture::Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let f = crate::git_fixture::fixture();
+    let gh = f.root.join("gh-stub");
+    std::fs::write(f.main().join("pr-head"), "a".repeat(40)).unwrap();
+    std::fs::write(f.main().join("pr-base"), "main").unwrap();
+    std::fs::write(f.main().join("pr-base-sha"), "c".repeat(40)).unwrap();
+    std::fs::write(&gh, r#"#!/bin/sh
+case "$1 $2" in
+  'pr view') printf '{"number":7,"state":"OPEN","isCrossRepository":false,"url":"https://github.com/example/repo/pull/7","headRefOid":"%s","baseRefName":"%s","baseRefOid":"%s"}\n' "$(cat pr-head)" "$(cat pr-base)" "$(cat pr-base-sha)" ;;
+  'pr merge') printf '%s\n' "$@" > merged ;;
+  *) exit 2 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let h = Home::new(&format!("gh: '{}'\nrepos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", gh.display(), f.main().display()));
+    (h, f)
+}
+
+fn gh_merge_ritual() -> Value {
+    held_tool("gh.pr_merge", json!({"repo":"demo","number":7}))
+}
+
+#[test]
+fn held_gh_merge_binds_pr_head() {
+    let (h, f) = gh_merge_home();
+    let head = f.main().join("pr-head");
+    let invoked = f.main().join("merged");
+    let sha = "a".repeat(40);
+    let petition = file_tool(&h, gh_merge_ritual());
+    assert!(petition["digest"].as_str().unwrap().contains(&sha), "{petition}");
+    std::fs::write(&head, "b".repeat(40)).unwrap();
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "stale");
+    assert!(!invoked.exists());
+    std::fs::write(&head, &sha).unwrap();
+    h.run(json!({"target":"held-tool"}));
+    let same = h.call("petitions", json!({})).unwrap();
+    assert_eq!(permit(&h, same[0]["id"].as_str().unwrap())["decided"][0]["status"], "applied");
+    let args = std::fs::read_to_string(invoked).unwrap();
+    assert!(args.contains(&format!("--match-head-commit\n{sha}")), "{args}");
+}
+
+#[test]
+fn held_gh_merge_refuses_retargeted_base_even_at_same_sha() {
+    let (h, f) = gh_merge_home();
+    let petition = file_tool(&h, gh_merge_ritual());
+    std::fs::write(f.main().join("pr-base"), "release").unwrap();
+    let result = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(result["decided"][0]["status"], "stale", "{result}");
+    assert_ne!(result["decided"][0]["result"]["recorded"], result["decided"][0]["result"]["now"]);
+    assert!(!f.main().join("merged").exists());
+}
+
+#[test]
+fn held_gh_merge_refuses_advanced_base_sha() {
+    let (h, f) = gh_merge_home();
+    let petition = file_tool(&h, gh_merge_ritual());
+    std::fs::write(f.main().join("pr-base-sha"), "d".repeat(40)).unwrap();
+    let result = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(result["decided"][0]["status"], "stale", "{result}");
+    assert!(!f.main().join("merged").exists());
+}
+
+fn unbound_cmd_home() -> Home {
+    Home::new("commands:\n  poke: {program: /bin/true, cwd: /tmp, effect: write}\n")
+}
+
+#[test]
+fn unbound_hold_refused_at_compile() {
+    let h = unbound_cmd_home();
+    let err = h.call("compile", json!({
+        "definition":held_tool("cmd.write", json!({"command":"poke"}))
+    })).unwrap_err();
+    assert!(err.message.contains("unbound: true"), "{err:?}");
+    assert!(err.message.contains("write"), "{err:?}");
+}
+
+#[test]
+fn unbound_true_allowed_and_shown_in_petition() {
+    let h = unbound_cmd_home();
+    let mut def = held_tool("cmd.write", json!({"command":"poke"}));
+    def["steps"][0]["unbound"] = json!(true);
+    let petition = file_tool(&h, def);
+    assert_eq!(petition["unbound"], true);
+    assert_eq!(petition["digest"], Value::Null);
+    let preview = h.call("rehearse", json!({"target":"held-tool"})).unwrap();
+    assert_eq!(preview["effects"][0]["unbound"], true, "{preview}");
+    assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "applied");
+}
+
+#[test]
+fn permit_authorizes_before_probing_and_probes_once() {
+    for revoke in [false, true] {
+        let (h, dir) = cmd_home("sh", r#"["-c","echo probe >> probes; cat state.txt"]"#, "{}");
+        h.run(json!({"target":"poke"}));
+        let held = h.call("petitions", json!({})).unwrap();
+        if revoke {
+            h.call("revoke", json!({"ritual":"poke","scopes":[{"reagent":"cmd","select":["write"]}]})).unwrap();
+        }
+        let out = permit(&h, held[0]["id"].as_str().unwrap());
+        assert_eq!(out["decided"][0]["status"], if revoke { "failed" } else { "applied" }, "{out}");
+        let probes = std::fs::read_to_string(dir.join("probes")).unwrap();
+        assert_eq!(probes.lines().count(), if revoke { 1 } else { 2 });
+    }
 }
 
 /// A home whose `write-state` command is held, with `read-state` (or the
 /// given program) as its digest command, and a ritual `poke` granted it.
-fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, PathBuf) {
-    let dir = std::env::temp_dir().join(new_id("summonr-held-cmd"));
+fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, crate::store::test_support::TempDir) {
+    let dir = crate::store::test_support::TempDir::new("summonr-held-cmd");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("state.txt"), "old").unwrap();
     let d = dir.display();
@@ -104,7 +276,7 @@ fn cmd_home(digest_program: &str, digest_args: &str, essence: &str) -> (Home, Pa
 
 #[test]
 fn a_held_write_on_an_ungranted_target_is_refused_before_any_probe() {
-    let dir = std::env::temp_dir().join(new_id("summonr-held-file"));
+    let dir = crate::store::test_support::TempDir::new("summonr-held-file");
     std::fs::create_dir_all(dir.join("granted")).unwrap();
     std::fs::create_dir_all(dir.join("other")).unwrap();
     let h = Home::new("");
@@ -121,32 +293,29 @@ fn a_held_write_on_an_ungranted_target_is_refused_before_any_probe() {
     let out = h.run(json!({"target": "w"}));
     assert_ne!(out["outcome"], "returned", "{out}");
     assert_eq!(h.petitions(), 0, "no petition for a write no grant covers");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn a_held_write_whose_target_cannot_be_digested_is_not_held() {
-    let (h, dir) = cmd_home("\"false\"", "[]", "{}");
+    let (h, _dir) = cmd_home("\"false\"", "[]", "{}");
     let out = h.run(json!({"target": "poke"}));
     assert_ne!(out["outcome"], "returned", "{out}");
     assert_eq!(h.petitions(), 0, "an unbound petition would let approval write whatever is there now");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn a_digest_command_keeps_to_the_run_time_limit() {
-    let (h, dir) = cmd_home("sleep", "[\"5\"]", "{time: 1s}");
+    let (h, _dir) = cmd_home("sleep", "[\"5\"]", "{time: 1s}");
     let started = std::time::Instant::now();
     let out = h.run(json!({"target": "poke"}));
     assert!(started.elapsed() < std::time::Duration::from_secs(4), "{out}");
     assert_ne!(out["outcome"], "returned", "{out}");
     assert_eq!(h.petitions(), 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn a_held_write_on_a_large_file_is_bound_to_its_digest() {
-    let dir = std::env::temp_dir().join(new_id("summonr-held-big"));
+    let dir = crate::store::test_support::TempDir::new("summonr-held-big");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("big.txt"), vec![b'a'; 1_100_000]).unwrap();
     let h = Home::new("");
@@ -167,5 +336,51 @@ fn a_held_write_on_a_large_file_is_bound_to_its_digest() {
     let out = permit(&h, list[0]["id"].as_str().unwrap());
     assert_eq!(out["decided"][0]["status"], "stale", "{out}");
     assert_eq!(std::fs::read_to_string(dir.join("big.txt")).unwrap(), "changed by hand");
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The redact-document shape: one held write. Permitting the ritual's
+/// authority petition grants a scope and writes nothing; permitting one held
+/// write performs that write only.
+#[test]
+fn a_permitted_grant_writes_nothing_and_one_permitted_write_leaves_the_other_pending() {
+    let h = Home::new("");
+    let out = h.root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let root = out.to_str().unwrap();
+    h.inscribe_def(
+        json!({"ritual": "redact", "inputs": {"path": {"type": "string"}},
+               "reagents": {"file": {"select": ["write_text"]}},
+               "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+               "steps": [{"id": "write_out", "operation": "file.write_text", "hold": true,
+                          "arguments": {"root": root, "path": "${inputs.path}", "text": "[REDACTED]"}}],
+               "return": {"v": "${steps.write_out.output}"}}),
+        false,
+    );
+    let asked = h.call("petition_request", json!({"ritual": "redact"})).unwrap();
+    let grant_id = asked["petitions"][0].as_str().unwrap().to_string();
+    assert_eq!(asked["petitions"].as_array().unwrap().len(), 1, "{asked}");
+    let granted = permit(&h, &grant_id);
+    assert_eq!(granted["decided"][0]["operation"], "authority.grant", "{granted}");
+    assert_eq!(granted["decided"][0]["status"], "applied", "{granted}");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "a permitted grant writes no file");
+
+    let runs: Vec<String> = ["a.txt", "b.txt"]
+        .iter()
+        .map(|path| h.run(json!({"target": "redact", "args": {"path": path}}))["id"].as_str().unwrap().to_string())
+        .collect();
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let held = |path: &str| {
+        let p = pending.as_array().unwrap().iter().find(|p| p["arguments"]["path"] == path).unwrap_or_else(|| panic!("{path}: {pending}"));
+        (p["id"].as_str().unwrap().to_string(), p["summon"].as_str().unwrap().to_string())
+    };
+    let ((a, a_run), (b, b_run)) = (held("a.txt"), held("b.txt"));
+    assert_eq!((a_run, b_run), (runs[0].clone(), runs[1].clone()), "each held write belongs to its own run");
+
+    let decided = permit(&h, &a);
+    assert_eq!(decided["decided"].as_array().unwrap().len(), 1, "{decided}");
+    assert_eq!((decided["decided"][0]["id"].as_str(), decided["decided"][0]["status"].as_str()), (Some(a.as_str()), Some("applied")));
+    assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "[REDACTED]");
+    assert!(!out.join("b.txt").exists(), "permitting a.txt does not write b.txt");
+    let still = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(still.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), [b.as_str()]);
 }

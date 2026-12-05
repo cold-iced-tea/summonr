@@ -238,7 +238,7 @@ fn perf_bench_query_plans_at_scale() {
             for c in 0..=100 {
                 let (id, parent) = if c == 0 { (root.clone(), None) } else { (format!("s-{r}-{c}"), Some(root.clone())) };
                 tx.execute(
-                    "INSERT INTO summons (id, parent, ritual, version, hash, status, outcome, started, ended, inputs, essence, result) VALUES (?1, ?2, 'r', 1, 'h', 'ended', 'returned', ?3, ?3, '{}', '{}', '{}')",
+                    "INSERT INTO summons (id, parent, ritual, version, hash, status, started, inputs, essence, result) VALUES (?1, ?2, 'r', 1, 'h', 'running', ?3, '{}', '{}', '{}')",
                     params![id, parent, (r * 1000 + c) as i64],
                 ).unwrap();
                 for seq in 1..=10 {
@@ -247,6 +247,10 @@ fn perf_bench_query_plans_at_scale() {
                         params![id, seq, seq],
                     ).unwrap();
                 }
+                tx.execute(
+                    "UPDATE summons SET status='ended', outcome='returned', ended=started WHERE id=?1",
+                    [&id],
+                ).unwrap();
             }
         }
         tx.commit().unwrap();

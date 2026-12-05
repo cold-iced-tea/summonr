@@ -85,6 +85,7 @@ pub fn state_word(status: &str, outcome: Option<&str>) -> (&'static str, Ink) {
             Outcome::Cancelled => ("BANISHED", Ink::Dim),
             Outcome::Interrupted => ("LOST", Ink::Rubric),
             Outcome::Unverified => ("UNVERIFIED", Ink::Ember),
+            Outcome::Drifted => ("DRIFTED", Ink::Rubric),
         };
     }
     if outcome.is_some() {

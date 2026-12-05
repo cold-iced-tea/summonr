@@ -291,11 +291,16 @@ impl Monitor {
                     };
                     self.questions.push((
                         step.into(),
-                        format!(
-                            "Allow {} {}?",
-                            p["operation"].as_str().unwrap_or("operation"),
-                            p["arguments"]
-                        ),
+                        match (p["operation"].as_str(), p["arguments"]["path"].as_str()) {
+                            (Some("file.write_text"), Some(path)) => {
+                                format!("Review file write: {path}")
+                            }
+                            (Some("authority.grant"), _) => {
+                                "Review a request for standing permission".into()
+                            }
+                            (Some(op), _) => format!("Review requested action: {op}"),
+                            _ => "Review requested action".into(),
+                        },
                     ));
                 }
             }

@@ -1,0 +1,27 @@
+{
+ "target": "e46f3f5",
+ "source": "fix commits 885054f",
+ "total": 2,
+ "by_file": {
+  "src/ipc_frame.rs": [
+   {
+    "id": "885054f:src/ipc_frame.rs:1",
+    "text": "s.flush()\n}\npub fn read_frame(s: &mut UnixStream) -> std::io::Result<Option<Value>> {\nlet mut len = [0u8; 4];\nmatch s.read_exact(&mut len) {\nOk(()) => {}\nErr(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),\nErr(e) => return Err(e),\n}\nlet n = u32::from_be_bytes(len) as usize;\nif n > MAX_FRAME {\nreturn Err(std::io::Error::other(\"frame too large\"));"
+   },
+   {
+    "id": "885054f:src/ipc_frame.rs:2",
+    "text": ".map(Some)\n.map_err(std::io::Error::other)\n}"
+   }
+  ]
+ },
+ "fix_commit": "885054f",
+ "dirs": [
+  "src"
+ ],
+ "category": "input-validation",
+ "tags": [
+  "ipc",
+  "truncated-header"
+ ],
+ "summary": "A truncated IPC frame header was reported as a clean end of stream."
+}

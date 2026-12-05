@@ -416,11 +416,8 @@ impl Reagent for Cmd {
                 let (cmd_name, cmd_cfg) = (prepared.name, prepared.cfg);
                 if name == "write" {
                     if let Some(want) = auth.expected_digest {
-                        if target_digest(Some(cfg), args, auth.deadline)?.as_deref() != Some(want) {
-                            return Err(Fail::Denied(format!(
-                                "resource state for command `{cmd_name}` changed after its petition was filed"
-                            )));
-                        }
+                        reagent::verify_digest(want, target_digest(Some(cfg), args, auth.deadline),
+                            format!("resource state for command `{cmd_name}` changed after its petition was filed"))?;
                     }
                 }
                 match prepared.run(auth.deadline, cfg) {
@@ -466,7 +463,7 @@ impl Reagent for Cmd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::{new_id, CommandParam};
+    use crate::util::CommandParam;
     use std::collections::HashSet;
     use std::sync::Mutex;
 
@@ -534,7 +531,7 @@ mod tests {
 
     /// Run one configured command (given as config.yaml text) with `params`.
     fn run_one(yaml: &str, params: Value) -> Result<Value, Fail> {
-        let dir = std::env::temp_dir().join(new_id("summonr-cmd"));
+        let dir = crate::store::test_support::TempDir::new("summonr-cmd");
         std::fs::create_dir_all(&dir).unwrap();
         let text = yaml.replace("CWD", &dir.to_string_lossy());
         let cmd: CommandConfig = serde_yaml::from_str(&text).unwrap();
@@ -552,9 +549,7 @@ mod tests {
             expected_digest: None,
             config: Some(&cfg),
         };
-        let out = Cmd.call(None, "read", &json!({"command": "c", "params": params}), &auth);
-        std::fs::remove_dir_all(&dir).ok();
-        out
+        Cmd.call(None, "read", &json!({"command": "c", "params": params}), &auth)
     }
 
     #[test]
@@ -621,7 +616,7 @@ mod tests {
 
     #[test]
     fn cmd_read_enforces_grants_enums_and_flag_injection() {
-        let dir = std::env::temp_dir().join(new_id("summonr-cmd"));
+        let dir = crate::store::test_support::TempDir::new("summonr-cmd");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = test_cfg(&dir);
         let grants = vec![reagent::need(
@@ -679,12 +674,11 @@ mod tests {
             matches!(wrong_effect, Err(Fail::Denied(_))),
             "{wrong_effect:?}"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn cmd_write_verifies_resource_digest_against_stale_mutations() {
-        let dir = std::env::temp_dir().join(new_id("summonr-cmd-digest"));
+        let dir = crate::store::test_support::TempDir::new("summonr-cmd-digest");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("state.txt"), "v1").unwrap();
         let cfg = test_cfg(&dir);
@@ -710,7 +704,7 @@ mod tests {
             config: Some(&cfg),
         };
         let res = Cmd.call(None, "write", &args, &stale_auth);
-        assert!(matches!(res, Err(Fail::Denied(_))), "{res:?}");
+        assert!(matches!(res, Err(Fail::Stale { .. })), "{res:?}");
         assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "tampered");
 
         // Restore v1 -> permit succeeds!
@@ -722,6 +716,5 @@ mod tests {
         let out = Cmd.call(None, "write", &args, &ok_auth).unwrap();
         assert_eq!(out["passed"], true);
         assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "v2");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

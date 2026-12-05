@@ -1,0 +1,30 @@
+{
+ "target": "1c10ae7",
+ "source": "fix commits 810c381",
+ "total": 2,
+ "by_file": {
+  "src/core/rites.rs": [
+   {
+    "id": "810c381:src/core/rites.rs:1",
+    "text": "// Render stage inputs from rite inputs + upstream accepted outputs.\nlet mut stages_env = Map::new();\nfor dep in &st_decl.after {\nif let Some(d) = stage_map.get(dep) {\nstages_env.insert(\ndep.clone(),\njson!({\"output\": d.output.clone().unwrap_or(Value::Null)}),\n);\n}"
+   }
+  ],
+  "src/rite.rs": [
+   {
+    "id": "810c381:src/rite.rs:2",
+    "text": "}\n/// Compute transitive upstream ancestors of `stage_id`.\nfn ancestors_of(stages: &[StageDecl], stage_id: &str) -> BTreeSet<String> {\nlet by_id: BTreeMap<&str, &StageDecl> = stages.iter().map(|s| (s.id.as_str(), s)).collect();\nlet mut out = BTreeSet::new();\nlet mut q = VecDeque::new();"
+   }
+  ]
+ },
+ "fix_commit": "810c381",
+ "dirs": [
+  "src",
+  "src/core"
+ ],
+ "category": "logic-state",
+ "tags": [
+  "rites",
+  "stage-dependencies"
+ ],
+ "summary": "Stages could reference a transitive ancestor at validation time but could not read its output at runtime."
+}

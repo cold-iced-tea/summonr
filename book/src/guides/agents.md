@@ -18,6 +18,7 @@ Without `--name`, configure your MCP client to launch the Summonr executable wit
 | `record_ritual` | Run a saved name and record model/tool calls into a named core-managed cassette |
 | `replay_ritual` | Replay a saved name offline from a named core-managed cassette (writes simulated) |
 | `compile_ritual` | Validate and type-check an inline ritual definition offline (no host file reads) |
+| `propose_ritual` | Submit an inline definition for owner review and receive a proposal ID and content hash |
 | `drill_ritual` | Run inline scripted drill cases against a saved ritual without real model calls or live writes |
 | `check_run` | Retrieve state/result, optionally waiting up to 300 seconds |
 | `get_record` | Retrieve a run's full record and bounded/paginated event trace |
@@ -27,6 +28,30 @@ Without `--name`, configure your MCP client to launch the Summonr executable wit
 Named cassettes belong to whoever recorded them: the owner, each familiar and each pact have their own, so one agent cannot replay or overwrite another's recordings.
 
 Arguments are validated before connecting to the core. Unknown keys, malformed types, out-of-range waits, and file paths in place of saved names are refused. `preview_ritual` may inspect a backend fingerprint when a baseline exists; use the offline compiler for a check that makes no backend requests.
+
+## Let an agent draft a ritual
+
+Proposal review in this preview uses the local owner CLI. Cores configured for signed-only operator requests (`rbac.enforce: true`) do not accept new proposals.
+
+For a first run, create a familiar with `summonr familiar new drafter` and connect the agent to `summonr mcp --name drafter`. Ask it to submit the contents of `tests/fixtures/rituals/total-receipt.yaml` from the source checkout to `propose_ritual` in the `definition` argument. Use a fresh Summonr home or choose a new ritual name for this example. The agent gets back a proposal ID, the ritual name, a content hash, and its review status. Inline YAML or JSON text is limited to 128 KiB. Child ritual references resolve to saved versions visible to the submitter.
+
+In your terminal, use the ID from the agent's response in place of `ID`:
+
+```bash
+summonr proposal list
+summonr proposal show ID
+```
+
+Read the proposed definition and its review before deciding. The receipt example parses JSON and adds integer amounts, with a budget of zero model requests. Accepting saves the reviewed ritual. To discard a pending proposal, use `summonr proposal reject ID`.
+
+```bash
+summonr proposal accept ID
+summonr familiar allow drafter total-receipt
+```
+
+The second command lets this familiar call the saved ritual. For procedures that use scoped tools, the owner separately grants the required tool permissions. Ask the familiar to call `run_ritual` with name `total-receipt`, its reviewed `expected_hash`, and input `{"text":"{\"amounts_minor\":[100,25]}"}`. The result is `{"total_minor":125}`.
+
+The list shows pending proposals. An owner can inspect a decided proposal by ID after restarting the core. Resending identical source from the same familiar returns its previous proposal and status. To revise a draft, send the revised source and review its new ID. Up to 256 proposals can await review at once. A decision frees one queue slot.
 
 ## Pin what you reviewed
 
@@ -62,7 +87,7 @@ Task data is not a summary. Arrays remain arrays, long strings remain complete, 
 
 Over stdio, up to 8 tool calls run at once, so `stop_run` or `check_run` answers while a `run_ritual` is still waiting. Replies arrive in completion order; match them to requests by JSON-RPC `id`. A ninth concurrent call is refused at once with a "server busy" error; retry it when a reply arrives.
 
-`running` means poll the same ID. `exhausted`, `interrupted`, and `unverified` require inspecting partial work. A `returned` batch may still contain failed, abstained, or held items when its loop uses `on_failure: continue`; inspect item states and effects, not just the outer outcome.
+`running` means poll the same ID. `exhausted`, `interrupted`, and `unverified` require inspecting partial work. `drifted` occurs when `replay_ritual` is run with `strict: true` and recorded entries go unused. A `returned` batch may still contain failed, abstained, or held items when its loop uses `on_failure: continue`; inspect item states and effects, not just the outer outcome.
 
 ## Authority stays outside the caller
 

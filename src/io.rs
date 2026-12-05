@@ -35,9 +35,9 @@ pub trait Io: Send + Sync {
         false
     }
 
-    /// True when a call to `operation` is answered with what it would do
-    /// rather than done. Decided by the `Io` from the operation's declared
-    /// effect (`cfg` knows the owner's MCP reagents), never from output.
+    /// True when this mode suppresses the real effect. It may report a
+    /// simulated write or refuse an exec operation. This depends on the
+    /// tool's declared effect, never on its output.
     fn simulates(&self, _operation: &str, _cfg: Option<&crate::util::Config>) -> bool {
         false
     }
@@ -79,8 +79,8 @@ impl Io for Live {
 
 /// Wraps another `Io` so writes are authorized and then answered with what
 /// they would do, never performed. Reads, pure tools and model calls pass
-/// through. A simulated write never reaches the inner `Io`, so it is neither
-/// recorded nor looked up in a cassette.
+/// through. Simulated writes and refused exec operations never reach the
+/// inner `Io`, so they are neither recorded nor looked up in a cassette.
 pub struct Simulate {
     inner: Arc<dyn Io>,
 }
@@ -124,15 +124,13 @@ impl Io for Simulate {
         if !is_write(auth.config, operation) {
             return self.inner.call(root, operation, args, auth);
         }
-        reagent::authorize(root, operation, args, auth)?;
-        Ok(serde_json::json!({"simulated": true, "operation": operation, "arguments": args}))
+        simulated_call(root, operation, args, auth)
     }
 }
 
-/// A sandboxed drill's writes: local ones (git, file, trial, cmd) are
-/// performed for real, against the sandbox's temporary copies, which are the
-/// only repositories, roots and commands its core knows; every other write
-/// (gh, http, mail, MCP, wasm) is simulated as in an ordinary drill.
+/// A sandboxed drill can perform local writes and exec operations against
+/// temporary copies. A replay still refuses exec, and remote writes are
+/// simulated as in an ordinary drill.
 pub struct Sandboxed {
     inner: Arc<dyn Io>,
 }
@@ -157,7 +155,8 @@ impl Io for Sandboxed {
     }
 
     fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
-        is_write(cfg, operation) && !Self::local(operation)
+        (is_write(cfg, operation) && !Self::local(operation))
+            || (self.offline() && is_exec(cfg, operation))
     }
 
     fn chat(
@@ -180,8 +179,7 @@ impl Io for Sandboxed {
         if !self.simulates(operation, auth.config) {
             return self.inner.call(root, operation, args, auth);
         }
-        reagent::authorize(root, operation, args, auth)?;
-        Ok(serde_json::json!({"simulated": true, "operation": operation, "arguments": args}))
+        simulated_call(root, operation, args, auth)
     }
 }
 
@@ -247,16 +245,17 @@ impl Io for Scripted {
         step: &str,
         _req: backend::ChatReq,
     ) -> Result<backend::ChatResp, String> {
+        let key = step.rsplit(['/', '>']).next().unwrap_or(step);
         let answer = self
             .answers
             .lock()
             .unwrap()
-            .get_mut(step)
+            .get_mut(key)
             .and_then(VecDeque::pop_front)
-            .or_else(|| self.defaults.get(step).cloned());
+            .or_else(|| self.defaults.get(key).cloned());
         let Some(answer) = answer else {
-            self.missed.lock().unwrap().push(step.to_string());
-            return Err(format!("drill gave no answer for model step `{step}`"));
+            self.missed.lock().unwrap().push(key.to_string());
+            return Err(format!("drill gave no answer for model step `{key}`"));
         };
         let content = match answer {
             Value::Object(m) if m.len() == 1 && m.get("error").is_some_and(Value::is_string) => {
@@ -276,6 +275,7 @@ impl Io for Scripted {
             total_ms: 0,
             payload: serde_json::json!({"backend": "scripted", "step": step}),
             constrained: false,
+            schema_carried: "none",
             token_confidence: "exact",
             provider_cost_microusd: None,
         })
@@ -292,9 +292,8 @@ impl Io for Scripted {
     }
 }
 
-/// Anything not known to be a read or pure is a write: a built-in write, an
-/// owner-configured MCP tool (whose default effect is write) and an unknown
-/// operation alike. A simulation that guessed otherwise would perform it.
+/// For effect gating, treat everything except known reads and pure tools as a
+/// write. Exec also gets an explicit refusal before any simulated result.
 fn is_write(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
     !matches!(effect(cfg, operation), Some("read" | "pure"))
 }
@@ -303,6 +302,28 @@ fn is_write(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
 /// it is never recorded and a replay computes it live, metered as live.
 fn is_pure(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
     effect(cfg, operation) == Some("pure")
+}
+
+fn is_exec(cfg: Option<&crate::util::Config>, operation: &str) -> bool {
+    effect(cfg, operation) == Some(reagent::EXEC_EFFECT)
+}
+
+fn refuse_exec(operation: &str, auth: &reagent::Authority) -> Result<(), reagent::Fail> {
+    if is_exec(auth.config, operation) {
+        return Err(reagent::Fail::Failed("not simulated: exec effect".into()));
+    }
+    Ok(())
+}
+
+fn simulated_call(
+    root: Option<&str>,
+    operation: &str,
+    args: &Value,
+    auth: &reagent::Authority,
+) -> Result<Value, reagent::Fail> {
+    reagent::authorize(root, operation, args, auth)?;
+    refuse_exec(operation, auth)?;
+    Ok(serde_json::json!({"simulated": true, "operation": operation, "arguments": args}))
 }
 
 /// The one effect classification the executor also uses.
@@ -363,18 +384,37 @@ impl Io for Recording {
         step: &str,
         req: backend::ChatReq,
     ) -> Result<backend::ChatResp, String> {
-        let hash = cassette::model_hash(model, &req);
-        let resp = self.inner.chat(base_url, model, step, req)?;
-        self.append(Entry::Model {
-            step: step.to_string(),
-            model: model.to_string(),
-            request_hash: hash,
-            payload: resp.payload.clone(),
-            content: resp.content.clone(),
-            prompt_tokens: resp.prompt_tokens,
-            output_tokens: resp.output_tokens,
-        })?;
-        Ok(resp)
+        let hash = cassette::model_hash_v2(step, model, &req);
+        let result = self.inner.chat(base_url, model, step, req);
+        match &result {
+            Ok(resp) => {
+                self.append(Entry::Model {
+                    step: step.to_string(),
+                    model: model.to_string(),
+                    request_hash: hash,
+                    payload: resp.payload.clone(),
+                    content: resp.content.clone(),
+                    prompt_tokens: resp.prompt_tokens,
+                    output_tokens: resp.output_tokens,
+                    status: Some("ok".into()),
+                    error: None,
+                })?;
+            }
+            Err(err) => {
+                self.append(Entry::Model {
+                    step: step.to_string(),
+                    model: model.to_string(),
+                    request_hash: hash,
+                    payload: Value::Null,
+                    content: String::new(),
+                    prompt_tokens: 0,
+                    output_tokens: 0,
+                    status: Some("error".into()),
+                    error: Some(err.clone()),
+                })?;
+            }
+        }
+        result
     }
 
     fn call(
@@ -404,18 +444,20 @@ impl Io for Recording {
     }
 }
 
-/// Answers model calls and non-pure tool calls from a cassette and never
-/// touches a backend or reagent effect. Tool calls are authorized first, so a
+/// Answers model calls and replayable tool calls from a cassette. Exec
+/// operations are refused. Tool calls are authorized first, so a
 /// recording never widens authority. Entries are matched by request hash,
 /// first in first out. Pure tools are computed live, through the same
 /// metering a live run applies, and any recorded entry for them is ignored.
 /// The core always wraps a replay in `Simulate`, so writes are never looked up.
 pub struct Replay {
+    version: u32,
     queues: Mutex<HashMap<String, VecDeque<Entry>>>,
 }
 
 impl Replay {
     pub fn new(cassette: Cassette) -> Self {
+        let version = cassette.cassette_version;
         let mut queues: HashMap<String, VecDeque<Entry>> = HashMap::new();
         for entry in cassette.entries {
             let key = match &entry {
@@ -426,6 +468,7 @@ impl Replay {
             queues.entry(key).or_default().push_back(entry);
         }
         Replay {
+            version,
             queues: Mutex::new(queues),
         }
     }
@@ -437,11 +480,53 @@ impl Replay {
     fn pop(&self, hash: &str) -> Option<Entry> {
         self.queues.lock().unwrap().get_mut(hash)?.pop_front()
     }
+
+    /// Recorded model calls and read tool calls that were never consumed
+    /// during this replay, grouped by step id (or operation name) and count.
+    /// Recorded writes (always simulated on replay) and pure tools (computed
+    /// live on replay) are excluded.
+    pub fn unused_entries(&self, cfg: Option<&crate::util::Config>) -> BTreeMap<String, usize> {
+        let queues = self.queues.lock().unwrap();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for q in queues.values() {
+            for entry in q {
+                match entry {
+                    Entry::Model { step, .. } => {
+                        *counts.entry(step.clone()).or_default() += 1;
+                    }
+                    Entry::Tool { operation, .. }
+                        if !is_write(cfg, operation) && !is_pure(cfg, operation) =>
+                    {
+                        *counts.entry(operation.clone()).or_default() += 1;
+                    }
+                    Entry::Tool { .. } => {}
+                }
+            }
+        }
+        counts
+    }
+}
+
+pub fn format_unused_warning(unused: &BTreeMap<String, usize>) -> String {
+    let total: usize = unused.values().sum();
+    let noun = if total == 1 { "entry" } else { "entries" };
+    let list: Vec<String> = unused
+        .iter()
+        .map(|(step, count)| format!("{step} ({count})"))
+        .collect();
+    format!(
+        "replay did not use {total} recorded {noun}: {}",
+        list.join(", ")
+    )
 }
 
 impl Io for Replay {
     fn offline(&self) -> bool {
         true
+    }
+
+    fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
+        is_exec(cfg, operation)
     }
 
     fn chat(
@@ -451,28 +536,50 @@ impl Io for Replay {
         step: &str,
         req: backend::ChatReq,
     ) -> Result<backend::ChatResp, String> {
-        let hash = cassette::model_hash(model, &req);
+        let hash = if self.version == cassette::CASSETTE_VERSION_V1 {
+            cassette::model_hash(model, &req)
+        } else {
+            cassette::model_hash_v2(step, model, &req)
+        };
         match self.pop(&hash) {
+            Some(Entry::Model {
+                error: Some(err), ..
+            }) => Err(err),
             Some(Entry::Model {
                 payload,
                 content,
                 prompt_tokens,
                 output_tokens,
+                error: None,
                 ..
-            }) => Ok(backend::ChatResp {
-                content,
-                done_reason: None,
-                prompt_tokens,
-                output_tokens,
-                load_ms: 0,
-                prompt_ms: 0,
-                eval_ms: 0,
-                total_ms: 0,
-                payload,
-                constrained: false,
-                token_confidence: "exact",
-                provider_cost_microusd: None,
-            }),
+            }) => {
+                // A matching key includes the resolved declaration, so the
+                // current prompt mode is also the recorded prompt mode.
+                let attunement = backend::split_model(model).ok()
+                    .and_then(|(provider, label)| backend::attunement_for(provider, label));
+                let schema_carried = if req.schema.is_some()
+                    && attunement.and_then(|level| level.schema) == Some(crate::util::SchemaMode::Prompt)
+                {
+                    "prompt"
+                } else {
+                    "none"
+                };
+                Ok(backend::ChatResp {
+                    content,
+                    done_reason: None,
+                    prompt_tokens,
+                    output_tokens,
+                    load_ms: 0,
+                    prompt_ms: 0,
+                    eval_ms: 0,
+                    total_ms: 0,
+                    payload,
+                    constrained: false,
+                    schema_carried,
+                    token_confidence: "exact",
+                    provider_cost_microusd: None,
+                })
+            }
             _ => Err(format!(
                 "no recording for model step `{step}` (request {}); re-record the cassette",
                 &hash[..12]
@@ -491,6 +598,7 @@ impl Io for Replay {
             return Live.call(root, operation, args, auth);
         }
         reagent::authorize(root, operation, args, auth)?;
+        refuse_exec(operation, auth)?;
         let hash = cassette::tool_hash(operation, args);
         match self.pop(&hash) {
             Some(Entry::Tool {
@@ -532,6 +640,7 @@ mod tests {
             settings: &settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         };
         let resp = Live
@@ -567,6 +676,7 @@ mod tests {
             settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         }
     }
@@ -763,9 +873,10 @@ mod tests {
             settings: &settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         };
-        let hash = cassette::model_hash("mock/keyword", &mk("original"));
+        let hash = cassette::model_hash_v2("classify", "mock/keyword", &mk("original"));
         let c = Cassette {
             entries: vec![Entry::Model {
                 step: "classify".into(),
@@ -775,6 +886,8 @@ mod tests {
                 content: "{\"a\":1}".into(),
                 prompt_tokens: 7,
                 output_tokens: 3,
+                status: Some("ok".into()),
+                error: None,
             }],
             ..Cassette::default()
         };
@@ -991,6 +1104,7 @@ mod tests {
             settings,
             timeout: None,
             max_output_tokens: None,
+            provider_output_tokens: None,
             images: &[],
         }
     }
@@ -1049,5 +1163,44 @@ mod tests {
     fn offline_flags() {
         assert!(!Live.offline());
         assert!(Replay::new(Cassette::default()).offline());
+    }
+
+    #[test]
+    fn recording_captures_failed_model_attempts_and_replays_in_order() {
+        let dir = std::env::temp_dir().join(format!("rec-fail-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fail.json");
+
+        let answers = BTreeMap::from([(
+            "ask".to_string(),
+            vec![json!({"error": "transient timeout"}), json!("recovered")],
+        )]);
+        let scripted = Arc::new(Scripted::new(answers, Arc::new(Live)));
+        let rec = Recording::new(scripted, path.clone()).unwrap();
+        let settings = BTreeMap::new();
+        let req = || ChatReq {
+            model: "m",
+            system: "s",
+            user: "hi",
+            schema: None,
+            settings: &settings,
+            timeout: None,
+            max_output_tokens: None,
+            provider_output_tokens: None,
+            images: &[],
+        };
+
+        let first = rec.chat("u", "mock/m", "ask", req());
+        assert_eq!(first.err().unwrap(), "transient timeout");
+        let second = rec.chat("u", "mock/m", "ask", req()).unwrap();
+        assert_eq!(second.content, "recovered");
+
+        let replay = Replay::load(&path).unwrap();
+        let r1 = replay.chat("u", "mock/m", "ask", req());
+        assert_eq!(r1.err().unwrap(), "transient timeout");
+        let r2 = replay.chat("u", "mock/m", "ask", req()).unwrap();
+        assert_eq!(r2.content, "recovered");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

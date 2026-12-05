@@ -374,11 +374,8 @@ impl Reagent for Http {
         let is_write = matches!(name, "post" | "put" | "patch" | "delete");
         if is_write {
             if let Some(want) = auth.expected_digest {
-                if target_digest(auth.config, args)?.as_deref() != Some(want) {
-                    return Err(Fail::Denied(
-                        "HTTP resource changed after this petition was filed".into(),
-                    ));
-                }
+                reagent::verify_digest(want, target_digest(auth.config, args),
+                    "HTTP resource changed after this petition was filed")?;
             }
         }
         let mut req = match name {

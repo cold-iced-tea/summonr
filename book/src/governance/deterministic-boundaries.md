@@ -1,6 +1,6 @@
 # Deterministic Boundaries & Redaction
 
-**Mapped controls:** SOC 2 **CC6.1, CC6.6, CC6.7, PI1.4** · ISO 27001 **A.5.12 (Classification of information), A.8.11 (Data masking), A.8.12 (Data leakage prevention)**
+**Supports evidence for:** SOC 2 **CC6.1, CC6.6, CC6.7, PI1.4** · ISO 27001 **A.5.12 (Classification of information), A.8.11 (Data masking), A.8.12 (Data leakage prevention)**
 
 In an unconstrained agent loop, the LLM directly selects tools, constructs arbitrary arguments, and sees raw secrets in its context window. Safety depends on the model obeying system prompts—a probabilistic control that fails under prompt injection or model drift.
 
@@ -22,7 +22,7 @@ To prevent sensitive data (PII, credentials, account numbers) from leaking to ex
 1. **Scoped read (`file.read`):** The ritual reads only from an owner-granted directory root (`on: { root: ... }`). Path traversal (`..`, symlink escapes outside the root) is rejected in `src/reagent.rs` before the file is opened.
 2. **Bounded judgment (`model:`):** The model identifies sensitive spans and returns structured JSON (e.g., exact substrings or categories) validated against a strict JSON Schema. The model has no write capability.
 3. **Deterministic transform (`data.*` or WASI `wasm_reagents`):** Deterministic code applies the redaction masks (e.g., `[REDACTED]`) and verifies that no prohibited patterns remain.
-4. **Human-in-the-loop gate (`hold: true`):** High-risk writes can be held as a **petition** (`src/core/petitions.rs`) bound to the SHA-256 `target_digest` of the destination state. Nothing is written until an authorized reviewer approves the exact digest-bound payload.
+4. **Human-in-the-loop gate (`hold: true`):** A held write becomes a **petition** with the adapter's target binding. An operation without a binding requires explicit `unbound: true`, which is visible in the review. The adapter checks the recorded binding after authorization and before the write.
 5. **Scoped write (`file.write`):** The redacted artifact is written only to the explicitly granted output root, protected by an idempotency fence (`src/core.rs`, `fence_acquire`) so retries never duplicate side effects.
 
 See the concrete `redact-document.yaml` walkthrough in `README.md` for a full end-to-end ritual example.

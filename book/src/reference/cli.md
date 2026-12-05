@@ -16,8 +16,9 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `invoke` | `run` | Execute a saved ritual, or a ritual file |
 | `rehearse` | `run --dry-run` | Validate and preview an invocation, executing nothing |
 | `inscribe` | `save` | Save a ritual file as a new version; given a directory, save every ritual in it (`*.yaml`, `*.yml`, not drills or rites) with children before the parents that call them, refusing a cycle before saving anything |
+| `offering` | `proposal` | Review agent drafts with `list` and `show ID`. Use `accept ID` to save the reviewed ritual or `reject ID` to decline it. [Walkthrough](../guides/agents.md#let-an-agent-draft-a-ritual) |
 | `grimoire` | `rituals` | List saved rituals; `grimoire read NAME` shows one |
-| `grant` | `allow` | Authorize a ritual to use reagent tools within a scope; several tools go comma-separated (`--select list,read_text`). `allow check [RITUAL]` lists what a ritual and the children it calls declare under `requires` but have not been granted, with the `allow` command for each (no name: every ritual). A child runs under its caller's grants, so it needs its own only to be invoked directly |
+| `grant` | `allow` | Authorize the current ritual content to use reagent tools within a scope. Use comma-separated tool names with `--select`. `allow check [RITUAL]` lists missing grants. `allow RITUAL --confirm` reviews suspended grants and shows what changed. Add `--hash H` with the reviewed hash to confirm |
 | `revoke` | `disallow` | Withdraw matching authority |
 | `circle` | `list` | List active summons |
 | `console` | `shell` | Open the persistent command workbench |
@@ -41,8 +42,9 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `familiar register-grant FILE` | | Register an offline-signed familiar grant `FILE` (verified against `config/root.pub`) |
 | `assay` | `test` | Run an assay set; record a baseline or check drift |
 | `assay compare A B` | | Compare two assay accounts `A` and `B` side by side |
+| `attune PROVIDER/MODEL` | `probe PROVIDER/MODEL` | Probe live schema, seed, and output-cap behavior and record the report. [Provider attunement](../attune.md) |
 | `satchel` | `tools` | List reagents and their tools |
-| `petition` | `approval` | List held operations; `permit` / `deny` by id or `all` |
+| `petition` | `approval` | Review pending requests by ID. Permitting `authority.grant` gives the ritual standing permission. Permitting a held tool call authorizes that one call. `all` selects every pending request |
 | `glean` | `sample` | Sample real runs as unlabeled assay cases |
 | `drill R against FILE [given k=v ...]` | `cases R --against FILE [--arg k=v ...]` | Run a ritual against scripted model answers and expected outcomes; never contacts a model, never performs a write. Each repeatable input override applies to every case and takes precedence over the case’s input. A missing drill file is exit 3. Exit 14 if any case fails |
 | `mcp` | | Serve rituals over MCP: `mcp` (stdio) or `mcp http ADDR:PORT` |
@@ -61,10 +63,13 @@ Scripts and agents should use the flag spelling with `--json`. `summonr help` li
 | `given k=v ...` | `--arg k=v ...` | Ritual inputs |
 | `reading k=PATH ...` | `--arg-file k=PATH ...` | Ritual inputs whose values are a regular file's UTF-8 text, read by the CLI (at most 1 MiB each), with one trailing newline dropped (as `$(cat FILE)` would), then converted like `given` values; an input may not come from both |
 | `as NAME` | `--name NAME` | Assign a name (for example, when inscribing) |
+| `attuning PROVIDER` | `--attune PROVIDER` | Grant or withdraw permission to probe a provider with `familiar allow` or `familiar withdraw` |
 | `returning json` | `--json` | Answer as a JSON envelope |
 | `then return [json]` | `--wait [--json]` | Wait for completion |
 | `within 5m` | `--timeout 5m` | Bound the wait, not the work |
 | `from R` | `--from R` | Open a reagent scope (grants) |
+| `confirm` | `--confirm` | Review suspended grants from the owner's local socket. Include the reviewed hash to confirm |
+| `hash H` | `--hash H` | Require the named ritual's current hash to match the reviewed hash when granting or confirming authority |
 | `selecting a b` | `--select a,b` | Select tools in the open scope |
 | `all` | `--all` | Select every tool in the open scope |
 | `on k=v` | `--on k=v` | Resource scope of a permission |
@@ -109,7 +114,7 @@ summonr run classify-message --version 1 --arg text="..." --set temperature=0 --
 
 # grants
 summonr grant inbox-triage from mail selecting search read on folder=Inbox
-summonr allow inbox-triage --from mail --all --on folder=Inbox
+summonr allow inbox-triage --from mail --select search,read --on folder=Inbox
 summonr revoke inbox-triage from mail selecting move
 
 # petitions
@@ -207,13 +212,15 @@ With `--json`, every command prints one envelope:
 
 - **`ok`** is transport status: the request was understood and answered. On
   failure, `ok` is `false` and `error` carries a stable code and message.
+  CLI syntax errors can also carry the zero-based `error.arg_index`.
+  [Error codes](outcomes.md#structured-contract-errors)
 - **`outcome`** is the run's verdict. A run that ran and failed is
   `"ok": true, "outcome": "failed"` (exit 11), so check `outcome`, not `ok`,
   to know whether a run succeeded.
 
 | Command | Top-level `outcome` |
 | --- | --- |
-| `run --wait`, `wait`, `record` | the same as `data.outcome`: `returned`, `abstained`, `exhausted`, `cancelled`, `invalid`, `failed`, `unverified` or `interrupted` |
+| `run --wait`, `wait`, `record` | the same as `data.outcome`: `returned`, `abstained`, `exhausted`, `cancelled`, `invalid`, `failed`, `unverified`, `interrupted`, or `drifted` (exit 12, from `replay --strict` with unused recorded entries) |
 | `run` without `--wait`, `record` of a running summon | `null` |
 | `cases` (drill) | `passed` if every case passed, else `failed` |
 | every other command, and every `ok: false` envelope | `null` |

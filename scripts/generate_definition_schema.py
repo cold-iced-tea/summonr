@@ -43,7 +43,18 @@ def build():
     definitions['requirement'] = obj({'reagent': string, 'action': string, 'on': mapping(string), 'into': mapping({})}, ['reagent', 'action'])
     definitions['essence'] = obj({**{k: nullable(u64) for k in ['requests', 'tokens', 'tool_calls', 'items']}, 'time': nullable(string), 'cost': nullable(string)})
     definitions['drift'] = obj({'on_mismatch': nullable({'enum': ['note', 'warn', 'refuse']})})
-    definitions['valueSchema'] = obj({'type': {'enum': ['object', 'array', 'string', 'boolean', 'integer', 'number', 'null']},
+    non_null_type = {'enum': ['object', 'array', 'string', 'boolean', 'integer', 'number']}
+    single_type = {'enum': ['object', 'array', 'string', 'boolean', 'integer', 'number', 'null']}
+    nullable_type = {
+        'type': 'array',
+        'minItems': 2,
+        'maxItems': 2,
+        'oneOf': [
+            {'prefixItems': [non_null_type, {'const': 'null'}]},
+            {'prefixItems': [{'const': 'null'}, non_null_type]},
+        ],
+    }
+    definitions['valueSchema'] = obj({'type': {'anyOf': [single_type, nullable_type]},
         '$defs': mapping(ref('valueSchema')), '$ref': string,
         'enum': {**arr({}), 'minItems': 1}, 'properties': mapping(ref('valueSchema')), 'items': ref('valueSchema'),
         'required': {**arr(string), 'uniqueItems': True}, 'additionalProperties': boolean,

@@ -128,7 +128,6 @@ impl OperatorRole {
                             | "session_imbue"
                             | "session_bid"
                             | "session_lethe"
-                            | "session_inscribe"
                             | "job_create"
                             | "job_work"
                             | "job_retry"
@@ -291,35 +290,21 @@ impl Core {
         let pubkey = k.public();
         let tmp = dir.join(format!(".{name}.key.{}", new_id("tmp")));
         keys::save_new(&tmp, &k).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
-        let ins = self.db.lock().unwrap().execute(
-            "INSERT INTO operators (name, role, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name, role.as_str(), pubkey.text(), pubkey.id(), now_ms()],
-        );
-        if let Err(e) = ins {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(sql(e));
-        }
-        let placed = std::fs::hard_link(&tmp, &file);
+        let registered = (|| {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(sql)?;
+            self.insert_operator(&tx, &name, role, &pubkey, "operator.new")?;
+            std::fs::hard_link(&tmp, &file).map_err(|e| {
+                RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", file.display()))
+            })?;
+            if let Err(e) = tx.commit() {
+                let _ = std::fs::remove_file(&file);
+                return Err(sql(e));
+            }
+            Ok(())
+        })();
         let _ = std::fs::remove_file(&tmp);
-        if let Err(e) = placed {
-            let _ = self
-                .db
-                .lock()
-                .unwrap()
-                .execute("DELETE FROM operators WHERE name=?1", params![name]);
-            return Err(RpcErr::new(
-                "storage_failed",
-                11,
-                format!("cannot place key file {}: {e}", file.display()),
-            ));
-        }
-        self.rbac_sync_operator_role(&name, role.as_str());
-        self.record_audit(
-            "operator.new",
-            &name,
-            "ok",
-            json!({"role": role.as_str(), "id": pubkey.id()}),
-        );
+        registered?;
         Ok(json!({
             "name": name,
             "role": role.as_str(),
@@ -339,22 +324,25 @@ impl Core {
                 "an operator named `{name}` or with this key already exists"
             )));
         }
-        self.db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO operators (name, role, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![name, role.as_str(), pubkey.text(), pubkey.id(), now_ms()],
-            )
-            .map_err(sql)?;
-        self.rbac_sync_operator_role(&name, role.as_str());
-        self.record_audit(
-            "operator.add",
-            &name,
-            "ok",
-            json!({"role": role.as_str(), "id": pubkey.id()}),
-        );
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        self.insert_operator(&tx, &name, role, &pubkey, "operator.add")?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "role": role.as_str(), "id": pubkey.id()}))
+    }
+
+    fn insert_operator(
+        &self, tx: &rusqlite::Transaction, name: &str, role: OperatorRole,
+        pubkey: &PublicKey, action: &str,
+    ) -> Result<(), RpcErr> {
+        tx.execute(
+            "INSERT INTO operators (name, role, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, role.as_str(), pubkey.text(), pubkey.id(), now_ms()],
+        ).map_err(sql)?;
+        Self::rbac_sync_operator_role(tx, name, role.as_str())?;
+        self.audit_mutation(tx, action, name,
+            json!({"role": role.as_str(), "id": pubkey.id()}),
+        )
     }
 
     pub(super) fn operator_list(&self) -> Result<Value, RpcErr> {
@@ -381,10 +369,9 @@ impl Core {
 
     pub(super) fn operator_revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let NamedOp { name } = parse(p)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute(
                 "UPDATE operators SET revoked=?2 WHERE name=?1 AND revoked IS NULL",
                 params![name, now_ms()],
@@ -393,8 +380,9 @@ impl Core {
         if n == 0 {
             return Err(RpcErr::not_found(format!("no active operator `{name}`")));
         }
-        self.rbac_revoke_operator_roles(&name);
-        self.record_audit("operator.revoke", &name, "ok", json!({"revoked": true}));
+        Self::rbac_revoke_operator_roles(&tx, &name)?;
+        self.audit_mutation(&tx, "operator.revoke", &name, json!({"revoked": true}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "revoked": true}))
     }
 
@@ -459,8 +447,8 @@ mod tests {
     use super::*;
     use crate::envelope::{new_nonce, open_reply, seal_request};
 
-    fn test_paths(label: &str) -> Paths {
-        let dir = std::env::temp_dir().join(format!("summonr-rbac-{label}-{}", new_id("t")));
+    fn test_paths(label: &str) -> (crate::store::test_support::TempDir, Paths) {
+        let dir = crate::store::test_support::TempDir::new(&format!("summonr-rbac-{label}"));
         let p = Paths {
             config: dir.join("config"),
             state: dir.join("state"),
@@ -469,7 +457,7 @@ mod tests {
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::create_dir_all(&p.state).unwrap();
         std::fs::create_dir_all(&p.runtime).unwrap();
-        p
+        (dir, p)
     }
 
     fn signed_call(core: &Arc<Core>, key: &keys::Keypair, method: &str, params: Value) -> Result<Value, RpcErr> {
@@ -481,7 +469,7 @@ mod tests {
 
     #[test]
     fn rbac_enforces_roles_and_logs_denials_to_audit_log() {
-        let p = test_paths("roles");
+        let (_temp, p) = test_paths("roles");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
 
@@ -536,12 +524,11 @@ mod tests {
         assert_eq!(err3.code, "not_authorized");
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn policy_author_and_agent_runner_roles_are_separated() {
-        let p = test_paths("author-vs-runner");
+        let (_temp, p) = test_paths("author-vs-runner");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
 
@@ -572,6 +559,5 @@ mod tests {
         assert!(inv["summon"].is_string(), "expected summon id in {inv}");
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -23,6 +23,49 @@ fn assay(h: &Home, set: &str, extra: Value) -> Result<Value, RpcErr> {
 }
 
 #[test]
+fn describe_shows_baseline_measurements() {
+    let h = Home::new("");
+    let fixture = super::test_home::repo("tests/fixtures/inbox-set.yaml");
+    h.inscribe(
+        &super::test_home::repo("tests/fixtures/rituals/classify-message.yaml"),
+        false,
+    );
+    let describe = || h.call("contract", json!({"name": "classify-message"})).unwrap();
+    assert_eq!(describe().get("baseline"), Some(&Value::Null));
+
+    let assay = h
+        .call(
+            "assay",
+            json!({
+                "ritual": "classify-message",
+                "against": fixture,
+                "model": "mock/keyword",
+                "cwd": "/",
+                "baseline": true,
+            }),
+        )
+        .unwrap();
+    let stored = h.core.baseline("classify-message", 1).unwrap().unwrap();
+    let contract = describe();
+    let baseline = contract["baseline"].as_object().unwrap();
+    assert_eq!(baseline.len(), 8);
+    for field in [
+        "accuracy",
+        "accuracy_interval_95",
+        "abstention_rate",
+        "cases",
+        "mean_ms",
+        "tokens",
+    ] {
+        assert_eq!(&baseline[field], &assay["account"][field], "{field}");
+    }
+    assert_eq!(baseline["accuracy_interval_95"].as_array().unwrap().len(), 2);
+    assert_eq!(baseline["mode"], "simulated");
+    assert!(baseline["recorded"].as_i64().unwrap() > 0);
+    assert_eq!(baseline["recorded"], stored["created"]);
+}
+
+#[test]
 fn assay_simulates_writes_by_default() {
     let (h, mail) = Home::triage();
     let set = write_set(&h);
@@ -30,7 +73,6 @@ fn assay_simulates_writes_by_default() {
     assert!(mail.join("mail/Inbox/001.eml").exists(), "{out}");
     assert!(!mail.join("mail/Receipts/001.eml").exists());
     assert_eq!(out["mode"], "simulated", "{out}");
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -40,12 +82,11 @@ fn live_assay_performs_writes() {
     let out = assay(&h, &set, json!({"baseline": true, "live": true})).unwrap();
     assert!(mail.join("mail/Receipts/001.eml").exists(), "{out}");
     assert_eq!(out["mode"], "live", "{out}");
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
 fn assay_respects_active_run_limit() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let set = write_set(&h);
     // Occupy the only slot the way a running summon would.
     h.core
@@ -55,23 +96,21 @@ fn assay_respects_active_run_limit() {
         .extend((0..16).map(|i| (format!("s-busy-{i}"), Arc::new(AtomicBool::new(false)))));
     let err = assay(&h, &set, json!({"baseline": true})).unwrap_err();
     assert_eq!(err.code, "busy", "{}", err.message);
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
 fn mode_mismatch_is_inconclusive() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let set = write_set(&h);
     assay(&h, &set, json!({"baseline": true})).unwrap();
     let out = assay(&h, &set, json!({"live": true})).unwrap();
     assert_eq!(out["drift"]["verdict"], "inconclusive", "{out}");
     assert!(out["drift"].to_string().contains("mode"), "{out}");
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
 fn old_format_baseline_is_inconclusive() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let set = write_set(&h);
     assay(&h, &set, json!({"baseline": true})).unwrap();
     // A baseline recorded before fingerprints covered every model site.
@@ -84,17 +123,15 @@ fn old_format_baseline_is_inconclusive() {
     let out = assay(&h, &set, json!({})).unwrap();
     assert_eq!(out["drift"]["verdict"], "inconclusive", "{out}");
     assert!(out["drift"]["reasons"].to_string().contains("re-record"), "{out}");
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
 fn fingerprint_lists_every_model_site() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let set = write_set(&h);
     let out = assay(&h, &set, json!({"baseline": true})).unwrap();
     // inbox-triage's classify step lives in the child ritual classify-message.
     assert!(out["fingerprint"]["sites"]["mock/keyword"].is_object(), "{out}");
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 // ------------------------------------------------------------- touchstones

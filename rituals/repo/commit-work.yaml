@@ -28,6 +28,13 @@ steps:
       observe: git.status
       arguments: {repo: "${inputs.repo}", worktree: "${steps.tree.output.path}"}
       expect: {clean: true}
+output_schema:
+  type: object
+  required: [commit, files]
+  additionalProperties: false
+  properties:
+    commit: {type: string}
+    files: {type: array, items: {type: string}}
 return:
   commit: "${steps.commit.output.commit}"
   files: "${steps.commit.output.files}"

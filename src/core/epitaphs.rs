@@ -3,6 +3,15 @@
 use super::*;
 use crate::epitaph;
 
+pub(super) fn is_ended_event_refusal(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, Some(message))
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+                && message == "cannot append an event to an ended summon"
+    )
+}
+
 pub(super) use crate::epitaph::ZEROS;
 /// The summon columns an epitaph fingerprints, as stored.
 pub(super) const PIECES: [&str; 5] = ["inputs", "result", "error", "essence", "cleanup"];

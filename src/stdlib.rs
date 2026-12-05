@@ -147,6 +147,20 @@ fn equality_key(value: &Value) -> String {
     v.to_string()
 }
 
+/// Check JSON pointer syntax before attempting to resolve it against a value.
+pub(crate) fn validate_json_pointer(path: &str) -> Result<(), &'static str> {
+    if !path.is_empty() && !path.starts_with('/') {
+        return Err("path must be an empty or slash-prefixed JSON pointer");
+    }
+    let mut chars = path.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return Err("invalid JSON pointer escape");
+        }
+    }
+    Ok(())
+}
+
 pub fn call(name: &str, a: &Value) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap();
     let values = || a["values"].as_array().unwrap();
@@ -187,17 +201,7 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
         }
         "get" => {
             let path = s("path");
-            if !path.is_empty() && !path.starts_with('/') {
-                return Err("path must be an empty or slash-prefixed JSON pointer".into());
-            }
-            for part in path.split('/') {
-                let mut chars = part.chars();
-                while let Some(c) = chars.next() {
-                    if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
-                        return Err("invalid JSON pointer escape".into());
-                    }
-                }
-            }
+            validate_json_pointer(path)?;
             a["value"]
                 .pointer(path)
                 .or_else(|| a.get("default"))
@@ -709,7 +713,19 @@ mod tests {
             .unwrap(),
             json!([-1, 9007199254740992u64, 9007199254740993u64])
         );
-        assert!(run("sort", json!({"values":[1,1.0]})).is_err());
+        assert_eq!(
+            run("sort", json!({"values":[1, 0.5, 2]})).unwrap(),
+            json!([0.5, 1, 2])
+        );
+        assert_eq!(
+            run("min", json!({"values":[1, 0.5, 2]})).unwrap(),
+            json!(0.5)
+        );
+        assert_eq!(
+            run("max", json!({"values":[1, 0.5, 2]})).unwrap(),
+            json!(2)
+        );
+        assert!(run("sort", json!({"values":[1, "1"]})).is_err());
         assert_eq!(
             run("unique", json!({"values":[-0.0,0.0]}))
                 .unwrap()
@@ -751,7 +767,8 @@ mod tests {
             assert!(ritual::eval_condition(expression, &env).unwrap());
         }
         assert!(ritual::eval_condition("1 < '2'", &env).is_err());
-        assert!(ritual::eval_condition("1 < 2.0", &env).is_err());
+        assert!(ritual::eval_condition("1 < 2.0", &env).unwrap());
+        assert!(ritual::eval_condition("9007199254740993 > 9007199254740992.0", &env).unwrap());
         assert!(ritual::parse_expr(&"not ".repeat(300)).is_err());
     }
     #[test]

@@ -358,37 +358,55 @@ pub fn eval(e: &Expr, env: &dyn Env) -> Result<Value, String> {
     })
 }
 
+fn number_as_i128(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+fn compare_int_f64(i: i128, f: f64) -> Option<std::cmp::Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f >= (1u128 << 127) as f64 {
+        return Some(std::cmp::Ordering::Less);
+    }
+    if f < i128::MIN as f64 {
+        return Some(std::cmp::Ordering::Greater);
+    }
+    let trunc = f.trunc();
+    let fi = trunc as i128;
+    Some(match i.cmp(&fi) {
+        std::cmp::Ordering::Equal => trunc.partial_cmp(&f)?,
+        ord => ord,
+    })
+}
+
+fn compare_numbers(x: &serde_json::Number, y: &serde_json::Number) -> Option<std::cmp::Ordering> {
+    match (number_as_i128(x), number_as_i128(y)) {
+        (Some(xi), Some(yi)) => Some(xi.cmp(&yi)),
+        (Some(xi), None) => compare_int_f64(xi, y.as_f64()?),
+        (None, Some(yi)) => compare_int_f64(yi, x.as_f64()?).map(std::cmp::Ordering::reverse),
+        (None, None) => x.as_f64()?.partial_cmp(&y.as_f64()?),
+    }
+}
+
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
-            if let (Some(xi), Some(yi)) = (
-                x.as_i64().map(i128::from).or_else(|| x.as_u64().map(i128::from)),
-                y.as_i64().map(i128::from).or_else(|| y.as_u64().map(i128::from)),
-            ) {
-                xi == yi
-            } else {
-                x.as_f64().is_some_and(|xf| y.as_f64() == Some(xf))
-            }
+            compare_numbers(x, y) == Some(std::cmp::Ordering::Equal)
         }
         _ => a == b,
     }
 }
 
 pub fn compare_values(a: &Value, b: &Value) -> Result<std::cmp::Ordering, String> {
-    let integer = |v: &Value| {
-        v.as_i64()
-            .map(i128::from)
-            .or_else(|| v.as_u64().map(i128::from))
-    };
     match (a, b) {
         (Value::String(a), Value::String(b)) => Ok(a.cmp(b)),
-        _ if integer(a).is_some() && integer(b).is_some() => Ok(integer(a).cmp(&integer(b))),
-        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => a
-            .as_f64()
-            .unwrap()
-            .partial_cmp(&b.as_f64().unwrap())
-            .ok_or_else(|| "unordered numbers".into()),
-        _ => Err("ordering requires two integers, two floating-point numbers, or two strings; no implicit conversion".into()),
+        (Value::Number(a), Value::Number(b)) => {
+            compare_numbers(a, b).ok_or_else(|| "unordered numbers".into())
+        }
+        _ => Err("ordering requires two numbers or two strings; no implicit conversion".into()),
     }
 }
 
@@ -396,12 +414,18 @@ pub fn eval_condition(src: &str, env: &dyn Env) -> Result<bool, String> {
     as_bool(eval(&parse_expr(src)?, env)?, "a condition")
 }
 
-/// Walk a value by path. A null along the way stays null (a skipped step has a
-/// null output); a missing key in an object is an error.
+/// Walk a value by path. Reading a field or index into null, a missing key in
+/// an object, or an out-of-range index is an error. (Skipped steps are handled
+/// by `Scope::lookup` before descending.)
 pub fn descend(mut v: Value, path: &[String], full: &[String]) -> Result<Value, String> {
     for seg in path {
         v = match v {
-            Value::Null => Value::Null,
+            Value::Null => {
+                return Err(format!(
+                    "`{}`: cannot read `{seg}` from null; check for null first or use `data.get` with a default",
+                    full.join(".")
+                ))
+            }
             Value::Object(mut m) => m
                 .remove(seg)
                 .ok_or_else(|| format!("`{}` has no field `{seg}`", full.join(".")))?,

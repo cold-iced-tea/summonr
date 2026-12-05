@@ -252,6 +252,109 @@
    "tags": ["audit", "reagents"],
    "tier": "full",
    "summary": "Unverified Gemini audit claims across src/reagents at 5fb6bbe"
+  },
+  {
+   "name": "fix-78792f3",
+   "fix_commit": "78792f3",
+   "gold": "fix-78792f3.json",
+   "dirs": ["src/core"],
+   "category": "logic-state",
+   "tags": ["rites", "stage-status"],
+   "tier": "core",
+   "summary": "A rejected stage invocation left its rite marked running."
+  },
+  {
+   "name": "fix-810c381",
+   "fix_commit": "810c381",
+   "gold": "fix-810c381.json",
+   "dirs": ["src", "src/core"],
+   "category": "logic-state",
+   "tags": ["rites", "stage-dependencies"],
+   "tier": "core",
+   "summary": "Stages could reference a transitive ancestor at validation time but could not read its output at runtime."
+  },
+  {
+   "name": "fix-885054f",
+   "fix_commit": "885054f",
+   "gold": "fix-885054f.json",
+   "dirs": ["src"],
+   "category": "input-validation",
+   "tags": ["ipc", "truncated-header"],
+   "tier": "core",
+   "summary": "A truncated IPC frame header was reported as a clean end of stream."
+  },
+  {
+   "name": "fix-54b3318",
+   "fix_commit": "54b3318",
+   "gold": "fix-54b3318.json",
+   "dirs": ["src"],
+   "category": "logic-state",
+   "tags": ["revive", "checkpoint-compatibility"],
+   "tier": "core",
+   "summary": "Reviving a loop with legacy list checkpoints discarded newer per-item checkpoints.",
+   "paths": ["src/exec.rs"]
+  },
+  {
+   "name": "fix-2ff60f2",
+   "fix_commit": "2ff60f2",
+   "gold": "fix-2ff60f2.json",
+   "dirs": ["src"],
+   "category": "input-validation",
+   "tags": ["config-layout", "cli-diagnostics"],
+   "tier": "core",
+   "summary": "The CLI silently ignored config.yaml placed beside the config directory in SUMMONR_HOME."
+  },
+  {
+   "name": "fix-d8bdf6c",
+   "fix_commit": "d8bdf6c",
+   "gold": "fix-d8bdf6c.json",
+   "dirs": ["src", "src/cli", "src/ritual"],
+   "category": "input-validation",
+   "tags": ["ritual-contract", "cli-diagnostics"],
+   "tier": "core",
+   "summary": "Contract errors hid the first validation problem from callers that read only error.message."
+  },
+  {
+   "name": "fix-b6a8e2f",
+   "fix_commit": "b6a8e2f",
+   "gold": "fix-b6a8e2f.json",
+   "dirs": ["src/reagents"],
+   "category": "logic-state",
+   "tags": ["git", "worktree-diagnostics"],
+   "tier": "core",
+   "summary": "Worktree creation reported a generic rev-list failure when the fetched remote lacked the trunk ref."
+  },
+  {
+   "name": "fix-eccca6e",
+   "fix_commit": "eccca6e",
+   "gold": "fix-eccca6e.json",
+   "dirs": ["src/ritual"],
+   "category": "logic-state",
+   "tags": ["type-inference", "coalesce"],
+   "tier": "core",
+   "summary": "The type checker treated coalesce as nullable even when a literal fallback guaranteed a value."
+  },
+  {
+   "name": "fix-0d0ae25",
+   "fix_commit": "0d0ae25",
+   "gold": "fix-0d0ae25.json",
+   "dirs": ["src"],
+   "category": "input-validation",
+   "tags": ["signed-integer", "data-operations"],
+   "tier": "core",
+   "summary": "Range and line numbering silently defaulted when explicit numeric options exceeded signed 64-bit bounds.",
+   "paths": ["src/stdlib.rs"]
+  },
+  {
+   "name": "fix-ee3c47f",
+   "fix_commit": "ee3c47f",
+   "gold": "fix-ee3c47f.json",
+   "dirs": ["src/core"],
+   "category": "logic-state",
+   "tags": ["assay", "verdict"],
+   "tier": "core",
+   "summary": "Backend failures during assay cases could be counted as accuracy drift.",
+   "paths": ["src/core/assays.rs"]
   }
  ]
 }

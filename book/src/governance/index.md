@@ -1,10 +1,12 @@
-# Enterprise Governance & Compliance
+# Governance & Audit Evidence
 
 Summonr is designed for organizations deploying autonomous or semi-autonomous LLM workflows in regulated environments. Rather than relying on prompt instructions to keep a model inside policy boundaries, Summonr enforces deterministic system controls in Rust at the runtime, storage, and I/O layers.
 
-This section maps Summonr's implemented technical controls directly to **SOC 2 Trust Services Criteria (Security & Processing Integrity)** and **ISO/IEC 27001:2022 Annex A** controls, referencing exact source files and CLI commands so security engineers and external auditors can verify every claim against the codebase.
+This section lists which **SOC 2 Trust Services Criteria (Security & Processing Integrity)** and **ISO/IEC 27001:2022 Annex A** controls each of Summonr's technical controls can supply evidence for, with the exact source files and CLI commands, so security engineers and auditors can check every claim against the code.
 
-## Control Mapping Matrix
+Summonr has not been audited or certified against either framework, and using it does not make a deployment compliant. Criteria are met by an organization's whole system and processes, and an auditor decides whether they are. Summonr's part is to enforce its controls and produce verifiable evidence that it did.
+
+## Controls and the criteria they support
 
 | Control Theme | SOC 2 Criteria | ISO 27001:2022 | Summonr Technical Control | Verification Path |
 |---|---|---|---|---|
@@ -14,7 +16,7 @@ This section maps Summonr's implemented technical controls directly to **SOC 2 T
 | **Tamper-Evident Audit Logging** | CC7.2, CC7.3, PI1.5 | A.8.15, A.8.17 | Append-only SQLite `audit_log` with `BEFORE UPDATE`/`BEFORE DELETE` triggers, SHA-256 hash chain, Ed25519 signatures (`summonr-audit-v1\0`), `SO_PEERCRED` attribution | `src/core/audit.rs`, `src/core.rs`, `summonr audit verify` |
 | **Execution Integrity & Receipt Chain** | PI1.1, PI1.4, PI1.5 | A.8.15, A.8.24 | Atomic `finish_summon` writes signed `epitaphs` + Merkle root and cross-anchors `summon.finished` into `audit_log`; fail-closed startup integrity verification | `src/core/epitaphs.rs`, `src/core.rs`, `summonr chain verify` |
 | **Change & Configuration Integrity** | CC8.1 | A.8.9, A.8.32 | `config.yaml` SHA-256 boot anchor (`config.loaded`), versioned immutable `rituals` table, signed Reliquary packs | `src/core/audit.rs` (`anchor_config_on_boot`), `src/core/reliquary.rs` |
-| **SIEM Ingestion & Evidence Retention** | CC7.2, C1.2 | A.5.33, A.8.10, A.8.15 | Signed SOC 2 evidence bundles (`summonr audit export --format json`), SIEM NDJSON stream (`--format ndjson`), chain-preserving retention pruning (`summonr audit prune`) | `src/core/audit.rs`, `src/cli/trust.rs` |
+| **SIEM Ingestion & Evidence Retention** | CC7.2, C1.2 | A.5.33, A.8.10, A.8.15 | Signed audit evidence bundles (`summonr audit export --format json`), SIEM NDJSON stream (`--format ndjson`), chain-preserving retention pruning (`summonr audit prune`) | `src/core/audit.rs`, `src/cli/trust.rs` |
 
 ## Chapters in This Section
 

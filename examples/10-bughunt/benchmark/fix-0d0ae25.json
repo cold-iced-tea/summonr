@@ -1,0 +1,27 @@
+{
+ "target": "fab3da4",
+ "source": "fix commits 0d0ae25",
+ "total": 2,
+ "by_file": {
+  "src/stdlib.rs": [
+   {
+    "id": "0d0ae25:src/stdlib.rs:1",
+    "text": "},\n\"lines\" => {\nlet v: Vec<&str> = s(\"text\").lines().take(10001).collect();\nmatch a.get(\"number_from\").and_then(Value::as_i64) {\nNone => json!(v),\nSome(first) => {\nlet mut out = Vec::with_capacity(v.len());"
+   },
+   {
+    "id": "0d0ae25:src/stdlib.rs:2",
+    "text": "\"range\" => {\nlet start = a[\"start\"].as_i64().ok_or(\"start must fit signed 64-bit integer\")?;\nlet end = a[\"end\"].as_i64().ok_or(\"end must fit signed 64-bit integer\")?;\nlet step = a.get(\"step\").and_then(Value::as_i64).unwrap_or(1);\nif step < 1 {\nreturn Err(\"step must be at least 1\".into());\n}"
+   }
+  ]
+ },
+ "fix_commit": "0d0ae25",
+ "dirs": [
+  "src"
+ ],
+ "category": "input-validation",
+ "tags": [
+  "signed-integer",
+  "data-operations"
+ ],
+ "summary": "Range and line numbering silently defaulted when explicit numeric options exceeded signed 64-bit bounds."
+}

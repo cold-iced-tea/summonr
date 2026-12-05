@@ -1,0 +1,4 @@
+#!/usr/bin/python3 -B
+from uw_helpers import open_terminal, run
+
+raise SystemExit(run(open_terminal))

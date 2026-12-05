@@ -133,9 +133,9 @@ impl Core {
             return Err(RpcErr::invalid(problems.join("; ")));
         }
         // The same checks a `hold` gets: a write, and a boolean reference.
-        let effects = crate::ritual::validate(&held, &self.resolver(), &reagent::tool, self.cfg.max_depth())
+        let effects = crate::ritual::validate_with_cfg(&held, &self.resolver(), &self.cfg, self.cfg.max_depth())
             .map_err(|errors| RpcErr::invalid(format!("held_by_caller: {}", errors.join("; "))))?;
-        let grants = self.grants_for(&t.ritual.name)?;
+        let grants = self.grants_for(&t.ritual.name, &t.ritual.hash)?;
         let missing: Vec<String> = def
             .requires
             .iter()
@@ -158,8 +158,10 @@ impl Core {
         let def = crate::ritual::parse_file(&r.source).map_err(|e| RpcErr::invalid(format!("acceptance ritual: {e}")))?;
         let effects = crate::ritual::validate(&def, &self.resolver(), &reagent::tool, self.cfg.max_depth())
             .map_err(|errors| RpcErr::invalid(format!("acceptance ritual: {}", errors.join("; "))))?;
-        if !def.requires.is_empty() || effects.iter().any(|e| e.effect == "write") {
-            return Err(RpcErr::invalid("acceptance ritual must not require external grants or perform writes"));
+        if !def.requires.is_empty()
+            || effects.iter().any(|e| matches!(e.effect.as_str(), "write" | reagent::EXEC_EFFECT))
+        {
+            return Err(RpcErr::invalid("acceptance rituals must be read-only and use no external grants"));
         }
         let inputs: Vec<&String> = def.inputs.keys().collect();
         if inputs != vec!["delivery"] || def.inputs["delivery"].ty != "object" {
@@ -348,11 +350,19 @@ impl Core {
             }
             (false, _) => (Kind::Decline, json!({"reason": reason})),
         };
+        let state = if agree { "agreed" } else { "declined" };
         if row.side == "callee" {
             let s = {
                 let mut db = self.db.lock().unwrap();
                 let tx = db.transaction().map_err(sql)?;
+                let current: String = tx.query_row(
+                    "SELECT state FROM pacts WHERE id=?1", params![row.id], |r| r.get(0),
+                ).map_err(sql)?;
+                if current != "offered" {
+                    return Err(RpcErr::conflict(format!("pact `{}` is {current}, not offered", row.name)));
+                }
                 let s = append_own(&tx, &self.key, &row.id, kind, None, data)?;
+                self.apply_pact_agreement(&tx, &row.id, kind, &s.hash, &audit::current_actor())?;
                 tx.commit().map_err(sql)?;
                 s
             };
@@ -360,8 +370,6 @@ impl Core {
         } else {
             self.caller_append(&row, kind, None, data)?;
         }
-        let state = if agree { "agreed" } else { "declined" };
-        self.db.lock().unwrap().execute("UPDATE pacts SET state=?2 WHERE id=?1 AND state='offered'", params![row.id, state]).map_err(sql)?;
         if let (true, Some(old)) = (agree, &t.revises) {
             let old = self.pact_row(old)?;
             self.end_pact(&old, json!({"superseded_by": row.id, "reason": "superseded by a revised pact"}))?;
@@ -430,19 +438,47 @@ impl Core {
 
     // ------------------------------------------------------------ caller side
 
+    /// Apply an agreement decision in the transaction that stores its signed entry.
+    pub(super) fn apply_pact_agreement(
+        &self, tx: &rusqlite::Transaction, pact: &str, kind: Kind, hash: &str, actor: &str,
+    ) -> Result<(), RpcErr> {
+        let (state, action) = match kind {
+            Kind::Agree => ("agreed", "pact.agree"),
+            Kind::Decline => ("declined", "pact.decline"),
+            _ => return Ok(()),
+        };
+        let changed = tx.execute(
+            "UPDATE pacts SET state=?2 WHERE id=?1 AND state='offered'",
+            params![pact, state],
+        ).map_err(sql)?;
+        if changed != 0 {
+            audit::append_audit_tx(tx, &self.key, actor, action, pact, "ok",
+                &json!({"state":state,"entry_hash":hash})).map_err(sql)?;
+        }
+        Ok(())
+    }
+
     /// Move an own entry the callee has stored into the thread, anchored.
     pub(super) fn confirm_own(&self, pact: &str, s: &Signed) -> Result<(), RpcErr> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
         let known: i64 = tx.query_row("SELECT COUNT(*) FROM pact_entries WHERE pact=?1 AND hash=?2", params![pact, s.hash], |r| r.get(0)).map_err(sql)?;
+        let mut e = pact::open_entry(s, &self.key.public()).map_err(RpcErr::invalid)?;
+        e.hash = s.hash.clone();
         if known == 0 {
-            let mut e = pact::open_entry(s, &self.key.public()).map_err(RpcErr::invalid)?;
-            e.hash = s.hash.clone();
             let terms = terms_of(&tx, pact)?;
             let thread: Vec<Entry> = thread_of(&tx, pact)?.into_iter().map(|(x, _)| x).collect();
             pact::check_next(&thread, &e, &terms).map_err(RpcErr::conflict)?;
             insert(&tx, pact, &e, s).map_err(sql)?;
             super::epitaphs::write_pact_epitaph(&tx, &self.key, pact, e.n, s.bytes.as_bytes()).map_err(sql)?;
+        }
+        if matches!(e.kind, Kind::Agree | Kind::Decline) {
+            let requested_by: Option<String> = tx.query_row(
+                "SELECT actor FROM pact_outbox WHERE pact=?1 AND hash=?2",
+                params![pact, s.hash], |r| r.get(0),
+            ).optional().map_err(sql)?.flatten();
+            let actor = requested_by.unwrap_or_else(|| format!("core:{}", e.by));
+            self.apply_pact_agreement(&tx, pact, e.kind, &s.hash, &actor)?;
         }
         tx.execute("DELETE FROM pact_outbox WHERE pact=?1 AND hash=?2", params![pact, s.hash]).map_err(sql)?;
         tx.commit().map_err(sql)?;
@@ -470,8 +506,8 @@ impl Core {
         let ord = {
             let db = self.db.lock().unwrap();
             db.execute(
-                "INSERT INTO pact_outbox (pact, kind, call, data, bytes, sig, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![row.id, serde_json::to_string(&kind).unwrap(), call, data.to_string(), initial.bytes, initial.sig, initial.hash],
+                "INSERT INTO pact_outbox (pact, kind, call, data, bytes, sig, hash, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![row.id, serde_json::to_string(&kind).unwrap(), call, data.to_string(), initial.bytes, initial.sig, initial.hash, audit::current_actor()],
             )
             .map_err(sql)?;
             db.last_insert_rowid()
@@ -519,7 +555,7 @@ impl Core {
                     // Take the callee's newer entries, then sign again on top on the next loop iteration.
                     self.take_entries(row, &e.data["entries"])?;
                 }
-                Err(e) if e.exit == 8 => return Err(e),
+                Err(e) if e.exit == 8 || e.code == "storage_failed" => return Err(e),
                 Err(e) => {
                     // The callee refused it outright; it will never be stored.
                     self.db.lock().unwrap().execute("DELETE FROM pact_outbox WHERE ord=?1", params![ord]).map_err(sql)?;

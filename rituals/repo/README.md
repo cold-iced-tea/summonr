@@ -11,6 +11,10 @@ Six zero-model rituals for small repository chores. They refuse anything off-scr
 | `clean-merged REPO` | Removes worktrees and branches fully merged and clean; keeps the rest and says why |
 | `open-pr REPO BRANCH` | Pushes a clean branch and opens a pull request into the trunk, or reports the open one |
 
+Each ritual publishes its result schema in `describe_ritual`. `repo-status`
+returns one item per repository. Read `outputs.report` for a completed item
+or `error` for an item that failed.
+
 ## Set up
 
 1. List each repository in `config.yaml` (the only repositories these rituals can reach):

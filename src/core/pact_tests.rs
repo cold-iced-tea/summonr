@@ -143,8 +143,7 @@ fn fork_received_freezes_and_keeps_both() {
 // ------------------------------------------------------------ transport
 
 pub(super) fn serve(h: &Home) -> String {
-    let serving = h.core.clone();
-    std::thread::spawn(move || serving.serve());
+    h.start_server();
     for _ in 0..200 {
         if std::os::unix::net::UnixStream::connect(h.core.paths.socket()).is_ok() {
             break;
@@ -314,12 +313,13 @@ pub(super) fn callee_home_holding() -> Home {
 }
 
 pub(super) fn callee_home_with(source: &str) -> Home {
-    let root = std::env::temp_dir().join(new_id("summonr-pact-mail"));
+    let root = crate::store::test_support::TempDir::new("summonr-pact-mail");
     for f in ["Inbox", "Receipts"] {
         std::fs::create_dir_all(root.join("mail").join(f)).unwrap();
     }
     std::fs::write(root.join("mail/Inbox/001.eml"), "From: a@example.com\nSubject: order\n\nOrder 7").unwrap();
-    let h = Home::new(&format!("mail_root: \"{}\"\n", root.join("mail").display()));
+    let cfg = format!("mail_root: \"{}\"\n", root.join("mail").display());
+    let h = Home::new_in(root, &cfg);
     let file = h.root.join("move-one.yaml");
     std::fs::write(&file, source).unwrap();
     h.inscribe(&file, false);
@@ -399,6 +399,89 @@ fn offer_validation_errors() {
     assert!(e.message.contains("amount"), "{}", e.message);
     std::fs::write(&f, text.replace("step: commit", "step: nowhere")).unwrap();
     assert!(offer(f).is_err());
+}
+
+#[test]
+fn pact_agreement_rolls_back_thread_and_state_on_audit_failure() {
+    let (a, b) = pair_with(true, callee_home());
+    let file = terms_file(&a, &a, &b, &move_one_hash(&b), "");
+    a.call("pact_offer", json!({"peer":"b","file":file})).unwrap();
+    b.core.db.lock().unwrap().execute_batch(
+        "CREATE TRIGGER fail_pact_audit BEFORE INSERT ON audit_log WHEN NEW.action='pact.agree'
+         BEGIN SELECT RAISE(FAIL, 'test: pact audit failed'); END;",
+    ).unwrap();
+    let args = json!({"pact":"order-parts"});
+    let first = b.call("pact_agree", args.clone());
+    let failed_state = state(&b, "order-parts");
+    let failed_count = count(&b, "SELECT COUNT(*) FROM pact_entries");
+    let failed_epitaphs = count(&b, "SELECT COUNT(*) FROM epitaphs WHERE run LIKE 'pact:%'");
+    b.core.db.lock().unwrap().execute_batch("DROP TRIGGER fail_pact_audit").unwrap();
+    let retry = b.call("pact_agree", args);
+    let audit = b.call("audit_list", json!({"action":"pact.agree"})).unwrap();
+    stop(&[&a,&b]);
+    assert_eq!(first.unwrap_err().code, "storage_failed");
+    assert_eq!((failed_state.as_str(), failed_count, failed_epitaphs), ("offered",1,0));
+    assert_eq!(retry.unwrap()["state"], "agreed");
+    assert_eq!(audit.as_array().unwrap().len(), 1, "{audit}");
+}
+
+#[test]
+fn caller_agreement_audit_failure_keeps_the_outbox_retryable() {
+    let (a, b) = pair_with(true, callee_home());
+    let file = terms_file(&b, &a, &b, &move_one_hash(&b), "");
+    b.call("pact_offer", json!({"peer":"a","file":file})).unwrap();
+    a.call("pact_fetch", json!({"peer":"b"})).unwrap();
+    a.core.db.lock().unwrap().execute_batch(
+        "CREATE TRIGGER fail_pact_audit BEFORE INSERT ON audit_log WHEN NEW.action='pact.agree'
+         BEGIN SELECT RAISE(FAIL, 'test: pact audit failed'); END;",
+    ).unwrap();
+    let first = a.core.dispatch_operator(
+        "reviewer", operators::OperatorRole::Reviewer, "pact_agree", json!({"pact":"order-parts"}),
+    );
+    let waiting = (state(&a, "order-parts"), count(&a, "SELECT COUNT(*) FROM pact_entries"),
+        count(&a, "SELECT COUNT(*) FROM pact_outbox"));
+    let remote = state(&b, "order-parts");
+    a.core.db.lock().unwrap().execute_batch("DROP TRIGGER fail_pact_audit").unwrap();
+    a.call("pact_poll", json!({})).unwrap();
+    let synced = state(&a, "order-parts");
+    let audit = a.call("audit_list", json!({"action":"pact.agree"})).unwrap();
+    let remote_audit = b.call("audit_list", json!({"action":"pact.agree"})).unwrap();
+    let remaining = count(&a, "SELECT COUNT(*) FROM pact_outbox");
+    stop(&[&a,&b]);
+    assert_eq!(first.unwrap_err().code, "storage_failed");
+    assert_eq!((waiting.0.as_str(), waiting.1, waiting.2), ("offered",1,1));
+    assert_eq!(remote, "agreed");
+    assert_eq!(synced, "agreed");
+    assert_eq!(remaining, 0);
+    assert_eq!(audit.as_array().unwrap().len(), 1, "{audit}");
+    assert_eq!(audit[0]["actor"], "operator:reviewer(reviewer)");
+    assert_eq!(remote_audit.as_array().unwrap().len(), 1, "{remote_audit}");
+}
+
+#[test]
+fn received_decline_rolls_back_and_keeps_the_outbox_on_audit_failure() {
+    let (a, b) = pair_with(true, callee_home());
+    let file = terms_file(&b, &a, &b, &move_one_hash(&b), "");
+    b.call("pact_offer", json!({"peer":"a","file":file})).unwrap();
+    a.call("pact_fetch", json!({"peer":"b"})).unwrap();
+    b.core.db.lock().unwrap().execute_batch(
+        "CREATE TRIGGER fail_pact_audit BEFORE INSERT ON audit_log WHEN NEW.action='pact.decline'
+         BEGIN SELECT RAISE(FAIL, 'test: peer audit failed'); END;",
+    ).unwrap();
+    let first = a.call("pact_decline", json!({"pact":"order-parts"}));
+    let pending = count(&a, "SELECT COUNT(*) FROM pact_outbox");
+    let peer_state = state(&b, "order-parts");
+    let peer_entries = count(&b, "SELECT COUNT(*) FROM pact_entries");
+    b.core.db.lock().unwrap().execute_batch("DROP TRIGGER fail_pact_audit").unwrap();
+    let poll = a.call("pact_poll", json!({})).unwrap();
+    let states = [state(&a, "order-parts"), state(&b, "order-parts")];
+    let audit = b.call("audit_list", json!({"action":"pact.decline"})).unwrap();
+    stop(&[&a,&b]);
+    assert_eq!(first.unwrap_err().code, "storage_failed");
+    assert_eq!((pending, peer_state.as_str(), peer_entries), (1,"offered",1));
+    assert_eq!(poll["synced"], 1, "{poll}");
+    assert_eq!(states, ["declined","declined"]);
+    assert_eq!(audit.as_array().unwrap().len(), 1, "{audit}");
 }
 
 #[test]

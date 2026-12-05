@@ -110,6 +110,10 @@ impl Core {
     /// Look up a pinned peer's `(url, PublicKey)` by peer name.
     fn peer_endpoint(&self, peer: &str) -> Result<(String, PublicKey), RpcErr> {
         let db = self.db.lock().unwrap();
+        Self::peer_endpoint_in(&db, peer)
+    }
+
+    fn peer_endpoint_in(db: &rusqlite::Connection, peer: &str) -> Result<(String, PublicKey), RpcErr> {
         let row: Option<(String, String)> = db
             .query_row(
                 "SELECT url, key FROM peers WHERE name=?1",
@@ -311,11 +315,15 @@ impl Core {
 
     pub(super) fn reliquary_add_peer(&self, p: Value) -> Result<Value, RpcErr> {
         let p: PeerNameArgs = parse(p)?;
-        let (url, key) = self.peer_endpoint(&p.peer)?;
-        self.persisted(self.db.lock().unwrap().execute(
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let (url, key) = Self::peer_endpoint_in(&tx, &p.peer)?;
+        tx.execute(
             "INSERT OR REPLACE INTO reliquary_peers (peer, added) VALUES (?1, ?2)",
             params![p.peer, now_ms()],
-        ));
+        ).map_err(sql)?;
+        self.audit_mutation(&tx, "reliquary.add_peer", &p.peer, json!({"url":url,"key_id":key.id()}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({
             "peer": p.peer,
             "url": url,
@@ -325,10 +333,9 @@ impl Core {
 
     pub(super) fn reliquary_remove_peer(&self, p: Value) -> Result<Value, RpcErr> {
         let p: PeerNameArgs = parse(p)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute("DELETE FROM reliquary_peers WHERE peer=?1", params![p.peer])
             .map_err(sql)?;
         if n == 0 {
@@ -337,6 +344,8 @@ impl Core {
                 p.peer
             )));
         }
+        self.audit_mutation(&tx, "reliquary.remove_peer", &p.peer, json!({"removed":true}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"removed": p.peer}))
     }
 
@@ -565,6 +574,7 @@ impl Core {
 
         // Check for hash conflicts before writing anything.
         for pr in &all_rituals {
+            ritual::check_reserved_name(&pr.name).map_err(RpcErr::invalid)?;
             if let Some((existing_v, existing_h, _)) = self.load_ritual(&pr.name, None)? {
                 if existing_h != pr.hash && !replace {
                     return Err(RpcErr::conflict(format!(
@@ -618,7 +628,7 @@ impl Core {
         }
 
         // Compute missing grants on the root ritual (grants never travel).
-        let grants = self.grants_for(&pack.manifest.root.name)?;
+        let grants = self.grants_for(&pack.manifest.root.name, &pack.manifest.root.hash)?;
         let missing: Vec<String> = pack
             .manifest
             .root
@@ -690,6 +700,26 @@ mod tests {
     }
 
     #[test]
+    fn cannot_inscribe_reserved_grant_clause_as_bundled_ritual() {
+        let tmp = tempfile_dir("reliquary-reserved-name");
+        let core = test_core(&tmp);
+        let file = tmp.join("root.yaml");
+        std::fs::write(&file, "ritual: root\nsteps:\n  - id: val\n    operation: data.get\n    arguments: {value: true, path: ''}\n").unwrap();
+        core.inscribe(json!({"path":file})).unwrap();
+        core.reliquary_publish(json!({"ritual":"root"})).unwrap();
+        let mut manifest = core.load_local_pack("root", None).unwrap().manifest;
+        let mut child = manifest.root.clone();
+        child.name = "hash".to_string();
+        child.definition.ritual = child.name.clone();
+        child.hash = ritual::content_hash(&child.definition);
+        manifest.children.push(child);
+        let pack = reliquary::sign_pack(&core.key, manifest);
+        let err = core.inscribe_verified_pack(&pack, &core.key.public(), false).unwrap_err();
+        assert!(err.message.contains("reserved grant clause"), "{err:?}");
+        assert!(core.load_ritual("hash", None).unwrap().is_none());
+    }
+
+    #[test]
     fn publish_export_import_inscribes_closure_without_grants() {
         let tmp = tempfile_dir("reliquary-closure");
         let a = test_core(&tmp.join("a"));
@@ -739,15 +769,12 @@ mod tests {
         assert_eq!(imp["inscribed"].as_array().unwrap().len(), 2);
         assert!(b.load_ritual("leaf", None).unwrap().is_some());
         assert!(b.load_ritual("root", None).unwrap().is_some());
-        assert!(b.grants_for("root").unwrap().is_empty());
+        assert!(b.grants_for("root", &b.load_ritual("root", None).unwrap().unwrap().1).unwrap().is_empty());
         assert_eq!(imp["missing_grants"].as_array().unwrap().len(), 1);
 
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    fn tempfile_dir(label: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("summonr-test-{label}-{}", new_id("t")));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    fn tempfile_dir(label: &str) -> crate::store::test_support::TempDir {
+        crate::store::test_support::TempDir::new(&format!("summonr-test-{label}"))
     }
 }

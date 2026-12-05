@@ -9,6 +9,15 @@ mod core_tests {
     struct E(Value);
     impl Env for E {
         fn lookup(&self, path: &[String]) -> Result<Value, String> {
+            if path.first().map(String::as_str) == Some("steps")
+                && path.get(2).map(String::as_str) == Some("output")
+            {
+                if let Some(step) = path.get(1).and_then(|id| self.0.get("steps")?.get(id)) {
+                    if step.get("status").and_then(Value::as_str) == Some("skipped") {
+                        return Ok(Value::Null);
+                    }
+                }
+            }
             descend(self.0.clone(), path, path)
         }
     }
@@ -135,7 +144,7 @@ return:
 "#,
         )
         .unwrap();
-        let (_, types) = validate_with_return_types_cfg(&def, &none, &crate::util::Config::default(), 3).unwrap();
+        let (_, types, _) = validate_with_return_types_cfg(&def, &none, &crate::util::Config::default(), 3).unwrap();
         assert_eq!(types["pos"], "integer", "{types:?}");
         assert_eq!(types["name"], "string", "{types:?}");
         // Elements after the first certain one can never be chosen.
@@ -252,9 +261,56 @@ return:
         assert_eq!(Ty::from_decl(&def.inputs["delivery"]), Ty::Any);
     }
 
+    #[test]
+    fn data_get_checks_literal_pointer_syntax() {
+        let check = |path: &str, mapped: bool| {
+            let step = if mapped {
+                json!({
+                    "id": "lookup",
+                    "operation": "data.map",
+                    "arguments": {
+                        "values": ["/0"],
+                        "operation": "data.get",
+                        "arguments": {"value": [1, 2], "path": path}
+                    }
+                })
+            } else {
+                json!({
+                    "id": "lookup",
+                    "operation": "data.get",
+                    "arguments": {"value": [1, 2], "path": path}
+                })
+            };
+            let def = parse_file(&json!({
+                "ritual": "pointers",
+                "inputs": {"path": "string"},
+                "reagents": {"data": {"select": ["get", "map"]}},
+                "steps": [step],
+            }).to_string()).unwrap();
+            validate_with_cfg(&def, &|_, _| None, &crate::util::Config::default(), 3)
+        };
+        for mapped in [false, true] {
+            for path in ["0", "/a~2", "/a~", "/a~/b", "$${literal}"] {
+                let errors = check(path, mapped).unwrap_err();
+                assert!(
+                    errors.iter().any(|e| e.contains("step lookup")
+                        && e.contains(&format!("path {path:?}"))
+                        && e.contains("JSON pointer")),
+                    "{errors:?}"
+                );
+            }
+            for path in ["", "/", "/0", "/a~0~1", "/$${literal}"] {
+                assert!(check(path, mapped).is_ok(), "{path:?}");
+            }
+        }
+        assert!(check("${inputs.path}", false).is_ok());
+        assert!(check("prefix${inputs.path}", false).is_ok());
+        assert!(check("${item}", true).is_ok());
+    }
+
     fn env() -> E {
         E(
-            json!({"inputs": {"apply": true, "count": 3}, "steps": {"c": {"output": {"folder": "Receipts"}}, "skipped": {"output": null}}, "message": {"id": "m-1"}}),
+            json!({"inputs": {"apply": true, "count": 3}, "steps": {"c": {"output": {"folder": "Receipts"}}, "skipped": {"status": "skipped", "output": null}}, "message": {"id": "m-1"}}),
         )
     }
 
@@ -301,6 +357,51 @@ return:
     }
 
     #[test]
+    fn int_vs_float_ordering() {
+        let e = env();
+        assert!(eval_condition("1 > 0.5", &e).unwrap());
+        assert!(eval_condition("0 < 0.5", &e).unwrap());
+        assert!(eval_condition("2 == 2.0", &e).unwrap());
+        assert!(eval_condition("0.5 < 1", &e).unwrap());
+        assert!(eval_condition("0.5 > 0", &e).unwrap());
+        assert!(eval_condition("-1 > -1.5", &e).unwrap());
+        assert!(eval_condition("-2 < -1.5", &e).unwrap());
+        assert!(eval_condition("0 == -0.0", &e).unwrap());
+
+        // Exact comparison beyond 2^53 (no lossy integer-to-f64 cast).
+        assert_eq!(
+            compare_values(&json!(9007199254740993u64), &json!(9007199254740992.0)).unwrap(),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_values(&json!(9007199254740992.0), &json!(9007199254740993u64)).unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert!(!values_equal(
+            &json!(9007199254740993u64),
+            &json!(9007199254740992.0)
+        ));
+        assert!(values_equal(
+            &json!(9007199254740992u64),
+            &json!(9007199254740992.0)
+        ));
+        assert_eq!(
+            compare_values(&json!(-9007199254740993i64), &json!(-9007199254740992.0)).unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_values(&json!(u64::MAX), &json!(18446744073709551616.0)).unwrap(),
+            std::cmp::Ordering::Less
+        );
+
+        // Strings still never compare with numbers.
+        assert!(compare_values(&json!("1"), &json!(1)).is_err());
+        assert!(compare_values(&json!(1), &json!("1")).is_err());
+        assert!(compare_values(&json!("1.0"), &json!(1.0)).is_err());
+        assert!(compare_values(&json!(1.0), &json!("1.0")).is_err());
+    }
+
+    #[test]
     fn templates_keep_types() {
         let e = env();
         assert_eq!(render_template("${inputs.count}", &e).unwrap(), json!(3));
@@ -310,6 +411,251 @@ return:
         );
         assert_eq!(render_template("plain", &e).unwrap(), json!("plain"));
         assert!(render_template("${inputs.count + 1}", &e).is_err());
+    }
+
+    #[test]
+    fn mixed_template_refuses_null_object_and_array() {
+        let e = E(json!({
+            "inputs": {
+                "name": "ok",
+                "count": 3,
+                "score": 0.5,
+                "apply": true,
+                "o": {"score": 1},
+                "items": [1, 2]
+            },
+            "steps": {
+                "t": {"output": null}
+            }
+        }));
+        // Single-ref templates keep returning typed values unchanged.
+        assert_eq!(render_template("${inputs.o}", &e).unwrap(), json!({"score": 1}));
+        assert_eq!(render_template("${inputs.items}", &e).unwrap(), json!([1, 2]));
+        assert_eq!(render_template("${steps.t.output}", &e).unwrap(), Value::Null);
+
+        // Mixed templates accept scalars (string, number, boolean).
+        assert_eq!(
+            render_template(
+                "ok ${inputs.name} ${inputs.count} ${inputs.score} ${inputs.apply}",
+                &e
+            )
+            .unwrap(),
+            json!("ok ok 3 0.5 true")
+        );
+
+        // Mixed templates refuse null, object, and array with reference + fix.
+        let err_null = render_template("val ${steps.t.output}", &e).unwrap_err();
+        assert!(err_null.contains("${steps.t.output}"), "{err_null}");
+        assert!(err_null.contains("is null"), "{err_null}");
+        assert!(err_null.contains("data.get"), "{err_null}");
+        assert!(err_null.contains("data.canonical_json"), "{err_null}");
+
+        let err_obj = render_template("score ${inputs.o} and ${steps.t.output}", &e).unwrap_err();
+        assert!(err_obj.contains("${inputs.o}"), "{err_obj}");
+        assert!(err_obj.contains("data.canonical_json"), "{err_obj}");
+
+        let err_arr = render_template("items: ${inputs.items}", &e).unwrap_err();
+        assert!(err_arr.contains("${inputs.items}"), "{err_arr}");
+        assert!(err_arr.contains("data.canonical_json"), "{err_arr}");
+    }
+
+    #[test]
+    fn mixed_template_compile_error_on_known_non_scalar() {
+        let none = |_: &str, _: Option<u32>| None;
+        let bad = parse_file(
+            r#"
+ritual: r1-mixed
+model: mock/keyword
+inputs:
+  o:
+    type: object
+    schema:
+      type: object
+      required: [score]
+      properties:
+        score: {type: number}
+  items: {type: list}
+steps:
+  - id: t
+    operation: data.keys
+    arguments: {value: "${inputs.o}"}
+  - id: ask
+    model:
+      prompt: "score ${inputs.o} and ${steps.t.output} and ${inputs.items}"
+"#,
+        )
+        .unwrap();
+        let errs = validate(&bad, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("inputs.o") && e.contains("data.canonical_json")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("steps.t.output") && e.contains("data.canonical_json")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("inputs.items") && e.contains("data.canonical_json")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn descend_into_null_is_error() {
+        let v = json!({"inputs": {"o": null}});
+        let path: Vec<String> = ["inputs", "o", "score"].iter().map(|s| s.to_string()).collect();
+        let err = descend(v.clone(), &path, &path).unwrap_err();
+        assert!(err.contains("inputs.o.score"), "{err}");
+        assert!(err.contains("null"), "{err}");
+
+        // Leaf null itself is still allowed.
+        let leaf: Vec<String> = ["inputs", "o"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(descend(v, &leaf, &leaf).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn equality_with_unknown_type_emits_compile_warning() {
+        let none = |_: &str, _: Option<u32>| None;
+        let def = parse_file(
+            r#"
+ritual: untyped-eq
+inputs:
+  raw: {type: string}
+reagents:
+  data: {select: [parse_json, select]}
+steps:
+  - id: p
+    operation: data.parse_json
+    arguments: {text: "${inputs.raw}"}
+  - if: steps.p.output.x == 1
+    then:
+      - id: ok
+        operation: data.select
+        arguments: {condition: true, then: "yes", else: "no"}
+  - if: steps.p.output.x == null
+    then:
+      - id: was_null
+        operation: data.select
+        arguments: {condition: true, then: "nil", else: "no"}
+"#,
+        )
+        .unwrap();
+        let (_, warnings) =
+            validate_with_warnings(&def, &none, &crate::reagent::tool, 3).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("equality comparison has unknown static type"),
+            "{warnings:?}"
+        );
+        // Runtime equality between mismatched types still evaluates to false.
+        let e = E(json!({"steps": {"p": {"output": {"x": "1"}}}}));
+        assert!(!eval_condition("steps.p.output.x == 1", &e).unwrap());
+    }
+
+    #[test]
+    fn zero_request_budget_refuses_reachable_model_steps() {
+        let none = |_: &str, _: Option<u32>| None;
+
+        // 1. Direct model step refused.
+        let direct = parse_file(
+            r#"
+ritual: zero-direct
+model: mock/keyword
+essence: {requests: 0}
+steps:
+  - id: ask
+    model: {prompt: "hi"}
+"#,
+        )
+        .unwrap();
+        let errs = validate(&direct, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("step ask") && e.contains("essence.requests")),
+            "{errs:?}"
+        );
+
+        // 2. Model step in a child ritual refused (names parent step and child path).
+        let child = parse_file(
+            r#"
+ritual: child-ask
+model: mock/keyword
+essence: {requests: 1}
+steps:
+  - id: classify
+    model: {prompt: "hi"}
+return:
+  out: "${steps.classify.output}"
+"#,
+        )
+        .unwrap();
+        let parent = parse_file(
+            r#"
+ritual: zero-parent
+essence: {requests: 0}
+steps:
+  - id: call
+    ritual: child-ask
+    version: 1
+return:
+  out: "${steps.call.output.out}"
+"#,
+        )
+        .unwrap();
+        let resolve_child = |name: &str, ver: Option<u32>| {
+            if name == "child-ask" && (ver.is_none() || ver == Some(1)) {
+                Some((1, content_hash(&child), child.clone()))
+            } else {
+                None
+            }
+        };
+        let errs = validate(&parent, &resolve_child, &crate::reagent::tool, 3).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("call > child-ask v1 / classify")
+                && e.contains("essence.requests")),
+            "{errs:?}"
+        );
+
+        // 3. Model step only in an `if` branch still refused (reachable).
+        let branched = parse_file(
+            r#"
+ritual: zero-branch
+model: mock/keyword
+inputs:
+  flag: {type: boolean}
+essence: {requests: 0}
+steps:
+  - if: inputs.flag
+    then:
+      - id: maybe_ask
+        model: {prompt: "hi"}
+"#,
+        )
+        .unwrap();
+        let errs = validate(&branched, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("maybe_ask") && e.contains("essence.requests")),
+            "{errs:?}"
+        );
+
+        // 4. Pure ritual with `requests: 0` compiles.
+        let pure = parse_file(
+            r#"
+ritual: zero-pure
+reagents:
+  data: {select: [trim]}
+essence: {requests: 0}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: " ok "}
+return:
+  out: "${steps.t.output}"
+"#,
+        )
+        .unwrap();
+        validate(&pure, &none, &crate::reagent::tool, 3).unwrap();
     }
 
     #[test]
@@ -546,6 +892,227 @@ mod model_site_tests {
 }
 
 #[cfg(test)]
+mod hold_dependency_tests {
+    use super::*;
+
+    const HEADER: &str = r#"
+ritual: hold-review
+model: mock/keyword
+inputs:
+  review: {type: boolean, default: true, user_only: true}
+reagents:
+  data: {select: [get]}
+  mail: {select: [move]}
+  cmd: {select: [read]}
+requires:
+  - {reagent: mail, action: move}
+  - {reagent: cmd, action: read, on: {command: check}}
+steps:
+"#;
+
+    const MODEL: &str = r#"
+  - id: classify
+    model:
+      prompt: "Should this be reviewed?"
+      schema:
+        type: object
+        properties:
+          needs_review: {type: boolean}
+          decisions: {type: array, items: {type: boolean}}
+"#;
+
+    fn write(hold: &str) -> String {
+        format!(r#"
+  - id: move
+    operation: mail.move
+    arguments: {{message: m1, folder: Receipts}}
+    hold: "${{{hold}}}"
+"#)
+    }
+
+    fn check(steps: &str, resolve: Resolver) -> Result<Vec<Effect>, Vec<String>> {
+        let def = parse_file(&format!("{HEADER}{steps}")).unwrap();
+        let cfg = serde_yaml::from_str(
+            "commands:\n  check: {program: /usr/bin/true, cwd: /, effect: read}",
+        )
+        .unwrap();
+        validate_with_cfg(&def, resolve, &cfg, 3)
+    }
+
+    fn refuses(steps: &str, resolve: Resolver, chain: &[&str]) {
+        let errs = check(steps, resolve).expect_err("a model-derived hold must be refused");
+        assert!(
+            errs.iter().any(|e| e.contains("hold") && e.contains("model output")
+                && chain.iter().all(|name| e.contains(name))),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn hold_from_model_field_refused() {
+        refuses(
+            &format!("{MODEL}{}", write("steps.classify.output.needs_review")),
+            &|_, _| None,
+            &["classify", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_data_step_fed_by_model_refused() {
+        let data = r#"
+  - id: copy
+    operation: data.get
+    arguments: {value: {review: "${steps.classify.output.needs_review}"}, path: /review}
+  - id: forward
+    operation: data.get
+    arguments: {value: "${steps.copy.output}", path: ""}
+"#;
+        refuses(
+            &format!("{MODEL}{data}{}", write("steps.forward.output")),
+            &|_, _| None,
+            &["classify", "copy", "forward", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_input_allowed() {
+        check(&format!("{MODEL}{}", write("inputs.review")), &|_, _| None).unwrap();
+    }
+
+    #[test]
+    fn hold_from_cmd_read_allowed() {
+        let cmd = r#"
+  - id: read
+    operation: cmd.read
+    arguments: {command: check}
+"#;
+        check(&format!("{MODEL}{cmd}{}", write("steps.read.output.passed")), &|_, _| None).unwrap();
+    }
+
+    #[test]
+    fn hold_from_each_model_item_refused() {
+        let loop_body = r#"
+  - id: decisions
+    each: item in steps.classify.output.decisions
+    steps:
+      - id: move
+        operation: mail.move
+        arguments: {message: m1, folder: Receipts}
+        hold: "${item}"
+"#;
+        refuses(&format!("{MODEL}{loop_body}"), &|_, _| None, &["classify", "decisions", "move"]);
+    }
+
+    #[test]
+    fn hold_from_each_model_result_refused() {
+        let collect = format!(r#"
+  - id: loop
+    each: item in [1]
+    steps:
+{model}
+  - id: first
+    operation: data.get
+    arguments: {{value: "${{steps.loop.output}}", path: /0/outputs/classify/needs_review}}
+"#, model = MODEL.lines().map(|line| format!("    {line}\n")).collect::<String>());
+        refuses(
+            &format!("{collect}{}", write("steps.first.output")),
+            &|_, _| None,
+            &["classify", "loop", "first", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_child_model_return_refused() {
+        let child = parse_file(&format!(r#"
+ritual: child
+model: mock/keyword
+steps:
+{MODEL}
+return:
+  review: "${{steps.classify.output.needs_review}}"
+"#)).unwrap();
+        let call = "\n  - id: call\n    ritual: child\n";
+        refuses(
+            &format!("{call}{}", write("steps.call.output.review")),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+            &["classify", "child", "call", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_model_passed_as_child_input_refused() {
+        let header = HEADER.replace("ritual: hold-review", "ritual: child")
+            .replace("default: true, user_only: true", "default: true");
+        let child = parse_file(&format!("{header}{}", write("inputs.review"))).unwrap();
+        let call = r#"
+  - id: call
+    ritual: child
+    arguments: {review: "${steps.classify.output.needs_review}"}
+"#;
+        refuses(
+            &format!("{MODEL}{call}"),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+            &["classify", "child", "call", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_independent_child_return_allowed() {
+        let child = parse_file(&format!(r#"
+ritual: child
+model: mock/keyword
+steps:
+{MODEL}
+return:
+  review: true
+  decision: "${{steps.classify.output.needs_review}}"
+"#)).unwrap();
+        let call = "\n  - id: call\n    ritual: child\n";
+        check(
+            &format!("{call}{}", write("steps.call.output.review")),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+        ).unwrap();
+    }
+
+    #[test]
+    fn hold_from_model_derived_child_status_refused() {
+        let child = parse_file(&format!(
+            "ritual: child\nmodel: mock/keyword\nsteps:\n{MODEL}      abstain_if: output.needs_review\n"
+        )).unwrap();
+        let call = r#"
+  - id: call
+    ritual: child
+  - id: choose
+    operation: data.get
+    arguments: {value: {returned: false}, path: "/${steps.call.status}", default: true}
+"#;
+        refuses(
+            &format!("{call}{}", write("steps.choose.output")),
+            &|name, _| (name == "child").then(|| (1, String::new(), child.clone())),
+            &["classify", "call", "choose", "move"],
+        );
+    }
+
+    #[test]
+    fn hold_from_model_selected_data_step_refused() {
+        let branch = r#"
+  - if: steps.classify.output.needs_review
+    then:
+      - id: selected
+        operation: data.get
+        arguments: {value: true, path: ""}
+  - id: choose
+    operation: data.get
+    arguments: {value: "${steps.selected.output}", path: "", default: false}
+"#;
+        refuses(
+            &format!("{MODEL}{branch}{}", write("steps.choose.output")),
+            &|_, _| None,
+            &["classify", "selected", "choose", "move"],
+        );
+    }
+}
+
 mod type_checking_tests {
     use super::*;
 
@@ -1694,5 +2261,121 @@ return: {kept: "${steps.kept.output}"}
             });
             assert!(refused.is_err(), "default {default} should be refused");
         }
+    }
+
+
+    #[test]
+    fn nullable_output_fields_can_be_null_but_required_fields_cannot_be_omitted() {
+        use crate::ritual::{parse_file, validate};
+        use serde_json::json;
+
+        let check = |row| {
+            let def = parse_file(&json!({
+                "ritual": "nullable-shape",
+                "reagents": {"data": {"select": ["get"]}},
+                "steps": [{"id": "noop", "operation": "data.get",
+                    "arguments": {"value": true, "path": ""}}],
+                "output_schema": {
+                    "type": ["object", "null"],
+                    "required": ["row"],
+                    "properties": {"row": {
+                        "type": "object",
+                        "required": ["branch"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "branch": {"type": ["string", "null"]},
+                            "note": {"type": "string"}
+                        }
+                    }}
+                },
+                "return": {"row": row}
+            }).to_string()).unwrap();
+            validate(&def, &|_, _| None, &crate::reagent::tool, 3)
+        };
+        assert!(check(json!({"branch": null})).is_ok());
+        let missing = check(json!({"note": "only optional"})).unwrap_err();
+        assert!(missing.iter().any(|e| e.contains("row.branch: missing required field")), "{missing:?}");
+        let extra = check(json!({"branch": null, "other": 1})).unwrap_err();
+        assert!(extra.iter().any(|e| e.contains("row.other: field is not allowed")), "{extra:?}");
+    }
+
+    #[test]
+    fn nullable_schemas_expand_type_check_and_pinpoint_nested_return_mismatches() {
+        use crate::ritual::{expand_schema, parse_file, prepare, validate, Ty};
+        use serde_json::json;
+        let none = |_: &str, _: Option<u32>| None;
+        // Compact `[string, "null"]` expands to `{"type": ["string", "null"]}` and maps to `Ty::Nullable(Str)`.
+        let expanded = expand_schema(json!({"branch": ["string", "null"]})).unwrap();
+        assert_eq!(
+            expanded["properties"]["branch"],
+            json!({"type": ["string", "null"]})
+        );
+        assert_eq!(
+            Ty::from_schema(&expanded["properties"]["branch"]),
+            Ty::Nullable(Box::new(Ty::Str))
+        );
+        // Incompatible nullable types are caught (`Nullable(Int)` vs `Nullable(Str)`).
+        assert!(!Ty::Nullable(Box::new(Ty::Int)).compatible_with(&Ty::Nullable(Box::new(Ty::Str))));
+
+        // Full ritual with nullable output_schema and data.parse_json compiles cleanly.
+        let mut def = parse_file(
+            r#"
+language_version: 1
+ritual: nullable-out
+inputs:
+  text: string
+steps:
+  - id: p
+    operation: data.parse_json
+    arguments:
+      text: "${inputs.text}"
+      schema:
+        type: object
+        required: [name]
+        additionalProperties: false
+        properties:
+          name: {type: [string, "null"]}
+output_schema:
+  type: object
+  required: [name]
+  additionalProperties: false
+  properties:
+    name: {type: [string, "null"]}
+return:
+  name: "${steps.p.output.name}"
+"#,
+        )
+        .unwrap();
+        prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+
+        // Nested return mismatch names the first differing path and both leaf types.
+        let mut bad = parse_file(
+            r#"
+language_version: 1
+ritual: mismatch
+inputs:
+  n: integer
+steps:
+  - id: n
+    operation: data.get
+    arguments: {value: "${inputs.n}", path: ""}
+output_schema:
+  type: object
+  required: [rows]
+  properties:
+    rows: {type: array, items: {type: object, required: [x], properties: {x: {type: string}}}}
+return:
+  rows: [{x: "${inputs.n}"}]
+"#,
+        )
+        .unwrap();
+        prepare(&mut bad, std::path::Path::new("."), &none).unwrap();
+        let errs = validate(&bad, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e == "return rows[].x: has type integer, expected string from output_schema"),
+            "{errs:?}"
+        );
     }
 }

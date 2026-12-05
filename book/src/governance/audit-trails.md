@@ -1,6 +1,6 @@
 # Tamper-Evident Audit Trails
 
-**Mapped controls:** SOC 2 **CC7.2, CC7.3, CC8.1, PI1.5, C1.2** · ISO 27001 **A.5.33 (Protection of records), A.8.9 (Configuration management), A.8.15 (Logging), A.8.24 (Use of cryptography)**
+**Supports evidence for:** SOC 2 **CC7.2, CC7.3, CC8.1, PI1.5, C1.2** · ISO 27001 **A.5.33 (Protection of records), A.8.9 (Configuration management), A.8.15 (Logging), A.8.24 (Use of cryptography)**
 
 Summonr maintains two cryptographically linked, append-only chains inside its SQLite state database (`state/summonr.db`), both signed by the core's persistent Ed25519 identity key (`src/core.rs`, `src/core/audit.rs`, `src/core/epitaphs.rs`).
 
@@ -64,7 +64,7 @@ summonr audit export --format json
 # plus a trailing signed `summonr-siem-manifest-v1` record)
 summonr audit export --format ndjson
 
-# Write a self-contained, Ed25519-signed SOC 2 evidence bundle to disk
+# Write a self-contained, Ed25519-signed audit evidence bundle to disk
 summonr audit export ./soc2-evidence.bundle.json --format json
 
 # Filter export to an audit window (epoch milliseconds)
@@ -81,7 +81,7 @@ summonr audit verify-bundle ./soc2-evidence.bundle.json key ed25519:<CORE_PUBLIC
 
 ### Chain-Preserving Data Retention Pruning
 
-To satisfy data-minimization and retention policies (SOC 2 C1.2 / ISO 27001 A.8.10) without breaking cryptographic verifiability, `summonr audit prune` removes plaintext `summons`, `events`, and `epitaph_salts` older than `N` days (skipping any summon with a pending petition) while keeping `epitaphs`, the Merkle root, and `audit_log` intact:
+To support data-minimization and retention policies (relevant to SOC 2 C1.2 / ISO 27001 A.8.10) without breaking cryptographic verifiability, `summonr audit prune` removes plaintext `summons`, `events`, and `epitaph_salts` older than `N` days (skipping any summon with a pending petition) while keeping `epitaphs`, the Merkle root, and `audit_log` intact:
 
 ```bash
 # Preview how many ended summons would be pruned

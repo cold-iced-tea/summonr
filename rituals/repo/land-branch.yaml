@@ -104,6 +104,14 @@ steps:
       observe: git.remote_head
       arguments: {repo: "${inputs.repo}", branch: "${steps.info.output.trunk}"}
       expect: {commit: "${steps.tip.output.commit}"}
+output_schema:
+  type: object
+  required: [landed, commit, tests_tail]
+  additionalProperties: false
+  properties:
+    landed: {type: string}
+    commit: {type: string}
+    tests_tail: {type: string}
 return:
   landed: "${inputs.branch}"
   commit: "${steps.tip.output.commit}"

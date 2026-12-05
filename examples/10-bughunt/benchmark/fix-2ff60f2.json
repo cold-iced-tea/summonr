@@ -1,0 +1,35 @@
+{
+ "target": "3290c61",
+ "source": "fix commits 2ff60f2",
+ "total": 4,
+ "by_file": {
+  "src/main.rs": [
+   {
+    "id": "2ff60f2:src/main.rs:1",
+    "text": "}\nlet args: Vec<String> = std::env::args().skip(1).collect();\nlet paths = Paths::resolve();\nif args.is_empty() {\nif theme::tty() {\nstd::process::exit(finish("
+   },
+   {
+    "id": "2ff60f2:src/main.rs:2",
+    "text": "Ok(())\n}\n/// Print one result. JSON output is exactly one versioned envelope on stdout;\n/// diagnostics go to stderr.\npub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOnce(&Value)) -> i32 {\nmatch res {\nOk(data) => {\nif as_json {\nlet warnings = data.get(\"warnings\").cloned().unwrap_or(json!([]));\nprintln!(\n\"{}\",\njson!({\"schema_version\": 1, \"ok\": true, \"data\": data, \"error\": null, \"warnings\": warnings})"
+   },
+   {
+    "id": "2ff60f2:src/main.rs:3",
+    "text": "if as_json {\nprintln!(\n\"{}\",\njson!({\"schema_version\": 1, \"ok\": false, \"data\": e.data, \"error\": {\"code\": e.code, \"message\": e.message}, \"warnings\": []})\n);\n} else {\neprintln!(\"{} {}\", paint(Ink::Rubric, \"summonr:\"), e.message);"
+   },
+   {
+    "id": "2ff60f2:src/main.rs:4",
+    "text": "}\nuse crate::grammar;\n}"
+   }
+  ]
+ },
+ "fix_commit": "2ff60f2",
+ "dirs": [
+  "src"
+ ],
+ "category": "input-validation",
+ "tags": [
+  "config-layout",
+  "cli-diagnostics"
+ ],
+ "summary": "The CLI silently ignored config.yaml placed beside the config directory in SUMMONR_HOME."
+}

@@ -65,12 +65,13 @@ impl Core {
         let Accept { name, key } = parse(p)?;
         super::familiars::valid_name(&name)?;
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        let db = self.db.lock().unwrap();
-        let familiar: i64 = db.query_row("SELECT COUNT(*) FROM familiars WHERE key_id=?1", params![key.id()], |r| r.get(0)).map_err(sql)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let familiar: i64 = tx.query_row("SELECT COUNT(*) FROM familiars WHERE key_id=?1", params![key.id()], |r| r.get(0)).map_err(sql)?;
         if familiar > 0 {
             return Err(RpcErr::conflict("that key is a familiar here; one key cannot be both a familiar and a ward"));
         }
-        let n = db
+        let n = tx
             .execute(
                 "INSERT OR IGNORE INTO wards (name, key, key_id, created) VALUES (?1, ?2, ?3, ?4)",
                 params![name, key.text(), key.id(), now_ms()],
@@ -79,6 +80,8 @@ impl Core {
         if n == 0 {
             return Err(RpcErr::conflict(format!("a ward named `{name}` or with this key already exists")));
         }
+        self.audit_mutation(&tx, "witness.accept", &name, json!({"key_id":key.id()}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "id": key.id()}))
     }
 
@@ -101,13 +104,15 @@ impl Core {
 
     pub(super) fn witness_drop(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let db = self.db.lock().unwrap();
-        let n = db.execute("DELETE FROM wards WHERE name=?1", params![name]).map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::not_found(format!("no ward `{name}`")));
-        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let key_id: String = tx.query_row(
+            "DELETE FROM wards WHERE name=?1 RETURNING key_id", params![name], |r| r.get(0),
+        ).optional().map_err(sql)?.ok_or_else(|| RpcErr::not_found(format!("no ward `{name}`")))?;
         // Forget its witnessed head; its forks stay as evidence, under its key.
-        db.execute("DELETE FROM witnessed WHERE ward=?1", params![name]).map_err(sql)?;
+        tx.execute("DELETE FROM witnessed WHERE ward=?1", params![name]).map_err(sql)?;
+        self.audit_mutation(&tx, "witness.drop", &name, json!({"key_id":key_id}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "dropped": true}))
     }
 

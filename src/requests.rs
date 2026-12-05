@@ -69,6 +69,9 @@ pub struct Invoke {
     pub record: Option<String>,
     /// Absolute path of a cassette to replay this run from.
     pub replay: Option<String>,
+    /// Turn unused recorded entries during replay into a `drifted` outcome (exit 12).
+    #[serde(default)]
+    pub strict: bool,
     /// Answer writes with what they would do instead of doing them.
     #[serde(default)]
     pub simulate: bool,
@@ -149,6 +152,8 @@ impl Validate for PetitionRequest {}
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 impl Validate for Empty {}
+pub const MAX_PROPOSAL_DEFINITION_BYTES: usize = 128 * 1024;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compile {
@@ -512,12 +517,22 @@ pub struct GrantScope {
 pub struct Grant {
     #[serde(deserialize_with = "nonempty")]
     pub ritual: String,
+    pub expected_hash: Option<String>,
     pub scopes: Vec<GrantScope>,
     #[serde(default)]
     pub on: BTreeMap<String, String>,
     #[serde(default)]
     pub into: BTreeMap<String, String>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantConfirm {
+    #[serde(deserialize_with = "nonempty")]
+    pub ritual: String,
+    pub expected_hash: Option<String>,
+}
+impl Validate for GrantConfirm {}
 impl Validate for Grant {
     fn validate(&self) -> Result<(), String> {
         if self.scopes.is_empty() {
@@ -635,6 +650,8 @@ impl Validate for Petitions {
 pub struct Decide {
     pub permit: bool,
     #[serde(default)]
+    pub unbound: bool,
+    #[serde(default)]
     pub all: bool,
     #[serde(default)]
     pub ids: Vec<String>,
@@ -642,6 +659,9 @@ pub struct Decide {
 }
 impl Validate for Decide {
     fn validate(&self) -> Result<(), String> {
+        if self.unbound && !self.permit {
+            return Err("unbound is only valid when permitting a petition".into());
+        }
         if self.ritual.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err("ritual must not be empty".into());
         }

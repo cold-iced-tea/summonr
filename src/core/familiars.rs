@@ -33,6 +33,9 @@ struct Allow {
     /// Pacts the familiar may call under, stored as `pact:NAME`.
     #[serde(default)]
     pacts: Vec<String>,
+    /// Providers the familiar may probe, stored as `attune:PROVIDER`.
+    #[serde(default)]
+    providers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -80,63 +83,69 @@ impl Core {
             .map_err(sql)
     }
 
-    fn insert_familiar(&self, name: &str, kind: &str, key: &PublicKey) -> Result<(), RpcErr> {
+    fn insert_familiar(
+        &self, tx: &rusqlite::Transaction, name: &str, kind: &str, key: &PublicKey, action: &str,
+    ) -> Result<(), RpcErr> {
         // One guard for the check and the insert, so a concurrent `witness
         // accept` cannot put the same key in both tables.
-        let db = self.db.lock().unwrap();
-        let ward: i64 = db
+        let ward: i64 = tx
             .query_row("SELECT COUNT(*) FROM wards WHERE key_id=?1", params![key.id()], |r| r.get(0))
             .map_err(sql)?;
         if ward > 0 {
             return Err(RpcErr::conflict("that key is a ward here; one key cannot be both a ward and a familiar"));
         }
-        let counterparty: i64 = db
+        let counterparty: i64 = tx
             .query_row("SELECT COUNT(*) FROM counterparties WHERE key_id=?1", params![key.id()], |r| r.get(0))
             .map_err(sql)?;
         if counterparty > 0 {
             return Err(RpcErr::conflict("that key is a pact counterparty here; one key cannot be both a counterparty and a familiar"));
         }
-        db.execute(
+        tx.execute(
             "INSERT INTO familiars (name, kind, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![name, kind, key.text(), key.id(), now_ms()],
         )
-        .map(|_| ())
-        .map_err(sql)
+        .map_err(sql)?;
+        self.audit_mutation(tx, action, name, json!({"id":key.id(),"kind":kind}))
     }
 
-    pub(super) fn familiar_new(&self, p: Value) -> Result<Value, RpcErr> {
-        let Named { name } = parse(p)?;
+    pub(super) fn familiar_new(&self, request: Value) -> Result<Value, RpcErr> {
+        let Named { name } = parse(request)?;
         valid_name(&name)?;
-        let dir = self.paths.config.join("familiars");
-        let file = dir.join(format!("{name}.key"));
+        let familiar_dir = self.paths.config.join("familiars");
+        let key_file = familiar_dir.join(format!("{name}.key"));
         if self.familiar_exists(&name, "")? {
             return Err(RpcErr::conflict(format!("a familiar named `{name}` already exists; names are never reused")));
         }
-        if file.exists() {
+        if key_file.exists() {
             return Err(RpcErr::conflict(format!(
                 "{} exists but is not registered as a familiar; move it away (or delete it if you are sure it is unused), then try again",
-                file.display()
+                key_file.display()
             )));
         }
-        // Write the key beside its final name, register it, then link it into
-        // place; a failure at any step leaves neither a stray key nor a
-        // registered familiar without one.
-        let k = keys::generate();
-        let tmp = dir.join(format!(".{name}.key.{}", new_id("tmp")));
-        keys::save_new(&tmp, &k).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
-        if let Err(e) = self.insert_familiar(&name, "local", &k.public()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        let placed = std::fs::hard_link(&tmp, &file);
-        let _ = std::fs::remove_file(&tmp);
-        if let Err(e) = placed {
-            let _ = self.db.lock().unwrap().execute("DELETE FROM familiars WHERE name=?1", params![name]);
-            return Err(RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", file.display())));
-        }
-        let public = k.public();
-        self.record_audit("familiar.new", &name, "ok", json!({"id": public.id(), "kind": "local"}));
-        Ok(json!({"name": name, "key": public.text(), "id": public.id(), "key_file": file}))
+        // A familiar begins with a name and a signing key. Its owner chooses
+        // which rituals it may call separately, with `familiar allow`.
+        let signing_key = keys::generate();
+        let staged_key = familiar_dir.join(format!(".{name}.key.{}", new_id("tmp")));
+        keys::save_new(&staged_key, &signing_key)
+            .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+        let public = signing_key.public();
+        let registered = (|| {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(sql)?;
+            self.insert_familiar(&tx, &name, "local", &public, "familiar.new")?;
+            // Linking preserves a key that appeared at the final path during registration.
+            std::fs::hard_link(&staged_key, &key_file).map_err(|e| {
+                RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", key_file.display()))
+            })?;
+            if let Err(e) = tx.commit() {
+                let _ = std::fs::remove_file(&key_file);
+                return Err(sql(e));
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&staged_key);
+        registered?;
+        Ok(json!({"name": name, "key": public.text(), "id": public.id(), "key_file": key_file}))
     }
 
     pub(super) fn familiar_add(&self, p: Value) -> Result<Value, RpcErr> {
@@ -148,8 +157,10 @@ impl Core {
                 "a familiar named `{name}` or with this key already exists; names and keys are never reused"
             )));
         }
-        self.insert_familiar(&name, "remote", &key)?;
-        self.record_audit("familiar.add", &name, "ok", json!({"id": key.id(), "kind": "remote"}));
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        self.insert_familiar(&tx, &name, "remote", &key, "familiar.add")?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "id": key.id()}))
     }
 
@@ -255,6 +266,10 @@ impl Core {
                 params![grant.name, familiar_pub.text(), familiar_pub.id(), now_ms(), allowed_json, grant.expires_at_ms],
             )
             .map_err(sql)?;
+            self.audit_mutation(&tx, "familiar.register_grant", &grant.name, json!({
+                "id": familiar_pub.id(), "root_key_id": grant.root_key_id,
+                "allowed": allowed, "expires_at": grant.expires_at_ms,
+            }))?;
             tx.commit().map_err(sql)?;
         }
         Ok(json!({
@@ -285,11 +300,8 @@ impl Core {
         rows.collect::<Result<Vec<_>, _>>().map(Value::Array).map_err(sql)
     }
 
-    fn allowed_of(&self, name: &str) -> Result<Vec<String>, RpcErr> {
-        let raw: Option<String> = self
-            .db
-            .lock()
-            .unwrap()
+    fn allowed_of(db: &Connection, name: &str) -> Result<Vec<String>, RpcErr> {
+        let raw: Option<String> = db
             .query_row("SELECT allowed FROM familiars WHERE name=?1 AND revoked IS NULL", params![name], |r| r.get(0))
             .optional()
             .map_err(sql)?;
@@ -297,76 +309,76 @@ impl Core {
         Ok(serde_json::from_str(&raw).unwrap_or_default())
     }
 
-    fn set_allowed(&self, name: &str, allowed: &[String]) -> Result<(), RpcErr> {
-        self.db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE familiars SET allowed=?2 WHERE name=?1",
-                params![name, serde_json::to_string(allowed).unwrap()],
-            )
-            .map(|_| ())
-            .map_err(sql)
-    }
-
     pub(super) fn familiar_allow(&self, p: Value, allow: bool) -> Result<Value, RpcErr> {
-        let Allow { name, rituals, pacts } = parse(p)?;
-        let mut allowed = self.allowed_of(&name)?;
+        let Allow { name, rituals, pacts, providers } = parse(p)?;
+        let mut entries = rituals;
+        let ritual_count = entries.len();
         for pact in &pacts {
-            let entry = format!("pact:{pact}");
             if allow {
                 let row = self.pact_row(pact).map_err(|_| RpcErr::not_found(format!("no pact `{pact}`; nothing was allowed")))?;
                 if row.side != "caller" {
                     return Err(RpcErr::invalid(format!("this core is the callee of `{pact}`; familiars call only under pacts where this core is the caller")));
                 }
-                let entry = format!("pact:{}", row.name);
-                if !allowed.contains(&entry) {
-                    allowed.push(entry);
-                }
+                entries.push(format!("pact:{}", row.name));
             } else {
-                let resolved = self.pact_row(pact).ok().map(|r| format!("pact:{}", r.name));
-                allowed.retain(|a| a != &entry && Some(a) != resolved.as_ref());
+                entries.push(format!("pact:{pact}"));
+                if let Ok(row) = self.pact_row(pact) {
+                    entries.push(format!("pact:{}", row.name));
+                }
             }
         }
-        for r in &rituals {
-            if allow {
+        if allow {
+            for r in &entries[..ritual_count] {
                 if self.load_ritual(r, None)?.is_none() {
                     return Err(RpcErr::not_found(format!("no ritual `{r}` in the grimoire; nothing was allowed")));
                 }
-                if !allowed.contains(r) {
-                    allowed.push(r.clone());
-                }
-            } else {
-                allowed.retain(|a| a != r);
             }
         }
-        allowed.sort();
-        self.set_allowed(&name, &allowed)?;
-        self.record_audit(
-            if allow { "familiar.allow" } else { "familiar.disallow" },
-            &name,
-            "ok",
-            json!({"allowed": allowed}),
-        );
+        for provider in &providers {
+            if allow {
+                self.require_attune_provider(provider)?;
+            }
+            entries.push(format!("attune:{provider}"));
+        }
+        let allowed = {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(sql)?;
+            let mut allowed = Self::allowed_of(&tx, &name)?;
+            if allow {
+                allowed.extend(entries);
+            } else {
+                allowed.retain(|entry| !entries.contains(entry));
+            }
+            allowed.sort();
+            allowed.dedup();
+            tx.execute(
+                "UPDATE familiars SET allowed=?2 WHERE name=?1",
+                params![name, serde_json::to_string(&allowed).unwrap()],
+            ).map_err(sql)?;
+            self.audit_mutation(&tx, if allow { "familiar.allow" } else { "familiar.disallow" },
+                &name, json!({"allowed": allowed}))?;
+            tx.commit().map_err(sql)?;
+            allowed
+        };
         Ok(json!({"name": name, "allowed": allowed}))
     }
 
     pub(super) fn familiar_revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute("UPDATE familiars SET revoked=?2 WHERE name=?1 AND revoked IS NULL", params![name, now_ms()])
             .map_err(sql)?;
         if n == 0 {
             return Err(RpcErr::not_found(format!("no active familiar `{name}`")));
         }
-        self.record_audit("familiar.revoke", &name, "ok", json!({"revoked": true}));
+        self.audit_mutation(&tx, "familiar.revoke", &name, json!({"revoked": true}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "revoked": true}))
     }
 
-    /// An active familiar by key id: its name, key and allowed rituals.
+    /// An active familiar by key id: its name, key and allowed entries.
     pub(crate) fn familiar_by_key(&self, key_id: &str) -> Option<(String, PublicKey, Vec<String>)> {
         let now = now_ms();
         let row: Option<(String, String, String)> = self
@@ -394,10 +406,9 @@ impl Core {
         }
         let url = url.trim_end_matches('/').to_string();
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute(
                 "INSERT OR IGNORE INTO peers (name, url, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![name, url, key.text(), key.id(), now_ms()],
@@ -406,7 +417,8 @@ impl Core {
         if n == 0 {
             return Err(RpcErr::conflict(format!("a peer named `{name}` already exists; remove it first")));
         }
-        self.record_audit("peer.add", &name, "ok", json!({"url": url, "id": key.id()}));
+        self.audit_mutation(&tx, "peer.add", &name, json!({"url": url, "id": key.id()}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "url": url, "id": key.id()}))
     }
 
@@ -424,11 +436,14 @@ impl Core {
 
     pub(super) fn peer_remove(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let n = self.db.lock().unwrap().execute("DELETE FROM peers WHERE name=?1", params![name]).map_err(sql)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx.execute("DELETE FROM peers WHERE name=?1", params![name]).map_err(sql)?;
         if n == 0 {
             return Err(RpcErr::not_found(format!("no peer `{name}`")));
         }
-        self.record_audit("peer.remove", &name, "ok", json!({"removed": true}));
+        self.audit_mutation(&tx, "peer.remove", &name, json!({"removed": true}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "removed": true}))
     }
 }

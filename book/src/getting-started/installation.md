@@ -1,11 +1,11 @@
 # Installation
 
-Summonr is a single Rust binary. You need a Rust toolchain (Rust 1.87+, edition 2021) and, to use real models, an [Ollama](https://ollama.com) server or an OpenAI-compatible / Anthropic API endpoint.
+Summonr is a single Rust binary. You need a Rust toolchain (Rust 1.88+, edition 2021) and Git. To use real models, you also need an [Ollama](https://ollama.com) server or an OpenAI-compatible / Anthropic API endpoint.
 
 ## Build
 
 ```bash
-git clone https://github.com/manaforge/summonr
+git clone https://github.com/cold-iced-tea/summonr
 cd summonr
 cargo build            # debug build at target/debug/summonr
 cargo test             # the test suite runs without a model
@@ -14,7 +14,7 @@ cargo test             # the test suite runs without a model
 To put it on your `PATH`:
 
 ```bash
-cargo install --path .     # installs to ~/.cargo/bin/summonr
+cargo install --locked --path .     # installs to ~/.cargo/bin/summonr
 ```
 
 If `~/.local/bin` is already on your PATH, you can instead install a release build there:
@@ -65,6 +65,7 @@ export SUMMONR_HOME=/tmp/summonr-sandbox
 ```
 
 For a zero-setup walkthrough, `summonr demo` creates and cleans up its own temporary `SUMMONR_HOME` and Git repository automatically. See [Configuration and files](../reference/config.md) for where things live without it.
+In `summonr demo --json`, `after_permit.status` reports the petition decision, and `held_petition.digest` is `null` because `git.commit` does not supply a resource digest.
 
 ## Check it works
 

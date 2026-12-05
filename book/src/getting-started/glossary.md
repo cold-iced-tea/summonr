@@ -58,6 +58,7 @@ Beside each ended summon, the CLI and observer set a single archaic rubric. Scri
 | `invalid` | SPOKE AMISS | A model's reply failed to parse or violated its schema. |
 | `failed` | FELL | A step, assertion, or authorization check failed. |
 | `interrupted` | LOST | The core stopped mid-run; completion could not be established. |
+| `drifted` | DRIFTED | A `replay --strict` run finished with unused recorded entries (exit 12). |
 
 Within a batch, an individual item may also be `unverified`: the write ran, but the read-back did not find the expected state.
 

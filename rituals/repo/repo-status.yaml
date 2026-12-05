@@ -36,5 +36,71 @@ steps:
         arguments:
           value: {repo: "${name}", status: "${steps.state.output}", upstream: "${steps.upstream.output}", worktrees: "${steps.trees.output}"}
           path: ""
+output_schema:
+  type: object
+  required: [repos]
+  additionalProperties: false
+  properties:
+    repos:
+      type: array
+      items:
+        type: object
+        required: [item, status, error, outputs, steps, effects, interrupted]
+        additionalProperties: false
+        properties:
+          item: {type: string}
+          status: {type: string, enum: [returned, invalid, failed]}
+          error: {type: [string, "null"]}
+          outputs:
+            type: object
+            additionalProperties: false
+            properties:
+              report:
+                type: object
+                required: [repo, status, upstream, worktrees]
+                additionalProperties: false
+                properties:
+                  repo: {type: string}
+                  status:
+                    type: object
+                    required: [branch, clean, summary, changed]
+                    additionalProperties: false
+                    properties:
+                      branch: {type: [string, "null"]}
+                      clean: {type: boolean}
+                      summary: {type: string}
+                      changed: {type: array, items: {type: string}}
+                  upstream:
+                    type: object
+                    required: [ahead, behind]
+                    additionalProperties: false
+                    properties:
+                      ahead: {type: integer}
+                      behind: {type: integer}
+                  worktrees:
+                    type: array
+                    items:
+                      type: object
+                      required: [path, branch, head, clean, main, prunable, locked]
+                      additionalProperties: false
+                      properties:
+                        path: {type: string}
+                        branch: {type: [string, "null"]}
+                        head: {type: string}
+                        clean: {type: [boolean, "null"]}
+                        main: {type: boolean}
+                        prunable: {type: boolean}
+                        locked: {type: boolean}
+          steps:
+            type: object
+            additionalProperties: false
+            properties:
+              info: {type: string, enum: [returned]}
+              state: {type: string, enum: [returned]}
+              upstream: {type: string, enum: [returned]}
+              trees: {type: string, enum: [returned]}
+              report: {type: string, enum: [returned]}
+          effects: {type: array, maxItems: 0}
+          interrupted: {type: boolean}
 return:
   repos: "${steps.repos.output}"

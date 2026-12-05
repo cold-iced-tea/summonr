@@ -88,7 +88,7 @@ At parse time, definitions normalize into canonical form before hashing and vali
 
 - **References:** `$inputs.count`, `$steps.classify.folder`, and `$message.id` expand to `"${inputs.count}"`, `"${steps.classify.output.folder}"`, and `"${message.id}"`. Inside expressions and templates, `steps.<id>` and `steps.<id>.<field>` (for fields other than `output`, `status`, `kind`, `counts`) expand to `steps.<id>.output` / `steps.<id>.output.<field>`.
 - **Assertions and failures:** `- assert: <expr>` (with optional `message:`) and `- fail: <message>` desugar to guarded `data.assert` steps.
-- **Compact schemas:** In `output_schema`, `model.schema`, `inputs.*.schema`, and `data.parse_json` `schema`, you can write scalar names (`string`, `integer`, `number`, `boolean`, `array<T>`, `list<T>`), enum arrays (`[Receipts, Action]`), or closed object maps (`{folder: [Receipts, Action], note?: string}` where `?` marks optional fields).
+- **Compact schemas:** In `output_schema`, `model.schema`, `inputs.*.schema`, and `data.parse_json` `schema`, you can write scalar names (`string`, `integer`, `number`, `boolean`, `array<T>`, `list<T>`), nullable type pairs (`[string, "null"]`, `["null", integer]`), enum arrays (`[Receipts, Action]`), or closed object maps (`{folder: [Receipts, Action], note?: string}` where `?` marks optional fields).
 - **Schema reuse (`defs` / `$defs`):** Define shared subschemas at the top level under `defs:` (or `$defs:`) or inside a schema's `$defs`, and reference them via `{"$ref": "#/$defs/<name>"}`. References are validated for cycles and inlined during preparation.
 
 ## Steps
@@ -108,7 +108,7 @@ A step is exactly one of five kinds, chosen by which key it has. Modifiers for a
     expect: {folder: "${steps.classify.output.folder}"}   # at least one field
 ```
 
-`hold` is only allowed on writes. Output: the tool's result, or `{held: true, petition: ID}` when held.
+`hold` applies to writes and may reference a boolean independent of model output. An operation without a target binding requires `unbound: true` before it can file a petition. This option leaves supported bindings in use. The step returns either the tool's result or `{held: true, petition: ID}`.
 
 ### Model
 
@@ -147,7 +147,7 @@ A step is exactly one of five kinds, chosen by which key it has. Modifiers for a
 - `through` / `--model` does not change a routed step; the set is fixed, as a pinned `name` is.
 - Records, cassettes and drills see the model that ran, as for any step.
 
-**Schema** supports the strict [documented subset](../guides/validation.md), including closed objects and numeric/length bounds. Unsupported keywords fail validation instead of being ignored. With a schema, output must be JSON that matches it, or the step is `invalid`. Without one, output is the raw string.
+**Schema** supports the strict [documented subset](../guides/validation.md), including closed objects, numeric/length bounds, and nullable two-element types (`type: [string, "null"]` or `type: ["null", string]`, where one element is `"null"` and the other is one supported non-null type; all other unions such as `[string, integer]`, three-element arrays, or `["null", "null"]` are refused). Unsupported keywords fail validation instead of being ignored. With a schema, output must be JSON that matches it, or the step is `invalid`. Without one, output is the raw string.
 
 **`abstain_if`** is a [condition](expressions.md) that may refer to the step's own output as `output.<field>`. When true, the step is marked abstained and writes in that execution scope are refused. Reads and pure computations may still run; abstention is not an implicit retry or fallback.
 
@@ -252,9 +252,31 @@ The Ollama backend accepts:
 | Setting | Passed to Ollama as |
 | --- | --- |
 | `temperature`, `seed`, `top_p`, `top_k`, `num_ctx`, `num_predict` | `options` |
+| `max_tokens` | `options.num_predict` |
 | `think` | top-level `think` (default `false`) |
 
-Unknown settings, invalid types and out-of-range values are rejected during definition validation and for invocation overrides. `num_predict` is further capped by the remaining token essence.
+Unknown settings, invalid types and out-of-range values are rejected during definition validation and for invocation overrides.
+
+### Generation limits
+
+Ollama receives `num_predict`. OpenAI-compatible and Anthropic providers
+receive `max_tokens`. Summonr sends the smallest of the remaining token essence
+across the run and its ancestors, the provider's optional
+[`max_output_tokens`](config.md#http-model-providers), and the effective
+generation setting (`max_tokens` takes precedence over `num_predict`).
+Negative Ollama `num_predict` values provide no numeric limit for this
+calculation. With none of these limits, Anthropic uses Summonr's default of
+4096 and the other HTTP backends use their own defaults. Essence still charges
+actual reported prompt and output tokens.
+
+`summonr rehearse NAME --json` and MCP `preview_ritual` show
+`generation_caps` per model step and route. These caps use starting essence,
+so earlier calls can lower a cap during execution. Each model attempt and
+response records `essence_enforcement.generation_cap` and
+`generation_cap_source`. The source is `essence`, `provider`, or `ritual`,
+in that order for ties. `backend_default` identifies the Anthropic default.
+A mock run shows the calculated cap for inspection. The mock backend does
+not enforce it.
 
 ### Thinking models
 
@@ -274,7 +296,9 @@ A model step whose backend stops because it ran out of room (Ollama's `done_reas
 step test: backend truncated generation after 512 output tokens (prompt 900 tokens; generation cap of 512 from `num_predict`; num_ctx 16384; thinking on); dependent work refused. ...
 ```
 
-The output count includes thinking tokens. A cap described as "the token essence left" means the run's `essence.tokens` is what ran out, not the setting. Output well below the cap with a large prompt usually means `num_ctx` filled up.
+The output count includes thinking tokens. The error identifies the source of
+the cap. Output well below the cap with a large prompt usually means
+`num_ctx` filled up.
 
 The `mock` backend does not use sampling settings, but compiled definitions still validate them so a spelling error cannot hide behind a mock run.
 

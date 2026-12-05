@@ -61,25 +61,24 @@ pub fn position(i: usize) -> (f32, f32) {
 }
 
 // Live board states in Marain's MSP2 M9 phonetic registry (data/phonetic_registry.json).
-const AT_REST: &[&[u16]] = &[&[133, 34], &[83, 127, 64, 34]];
+const AT_REST: &[&[u16]] = &[
+    &[117, 34],
+    &[83, 127, 64, 34, 64],
+    &[117, 47],
+    &[126, 47],
+    &[127, 45, 32, 34, 111],
+    &[32, 137, 45],
+];
 const WORKING: &[&[u16]] = &[&[102, 129, 40, 117, 50]];
 const WAITING: &[&[u16]] = &[&[102, 120, 117, 34, 117, 50]];
 const OFFLINE: &[&[u16]] = &[&[132, 60, 87, 135, 117, 47]];
-
-pub fn state_english(state: &str) -> &'static str {
-    match state {
-        "WORKING" => "working",
-        "WAITING FOR YOU" => "waiting",
-        "OFFLINE" | "CONNECTING" => "offline",
-        _ => "at rest",
-    }
-}
 
 fn state_words(state: &str) -> &'static [&'static [u16]] {
     match state {
         "WORKING" => WORKING,
         "WAITING FOR YOU" => WAITING,
-        "OFFLINE" | "CONNECTING" => OFFLINE,
+        "OFFLINE" => OFFLINE,
+        "CONNECTING" => &[&[40, 126, 47, 127, 40, 34, 117, 50]],
         _ => AT_REST,
     }
 }

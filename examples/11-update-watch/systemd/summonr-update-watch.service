@@ -1,0 +1,6 @@
+[Unit]
+Description=Write the Summonr Update Watch brief and hold any pending update
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env summonr run update-watch --wait --json

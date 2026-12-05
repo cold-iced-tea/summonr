@@ -10,7 +10,7 @@ pub struct Trial;
 const TOOLS: &[ToolSpec] = &[ToolSpec {
     reagent: "trial",
     name: "run",
-    effect: "read",
+    effect: reagent::EXEC_EFFECT,
     determinism: "deterministic over live state",
     description: "Run the repository's configured test command in its main checkout or a listed worktree",
 }];

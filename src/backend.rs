@@ -10,9 +10,10 @@
 //! - `mock/keyword` is a deterministic stand-in used by tests and dry demos; it
 //!   is labeled as a mock everywhere it appears.
 
-use crate::util::ProviderConfig;
+use crate::util::{AttunementLevel, ProviderConfig, SchemaMode, SeedMode};
 use base64::Engine;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -118,8 +119,23 @@ pub struct ChatReq<'a> {
     /// Prompt tokens are reported afterward, so this is not an exact cap on
     /// combined prompt + generation usage.
     pub max_output_tokens: Option<u64>,
+    /// Owner-configured provider limit, independent of token accounting.
+    pub provider_output_tokens: Option<u64>,
     /// Images attached to the user turn, sent before the text.
     pub images: &'a [ImagePart],
+}
+
+impl ChatReq<'_> {
+    fn generation_cap(&self, protocol: &str) -> Result<Option<GenerationCap>, String> {
+        resolve_generation_cap(protocol, self.settings, self.max_output_tokens, self.provider_output_tokens)
+    }
+
+    fn wire_generation_cap(&self, protocol: &str) -> Result<Option<u64>, String> {
+        match self.generation_cap(protocol)?.map(|cap| cap.tokens) {
+            Some(0) => Err("no token essence remains for generation".into()),
+            cap => Ok(cap),
+        }
+    }
 }
 
 pub struct ChatResp {
@@ -135,6 +151,8 @@ pub struct ChatResp {
     pub payload: Value,
     /// Whether the backend's decoder enforced the output schema.
     pub constrained: bool,
+    /// How the HTTP request carried the schema (decoder, prompt, or none).
+    pub schema_carried: &'static str,
     /// `exact` when the backend reported token counts, `estimated` otherwise.
     pub token_confidence: &'static str,
     /// Optional provider-reported USD cost converted to microdollars (e.g., OpenRouter `usage.cost`).
@@ -174,6 +192,26 @@ pub fn register_config(cfg: &crate::util::Config) {
 
 fn lookup_provider(name: &str) -> Option<ProviderConfig> {
     lookup_registered(name).map(|(p, _)| p)
+}
+
+pub(crate) fn attunement_for(backend: &str, model: &str) -> Option<AttunementLevel> {
+    lookup_provider(backend)?.resolved_attunement(model)
+}
+
+pub(crate) fn attunement_evidence(attunement: Option<AttunementLevel>) -> Value {
+    match attunement {
+        Some(level) => json!(level),
+        None => json!("undeclared"),
+    }
+}
+
+pub(crate) fn attunement_seed_warning(
+    provider: &str,
+    attunement: Option<AttunementLevel>,
+    settings: &BTreeMap<String, Value>,
+) -> Option<String> {
+    (settings.contains_key("seed") && attunement.and_then(|level| level.seed) == Some(SeedMode::Ignored))
+        .then(|| format!("seed is not honored by provider `{provider}`"))
 }
 
 fn lookup_registered(name: &str) -> Option<Registered> {
@@ -343,11 +381,31 @@ fn v1_endpoint(base: &str, path: &str) -> String {
 }
 
 pub fn chat(base_url: &str, model_id: &str, req: ChatReq) -> Result<ChatResp, String> {
+    chat_with_schema(base_url, model_id, req, None)
+}
+
+pub(crate) fn probe_chat(
+    base_url: &str,
+    model_id: &str,
+    req: ChatReq,
+    schema_in_prompt: bool,
+) -> Result<ChatResp, String> {
+    let mode = if schema_in_prompt { SchemaMode::Prompt } else { SchemaMode::Enforced };
+    chat_with_schema(base_url, model_id, req, Some(mode))
+}
+
+fn chat_with_schema(
+    base_url: &str,
+    model_id: &str,
+    req: ChatReq,
+    schema_override: Option<SchemaMode>,
+) -> Result<ChatResp, String> {
     let (backend, model) = split_model(model_id)?;
     let (kind, api_key) = resolve_protocol(backend)?;
+    let schema_mode = schema_override.or_else(|| attunement_for(backend, model).and_then(|level| level.schema));
     match kind {
-        "ollama" => ollama_chat(base_url, model, req),
-        "openai" => openai_chat(base_url, model, api_key.as_deref(), req),
+        "ollama" => ollama_chat(base_url, backend, model, req, schema_mode),
+        "openai" => openai_chat(base_url, backend, model, api_key.as_deref(), req, schema_mode),
         "anthropic" => anthropic_chat(base_url, model, api_key.as_deref(), req),
         "mock" => Ok(mock_chat(req)),
         "command" => {
@@ -362,9 +420,10 @@ pub fn chat(base_url: &str, model_id: &str, req: ChatReq) -> Result<ChatResp, St
 pub fn payload(model_id: &str, req: &ChatReq) -> Result<Value, String> {
     let (backend, model) = split_model(model_id)?;
     let (kind, _) = resolve_protocol(backend)?;
+    let schema_mode = attunement_for(backend, model).and_then(|level| level.schema);
     match kind {
-        "ollama" => ollama_payload(model, req, ImageMode::Placeholder),
-        "openai" => openai_payload(model, req, ImageMode::Placeholder),
+        "ollama" => ollama_payload(backend, model, req, ImageMode::Placeholder, schema_mode),
+        "openai" => openai_payload(backend, model, req, ImageMode::Placeholder, schema_mode),
         "anthropic" => anthropic_payload(model, req, ImageMode::Placeholder),
         "mock" => {
             let mut p = json!({
@@ -384,6 +443,37 @@ pub fn payload(model_id: &str, req: &ChatReq) -> Result<Value, String> {
         }
         _ => unreachable!(),
     }
+}
+
+/// Check settings with the same payload builders used for real requests.
+pub(crate) fn validate_model_settings(
+    model_id: &str,
+    settings: &BTreeMap<String, Value>,
+    schema: Option<&Value>,
+) -> Result<(), String> {
+    let (provider, model) = split_model(model_id)?;
+    let (kind, _) = resolve_protocol(provider)?;
+    let req = ChatReq {
+        model,
+        system: "",
+        user: "",
+        schema,
+        settings,
+        timeout: None,
+        max_output_tokens: None,
+        provider_output_tokens: None,
+        images: &[],
+    };
+    let schema_mode = attunement_for(provider, model).and_then(|level| level.schema);
+    let payload = match kind {
+        "ollama" => ollama_payload(provider, model, &req, ImageMode::Placeholder, schema_mode),
+        "openai" => openai_payload(provider, model, &req, ImageMode::Placeholder, schema_mode),
+        "anthropic" => anthropic_payload(model, &req, ImageMode::Placeholder),
+        // These backends have no backend-specific setting restrictions.
+        "mock" | "command" => return Ok(()),
+        _ => unreachable!(),
+    };
+    payload.map(|_| ())
 }
 
 /// Whether `model_id`'s backend can take images. Ollama is asked once per
@@ -426,13 +516,20 @@ pub fn supports_images(base_url: &str, model_id: &str, timeout: Option<Duration>
     }
 }
 
-fn ollama_chat(base: &str, model: &str, req: ChatReq) -> Result<ChatResp, String> {
+fn ollama_chat(
+    base: &str,
+    provider: &str,
+    model: &str,
+    req: ChatReq,
+    schema_mode: Option<SchemaMode>,
+) -> Result<ChatResp, String> {
     let timeout = req.timeout;
-    let body = ollama_payload(model, &req, ImageMode::Inline)?;
+    let body = ollama_payload(provider, model, &req, ImageMode::Inline, schema_mode)?;
+    let schema_carried = http_schema_carried(req.schema, schema_mode);
     let recorded = if req.images.is_empty() {
         body.clone()
     } else {
-        ollama_payload(model, &req, ImageMode::Placeholder)?
+        ollama_payload(provider, model, &req, ImageMode::Placeholder, schema_mode)?
     };
     let started = Instant::now();
     let r = http_with_timeout("POST", &format!("{base}/api/chat"), Some(&body), timeout)
@@ -456,7 +553,8 @@ fn ollama_chat(base: &str, model: &str, req: ChatReq) -> Result<ChatResp, String
         eval_ms: ns("eval_duration"),
         total_ms: started.elapsed().as_millis() as u64,
         payload: recorded,
-        constrained: req.schema.is_some(),
+        constrained: schema_carried == "decoder",
+        schema_carried,
         token_confidence: if reported { "exact" } else { "unknown" },
         provider_cost_microusd: None,
     })
@@ -477,16 +575,19 @@ fn parse_provider_cost_microusd(v: &Value) -> Option<u64> {
 
 fn openai_chat(
     base: &str,
+    provider: &str,
     model: &str,
     api_key: Option<&str>,
     req: ChatReq,
+    schema_mode: Option<SchemaMode>,
 ) -> Result<ChatResp, String> {
     let timeout = req.timeout;
-    let body = openai_payload(model, &req, ImageMode::Inline)?;
+    let body = openai_payload(provider, model, &req, ImageMode::Inline, schema_mode)?;
+    let schema_carried = http_schema_carried(req.schema, schema_mode);
     let recorded = if req.images.is_empty() {
         body.clone()
     } else {
-        openai_payload(model, &req, ImageMode::Placeholder)?
+        openai_payload(provider, model, &req, ImageMode::Placeholder, schema_mode)?
     };
     let started = Instant::now();
     let auth_val = api_key.map(|k| format!("Bearer {k}"));
@@ -520,7 +621,8 @@ fn openai_chat(
         eval_ms: 0,
         total_ms: started.elapsed().as_millis() as u64,
         payload: recorded,
-        constrained: req.schema.is_some(),
+        constrained: schema_carried == "decoder",
+        schema_carried,
         token_confidence: if reported { "exact" } else { "unknown" },
         provider_cost_microusd,
     })
@@ -578,6 +680,7 @@ fn anthropic_chat(
         payload: recorded,
         // Anthropic Messages API without forced tool-use checks schema afterward.
         constrained: false,
+        schema_carried: "none",
         token_confidence: if reported { "exact" } else { "unknown" },
         provider_cost_microusd: None,
     })
@@ -597,10 +700,32 @@ pub fn validate_settings(settings: &BTreeMap<String, Value>) -> Result<(), Strin
     )
 }
 
-pub(crate) fn resolve_generation_cap(
+#[derive(Clone, Copy)]
+pub(crate) struct GenerationCap {
+    pub tokens: u64,
+    pub source: &'static str,
+}
+
+pub(crate) fn model_generation_cap(
+    cfg: &crate::util::Config,
+    model: &str,
     settings: &BTreeMap<String, Value>,
-    max_output_tokens: Option<u64>,
-) -> Result<Option<u64>, String> {
+    remaining_tokens: Option<u64>,
+) -> Result<Option<GenerationCap>, String> {
+    let (name, _) = split_model(model)?;
+    let protocol = cfg.providers.get(name).map_or(name, |provider| provider.kind.as_str());
+    resolve_generation_cap(protocol, settings, remaining_tokens, cfg.provider_output_cap(model))
+}
+
+fn resolve_generation_cap(
+    protocol: &str,
+    settings: &BTreeMap<String, Value>,
+    remaining_tokens: Option<u64>,
+    provider_tokens: Option<u64>,
+) -> Result<Option<GenerationCap>, String> {
+    if protocol == "command" {
+        return Ok(None);
+    }
     let explicit = match (settings.get("max_tokens"), settings.get("num_predict")) {
         (Some(v), _) => {
             let n = v.as_i64().ok_or("max_tokens must be an integer")?;
@@ -612,13 +737,12 @@ pub(crate) fn resolve_generation_cap(
         }
         (None, None) => None,
     };
-    match (max_output_tokens, explicit) {
-        (Some(0), _) | (_, Some(0)) => Err("no token essence remains for generation".into()),
-        (Some(rem), Some(exp)) => Ok(Some(rem.min(exp).min(i32::MAX as u64))),
-        (Some(rem), None) => Ok(Some(rem.min(i32::MAX as u64))),
-        (None, Some(exp)) => Ok(Some(exp.min(i32::MAX as u64))),
-        (None, None) => Ok(None),
-    }
+    let cap = [(remaining_tokens, "essence"), (provider_tokens, "provider"), (explicit, "ritual")]
+        .into_iter()
+        .filter_map(|(tokens, source)| tokens.map(|tokens| (tokens, source)))
+        .min_by_key(|(tokens, _)| *tokens)
+        .map(|(tokens, source)| GenerationCap { tokens: tokens.min(i32::MAX as u64), source });
+    Ok(cap.or((protocol == "anthropic").then_some(GenerationCap { tokens: 4096, source: "backend_default" })))
 }
 
 /// `think: false` asks for what a backend without a thinking switch already
@@ -634,8 +758,46 @@ fn thinking_off(backend: &str, v: &Value) -> Result<(), String> {
     }
 }
 
-pub(crate) fn ollama_payload(model: &str, req: &ChatReq, mode: ImageMode) -> Result<Value, String> {
+pub const SCHEMA_IN_PROMPT: &str =
+    "\n\nRespond with only a JSON object that matches this JSON Schema:\n";
+
+fn prepare_schema<'a>(
+    provider: &str,
+    req: &ChatReq<'a>,
+    schema_mode: Option<SchemaMode>,
+) -> Result<(Cow<'a, str>, Option<&'a Value>), String> {
+    let Some(schema) = req.schema else {
+        return Ok((Cow::Borrowed(req.user), None));
+    };
+    match schema_mode {
+        Some(SchemaMode::None) => Err(format!(
+            "provider `{provider}` is attuned `schema: none`; this step needs a schema"
+        )),
+        Some(SchemaMode::Prompt) => {
+            let schema = serde_json::to_string(schema).map_err(|e| e.to_string())?;
+            Ok((Cow::Owned(format!("{}{SCHEMA_IN_PROMPT}{schema}", req.user)), None))
+        }
+        Some(SchemaMode::Enforced) | None => Ok((Cow::Borrowed(req.user), Some(schema))),
+    }
+}
+
+fn http_schema_carried(schema: Option<&Value>, schema_mode: Option<SchemaMode>) -> &'static str {
+    match (schema, schema_mode) {
+        (None, _) | (_, Some(SchemaMode::None)) => "none",
+        (Some(_), Some(SchemaMode::Prompt)) => "prompt",
+        (Some(_), Some(SchemaMode::Enforced) | None) => "decoder",
+    }
+}
+
+pub(crate) fn ollama_payload(
+    provider: &str,
+    model: &str,
+    req: &ChatReq,
+    mode: ImageMode,
+    schema_mode: Option<SchemaMode>,
+) -> Result<Value, String> {
     validate_settings(req.settings)?;
+    let (user_text, decoder_schema) = prepare_schema(provider, req, schema_mode)?;
     let mut options = serde_json::Map::new();
     let mut think = Value::Bool(false);
     for (k, v) in req.settings {
@@ -654,14 +816,14 @@ pub(crate) fn ollama_payload(model: &str, req: &ChatReq, mode: ImageMode) -> Res
             }
         }
     }
-    if let Some(capped) = resolve_generation_cap(req.settings, req.max_output_tokens)? {
+    if let Some(capped) = req.wire_generation_cap("ollama")? {
         options.insert("num_predict".into(), json!(capped));
     }
     let mut messages = Vec::new();
     if !req.system.is_empty() {
         messages.push(json!({"role": "system", "content": req.system}));
     }
-    let mut user = json!({"role": "user", "content": req.user});
+    let mut user = json!({"role": "user", "content": user_text});
     if !req.images.is_empty() {
         user["images"] = Value::Array(
             req.images
@@ -682,20 +844,27 @@ pub(crate) fn ollama_payload(model: &str, req: &ChatReq, mode: ImageMode) -> Res
         "options": options,
         "keep_alive": "10m",
     });
-    if let Some(s) = req.schema {
+    if let Some(s) = decoder_schema {
         body["format"] = s.clone();
     }
     Ok(body)
 }
 
-pub(crate) fn openai_payload(model: &str, req: &ChatReq, mode: ImageMode) -> Result<Value, String> {
+pub(crate) fn openai_payload(
+    provider: &str,
+    model: &str,
+    req: &ChatReq,
+    mode: ImageMode,
+    schema_mode: Option<SchemaMode>,
+) -> Result<Value, String> {
     validate_settings(req.settings)?;
+    let (user_text, decoder_schema) = prepare_schema(provider, req, schema_mode)?;
     let mut messages = Vec::new();
     if !req.system.is_empty() {
         messages.push(json!({"role": "system", "content": req.system}));
     }
     let content = if req.images.is_empty() {
-        json!(req.user)
+        json!(user_text)
     } else {
         let mut parts: Vec<Value> = req
             .images
@@ -706,7 +875,7 @@ pub(crate) fn openai_payload(model: &str, req: &ChatReq, mode: ImageMode) -> Res
                 ImageMode::Placeholder => placeholder(i),
             })
             .collect();
-        parts.push(json!({"type": "text", "text": req.user}));
+        parts.push(json!({"type": "text", "text": user_text}));
         Value::Array(parts)
     };
     messages.push(json!({"role": "user", "content": content}));
@@ -729,10 +898,10 @@ pub(crate) fn openai_payload(model: &str, req: &ChatReq, mode: ImageMode) -> Res
             }
         }
     }
-    if let Some(capped) = resolve_generation_cap(req.settings, req.max_output_tokens)? {
+    if let Some(capped) = req.wire_generation_cap("openai")? {
         body["max_tokens"] = json!(capped);
     }
-    if let Some(s) = req.schema {
+    if let Some(s) = decoder_schema {
         body["response_format"] = json!({
             "type": "json_schema",
             "json_schema": {
@@ -751,7 +920,7 @@ pub(crate) fn anthropic_payload(
     mode: ImageMode,
 ) -> Result<Value, String> {
     validate_settings(req.settings)?;
-    let capped = resolve_generation_cap(req.settings, req.max_output_tokens)?.unwrap_or(4096);
+    let capped = req.wire_generation_cap("anthropic")?;
     let content = if req.images.is_empty() {
         json!(req.user)
     } else {
@@ -817,13 +986,21 @@ pub fn unload(base_url: &str, model_id: &str) -> String {
 /// Whatever identifies the model the backend would actually run. Used to
 /// notice that a ritual's baseline no longer describes its backend.
 pub fn fingerprint(base_url: &str, model_id: &str) -> Value {
+    fingerprint_with_timeout(base_url, model_id, None)
+}
+
+pub(crate) fn probe_fingerprint(base_url: &str, model_id: &str) -> Value {
+    fingerprint_with_timeout(base_url, model_id, Some(Duration::from_secs(5)))
+}
+
+fn fingerprint_with_timeout(base_url: &str, model_id: &str, timeout: Option<Duration>) -> Value {
     let Ok((backend, model)) = split_model(model_id) else {
-        return json!({"backend": "unknown", "model": model_id, "digest": "unknown"});
+        return json!({"backend": "unknown", "model": model_id, "digest": "unknown", "attunement": "undeclared"});
     };
-    match resolve_protocol(backend) {
+    let mut print = match resolve_protocol(backend) {
         Ok(("ollama", _)) => {
-            let tags = http("GET", &format!("{base_url}/api/tags"), None).ok();
-            let version = http("GET", &format!("{base_url}/api/version"), None)
+            let tags = http_with_timeout("GET", &format!("{base_url}/api/tags"), None, timeout).ok();
+            let version = http_with_timeout("GET", &format!("{base_url}/api/version"), None, timeout)
                 .ok()
                 .and_then(|v| v["version"].as_str().map(String::from));
             ollama_print(backend, model, tags.as_ref(), version.as_deref())
@@ -842,7 +1019,9 @@ pub fn fingerprint(base_url: &str, model_id: &str) -> Value {
             None => json!({"backend": backend, "model": model, "digest": "unknown"}),
         },
         _ => json!({"backend": "unknown", "model": model_id, "digest": "unknown"}),
-    }
+    };
+    print["attunement"] = attunement_evidence(attunement_for(backend, model));
+    print
 }
 
 fn fetch_v1_models(base_url: &str, api_key: Option<&str>, anthropic: bool) -> Option<Value> {
@@ -888,8 +1067,11 @@ fn fingerprints_with_resolver(
         .iter()
         .map(|m| {
             let url = resolve_url(m);
-            let print = match split_model(m).and_then(|(b, model)| Ok((b, model, resolve_protocol(b)?))) {
-                Ok((b, model, ("ollama", _))) => {
+            let Ok((backend, model)) = split_model(m) else {
+                return (m.clone(), fingerprint(&url, m));
+            };
+            let mut print = match resolve_protocol(backend) {
+                Ok(("ollama", _)) => {
                     let (tags, version) = ollama_cache.entry(url.clone()).or_insert_with(|| {
                         (
                             http("GET", &format!("{url}/api/tags"), None).ok(),
@@ -898,22 +1080,23 @@ fn fingerprints_with_resolver(
                                 .and_then(|v| v["version"].as_str().map(String::from)),
                         )
                     });
-                    ollama_print(b, model, tags.as_ref(), version.as_deref())
+                    ollama_print(backend, model, tags.as_ref(), version.as_deref())
                 }
-                Ok((b, model, ("openai", api_key))) => {
+                Ok(("openai", api_key)) => {
                     let models = v1_cache
-                        .entry((b.to_string(), url.clone()))
+                        .entry((backend.to_string(), url.clone()))
                         .or_insert_with(|| fetch_v1_models(&url, api_key.as_deref(), false));
-                    openai_print(b, model, models.as_ref())
+                    openai_print(backend, model, models.as_ref())
                 }
-                Ok((b, model, ("anthropic", api_key))) => {
+                Ok(("anthropic", api_key)) => {
                     let models = v1_cache
-                        .entry((b.to_string(), url.clone()))
+                        .entry((backend.to_string(), url.clone()))
                         .or_insert_with(|| fetch_v1_models(&url, api_key.as_deref(), true));
-                    openai_print(b, model, models.as_ref())
+                    openai_print(backend, model, models.as_ref())
                 }
-                _ => fingerprint(&url, m),
+                _ => return (m.clone(), fingerprint(&url, m)),
             };
+            print["attunement"] = attunement_evidence(attunement_for(backend, model));
             (m.clone(), print)
         })
         .collect()
@@ -987,9 +1170,16 @@ fn mock_chat(req: ChatReq) -> ChatResp {
                         .or_else(|| options.first())
                         .cloned()
                         .unwrap_or(Value::Null),
-                    None => match spec.get("type").and_then(Value::as_str) {
+                    None => match spec
+                        .get("type")
+                        .and_then(|v| crate::schema::parse_type(v).ok())
+                        .map(|(t, _)| t)
+                    {
                         Some("boolean") => json!(false),
                         Some("integer") | Some("number") => json!(0),
+                        Some("array") => json!([]),
+                        Some("object") => json!({}),
+                        Some("null") => Value::Null,
                         _ => json!("mock"),
                     },
                 };
@@ -1015,6 +1205,7 @@ fn mock_chat(req: ChatReq) -> ChatResp {
         total_ms: 0,
         payload,
         constrained: false,
+        schema_carried: "none",
         token_confidence: "estimated",
         provider_cost_microusd: None,
     }
@@ -1023,6 +1214,59 @@ fn mock_chat(req: ChatReq) -> ChatResp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_output_cap_uses_the_smallest_limit_in_every_http_payload() {
+        for (essence, provider, ritual, expected, source) in [
+            (Some(7), Some(6), Some(5), 5, "ritual"),
+            (Some(7), Some(5), Some(6), 5, "provider"),
+            (Some(5), Some(6), Some(7), 5, "essence"),
+            (Some(5), Some(5), Some(5), 5, "essence"),
+            (Some(7), None, Some(5), 5, "ritual"),
+            (Some(7), None, None, 7, "essence"),
+            (None, Some(5), None, 5, "provider"),
+        ] {
+            for setting in ["max_tokens", "num_predict"] {
+                let settings = ritual
+                    .map(|n| BTreeMap::from([(setting.into(), json!(n))]))
+                    .unwrap_or_default();
+                let req = ChatReq {
+                    model: "test", system: "", user: "hello", schema: None,
+                    settings: &settings, timeout: None, max_output_tokens: essence,
+                    provider_output_tokens: provider,
+                    images: &[],
+                };
+                let cap = req.generation_cap("openai").unwrap().unwrap();
+                assert_eq!((cap.tokens, cap.source), (expected, source));
+                let ollama = ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap();
+                let openai = openai_payload("openai", "test", &req, ImageMode::Inline, None).unwrap();
+                let anthropic = anthropic_payload("test", &req, ImageMode::Inline).unwrap();
+                assert_eq!(ollama["options"]["num_predict"], expected);
+                assert_eq!(openai["max_tokens"], expected);
+                assert_eq!(anthropic["max_tokens"], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn absent_output_caps_keep_protocol_defaults() {
+        let req = ChatReq {
+            model: "test",
+            system: "",
+            user: "hello",
+            schema: None,
+            settings: &BTreeMap::new(),
+            timeout: None,
+            max_output_tokens: None,
+            provider_output_tokens: None,
+            images: &[],
+        };
+        assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap()["options"]
+            .get("num_predict").is_none());
+        assert!(openai_payload("openai", "test", &req, ImageMode::Inline, None).unwrap()
+            .get("max_tokens").is_none());
+        assert_eq!(anthropic_payload("test", &req, ImageMode::Inline).unwrap()["max_tokens"], 4096);
+    }
 
     #[test]
     fn generation_cap_respects_remaining_essence_and_explicit_smaller_limits() {
@@ -1038,11 +1282,12 @@ mod tests {
                 settings: &settings,
                 timeout: Some(Duration::from_millis(10)),
                 max_output_tokens: Some(7),
+                provider_output_tokens: None,
                 images: &[],
             };
-            let body = ollama_payload("test", &req, ImageMode::Inline).unwrap();
+            let body = ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap();
             assert_eq!(body["options"]["num_predict"], expected);
-            let oai = openai_payload("test", &req, ImageMode::Inline).unwrap();
+            let oai = openai_payload("openai", "test", &req, ImageMode::Inline, None).unwrap();
             assert_eq!(oai["max_tokens"], expected);
             let ant = anthropic_payload("test", &req, ImageMode::Inline).unwrap();
             assert_eq!(ant["max_tokens"], expected);
@@ -1054,21 +1299,21 @@ mod tests {
         let req_with = |settings: &BTreeMap<String, Value>, f: &dyn Fn(&ChatReq)| {
             f(&ChatReq {
                 model: "m", system: "", user: "hi", schema: None, settings,
-                timeout: None, max_output_tokens: None, images: &[],
+                timeout: None, max_output_tokens: None, provider_output_tokens: None, images: &[],
             })
         };
         let on = BTreeMap::from([("think".to_string(), json!(true))]);
         let off = BTreeMap::from([("think".to_string(), json!(false))]);
         req_with(&on, &|req| {
-            assert_eq!(ollama_payload("m", req, ImageMode::Inline).unwrap()["think"], json!(true));
-            for e in [openai_payload("m", req, ImageMode::Inline).unwrap_err(),
+            assert_eq!(ollama_payload("ollama", "m", req, ImageMode::Inline, None).unwrap()["think"], json!(true));
+            for e in [openai_payload("openai", "m", req, ImageMode::Inline, None).unwrap_err(),
                       anthropic_payload("m", req, ImageMode::Inline).unwrap_err()] {
                 assert!(e.contains("`think: true`") && e.contains("only the ollama backend"), "{e}");
             }
         });
         req_with(&off, &|req| {
-            assert_eq!(ollama_payload("m", req, ImageMode::Inline).unwrap()["think"], json!(false));
-            let o = openai_payload("m", req, ImageMode::Inline).unwrap();
+            assert_eq!(ollama_payload("ollama", "m", req, ImageMode::Inline, None).unwrap()["think"], json!(false));
+            let o = openai_payload("openai", "m", req, ImageMode::Inline, None).unwrap();
             let a = anthropic_payload("m", req, ImageMode::Inline).unwrap();
             assert!(o.get("think").is_none() && a.get("think").is_none(), "nothing to turn off");
         });
@@ -1085,12 +1330,13 @@ mod tests {
             settings: &settings,
             timeout: None,
             max_output_tokens: Some(0),
+            provider_output_tokens: None,
             images: &[],
         };
-        assert!(ollama_payload("test", &req, ImageMode::Inline)
+        assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None)
             .unwrap_err()
             .contains("no token essence"));
-        assert!(openai_payload("test", &req, ImageMode::Inline)
+        assert!(openai_payload("openai", "test", &req, ImageMode::Inline, None)
             .unwrap_err()
             .contains("no token essence"));
         assert!(anthropic_payload("test", &req, ImageMode::Inline)
@@ -1147,6 +1393,7 @@ mod tests {
             settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(50),
+            provider_output_tokens: None,
             images: &[],
         };
         let oai = chat(&url, "openai/gpt-4o-mini", req).unwrap();
@@ -1165,6 +1412,7 @@ mod tests {
             settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(64),
+            provider_output_tokens: None,
             images: &[],
         };
         let ant = chat(&url, "anthropic/claude-sonnet-4", req_ant).unwrap();
@@ -1199,6 +1447,7 @@ mod tests {
             settings: &settings,
             timeout: None,
             max_output_tokens: Some(32),
+            provider_output_tokens: None,
             images: &[],
         };
         let p = payload("vllm/qwen3-8b", &req).unwrap();
@@ -1281,22 +1530,114 @@ mod tests {
             settings: &settings,
             timeout: None,
             max_output_tokens: Some(50),
+            provider_output_tokens: None,
             images,
         };
         f(&req)
+    }
+
+    fn register_attuned(name: &str, kind: &str, schema: &str) {
+        let provider = serde_yaml::from_str(&format!(
+            "kind: {kind}\nurl: 'http://127.0.0.1:9'\nattunement: {{schema: {schema}}}",
+        )).unwrap();
+        register_providers(&BTreeMap::from([(name.into(), provider)]));
+    }
+
+    #[test]
+    fn prompt_mode_moves_schema_into_prompt() {
+        let images = [img(b"image")];
+        for kind in ["openai", "ollama"] {
+            let name = format!("attune-prompt-{kind}");
+            register_attuned(&name, kind, "prompt");
+            let model = format!("{name}/m");
+            for images in [&[][..], &images[..]] {
+                with_req(images, |req| {
+                    let body = payload(&model, req).unwrap();
+                    assert!(body.get("format").is_none() && body.get("response_format").is_none());
+                    let content = &body["messages"][1]["content"];
+                    let text = if kind == "openai" && !images.is_empty() {
+                        &content[1]["text"]
+                    } else {
+                        content
+                    };
+                    assert_eq!(text, "usr\n\nRespond with only a JSON object that matches this JSON Schema:\n{\"type\":\"object\"}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn none_mode_refuses_schema_steps_only() {
+        for kind in ["openai", "ollama"] {
+            let name = format!("attune-none-{kind}");
+            register_attuned(&name, kind, "none");
+            let model = format!("{name}/m");
+            with_req(&[], |req| {
+                let error = payload(&model, req).unwrap_err();
+                assert_eq!(error, format!("provider `{name}` is attuned `schema: none`; this step needs a schema"));
+                let req = ChatReq { schema: None, ..*req };
+                validate_model_settings(&model, req.settings, None).unwrap();
+                assert_eq!(payload(&model, &req).unwrap(), payload(&format!("{kind}/m"), &req).unwrap());
+            });
+        }
+    }
+
+    #[test]
+    fn enforced_and_undeclared_payloads_match() {
+        for kind in ["openai", "ollama"] {
+            let name = format!("attune-enforced-{kind}");
+            register_attuned(&name, kind, "enforced");
+            with_req(&[], |req| {
+                assert_eq!(
+                    payload(&format!("{name}/m"), req).unwrap(),
+                    payload(&format!("{kind}/m"), req).unwrap(),
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn fingerprint_includes_attunement() {
+        let (url, _) = recording_server("200 OK", Some(r#"{"data":[{"id":"m"}]}"#));
+        register_attuned("attune-fingerprint", "openai", "prompt");
+        let declared = "attune-fingerprint/m";
+        let builtin = "openai/m";
+        let prints = fingerprints(&url, &BTreeSet::from([declared.into(), builtin.into()]));
+        for (model, expected) in [
+            (declared, json!({"schema": "prompt", "seed": null})),
+            (builtin, json!("undeclared")),
+        ] {
+            assert_eq!(prints[model]["attunement"], expected);
+            assert_eq!(prints[model], fingerprint(&url, model));
+        }
+    }
+
+    #[test]
+    fn replay_attunement_changes_the_cassette_key() {
+        let name = "attune-cassette";
+        let model = format!("{name}/m");
+        with_req(&[], |req| {
+            let legacy = crate::cassette::model_hash(&model, req);
+            register_attuned(name, "openai", "prompt");
+            let prompted = crate::cassette::model_hash(&model, req);
+            register_attuned(name, "openai", "enforced");
+            let enforced = crate::cassette::model_hash(&model, req);
+            assert_ne!(prompted, legacy);
+            assert_ne!(enforced, prompted);
+        });
     }
 
     #[test]
     fn no_image_payloads_and_hashes_unchanged() {
         with_req(&[], |req| {
             assert_eq!(
-                ollama_payload("m", req, ImageMode::Inline)
+                ollama_payload("ollama", "m", req, ImageMode::Inline, None)
                     .unwrap()
                     .to_string(),
                 r#"{"format":{"type":"object"},"keep_alive":"10m","messages":[{"content":"sys","role":"system"},{"content":"usr","role":"user"}],"model":"m","options":{"num_predict":50,"temperature":0.2},"stream":false,"think":false}"#
             );
             assert_eq!(
-                openai_payload("m", req, ImageMode::Inline)
+                openai_payload("openai", "m", req, ImageMode::Inline, None)
                     .unwrap()
                     .to_string(),
                 r#"{"max_tokens":50,"messages":[{"content":"sys","role":"system"},{"content":"usr","role":"user"}],"model":"m","response_format":{"json_schema":{"name":"summonr_output","schema":{"type":"object"},"strict":true},"type":"json_schema"},"stream":false,"temperature":0.2}"#
@@ -1323,10 +1664,10 @@ mod tests {
         let images = [img(b"\x89PNG-bytes")];
         let enc = b64(&images[0].bytes);
         with_req(&images, |req| {
-            let inline = ollama_payload("m", req, ImageMode::Inline).unwrap();
+            let inline = ollama_payload("ollama", "m", req, ImageMode::Inline, None).unwrap();
             assert_eq!(inline["messages"][1]["images"], json!([enc]));
             assert_eq!(inline["messages"][1]["content"], "usr");
-            let ph = ollama_payload("m", req, ImageMode::Placeholder).unwrap();
+            let ph = ollama_payload("ollama", "m", req, ImageMode::Placeholder, None).unwrap();
             assert_eq!(
                 ph["messages"][1]["images"],
                 json!([{"sight": {"sha256": images[0].sha256, "mime": "image/png", "bytes": 10}}])
@@ -1341,7 +1682,7 @@ mod tests {
         let images = [img(b"\x89PNG-bytes"), img(b"second")];
         let enc = b64(&images[0].bytes);
         with_req(&images, |req| {
-            let inline = openai_payload("m", req, ImageMode::Inline).unwrap();
+            let inline = openai_payload("openai", "m", req, ImageMode::Inline, None).unwrap();
             let c = &inline["messages"][1]["content"];
             assert_eq!(c[0]["type"], "image_url");
             assert_eq!(
@@ -1349,7 +1690,7 @@ mod tests {
                 format!("data:image/png;base64,{enc}")
             );
             assert_eq!(c[2], json!({"type": "text", "text": "usr"}));
-            let ph = openai_payload("m", req, ImageMode::Placeholder).unwrap();
+            let ph = openai_payload("openai", "m", req, ImageMode::Placeholder, None).unwrap();
             let c = &ph["messages"][1]["content"];
             assert_eq!(c[0]["sight"]["sha256"], images[0].sha256);
             assert_eq!(c[1]["sight"]["bytes"], 6);
@@ -1411,6 +1752,7 @@ mod tests {
                 settings: &settings,
                 timeout: None,
                 max_output_tokens: None,
+                provider_output_tokens: None,
                 images,
             })
         };
@@ -1540,9 +1882,194 @@ mod tests {
                 settings: &settings,
                 timeout: Some(Duration::from_secs(5)),
                 max_output_tokens: Some(50),
+                provider_output_tokens: None,
                 images,
             },
         )
+    }
+
+    fn attuned_text_ritual(
+        name: &str,
+        attunement: &str,
+    ) -> (crate::store::test_support::TempDir, std::sync::Arc<crate::core::Core>, Value) {
+        let (url, _) = recording_server("200 OK", Some(
+            r#"{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+        ));
+        let root = crate::store::test_support::TempDir::new("summonr-attune-admission");
+        let paths = crate::util::Paths {
+            config: root.join("config"),
+            state: root.join("state"),
+            runtime: root.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(paths.config.join("config.yaml"), format!(
+            "providers:\n  {name}: {{url: '{url}', attunement: {attunement}}}\n",
+        )).unwrap();
+        let core = crate::core::Core::open(paths).unwrap();
+        let ritual = root.join("test.json");
+        std::fs::write(&ritual, json!({
+            "ritual": name,
+            "model": format!("{name}/m"),
+            "essence": {"requests": 1, "time": "5s"},
+            "steps": [{"id": "answer", "model": {"prompt": "hello"}}],
+            "return": {"answer": "${steps.answer.output}"},
+        }).to_string()).unwrap();
+        (root, core, json!({"target": ritual}))
+    }
+
+    #[test]
+    fn schema_free_step_runs_on_schema_none() {
+        let (_root, core, params) = attuned_text_ritual("attune-text-none", "{schema: none}");
+        let preview = core.dispatch("rehearse", params.clone()).unwrap();
+        assert_eq!(preview["attunement"], json!([{
+            "step": "answer", "model": "attune-text-none/m",
+            "attunement": {"schema": "none", "seed": null}, "problems": [],
+        }]));
+        let id = core.dispatch("invoke", params).unwrap()["summon"].clone();
+        let run = core.dispatch("wait", json!({"summon": id, "timeout_ms": 6000})).unwrap();
+        assert_eq!(run["outcome"], "returned", "{run}");
+        assert_eq!(run["result"]["answer"], "hello");
+    }
+
+    #[test]
+    fn seed_on_ignored_provider_warns() {
+        let (_root, core, mut params) = attuned_text_ritual(
+            "attune-seed-warning", "{seed: honored, models: {m: {seed: ignored}}}",
+        );
+        let unseeded = core.dispatch("rehearse", params.clone()).unwrap();
+        assert_eq!(unseeded["attunement"][0]["problems"], json!([]));
+        params["settings"]["seed"] = json!("7");
+        let preview = core.dispatch("rehearse", params.clone()).unwrap();
+        let warning = "seed is not honored by provider `attune-seed-warning`";
+        assert_eq!(preview["attunement"][0]["problems"], json!([warning]));
+        assert!(preview["warnings"].as_array().unwrap().iter().any(|message| {
+            message.as_str().is_some_and(|message| message.contains(warning))
+        }), "{preview}");
+        let id = core.dispatch("invoke", params).unwrap()["summon"].clone();
+        let run = core.dispatch("wait", json!({"summon": id, "timeout_ms": 6000})).unwrap();
+        assert_eq!(run["outcome"], "returned", "{run}");
+        let events = core.dispatch("events", json!({"summon": id})).unwrap();
+        let model = events.as_array().unwrap().iter()
+            .find(|event| event["kind"] == "model").unwrap();
+        assert_eq!(model["data"]["problems"], json!([warning]));
+        assert_eq!(model["data"]["payload"]["seed"], 7);
+    }
+
+    #[test]
+    fn exec_evidence_records_attunement() {
+        let (url, seen) = recording_server("200 OK", Some(
+            r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+        ));
+        let root = crate::store::test_support::TempDir::new("summonr-attune-evidence");
+        let paths = crate::util::Paths {
+            config: root.join("config"),
+            state: root.join("state"),
+            runtime: root.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(paths.config.join("config.yaml"), format!(
+            "providers:\n  attune-evidence: {{url: '{url}', attunement: {{schema: enforced, models: {{m: {{schema: prompt}}}}}}}}\n",
+        )).unwrap();
+        let ritual = root.join("evidence.yaml");
+        std::fs::write(&ritual, r#"
+ritual: attune-evidence
+model: attune-evidence/m
+essence: {tokens: 500, requests: 2, time: 5s}
+steps:
+  - id: prompted
+    model:
+      prompt: hello
+      schema: {type: object}
+  - id: mock
+    model: {name: mock/keyword, prompt: hello}
+return: {answer: '${steps.prompted.output}'}
+"#).unwrap();
+        let core = crate::core::Core::open(paths).unwrap();
+        let cassette = root.join("record.json");
+        for mode in ["record", "replay"] {
+            let id = core.dispatch("invoke", json!({"target": ritual, (mode): cassette}))
+                .unwrap()["summon"].clone();
+            let run = core.dispatch("wait", json!({"summon": id, "timeout_ms": 6000})).unwrap();
+            assert_eq!(run["outcome"], "returned", "{run}");
+            let events = core.dispatch("events", json!({"summon": id})).unwrap();
+            let models = events.as_array().unwrap().iter()
+                .filter(|event| event["kind"] == "model")
+                .map(|event| &event["data"])
+                .collect::<Vec<_>>();
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0]["attunement"], json!({"schema": "prompt", "seed": null}));
+            assert_eq!(models[0]["schema_carried"], "prompt");
+            assert_eq!(models[0]["structure"], "carried in the prompt by attunement, then checked");
+            assert_eq!(models[1]["attunement"], "undeclared");
+            assert_eq!(models[1]["schema_carried"], "none");
+        }
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let payload: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert!(payload.get("response_format").is_none());
+        assert_eq!(payload["messages"][0]["content"], format!(
+            "hello\n\nRespond with only a JSON object that matches this JSON Schema:\n{}",
+            json!({"type": "object"}),
+        ));
+    }
+
+    #[test]
+    fn provider_output_cap_is_previewed_sent_and_recorded() {
+        let (url, seen) = recording_server("200 OK", Some(
+            r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":125,"completion_tokens":75}}"#,
+        ));
+        let root = crate::store::test_support::TempDir::new("summonr-provider-cap");
+        let paths = crate::util::Paths {
+            config: root.join("config"),
+            state: root.join("state"),
+            runtime: root.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(paths.config.join("config.yaml"), format!(
+            "providers:\n  cap-test: {{kind: openai, url: '{url}', max_output_tokens: 1024}}\n",
+        )).unwrap();
+        let ritual = root.join("cap.yaml");
+        std::fs::write(&ritual, r#"
+ritual: cap-test
+model: cap-test/test
+essence: {tokens: 1200, requests: 2, time: 5s}
+steps:
+  - id: first
+    model: {prompt: hello}
+  - id: second
+    model: {prompt: hello again}
+return: {answer: '${steps.second.output}'}
+"#).unwrap();
+        let core = crate::core::Core::open(paths).unwrap();
+        let params = json!({"target": ritual});
+        let preview = core.dispatch("rehearse", params.clone()).unwrap();
+        for site in preview["generation_caps"].as_array().unwrap() {
+            assert_eq!(site["generation_cap"], 1024);
+            assert_eq!(site["generation_cap_source"], "provider");
+        }
+        assert_eq!(preview["generation_caps"].as_array().unwrap().len(), 2);
+        assert!(seen.lock().unwrap().is_empty());
+        let id = core.dispatch("invoke", params).unwrap()["summon"].clone();
+        let run = core.dispatch("wait", json!({"summon": id, "timeout_ms": 6000})).unwrap();
+        assert_eq!(run["outcome"], "returned", "{run}");
+        assert_eq!(run["tokens"], 400);
+        let events = core.dispatch("events", json!({"summon": id})).unwrap();
+        for kind in ["model.attempt", "model"] {
+            let events = events.as_array().unwrap().iter()
+                .filter(|event| event["kind"] == kind)
+                .collect::<Vec<_>>();
+            assert_eq!(events.len(), 2);
+            for (event, (tokens, source)) in events.into_iter().zip([(1024, "provider"), (1000, "essence")]) {
+                assert_eq!(event["data"]["payload"]["max_tokens"], tokens);
+                let enforcement = &event["data"]["essence_enforcement"];
+                assert_eq!(enforcement["generation_cap"], tokens);
+                assert_eq!(enforcement["generation_cap_source"], source);
+            }
+        }
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(serde_json::from_str::<Value>(&sent[0]).unwrap()["max_tokens"], 1024);
+        assert_eq!(serde_json::from_str::<Value>(&sent[1]).unwrap()["max_tokens"], 1000);
     }
 
     #[test]

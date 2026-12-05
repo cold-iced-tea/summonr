@@ -250,23 +250,27 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn rbac_sync_operator_role(&self, op_name: &str, role: &str) {
+    pub(super) fn rbac_sync_operator_role(
+        tx: &rusqlite::Transaction, op_name: &str, role: &str,
+    ) -> Result<(), RpcErr> {
         let actor_id = format!("operator:{op_name}");
         let by = super::audit::current_actor();
-        let _ = self.db.lock().unwrap().execute(
+        tx.execute(
             "INSERT INTO rbac_actor_roles (actor_id, role_name, granted_by, granted_at, revoked_at)
              VALUES (?1, ?2, ?3, ?4, NULL)
              ON CONFLICT(actor_id, role_name) DO UPDATE SET revoked_at=NULL, granted_by=?3, granted_at=?4",
             params![actor_id, role, by, now_ms()],
-        );
+        ).map_err(sql)?;
+        Ok(())
     }
 
-    pub(super) fn rbac_revoke_operator_roles(&self, op_name: &str) {
+    pub(super) fn rbac_revoke_operator_roles(tx: &rusqlite::Transaction, op_name: &str) -> Result<(), RpcErr> {
         let actor_id = format!("operator:{op_name}");
-        let _ = self.db.lock().unwrap().execute(
+        tx.execute(
             "UPDATE rbac_actor_roles SET revoked_at=?2 WHERE actor_id=?1 AND revoked_at IS NULL",
             params![actor_id, now_ms()],
-        );
+        ).map_err(sql)?;
+        Ok(())
     }
 
     /// Load the active role list for an actor id (e.g. `operator:alice`).
@@ -309,6 +313,28 @@ impl Core {
         op: &str,
         action: PermissionAction,
     ) -> RbacDecision {
+        let db = self.db.lock().unwrap();
+        self.authorize_reagent_in(&db, actor, op, action)
+    }
+
+    pub(crate) fn authorize_model(
+        &self, actor: Option<&ActorContext>, model: &str,
+    ) -> Result<(), (String, String)> {
+        let db = self.db.lock().unwrap();
+        for op in ["model.call".to_owned(), format!("model.{model}")] {
+            if let RbacDecision::Deny { reason } =
+                self.authorize_reagent_in(&db, actor, &op, PermissionAction::Write)
+            {
+                return Err((op, reason));
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize_reagent_in(
+        &self, db: &rusqlite::Connection, actor: Option<&ActorContext>, op: &str,
+        action: PermissionAction,
+    ) -> RbacDecision {
         let Some(ctx) = actor else {
             if self.cfg.rbac.enforce {
                 return RbacDecision::Deny {
@@ -320,7 +346,6 @@ impl Core {
             };
         };
 
-        let db = self.db.lock().unwrap();
         let active_roles: Vec<String> = db
             .prepare(
                 "SELECT role_name FROM rbac_actor_roles
@@ -400,10 +425,9 @@ impl Core {
     pub(super) fn rbac_role_create(&self, p: Value) -> Result<Value, RpcErr> {
         let RoleCreate { name, description } = parse(p)?;
         super::familiars::valid_name(&name)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute(
                 "INSERT OR IGNORE INTO rbac_roles (name, description, builtin, created)
                  VALUES (?1, ?2, 0, ?3)",
@@ -413,12 +437,13 @@ impl Core {
         if n == 0 {
             return Err(RpcErr::conflict(format!("role `{name}` already exists")));
         }
-        self.record_audit(
+        self.audit_mutation(
+            &tx,
             "rbac.role_create",
             &name,
-            "ok",
             json!({"description": description}),
-        );
+        )?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "description": description}))
     }
 
@@ -434,10 +459,9 @@ impl Core {
         if resource_pattern.trim().is_empty() {
             return Err(RpcErr::invalid("resource_pattern must not be empty"));
         }
-        let exists: i64 = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let exists: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM rbac_roles WHERE name=?1",
                 params![role],
@@ -447,9 +471,7 @@ impl Core {
         if exists == 0 {
             return Err(RpcErr::not_found(format!("unknown role `{role}`")));
         }
-        self.db
-            .lock()
-            .unwrap()
+        tx
             .execute(
                 "INSERT OR IGNORE INTO rbac_role_permissions
                  (role_name, resource_type, resource_pattern, action)
@@ -457,16 +479,17 @@ impl Core {
                 params![role, rtype.as_str(), resource_pattern, act.as_str()],
             )
             .map_err(sql)?;
-        self.record_audit(
+        self.audit_mutation(
+            &tx,
             "rbac.permission_grant",
             &role,
-            "ok",
             json!({
                 "resource_type": rtype.as_str(),
                 "resource_pattern": resource_pattern,
                 "action": act.as_str(),
             }),
-        );
+        )?;
+        tx.commit().map_err(sql)?;
         Ok(json!({
             "role": role,
             "resource_type": rtype.as_str(),
@@ -484,10 +507,9 @@ impl Core {
         } = parse(p)?;
         let rtype = ResourceType::parse(&resource_type)?;
         let act = PermissionAction::parse(&action)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute(
                 "DELETE FROM rbac_role_permissions
                  WHERE role_name=?1 AND resource_type=?2 AND resource_pattern=?3 AND action=?4",
@@ -502,16 +524,17 @@ impl Core {
                 act.as_str()
             )));
         }
-        self.record_audit(
+        self.audit_mutation(
+            &tx,
             "rbac.permission_revoke",
             &role,
-            "ok",
             json!({
                 "resource_type": rtype.as_str(),
                 "resource_pattern": resource_pattern,
                 "action": act.as_str(),
             }),
-        );
+        )?;
+        tx.commit().map_err(sql)?;
         Ok(json!({
             "role": role,
             "resource_type": rtype.as_str(),
@@ -526,10 +549,9 @@ impl Core {
         if actor_id.trim().is_empty() {
             return Err(RpcErr::invalid("actor_id must not be empty"));
         }
-        let exists: i64 = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let exists: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM rbac_roles WHERE name=?1",
                 params![role],
@@ -540,9 +562,7 @@ impl Core {
             return Err(RpcErr::not_found(format!("unknown role `{role}`")));
         }
         let by = super::audit::current_actor();
-        self.db
-            .lock()
-            .unwrap()
+        tx
             .execute(
                 "INSERT INTO rbac_actor_roles (actor_id, role_name, granted_by, granted_at, revoked_at)
                  VALUES (?1, ?2, ?3, ?4, NULL)
@@ -550,21 +570,21 @@ impl Core {
                 params![actor_id, role, by, now_ms()],
             )
             .map_err(sql)?;
-        self.record_audit(
+        self.audit_mutation(
+            &tx,
             "rbac.actor_bind",
             &actor_id,
-            "ok",
             json!({"role": role}),
-        );
+        )?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"actor_id": actor_id, "role": role}))
     }
 
     pub(super) fn rbac_actor_unbind(&self, p: Value) -> Result<Value, RpcErr> {
         let ActorBind { actor_id, role } = parse(p)?;
-        let n = self
-            .db
-            .lock()
-            .unwrap()
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx
             .execute(
                 "UPDATE rbac_actor_roles SET revoked_at=?3
                  WHERE actor_id=?1 AND role_name=?2 AND revoked_at IS NULL",
@@ -576,12 +596,13 @@ impl Core {
                 "no active binding for actor `{actor_id}` and role `{role}`"
             )));
         }
-        self.record_audit(
+        self.audit_mutation(
+            &tx,
             "rbac.actor_unbind",
             &actor_id,
-            "ok",
             json!({"role": role, "revoked": true}),
-        );
+        )?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"actor_id": actor_id, "role": role, "revoked": true}))
     }
 
@@ -657,8 +678,8 @@ mod tests {
     use super::*;
     use crate::outcome::Outcome;
 
-    fn test_paths(label: &str) -> Paths {
-        let dir = std::env::temp_dir().join(format!("summonr-rbac-guard-{label}-{}", new_id("t")));
+    fn test_paths(label: &str) -> (crate::store::test_support::TempDir, Paths) {
+        let dir = crate::store::test_support::TempDir::new(&format!("summonr-rbac-guard-{label}"));
         let p = Paths {
             config: dir.join("config"),
             state: dir.join("state"),
@@ -667,7 +688,7 @@ mod tests {
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::create_dir_all(&p.state).unwrap();
         std::fs::create_dir_all(&p.runtime).unwrap();
-        p
+        (dir, p)
     }
 
     #[test]
@@ -682,7 +703,7 @@ mod tests {
 
     #[test]
     fn custom_role_and_reagent_guard_deny_unauthorized_calls_and_audit() {
-        let p = test_paths("reagent-guard");
+        let (_temp, p) = test_paths("reagent-guard");
         let dir = p.state.parent().unwrap().to_path_buf();
         let mail_root = dir.join("mail");
         std::fs::create_dir_all(mail_root.join("Inbox")).unwrap();
@@ -843,6 +864,5 @@ mod tests {
         ));
 
         drop(core);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

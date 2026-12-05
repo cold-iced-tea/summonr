@@ -40,7 +40,7 @@ fn receipt(h: &Home, a: &Agent, extra: Value) -> Value {
 
 /// The demo triage, with its classifier pinned by the owner to the mock model:
 /// a signed agent may not choose the model itself.
-fn mock_triage() -> (Home, PathBuf) {
+fn mock_triage() -> (Home, crate::store::test_support::TempDir) {
     let (h, mail) = Home::triage();
     let text = std::fs::read_to_string(repo("tests/fixtures/rituals/classify-message.yaml")).unwrap();
     let mocked: String = text
@@ -54,6 +54,8 @@ fn mock_triage() -> (Home, PathBuf) {
     h.inscribe(&file, true);
     // The parent pins its child at inscription, so inscribe it again.
     h.inscribe(&repo("tests/fixtures/rituals/inbox-triage.yaml"), true);
+    let hash = h.core.load_ritual("inbox-triage", None).unwrap().unwrap().1;
+    h.call("grant_confirm", json!({"ritual":"inbox-triage","expected_hash":hash})).unwrap();
     (h, mail)
 }
 
@@ -61,6 +63,21 @@ fn home() -> Home {
     let h = Home::new("");
     h.inscribe(&repo("tests/fixtures/rituals/total-receipt.yaml"), false);
     h
+}
+
+#[test]
+fn familiar_without_attune_grant_refused() {
+    let h = home();
+    let a = agent(&h, "alpha", &["total-receipt"]);
+    for params in [
+        json!({"model": "ollama/m"}),
+        json!({"model": "ollama/m", "familiar": "owner"}),
+    ] {
+        let error = signed(&h, &a, "attune.probe", params).unwrap_err();
+        assert_eq!(error.exit, 4, "{error:?}");
+        assert_eq!(error.message, "familiar `alpha` may not attune provider `ollama`");
+    }
+    assert_eq!(h.call("list", json!({"scope": "ended"})).unwrap(), json!([]));
 }
 
 #[test]
@@ -96,7 +113,7 @@ fn b_cannot_get_wait_or_cancel_a_run() {
 
 #[test]
 fn petitions_are_scoped_to_owner() {
-    let (h, mail) = mock_triage();
+    let (h, _mail) = mock_triage();
     let a = agent(&h, "alpha", &["inbox-triage"]);
     let b = agent(&h, "beta", &["inbox-triage"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
@@ -107,7 +124,6 @@ fn petitions_are_scoped_to_owner() {
     assert_eq!(mine[0]["status"], "pending");
     let theirs = signed(&h, &b, "petitions", json!({"status": "all"})).unwrap();
     assert_eq!(theirs, json!([]));
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -134,10 +150,12 @@ fn unallowed_ritual_is_not_found_everywhere() {
         ("contract", json!({"name": "classify-message"})),
         ("rehearse", json!({"target": "classify-message"})),
         ("invoke", json!({"target": "classify-message", "args": {"text": "x"}})),
-        ("invoke", json!({"target": repo("tests/fixtures/rituals/total-receipt.yaml").to_str().unwrap()})),
     ] {
         assert_eq!(signed(&h, &a, method, params).unwrap_err().code, "not_found", "{method}");
     }
+    let path = repo("tests/fixtures/rituals/total-receipt.yaml");
+    let err = signed(&h, &a, "invoke", json!({"target":path})).unwrap_err();
+    assert_eq!((err.code.as_str(), err.exit), ("missing_permissions", 4));
 }
 
 #[test]
@@ -151,10 +169,71 @@ fn new_familiar_sees_no_rituals() {
 fn owner_only_methods_refused() {
     let h = home();
     let a = agent(&h, "alpha", &["total-receipt"]);
-    for method in ["grant", "inscribe", "petition_decide", "familiar_new", "familiar_allow", "peer_add", "assay", "drill", "glean", "job_create", "shutdown", "list", "identity"] {
+    for method in ["grant", "grant_confirm", "inscribe", "petition_decide", "familiar_new", "familiar_allow", "peer_add", "assay", "drill", "glean", "job_create", "shutdown", "list", "identity"] {
         let e = signed(&h, &a, method, json!({})).unwrap_err();
         assert_eq!(e.code, "not_authorized", "{method}");
     }
+    let operator = h.call("operator_new", json!({"name":"administrator","role":"admin"})).unwrap();
+    let admin = Agent { key: crate::keys::load(Path::new(operator["key_file"].as_str().unwrap())).unwrap() };
+    for actor in [&a, &admin] {
+        for method in ["proposal_list", "proposal_show", "proposal_accept", "proposal_reject"] {
+            let e = signed(&h, actor, method, json!({})).unwrap_err();
+            assert_eq!(e.code, "not_authorized", "{method}");
+        }
+    }
+}
+
+#[test]
+fn signed_only_mode_refuses_new_proposals_without_queuing_them() {
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let drafter = agent(&h, "drafter", &[]);
+    let params = json!({
+        "definition": "ritual: draft\nsteps:\n  - {id: trim, operation: data.trim, arguments: {text: sample}}\n"
+    });
+    signed(&h, &drafter, "compile", params.clone()).unwrap();
+    let refused = signed(&h, &drafter, "propose_ritual", params).unwrap_err();
+    assert_eq!(refused.code, "not_authorized");
+    assert!(refused.message.contains("local proposal review is unavailable in signed-only mode"));
+    let rows: i64 = h.core.db.lock().unwrap().query_row(
+        "SELECT COUNT(*) FROM ritual_proposals", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn signed_proposals_use_scoped_children_and_hold_the_reviewed_version() {
+    let h = Home::new("");
+    let leaf = |text: &str| json!({
+        "ritual": "leaf",
+        "steps": [{"id":"trim", "operation":"data.trim", "arguments":{"text":text}}],
+        "return": {"text":"${steps.trim.output}"},
+    });
+    h.inscribe_def(leaf("first"), false);
+    let drafter = agent(&h, "drafter", &["leaf"]);
+    let outsider = agent(&h, "outsider", &[]);
+    let definition = "ritual: draft\nsteps:\n  - {id: child, ritual: leaf}\n";
+    let params = || json!({"definition": definition});
+    let compiled = signed(&h, &drafter, "compile", params()).unwrap();
+    let proposed = signed(&h, &drafter, "propose_ritual", params()).unwrap();
+    assert_eq!(proposed["hash"], compiled["hash"]);
+    assert_eq!(proposed.as_object().unwrap().len(), 4);
+    let compile_error = signed(&h, &outsider, "compile", params()).unwrap_err();
+    let proposal_error = signed(&h, &outsider, "propose_ritual", params()).unwrap_err();
+    assert_eq!(proposal_error.message, compile_error.message);
+    let id = json!({"id": proposed["id"]});
+    let leaf_hash = h.core.load_ritual("leaf", None).unwrap().unwrap().1;
+    let shown = h.call("proposal_show", id.clone()).unwrap();
+    assert_eq!(shown["submitter"], "familiar:drafter");
+    assert_eq!(shown["review"]["children"], json!([{"name":"leaf","version":1,"hash":leaf_hash}]));
+
+    h.inscribe_def(leaf("replacement"), true);
+    assert_eq!(signed(&h, &drafter, "propose_ritual", params()).unwrap(), proposed);
+    assert_eq!(h.call("proposal_accept", id).unwrap()["hash"], proposed["hash"]);
+    let stored = h.call("ritual_read", json!({"name":"draft"})).unwrap();
+    assert_eq!(stored["definition"], compiled["definition"]);
+    assert_eq!(stored["grants"], json!([]));
+    let visible = signed(&h, &drafter, "rituals", json!({})).unwrap();
+    assert!(!visible.as_array().unwrap().iter().any(|ritual| ritual["ritual"] == "draft"));
 }
 
 #[test]
@@ -167,13 +246,12 @@ fn smuggled_caller_ignored() {
 
 #[test]
 fn agent_restrictions_apply() {
-    let (h, mail) = Home::triage();
+    let (h, _mail) = Home::triage();
     let a = agent(&h, "alpha", &["inbox-triage"]);
     let e = signed(&h, &a, "invoke", json!({"target":"inbox-triage","model":"mock/keyword","args":{"count":1,"hold":false}})).unwrap_err();
     assert_eq!(e.code, "not_authorized", "user_only input: {}", e.message);
     let e = signed(&h, &a, "invoke", json!({"target":"inbox-triage","record":"/tmp/nope.json"})).unwrap_err();
     assert_eq!(e.code, "not_authorized", "arbitrary host record path: {}", e.message);
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -196,7 +274,7 @@ fn clock_skew_reason_logged() {
 
 #[test]
 fn replay_after_restart_refused() {
-    let root = std::env::temp_dir().join(new_id("summonr-replay"));
+    let root = crate::store::test_support::TempDir::new("summonr-replay");
     let paths = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
     let c = Core::open(paths.clone()).unwrap();
     c.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
@@ -211,7 +289,6 @@ fn replay_after_restart_refused() {
     assert_eq!(e.code, "not_authenticated");
     assert!(c.last_refusal().unwrap().contains("replay"), "{:?}", c.last_refusal());
     drop(c);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -236,7 +313,7 @@ fn revoked_familiar_refused_next_request() {
 
 #[test]
 fn no_private_key_material_outside_key_files() {
-    let (h, mail) = mock_triage();
+    let (h, _mail) = mock_triage();
     let a = agent(&h, "alpha", &["inbox-triage"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
     signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
@@ -265,7 +342,6 @@ fn no_private_key_material_outside_key_files() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(mail);
 }
 
 #[test]
@@ -311,7 +387,7 @@ fn signed_wait_longer_than_300s_refused() {
     let a = agent(&h, "alpha", &["total-receipt"]);
     let id = receipt(&h, &a, json!({}))["summon"].clone();
     let e = signed(&h, &a, "wait", json!({"summon": id, "timeout_ms": 300_001})).unwrap_err();
-    assert_eq!(e.code, "invalid_invocation", "{}", e.message);
+    assert_eq!(e.code, "invalid_input", "{}", e.message);
     assert!(signed(&h, &a, "wait", json!({"summon": id, "timeout_ms": 300_000})).is_ok());
 }
 
@@ -455,10 +531,10 @@ fn named_cassettes_belong_to_their_caller() {
     let b = agent(&h, "beta", &["total-receipt"]);
     receipt(&h, &a, json!({"cassette_record": "mine"}));
     // Another familiar can neither replay nor overwrite it.
-    let p = json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[9]}"},"cassette_replay":"mine"});
-    assert!(signed(&h, &b, "invoke", p).is_err(), "beta replayed alpha's cassette");
+    let p = json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[9]}"},"cassette_replay":"mine","strict":true});
+    assert_eq!(signed(&h, &b, "invoke", p).unwrap_err().exit, 3, "beta replayed alpha's cassette");
     receipt(&h, &b, json!({"cassette_record": "mine", "args": {"text": "{\"amounts_minor\":[9]}"}}));
-    let started = signed(&h, &a, "invoke", json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[100,25]}"},"cassette_replay":"mine"})).unwrap();
+    let started = signed(&h, &a, "invoke", json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[100,25]}"},"cassette_replay":"mine","strict":true})).unwrap();
     let done = signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
     assert_eq!(done["result"]["total_minor"], 125, "{done}");
     // The owner's names are the owner's.

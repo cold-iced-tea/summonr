@@ -39,11 +39,13 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         &resolve,
     )
     .map_err(RpcErr::invalid)?;
-    let cfg = Config::load(paths).map_err(RpcErr::invalid)?;
-    let effects = ritual::validate_with_cfg(&def, &resolve, &cfg, cfg.max_depth())
-        .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)).with(json!({"diagnostics": errors.into_iter().map(|message|json!({"code":"invalid_definition","file":file,"message":message})).collect::<Vec<_>>()})))?;
+    let cfg = load_config(paths)?;
+    let (effects, mut warnings) =
+        ritual::validate_with_warnings_cfg(&def, &resolve, &cfg, cfg.max_depth())
+            .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)).with(json!({"diagnostics": errors.into_iter().map(|message|json!({"code":"invalid_definition","file":file,"message":message})).collect::<Vec<_>>()})))?;
+    warnings.extend(ritual::lint(&def));
     Ok(
-        json!({"valid":true,"language_version":def.language_version,"hash":ritual::content_hash(&def),"effects":effects,"warnings":ritual::lint(&def),"definition":def}),
+        json!({"valid":true,"language_version":def.language_version,"hash":ritual::content_hash(&def),"effects":effects,"warnings":warnings,"definition":def}),
     )
 }
 
@@ -70,9 +72,76 @@ pub(crate) fn stop_running_core(paths: &Paths) -> Result<bool, RpcErr> {
     Ok(true)
 }
 
+fn load_config(paths: &Paths) -> Result<Config, RpcErr> {
+    Config::load(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))
+}
+
+fn core_lock_held(paths: &Paths) -> bool {
+    matches!(
+        crate::util::try_lock_file(&paths.state.join("core.lock"), false),
+        Ok(None)
+    )
+}
+
+/// Connect to the core, validating `config.yaml` once before autostart so
+/// config errors report `invalid_config` (exit 2) immediately, and waiting
+/// under one 5 s deadline when another core is already starting.
+pub(crate) fn connect_core(paths: &Paths) -> Result<Client, RpcErr> {
+    if let Some(client) = Client::try_connect(paths) {
+        return Ok(client);
+    }
+    load_config(paths)?;
+    connect_cold(paths)
+}
+
+fn connect_cold(paths: &Paths) -> Result<Client, RpcErr> {
+    connect_cold_with_timeout(paths, std::time::Duration::from_secs(5))
+}
+
+fn connect_cold_with_timeout(
+    paths: &Paths,
+    timeout: std::time::Duration,
+) -> Result<Client, RpcErr> {
+    let sock = paths.socket();
+    let deadline = std::time::Instant::now() + timeout;
+    let _ = std::fs::create_dir_all(&paths.state);
+    // `core.lock` is acquired by the spawned `summonr core` child only after
+    // exec, so a separate `core.start.lock` serializes cold-start callers
+    // during the spawn window without blocking the child from taking `core.lock`.
+    let start_lock = paths.state.join("core.start.lock");
+    let mut start_guard = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(client) = Client::try_connect(paths) {
+            return Ok(client);
+        }
+        if start_guard.is_none() {
+            if let Ok(Some(g)) = crate::util::try_lock_file(&start_lock, true) {
+                start_guard = Some(g);
+            }
+        }
+        if start_guard.is_some() && !core_lock_held(paths) {
+            return Client::spawn_and_connect(paths, deadline);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if let Some(client) = Client::try_connect(paths) {
+        return Ok(client);
+    }
+    Err(RpcErr::new(
+        "backend_unavailable",
+        8,
+        format!(
+            "the core did not answer on {}; see {}",
+            sock.display(),
+            paths.state.join("core.log").display()
+        ),
+    ))
+}
+
 pub(crate) fn restart_core(paths: &Paths) -> Result<Value, RpcErr> {
+    load_config(paths)?;
     let was_running = stop_running_core(paths)?;
-    let mut ping = Client::connect(paths)?.call("ping", json!({}))?;
+    let mut ping = connect_cold(paths)?.call("ping", json!({}))?;
     if let Some(obj) = ping.as_object_mut() {
         obj.insert("restarted".into(), json!(true));
         obj.insert("was_running".into(), json!(was_running));
@@ -117,7 +186,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
                 // What a core started now would load.
                 let config_path = paths.config.join("config.yaml");
-                let ollama = crate::util::Config::load(paths).map(|c| c.ollama_url()).ok();
+                let ollama = load_config(paths).map(|c| c.ollama_url()).ok();
                 return finish(
                     Ok(json!({"running": false, "home": paths.home(), "config_path": config_path,
                               "config_loaded": config_path.is_file(), "ollama_url": ollama, "socket": paths.socket()})),
@@ -125,7 +194,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     |_| println!("No core is running. Any command starts one."),
                 );
             }
-            let res = Client::connect(paths)
+            let res = connect_core(paths)
                 .and_then(|mut c| c.call("ping", json!({})))
                 .map(|mut d| {
                     d["running"] = json!(true);
@@ -150,7 +219,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             })
         }
         Some(other) => finish(
-            Err(RpcErr::invalid(format!(
+            Err(crate::syntax_at(1, format!(
                 "unknown core operation `{other}`; use `core`, `core status`, `core stop`, or `core restart`"
             ))),
             op.json,
@@ -213,4 +282,137 @@ pub(crate) fn help(style: Style) {
             "Run `summonr` for the command workbench; `summonr scry` opens the observer. Closing either leaves work running."
         )
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::new_id;
+
+    #[test]
+    fn invalid_config_fails_autostart_with_invalid_config_exit_2() {
+        let dir = std::env::temp_dir().join(new_id("summonr-badcfg"));
+        let paths = Paths {
+            runtime: dir.join("run"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("config.yaml"),
+            "commands:\n  broken:\n    program: /bin/true\n    args: []\n    effect: read\n",
+        )
+        .unwrap();
+
+        let err = match connect_core(&paths) {
+            Ok(_) => panic!("expected invalid_config error"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "invalid_config");
+        assert_eq!(err.exit, 2);
+        assert!(
+            err.message.contains("config.yaml")
+                && err.message.contains("cwd")
+                && err.message.contains("line"),
+            "expected file, field, and line in error: {}",
+            err.message
+        );
+
+        let err = restart_core(&paths).unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+        assert_eq!(err.exit, 2);
+        assert!(err.message.contains("cwd"), "{}", err.message);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_start_waits_for_starting_core_and_preserves_single_core_lock() {
+        let dir = std::env::temp_dir().join(new_id("summonr-race"));
+        let paths = Paths {
+            runtime: dir.join("run"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+        };
+        // Open the winning core so `core.lock` is held before `core.sock` exists.
+        let winning = core::Core::open(paths.clone()).unwrap();
+        assert!(
+            std::os::unix::net::UnixStream::connect(paths.socket()).is_err(),
+            "socket is not bound yet while core is initializing"
+        );
+        // Core lock semantics remain strict: a second Core::open is refused.
+        let dup_err = match core::Core::open(paths.clone()) {
+            Ok(_) => panic!("expected duplicate Core::open to fail"),
+            Err(e) => e,
+        };
+        assert!(dup_err.contains("another core owns"), "{dup_err}");
+
+        // Delay `serve()` briefly to simulate a slow cold start while racing
+        // callers attempt `connect_core`.
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            winning.serve()
+        });
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = paths.clone();
+                std::thread::spawn(move || {
+                    let mut client = connect_core(&p)?;
+                    client.call("ping", json!({}))
+                })
+            })
+            .collect();
+
+        for h in handles {
+            let reply = h.join().unwrap().unwrap();
+            assert!(reply["pid"].as_u64().is_some(), "{reply}");
+        }
+
+        assert!(stop_running_core(&paths).unwrap());
+        server.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_start_deadline_never_spawns_while_startup_is_in_flight() {
+        let dir = std::env::temp_dir().join(new_id("summonr-nospawn"));
+        let paths = Paths {
+            runtime: dir.join("run"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+        };
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let log = paths.state.join("core.log");
+
+        // Case 1: another starter holds `core.start.lock`.
+        let start_guard = crate::util::try_lock_file(&paths.state.join("core.start.lock"), true)
+            .unwrap()
+            .expect("acquired start lock");
+        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80)) {
+            Ok(_) => panic!("expected backend_unavailable when start lock is held"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "backend_unavailable");
+        assert_eq!(err.exit, 8);
+        assert!(err.message.contains("core.log"), "{}", err.message);
+        assert!(!log.exists(), "must not spawn a second core when start lock is held");
+        drop(start_guard);
+
+        // Case 2: a starting core holds `core.lock` without binding a socket yet.
+        let core_guard = crate::util::try_lock_file(&paths.state.join("core.lock"), true)
+            .unwrap()
+            .expect("acquired core lock");
+        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80)) {
+            Ok(_) => panic!("expected backend_unavailable when core.lock is held"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "backend_unavailable");
+        assert_eq!(err.exit, 8);
+        assert!(err.message.contains("core.log"), "{}", err.message);
+        assert!(!log.exists(), "must not spawn a second core when core.lock is held");
+        drop(core_guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

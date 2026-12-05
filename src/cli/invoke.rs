@@ -156,17 +156,8 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
     };
     let record = op.record.as_ref().map(absolute);
     let replay = op.replay.as_ref().map(absolute);
-    let params = json!({"target": name, "version": op.version, "model": op.model, "settings": op.settings, "args": args, "cwd": cwd(), "record": record, "replay": replay, "simulate": op.simulate});
+    let params = json!({"target": name, "version": op.version, "model": op.model, "settings": op.settings, "args": args, "cwd": cwd(), "record": record, "replay": replay, "strict": op.strict, "simulate": op.simulate});
     if op.dry_run {
-        if op.record.is_some() || op.replay.is_some() || op.simulate {
-            return finish(
-                Err(RpcErr::invalid(
-                    "recording, replaying and simulating cannot be combined with rehearse or --dry-run",
-                )),
-                op.json,
-                |_| {},
-            );
-        }
         return finish(client.call("rehearse", params), op.json, |d| {
             rubric(&format!(
                 "REHEARSAL · {} version {}",
@@ -177,6 +168,22 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             row("inputs", &d["inputs"].to_string());
             row("model", d["model"].as_str().unwrap_or("none of its own"));
             row("essence", &d["essence"].to_string());
+            for site in d["generation_caps"].as_array().into_iter().flatten() {
+                if let Some(cap) = site["generation_cap"].as_u64() {
+                    row("generation cap", &format!(
+                        "{} through {} · {} tokens ({})",
+                        s(site, "step"), s(site, "model"), cap, s(site, "generation_cap_source"),
+                    ));
+                }
+            }
+            for site in d["attunement"].as_array().into_iter().flatten() {
+                let declaration = &site["attunement"];
+                row("attunement", &format!(
+                    "{} through {} · {}",
+                    s(site, "step"), s(site, "model"),
+                    declaration.as_str().map(str::to_owned).unwrap_or_else(|| declaration.to_string()),
+                ));
+            }
             for b in d["bindings"].as_array().into_iter().flatten() {
                 row(
                     "binding",
@@ -263,9 +270,31 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
         }
     }
     let res = wait_for(client, &id, op).map(|mut d| {
-        d["warnings"] = accepted["warnings"].clone();
+        if d.get("warnings").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+            d["warnings"] = accepted["warnings"].clone();
+        }
         d
     });
+    if !op.json {
+        if let Ok(d) = &res {
+            let printed: std::collections::HashSet<&str> = accepted["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for w in d["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !printed.contains(w) {
+                    eprintln!("  {} {w}", paint(Ink::Ember, "warning"));
+                }
+            }
+        }
+    }
     let code = res
         .as_ref()
         .map(|d| outcome_exit(s(d, "outcome")))
@@ -291,13 +320,13 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
         ),
         Some("apply") => match op.positionals.get(1) {
             Some(k) => client.call("fence_resolve", json!({"fence_key": k, "action": "applied"})),
-            None => Err(RpcErr::invalid("`fence apply` needs a fence key")),
+            None => Err(crate::syntax_at(1, "`fence apply` needs a fence key")),
         },
         Some("clear") => match op.positionals.get(1) {
             Some(k) => client.call("fence_resolve", json!({"fence_key": k, "action": "clear"})),
-            None => Err(RpcErr::invalid("`fence clear` needs a fence key")),
+            None => Err(crate::syntax_at(1, "`fence clear` needs a fence key")),
         },
-        Some(other) => Err(RpcErr::invalid(format!(
+        Some(other) => Err(crate::syntax_at(1, format!(
             "unknown fence action `{other}`; expected list, apply, or clear"
         ))),
     };
@@ -336,7 +365,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             let res = op
                 .positionals
                 .get(1)
-                .ok_or_else(|| RpcErr::invalid("`petition request` needs a ritual name"))
+                .ok_or_else(|| crate::syntax_at(1, "`petition request` needs a ritual name"))
                 .and_then(|ritual| {
                     client.call(
                         "petition_request",
@@ -349,7 +378,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                     println!("{} already has all required authority.", s(d, "ritual"));
                 } else {
                     println!(
-                        "filed {} authority petition(s) for {}: {}",
+                        "requested {} standing permission(s) for {}: {}",
                         pids.len(),
                         s(d, "ritual"),
                         pids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
@@ -363,29 +392,46 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 println!("{}", paint(Ink::Dim, "No petitions await. Nothing is held."));
                 return;
             }
-            // The digest first: what is being asked, in bulk.
-            let mut groups: std::collections::BTreeMap<String, usize> = Default::default();
-            for p in &list {
-                let dest = p["arguments"].as_object().map(|a| a.iter().filter(|(k, _)| *k != "message").map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(&v.to_string()))).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                *groups.entry(format!("{} · {} {dest}", s(p, "ritual"), s(p, "operation"))).or_default() += 1;
-            }
             rubric(&format!("{} PETITIONS AWAIT", list.len()));
-            for (g, n) in &groups {
-                println!("  {} {g}", paint(Ink::Gold, &format!("{n:>3} ×")));
+            if list.len() > 1 {
+                let mut counts = std::collections::BTreeMap::new();
+                for petition in &list {
+                    let group = (s(petition, "ritual"), s(petition, "operation"));
+                    *counts.entry(group).or_insert(0) += 1;
+                }
+                for ((ritual, operation), count) in counts {
+                    println!("  {count:>3} × {ritual} · {operation}");
+                }
+                println!();
             }
-            println!();
             for p in &list {
                 let why = p["because"].as_object().and_then(|b| b.values().next()).map(|v| v["reason"].as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-                println!(
-                    "  {} {} {} {}",
-                    bold(Ink::Bone, s(p, "id")),
-                    paint(Ink::Ember, s(p, "operation")),
-                    p["arguments"],
-                    paint(Ink::Dim, &format!("· {} · {}", s(p, "summon"), fmt_ago(p["created"].as_i64().unwrap_or(0))))
-                );
+                let ritual = &p["ritual"];
+                let operation = s(p, "operation");
+                let arguments = &p["arguments"];
+                println!("  {}  ·  {}", bold(Ink::Bone, s(p, "id")), fmt_ago(p["created"].as_i64().unwrap_or(0)));
+                match operation {
+                    "authority.grant" => {
+                        println!("    Standing permission for {ritual} until revoked");
+                        println!("    Tool: {}.{}   Resource: {}   Destination: {}",
+                            s(arguments, "reagent"), s(arguments, "action"), arguments["on"], arguments["into"]);
+                        if ["on", "into"].iter().any(|key| arguments[key].as_object().is_some_and(|scope| scope.is_empty())) {
+                            println!("    {{}} means this grant adds no restriction for that scope.");
+                        }
+                    }
+                    "rite.gate" | "pact.decide" | "pact.accept" => {
+                        println!("    Forward this decision to {operation} for {ritual}");
+                        println!("    Arguments: {arguments}");
+                    }
+                    _ => {
+                        println!("    One held action by {ritual} in run {}: {operation}", p["summon"]);
+                        println!("    Arguments: {arguments}");
+                        println!("    Permitting authorizes this request only. The core checks the recorded and current grants before acting.");
+                    }
+                }
                 match p["digest"].as_str() {
                     Some(d) => {
-                        println!("             {}", paint(Ink::Dim, &format!("bound to {}", &d[..d.len().min(12)])));
+                        println!("             {}", paint(Ink::Dim, &format!("bound to {d}")));
                         // Seals are for a person at a terminal, never for parsing.
                         if theme::tty() {
                             for row in theme::seal(d).into_iter().flatten() {
@@ -393,7 +439,9 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                             }
                         }
                     }
-                    None => println!("             {}", paint(Ink::Dim, "not bound to a resource version")),
+                    None if p["requires_unbound"] == true => println!("             {}", paint(Ink::Gold, "unbound legacy petition. Permitting requires --unbound.")),
+                    None if p["unbound"] == true => println!("             {}", paint(Ink::Gold, "unbound by the ritual's explicit policy")),
+                    None => {}
                 }
                 if !why.is_empty() {
                     println!("             {}", paint(Ink::Dim, &why));
@@ -403,7 +451,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
         }),
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
-            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all}));
+            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound}));
             // A permitted action that failed or could not be verified is not a success.
             let count = |states: &[&str]| res.as_ref().ok().map(|d| d["decided"].as_array().into_iter().flatten().filter(|x| states.contains(&s(x, "status"))).count()).unwrap_or(0);
             let bad = count(&["failed", "unverified"]);
@@ -411,7 +459,11 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             let stale = count(&["stale"]);
             let shown = finish(res, op.json, |d| {
                 let list = d["decided"].as_array().cloned().unwrap_or_default();
-                if list.is_empty() {
+                let waiting = d["waiting"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for id in waiting {
+                    println!("  {id} · Approval recorded. Waiting for the other party.");
+                }
+                if list.is_empty() && waiting.is_empty() {
                     println!("Nothing was pending.");
                 }
                 for x in list {
@@ -434,7 +486,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             });
             if shown != 0 { shown } else if bad > 0 { 11 } else if stale > 0 { 5 } else { 0 }
         }
-        Some(other) => finish(Err(RpcErr::invalid(format!("unknown petition operation `{other}`; use `petition`, `petition permit`, or `petition deny`"))), op.json, |_| {}),
+        Some(other) => finish(Err(crate::syntax_at(1, format!("unknown petition operation `{other}`; use `petition`, `petition permit`, or `petition deny`"))), op.json, |_| {}),
     }
 }
 

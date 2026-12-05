@@ -14,6 +14,7 @@ Runnable rituals for the "Learn by example" chapters of the Summonr Book (`book/
 | `08-sight` | An image read in code, then shown to a vision model; the drill scripts the reply so no vision model is needed |
 | `09-redact-document` | Active boundary enforcement: scoped file roots, `user_only` petition hold, post-write `file.stat` verify, and `audit verify` |
 | [11-test-lab](11-test-lab/README.md) | Flake Court and Report to Test: adaptive reruns, regression patches, and per-execution JSONL receipts |
+| [11-update-watch](11-update-watch/README.md) | Weekly Omarchy update briefs and a snapshot-bound petition to open the update terminal |
 
 Setup, from the repository root:
 

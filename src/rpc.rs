@@ -15,6 +15,8 @@ pub struct RpcErr {
     pub message: String,
     pub exit: i32,
     pub data: Value,
+    /// Original CLI argv index, when a local syntax check can identify a token.
+    pub arg_index: Option<usize>,
 }
 
 impl RpcErr {
@@ -24,10 +26,19 @@ impl RpcErr {
             message: message.into(),
             exit,
             data: Value::Null,
+            arg_index: None,
         }
     }
+    /// A rejected request value, file, or contract.
     pub fn invalid(m: impl Into<String>) -> RpcErr {
-        RpcErr::new("invalid_invocation", 2, m)
+        RpcErr::new("invalid_input", 2, m)
+    }
+    pub fn syntax(m: impl Into<String>) -> RpcErr {
+        RpcErr::new("invalid_syntax", 2, m)
+    }
+    pub fn at_arg(mut self, index: Option<usize>) -> RpcErr {
+        self.arg_index = index;
+        self
     }
     pub fn not_found(m: impl Into<String>) -> RpcErr {
         RpcErr::new("not_found", 3, m)
@@ -94,11 +105,23 @@ impl Client {
         Ok(())
     }
 
+    /// Connect to an already-serving core socket without spawning a new one.
+    pub fn try_connect(paths: &Paths) -> Option<Client> {
+        UnixStream::connect(paths.socket())
+            .ok()
+            .map(|stream| Client { stream, next: 1 })
+    }
+
     pub fn connect(paths: &Paths) -> Result<Client, RpcErr> {
-        let sock = paths.socket();
-        if let Ok(stream) = UnixStream::connect(&sock) {
-            return Ok(Client { stream, next: 1 });
+        if let Some(client) = Self::try_connect(paths) {
+            return Ok(client);
         }
+        Self::spawn_and_connect(paths, Instant::now() + Duration::from_secs(5))
+    }
+
+    /// Spawn `summonr core` and wait for its socket until `deadline`.
+    pub(crate) fn spawn_and_connect(paths: &Paths, deadline: Instant) -> Result<Client, RpcErr> {
+        let sock = paths.socket();
         let exe = std::env::current_exe().map_err(|e| {
             RpcErr::new(
                 "backend_unavailable",
@@ -132,12 +155,14 @@ impl Client {
                     format!("cannot start the core: {e}"),
                 )
             })?;
-        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok(stream) = UnixStream::connect(&sock) {
-                return Ok(Client { stream, next: 1 });
+            if let Some(client) = Self::try_connect(paths) {
+                return Ok(client);
             }
             std::thread::sleep(Duration::from_millis(40));
+        }
+        if let Some(client) = Self::try_connect(paths) {
+            return Ok(client);
         }
         Err(RpcErr::new(
             "backend_unavailable",
@@ -183,6 +208,7 @@ impl Client {
                 message: e["message"].as_str().unwrap_or("unknown error").to_string(),
                 exit: e["data"]["exit"].as_i64().unwrap_or(1) as i32,
                 data: e["data"]["detail"].clone(),
+                arg_index: None,
             });
         }
         Ok(reply["result"].clone())

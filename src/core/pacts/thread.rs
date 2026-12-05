@@ -7,12 +7,13 @@ impl Core {
         let Admit { name, key } = parse(p)?;
         super::familiars::valid_name(&name)?;
         let key = crate::keys::PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        let db = self.db.lock().unwrap();
-        let familiar: i64 = db.query_row("SELECT COUNT(*) FROM familiars WHERE key_id=?1", params![key.id()], |r| r.get(0)).map_err(sql)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let familiar: i64 = tx.query_row("SELECT COUNT(*) FROM familiars WHERE key_id=?1", params![key.id()], |r| r.get(0)).map_err(sql)?;
         if familiar > 0 {
             return Err(RpcErr::conflict("that key is a familiar here; one key cannot be both a familiar and a counterparty"));
         }
-        let n = db
+        let n = tx
             .execute(
                 "INSERT OR IGNORE INTO counterparties (name, key, key_id, created) VALUES (?1, ?2, ?3, ?4)",
                 params![name, key.text(), key.id(), now_ms()],
@@ -21,15 +22,21 @@ impl Core {
         if n == 0 {
             return Err(RpcErr::conflict(format!("a counterparty named `{name}` or with this key already exists")));
         }
+        self.audit_mutation(&tx, "pact.admit", &name, json!({"id":key.id()}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "id": key.id()}))
     }
 
     pub(in crate::core) fn pact_unadmit(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let n = self.db.lock().unwrap().execute("DELETE FROM counterparties WHERE name=?1", params![name]).map_err(sql)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let n = tx.execute("DELETE FROM counterparties WHERE name=?1", params![name]).map_err(sql)?;
         if n == 0 {
             return Err(RpcErr::not_found(format!("no counterparty `{name}`")));
         }
+        self.audit_mutation(&tx, "pact.unadmit", &name, json!({"removed":true}))?;
+        tx.commit().map_err(sql)?;
         Ok(json!({"name": name, "removed": true}))
     }
 
@@ -210,9 +217,23 @@ impl Core {
         let outcome = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
-            let outcome = store_received(&tx, pact, entry, by);
+            let outcome = match store_received(&tx, pact, entry, by) {
+                Ok(outcome) => outcome,
+                // A refused fork or invalid delivery can freeze the pact with evidence.
+                Err(e) => {
+                    if e.code == "state_conflict" {
+                        tx.commit().map_err(sql)?;
+                    }
+                    return Err(e);
+                }
+            };
+            if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Duplicate) {
+                let e: Entry = serde_json::from_str(&entry.bytes)
+                    .map_err(|e| RpcErr::invalid(e.to_string()))?;
+                self.apply_pact_agreement(&tx, pact, e.kind, &entry.hash, &format!("core:{}", e.by))?;
+            }
             tx.commit().map_err(sql)?;
-            outcome?
+            outcome
         };
         Ok(match outcome {
             StoreOutcome::Stored => {
@@ -247,17 +268,8 @@ impl Core {
     /// React to a newly stored entry from the other party.
     pub(in crate::core) fn on_received(self: &Arc<Self>, pact: &str, entry: &Signed) -> Result<(), RpcErr> {
         let e: Entry = serde_json::from_str(&entry.bytes).map_err(|e| RpcErr::invalid(e.to_string()))?;
-        let set = |state: &str, from: &str| -> Result<(), RpcErr> {
-            self.db.lock().unwrap().execute("UPDATE pacts SET state=?2 WHERE id=?1 AND state=?3", params![pact, state, from]).map_err(sql)?;
-            Ok(())
-        };
         match e.kind {
-            Kind::Agree => {
-                set("agreed", "offered")?;
-                // The other side agreed a revision: its end of the old pact follows on that thread.
-                Ok(())
-            }
-            Kind::Decline => set("declined", "offered"),
+            Kind::Agree | Kind::Decline => Ok(()),
             Kind::End => {
                 let to = if e.data["superseded_by"].is_string() { "superseded" } else { "ended" };
                 self.db.lock().unwrap().execute("UPDATE pacts SET state=?2 WHERE id=?1 AND state IN ('offered','agreed')", params![pact, to]).map_err(sql)?;

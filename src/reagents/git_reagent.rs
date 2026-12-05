@@ -479,6 +479,37 @@ fn names_in(name: &str) -> &'static [&'static str] {
     }
 }
 
+fn branch_tip(
+    cfg: &Config, main: &Path, branch: &str, deadline: Option<Instant>,
+) -> Result<String, Fail> {
+    valid_ref_name(branch)?;
+    let reference = format!("refs/heads/{branch}^{{commit}}");
+    git(cfg, main, &["rev-parse", "--verify", "--quiet", &reference], deadline)
+        .map(|tip| tip.trim().to_owned())
+}
+
+pub(crate) fn target_digest(
+    cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
+) -> Result<String, Fail> {
+    let cfg = cfg.ok_or_else(|| Fail::Denied("no repositories are configured".into()))?;
+    let name = arg(args, "repo")?;
+    let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository `{name}`")))?;
+    branch_tip(cfg, Path::new(&r.path), arg(args, "branch")?, deadline)
+}
+
+fn write_tip(
+    cfg: &Config, main: &Path, branch: &str, auth: &Authority<'_>,
+) -> Result<String, Fail> {
+    let tip = branch_tip(cfg, main, branch, auth.deadline);
+    if let Some(want) = auth.expected_digest {
+        return reagent::verify_binding(
+            want, tip, |tip| Some(tip.clone()),
+            format!("branch `{branch}` changed after its petition was filed"),
+        );
+    }
+    tip
+}
+
 /// What `clean-merged` may remove: worktrees and branches fully merged into
 /// the trunk with nothing uncommitted. Everything else stays, with a reason.
 fn cleanup_plan(cfg: &Config, r: &RepoConfig, d: Option<Instant>) -> Result<Value, Fail> {
@@ -650,7 +681,7 @@ impl Reagent for Git {
                     return Err(Fail::Invalid(format!("the main checkout has uncommitted changes: {}", changed.join(", "))));
                 }
                 // Merge exactly the commit that was checked, if one was named.
-                let tip = git(cfg, main, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}^{{commit}}")], d)?.trim().to_string();
+                let tip = write_tip(cfg, main, branch, auth)?;
                 if let Some(want) = args["expect"].as_str() {
                     if want != tip {
                         return Err(Fail::Invalid(format!("{branch} moved since it was tested (tested {want}, now {tip})")));
@@ -687,10 +718,13 @@ impl Reagent for Git {
             }
             "push" => {
                 let branch = arg(args, "branch")?;
-                let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-                git(cfg, main, &["push", "--quiet", &r.remote, &refspec], d)?;
-                let commit = git(cfg, main, &["rev-parse", branch], d)?;
-                Ok(json!({"branch": branch, "commit": commit.trim()}))
+                let tip = write_tip(cfg, main, branch, auth)?;
+                let refspec = format!("{tip}:refs/heads/{branch}");
+                git(cfg, main, &[
+                    "push", "--quiet", "--no-follow-tags", "--recurse-submodules=no",
+                    &r.remote, &refspec,
+                ], d)?;
+                Ok(json!({"branch": branch, "commit": tip}))
             }
             "delete_branch" => {
                 let branch = arg(args, "branch")?;

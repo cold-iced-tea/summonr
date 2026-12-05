@@ -5,6 +5,40 @@ use crate::util::thousands;
 use crate::{cwd, finish, row, rubric, s, target};
 use serde_json::{json, Value};
 
+pub(crate) fn attune(op: &Op, client: &mut Client) -> i32 {
+    let result = target(op, "a <provider>/<model>")
+        .and_then(|model| client.call("attune.probe", json!({"model": model})));
+    let code = result.as_ref().ok()
+        .and_then(|report| report["exit_code"].as_i64())
+        .unwrap_or(0) as i32;
+    let shown = finish(result, op.json, |report| {
+        rubric(&format!("ATTUNE · {}", s(report, "model")));
+        row("summon", s(report, "summon"));
+        row("engine", s(&report["engine"], "digest"));
+        let cost = &report["cost"];
+        let dollars = cost["cost_microusd"].as_u64()
+            .map(crate::util::fmt_cost_microusd)
+            .unwrap_or_else(|| "unknown cost".into());
+        row("usage", &format!("{} requests · {} tokens · {dollars}", cost["requests"], cost["tokens"]));
+        for cap in report["capabilities"].as_array().into_iter().flatten() {
+            println!(
+                "  {}: {} → {} ({})",
+                s(cap, "name"),
+                cap["declared"].as_str().unwrap_or("undeclared"),
+                s(cap, "observed"),
+                s(cap, "verdict"),
+            );
+        }
+        match code {
+            8 => row("status", "engine unreachable"),
+            10 => row("status", "essence exhausted"),
+            11 => row("status", "cancelled"),
+            _ => {}
+        }
+        println!("{}", s(report, "suggestion"));
+    });
+    if shown == 0 { code } else { shown }
+}
 
 pub(crate) fn experiment_sweep(op: &Op, client: &mut Client) -> i32 {
     let res = target(op, "a ritual name").and_then(|ritual| {
@@ -86,7 +120,7 @@ pub(crate) fn experiment_weigh(op: &Op, client: &mut Client) -> i32 {
 pub(crate) fn drill(op: &Op, client: &mut Client) -> i32 {
     let res = target(op, "a ritual name").and_then(|name| {
         let against = op.against.clone().ok_or_else(|| {
-            RpcErr::invalid(
+            crate::syntax_at(0,
                 "name the drill file: `drill RITUAL against FILE` (`cases RITUAL --against FILE`)",
             )
         })?;
@@ -155,7 +189,7 @@ pub(crate) fn assay(op: &Op, client: &mut Client) -> i32 {
         let p = &op.positionals;
         if p.len() != 3 {
             return finish(
-                Err(RpcErr::invalid("use: assay compare A B (where A and B are series IDs or JSON files)")),
+                Err(crate::syntax_at(1, "use: assay compare A B (where A and B are series IDs or JSON files)")),
                 op.json,
                 |_| {},
             );

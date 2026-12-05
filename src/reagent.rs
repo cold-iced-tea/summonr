@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub(crate) const EXEC_EFFECT: &str = "exec";
+
 #[derive(Debug)]
 pub enum Fail {
     Exhausted(String),
@@ -15,6 +17,7 @@ pub enum Fail {
     Invalid(String),
     Denied(String),
     Failed(String),
+    Stale { current: Option<String>, message: String },
     /// An effect was attempted but the runtime did not observe the expected
     /// state afterward.
     Unverified(String),
@@ -35,7 +38,7 @@ impl Fail {
             Fail::Exhausted(_) => Outcome::Exhausted,
             Fail::Cancelled => Outcome::Cancelled,
             Fail::Invalid(_) => Outcome::Invalid,
-            Fail::Denied(_) | Fail::Failed(_) => Outcome::Failed,
+            Fail::Denied(_) | Fail::Failed(_) | Fail::Stale { .. } => Outcome::Failed,
             Fail::Unverified(_) => Outcome::Unverified,
         }
     }
@@ -46,6 +49,7 @@ impl Fail {
             Fail::Invalid(m) => format!("invalid output: {m}"),
             Fail::Denied(m) => format!("not authorized: {m}"),
             Fail::Failed(m) => m.clone(),
+            Fail::Stale { message, .. } => message.clone(),
             Fail::Unverified(m) => format!("not verified: {m}"),
         }
     }
@@ -805,6 +809,8 @@ pub fn target_digest_with_config(
             message_digest(id, &folder, &path).map(Some)
         }
         "cmd.write" => crate::cmd_reagent::target_digest(cfg, args, deadline),
+        "git.push" | "git.merge_ff" => crate::git_reagent::target_digest(cfg, args, deadline).map(Some),
+        "gh.pr_merge" => crate::gh_reagent::target_digest(cfg, args, deadline).map(Some),
         "file.write_text" | "file.append_jsonl" | "file.delete" => {
             crate::file_reagent::target_digest(args)
         }
@@ -812,6 +818,54 @@ pub fn target_digest_with_config(
             crate::http_reagent::target_digest(cfg, args)
         }
         _ => Ok(None),
+    }
+}
+
+/// Whether an operation has a binding adapter for these arguments. A command
+/// name supplied via a template is unknown until the step runs.
+pub(crate) fn can_bind(cfg: Option<&crate::util::Config>, operation: &str, args: &Value) -> bool {
+    match operation {
+        "git.push" | "git.merge_ff" | "gh.pr_merge" | "mail.move"
+        | "file.write_text" | "file.append_jsonl" | "file.delete"
+        | "http.post" | "http.put" | "http.patch" | "http.delete" => true,
+        "cmd.write" => args["command"].as_str()
+            .and_then(|command| cfg?.commands.get(command))
+            .and_then(|cmd| cmd.digest_command.as_ref())
+            .and_then(|name| cfg?.commands.get(name))
+            .is_some_and(|cmd| cmd.effect == "read"),
+        _ => false,
+    }
+}
+
+/// Compare the one probe run by the authorized adapter, at the write boundary.
+pub(crate) fn verify_digest(
+    expected: &str,
+    probe: Result<Option<String>, Fail>,
+    changed: impl Into<String>,
+) -> Result<(), Fail> {
+    verify_binding(expected, probe, Clone::clone, changed).map(|_| ())
+}
+
+pub(crate) fn verify_binding<T>(
+    expected: &str,
+    probe: Result<T, Fail>,
+    digest: impl FnOnce(&T) -> Option<String>,
+    changed: impl Into<String>,
+) -> Result<T, Fail> {
+    match probe {
+        Ok(target) => {
+            let current = digest(&target);
+            if current.as_deref() == Some(expected) {
+                Ok(target)
+            } else {
+                Err(Fail::Stale { current, message: changed.into() })
+            }
+        }
+        Err(e @ (Fail::Cancelled | Fail::Exhausted(_))) => Err(e),
+        Err(e) => Err(Fail::Stale {
+            current: None,
+            message: format!("{} ({})", changed.into(), e.message()),
+        }),
     }
 }
 
@@ -1166,15 +1220,30 @@ fn mail_authorize(
             safe_name(id, "message id")?;
             safe_name(dest, "folder")?;
             require_selected(auth, id)?;
-            let (src, path) = find(&root, id)?
-                .ok_or_else(|| Fail::Failed(format!("message `{id}` no longer exists")))?;
+            let bound = auth.expected_digest.is_some();
+            if bound && !auth.grants.iter().any(|g| g.reagent == "mail" && g.action == "move"
+                && (g.into.is_empty() || g.into.get("folder").is_some_and(|folder| folder == dest)))
+            {
+                return Err(Fail::Denied("no current mail.move grant for this destination".into()));
+            }
+            let (src, path) = find(&root, id)?.ok_or_else(|| {
+                let message = format!("message `{id}` no longer exists");
+                if bound { Fail::Stale { current: None, message } } else { Fail::Failed(message) }
+            })?;
             // Idempotent: a move that is already complete needs no grant,
             // because it changes nothing.
             if src != dest {
-                require(
+                let allowed = require(
                     auth,
                     need("mail", "move", &[("folder", &src)], &[("folder", dest)]),
-                )?;
+                );
+                if bound && allowed.is_err() {
+                    return Err(Fail::Stale {
+                        current: None,
+                        message: format!("message `{id}` is no longer in an authorized source folder"),
+                    });
+                }
+                allowed?;
                 // Also checked again by the effect, just before the rename.
                 refuse_overwrite(&root, dest, &path)?;
             }
@@ -1293,11 +1362,8 @@ fn mail_call(
             // An approved petition acts only on the message that was reviewed,
             // checked against the bytes about to be moved.
             if let Some(want) = auth.expected_digest {
-                if message_digest(id, &src, &path)? != want {
-                    return Err(Fail::Denied(format!(
-                        "message `{id}` changed after its petition was filed"
-                    )));
-                }
+                verify_digest(want, message_digest(id, &src, &path).map(Some),
+                    format!("message `{id}` changed after its petition was filed"))?;
             }
             // Idempotent: repeating a completed move changes nothing.
             if src == dest {
@@ -1352,11 +1418,11 @@ fn mail_call(
 }
 
 /// A job lease protects result ownership, not an external filesystem/service.
-/// Enforce this independently of model prompts and even for held writes.
+/// Enforce this independently of model prompts and even for held effects.
 pub fn check_job_effect(job_bound: bool, effect: &str) -> Result<(), Fail> {
     if job_bound && !matches!(effect, "read" | "pure") {
         Err(Fail::Denied(
-            "shared job workers cannot perform or propose external writes".into(),
+            "shared job workers cannot perform or propose external writes or exec effects".into(),
         ))
     } else {
         Ok(())
@@ -1759,7 +1825,7 @@ mod tests {
         let args = json!({"message": "001", "folder": "Receipts"});
         let wrong = "0".repeat(64);
         let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: Some(&wrong), config: None };
-        assert!(matches!(perform(r, "mail.move", &args, None, &auth, &crate::io::Live), Err(Fail::Denied(_))));
+        assert!(matches!(perform(r, "mail.move", &args, None, &auth, &crate::io::Live), Err(Fail::Stale { .. })));
         assert!(root.join("Inbox/001.eml").exists(), "a mismatched digest must not move");
         let right = target_digest(r, "mail.move", &args).unwrap().unwrap();
         let auth = Authority { expected_digest: Some(&right), ..auth };

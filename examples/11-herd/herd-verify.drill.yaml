@@ -1,0 +1,23 @@
+# Portable drill cases for herd-verify.
+# Drills have no inline tool stubs for `git`/`cmd` (see README.md#limits), so
+# these cases verify deterministic refusal and zero-model / zero-write behavior
+# against any owner config.yaml without assuming specific repo or command names.
+drill: herd-verify-cases
+ritual: herd-verify
+cases:
+  - id: unknown-repo-and-command-refused
+    inputs:
+      repo: __no_such_repo__
+      check: __no_such_command__
+    expect:
+      outcome: failed
+      model_calls: 0
+      counts: {applied: 0, simulated: 0, held: 0}
+  - id: shell-string-check-refused
+    inputs:
+      repo: __no_such_repo__
+      check: "echo shell; exit 0"
+    expect:
+      outcome: failed
+      model_calls: 0
+      counts: {applied: 0, simulated: 0, held: 0}

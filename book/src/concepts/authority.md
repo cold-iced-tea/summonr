@@ -6,6 +6,18 @@ This is the chapter that explains why Summonr exists.
 
 A model step in Summonr has no tools. It receives text and returns text (or JSON). Tools are called by **operation steps**, and every operation is checked by the reagent itself against the grants you have given. What the model says can influence the *arguments* of a later operation — which folder, which message — but it cannot widen what is allowed.
 
+## Scribe wants to save a redacted file
+
+Suppose the familiar `scribe` calls the saved ritual `redact-document`. The ritual proposes writing `case-4817.txt` under `/srv/redacted` and holds the write for review. Three decisions belong to the owner.
+
+| Command | What your decision permits | How long it lasts |
+| --- | --- | --- |
+| `summonr familiar allow scribe redact-document` | Scribe may call this ritual. The ritual supplies the tool steps. | Until that access is withdrawn or the identity is revoked |
+| `summonr grant redact-document from file selecting write_text on root=/srv/redacted` | This ritual content may use the file writer with this root. Other required operations, such as reading the source, need their own grants. | Across runs of this content until revoked or rebound |
+| `summonr petition permit ID`, where ID identifies the held `file.write_text` | The core may attempt that recorded write, with its exact arguments and applicable checks. A later held write needs its own decision. | One petition |
+
+Read the operation before permitting a petition. If it says `authority.grant`, your decision installs the specified standing permission for the named ritual. It performs no file write. If it says `file.write_text`, inspect the folder, file name and proposed text. The write must fit both the authority held when it was filed and the grants still in force when it is performed.
+
 ## Three layers
 
 A tool call must pass three independent checks.
@@ -39,6 +51,20 @@ summonr allow inbox-triage --from mail --select move --on folder=Inbox --into fo
 Before a run starts, every `requires` entry must be covered by a grant. If any is missing, the run is refused (exit 4) with the exact commands that would grant it. Nothing executes.
 
 Agents cannot grant. The MCP server has no tool for it.
+
+#### Grants follow ritual content
+
+Each grant binds to the saved ritual's name and content hash. Re-inscribing identical content keeps its grants. After a change, the previous grants still apply to the matching saved version. The changed version needs fresh grants or a confirmation by the owner.
+
+Run `summonr allow inbox-triage --confirm` to review the suspended grants and the differences in effects and behavior. This read-only review prints the command to confirm the displayed hash. Run `summonr allow inbox-triage --confirm --hash HASH` (keyword spelling `summonr grant inbox-triage confirm hash HASH`) with that hash to confirm. If the ritual changed during review, exit status 5 gives the new hash. Plain `allow` and standing-authority petitions are blocked while grants are suspended.
+
+Confirmation adds the reviewed grants for the new hash and records the decision in the audit log. Previous saved versions keep their reviewed grants. When you replace, rehearse, or describe the latest version, Summonr lists jobs and rite steps still pinned to older versions. Revocation removes matching grants across all versions.
+
+The ritual hash covers the saved definition and its pinned children and bindings. Config-defined `commands:` are outside that hash. Review changes to those commands separately. `confirm` and `hash` are reserved clause words and cannot be ritual names.
+
+Only the owner's local unsigned socket can run or preview a ritual from a file path. The file receives standing grants only if its prepared content matches the hash they were issued for. Other callers use saved ritual names.
+
+On upgrade, existing grants are bound to the saved content current at migration time. A legacy grant without a saved ritual stays inactive. A pending standing-authority petition filed before content hashes were recorded must be filed again.
 
 ### 3. Enforced at the call
 

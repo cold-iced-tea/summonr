@@ -240,6 +240,8 @@ fn expand_schema_depth(v: Value, depth: usize) -> Result<Value, String> {
                     "type": "array",
                     "items": expand_schema_depth(item, depth + 1)?
                 }))
+            } else if crate::schema::nullable_type_pair(&arr).is_some() {
+                Ok(json!({"type": arr}))
             } else if arr.iter().all(|x| x.is_string()) {
                 Ok(json!({"type": "string", "enum": arr}))
             } else {

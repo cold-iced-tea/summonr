@@ -36,7 +36,7 @@ summonr core stop               # when finished
 
 ## Using it as a tool
 
-`summonr mcp` is an MCP server over stdio. Its tools are `list_rituals`, `describe_ritual`, `preview_ritual`, `run_ritual`, `simulate_ritual`, `record_ritual`, `replay_ritual`, `compile_ritual`, `drill_ritual`, `check_run`, `get_record`, `stop_run`, `list_held_actions`, and per-ritual projected `ritual_<name>` tools; a familiar (`mcp as NAME`) also has `list_pacts`, `describe_pact`, `call_pact` and `check_pact_call` for pacts its owner allowed. Inputs marked `user_only`, grants, and approval of held actions belong to the user; report them instead of working around them.
+`summonr mcp` is an MCP server over stdio. Its tools are `list_rituals`, `describe_ritual`, `preview_ritual`, `run_ritual`, `simulate_ritual`, `record_ritual`, `replay_ritual`, `compile_ritual`, `propose_ritual`, `drill_ritual`, `check_run`, `get_record`, `stop_run`, `list_held_actions`, and per-ritual projected `ritual_<name>` tools; a familiar (`mcp as NAME`) also has `list_pacts`, `describe_pact`, `call_pact` and `check_pact_call` for pacts its owner allowed. An agent may submit a draft for owner review. Proposal decisions, inputs marked `user_only`, grants, and approval of held actions belong to the user; report them instead of working around them.
 
 ## Deterministic work and inference
 
@@ -52,4 +52,4 @@ Prefer deterministic methods whenever the task has explicit rules: parsing, calc
 - Nothing is inferred. Unknown inputs, missing grants, duplicate clauses and ambiguous references are errors, never guesses.
 - Authority is enforced in `src/reagent.rs`, outside the model. Do not move a check into a prompt.
 - Every clause needs both a keyword and a flag spelling, with a paired test in `src/grammar.rs`.
-- Report gaps against `README.md`'s "Not built yet" table instead of working around them.
+- Report gaps against the "Not built yet" table in `book/src/not-built-yet.md` instead of working around them.

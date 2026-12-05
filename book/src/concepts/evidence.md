@@ -47,20 +47,21 @@ An operation with `hold: true`, or `hold: "${inputs.hold}"`, is not performed. I
 - the verification to run with it;
 - the summon's selection (which messages it may touch);
 - **because**: the outputs of the model and ritual steps in that frame, so you can see the reasoning;
-- a **digest** of the resource it would act on. For a mail move this is SHA-256 of the message's folder and bytes. The list shows its prefix (and, at a terminal, its M9 seal).
+- a **digest** of the resource it would act on, or an explicit unbound marker. For a mail move the digest covers the message's folder and bytes. The list shows the recorded binding.
 
 `hold` is only allowed on writes; holding a read is a validation error.
 
 ```bash
 summonr petition                      # pending petitions, grouped
 summonr petition permit p-bd5c4a92    # perform it (several ids allowed)
+summonr petition permit p-1 --unbound # explicitly approve a reviewed legacy unbound petition
 summonr petition permit all           # every pending petition
 summonr petition deny p-bd5c4a92      # discard it
 ```
 
-Permitting first recomputes the digest. If the message changed, moved, or disappeared since the petition was filed, nothing is done and the petition becomes `stale` (exit 5): approval applies to what you reviewed, not to whatever is there now. Petitions filed before digests existed are still permitted, with a warning that they are unbound.
+Permitting checks the intersection of the original and current grants before reading the target's digest. The adapter checks that digest once at the write boundary. A changed or vanished resource can make the approval `stale` (exit 5).
 
-A held write is checked against the ritual's grants before anything else: a write no grant covers is refused at once, and its target is never probed. Its digest is then read within the run's time limit (files of any size, mail, `cmd.write` with a `digest_command`, and HTTP targets, where any answer counts as the target's state). If the digest cannot be read, the write is not held and the step fails: an unbound petition would let approval act on whatever is there by then. A permitted write has ten minutes to finish.
+Filing also authorizes the write before reading the digest. Supported bindings include Git branch heads for `push` and `merge_ff`, the pull request's head commit and base for `gh.pr_merge`, file and mail state, HTTP observations, and commands with a configured `digest_command`. A supported probe that fails prevents filing. A step without a binding must explicitly say `unbound: true`. Preview and the petition show that policy. A legacy petition with no recorded binding requires `permit --unbound` (keyword spelling `permit ID unbound`). `summonr petition permit --all --unbound` gives blanket approval to every pending petition, including all pending legacy unbound petitions. A permitted write has ten minutes to finish.
 
 Otherwise permitting runs the operation under the ritual's **current** grants and runs its verification. Each petition is atomically claimed as `executing` before action, then becomes `applied`, `unverified`, `failed`, `stale`, or `denied`. An interrupted claim becomes `unknown` on recovery and is never automatically retried. When you name several ids, all of them must be pending before any is acted on.
 

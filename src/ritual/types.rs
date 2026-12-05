@@ -10,6 +10,8 @@ pub struct Effect {
     pub what: String,
     pub effect: String,
     pub determinism: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unbound: bool,
     /// How the effect is verified and whether it may be held for approval.
     pub notes: Vec<String>,
 }
@@ -104,7 +106,8 @@ impl Ty {
     }
 
     pub fn from_schema(s: &Value) -> Ty {
-        match s.get("type").and_then(Value::as_str) {
+        let parsed = s.get("type").and_then(|v| crate::schema::parse_type(v).ok());
+        let base = match parsed.map(|(t, _)| t) {
             Some("integer") => Ty::Int,
             Some("number") => Ty::Num,
             Some("boolean") => Ty::Bool,
@@ -148,31 +151,102 @@ impl Ty {
                 }
                 Ty::Any
             }
+        };
+        if parsed.is_some_and(|(_, is_nullable)| is_nullable) {
+            nullable(base)
+        } else {
+            base
         }
     }
 
     pub fn compatible_with(&self, expected: &Ty) -> bool {
+        self.first_mismatch(expected, "", None).is_none()
+    }
+
+    /// Return `(path, detail)` for the first leaf where `self` disagrees with
+    /// `expected`, or `None` if compatible.
+    pub fn first_mismatch(
+        &self,
+        expected: &Ty,
+        path: &str,
+        schema: Option<&Value>,
+    ) -> Option<(String, String)> {
         match (self, expected) {
-            (Ty::Any, _) | (_, Ty::Any) => true,
-            (Ty::Nullable(a), b) => a.compatible_with(b) || matches!(b, Ty::Null | Ty::Nullable(_)),
-            (a, Ty::Nullable(b)) => *a == Ty::Null || a.compatible_with(b),
-            (Ty::Int, Ty::Int | Ty::Num) => true,
-            (Ty::Num, Ty::Num) => true,
-            (Ty::Bool, Ty::Bool) => true,
-            (Ty::Str, Ty::Str) => true,
-            (Ty::Null, Ty::Null) => true,
-            (Ty::List(a), Ty::List(b)) => a.compatible_with(b),
+            (Ty::Any, _) | (_, Ty::Any) => None,
+            (Ty::Nullable(a), Ty::Nullable(b)) => a.first_mismatch(b, path, schema),
+            (Ty::Nullable(a), b) => {
+                if matches!(b, Ty::Null) {
+                    None
+                } else {
+                    a.first_mismatch(b, path, schema)
+                }
+            }
+            (a, Ty::Nullable(b)) => {
+                if *a == Ty::Null {
+                    None
+                } else {
+                    let (mismatch_path, detail) = a.first_mismatch(b, path, schema)?;
+                    if mismatch_path == path &&
+                        !matches!((a, b.as_ref()), (Ty::Obj { .. }, Ty::Obj { .. }))
+                    {
+                        Some((mismatch_path, format!("has type {}, expected {}", a.label(), expected.label())))
+                    } else {
+                        Some((mismatch_path, detail))
+                    }
+                }
+            }
+            (Ty::Int, Ty::Int | Ty::Num)
+            | (Ty::Num, Ty::Num)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::Str, Ty::Str)
+            | (Ty::Null, Ty::Null) => None,
+            (Ty::List(a), Ty::List(b)) => {
+                let elem_path = format!("{path}[]");
+                a.first_mismatch(b, &elem_path, schema.and_then(|s| s.get("items")))
+            }
             (
                 Ty::Obj {
                     fields: a,
                     closed: a_closed,
                 },
                 Ty::Obj { fields: b, .. },
-            ) => b.iter().all(|(k, b_ty)| match a.get(k) {
-                Some(a_ty) => a_ty.compatible_with(b_ty),
-                None => !*a_closed || matches!(b_ty, Ty::Nullable(_)),
-            }),
-            _ => false,
+            ) => {
+                let field_path = |k: &str| {
+                    if path.is_empty() { k.to_owned() } else { format!("{path}.{k}") }
+                };
+                if let Some(schema) = schema {
+                    if schema["additionalProperties"] == false && *a_closed {
+                        if let Some(k) = a.keys().find(|k| !b.contains_key(*k)) {
+                            return Some((field_path(k), "field is not allowed".into()));
+                        }
+                    }
+                    if *a_closed {
+                        if let Some(k) = schema["required"].as_array().into_iter().flatten()
+                            .filter_map(Value::as_str).find(|k| !a.contains_key(*k))
+                        {
+                            return Some((field_path(k), "missing required field".into()));
+                        }
+                    }
+                }
+                for (k, b_ty) in b {
+                    let field_schema = schema.and_then(|s| s["properties"].get(k));
+                    if let Some(a_ty) = a.get(k) {
+                        if let Some(m) = a_ty.first_mismatch(b_ty, &field_path(k), field_schema) {
+                            return Some(m);
+                        }
+                    } else if schema.is_none() && *a_closed && !matches!(b_ty, Ty::Nullable(_)) {
+                        return Some((
+                            field_path(k),
+                            format!("missing field, expected {}", b_ty.label()),
+                        ));
+                    }
+                }
+                None
+            }
+            _ => Some((
+                path.to_string(),
+                format!("has type {}, expected {}", self.label(), expected.label()),
+            )),
         }
     }
 }
@@ -606,6 +680,7 @@ pub(super) fn operation_output_type(
         ]),
         "gh.pr_for" | "gh.pr_create" => closed_obj([("url", nullable(Ty::Str))]),
         "gh.pr_open" => closed_obj([("url", Ty::Str), ("existing", Ty::Bool)]),
+        "gh.pr_merge" => closed_obj([("url", Ty::Str), ("number", Ty::Int), ("head", Ty::Str)]),
         _ => Ty::Any,
     }
 }
