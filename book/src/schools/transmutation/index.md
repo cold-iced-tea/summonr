@@ -13,6 +13,10 @@ Transmutation is how rituals evolve safely over time—from human-reviewed draft
 
 ## Next (not built yet)
 
+> *If people reach perfection they vanish, you know.*
+>
+> — T.H. White, *The Once and Future King*
+
 > **Not built yet:** The features below are planned next and are **not implemented** in today's binary (see [What is not built yet](../../not-built-yet.md)):
 > - **Evidence-backed escalation proposals:** Summonr proposing to remove a `hold: true` or tighten `mana` once run and assay history justify it, queued for owner approval.
 > - **Model step → code transmutation:** turning a proven, repeatable model step into deterministic pure `data.*` code verified against the original ritual's assay set.

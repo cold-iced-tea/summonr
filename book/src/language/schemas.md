@@ -1,5 +1,9 @@
 # Schemas
 
+> *The trouble with writing fiction is that it has to make sense, whereas real life doesn't.*
+>
+> — Iain M. Banks
+
 Summonr uses a strict, closed subset of JSON Schema to validate:
 
 - `model.schema` (a model step's required JSON output shape)

@@ -1,5 +1,9 @@
 # Delegate (preview)
 
+> *The bomb lives only as it is falling.*
+>
+> — Iain M. Banks, *Use of Weapons*
+
 `rituals/team/delegate.yaml` is a zero-model ritual (`mana.requests: 0`) that delegates a bounded task to an untrusted worker, applies the returned patch in an isolated branch worktree, verifies that pinned check files were not modified, runs the verification check as a dedicated OS user, and computes a deterministic verdict in code.
 
 > **Preview (stage 1):** This stage ships the `delegate` ritual, the local verification wrapper (`examples/team/worker-check`), and a local stub worker (`examples/team/stub-worker`) for offline testing. The remote Colab job script lands in stage 2.

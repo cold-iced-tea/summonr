@@ -1,5 +1,10 @@
 # Reliquary
 
+> *This thing of darkness I*<br>
+> *Acknowledge mine.*
+>
+> — William Shakespeare, *The Tempest*
+
 A **reliquary** (plain spelling: `registry`) packages a saved **ritual**, its complete pinned child dependency closure, and optional author-signed assay evidence into a content-hashed, Ed25519-signed pack (`summonr-pack-v1`). Packs travel peer-to-peer between cores over `summonr listen` or offline as portable `.pack.json` files.
 
 ## Trust boundaries

@@ -1,5 +1,9 @@
 # Authority model
 
+> *You become responsible, forever, for what you have tamed.*
+>
+> — Antoine de Saint-Exupéry, *The Little Prince*
+
 Summonr enforces permissions in code—never in a model's prompt. Authority is **deny-by-default**, scoped to exact resources, bound to ritual content hashes, and optionally gated on per-action human approval.
 
 ## Standing grants (`summonr allow`)

@@ -1,5 +1,9 @@
 # Cassettes (record and replay)
 
+> *The past is never dead. It's not even past.*
+>
+> — William Faulkner, *Requiem for a Nun*
+
 A **cassette** is a JSON recording of one live **summon** (run): every model attempt (both successes and failures) and every non-pure tool read. Replaying a cassette runs the ritual offline without contacting the model backend or reading live files, and **all writes are simulated**.
 
 ## Record a live run
