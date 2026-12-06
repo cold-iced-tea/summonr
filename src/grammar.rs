@@ -32,6 +32,7 @@ pub struct Op {
     pub timeout: Option<String>,
     pub version: Option<u32>,
     pub replace: bool,
+    pub check_all: bool,
     pub confirm: bool,
     pub unbound: bool,
     pub expected_hash: Option<String>,
@@ -789,6 +790,7 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ("file PATH", "--file PATH", "Input file for bind, soul, or inscribe"),
     ("schema JSON", "--schema JSON", "Output JSON schema for bid"),
     ("session ID", "--session ID", "Live summon session ID for inscribe"),
+    ("check all", "--check-all", "Validate every saved ritual version without changing it"),
     ("format FMT", "--format FMT", "Output format (json or ndjson) for audit export"),
     ("to TASK", "--task TASK", "Prompt or task text for an interactive bid"),
     ("parent P", "--parent P", "With org charter: parent principal name or `root`"),
@@ -888,8 +890,12 @@ impl<'a> Cur<'a> {
         }
     }
 
+    fn is_ritual_check(&self, tok: &str, pos: usize) -> bool {
+        self.verb == "inscribe" && tok == "check" && self.a.get(pos + 1).is_some_and(|next| next == "all")
+    }
+
     fn is_keyword(&self, tok: &str, pos: usize) -> bool {
-        if KEYWORDS.contains(&tok) {
+        if KEYWORDS.contains(&tok) || self.is_ritual_check(tok, pos) {
             return true;
         }
         // A bare word fills the required ritual name before it can be a
@@ -1104,6 +1110,8 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
                 if verb == "banish" && t == "all" {
                     // `banish all` is the keyword spelling of `stop --all`;
                     // let the clause loop parse `all` and reject stray words.
+                } else if cur.is_ritual_check(t, cur.i) {
+                    // Leave the two-word check-all clause for the clause parser.
                 } else if cur.is_keyword(t, cur.i) {
                     if let Some(what) = required_target_kind(verb) {
                         let next = cur.a.get(cur.i + 1).map(String::as_str);
@@ -1356,7 +1364,17 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
             return Err(cur.err(index, "attune accepts only the JSON output clause", "probe PROVIDER/MODEL --json"));
         }
     }
-    if op.positionals.is_empty() && !(verb == "banish" && op.all) {
+    if op.check_all && op != (Op {
+        verb: "inscribe".into(),
+        json: op.json,
+        check_all: true,
+        ..Op::default()
+    }) {
+        return Err(cur.err(cur.clause_index("check-all"),
+            "check all takes only the JSON output clause",
+            "inscribe --check-all [--json]"));
+    }
+    if op.positionals.is_empty() && !op.check_all && !(verb == "banish" && op.all) {
         if let Some(what) = required_target_kind(verb) {
             return Err(cur.err(usize::from(args.len() > 1), format!("this command needs {what}"), ""));
         }
@@ -1445,7 +1463,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only" | "check-all"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1479,6 +1497,7 @@ fn parse_clauses(
                 "into" => "into",
                 "version" => "version",
                 "replace" => "replacement",
+                "check-all" if cur.verb == "inscribe" => "check-all",
                 "dry-run" => "dry-run",
                 "against" => "against",
                 "record" => "recording",
@@ -1509,6 +1528,9 @@ fn parse_clauses(
             }
         } else if tok == "-h" {
             "help"
+        } else if cur.is_ritual_check(name, pos) {
+            cur.next();
+            "check-all"
         } else if cur.is_keyword(name, pos) {
             name
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
@@ -1725,6 +1747,12 @@ fn parse_clauses(
                     return Err(cur.err(pos, "dry-run is given more than once", ""));
                 }
                 op.dry_run = true;
+            }
+            "check-all" => {
+                if op.check_all {
+                    return Err(cur.err(pos, "check all is given more than once", ""));
+                }
+                op.check_all = true;
             }
             "replacement" => {
                 if op.replace {
@@ -2066,6 +2094,13 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     if op.recursive {
         out.push(if kw { "recursive".into() } else { "--recursive".into() });
     }
+    if op.check_all {
+        if kw {
+            out.extend(["check".into(), "all".into()]);
+        } else {
+            out.push("--check-all".into());
+        }
+    }
     if op.replace {
         out.push(if kw {
             "replacement".into()
@@ -2174,6 +2209,7 @@ mod tests {
         ("petition permit p-123 unbound", "approval permit p-123 --unbound"),
         ("grant scan from file selecting read_text on under=/home/me/Work", "allow scan --from file --select read_text --under /home/me/Work"),
         ("revoke inbox-rite from mail selecting move", "disallow inbox-rite --from=mail --select=move"),
+        ("inscribe check all returning json", "save --check-all --json"),
         ("inscribe ./r.yaml as inbox-rite replacement", "save ./r.yaml --name inbox-rite --replace"),
         ("assay inbox-rite against ./set.yaml baseline", "test inbox-rite --against ./set.yaml --baseline"),
         ("assay inbox-rite against ./set.yaml live", "test inbox-rite --against ./set.yaml --live"),

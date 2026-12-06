@@ -20,8 +20,14 @@ All notable changes to Summonr are documented in this file.
 - **`cmd` long-running timeouts:** added `commands.<name>.timeout_ms` (1 to `14400000` ms / 4 hours, `cmd` only; values above 4 hours fail config load naming the maximum).
 - **Shared worktree root and disposable build dirs:** added `repos.<name>.worktree_root` (existing absolute directory checked at config load; `git.worktree_add` creates `<root>/<branch-slug>` preserving setgid group ownership) and tightened `repos.<name>.disposable` in `git.cleanup_plan` / `git.remove_worktree` to match strictly on path boundaries and nested ignored directories (for example `book/build`).
 
+### CLI & Docs
+
+- `summonr inscribe --check-all` checks saved ritual versions read-only. Core startup logs the failure count and shows it in core status.
+
 ### Fixed
 
+- Startup verification failures include recovery commands. The book covers mixed installations, leftover MCP processes, Linux group refresh, and ritual revalidation.
+- Core status reports the running version and binary path. The CLI and MCP warn on a version mismatch, and MCP cold starts check the database’s recorded writer version.
 - **The core refused to start on databases with runs from before audit cross-anchoring.** v0.3.1's startup check required a `summon.finished` audit entry for every run, so a database with runs recorded by builds from before anchoring existed failed with `audit_log is missing summon.finished cross-anchor`. Such a run is now counted as `legacy_unanchored_runs` in `summonr audit verify`. Only runs that come before the first anchored run and ended before 2026-12-01 qualify; every later run must still be anchored, so truncating the audit log's tail is still detected.
 
 ## [0.3.1] — 2026-12-05

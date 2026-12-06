@@ -401,6 +401,7 @@ pub struct Core {
     pub stop: AtomicBool,
     _ownership: std::fs::File,
     storage_error: Mutex<Option<String>>,
+    saved_ritual_warning: Option<String>,
     admission: Mutex<()>,
     event_subs: Mutex<Vec<EventSub>>,
     resolved_agents: Option<Arc<agent_socket::ResolvedAgents>>,
@@ -564,6 +565,14 @@ fn wilson(correct: usize, n: usize) -> (f64, f64) {
 
 impl Core {
     pub fn open(paths: Paths) -> Result<Arc<Core>, String> {
+        Self::open_inner(paths, false)
+    }
+
+    pub fn open_mcp(paths: Paths) -> Result<Arc<Core>, String> {
+        Self::open_inner(paths, true)
+    }
+
+    fn open_inner(paths: Paths, mcp: bool) -> Result<Arc<Core>, String> {
         let mut tightened = Vec::new();
         for d in [&paths.runtime, &paths.state, &paths.config] {
             if crate::util::ensure_private_dir(d)? {
@@ -593,6 +602,9 @@ impl Core {
         if !locked {
             return Err("another core owns this state directory".into());
         }
+        if mcp {
+            check_mcp_start_version(&paths, env!("CARGO_PKG_VERSION")).map_err(|e| e.message)?;
+        }
         let cfg = Config::load(&paths)?;
         let db_path = paths.db();
         if !db_path.exists() {
@@ -605,8 +617,13 @@ impl Core {
         let mut db = Connection::open(&db_path)
             .map_err(|e| format!("cannot open the state database: {e}"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| startup_recovery(format!("cannot initialize state database: {e}")))?;
         migrate_schema(&mut db)?;
+        db.execute(
+            "INSERT INTO core_meta (key, value) VALUES ('last_written_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [env!("CARGO_PKG_VERSION")],
+        ).map_err(|e| format!("cannot record the database writer version: {e}"))?;
         for suffix in ["", "-wal", "-shm"] {
             let f = PathBuf::from(format!("{}{suffix}", db_path.display()));
             if crate::util::tighten_private_file(&f)? {
@@ -619,7 +636,7 @@ impl Core {
                 tightened.join(", ")
             );
         }
-        migrate_principal_key_folders(&paths)?;
+        migrate_principal_key_folders(&paths).map_err(startup_recovery)?;
         jobs::recover(&db).map_err(|e| e.message)?;
         // Work that was running when a previous core died cannot be shown as
         // done; its completion is unknown.
@@ -650,6 +667,23 @@ impl Core {
             )?)),
             None => None,
         };
+        let saved_ritual_warning = match Store::check_saved_rituals(&db, &cfg) {
+            Ok((_, invalid)) if invalid.is_empty() => None,
+            Ok((_, invalid)) => Some(format!(
+                "{} saved rituals no longer validate; run `summonr inscribe --check-all`",
+                invalid.len(),
+            )),
+            Err(error) => Some(format!("cannot check saved rituals: {}", error.message)),
+        };
+        if let Some(warning) = &saved_ritual_warning {
+            use std::io::Write;
+            if crate::rpc::open_core_log(&paths)
+                .and_then(|mut log| writeln!(log, "summonr core: {warning}"))
+                .is_err()
+            {
+                eprintln!("summonr core: {warning}");
+            }
+        }
         let core = Arc::new(Core {
             key,
             last_refusal: Mutex::new(None),
@@ -663,6 +697,7 @@ impl Core {
             stop: AtomicBool::new(false),
             _ownership: ownership,
             storage_error: Mutex::new(None),
+            saved_ritual_warning,
             admission: Mutex::new(()),
             event_subs: Mutex::new(Vec::new()),
             resolved_agents,
@@ -2695,7 +2730,7 @@ impl Core {
                         errs.join("\n  ")
                     ))
                 })?;
-        let mut saved = self.save_ritual_version(&def, p.replace, &effects)?;
+        let mut saved = self.save_ritual_version(&def, p.replace, &effects, Some(&path))?;
         warnings.extend(ritual::lint(&def));
         if let Some(saved_warnings) = saved["warnings"].as_array_mut() {
             saved_warnings.extend(warnings.into_iter().map(Value::String));
@@ -2808,6 +2843,7 @@ impl Core {
         def: &Ritual,
         replace: bool,
         effects: &[Effect],
+        source_path: Option<&Path>,
     ) -> Result<Value, RpcErr> {
         let hash = ritual::content_hash(def);
         let mut db = self.db.lock().unwrap();
@@ -2842,8 +2878,10 @@ impl Core {
             ));
         }
         tx.execute(
-            "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![def.ritual, version, hash, ritual::canonical_json(def), now_ms()],
+            "INSERT INTO rituals (name, version, hash, def, created, source_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![def.ritual, version, hash, ritual::canonical_json(def), now_ms(),
+                source_path.map(Path::to_string_lossy)],
         ).map_err(storage_error)?;
         self.audit_mutation(
             &tx, "ritual.inscribe", &def.ritual,
@@ -3257,7 +3295,9 @@ impl Core {
             "shutdown" | "chain_verify" | "audit_verify" | "audit_list"
         );
         if !diagnostic_method {
-            self.storage_health()?;
+            self.storage_health().map_err(|e| {
+                if method == "ping" { e.with(crate::rpc::core_version_info()) } else { e }
+            })?;
         }
         let result = match method {
             "job_create" => self.job_create(p),
@@ -3300,13 +3340,15 @@ impl Core {
                 // caller can check it is talking to the core it meant to.
                 let config_path = self.paths.config.join("config.yaml");
                 Ok(json!({
-                    "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
+                    "version": env!("CARGO_PKG_VERSION"), "binary_path": crate::rpc::binary_path(),
+                    "pid": std::process::id(),
                     "active": self.active.lock().unwrap().len(), "ended": ended, "petitions": petitions,
                     "socket": self.paths.socket(),
                     "home": self.paths.home(),
                     "config_path": config_path,
                     "config_loaded": config_path.is_file(),
                     "ollama_url": self.cfg.ollama_url(),
+                    "saved_ritual_warning": self.saved_ritual_warning,
                 }))
             }
             "identity" => {
@@ -3789,28 +3831,81 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
     Ok(key)
 }
 
-const SCHEMA_VERSION: i64 = 4;
+pub(crate) fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcErr> {
+    if !paths.db().try_exists().map_err(|e| {
+        RpcErr::new("storage_failed", 11, format!("cannot locate the state database: {e}"))
+    })? {
+        return Ok(());
+    }
+    let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(storage_error)?;
+    if let Some(last) = recorded_writer_version(&db).map_err(storage_error)?.filter(|last| last != version) {
+        return Err(RpcErr::new("core_version_mismatch", 8, format!(
+            "MCP binary version {version} differs from database writer version {last}\nnext: {}",
+            crate::rpc::VERSION_FIX,
+        )));
+    }
+    Ok(())
+}
+
+fn recorded_writer_version(db: &Connection) -> rusqlite::Result<Option<String>> {
+    let has_meta: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='core_meta')",
+        [], |row| row.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT value FROM core_meta WHERE key='last_written_version'",
+        [], |row| row.get(0),
+    ).optional()
+}
+
+fn startup_recovery(message: String) -> String {
+    format!("{message}\nnext: run `summonr audit verify --json` for details and see \
+             the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
+}
+
+const SCHEMA_VERSION: i64 = 6;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
-    let err = |e: rusqlite::Error| e.to_string();
+    let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
     for (version, migrate) in [
         (1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
         (2, record_pact_tool_usage),
         (3, record_assay_dataset_metadata),
         (4, create_possessions_table),
+        (5, create_core_meta),
+        (6, record_ritual_source_paths),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
         if current > SCHEMA_VERSION {
-            return Err(format!("state database schema version {current} is newer than supported version {SCHEMA_VERSION}"));
+            let writer = recorded_writer_version(&tx).map_err(err)?;
+            return Err(format!(
+                "state database schema version {current} (writer version {}) is newer than schema version {SCHEMA_VERSION} supported by binary {}\nnext: {}",
+                writer.as_deref().unwrap_or("unknown"),
+                env!("CARGO_PKG_VERSION"),
+                crate::rpc::VERSION_FIX,
+            ));
         }
         if current < version {
-            migrate(&tx).map_err(|e| format!("state migration {version}: {e}"))?;
+            migrate(&tx).map_err(|e| startup_recovery(format!("state migration {version} failed: {e}")))?;
             tx.pragma_update(None, "user_version", version).map_err(err)?;
         }
         tx.commit().map_err(err)?;
     }
     Ok(())
+}
+
+fn create_core_meta(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS core_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        .map_err(|e| e.to_string())
+}
+
+fn record_ritual_source_paths(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "rituals", "source_path", "TEXT")
 }
 
 fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {

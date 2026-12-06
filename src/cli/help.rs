@@ -214,18 +214,20 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "inscribe",
-        usage: "save FILE|DIR [--name NAME] [--replace] [--json] | save RITUAL --session ID [--replace] [--json]",
-        flags: &["--name", "--replace", "--file", "--session", "--json"],
+        usage: "save FILE|DIR [--name NAME] [--replace] [--json] | save RITUAL --session ID [--replace] [--json] | save --check-all [--json]",
+        flags: &["--name", "--replace", "--file", "--session", "--check-all", "--json"],
         examples: &[
             "summonr save ./r.yaml",
             "summonr save ./rituals/",
             "summonr save from-live --session m-1234",
             "summonr inscribe from-live session m-1234",
+            "summonr inscribe check all returning json",
         ],
         data: &[
             ("ritual", "name"),
             ("version", "the saved version"),
             ("hash", "content hash"),
+            ("invalid", "with --check-all: saved ritual versions that fail validation"),
             ("session", "with --session: the session saved; each of its turns became one model step"),
         ],
         exits: &[

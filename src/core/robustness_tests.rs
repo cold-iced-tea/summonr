@@ -46,7 +46,7 @@ fn install(core: &Core) {
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO rituals VALUES ('test',1,?1,?2,0)",
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES ('test',1,?1,?2,0)",
             params![
                 ritual::content_hash(&def),
                 serde_json::to_string(&def).unwrap()
@@ -680,7 +680,7 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
     c.db.lock()
         .unwrap()
         .execute(
-            "INSERT INTO rituals VALUES ('talk',1,?1,?2,0)",
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES ('talk',1,?1,?2,0)",
             params![
                 ritual::content_hash(&def),
                 serde_json::to_string(&def).unwrap()
@@ -2320,7 +2320,9 @@ fn version_zero_upgrade_is_atomic_and_runs_only_once() {
          INSERT INTO principals VALUES ('old','remote','key','kid',0,NULL,'[]');
          CREATE TABLE patrons (unexpected);"
     ).unwrap();
-    assert!(Core::open(paths.clone()).is_err());
+    let failure = Core::open(paths.clone()).err().unwrap();
+    assert!(failure.contains("state migration 1 failed"), "{failure}");
+    assert!(failure.contains("\nnext: run `summonr audit verify --json`"), "{failure}");
     assert_eq!(db.query_row("SELECT name FROM principals", [], |r| r.get::<_, String>(0)).unwrap(), "old");
     assert_eq!(db.query_row("SELECT COUNT(*) FROM familiars", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     db.execute("DROP TABLE patrons", []).unwrap();
@@ -2333,7 +2335,10 @@ fn version_zero_upgrade_is_atomic_and_runs_only_once() {
     assert_eq!(reopened.dispatch("familiar_list", json!({})).unwrap()[0]["name"], "old");
     drop(reopened);
     db.pragma_update(None, "user_version", i32::MAX).unwrap();
-    assert!(Core::open(paths).is_err());
+    db.execute("DELETE FROM core_meta WHERE key='last_written_version'", []).unwrap();
+    let failure = Core::open(paths).err().unwrap();
+    assert!(failure.contains("writer version unknown"), "{failure}");
+    assert!(failure.contains(&format!("\nnext: {}", crate::rpc::VERSION_FIX)), "{failure}");
 }
 
 #[test]
@@ -2345,7 +2350,7 @@ fn a_panic_with_the_database_lock_exits_and_reopens_cleanly() {
         let core = Core::open(paths).unwrap();
         let mut db = core.db.lock().unwrap();
         let tx = db.transaction().unwrap();
-        tx.execute("INSERT INTO rituals VALUES ('partial',1,'hash','{}',0)", []).unwrap();
+        tx.execute("INSERT INTO rituals (name, version, hash, def, created) VALUES ('partial',1,'hash','{}',0)", []).unwrap();
         panic!("test panic inside a database transaction");
     }
     let (temp, paths) = paths();
@@ -2409,4 +2414,68 @@ fn existing_loose_dirs_and_db_are_tightened_on_start() {
         }
     }
     drop(core);
+}
+
+#[test]
+fn mcp_cold_start_checks_the_recorded_database_writer() {
+    let (_temp, paths) = paths();
+    assert!(check_mcp_start_version(&paths, "0.2.0-test").is_ok());
+    drop(Core::open(paths.clone()).unwrap());
+    let db = Connection::open(paths.db()).unwrap();
+    db.execute("UPDATE core_meta SET value='0.2.0-test' WHERE key='last_written_version'", []).unwrap();
+    assert!(check_mcp_start_version(&paths, "0.2.0-test").is_ok());
+    let error = match crate::cli::core::connect_mcp(&paths) {
+        Ok(_) => panic!("MCP must refuse a cold start with a different writer"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "core_version_mismatch");
+    assert!(error.message.contains("0.2.0-test"), "{error:?}");
+    assert!(error.message.contains(env!("CARGO_PKG_VERSION")), "{error:?}");
+    assert!(error.message.contains(crate::rpc::VERSION_FIX), "{error:?}");
+    assert!(!paths.socket().exists());
+    drop(Core::open(paths.clone()).unwrap());
+    assert!(check_mcp_start_version(&paths, env!("CARGO_PKG_VERSION")).is_ok());
+}
+
+#[test]
+fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
+    let (temp, paths) = paths();
+    let source = temp.join("receipt.yaml");
+    std::fs::write(&source, include_str!("../../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
+    let core = Core::open(paths.clone()).unwrap();
+    core.dispatch("inscribe", json!({"path": source})).unwrap();
+    let raw = {
+        let db = core.db.lock().unwrap();
+        let mut def: Value = serde_json::from_str(&db.query_row(
+            "SELECT def FROM rituals", [], |row| row.get::<_, String>(0),
+        ).unwrap()).unwrap();
+        def["return"]["total_minor"] = json!("amounts: ${steps.receipt.output.amounts_minor}");
+        let raw = def.to_string();
+        db.execute("UPDATE rituals SET def=?1", [&raw]).unwrap();
+        db.execute("INSERT INTO rituals (name, version, hash, def, created)
+                    VALUES ('old', 1, 'old-hash', 'bad-json', 0)", []).unwrap();
+        raw
+    };
+    drop(core);
+
+    let checked = crate::cli::core::check_saved_rituals(&paths).unwrap();
+    assert_eq!(checked["checked"], 2);
+    assert_eq!(checked["invalid"][0]["source_path"], Value::Null);
+    let receipt = &checked["invalid"][1];
+    assert_eq!(receipt["ritual"], "total-receipt");
+    assert_eq!(receipt["version"], 1);
+    assert_eq!(receipt["source_path"], json!(source));
+    assert!(receipt["error"].as_str().unwrap().contains("cannot be interpolated into text"), "{receipt}");
+    assert!(!paths.socket().exists());
+    let db = Connection::open(paths.db()).unwrap();
+    let unchanged: String = db.query_row(
+        "SELECT def FROM rituals WHERE name='total-receipt'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(unchanged, raw);
+
+    let core = Core::open(paths.clone()).unwrap();
+    let status = core.dispatch("ping", json!({})).unwrap();
+    let warning = "2 saved rituals no longer validate; run `summonr inscribe --check-all`";
+    assert_eq!(status["saved_ritual_warning"], warning);
+    assert!(std::fs::read_to_string(paths.state.join("core.log")).unwrap().contains(warning));
 }

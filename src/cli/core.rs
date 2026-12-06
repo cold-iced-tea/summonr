@@ -51,10 +51,25 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
 
 
 
+pub(crate) fn check_saved_rituals(paths: &Paths) -> Result<Value, RpcErr> {
+    let db_path = paths.db();
+    if !db_path.try_exists().map_err(|e| RpcErr::invalid(format!("cannot locate saved rituals: {e}")))? {
+        return Ok(json!({"checked": 0, "invalid": []}));
+    }
+    let cfg = load_config(paths)?;
+    let mut db = rusqlite::Connection::open_with_flags(
+        db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).map_err(crate::store::error)?;
+    let tx = db.transaction().map_err(crate::store::error)?;
+    let (checked, invalid) = crate::store::Store::check_saved_rituals(&tx, &cfg)?;
+    Ok(json!({"checked": checked, "invalid": invalid}))
+}
+
 pub(crate) fn stop_running_core(paths: &Paths) -> Result<bool, RpcErr> {
     if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
         return Ok(false);
     }
+    Client::check_core_version(paths);
     Client::connect_existing(paths)?.call("shutdown", json!({}))?;
     let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < wait_until
@@ -87,22 +102,32 @@ fn core_lock_held(paths: &Paths) -> bool {
 /// config errors report `invalid_config` (exit 2) immediately, and waiting
 /// under one 5 s deadline when another core is already starting.
 pub(crate) fn connect_core(paths: &Paths) -> Result<Client, RpcErr> {
+    connect_core_inner(paths, false)
+}
+
+pub(crate) fn connect_mcp(paths: &Paths) -> Result<Client, RpcErr> {
+    connect_core_inner(paths, true)
+}
+
+fn connect_core_inner(paths: &Paths, mcp: bool) -> Result<Client, RpcErr> {
     let client = if let Some(client) = Client::try_connect(paths) {
         client
     } else {
         load_config(paths)?;
-        connect_cold(paths)?
+        connect_cold_with_timeout(paths, std::time::Duration::from_secs(5), mcp)?
     };
+    Client::check_core_version(paths);
     client.with_signer_from_env(paths)
 }
 
 fn connect_cold(paths: &Paths) -> Result<Client, RpcErr> {
-    connect_cold_with_timeout(paths, std::time::Duration::from_secs(5))
+    connect_cold_with_timeout(paths, std::time::Duration::from_secs(5), false)
 }
 
 fn connect_cold_with_timeout(
     paths: &Paths,
     timeout: std::time::Duration,
+    mcp: bool,
 ) -> Result<Client, RpcErr> {
     let sock = paths.socket();
     let deadline = std::time::Instant::now() + timeout;
@@ -122,7 +147,10 @@ fn connect_cold_with_timeout(
             }
         }
         if start_guard.is_some() && !core_lock_held(paths) {
-            return Client::spawn_and_connect(paths, deadline);
+            if mcp {
+                core::check_mcp_start_version(paths, env!("CARGO_PKG_VERSION"))?;
+            }
+            return Client::spawn_and_connect(paths, deadline, mcp);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -153,7 +181,11 @@ pub(crate) fn restart_core(paths: &Paths) -> Result<Value, RpcErr> {
 
 pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
     match op.positionals.first().map(String::as_str) {
-        None => match core::Core::open(paths.clone()).and_then(|c| c.serve()) {
+        None => match if std::env::var_os(crate::rpc::MCP_AUTOSTART).is_some() {
+            core::Core::open_mcp(paths.clone())
+        } else {
+            core::Core::open(paths.clone())
+        }.and_then(|c| c.serve()) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("summonr core: {e}");
@@ -196,8 +228,13 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     |_| println!("No core is running. Any command starts one."),
                 );
             }
-            let res = connect_core(paths)
-                .and_then(|mut c| c.call("ping", json!({})))
+            let res = Client::connect_existing(paths)
+                .and_then(|mut c| c.call("ping", json!({})));
+            match &res {
+                Ok(status) => crate::rpc::report_core_version(status),
+                Err(error) => crate::rpc::report_core_version(&error.data),
+            }
+            let res = res
                 .map(|mut d| {
                     d["running"] = json!(true);
                     d
@@ -209,6 +246,9 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     d["active"],
                     s(d, "socket")
                 );
+                println!("  version {} ({})",
+                    d["version"].as_str().unwrap_or("unknown"),
+                    d["binary_path"].as_str().unwrap_or("unknown"));
                 if let Some(h) = d["home"].as_str() {
                     println!("  home    {h}");
                 }
@@ -218,6 +258,9 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     if d["config_loaded"] == false { " (none; defaults)" } else { "" }
                 );
                 println!("  ollama  {}", s(d, "ollama_url"));
+                if let Some(warning) = d["saved_ritual_warning"].as_str() {
+                    println!("  {warning}");
+                }
             })
         }
         Some(other) => finish(
@@ -391,7 +434,7 @@ mod tests {
         let start_guard = crate::util::try_lock_file(&paths.state.join("core.start.lock"), true)
             .unwrap()
             .expect("acquired start lock");
-        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80)) {
+        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) {
             Ok(_) => panic!("expected backend_unavailable when start lock is held"),
             Err(e) => e,
         };
@@ -405,7 +448,7 @@ mod tests {
         let core_guard = crate::util::try_lock_file(&paths.state.join("core.lock"), true)
             .unwrap()
             .expect("acquired core lock");
-        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80)) {
+        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) {
             Ok(_) => panic!("expected backend_unavailable when core.lock is held"),
             Err(e) => e,
         };

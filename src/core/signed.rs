@@ -206,6 +206,10 @@ impl Core {
     }
 
     pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, allowed: &[String], method: &str, mut params: Value) -> Result<Value, RpcErr> {
+        if method == "ping" {
+            let _: requests::Empty = decode(params)?;
+            return Ok(crate::rpc::core_version_info());
+        }
         if !SIGNED_METHODS.contains(&method) {
             return Err(RpcErr::new("not_authorized", 4, format!("`{method}` belongs to the owner of this core")));
         }

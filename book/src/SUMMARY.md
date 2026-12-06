@@ -134,6 +134,7 @@
 # Reference
 
 - [The core and its files](runtime/core.md)
+- [Upgrading and recovering](runtime/upgrading.md)
 - [Configuration and providers](runtime/config.md)
 - [CLI reference](cli-mcp/cli.md)
 - [MCP reference](cli-mcp/mcp.md)
