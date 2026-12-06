@@ -318,14 +318,170 @@ pub(crate) fn run_possession(
     }
 }
 
+/// Seam for checking liveness and terminating a possession's process group.
+pub(crate) trait ProcessControl {
+    fn is_alive_owned_by(&self, pid: i32, target_user: &str) -> bool;
+    fn terminate_group(&self, pgid: i32) -> Result<(), String>;
+}
+
+struct RealProcessControl;
+
+fn passwd_uid(user: &str) -> Option<u32> {
+    let cname = CString::new(user).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `getpwnam_r` writes into our owned `pwd` and `buf`.
+    let rc = unsafe {
+        libc::getpwnam_r(
+            cname.as_ptr(),
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut res,
+        )
+    };
+    if rc == 0 && !res.is_null() {
+        // SAFETY: `res` is valid.
+        Some(unsafe { (*res).pw_uid })
+    } else {
+        None
+    }
+}
+
+impl ProcessControl for RealProcessControl {
+    fn is_alive_owned_by(&self, pid: i32, target_user: &str) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: signal 0 probes existence.
+        let alive = unsafe { libc::kill(pid, 0) == 0 || *libc::__errno_location() == libc::EPERM };
+        if !alive {
+            return false;
+        }
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return false;
+        };
+        let uid_line = status.lines().find(|l| l.starts_with("Uid:"));
+        let Some(real_uid) = uid_line
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        let target_uid = passwd_uid(target_user);
+        // SAFETY: `geteuid` is always safe.
+        let owner_uid = unsafe { libc::geteuid() };
+        target_uid == Some(real_uid) || real_uid == owner_uid
+    }
+
+    fn terminate_group(&self, pgid: i32) -> Result<(), String> {
+        if pgid <= 0 {
+            return Err("invalid process group id".into());
+        }
+        // SAFETY: negative pgid targets the process group.
+        let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    }
+}
+
+pub(crate) fn format_possession_table(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "No possessions recorded.".to_string();
+    }
+    let mut lines = vec![format!(
+        "{:<18} {:<14} {:<16} {:<8} {:<10} {}",
+        "ID", "FAMILIAR", "OS_USER", "PID", "STATE", "COMMAND"
+    )];
+    for r in rows {
+        let id = r["id"].as_str().unwrap_or("");
+        let fam = r["familiar"].as_str().unwrap_or("");
+        let user = r["os_user"].as_str().unwrap_or("");
+        let pid = r["pid"].as_i64().unwrap_or(0);
+        let state = if r["ended_ms"].is_null() {
+            "live".to_string()
+        } else if let Some(sig) = r["signal"].as_i64() {
+            format!("sig:{sig}")
+        } else if let Some(code) = r["exit_code"].as_i64() {
+            format!("exit:{code}")
+        } else {
+            "ended".to_string()
+        };
+        let cmd = r["argv"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "{id:<18} {fam:<14} {user:<16} {pid:<8} {state:<10} {cmd}"
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn end_possession(
+    id: &str,
+    rpc: &mut dyn CoreRpc,
+    proc_ctl: &dyn ProcessControl,
+) -> Result<Value, RpcErr> {
+    let list = rpc.call("possession_list", json!({}))?;
+    let row = list
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"].as_str() == Some(id)))
+        .cloned()
+        .ok_or_else(|| RpcErr::not_found(format!("no possession `{id}` found")))?;
+    if !row["ended_ms"].is_null() {
+        return Ok(json!({"id": id, "status": "already_ended"}));
+    }
+    let pid = row["pid"].as_i64().unwrap_or(0) as i32;
+    let os_user = row["os_user"].as_str().unwrap_or("");
+    if !proc_ctl.is_alive_owned_by(pid, os_user) {
+        rpc.call("possession_end", json!({"id": id, "exit_code": null, "signal": null}))?;
+        return Ok(json!({"id": id, "status": "already_ended"}));
+    }
+    proc_ctl
+        .terminate_group(pid)
+        .map_err(|e| RpcErr::new("end_failed", 11, format!("cannot signal process group {pid}: {e}")))?;
+    rpc.call(
+        "possession_end",
+        json!({"id": id, "exit_code": null, "signal": libc::SIGTERM}),
+    )?;
+    Ok(json!({"id": id, "status": "terminated", "signal": libc::SIGTERM}))
+}
+
 pub(crate) fn command(op: &Op, paths: &Paths, client: &mut Client) -> Result<i32, RpcErr> {
     let sub = op.positionals.first().map(String::as_str);
     match sub {
-        Some("list") | Some("end") => Err(RpcErr::new(
-            "not_implemented",
-            11,
-            "possession list/end is pending Task 4",
-        )),
+        Some("list") => {
+            let res = client.call("possession_list", json!({}));
+            Ok(crate::finish(res, op.json, |v| {
+                let rows = v.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                println!("{}", format_possession_table(rows));
+            }))
+        }
+        Some("end") => {
+            let id = op
+                .positionals
+                .get(1)
+                .map(String::as_str)
+                .ok_or_else(|| RpcErr::syntax("`launch end` requires one possession ID"))?;
+            let res = end_possession(id, client, &RealProcessControl);
+            Ok(crate::finish(res, op.json, |v| {
+                if v["status"] == "already_ended" {
+                    println!("possession {id} has already ended.");
+                } else {
+                    println!("sent SIGTERM to possession {id}.");
+                }
+            }))
+        }
         Some(familiar) => {
             let cfg = Config::load(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
             let owner = current_username();
@@ -529,5 +685,95 @@ mod tests {
         assert_eq!(calls[1].0, "possession_end");
         assert_eq!(calls[1].1["id"], "po-test123");
         assert_eq!(calls[1].1["exit_code"], 3);
+    }
+
+    struct StubProc {
+        alive: bool,
+        signalled: RefCell<Vec<i32>>,
+    }
+    impl ProcessControl for StubProc {
+        fn is_alive_owned_by(&self, _pid: i32, _target_user: &str) -> bool {
+            self.alive
+        }
+        fn terminate_group(&self, pgid: i32) -> Result<(), String> {
+            self.signalled.borrow_mut().push(pgid);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn list_shows_live_and_recent() {
+        let rows = vec![
+            json!({
+                "id": "po-live1",
+                "familiar": "lilith",
+                "os_user": "summonr-agent",
+                "argv": ["claude", "-c"],
+                "unisolated": false,
+                "pid": 1111,
+                "started_ms": 2000,
+                "ended_ms": null,
+                "exit_code": null,
+                "signal": null
+            }),
+            json!({
+                "id": "po-done1",
+                "familiar": "builder",
+                "os_user": "summonr-agent",
+                "argv": ["codex"],
+                "unisolated": false,
+                "pid": 1000,
+                "started_ms": 1000,
+                "ended_ms": 1500,
+                "exit_code": 0,
+                "signal": null
+            }),
+        ];
+        let table = format_possession_table(&rows);
+        assert!(table.contains("po-live1") && table.contains("live"), "{table}");
+        assert!(table.contains("po-done1") && table.contains("exit:0"), "{table}");
+    }
+
+    #[test]
+    fn end_signals_process_group_and_records() {
+        struct ListRpc {
+            rows: Value,
+            ended: RefCell<Vec<Value>>,
+        }
+        impl CoreRpc for ListRpc {
+            fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcErr> {
+                match method {
+                    "possession_list" => Ok(self.rows.clone()),
+                    "possession_end" => {
+                        self.ended.borrow_mut().push(params);
+                        Ok(json!({}))
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+        }
+
+        let mut rpc = ListRpc {
+            rows: json!([
+                {"id": "po-alive", "familiar": "lilith", "os_user": "summonr-agent", "pid": 4321, "ended_ms": null},
+                {"id": "po-dead", "familiar": "lilith", "os_user": "summonr-agent", "pid": 4322, "ended_ms": null},
+                {"id": "po-done", "familiar": "lilith", "os_user": "summonr-agent", "pid": 4323, "ended_ms": 9999}
+            ]),
+            ended: RefCell::new(Vec::new()),
+        };
+
+        let alive_ctl = StubProc { alive: true, signalled: RefCell::new(Vec::new()) };
+        let res1 = end_possession("po-alive", &mut rpc, &alive_ctl).unwrap();
+        assert_eq!(res1["status"], "terminated");
+        assert_eq!(*alive_ctl.signalled.borrow(), vec![4321]);
+        assert_eq!(rpc.ended.borrow()[0]["signal"], libc::SIGTERM);
+
+        let dead_ctl = StubProc { alive: false, signalled: RefCell::new(Vec::new()) };
+        let res2 = end_possession("po-dead", &mut rpc, &dead_ctl).unwrap();
+        assert_eq!(res2["status"], "already_ended");
+        assert!(dead_ctl.signalled.borrow().is_empty());
+
+        let res3 = end_possession("po-done", &mut rpc, &alive_ctl).unwrap();
+        assert_eq!(res3["status"], "already_ended");
     }
 }
