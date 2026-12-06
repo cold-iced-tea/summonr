@@ -19,6 +19,23 @@ fn shell_word(value: &str) -> String {
     }
 }
 
+pub(crate) fn fit_column(value: &str, width: usize) -> String {
+    use ratatui::text::Span;
+    let display_width = |text: &str| Span::raw(text).width();
+    let actual = display_width(value);
+    if actual <= width {
+        return format!("{value}{}", " ".repeat(width - actual));
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let (end, used) = value.char_indices()
+        .map(|(end, _)| (end, display_width(&value[..end])))
+        .take_while(|&(_, used)| used < width)
+        .last().unwrap_or((0, 0));
+    format!("{}…{}", &value[..end], " ".repeat(width - used - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

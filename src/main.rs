@@ -1306,8 +1306,8 @@ pub(crate) fn effects(list: &Value) {
             _ => Ink::Rubric,
         };
         println!(
-            "  {:<38} {} {}",
-            s(e, "step"),
+            "  {} {} {}",
+            cli::output::fit_column(s(e, "step"), 38),
             paint(ink, &format!("{:<17}", s(e, "effect"))),
             paint(
                 Ink::Dim,
