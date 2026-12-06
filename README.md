@@ -173,11 +173,11 @@ Your agent can call only allowed rituals and draft new ones via `propose_ritual`
 ## Where to go next
 
 1. **[Core ideas](book/src/start/core-ideas.md)** & **[The Asylum](book/src/asylum/index.md)** — seven gated trials that prove the fundamentals before the tutorial.
-2. **[The Tutorial](book/src/tutorial/index.md)** — Step Zero isolates your agent; ten short chapters ending in [Chapter 10: Your vizier](book/src/tutorial/10-your-vizier.md) *(always-on vizier, triggers, memory, recurring **mana pool**, and **cantrips** are **next** — see [What is not built yet](book/src/not-built-yet.md))*.
+2. **[The Tutorial: Build your first familiar](book/src/tutorial/index.md)** — Step Zero isolates your agent; ten short chapters ending in [Chapter 10: Your first familiar](book/src/tutorial/10-your-first-familiar.md) *(an always-on assistant, triggers, memory, recurring **mana pool**, and **cantrips** are **next** — see [What is not built yet](book/src/not-built-yet.md))*.
 3. **[Koans](book/src/koans/index.md)** & **[By example](book/src/examples/index.md)** — broken drills in `examples/koans/` and complete rituals in `examples/`.
 4. **[The Reference](book/src/introduction.md)** — [Language](book/src/language/ritual-format.md), [Reagents](book/src/reagents/file.md), [Core & config](book/src/runtime/config.md), [CLI](book/src/cli-mcp/cli.md), [MCP](book/src/cli-mcp/mcp.md), and [For agents](book/src/start/for-agents.md).
 5. **The eight schools — built today:**
-   - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, MCP/Wasm *(always-on vizier is next)*.
+   - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, MCP/Wasm *(an always-on assistant is next)*.
    - **[Abjuration, the study of wards](book/src/schools/abjuration/index.md)** — grants, petitions, mana, fences, RBAC, org charters, agent isolation.
    - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — workbench, `scry`, desktop, audit log, chain marks, `verify`.
    - **[Necromancy, the art of raising the dead](book/src/schools/necromancy/index.md)** — records, receipts, cassettes/replay, `revive`/`recast`, `glean`, `exhume`.

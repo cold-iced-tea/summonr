@@ -37,4 +37,4 @@ PASS: asylum-07 boss defeated (mana.requests=2, brief.md applied, chain verified
 
 </details>
 
-You have cleared the Asylum. Move on to [Tutorial: build your vizier](../tutorial/index.md).
+You have cleared the Asylum. Move on to [Tutorial: build your first familiar](../tutorial/index.md).
