@@ -11,6 +11,7 @@
 | `summonr launch NAME -- CMD [ARGS...]` | `summonr possess NAME -- CMD [ARGS...]` | Launch `CMD` as `NAME`'s mapped OS user with cleared env and `SUMMONR_SOCKET=agent.sock`; returns `CMD`'s exit code |
 | `summonr launch list [--json]` | `summonr possess list [returning json]` | List live and recent possessions (`po-…`), newest first |
 | `summonr launch end ID [--json]` | `summonr possess end ID [returning json]` | Send `SIGTERM` to a live possession's process group and record its end |
+| `summonr launch check [NAME] [--json]` | `summonr possess check [NAME] [returning json]` | Read-only setup doctor: check config, group, socket dir, core, user, `sudo`, binary, and isolation boundary (exit `15` on failure) |
 
 Everything after `--` is passed verbatim to the agent CLI (never parsed as Summonr flags).
 
@@ -28,6 +29,9 @@ Everything after `--` is passed verbatim to the agent CLI (never parsed as Summo
 ## Example
 
 ```bash
+# Verify your possession setup and OS boundary before launching
+summonr launch check
+
 # Run Claude Code as the `builder` familiar's OS user (`summonr-agent`)
 summonr possess builder -- claude
 # (plain spelling: summonr launch builder -- claude)
