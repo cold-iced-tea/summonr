@@ -1,5 +1,9 @@
 # 6. Petitions
 
+> *Before the law sits a gatekeeper. To this gatekeeper comes a man from the country who asks to gain entry into the law.*
+>
+> — Franz Kafka, “Before the Law”
+
 Reading notes is safe once granted; writing files is where mistakes stick. Mark a write step `hold: true` and Summonr pauses that write as a **petition** (an approval request waiting for the owner's hand), recording the full JSON arguments and the target file's digest. If the target changes before you approve, permitting is refused as **stale** (exit `5`).
 
 > **Note:** `hold: true` is opt-in per write step. A granted write step without `hold: true` runs immediately. See [Ritual format](../language/ritual-format.md) and [The `file` reagent](../reagents/file.md).

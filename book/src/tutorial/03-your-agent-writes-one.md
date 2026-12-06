@@ -1,5 +1,10 @@
 # 3. Have your agent write one
 
+> *You taught me language; and my profit on't*<br>
+> *Is, I know how to curse.*
+>
+> — William Shakespeare, *The Tempest*
+
 Now let your agent build a ritual for you—without giving it the authority to grant itself anything. A **familiar** is a named agent identity with its own Ed25519 keypair. When an AI agent connects over MCP (Model Context Protocol) as a familiar, Summonr signs every request with that familiar's key, verifies the signature in the **core** (daemon), and exposes only the rituals **you** allowed for it. Your agent can draft a new ritual via `propose_ritual`, which waits in your proposal queue until you inspect and accept it—and accepted proposals start with **zero grants**.
 
 > **Warning — same-user agents with shell access:** The local core authenticates local Unix socket callers (`core.sock`, mode `0600`) by OS user credentials. **An agent with a shell running as your OS user can talk directly to `core.sock` (or read key files) and act as you**, including running `summonr allow`, `summonr familiar allow`, or `summonr proposal accept`. Familiar bounds hold when the agent reaches Summonr **only through MCP (no shell)**, or runs as a **separate OS user** or inside a **sandbox/container**—see [Isolating your agent](../start/agent-isolation.md) for the setup steps.

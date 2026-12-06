@@ -1,5 +1,9 @@
 # Upgrading and recovering
 
+> *Slain upon the sea and his body taken by the waves. That was not a good portent.*
+>
+> — Michael Moorcock, *Elric of Melniboné*
+
 ## Upgrade the core and its clients
 
 1. Check `summonr --version`, `type -a summonr`, and `summonr core status`. Compare the core's running binary path with the paths used by your shell, your service manager, and each MCP client's configuration. For example, alice might have copies in `/home/alice/.cargo/bin/summonr` and `/usr/local/bin/summonr`.

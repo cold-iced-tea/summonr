@@ -1,5 +1,12 @@
 # 7. Receipts and records
 
+> *The Moving Finger writes; and, having writ,*<br>
+> *Moves on: nor all thy Piety nor Wit*<br>
+> *Shall lure it back to cancel half a Line,*<br>
+> *Nor all thy Tears wash out a Word of it.*
+>
+> — Omar Khayyám, *Rubáiyát*, trans. Edward FitzGerald
+
 Every **summon** (run) that starts leaves two kinds of records in the local **core** (daemon), regardless of outcome (`returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, or `drifted`), and every petition decision appends its own sealed entry:
 
 - An **elegy** (`summonr record RUN`) and **ledger** (`summonr logs RUN`): full local inputs, model payloads, token usage, petitions, and chronological events.

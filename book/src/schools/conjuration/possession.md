@@ -1,5 +1,9 @@
 # Possession: run any agent as a familiar
 
+> *“I am a man possessed,” he groaned, “and without this devil-blade I carry I would not be a man at all.”*
+>
+> — Michael Moorcock, *Elric: The Stealer of Souls*
+
 **Possess** means to put an agent CLI under a familiar's identity and limits. One command—`summonr launch NAME -- CMD` (or `summonr possess NAME -- CMD`)—runs any coding or terminal agent as that familiar's mapped OS user, with a cleared environment and `SUMMONR_SOCKET` pointing at the core's Linux `agent.sock`.
 
 > **Linux only, separate OS user always:** Possession always runs the child as a separate OS user via `sudo -n -u USER -- env -i ...`. There is no same-user mode: a process running as your OS user can read your `core.sock` and key files directly, so running without OS user isolation provides no boundary. See [Isolating your agent](../../start/agent-isolation.md) for the one-time setup.

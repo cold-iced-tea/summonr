@@ -1,5 +1,9 @@
 # 2. Grants: refused before you allow
 
+> *“Can a magician kill a man by magic?” Lord Wellington asked Strange. Strange frowned. He seemed to dislike the question. “I suppose a magician might,” he admitted, “but a gentleman never would.”*
+>
+> — Susanna Clarke, *Jonathan Strange & Mr Norrell*
+
 Real work reads files, repositories, mail, or web pages through **reagents** (scoped tool families). Every non-pure reagent is deny-by-default: a ritual gets nothing until **you** issue a **grant** (`summonr allow`) for one tool within an explicit scope, bound to the ritual's content hash. If the ritual is edited later, its grants pause until you review the diff and confirm the new hash (`--confirm`).
 
 See [The `file` reagent](../reagents/file.md) for all scoped file operations and path-safety rules (`path: ""` for the root directory; `..`, absolute paths, and symlinks are refused).

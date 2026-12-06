@@ -1,5 +1,10 @@
 # 10. Your first familiar
 
+> *All hail, great master! grave sir, hail! I come*<br>
+> *To answer thy best pleasure.*
+>
+> — William Shakespeare, *The Tempest*
+
 Every chapter so far built one piece of the boundary. Today you put them together into **your first familiar**: a named agent identity with its own Ed25519 key and an allowlist of two rituals, connected over MCP. Pick a name that fits how you work (the example below uses `nightjar`; use whatever name you want). Naming matters because every receipt, held action, and charter in Summonr is attributed to that identity.
 
 What you build today:

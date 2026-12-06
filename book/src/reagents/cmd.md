@@ -1,5 +1,9 @@
 # `cmd` reagent
 
+> *In a way fighting was just like using magic. You said the words, and they altered the universe. By merely speaking you could create damage and pain, cause tears to fall, drive people away, make yourself feel better, make your life worse.*
+>
+> — Lev Grossman, *The Magicians*
+
 Scoped local commands declared by the owner under `commands:` in `config.yaml`. Commands run directly (`exec`, never through a shell) with validated parameter allowlists, leading-dash flag-injection defense, explicit `env` allowlists, optional `stdin: PARAM`, per-command `timeout_ms` (up to `14400000` ms / 4 hours; larger values fail config load), and process-group cleanup.
 
 ## Operations

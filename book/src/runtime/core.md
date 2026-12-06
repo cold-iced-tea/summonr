@@ -13,6 +13,10 @@ Summonr is one binary playing two roles:
 
 ## Why a separate core
 
+> *King with Wings! Lord of all that work and are not seen, upon whose labours all else depends! Nnuuurrrr'c'c of the Insect Folk, I summon thee!*
+>
+> — Michael Moorcock, *Elric of Melniboné*
+
 - **Closing a client never stops work.** Start a long batch, close the terminal, and reconnect later with `summonr`, `summonr scry`, `summonr list` (`circle`), or `summonr wait ID` (`await`).
 - **One source of truth.** The CLI, workbench, observer, desktop client, and MCP agents all read and write through the same core.
 - **Stored before observed.** Every event is committed to SQLite before any client sees it. Terminal status and its `summon.finished` audit-log row commit in the same transaction.
