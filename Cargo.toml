@@ -4,7 +4,9 @@ version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "An explicit language and runtime for invoking models as bounded capabilities"
+description = "Write exactly what your AI processes do. Summonr makes sure that's all they do."
+repository = "https://github.com/cold-iced-tea/summonr"
+homepage = "https://github.com/cold-iced-tea/summonr"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
