@@ -280,8 +280,7 @@ for line in sys.stdin:
             grants: &scoped,
             selected: &selected,
             expected_digest: None,
-            config: Some(&cfg),
-        };
+            config: Some(&cfg), summon_id: None };
         let r = reagent::authorize(None, "calc.add", &json!({"a": 2, "b": 3, "account": "production"}), &auth);
         assert!(matches!(&r, Err(Fail::Denied(m)) if m.contains("scoped")), "{r:?}");
     }
@@ -299,8 +298,7 @@ for line in sys.stdin:
             grants: &no_grants,
             selected: &selected,
             expected_digest: None,
-            config: Some(&cfg),
-        };
+            config: Some(&cfg), summon_id: None };
         assert!(matches!(
             reagent::authorize(None, "calc.add", &json!({"a": 2, "b": 3}), &auth_denied),
             Err(Fail::Denied(_))
@@ -319,8 +317,7 @@ for line in sys.stdin:
             grants: &grants,
             selected: &selected,
             expected_digest: None,
-            config: Some(&cfg),
-        };
+            config: Some(&cfg), summon_id: None };
         let out = reagent::call(None, "calc", "add", &json!({"a": 2, "b": 3}), &auth_ok).unwrap();
         assert_eq!(out, json!({"sum": 5}));
 

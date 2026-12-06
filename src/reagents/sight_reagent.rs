@@ -332,8 +332,7 @@ pub(crate) mod tests {
             deadline: None,
             on_item: None,
             expected_digest: None,
-            config: None,
-        }
+            config: None, summon_id: None }
     }
 
     #[test]

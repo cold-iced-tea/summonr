@@ -696,6 +696,7 @@ impl V<'_, '_> {
         let effect = spec.effect;
         let determinism = spec.determinism;
         if effect != "pure"
+            && reagent != "lot"
             && !self
                 .def
                 .requires
@@ -705,6 +706,13 @@ impl V<'_, '_> {
             self.errors.push(format!(
                 "step {at}: `{op}` is used but no entry under `requires` declares {reagent}.{tool}"
             ));
+        }
+        if op == "lot.draw" {
+            if let Some(Value::String(expr_src)) = s.arguments.as_ref().and_then(|a| a.get("distinct_by")) {
+                if let Err(e) = crate::lot_reagent::validate_distinct_by(expr_src) {
+                    self.errors.push(format!("step {at} arguments.distinct_by: {e}"));
+                }
+            }
         }
         let mut arg_types = BTreeMap::new();
         let mut coalesced = None;

@@ -89,8 +89,7 @@ fn replay_refuses_trial_even_with_recorded_success() {
     let selected = Mutex::new(HashSet::new());
     let auth = reagent::Authority {
         grants: &grants, deadline: None, on_item: None, selected: &selected,
-        expected_digest: None, config: Some(&h.core.cfg),
-    };
+        expected_digest: None, config: Some(&h.core.cfg), summon_id: None };
     let replay = crate::io::Replay::load(&cassette).unwrap();
     let refusal = crate::io::Io::call(&replay, None, "trial.run", &json!({"repo":"demo"}), &auth).unwrap_err();
     assert_eq!(refusal.message(), "not simulated: exec effect");

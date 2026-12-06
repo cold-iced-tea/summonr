@@ -191,6 +191,7 @@ fn normalize_steps(
     steps: &mut [Step],
     defs: &BTreeMap<String, Value>,
     data_tools: &mut std::collections::BTreeSet<String>,
+    lot_tools: &mut std::collections::BTreeSet<String>,
     desugared_assert: &mut bool,
     seq: &mut usize,
 ) -> Result<(), String> {
@@ -259,6 +260,8 @@ fn normalize_steps(
         if let Some(op) = s.operation.clone() {
             if let Some(tool) = op.strip_prefix("data.") {
                 data_tools.insert(tool.to_string());
+            } else if let Some(tool) = op.strip_prefix("lot.") {
+                lot_tools.insert(tool.to_string());
             }
             if op == "data.parse_json" {
                 if let Some(args) = &mut s.arguments {
@@ -339,7 +342,7 @@ fn normalize_steps(
         .into_iter()
         .flatten()
         {
-            normalize_steps(inner, defs, data_tools, desugared_assert, seq)?;
+            normalize_steps(inner, defs, data_tools, lot_tools, desugared_assert, seq)?;
         }
     }
     Ok(())
@@ -385,10 +388,11 @@ pub fn normalize(def: &mut Ritual) -> Result<(), String> {
         normalize_template_value(v);
     }
     let mut data_tools = std::collections::BTreeSet::new();
+    let mut lot_tools = std::collections::BTreeSet::new();
     let mut desugared_assert = false;
     let mut seq = 0;
-    normalize_steps(&mut def.steps, &def.defs, &mut data_tools, &mut desugared_assert, &mut seq)?;
-    normalize_steps(&mut def.finally, &def.defs, &mut data_tools, &mut desugared_assert, &mut seq)?;
+    normalize_steps(&mut def.steps, &def.defs, &mut data_tools, &mut lot_tools, &mut desugared_assert, &mut seq)?;
+    normalize_steps(&mut def.finally, &def.defs, &mut data_tools, &mut lot_tools, &mut desugared_assert, &mut seq)?;
 
     let mut from_requires: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for req in &def.requires {
@@ -418,6 +422,15 @@ pub fn normalize(def: &mut Ritual) -> Result<(), String> {
         if !entry.select.iter().any(|t| t == "assert") {
             entry.select.push("assert".into());
         }
+    }
+    if !lot_tools.is_empty() && !def.reagents.contains_key("lot") {
+        def.reagents.insert(
+            "lot".into(),
+            ReagentDecl {
+                select: lot_tools.into_iter().collect(),
+                version: None,
+            },
+        );
     }
     Ok(())
 }

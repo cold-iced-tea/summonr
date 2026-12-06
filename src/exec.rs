@@ -853,6 +853,7 @@ impl Run {
                             selected: &self.selected,
                             expected_digest: None,
                             config: Some(&self.core.cfg),
+                            summon_id: Some(&self.id),
                         };
                         reagent::adopt(&op.operation, &scope.frames[0].steps[&id].output, &auth);
                     }
@@ -1052,6 +1053,7 @@ impl Run {
                     selected: &self.selected,
                     expected_digest: None,
                     config: Some(&self.core.cfg),
+                    summon_id: Some(&self.id),
                 },
             )?;
             self.check_live()?;
@@ -1136,6 +1138,7 @@ impl Run {
             selected: &self.selected,
             expected_digest: None,
             config: Some(&self.core.cfg),
+            summon_id: Some(&self.id),
         };
         self.check_live()?;
         let is_write = !matches!(effect, "read" | "pure");
@@ -1402,6 +1405,7 @@ impl Run {
                 selected: &self.selected,
                 expected_digest: None,
                 config: Some(&self.core.cfg),
+                summon_id: Some(&self.id),
             };
             reagent::authorize(
                 self.core.cfg.mail_root.as_deref(),

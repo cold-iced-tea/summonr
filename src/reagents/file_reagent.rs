@@ -696,8 +696,7 @@ mod tests {
             deadline: None,
             on_item: None,
             expected_digest: None,
-            config: None,
-        };
+            config: None, summon_id: None };
         let run = |name: &str, args: Value| reagent::call(None, "file", name, &args, &auth);
         std::fs::write(root.join("b.rs"), "").unwrap();
         let walk = |options: Value| {

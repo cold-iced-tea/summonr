@@ -549,6 +549,7 @@ static REAGENTS: &[&dyn Reagent] = &[
     &crate::trial_reagent::Trial,
     &crate::cmd_reagent::Cmd,
     &crate::http_reagent::Http,
+    &crate::lot_reagent::Lot,
     &crate::sight_reagent::Sight,
 ];
 fn reagent(name: &str) -> Option<&'static dyn Reagent> {
@@ -718,6 +719,9 @@ pub struct Authority<'a> {
     /// The owner's configuration, for reagents that act on configured
     /// resources (the git, gh and trial reagents' repositories).
     pub config: Option<&'a crate::util::Config>,
+    /// The current summon/run ID, used to bind recorded draws (`lot.draw`) to
+    /// the run.
+    pub summon_id: Option<&'a str>,
 }
 
 pub(crate) fn need(
@@ -944,18 +948,20 @@ pub fn perform(
         return Ok((out.clone(), Evidence::Simulated { would: out }));
     }
     let Some(c) = check else {
-        return Ok((
-            out,
-            if reagent == "data" {
-                Evidence::Computed {
-                    observed: Value::Null,
-                }
-            } else {
-                Evidence::Reported {
-                    observed: Value::Null,
-                }
-            },
-        ));
+        let ev = if reagent == "data" {
+            Evidence::Computed {
+                observed: Value::Null,
+            }
+        } else if reagent == "lot" {
+            Evidence::Reported {
+                observed: out.clone(),
+            }
+        } else {
+            Evidence::Reported {
+                observed: Value::Null,
+            }
+        };
+        return Ok((out, ev));
     };
     if !c.observe.contains('.') {
         return Err(Fail::Failed(format!("bad verify tool `{}`", c.observe)));
@@ -1521,8 +1527,7 @@ mod tests {
             on_item: None,
             selected,
             expected_digest: None,
-            config: None,
-        }
+            config: None, summon_id: None }
     }
 
     #[test]
@@ -1705,8 +1710,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: None,
-        };
+            config: None, summon_id: None };
 
         // Nothing is readable before a search selects it.
         assert!(matches!(
@@ -1789,8 +1793,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: None,
-        };
+            config: None, summon_id: None };
         let check = |folder: &str| Check {
             observe: "mail.locate".into(),
             arguments: json!({"message": "002"}),
@@ -1846,7 +1849,7 @@ mod tests {
         let selected = Mutex::new(HashSet::from(["001".to_string()]));
         let args = json!({"message": "001", "folder": "Receipts"});
         let wrong = "0".repeat(64);
-        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: Some(&wrong), config: None };
+        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: Some(&wrong), config: None , summon_id: None };
         assert!(matches!(perform(r, "mail.move", &args, None, &auth, &crate::io::Live), Err(Fail::Stale { .. })));
         assert!(root.join("Inbox/001.eml").exists(), "a mismatched digest must not move");
         let right = target_digest(r, "mail.move", &args).unwrap().unwrap();
