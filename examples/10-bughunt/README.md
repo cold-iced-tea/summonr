@@ -8,6 +8,8 @@ test that fails only if the bug is real.
 It doubles as a measurement of the language: everything it needed and could
 not say is in [LIMITS.md](LIMITS.md).
 
+> **Security note:** `bughunt-test` writes model-generated test code and executes it with `trial.run`. Because `trial` has no built-in OS sandbox, `trial.run` executes as your OS user with your network and filesystem access. For that reason, `trial.run` is **held by default** (`hold: "${inputs.hold_exec}"`, `default: true`) as a petition so you can inspect the generated repro file before permitting execution. Pass `--arg hold_exec=false` only when running inside an isolated VM, container, or disposable lab.
+
 | Ritual | Does | Model |
 | --- | --- | --- |
 | `bughunt-hunt` | Lists source files with extension `ext` (default `.rs`) in `dirs` and runs `bughunt-scan-file` on each; reports `files_failed` and `chunks_failed`, and fails if every file failed (model or backend down) | |
