@@ -17,6 +17,10 @@ All notable changes to Summonr are documented in this file.
 - **`cmd` long-running timeouts:** added `commands.<name>.timeout_ms` (1 to `14400000` ms / 4 hours, `cmd` only; values above 4 hours fail config load naming the maximum).
 - **Shared worktree root and disposable build dirs:** added `repos.<name>.worktree_root` (existing absolute directory checked at config load; `git.worktree_add` creates `<root>/<branch-slug>` preserving setgid group ownership) and tightened `repos.<name>.disposable` in `git.cleanup_plan` / `git.remove_worktree` to match strictly on path boundaries and nested ignored directories (for example `book/build`).
 
+### CLI & Docs
+
+- `summonr inscribe --check-all` checks saved ritual versions read-only. Core startup logs the failure count and shows it in core status.
+
 ### Fixed
 
 - Core status reports the running version and binary path. The CLI and MCP warn on a version mismatch, and MCP cold starts check the database’s recorded writer version.

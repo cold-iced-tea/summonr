@@ -660,7 +660,7 @@ impl Core {
         let effects =
             ritual::validate_with_cfg(&definition, &self.resolver(), &self.cfg, self.cfg.max_depth())
                 .map_err(|errs| RpcErr::invalid(errs.join("\n  ")))?;
-        let mut saved = self.save_ritual_version(&definition, request.replace, &effects)?;
+        let mut saved = self.save_ritual_version(&definition, request.replace, &effects, None)?;
         saved["session"] = json!(session.id);
         Ok(saved)
     }

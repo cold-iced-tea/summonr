@@ -528,6 +528,19 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             );
         }
         "validate" => return finish(validate_file(&op, paths), json_out, |v| println!("{}", v)),
+        "inscribe" if op.check_all => {
+            return finish(cli::core::check_saved_rituals(paths), json_out, |report| {
+                let invalid = report["invalid"].as_array().expect("saved ritual failures");
+                for item in invalid {
+                    print!("{} v{}", s(item, "ritual"), item["version"]);
+                    if let Some(path) = item["source_path"].as_str() {
+                        print!(" ({path})");
+                    }
+                    println!(": {}", s(item, "error"));
+                }
+                println!("Checked {} saved ritual versions. {} failed validation.", report["checked"], invalid.len());
+            });
+        }
         "core" => return core_command(&op, paths),
         "console" => return finish(workbench::run(paths).map(|_| Value::Null), false, |_| {}),
         "listen" => {

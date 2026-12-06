@@ -135,6 +135,42 @@ impl Store {
         }).transpose()
     }
 
+    pub(crate) fn check_saved_rituals(
+        db: &Connection,
+        cfg: &crate::util::Config,
+    ) -> Result<(usize, Vec<Value>), RpcErr> {
+        // The read-only CLI also supports databases that predate source tracking.
+        let has_source: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rituals') WHERE name='source_path')",
+            [], |row| row.get(0),
+        ).map_err(error)?;
+        let source = if has_source { "source_path" } else { "NULL" };
+        let mut query = db.prepare(&format!(
+            "SELECT name, version, def, {source} FROM rituals ORDER BY name, version"
+        )).map_err(error)?;
+        let mut rows = query.query([]).map_err(error)?;
+        let resolve = |name: &str, version| Self::ritual_in(db, name, version).ok().flatten();
+        let mut checked = 0;
+        let mut invalid = Vec::new();
+        while let Some(row) = rows.next().map_err(error)? {
+            let name: String = row.get(0).map_err(error)?;
+            let version: u32 = row.get(1).map_err(error)?;
+            let raw: String = row.get(2).map_err(error)?;
+            let source_path: Option<String> = row.get(3).map_err(error)?;
+            checked += 1;
+            let result = ritual::decode_stored(&raw)
+                .map_err(|e| format!("invalid stored ritual: {e}"))
+                .and_then(|def| {
+                    ritual::validate_with_warnings_cfg(&def, &resolve, cfg, cfg.max_depth())
+                        .map_err(|errors| ritual::contract_message(&errors))
+                });
+            if let Err(error) = result {
+                invalid.push(json!({"ritual": name, "version": version, "source_path": source_path, "error": error}));
+            }
+        }
+        Ok((checked, invalid))
+    }
+
     pub(crate) fn proposal_replay(
         db: &Connection,
         caller: &str,

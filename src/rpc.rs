@@ -69,6 +69,15 @@ pub(crate) fn binary_path() -> Option<String> {
     path.ok().map(|p| p.to_string_lossy().into_owned())
 }
 
+pub(crate) fn open_core_log(paths: &Paths) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(paths.state.join("core.log"))
+}
+
 pub(crate) fn core_version_info() -> Value {
     serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "binary_path": binary_path()})
 }
@@ -262,19 +271,9 @@ impl Client {
             )
         })?;
         let _ = crate::util::ensure_private_dir(&paths.state);
-        use std::os::unix::fs::OpenOptionsExt;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(paths.state.join("core.log"))
-            .map_err(|e| {
-                RpcErr::new(
-                    "backend_unavailable",
-                    8,
-                    format!("cannot open core log: {e}"),
-                )
-            })?;
+        let log = open_core_log(paths).map_err(|e| {
+            RpcErr::new("backend_unavailable", 8, format!("cannot open core log: {e}"))
+        })?;
         let mut command = std::process::Command::new(exe);
         if mcp {
             command.env(MCP_AUTOSTART, "1");

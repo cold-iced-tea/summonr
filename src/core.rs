@@ -401,6 +401,7 @@ pub struct Core {
     pub stop: AtomicBool,
     _ownership: std::fs::File,
     storage_error: Mutex<Option<String>>,
+    saved_ritual_warning: Option<String>,
     admission: Mutex<()>,
     event_subs: Mutex<Vec<EventSub>>,
     resolved_agents: Option<Arc<agent_socket::ResolvedAgents>>,
@@ -666,6 +667,23 @@ impl Core {
             )?)),
             None => None,
         };
+        let saved_ritual_warning = match Store::check_saved_rituals(&db, &cfg) {
+            Ok((_, invalid)) if invalid.is_empty() => None,
+            Ok((_, invalid)) => Some(format!(
+                "{} saved rituals no longer validate; run `summonr inscribe --check-all`",
+                invalid.len(),
+            )),
+            Err(error) => Some(format!("cannot check saved rituals: {}", error.message)),
+        };
+        if let Some(warning) = &saved_ritual_warning {
+            use std::io::Write;
+            if crate::rpc::open_core_log(&paths)
+                .and_then(|mut log| writeln!(log, "summonr core: {warning}"))
+                .is_err()
+            {
+                eprintln!("summonr core: {warning}");
+            }
+        }
         let core = Arc::new(Core {
             key,
             last_refusal: Mutex::new(None),
@@ -679,6 +697,7 @@ impl Core {
             stop: AtomicBool::new(false),
             _ownership: ownership,
             storage_error: Mutex::new(None),
+            saved_ritual_warning,
             admission: Mutex::new(()),
             event_subs: Mutex::new(Vec::new()),
             resolved_agents,
@@ -2711,7 +2730,7 @@ impl Core {
                         errs.join("\n  ")
                     ))
                 })?;
-        let mut saved = self.save_ritual_version(&def, p.replace, &effects)?;
+        let mut saved = self.save_ritual_version(&def, p.replace, &effects, Some(&path))?;
         warnings.extend(ritual::lint(&def));
         if let Some(saved_warnings) = saved["warnings"].as_array_mut() {
             saved_warnings.extend(warnings.into_iter().map(Value::String));
@@ -2824,6 +2843,7 @@ impl Core {
         def: &Ritual,
         replace: bool,
         effects: &[Effect],
+        source_path: Option<&Path>,
     ) -> Result<Value, RpcErr> {
         let hash = ritual::content_hash(def);
         let mut db = self.db.lock().unwrap();
@@ -2858,8 +2878,10 @@ impl Core {
             ));
         }
         tx.execute(
-            "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![def.ritual, version, hash, ritual::canonical_json(def), now_ms()],
+            "INSERT INTO rituals (name, version, hash, def, created, source_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![def.ritual, version, hash, ritual::canonical_json(def), now_ms(),
+                source_path.map(Path::to_string_lossy)],
         ).map_err(storage_error)?;
         self.audit_mutation(
             &tx, "ritual.inscribe", &def.ritual,
@@ -3326,6 +3348,7 @@ impl Core {
                     "config_path": config_path,
                     "config_loaded": config_path.is_file(),
                     "ollama_url": self.cfg.ollama_url(),
+                    "saved_ritual_warning": self.saved_ritual_warning,
                 }))
             }
             "identity" => {
@@ -3835,7 +3858,7 @@ pub(crate) fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<()
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
@@ -3845,6 +3868,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (3, record_assay_dataset_metadata),
         (4, create_possessions_table),
         (5, create_core_meta),
+        (6, record_ritual_source_paths),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -3863,6 +3887,10 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
 fn create_core_meta(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS core_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         .map_err(|e| e.to_string())
+}
+
+fn record_ritual_source_paths(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "rituals", "source_path", "TEXT")
 }
 
 fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {

@@ -51,6 +51,20 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
 
 
 
+pub(crate) fn check_saved_rituals(paths: &Paths) -> Result<Value, RpcErr> {
+    let db_path = paths.db();
+    if !db_path.try_exists().map_err(|e| RpcErr::invalid(format!("cannot locate saved rituals: {e}")))? {
+        return Ok(json!({"checked": 0, "invalid": []}));
+    }
+    let cfg = load_config(paths)?;
+    let mut db = rusqlite::Connection::open_with_flags(
+        db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).map_err(crate::store::error)?;
+    let tx = db.transaction().map_err(crate::store::error)?;
+    let (checked, invalid) = crate::store::Store::check_saved_rituals(&tx, &cfg)?;
+    Ok(json!({"checked": checked, "invalid": invalid}))
+}
+
 pub(crate) fn stop_running_core(paths: &Paths) -> Result<bool, RpcErr> {
     if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
         return Ok(false);
@@ -244,6 +258,9 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     if d["config_loaded"] == false { " (none; defaults)" } else { "" }
                 );
                 println!("  ollama  {}", s(d, "ollama_url"));
+                if let Some(warning) = d["saved_ritual_warning"].as_str() {
+                    println!("  {warning}");
+                }
             })
         }
         Some(other) => finish(
