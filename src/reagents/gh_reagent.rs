@@ -13,7 +13,7 @@ pub struct Gh;
 const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "gh", name: "pr_for", effect: "read", determinism: "deterministic over live state", description: "The open pull request for a branch, if any" },
     ToolSpec { reagent: "gh", name: "pr_checks", effect: "read", determinism: "deterministic over live state", description: "CI checks for a pull request's head commit" },
-    ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "The open pull request for a branch, opening one into the trunk if there is none" },
+    ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "Return the open pull request for a branch, or create one into the trunk and verify its URL by reading it back" },
     ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk" },
     ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit" },
     ToolSpec { reagent: "gh", name: "issue_list", effect: "read", determinism: "deterministic over live state", description: "List issues in a configured repository" },
@@ -399,13 +399,13 @@ fn open_pr(auth: &Authority, main: &Path, branch: &str) -> Result<Option<String>
     // Only this repository's own branch: a fork's pull request with the same
     // branch name is someone else's.
     let head = format!("--head={branch}");
-    let out = gh(auth, main, &["pr", "list", &head, "--state=open", "--json=url,isCrossRepository", "--limit=20"])?;
+    let out = gh(auth, main, &["pr", "list", &head, "--state=open", "--json=url,state,isCrossRepository", "--limit=20"])?;
     let list: Value = serde_json::from_str(out.trim()).map_err(|_| Fail::Failed("gh pr list: unexpected output".into()))?;
     Ok(list
         .as_array()
         .into_iter()
         .flatten()
-        .find(|p| p["isCrossRepository"] == false)
+        .find(|p| p["state"] == "OPEN" && p["isCrossRepository"] == false)
         .and_then(|p| p["url"].as_str())
         .map(String::from))
 }
@@ -498,6 +498,13 @@ impl Reagent for Gh {
                 }
                 let title = args["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(branch);
                 let url = create_pr(auth, main, &r.trunk, branch, title, args["body"].as_str().unwrap_or(""))?;
+                // Read from the same open, non-fork branch lookup as gh.pr_for.
+                let observed = open_pr(auth, main, branch)?;
+                if observed.as_deref() != Some(url.as_str()) {
+                    return Err(Fail::Failed(format!(
+                        "gh.pr_open: create reported {url}, but no matching open pull request was observed for branch {branch}"
+                    )));
+                }
                 Ok(json!({"url": url, "existing": false}))
             }
             "pr_create" => {
@@ -566,10 +573,37 @@ mod tests {
     #[test]
     fn pr_for_parses_url() {
         let f = fixture();
-        let (cfg, _) = stub(&f, r#"[{"url":"https://github.com/o/r/pull/7","isCrossRepository":false}]"#, 0);
+        let (cfg, _) = stub(&f, r#"[{"url":"https://github.com/o/r/pull/7","state":"OPEN","isCrossRepository":false}]"#, 0);
         assert_eq!(call(&cfg, "pr_for", json!({"repo": "demo", "branch": "feature"})).unwrap()["url"], "https://github.com/o/r/pull/7");
         let (cfg, _) = stub(&f, "[]", 0);
         assert_eq!(call(&cfg, "pr_for", json!({"repo": "demo", "branch": "feature"})).unwrap()["url"], Value::Null);
+    }
+
+    #[test]
+    fn pr_open_refuses_when_a_fresh_lookup_cannot_confirm_the_new_url() {
+        let f = fixture();
+        let (cfg, _) = stub(&f, "", 0);
+        let marker = f.root.join("created");
+        let url = "https://github.com/o/r/pull/8";
+        for observed in [
+            "[]",
+            r#"[{"url":"https://github.com/o/r/pull/8","state":"CLOSED","isCrossRepository":false}]"#,
+            r#"[{"url":"https://github.com/o/r/pull/9","state":"OPEN","isCrossRepository":false}]"#,
+        ] {
+            std::fs::write(f.root.join("gh"), format!(r#"#!/bin/sh
+case "$2" in
+    list)
+        [ "$3" = --head=feature ] && [ "$4" = --state=open ] || exit 2
+        if [ -f '{marker}' ]; then printf '%s' '{observed}'; else printf '[]'; fi ;;
+    create) touch '{marker}'; printf '%s\n' '{url}' ;;
+    *) exit 2 ;;
+esac
+"#, marker = marker.display())).unwrap();
+            let error = call(&cfg, "pr_open", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
+            assert!(error.message().contains("no matching open pull request"), "{error:?}");
+            assert!(error.message().contains(url), "{error:?}");
+            std::fs::remove_file(&marker).unwrap();
+        }
     }
 
     #[test]
@@ -603,7 +637,7 @@ mod tests {
     #[test]
     fn pr_for_ignores_pull_requests_from_forks() {
         let f = fixture();
-        let (cfg, _) = stub(&f, r#"[{"url":"https://github.com/fork/r/pull/3","isCrossRepository":true}]"#, 0);
+        let (cfg, _) = stub(&f, r#"[{"url":"https://github.com/fork/r/pull/3","state":"OPEN","isCrossRepository":true}]"#, 0);
         assert_eq!(call(&cfg, "pr_for", json!({"repo": "demo", "branch": "feature"})).unwrap()["url"], Value::Null);
     }
 

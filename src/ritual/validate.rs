@@ -918,6 +918,8 @@ impl V<'_, '_> {
                     "step {at}: verify needs at least one expected value"
                 ));
             }
+        } else if op == "gh.pr_open" {
+            notes.push("observes the branch's open pull request and checks the URL after creation".into());
         } else if !matches!(effect, "read" | "pure") {
             notes.push("not observed afterward; the tool's own report is the only evidence".into());
         }

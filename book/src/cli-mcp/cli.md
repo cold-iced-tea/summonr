@@ -73,6 +73,12 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | — | `help` | Show this help |
 | — | `version` | Print the version |
 
+## Standing grants
+
+Use `summonr allow list [RITUAL] --json` or `summonr grant list [RITUAL] returning json` to inspect the stored bindings. Each entry has a ritual, reagent, action, `on` and `into` scopes, and the bound content hash. `suspended` is relative to the latest version, and `familiars` lists the current invocation assignments for that ritual.
+
+`summonr allow RITUAL --confirm` reviews suspended grants. The review exits successfully and prints the approval command for the reviewed hash. With JSON output, `approved: false` indicates that the review made no approval.
+
 ## Global flags
 
 | Flag | Keyword form | Effect |
