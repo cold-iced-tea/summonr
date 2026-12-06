@@ -560,9 +560,11 @@ fn wilson(correct: usize, n: usize) -> (f64, f64) {
 
 impl Core {
     pub fn open(paths: Paths) -> Result<Arc<Core>, String> {
+        let mut tightened = Vec::new();
         for d in [&paths.runtime, &paths.state, &paths.config] {
-            std::fs::create_dir_all(d)
-                .map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+            if crate::util::ensure_private_dir(d)? {
+                tightened.push(d.display().to_string());
+            }
         }
         // Ownership precedes database recovery. A second core must never mutate live work.
         let ownership = std::fs::OpenOptions::new()
@@ -588,11 +590,31 @@ impl Core {
             return Err("another core owns this state directory".into());
         }
         let cfg = Config::load(&paths)?;
-        let mut db = Connection::open(paths.db())
+        let db_path = paths.db();
+        if !db_path.exists() {
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&db_path);
+        }
+        let mut db = Connection::open(&db_path)
             .map_err(|e| format!("cannot open the state database: {e}"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| e.to_string())?;
         migrate_schema(&mut db)?;
+        for suffix in ["", "-wal", "-shm"] {
+            let f = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            if crate::util::tighten_private_file(&f)? {
+                tightened.push(f.display().to_string());
+            }
+        }
+        if !tightened.is_empty() {
+            eprintln!(
+                "summonr core: tightened permissions to owner-only on {}",
+                tightened.join(", ")
+            );
+        }
         migrate_principal_key_folders(&paths)?;
         jobs::recover(&db).map_err(|e| e.message)?;
         // Work that was running when a previous core died cannot be shown as

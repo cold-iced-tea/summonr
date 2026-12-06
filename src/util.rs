@@ -326,6 +326,52 @@ impl Paths {
     }
 }
 
+/// Create `path` with mode `0o700` if absent, or tighten an existing directory
+/// to `0o700` when group/other bits are set. Returns `Ok(true)` when an
+/// existing directory had looser permissions and was tightened.
+pub fn ensure_private_dir(path: &std::path::Path) -> Result<bool, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if !path.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        return Ok(false);
+    }
+    let mode = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot chmod {}: {e}", path.display()))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Tighten an existing file to `0o600` if group/other bits are set. Returns
+/// `Ok(true)` when the file existed with looser permissions and was tightened.
+pub fn tighten_private_file(path: &std::path::Path) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mode = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot chmod {}: {e}", path.display()))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Non-blocking exclusive lock on `path` via `flock(LOCK_EX | LOCK_NB)`.
 /// Returns `Ok(Some(file))` when acquired, `Ok(None)` when another process
 /// holds it, or `Err` on I/O failure.
