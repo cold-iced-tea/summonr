@@ -106,6 +106,7 @@ fn main() {
         }
     };
     let _ = VERB.set(op.verb.clone());
+    JSON_OUTPUT.store(op.json, std::sync::atomic::Ordering::Relaxed);
     if let Some(warning) = cli::agent_warning::warning(&op) {
         note_warning(warning, op.json);
     }
@@ -206,6 +207,13 @@ fn note_warning(warning: String, as_json: bool) {
         eprintln!("warning: {warning}");
     }
     ENV_WARNINGS.lock().unwrap().push(warning);
+}
+
+static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_version_warning(warning: String) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| note_warning(warning, JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)));
 }
 
 fn env_warnings() -> Value {

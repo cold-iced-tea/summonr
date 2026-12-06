@@ -564,6 +564,14 @@ fn wilson(correct: usize, n: usize) -> (f64, f64) {
 
 impl Core {
     pub fn open(paths: Paths) -> Result<Arc<Core>, String> {
+        Self::open_inner(paths, false)
+    }
+
+    pub fn open_mcp(paths: Paths) -> Result<Arc<Core>, String> {
+        Self::open_inner(paths, true)
+    }
+
+    fn open_inner(paths: Paths, mcp: bool) -> Result<Arc<Core>, String> {
         let mut tightened = Vec::new();
         for d in [&paths.runtime, &paths.state, &paths.config] {
             if crate::util::ensure_private_dir(d)? {
@@ -593,6 +601,9 @@ impl Core {
         if !locked {
             return Err("another core owns this state directory".into());
         }
+        if mcp {
+            check_mcp_start_version(&paths, env!("CARGO_PKG_VERSION")).map_err(|e| e.message)?;
+        }
         let cfg = Config::load(&paths)?;
         let db_path = paths.db();
         if !db_path.exists() {
@@ -607,6 +618,11 @@ impl Core {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| e.to_string())?;
         migrate_schema(&mut db)?;
+        db.execute(
+            "INSERT INTO core_meta (key, value) VALUES ('last_written_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [env!("CARGO_PKG_VERSION")],
+        ).map_err(|e| format!("cannot record the database writer version: {e}"))?;
         for suffix in ["", "-wal", "-shm"] {
             let f = PathBuf::from(format!("{}{suffix}", db_path.display()));
             if crate::util::tighten_private_file(&f)? {
@@ -3257,7 +3273,9 @@ impl Core {
             "shutdown" | "chain_verify" | "audit_verify" | "audit_list"
         );
         if !diagnostic_method {
-            self.storage_health()?;
+            self.storage_health().map_err(|e| {
+                if method == "ping" { e.with(crate::rpc::core_version_info()) } else { e }
+            })?;
         }
         let result = match method {
             "job_create" => self.job_create(p),
@@ -3300,7 +3318,8 @@ impl Core {
                 // caller can check it is talking to the core it meant to.
                 let config_path = self.paths.config.join("config.yaml");
                 Ok(json!({
-                    "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
+                    "version": env!("CARGO_PKG_VERSION"), "binary_path": crate::rpc::binary_path(),
+                    "pid": std::process::id(),
                     "active": self.active.lock().unwrap().len(), "ended": ended, "petitions": petitions,
                     "socket": self.paths.socket(),
                     "home": self.paths.home(),
@@ -3789,7 +3808,34 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
     Ok(key)
 }
 
-const SCHEMA_VERSION: i64 = 4;
+pub(crate) fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcErr> {
+    if !paths.db().try_exists().map_err(|e| {
+        RpcErr::new("storage_failed", 11, format!("cannot locate the state database: {e}"))
+    })? {
+        return Ok(());
+    }
+    let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(storage_error)?;
+    let has_meta: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='core_meta')",
+        [], |row| row.get(0),
+    ).map_err(storage_error)?;
+    if has_meta {
+        let last: Option<String> = db.query_row(
+            "SELECT value FROM core_meta WHERE key='last_written_version'",
+            [], |row| row.get(0),
+        ).optional().map_err(storage_error)?;
+        if let Some(last) = last.filter(|last| last != version) {
+            return Err(RpcErr::new("core_version_mismatch", 8, format!(
+                "MCP binary version {version} differs from database writer version {last}; {}",
+                crate::rpc::VERSION_FIX,
+            )));
+        }
+    }
+    Ok(())
+}
+
+const SCHEMA_VERSION: i64 = 5;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
@@ -3798,6 +3844,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (2, record_pact_tool_usage),
         (3, record_assay_dataset_metadata),
         (4, create_possessions_table),
+        (5, create_core_meta),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -3811,6 +3858,11 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         tx.commit().map_err(err)?;
     }
     Ok(())
+}
+
+fn create_core_meta(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS core_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        .map_err(|e| e.to_string())
 }
 
 fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {

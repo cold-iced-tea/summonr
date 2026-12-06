@@ -58,7 +58,52 @@ pub struct Client {
     signer: Option<(crate::keys::Keypair, crate::keys::PublicKey)>,
 }
 
+pub(crate) const VERSION_FIX: &str = "install the same binary everywhere, then `summonr core restart`";
+pub(crate) const MCP_AUTOSTART: &str = "SUMMONR_INTERNAL_MCP_AUTOSTART";
+
+pub(crate) fn binary_path() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let path = std::fs::read_link("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let path = std::env::current_exe();
+    path.ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+pub(crate) fn core_version_info() -> Value {
+    serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "binary_path": binary_path()})
+}
+
+pub(crate) fn version_warning(status: &Value) -> Option<String> {
+    let version = status["version"].as_str()?;
+    (version != env!("CARGO_PKG_VERSION")).then(|| format!(
+        "version mismatch: client {} ({}), core {version} ({}); {VERSION_FIX}",
+        env!("CARGO_PKG_VERSION"),
+        binary_path().as_deref().unwrap_or("unknown"),
+        status["binary_path"].as_str().unwrap_or("unknown"),
+    ))
+}
+
+pub(crate) fn report_core_version(status: &Value) {
+    if let Some(warning) = version_warning(status) {
+        crate::note_version_warning(warning);
+    }
+}
+
 impl Client {
+    pub(crate) fn check_core_version(paths: &Paths) {
+        let Some(mut probe) = Self::try_connect(paths) else { return };
+        let timeout = Some(Duration::from_secs(2));
+        if probe.stream.set_read_timeout(timeout).is_err()
+            || probe.stream.set_write_timeout(timeout).is_err()
+        {
+            return;
+        }
+        match probe.call("ping", serde_json::json!({})) {
+            Ok(status) => report_core_version(&status),
+            Err(error) => report_core_version(&error.data),
+        }
+    }
+
     /// Attach the summoner signer named by `SUMMONR_SIGNER`, pinned to
     /// `config/core.pub`, so every `call()` is sent in a signed envelope.
     pub fn with_signer_from_env(mut self, paths: &Paths) -> Result<Client, RpcErr> {
@@ -195,14 +240,20 @@ impl Client {
     pub fn connect(paths: &Paths) -> Result<Client, RpcErr> {
         let client = match Self::try_connect(paths) {
             Some(c) => c,
-            None => Self::spawn_and_connect(paths, Instant::now() + Duration::from_secs(5))?,
+            None => Self::spawn_and_connect(paths, Instant::now() + Duration::from_secs(5), false)?,
         };
+        Self::check_core_version(paths);
         client.with_signer_from_env(paths)
     }
 
     /// Spawn `summonr core` and wait for its socket until `deadline`.
-    pub(crate) fn spawn_and_connect(paths: &Paths, deadline: Instant) -> Result<Client, RpcErr> {
+    pub(crate) fn spawn_and_connect(paths: &Paths, deadline: Instant, mcp: bool) -> Result<Client, RpcErr> {
         let sock = paths.socket();
+        // On Linux execute the running image even if an installer has replaced
+        // the file at its original path.
+        #[cfg(target_os = "linux")]
+        let exe = std::path::PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
         let exe = std::env::current_exe().map_err(|e| {
             RpcErr::new(
                 "backend_unavailable",
@@ -224,8 +275,13 @@ impl Client {
                     format!("cannot open core log: {e}"),
                 )
             })?;
-        std::process::Command::new(exe)
-            .arg("core")
+        let mut command = std::process::Command::new(exe);
+        if mcp {
+            command.env(MCP_AUTOSTART, "1");
+        } else {
+            command.env_remove(MCP_AUTOSTART);
+        }
+        command.arg("core")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(log)

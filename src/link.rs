@@ -58,7 +58,7 @@ impl CoreLink for SignedLink {
 
 /// Send a signed frame over this device's core socket.
 pub fn socket_send(paths: &Paths, frame: &Value) -> Result<Value, RpcErr> {
-    crate::cli::core::connect_core(paths)?.send_frame(json!({"signed": frame["signed"]}))
+    crate::cli::core::connect_mcp(paths)?.send_frame(json!({"signed": frame["signed"]}))
 }
 
 /// POST a signed frame to a peer core's `listen` endpoint.
@@ -90,14 +90,14 @@ pub fn link_for(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result
         if peer.is_some() {
             return Err("a peer needs a familiar: give `as NAME` too".into());
         }
-        return crate::cli::core::connect_core(paths)
+        return crate::cli::core::connect_mcp(paths)
             .map(|c| Box::new(c) as Box<dyn CoreLink>)
             .map_err(|e| e.message);
     };
     let key_file = paths.config.join("familiars").join(format!("{name}.key"));
     let key = crate::keys::load(&key_file)?;
     // Pins come from this device's own core, over the owner's socket.
-    let mut owner = crate::cli::core::connect_core(paths).map_err(|e| e.message)?;
+    let mut owner = crate::cli::core::connect_mcp(paths).map_err(|e| e.message)?;
     match peer {
         None => {
             let me = owner.call("identity", json!({})).map_err(|e| e.message)?;
@@ -176,6 +176,7 @@ pub fn factory_with_socket(
     if let Some(sock_path) = resolved_sock {
         let mut client = Client::connect_socket(&sock_path).map_err(|e| e.message)?;
         let who = client.call("agent_whoami", json!({})).map_err(|e| e.message)?;
+        crate::rpc::report_core_version(&who);
         let fam = who["familiar"]
             .as_str()
             .ok_or_else(|| "agent.sock did not return a familiar identity".to_string())?
@@ -201,7 +202,12 @@ pub fn factory_with_socket(
 /// fails at startup rather than on the first tool call.
 pub fn factory(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result<LinkFactory, String> {
     if name.is_some() {
-        link_for(paths, name, peer)?;
+        let mut link = link_for(paths, name, peer)?;
+        if peer.is_some() {
+            if let Ok(status) = link.call("ping", json!({})) {
+                crate::rpc::report_core_version(&status);
+            }
+        }
     }
     let (paths, name, peer) = (paths.clone(), name.map(String::from), peer.map(String::from));
     Ok(Arc::new(move || {

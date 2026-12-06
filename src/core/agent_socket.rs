@@ -252,7 +252,10 @@ impl Core {
         }
         let method = req["method"].as_str().unwrap_or("");
         if method == "agent_whoami" {
-            return Ok(json!({"familiar": familiar, "user": os_user}));
+            let mut who = crate::rpc::core_version_info();
+            who["familiar"] = json!(familiar);
+            who["user"] = json!(os_user);
+            return Ok(who);
         }
         if !signed::SIGNED_METHODS.contains(&method) {
             self.record_audit_as(
@@ -403,7 +406,10 @@ mod tests {
             .core
             .handle_agent_request_as_uid(&resolved, 1001, &json!({"method": "agent_whoami"}))
             .unwrap();
-        assert_eq!(who, json!({"familiar": "builder", "user": "summonr-agent"}));
+        assert_eq!(who["familiar"], "builder");
+        assert_eq!(who["user"], "summonr-agent");
+        assert_eq!(who["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(who["binary_path"], json!(crate::rpc::binary_path()));
 
         let visible = h
             .core
