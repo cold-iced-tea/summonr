@@ -175,4 +175,4 @@ No grants are needed for these pure + model rituals, but **you** should read the
 
 Verify that the 2-note run returns `urgent_count: 1` (`2 requests`) and the 3-note run exits `10` (`ELEGY SPENT (exhausted)`) inside `classify-note` when the parent's `requests: 2` ceiling is hit.
 
-Next, pull everything together into your named resident familiar in [Chapter 10: Your vizier](10-your-vizier.md).
+Next, pull everything together into your named familiar over MCP in [Chapter 10: Your first familiar](10-your-first-familiar.md).

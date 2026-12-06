@@ -126,6 +126,7 @@ pub(super) fn write_pact_epitaph(tx: &rusqlite::Transaction, core: &crate::keys:
 
 /// Seal a post-run petition decision onto the epitaph chain inside the same
 /// transaction that records the decision.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_petition_epitaph(
     tx: &rusqlite::Transaction,
     core: &crate::keys::Keypair,
@@ -133,6 +134,7 @@ pub(super) fn write_petition_epitaph(
     summon: &str,
     status: &str,
     decided: i64,
+    decided_by: &str,
     result: &Value,
 ) -> rusqlite::Result<()> {
     let run = format!("petition:{petition_id}");
@@ -141,6 +143,7 @@ pub(super) fn write_petition_epitaph(
         "summon": summon,
         "status": status,
         "decided": decided,
+        "decided_by": decided_by,
         "result": result,
     })
     .to_string();
@@ -153,6 +156,7 @@ pub(super) fn write_petition_epitaph(
         "summon": summon,
         "status": status,
         "decided": decided,
+        "decided_by": decided_by,
         "fingerprint": fp,
     });
     let (seq, prev): (i64, String) = tx
@@ -190,28 +194,54 @@ fn recheck_pact(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Re
 /// Whether a petition epitaph still matches the stored decision.
 fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck, RpcErr> {
     let petition_id = body["petition"].as_str().unwrap_or("");
-    let row: Option<(String, String, Option<i64>, Option<String>)> = db
+    struct PetitionRow {
+        summon: String,
+        status: String,
+        decided: Option<i64>,
+        result_raw: Option<String>,
+        decided_by: Option<String>,
+    }
+    let row: Option<PetitionRow> = db
         .query_row(
-            "SELECT summon, status, decided, result FROM petitions WHERE id=?1",
+            "SELECT summon, status, decided, result, decided_by FROM petitions WHERE id=?1",
             params![petition_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(PetitionRow {
+                    summon: r.get(0)?,
+                    status: r.get(1)?,
+                    decided: r.get(2)?,
+                    result_raw: r.get(3)?,
+                    decided_by: r.get(4)?,
+                })
+            },
         )
         .optional()
         .map_err(sql)?;
-    let Some((summon, status, decided, result_raw)) = row else {
+    let Some(PetitionRow { summon, status, decided, result_raw, decided_by }) = row else {
         return Ok(Recheck::Changed(format!("petition {petition_id} was removed")));
     };
     let result_val: Value = result_raw
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Value::Null);
-    let payload = json!({
-        "id": petition_id,
-        "summon": summon,
-        "status": status,
-        "decided": decided,
-        "result": result_val,
-    })
+    let payload = if body.get("decided_by").is_some() {
+        json!({
+            "id": petition_id,
+            "summon": summon,
+            "status": status,
+            "decided": decided,
+            "decided_by": decided_by,
+            "result": result_val,
+        })
+    } else {
+        json!({
+            "id": petition_id,
+            "summon": summon,
+            "status": status,
+            "decided": decided,
+            "result": result_val,
+        })
+    }
     .to_string();
     let salt: Option<String> = db
         .query_row(

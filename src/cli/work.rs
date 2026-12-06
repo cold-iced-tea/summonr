@@ -523,12 +523,12 @@ pub(crate) fn demo_command(op: &Op, configured_paths: &Paths) -> i32 {
             state: home.join("state"),
             config: home.join("config"),
         };
-        std::fs::create_dir_all(&paths.config)
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        std::fs::create_dir_all(&paths.state)
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        std::fs::create_dir_all(&paths.runtime)
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        crate::util::ensure_private_dir(&paths.config)
+            .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+        crate::util::ensure_private_dir(&paths.state)
+            .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+        crate::util::ensure_private_dir(&paths.runtime)
+            .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
 
         let git = |dir: &std::path::Path, args: &[&str]| -> Result<String, RpcErr> {
             let out = crate::git_reagent::command("git", true, None)

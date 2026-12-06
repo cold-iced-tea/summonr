@@ -1,6 +1,12 @@
 # `gh` reagent
 
-Scoped GitHub pull-request operations backed by the `gh` CLI (configured via `gh:` in `config.yaml`) and its existing login, over configured repositories.
+Scoped GitHub pull-request operations backed by the `gh` CLI (configured via `gh:` in `config.yaml`), over configured repositories.
+
+Child processes clear the host environment and inherit only a minimal non-secret baseline (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `USER`, `XDG_*`). If `gh` authenticates with an environment token rather than its `hosts.yml` login, allowlist it explicitly in `config.yaml`:
+
+```yaml
+gh_env: [GH_TOKEN]
+```
 
 ## Operations
 

@@ -98,51 +98,67 @@ const SENSITIVE_ENV: &[&str] = &[
     "GIT_CONFIG_GLOBAL",
 ];
 
-pub(crate) fn strip_sensitive_env(c: &mut Command, cfg: Option<&Config>) {
-    for var in SENSITIVE_ENV {
-        c.env_remove(var);
-    }
-    for (k, _) in std::env::vars_os() {
-        if let Some(name) = k.to_str() {
-            if is_sensitive_env(name, cfg) {
-                c.env_remove(name);
+/// Minimal non-secret environment variables inherited by child processes.
+pub(crate) const BASE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+/// Clear the child's environment and populate only the minimal non-secret
+/// baseline allowlist.
+pub(crate) fn apply_base_env(c: &mut Command, cfg: Option<&Config>) {
+    c.env_clear();
+    for var in BASE_ENV_ALLOWLIST {
+        if !is_sensitive_env(var, cfg) {
+            if let Some(val) = std::env::var_os(var) {
+                c.env(var, val);
             }
-        }
-    }
-    if let Some(cfg) = cfg {
-        // Configured secrets may be named but unset here; remove anyway.
-        for entry in cfg.http_auth.values() {
-            c.env_remove(&entry.token_env);
-        }
-        for provider in cfg.providers.values() {
-            if let Some(env_name) = &provider.api_key_env {
-                c.env_remove(env_name);
-            }
-        }
-        if let Some(env_name) = cfg.mcp_auth.as_ref().and_then(|a| a.hs256_secret_env.as_deref()) {
-            c.env_remove(env_name);
         }
     }
 }
 
-/// A command that cannot prompt, read input, or be redirected to another
-/// repository by inherited environment. `git` commands also get a fixed locale
-/// for parsing; other programs (the user's tests) keep theirs.
+/// Build an explicit child environment starting from `BASE_ENV_ALLOWLIST` plus
+/// owner-allowlisted variable names, refusing Summonr's own sensitive variables.
+pub(crate) fn allowlisted_env(extra: &[String], cfg: &Config) -> Result<Vec<(String, String)>, Fail> {
+    let mut out = Vec::new();
+    for var in BASE_ENV_ALLOWLIST {
+        if !is_sensitive_env(var, Some(cfg)) {
+            if let Ok(val) = std::env::var(var) {
+                out.push(((*var).to_string(), val));
+            }
+        }
+    }
+    for name in extra {
+        if is_sensitive_env(name, Some(cfg)) {
+            return Err(Fail::Invalid(format!(
+                "environment variable `{name}` may not be passed to child processes"
+            )));
+        }
+        if let Ok(val) = std::env::var(name) {
+            out.push((name.clone(), val));
+        }
+    }
+    Ok(out)
+}
+
+/// A command that cannot prompt, read input, inherit ambient secrets, or be
+/// redirected to another repository by inherited environment. `git` commands
+/// also get a fixed locale for parsing.
 pub(crate) fn command(prog: &str, git: bool, cfg: Option<&Config>) -> Command {
     let mut c = Command::new(prog);
-    strip_repo_env(&mut c);
-    strip_sensitive_env(&mut c, cfg);
+    apply_base_env(&mut c, cfg);
     no_prompts(&mut c);
     if git {
         c.env("LC_ALL", "C");
     }
     c
-}
-
-fn strip_repo_env(c: &mut Command) {
-    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"] {
-        c.env_remove(var);
-    }
 }
 
 /// Programs run without a terminal: never wait on a credential prompt.
@@ -168,6 +184,7 @@ pub(crate) fn run_bounded_as(prog: &str, args: &[&str], cwd: &Path, deadline: Op
 
 /// The same, keeping only the last `keep` bytes of stdout and of stderr, so a
 /// program that writes without end cannot fill memory.
+#[cfg(test)]
 pub(crate) fn run_bounded_kept(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, keep: usize, cfg: Option<&Config>) -> Result<(i32, String, String), Fail> {
     run_bounded_inner(prog, args, cwd, deadline, false, Some(keep), cfg, &Launch::default(), None)
 }
@@ -238,6 +255,17 @@ fn run_bounded_inner(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Ins
         cmd.env_clear();
         cmd.envs(vars.iter().map(|(k, v)| (k, v)));
         no_prompts(&mut cmd);
+        if git {
+            cmd.env("LC_ALL", "C");
+        }
+    } else if git {
+        if let Some(c) = cfg.filter(|c| !c.git_env.is_empty()) {
+            let vars = allowlisted_env(&c.git_env, c)?;
+            cmd.env_clear();
+            cmd.envs(vars.iter().map(|(k, v)| (k, v)));
+            no_prompts(&mut cmd);
+            cmd.env("LC_ALL", "C");
+        }
     }
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
@@ -1490,11 +1518,50 @@ mod tests {
             "MY_CUSTOM_HTTP_TOKEN",
             "MY_CUSTOM_LLM_KEY",
         ] {
-            assert_eq!(envs.get(var), Some(&None), "{var} is removed");
+            assert_eq!(envs.get(var), None, "{var} is not passed after env_clear");
         }
         assert_eq!(envs.get("SSH_ASKPASS_REQUIRE"), Some(&Some("never".into())));
         let plain = command("cargo", false, None);
         assert!(!plain.get_envs().any(|(k, _)| k == "LC_ALL"), "the test command keeps the user's locale");
+    }
+
+    #[test]
+    fn git_child_receives_ssh_auth_sock_only_when_allowlisted() {
+        let dir = std::env::temp_dir();
+        // SAFETY: test-local sentinel values.
+        unsafe {
+            std::env::set_var("SSH_AUTH_SOCK", "/tmp/test-git-ssh.sock");
+            std::env::set_var("OPENAI_API_KEY", "sk-test-never-leak");
+        }
+        let mut cfg = Config::default();
+        let (code, out, _) = run_bounded_as(
+            "sh",
+            &["-c", "printf '%s' \"$SSH_AUTH_SOCK\""],
+            &dir,
+            None,
+            true,
+            Some(&cfg),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out, "", "SSH_AUTH_SOCK must not reach git child by default");
+
+        cfg.git_env = vec!["SSH_AUTH_SOCK".into()];
+        let (code2, out2, _) = run_bounded_as(
+            "sh",
+            &["-c", "printf '%s' \"$SSH_AUTH_SOCK\""],
+            &dir,
+            None,
+            true,
+            Some(&cfg),
+        )
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(out2, "/tmp/test-git-ssh.sock");
+
+        cfg.git_env = vec!["OPENAI_API_KEY".into()];
+        let err = run_bounded_as("sh", &["-c", "true"], &dir, None, true, Some(&cfg)).unwrap_err();
+        assert!(matches!(err, Fail::Invalid(_)), "sensitive var must be refused: {err:?}");
     }
 
     #[test]

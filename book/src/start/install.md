@@ -1,6 +1,11 @@
 # Install and `summonr demo`
 
-Summonr is a single Rust binary with SQLite bundled, supported on **Linux and other Unix systems** (Windows is not supported because the local core uses Unix domain sockets). You need **Rust 1.88 or newer** (edition 2021), a **C compiler and linker** (for bundled SQLite), **Git**, and a real model backend for rituals that call a model—local Ollama (`ollama serve` + `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic. (`cargo test` runs offline once the Cargo cache is populated.)
+Summonr is a single Rust binary with SQLite bundled. **Linux** is supported; **macOS** is untested; **Windows** is unsupported (the local core uses Unix domain sockets and `SO_PEERCRED`).
+
+You need:
+- **Rust 1.88 or newer** (edition 2021) — install via [rustup](https://rustup.rs/) (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`) or update an existing install with `rustup update stable`
+- a **C compiler and linker** (for bundled SQLite) and **Git**
+- a real model backend for rituals that call a model—local Ollama (`ollama serve` + `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic. (`cargo test` runs offline once the Cargo cache is populated.)
 
 ## Build and install
 

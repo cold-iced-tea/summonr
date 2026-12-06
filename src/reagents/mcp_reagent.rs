@@ -110,7 +110,7 @@ pub fn call_tool(
         .ok_or_else(|| "mcp reagent `command` must not be empty".to_string())?;
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(prog);
-    crate::git_reagent::strip_sensitive_env(&mut cmd, root_cfg);
+    crate::git_reagent::apply_base_env(&mut cmd, root_cfg);
     cmd.args(rest)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

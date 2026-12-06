@@ -73,7 +73,7 @@ pub fn fixture_at(sub: &str) -> Fixture {
     let mut cfg = Config::default();
     cfg.repos.insert(
         "demo".into(),
-        RepoConfig { path: main.to_string_lossy().into_owned(), trunk: "master".into(), remote: "origin".into(), test: Some("true".into()), disposable: vec![] },
+        RepoConfig { path: main.to_string_lossy().into_owned(), trunk: "master".into(), remote: "origin".into(), test: Some("true".into()), test_env: vec![], disposable: vec![] },
     );
     Fixture { root, cfg, _temp: temp }
 }

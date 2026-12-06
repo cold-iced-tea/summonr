@@ -1,6 +1,6 @@
-# 10. Your vizier
+# 10. Your first familiar
 
-Every chapter so far built one piece of the boundary. **Today you build the first version of your vizier: a named familiar with two rituals. The always-on coordinator it grows into is where Summonr is heading.** Pick a name that fits how you work (the example below uses `nightjar`; use whatever name you want). Naming matters because every receipt, held action, and charter in Summonr is attributed to that identity.
+Every chapter so far built one piece of the boundary. Today you put them together into **your first familiar**: a named agent identity with its own Ed25519 key and an allowlist of two rituals, connected over MCP. Pick a name that fits how you work (the example below uses `nightjar`; use whatever name you want). Naming matters because every receipt, held action, and charter in Summonr is attributed to that identity.
 
 What you build today:
 
@@ -50,9 +50,9 @@ return:
 
 ## You do this yourself
 
-**Naming your vizier, granting its rituals, and approving its held writes are owner-only decisions** (even if your agent has a same-user shell—see [Isolating your agent](../start/agent-isolation.md)):
+**Naming your familiar, granting its rituals, and approving its held writes are owner-only decisions** (even if your agent has a same-user shell—see [Isolating your agent](../start/agent-isolation.md)):
 
-1. **Create and name your vizier, and allow its two rituals** (swap `nightjar` for your chosen name):
+1. **Create and name your familiar, and allow its two rituals** (swap `nightjar` for your chosen name):
    ```console
    $ summonr familiar new nightjar
    * FAMILIAR · nightjar
@@ -96,10 +96,10 @@ Verify that your named familiar (`nightjar`) can call only `morning-brief` and `
 
 ## Next (not built yet)
 
-> **Not built yet:** The pieces below are planned next and are **not implemented** in today's binary (see [What is not built yet](../not-built-yet.md)):
-> - **Always-on familiar host & scheduled triggers:** a persistent resident familiar that wakes on a schedule or event without a human opening an MCP session.
+> **Not built yet:** An always-on assistant is planned, and its design is not settled yet. The pieces below are **not implemented** in today's binary (see [What is not built yet](../not-built-yet.md)):
+> - **Always-on assistant & scheduled triggers:** an assistant that runs continuously or wakes on a schedule or event without a human opening an MCP session.
 > - **Persistent familiar memory:** structured, auditable memory carried across runs rather than passed in on each invocation.
 > - **Mana pool and cantrips:** a recurring cross-run budget (**mana pool**) and approved bounded fixes (**cantrips**) a familiar can apply on its own within a tight ceiling.
-> - **Communion and the inbox:** a dedicated owner inbox for reviewing summaries, petitions, and proposals from your familiars in one place.
+> - **Owner inbox:** a dedicated place for reviewing summaries, petitions, and proposals from your familiars together.
 
 Continue to [After the tutorial: trust escalation](../after-the-tutorial.md) to see how to widen authority safely with evidence.

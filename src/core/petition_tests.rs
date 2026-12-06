@@ -485,3 +485,62 @@ fn a_permitted_grant_writes_nothing_and_one_permitted_write_leaves_the_other_pen
     let still = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(still.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), [b.as_str()]);
 }
+
+#[test]
+fn petition_decision_records_approver_in_row_epitaph_and_audit_log() {
+    let h = Home::new("");
+    let out = h.root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let root = out.to_str().unwrap();
+    h.inscribe_def(
+        json!({"ritual": "w", "inputs": {"path": {"type": "string"}},
+               "reagents": {"file": {"select": ["write_text"]}},
+               "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+               "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                          "arguments": {"root": root, "path": "${inputs.path}", "text": "ok"}}],
+               "return": {"v": "${steps.w.output}"}}),
+        false,
+    );
+    h.call("grant", json!({"ritual": "w", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}})).unwrap();
+    h.run(json!({"target": "w", "args": {"path": "one.txt"}}));
+    h.run(json!({"target": "w", "args": {"path": "two.txt"}}));
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let p1 = pending[0]["id"].as_str().unwrap().to_string();
+    let p2 = pending[1]["id"].as_str().unwrap().to_string();
+
+    // 1. Unsigned decision -> recorded as "owner"
+    let d1 = permit(&h, &p1);
+    assert_eq!(d1["decided"][0]["decided_by"], "owner", "{d1}");
+
+    // 2. Signed operator decision -> recorded as caller identity
+    {
+        let _guard = crate::core::audit::ActorGuard::enter("operator:alice(approver)".into());
+        let d2 = h.call("petition_decide", json!({"permit": false, "ids": [p2]})).unwrap();
+        assert_eq!(d2["decided"][0]["decided_by"], "operator:alice(approver)", "{d2}");
+    }
+
+    let db = h.core.db.lock().unwrap();
+    for (pid, expected) in [(&p1, "owner"), (&p2, "operator:alice(approver)")] {
+        let row_by: Option<String> = db
+            .query_row("SELECT decided_by FROM petitions WHERE id=?1", [pid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_by.as_deref(), Some(expected), "petitions.decided_by for {pid}");
+
+        let body_str: String = db
+            .query_row("SELECT body FROM epitaphs WHERE run=?1", [format!("petition:{pid}")], |r| r.get(0))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["decided_by"].as_str(), Some(expected), "epitaph body for {pid}: {body}");
+
+        let (audit_actor, detail_str): (String, String) = db
+            .query_row(
+                "SELECT actor, detail FROM audit_log WHERE action='petition.decide' AND target=?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail_str).unwrap();
+        assert_eq!(audit_actor, expected, "audit_log.actor for {pid}");
+        assert_eq!(detail["decided_by"].as_str(), Some(expected), "audit_log.detail for {pid}");
+    }
+}

@@ -416,6 +416,7 @@ pub struct Resolved {
     pub settings: BTreeMap<String, Value>,
     pub grants: Vec<Grant>,
     pub missing: Vec<Grant>,
+    pub paused_grants: Vec<Grant>,
     pub effects: Vec<Effect>,
     pub warnings: Vec<String>,
     pub refuse: Option<String>,
@@ -560,9 +561,11 @@ fn wilson(correct: usize, n: usize) -> (f64, f64) {
 
 impl Core {
     pub fn open(paths: Paths) -> Result<Arc<Core>, String> {
+        let mut tightened = Vec::new();
         for d in [&paths.runtime, &paths.state, &paths.config] {
-            std::fs::create_dir_all(d)
-                .map_err(|e| format!("cannot create {}: {e}", d.display()))?;
+            if crate::util::ensure_private_dir(d)? {
+                tightened.push(d.display().to_string());
+            }
         }
         // Ownership precedes database recovery. A second core must never mutate live work.
         let ownership = std::fs::OpenOptions::new()
@@ -588,11 +591,31 @@ impl Core {
             return Err("another core owns this state directory".into());
         }
         let cfg = Config::load(&paths)?;
-        let mut db = Connection::open(paths.db())
+        let db_path = paths.db();
+        if !db_path.exists() {
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&db_path);
+        }
+        let mut db = Connection::open(&db_path)
             .map_err(|e| format!("cannot open the state database: {e}"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| e.to_string())?;
         migrate_schema(&mut db)?;
+        for suffix in ["", "-wal", "-shm"] {
+            let f = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            if crate::util::tighten_private_file(&f)? {
+                tightened.push(f.display().to_string());
+            }
+        }
+        if !tightened.is_empty() {
+            eprintln!(
+                "summonr core: tightened permissions to owner-only on {}",
+                tightened.join(", ")
+            );
+        }
         migrate_principal_key_folders(&paths)?;
         jobs::recover(&db).map_err(|e| e.message)?;
         // Work that was running when a previous core died cannot be shown as
@@ -645,6 +668,36 @@ impl Core {
                 params![id, now_ms()],
             ).map_err(|e| e.to_string())?;
             epitaphs::write_epitaph(&tx, &core.key, &id).map_err(|e| e.to_string())?;
+            let (ritual_name, familiar): (String, Option<String>) = tx
+                .query_row(
+                    "SELECT ritual, familiar FROM summons WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (String::new(), None));
+            let (ep_seq, ep_hash): (i64, String) = tx
+                .query_row(
+                    "SELECT seq, hash FROM epitaphs WHERE run=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (0, String::new()));
+            let actor = familiar.unwrap_or_else(|| "local:core".to_string());
+            audit::append_audit_tx(
+                &tx,
+                &core.key,
+                &actor,
+                "summon.finished",
+                &id,
+                "interrupted",
+                &json!({
+                    "ritual": ritual_name,
+                    "epitaph_seq": ep_seq,
+                    "epitaph_hash": ep_hash,
+                    "error": "the core stopped while this summon was running; completion cannot be established",
+                }),
+            )
+            .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             drop(db);
             // An interrupted run started for a pact call is delivered as failed.
@@ -1323,6 +1376,15 @@ impl Core {
             }
         }
         let grants = ritual::narrow_grants(&grants, &rendered_requires);
+        let paused_grants = if !missing.is_empty() && version > 0 {
+            let db = self.db.lock().unwrap();
+            Self::pending_bindings(&db, &def.ritual, &hash)?
+                .into_iter()
+                .map(|(g, _)| g)
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Resolved {
             caller: spec.caller.clone(),
             def,
@@ -1333,6 +1395,7 @@ impl Core {
             settings,
             grants,
             missing,
+            paused_grants,
             effects,
             warnings,
             refuse,
@@ -1397,6 +1460,28 @@ impl Core {
             return Ok(());
         }
         let lines: Vec<String> = r.missing.iter().map(Grant::describe).collect();
+        let any_paused = r
+            .missing
+            .iter()
+            .any(|need| r.paused_grants.iter().any(|g| g.covers(need)));
+        if any_paused {
+            let mut commands = vec![format!("summonr allow {} --confirm", r.def.ritual)];
+            for g in &r.missing {
+                if !r.paused_grants.iter().any(|p| p.covers(g)) {
+                    commands.push(allow_command(&r.def.ritual, g));
+                }
+            }
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!(
+                    "ritual `{}` was updated and its grants are paused until confirmed:\n  {}",
+                    r.def.ritual,
+                    lines.join("\n  ")
+                ),
+            )
+            .with(json!({"missing": r.missing, "paused": true, "grant_commands": commands})));
+        }
         let commands: Vec<String> = r.missing.iter().map(|g| allow_command(&r.def.ritual, g)).collect();
         Err(RpcErr::new(
             "not_authorized",

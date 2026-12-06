@@ -338,7 +338,7 @@ pub fn save_new_with_passphrase(
     passphrase: Option<&str>,
 ) -> Result<(), String> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    crate::util::ensure_private_dir(dir)?;
     let pem = k
         .signing
         .to_pkcs8_pem(LineEnding::LF)

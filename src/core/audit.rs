@@ -305,6 +305,7 @@ impl Core {
         let mut prev = ZEROS.to_string();
         let mut checked = 0usize;
         let mut problem: Option<(i64, String)> = None;
+        let mut finished_anchors: HashMap<String, (i64, String)> = HashMap::new();
         for (expected_seq, row) in (1i64..).zip(rows) {
             let AuditRow {
                 seq,
@@ -361,8 +362,50 @@ impl Core {
                 problem = Some((seq, "Ed25519 signature verification failed".into()));
                 break;
             }
+            if action == "summon.finished" {
+                let ep_seq = detail["epitaph_seq"].as_i64().unwrap_or(0);
+                let ep_hash = detail["epitaph_hash"].as_str().unwrap_or("").to_string();
+                finished_anchors.insert(target, (ep_seq, ep_hash));
+            }
             prev = hash;
             checked += 1;
+        }
+        if problem.is_none() {
+            let mut ep_st = db
+                .prepare(
+                    "SELECT seq, run, hash FROM epitaphs
+                     WHERE run NOT LIKE 'petition:%' AND run NOT LIKE 'pact:%'
+                     ORDER BY seq",
+                )
+                .map_err(storage_error)?;
+            let run_epitaphs: Vec<(i64, String, String)> = ep_st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(storage_error)?
+                .collect::<Result<_, _>>()
+                .map_err(storage_error)?;
+            for (ep_seq, run, ep_hash) in run_epitaphs {
+                match finished_anchors.get(&run) {
+                    None => {
+                        problem = Some((
+                            checked as i64 + 1,
+                            format!(
+                                "audit_log is missing summon.finished cross-anchor for run `{run}` (epitaph seq {ep_seq})"
+                            ),
+                        ));
+                        break;
+                    }
+                    Some((a_seq, a_hash)) if *a_seq != ep_seq || *a_hash != ep_hash => {
+                        problem = Some((
+                            checked as i64,
+                            format!(
+                                "audit_log summon.finished cross-anchor for run `{run}` does not match epitaph seq {ep_seq}"
+                            ),
+                        ));
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
         }
         Ok(json!({
             "ok": problem.is_none(),
@@ -1244,6 +1287,39 @@ mod tests {
             .unwrap();
         assert!(ok["bundle"]["audit_log"].is_array());
 
+        drop(core);
+    }
+
+    #[test]
+    fn audit_verify_catches_tail_truncation_of_summon_finished() {
+        let (_temp, p) = test_paths("audit-tail-trunc");
+        let core = Core::open(p.clone()).unwrap();
+        let yaml = "language_version: 1\nritual: echo\nsteps:\n  - id: a\n    operation: data.trim\n    arguments: {text: ' hi '}\nreturn: {v: '${steps.a.output}'}\n";
+        let f = p.state.parent().unwrap().join("echo.yaml");
+        std::fs::write(&f, yaml).unwrap();
+        core.dispatch("inscribe", json!({"path": f.to_str().unwrap()})).unwrap();
+        let started = core.dispatch("invoke", json!({"target": "echo"})).unwrap();
+        let sid = started["summon"].as_str().unwrap().to_string();
+        core.dispatch("wait", json!({"summon": sid})).unwrap();
+
+        let ok = core.audit_verify().unwrap();
+        assert_eq!(ok["ok"], true, "{ok}");
+
+        // Delete the tail `summon.finished` row from `audit_log` while leaving the epitaph intact.
+        {
+            let db = core.db.lock().unwrap();
+            db.execute_batch(
+                "DROP TRIGGER IF EXISTS audit_log_no_delete;
+                 DELETE FROM audit_log WHERE action='summon.finished';",
+            )
+            .unwrap();
+        }
+        let after = core.audit_verify().unwrap();
+        assert_eq!(after["ok"], false, "expected tail truncation detection: {after}");
+        assert!(
+            after["problem"]["reason"].as_str().unwrap_or("").contains("summon.finished"),
+            "{after}"
+        );
         drop(core);
     }
 }

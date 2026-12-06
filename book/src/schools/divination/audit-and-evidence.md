@@ -7,7 +7,7 @@ Summonr maintains two cryptographically linked, append-only chains in SQLite (`s
 
 ## Fail-closed startup verification
 
-Every time the core opens its database, it verifies **both** `audit_log` and `epitaphs` before serving requests. If an offline attacker bypasses SQLite triggers and alters or deletes any row, the core enters a fail-closed `storage_error` state, refusing operational RPCs while keeping `audit verify` readable to pinpoint the tampered sequence number.
+Every time the core opens its database, it verifies **both** `audit_log` and `epitaphs` before serving requests. `audit verify` also checks that every run epitaph has a matching `summon.finished` cross-anchor in `audit_log`, so truncating the tail of `audit_log` across any finished run fails verification. Trailing admin-only rows appended after the last `summon.finished` (or simultaneous truncation of both `audit_log` and `epitaphs`) have no in-DB cross-anchor and still require an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). If an offline attacker bypasses SQLite triggers and alters or deletes any row, the core enters a fail-closed `storage_error` state, refusing operational RPCs while keeping `audit verify` readable to pinpoint the tampered sequence number.
 
 ## Verify, export, and prune
 
