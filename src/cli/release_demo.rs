@@ -128,6 +128,13 @@ fn seed_playground(dir: &Path) -> Result<(), RpcErr> {
 }
 
 pub(super) fn command(op: &Op, configured_paths: &Paths) -> i32 {
+    if op.model.is_none() && op.demo_repo.is_none() && op.demo_since.is_none() {
+        if let Ok(config) = util::Config::load(configured_paths) {
+            if super::work::demo_model(None, &config).is_err() {
+                return super::tatqa_demo::command(op, configured_paths, false);
+            }
+        }
+    }
     let result = run(op, configured_paths);
     finish(result, op.json, |data| {
         let status = if data["after_permit"]["status"] == "applied" {

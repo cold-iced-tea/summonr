@@ -51,6 +51,18 @@ Read the full worked example—including `summonr rehearse`, the stale-rollback 
 
 **More you can build:** [an API for your customers' agents (familiars and holds)](book/src/schools/conjuration/index.md) · [overnight jobs over sensitive data on a local model](book/src/schools/evocation/jobs.md) · [agents that work across company lines (pacts)](book/src/schools/conjuration/pacts.md) · [processes that crystallize from model calls into code *(next)*](book/src/schools/transmutation/index.md).
 
+## Proof: let code do the arithmetic (TAT-QA, 300 test questions)
+
+On 300 pre-registered arithmetic questions from [TAT-QA](https://github.com/NExTplusplus/TAT-QA) (Zhu et al., ACL 2021, official exact-match metric) using the same local **Gemma 4 26B** model at temperature `0`:
+
+| Method | Test 300 EM | Tokens / question | Time / question |
+| --- | --- | --- | --- |
+| Direct answer | 53.0% | 657 | 0.5 s |
+| Chain of thought | 57.3% | 2,912 | 16.3 s |
+| **Summonr** (model writes expression; code checks & computes) | **78.0%** | **874** | **0.7 s** |
+
+*Caveats: one local model, arithmetic questions only; Summonr's ritual was tuned once on a 150-question dev split while direct and CoT were not.* Run `summonr demo` with no model installed to replay the recorded 5-question sample offline, or `summonr demo --benchmark` to run it live ([full method & transcript](book/src/examples/tatqa.md)).
+
 ## Quick start
 
 Requires **Rust 1.88+**, a **C compiler and linker** (for bundled SQLite), and **Git** on Linux/Unix (a cold build fetches dependencies), plus a real model backend: local Ollama (`ollama serve` if not running, then `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic ([model setup & `config.yaml`](book/src/start/install.md#connect-a-model)).
@@ -69,7 +81,7 @@ Run `summonr demo` inside any Git repo (or a disposable playground outside one):
 summonr demo --model ollama/qwen3:4b
 ```
 
-It reads recent Git history (`git.log`), counts commits in `data` code, asks one model step to draft release notes, holds `RELEASE-NOTES.draft.md` as a **petition** (**Enter** declines; `--yes` approves), verifies the signed receipt (**epitaph**), and removes its temporary `SUMMONR_HOME`. Run `summonr demo --boundaries` to see prompt-injection, budget-stop, and bound-commit scenarios.
+It reads recent Git history (`git.log`), counts commits in `data` code, asks one model step to draft release notes, holds `RELEASE-NOTES.draft.md` as a **petition** (**Enter** declines; `--yes` approves), verifies the signed receipt (**epitaph**), and removes its temporary `SUMMONR_HOME`. With no model found, `summonr demo` replays a real recorded TAT-QA run offline (exit `0`). Use `summonr demo --benchmark` to run those 5 TAT-QA questions live, or `summonr demo --boundaries` for the prompt-injection and budget demo.
 
 *(Output from Gemma 4 26B on a local OpenAI-compatible server in a clone of the Summonr repo.)*
 

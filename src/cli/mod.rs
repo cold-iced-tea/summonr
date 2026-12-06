@@ -1,6 +1,7 @@
 pub(crate) mod core;
 pub(crate) mod agent_warning;
 mod release_demo;
+mod tatqa_demo;
 pub(crate) mod eval;
 pub(crate) mod help;
 pub(crate) mod invoke;

@@ -63,6 +63,7 @@ pub struct Op {
     pub demo_repo: Option<String>,
     pub demo_since: Option<String>,
     pub boundaries: bool,
+    pub benchmark: bool,
     pub dataset_ritual: Option<String>,
     pub dataset_since: Option<String>,
     pub dataset_until: Option<String>,
@@ -698,6 +699,7 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ("yes", "--yes", "Approve the held demo write without prompting"),
     ("repo PATH", "--repo PATH", "Read history from this Git checkout"),
     ("boundaries", "--boundaries", "Run the prompt injection and budget demo"),
+    ("benchmark", "--benchmark", "Run the 5-question TAT-QA arithmetic benchmark live with your model"),
     ("unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
     (
         "against SET",
@@ -868,7 +870,7 @@ impl<'a> Cur<'a> {
             "grant" => matches!(tok, "confirm" | "hash"),
             "invoke" | "rehearse" => tok == "strict",
             "petition" => self.subcommand() == Some("permit") && tok == "unbound",
-            "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries"),
+            "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries" | "benchmark"),
             "exhume" => matches!(tok, "ritual" | "since" | "until" | "outcome" | "fingerprints-only"),
             "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
             _ => false,
@@ -1343,8 +1345,9 @@ fn check_response_timing(cur: &Cur, op: &Op, returning_seen: bool) -> Result<(),
 
 fn conflicting_demo_clause(cur: &Cur, op: &Op, clause: &str) -> bool {
     cur.verb == "demo" && match clause {
-        "boundaries" => op.demo_repo.is_some() || op.demo_since.is_some(),
-        "repo" | "since" => op.boundaries,
+        "boundaries" => op.benchmark || op.demo_repo.is_some() || op.demo_since.is_some(),
+        "benchmark" => op.boundaries || op.demo_repo.is_some() || op.demo_since.is_some(),
+        "repo" | "since" => op.boundaries || op.benchmark,
         _ => false,
     }
 }
@@ -1372,7 +1375,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "fingerprints-only"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1700,6 +1703,12 @@ fn parse_clauses(
                 }
                 op.boundaries = true;
             }
+            "benchmark" => {
+                if op.benchmark {
+                    return Err(cur.err(pos, "benchmark is given more than once", ""));
+                }
+                op.benchmark = true;
+            }
             "yes" => {
                 if op.yes {
                     return Err(cur.err(pos, "yes is given more than once", ""));
@@ -1942,6 +1951,9 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     if op.boundaries {
         out.push(if kw { "boundaries".into() } else { "--boundaries".into() });
     }
+    if op.benchmark {
+        out.push(if kw { "benchmark".into() } else { "--benchmark".into() });
+    }
     if op.yes {
         out.push(if kw { "yes".into() } else { "--yes".into() });
     }
@@ -2036,6 +2048,7 @@ mod tests {
         ("demo yes", "demo --yes"),
         ("demo repo ./checkout since 2026-12-01", "demo --repo ./checkout --since 2026-12-01"),
         ("demo boundaries", "demo --boundaries"),
+        ("demo benchmark", "demo --benchmark"),
         (
             "exhume ./runs.jsonl ritual classify since 2026-01-01 until 2026-02-01 outcome returned fingerprints-only replacement returning json",
             "dataset export ./runs.jsonl --ritual classify --since 2026-01-01 --until 2026-02-01 --outcome returned --fingerprints-only --replace --json",
@@ -2201,7 +2214,7 @@ mod tests {
 
     #[test]
     fn scoped_clause_words_are_valid_names() {
-        for name in ["confirm", "hash", "strict", "unbound", "yes", "repo", "since", "boundaries"] {
+        for name in ["confirm", "hash", "strict", "unbound", "yes", "repo", "since", "boundaries", "benchmark"] {
             let commands = [
                 (format!("allow {name} --from file --select read_text --on root=/tmp"), vec![name]),
                 (format!("run {name}"), vec![name]),

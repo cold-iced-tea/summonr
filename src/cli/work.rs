@@ -484,6 +484,9 @@ pub(super) fn demo_model(chosen: Option<&str>, cfg: &util::Config) -> Result<Str
 }
 
 pub(crate) fn demo_command(op: &Op, configured_paths: &Paths) -> i32 {
+    if op.benchmark {
+        return super::tatqa_demo::command(op, configured_paths, true);
+    }
     if !op.boundaries {
         return super::release_demo::command(op, configured_paths);
     }

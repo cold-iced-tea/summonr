@@ -1,0 +1,78 @@
+language_version: 1
+ritual: tatqa-summonr
+description: >-
+  Answer an arithmetic question about a financial report: the model writes the calculation as an expression
+  over numbers copied from the report; code checks that every number is in the report and computes the result.
+inputs:
+  question: string
+  context: string
+model: ollama/qwen3:4b
+settings: {temperature: 0}
+reagents:
+  cmd: {select: [read]}
+  data: {select: [parse_json, count, assert]}
+requires:
+  - {reagent: cmd, action: read, on: {command: tatqa-calc}}
+mana: {requests: 1, tokens: 12000, tool_calls: 6, time: 3m}
+steps:
+  - id: plan
+    model:
+      instructions: |
+        You answer questions about a company's financial report, given as a table and paragraphs.
+        Do not calculate. Write the calculation as an arithmetic expression using only numbers copied exactly
+        from the report, + - * / and parentheses. Leave out currency signs, percent signs and thousands
+        separators; write a negative value shown in parentheses with a minus sign.
+        Read the question's wording literally:
+        - "change", "difference", "increase" or "decrease" without the word percentage: later minus earlier,
+          in the report's own unit. "Change from 2018 to 2019" is 2019 value - 2018 value.
+        - "percentage change" or "% change": (later - earlier) / earlier * 100.
+        - "average": the sum divided by how many values.
+        - "ratio" or "proportion": the first named value divided by the second.
+        Keep the report's signs: a value shown as a loss or in parentheses is negative.
+        Also give the scale of the result: percent if the answer is a percentage; otherwise the unit the report
+        states for those numbers (thousand, million or billion, from the table header or the text), or none if
+        it states no unit.
+        Answer with JSON only.
+      prompt: |
+        ${inputs.context}
+
+        QUESTION: ${inputs.question}
+      schema:
+        type: object
+        required: [expression, scale]
+        additionalProperties: false
+        properties:
+          expression: {type: string, maxLength: 300}
+          scale: {type: string, enum: [none, thousand, million, billion, percent]}
+  - id: calc
+    operation: cmd.read
+    arguments:
+      command: tatqa-calc
+      params: {expression: "${steps.plan.output.expression}", context: "${inputs.context}"}
+  - id: result
+    operation: data.parse_json
+    arguments:
+      text: "${steps.calc.output.stdout}"
+      schema:
+        type: object
+        required: [value, rounded, numbers, ungrounded]
+        properties:
+          value: {type: number}
+          rounded: {type: number}
+          numbers: {type: array, items: {type: string}}
+          ungrounded: {type: array, items: {type: string}}
+  - id: ungrounded
+    operation: data.count
+    arguments: {value: "${steps.result.output.ungrounded}"}
+  - if: steps.ungrounded.output > 0
+    then:
+      - id: refuse
+        operation: data.assert
+        arguments:
+          condition: false
+          message: "the expression uses a number that is not in the report"
+return:
+  answer: "${steps.result.output.rounded}"
+  scale: "${steps.plan.output.scale}"
+  expression: "${steps.plan.output.expression}"
+  numbers: "${steps.result.output.numbers}"
