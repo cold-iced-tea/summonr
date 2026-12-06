@@ -2,6 +2,12 @@
 
 All notable changes to Summonr are documented in this file.
 
+## [Unreleased]
+
+### CLI & Docs
+
+- Grant confirmation reviews explicitly say that approval is pending and show the command for the reviewed hash. JSON includes `approved` and `next`.
+
 ## [0.3.2] — 2026-12-06
 
 ### Security

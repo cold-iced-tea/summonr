@@ -212,12 +212,19 @@ fn confirm_restores_grants_and_audits() {
     home.inscribe_def(definition("edited"), true);
     let review = home.call("grant_confirm", json!({"ritual":NAME})).unwrap();
     assert_eq!(review["confirmed"], json!([]));
+    assert_eq!(review["approved"], false);
+    assert_eq!(review["next"], format!("summonr allow {NAME} --confirm --hash {}", review["hash"].as_str().unwrap()));
+    assert_eq!(review["next"], review["confirm_command"]);
     assert_eq!(review["pending"].as_array().unwrap().len(), 1);
     assert!(missing(&home, json!({"target":NAME})));
     assert!(!home.call("audit_list", json!({})).unwrap().as_array().unwrap()
         .iter().any(|e| e["action"] == "grant.confirm"));
     let result = home.call("grant_confirm", json!({"ritual":NAME, "expected_hash":review["hash"]})).unwrap();
     assert_eq!(result["confirmed"].as_array().unwrap().len(), 1);
+    assert_eq!(result["approved"], true);
+    let active = home.call("grant_confirm", json!({"ritual":NAME})).unwrap();
+    assert_eq!(active["active"], true);
+    assert_eq!(active["version"], 2);
     assert_eq!(result["effect_diff"][0]["removed"][0]["step"], "reviewed");
     assert_eq!(result["effect_diff"][0]["added"][0]["step"], "edited");
     assert!(!missing(&home, json!({"target":NAME})));
@@ -476,6 +483,7 @@ fn revoke_removes_suspended_grants() {
     assert_eq!(revoked["revoked"].as_array().unwrap().len(), 1);
     let confirmation = home.call("grant_confirm", json!({"ritual":NAME})).unwrap();
     assert_eq!(confirmation["confirmed"], json!([]));
+    assert_eq!(confirmation["active"], false);
     assert!(missing(&home, json!({"target":NAME})));
     assert!(missing(&home, json!({"target":NAME,"version":1})));
 }

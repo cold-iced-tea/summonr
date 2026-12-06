@@ -828,10 +828,12 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 let pending = d["pending"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let confirmed = d["confirmed"].as_array().map_or(0, Vec::len);
                 if confirmed == 0 && pending.is_empty() {
-                    println!("No suspended grants for {}.", s(d, "ritual"));
+                    let state = if d["active"] == true { "its grants are active for" } else { "no grants are active for" };
+                    println!("No suspended grants for {}; {state} version {}.", s(d, "ritual"), d["version"]);
                     return;
                 }
                 if confirmed == 0 {
+                    println!("Review only — nothing approved yet.");
                     println!("Review suspended grants for {} at {}.", s(d, "ritual"), s(d, "hash"));
                     for grant in pending {
                         println!("  {}.{} on {} into {}", s(grant, "reagent"), s(grant, "action"), grant["on"], grant["into"]);
@@ -869,8 +871,11 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         println!("  No changes.");
                     }
                 }
-                if let Some(command) = d["confirm_command"].as_str() {
-                    println!("To confirm these grants, run {command}");
+                if let Some(command) = d["next"].as_str().or_else(|| d["confirm_command"].as_str()) {
+                    if style == Style::Keyword {
+                        println!("Keyword spelling: summonr grant {} confirm hash {}", s(d, "ritual"), s(d, "hash"));
+                    }
+                    println!("To approve exactly this version, run: {command}");
                 }
             })
         }

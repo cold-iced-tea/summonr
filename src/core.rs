@@ -3055,7 +3055,7 @@ impl Core {
         let actor = audit::current_actor();
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
-        let ((_, hash, current), pending) = {
+        let ((version, hash, current), pending) = {
             let db = self.db.lock().unwrap();
             if !actor.starts_with("local:")
                 && matches!(Self::org_mode_in(&db), Ok(org::OrgMode::Off | org::OrgMode::Initialized))
@@ -3068,11 +3068,19 @@ impl Core {
             Self::check_grant_hash(p.expected_hash.as_deref(), &current.1)?;
             let pending = Self::pending_bindings(&db, name, &current.1)?;
             Self::org_authorize_grants(&db, &actor, "grant_confirm", name, pending.iter().map(|(grant, _)| grant))?;
+            if pending.is_empty() {
+                let active: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM grants WHERE ritual=?1 AND ritual_hash=?2)",
+                    params![name, current.1], |row| row.get(0),
+                ).map_err(storage_error)?;
+                return Ok(json!({
+                    "ritual": name, "hash": current.1, "version": current.0,
+                    "pending": [], "confirmed": [], "effect_diff": [],
+                    "approved": false, "next": null, "active": active,
+                }));
+            }
             (current, pending)
         };
-        if pending.is_empty() {
-            return Ok(json!({"ritual":name, "hash":hash, "pending":[], "confirmed":[], "effect_diff":[]}));
-        }
         let resolver = self.resolver();
         let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
             .map(|effects| effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>());
@@ -3098,9 +3106,11 @@ impl Core {
         }
         let grants: Vec<_> = pending.iter().map(|(grant, _)| grant).collect();
         if p.expected_hash.is_none() {
+            let command = format!("summonr allow {name} --confirm --hash {hash}");
             return Ok(json!({
-                "ritual": name, "hash": hash, "pending": grants, "confirmed": [], "effect_diff": diffs,
-                "confirm_command": format!("summonr allow {name} --confirm --hash {hash}"),
+                "ritual": name, "hash": hash, "version": version, "pending": grants,
+                "confirmed": [], "effect_diff": diffs, "approved": false,
+                "next": command, "confirm_command": command,
             }));
         }
         let mut db = self.db.lock().unwrap();
@@ -3127,7 +3137,10 @@ impl Core {
         audit::append_audit_tx(&tx, &self.key, &actor, "grant.confirm", name, "ok", &detail)
             .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
-        Ok(json!({"ritual":name, "hash":hash, "pending":[], "confirmed":grants, "effect_diff":diffs}))
+        Ok(json!({
+            "ritual": name, "hash": hash, "version": version, "pending": [],
+            "confirmed": grants, "effect_diff": diffs, "approved": true, "next": null,
+        }))
     }
 
     /// Which declared requirements are not yet granted: for one ritual and
