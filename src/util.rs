@@ -984,6 +984,21 @@ impl Config {
                     ));
                 }
             }
+            for entry in &repo.disposable {
+                let trimmed = entry.trim().trim_end_matches('/');
+                if trimmed.is_empty()
+                    || trimmed.starts_with('/')
+                    || trimmed.contains('\0')
+                    || std::path::Path::new(trimmed)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+                {
+                    return Err(format!(
+                        "{}: repos.{name}.disposable: `{entry}` must be a non-empty relative path without `..`",
+                        p.display()
+                    ));
+                }
+            }
         }
         crate::backend::register_config(&cfg);
         Ok(cfg)

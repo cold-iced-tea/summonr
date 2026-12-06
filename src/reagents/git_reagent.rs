@@ -466,12 +466,52 @@ pub(crate) fn ignored(cfg: &Config, path: &Path, deadline: Option<Instant>) -> R
     Ok(out.lines().filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
+/// Whether an ignored entry falls strictly under one of the repo's configured `disposable` paths.
+fn is_disposable_entry(entry: &str, disposable: &[String]) -> bool {
+    let e = entry.trim_end_matches('/');
+    disposable.iter().any(|raw| {
+        let d = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        !d.is_empty() && (e == d || e.starts_with(&format!("{d}/")))
+    })
+}
+
+/// Whether any configured `disposable` entry is nested strictly beneath directory `dir` (ending with `/`).
+fn has_nested_disposable(dir: &str, disposable: &[String]) -> bool {
+    let prefix = dir.trim_end_matches('/');
+    if prefix.is_empty() {
+        return false;
+    }
+    let with_slash = format!("{prefix}/");
+    disposable.iter().any(|raw| {
+        let d = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        d.starts_with(&with_slash)
+    })
+}
+
 /// Ignored entries a removal would destroy that the owner hasn't called disposable.
 fn precious(cfg: &Config, r: &RepoConfig, path: &Path, deadline: Option<Instant>) -> Result<Vec<String>, Fail> {
-    Ok(ignored(cfg, path, deadline)?
-        .into_iter()
-        .filter(|e| !r.disposable.iter().any(|d| e == d || e.starts_with(d.as_str()) || e.trim_end_matches('/') == d.trim_end_matches('/')))
-        .collect())
+    let mut keep = Vec::new();
+    for entry in ignored(cfg, path, deadline)? {
+        if is_disposable_entry(&entry, &r.disposable) {
+            continue;
+        }
+        if entry.ends_with('/') && has_nested_disposable(&entry, &r.disposable) {
+            let expanded = git(
+                cfg,
+                path,
+                &["ls-files", "--others", "--ignored", "--exclude-standard", "--", &entry],
+                deadline,
+            )?;
+            for sub in expanded.lines().filter(|l| !l.is_empty()) {
+                if !is_disposable_entry(sub, &r.disposable) {
+                    keep.push(sub.to_string());
+                }
+            }
+        } else {
+            keep.push(entry);
+        }
+    }
+    Ok(keep)
 }
 
 /// Files over this size are refused by `commit`.
@@ -1448,6 +1488,39 @@ mod tests {
         assert!(call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).is_err(), "target/ isn't disposable yet");
         f.cfg.repos.get_mut("demo").unwrap().disposable = vec!["target/".into()];
         sh(&f.main(), &["merge", "-q", "--ff-only", "feature"]);
+        call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap();
+        assert!(!f.feature().exists());
+    }
+
+    #[test]
+    fn cleanup_plan_respects_nested_disposable_paths_and_path_boundaries() {
+        let mut f = fixture();
+        ignore(&f.main(), "book/build/");
+        ignore(&f.main(), "book/build-notes.txt");
+        sh(&f.main(), &["merge", "-q", "--ff-only", "feature"]);
+
+        std::fs::create_dir_all(f.feature().join("book/build")).unwrap();
+        std::fs::write(f.feature().join("book/build/index.html"), "<html>").unwrap();
+
+        // Default disposable is empty: book/build keeps the merged worktree.
+        let plan0 = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
+        assert_eq!(plan0["worktrees"][0]["action"], "keep", "{plan0}");
+        assert!(plan0["worktrees"][0]["reason"].as_str().unwrap().contains("book/build"), "{plan0}");
+
+        // Listed as disposable: merged worktree with only book/build is removable.
+        f.cfg.repos.get_mut("demo").unwrap().disposable = vec!["book/build".into(), "target".into()];
+        let plan1 = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
+        assert_eq!(plan1["worktrees"][0]["action"], "remove", "{plan1}");
+
+        // A sibling path sharing the string prefix (book/build-notes.txt) is NOT disposable.
+        std::fs::write(f.feature().join("book/build-notes.txt"), "keep me").unwrap();
+        let plan2 = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
+        assert_eq!(plan2["worktrees"][0]["action"], "keep", "{plan2}");
+        assert!(plan2["worktrees"][0]["reason"].as_str().unwrap().contains("book/build-notes.txt"), "{plan2}");
+
+        // Removing the non-disposable file lets remove_worktree succeed even with book/build present.
+        std::fs::remove_file(f.feature().join("book/build-notes.txt")).unwrap();
+        let path = f.feature().to_string_lossy().into_owned();
         call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap();
         assert!(!f.feature().exists());
     }
