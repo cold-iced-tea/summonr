@@ -20,7 +20,7 @@ pub(crate) mod org;
 pub(crate) mod rbac;
 mod signed;
 mod witness;
-mod pacts;
+pub(crate) mod pacts;
 mod reliquary;
 mod rites;
 mod sessions;
