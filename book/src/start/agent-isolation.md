@@ -39,6 +39,14 @@ If your agent needs a shell (for example Claude Code or Codex editing files in a
    sudo install -d -m 0750 -o "$USER" -g summonr-agents /run/summonr-agents
    ```
 
+   `/run` is cleared on reboot. To recreate the directory at boot, add a tmpfiles rule:
+
+   ```bash
+   echo "d /run/summonr-agents 0750 $USER summonr-agents -" | sudo tee /etc/tmpfiles.d/summonr-agents.conf
+   ```
+
+   The agent user also needs to run `summonr`. If your binary lives under your home directory (for example `~/.cargo/bin`), install a copy where every user can run it: `sudo install -m 0755 "$(command -v summonr)" /usr/local/bin/summonr`.
+
 2. **Create the familiar and map the OS user in `~/.config/summonr/config.yaml` (owner):**
 
    ```bash
