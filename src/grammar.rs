@@ -1051,8 +1051,10 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     let verb = match first {
         "--help" | "-h" => "help",
         "--version" | "-V" => "version",
-        other => canonical_verb(other)
-            .ok_or_else(|| cur.err(0, "unknown command", "summonr help"))?,
+        other => canonical_verb(other).ok_or_else(|| {
+            let hint = if other == "describe" { "summonr grimoire read NAME" } else { "summonr help" };
+            cur.err(0, "unknown command", hint)
+        })?,
     };
     cur.verb = verb;
     op.verb = verb.to_string();
