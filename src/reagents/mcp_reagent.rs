@@ -138,6 +138,7 @@ struct HttpReply {
 
 fn http_post_jsonrpc(
     url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
     session_id: Option<&str>,
     token: Option<&str>,
     payload: &Value,
@@ -159,6 +160,9 @@ fn http_post_jsonrpc(
         .post(url)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream");
+    for (name, value) in headers {
+        req = req.set(name, value);
+    }
     if let Some(t) = token {
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
@@ -257,10 +261,10 @@ fn call_tool_http(
             "clientInfo": {"name": "summonr", "version": env!("CARGO_PKG_VERSION")},
         }
     });
-    let mut init_reply = http_post_jsonrpc(url, None, token.as_deref(), &init_req, deadline)?;
+    let mut init_reply = http_post_jsonrpc(url, &cfg.headers, None, token.as_deref(), &init_req, deadline)?;
     if init_reply.status == 401 && !cfg.token_command.is_empty() {
         token = obtain_token(cfg, deadline, root_cfg, true)?;
-        init_reply = http_post_jsonrpc(url, None, token.as_deref(), &init_req, deadline)?;
+        init_reply = http_post_jsonrpc(url, &cfg.headers, None, token.as_deref(), &init_req, deadline)?;
     }
     if !(200..300).contains(&init_reply.status) {
         return Err(format!("mcp HTTP initialize returned status {}", init_reply.status));
@@ -272,7 +276,7 @@ fn call_tool_http(
     let session_id = init_reply.session_id;
 
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    let notif_reply = http_post_jsonrpc(url, session_id.as_deref(), token.as_deref(), &notif, deadline)?;
+    let notif_reply = http_post_jsonrpc(url, &cfg.headers, session_id.as_deref(), token.as_deref(), &notif, deadline)?;
     if !(200..300).contains(&notif_reply.status) {
         return Err(format!(
             "mcp HTTP notifications/initialized returned status {}",
@@ -290,11 +294,11 @@ fn call_tool_http(
         }
     });
     let mut call_reply =
-        http_post_jsonrpc(url, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
+        http_post_jsonrpc(url, &cfg.headers, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
     if call_reply.status == 401 && !cfg.token_command.is_empty() {
         token = obtain_token(cfg, deadline, root_cfg, true)?;
         call_reply =
-            http_post_jsonrpc(url, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
+            http_post_jsonrpc(url, &cfg.headers, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
     }
     if !(200..300).contains(&call_reply.status) {
         return Err(format!("mcp HTTP tools/call returned status {}", call_reply.status));
@@ -690,6 +694,10 @@ return:
                 let mut body = vec![0u8; content_len];
                 reader.read_exact(&mut body).unwrap();
                 let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                assert!(
+                    headers.iter().any(|h| h.eq_ignore_ascii_case("x-goog-user-project: demo-project")),
+                    "static header missing: {headers:?}"
+                );
                 let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
 
                 // First request arrives with stale token -> return 401 to force refresh.
@@ -766,6 +774,7 @@ return:
                 url: Some(format!("http://{addr}/mcp")),
                 token_command: vec![tok_script.to_string_lossy().into_owned()],
                 token_ttl_secs: Some(60),
+                headers: [("x-goog-user-project".to_string(), "demo-project".to_string())].into(),
                 tools,
                 ..Default::default()
             },

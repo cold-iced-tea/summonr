@@ -9,6 +9,10 @@ All notable changes to Summonr are documented in this file.
 - Formatted grant scopes as assignments and grouped the human grant list by ritual and content hash.
 - Grouped the terminal help by task. Use `summonr help all` for the full command and clause reference.
 
+### Reagents
+
+- **Static headers for remote MCP servers:** `mcp_reagents.NAME.headers` sends plain, non-secret headers on every request to a `url` server (Google Cloud MCP servers expect `x-goog-user-project`). Credential-like names (`authorization`, anything containing `key`, `token`, `secret`, `password` or `auth`), headers Summonr manages, and values with line breaks are refused at config load.
+
 ### CLI & Docs
 
 - `summonr allow list [RITUAL] --json` reports standing grant bindings, scopes, suspension relative to the latest version, and familiar assignments. The Asylum grants checker uses this command.
