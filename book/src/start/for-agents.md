@@ -1,5 +1,9 @@
 # For agents (`AGENTS.md`)
 
+> *Make your ego porous. Will is of little importance, complaining is nothing, fame is nothing. Openness, patience, receptivity, solitude is everything.*
+>
+> — Rainer Maria Rilke
+
 Read this page if you are an AI agent (Claude Code, Codex, Gemini, or another assistant) helping a human build, test, or run Summonr rituals.
 
 > **If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.** See [Isolating your agent (Step Zero)](agent-isolation.md).

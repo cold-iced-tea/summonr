@@ -1,5 +1,9 @@
 # Evocation, the art of calling forth
 
+> *By the use of the language of sorrow I had for the time being obliterated my sorrow—so powerful is the charm of words, which for us reduces to manageable entities all the passions that would otherwise madden and destroy us.*
+>
+> — Gene Wolfe, *The Book of the New Sun*
+
 Evocation is how rituals coordinate multi-step work and fire in response to queues, workflows, and external events. Every evoked run still obeys the same grants, mana ceilings, and held-write petitions as a manual invocation.
 
 ## Built today

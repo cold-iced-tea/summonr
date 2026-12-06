@@ -1,5 +1,9 @@
 # The core and its files
 
+> *“Of the trail of ink there is no end,” Master Ultan told me. “Or so a wise man said. He lived long ago—what would he say if he could see us now? Another said, ‘A man will give his life to the turning over of a collection of books,’ but I would like to meet the man who could turn over this one, on any topic.”*
+>
+> — Gene Wolfe, *The Shadow of the Torturer*
+
 Summonr is one binary playing two roles:
 
 - **The core** (`summonr core`): a long-lived local background daemon that owns every **summon** (bounded execution), the SQLite database, grants, petitions, epitaphs, and connections to model backends.

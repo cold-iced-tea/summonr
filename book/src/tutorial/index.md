@@ -1,5 +1,9 @@
 # Tutorial: build your first familiar
 
+> *I clasped my heart's companion to me, and felt myself clasped. I felt myself clasped, and clasped my heart's companion to me.*
+>
+> — Gene Wolfe, *The Book of the New Sun*
+
 This tutorial assumes you have cleared [The Asylum](../asylum/index.md) and already know how `compile`, `inscribe`, `allow`, `mana`, `petition`, and `verify` work—it does not re-explain those basics. Here you build `morning-brief` alongside an AI agent and assemble your first **familiar** (a named agent identity with its own key and an allowlist of rituals over MCP).
 
 > **If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.**

@@ -1,5 +1,9 @@
 # What is not built yet
 
+> *“Look, your worship,” said Sancho; “what we see there are not giants but windmills.”*
+>
+> — Miguel de Cervantes, *Don Quixote*
+
 Summonr implements one complete, end-to-end path through its design. The items below are **not built yet** (or are intentionally bounded), and the runtime rejects them rather than half-supporting them.
 
 ## Planned next (familiars, trust escalation, and budgets)

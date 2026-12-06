@@ -1,5 +1,9 @@
 # Abjuration, the study of wards
 
+> *To be ignorant and to be deceived are two different things. To be ignorant is to be a slave of the world. To be deceived is to be the slave of another man. The question will always be: Why, when all men are ignorant, and therefore already slaves, does this latter slavery sting us so?*
+>
+> — R. Scott Bakker, *The Darkness That Comes Before*
+
 Abjuration is Summonr's boundary layer: permissions, budgets, approvals, write guards, and isolation rules enforced in code outside the model. Nothing runs until you grant it, and risky writes pause until you approve their exact arguments and target digest.
 
 ## Built today

@@ -1,5 +1,9 @@
 # Enchantment, the craft of imbuing
 
+> *I want to be with those who know secret things or else alone.*
+>
+> — Rainer Maria Rilke
+
 Enchantment is about using the data your runs leave behind ([Necromancy, the art of raising the dead](../necromancy/index.md)) to make your models and prompts sharper over time—always gated by an objective test.
 
 > **The ward:** an enchanted model or prompt **must beat the original on your assays** before you promote it. Never swap a model or prompt on vibes alone.

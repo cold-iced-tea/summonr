@@ -1,5 +1,9 @@
 # Conjuration, the art of calling helpers
 
+> *Love consists of this: two solitudes that meet, protect and greet each other.*
+>
+> — Rainer Maria Rilke, *Letters to a Young Poet*
+
 Conjuration is how Summonr gives work to bounded helpers—AI agents over MCP, interactive sessions, external tools, and other Summonr cores. Every helper gets an explicit identity and sees only the rituals and scopes you grant it.
 
 ## Built today
