@@ -194,7 +194,7 @@ sys.exit(1)
         std::fs::write(&gh_script, script).unwrap();
         std::fs::set_permissions(&gh_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let cfg_dir = home.join(".config").join("summonr");
+        let cfg_dir = home.join("config");
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
             cfg_dir.join("config.yaml"),
@@ -220,11 +220,14 @@ sys.exit(1)
     fn summonr(&self, args: &[&str]) -> (i32, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
             .args(args)
+            .env("SUMMONR_HOME", &self.home)
             .env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("XDG_STATE_HOME", self.home.join(".local/state"))
-            .env("XDG_DATA_HOME", self.home.join(".local/share"))
-            .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            .env_remove("SUMMONR_SOCKET")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
             .output()
             .unwrap();
         (
@@ -262,6 +265,13 @@ sys.exit(1)
 
 impl Drop for Env {
     fn drop(&mut self) {
+        let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env("SUMMONR_HOME", &self.home)
+            .env("HOME", &self.home)
+            .env_remove("SUMMONR_SOCKET")
+            .env_remove("XDG_RUNTIME_DIR")
+            .args(["core", "stop", "--json"])
+            .output();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
