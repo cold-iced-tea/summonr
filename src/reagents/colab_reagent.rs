@@ -268,10 +268,70 @@ pub(crate) fn scrub_connection_info(val: &mut Value) {
     }
 }
 
+fn is_uuid4(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if b != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if b != b'4' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(b, b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+                    return false;
+                }
+            }
+            _ => {
+                if !b.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Produce a deterministic RFC 4122 UUID4 from `seed` (or keep `seed` lowercased if already UUID4).
+fn deterministic_uuid4(seed: &str) -> String {
+    if is_uuid4(seed) {
+        return seed.to_ascii_lowercase();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn variant_for_accelerator(acc: &str) -> &'static str {
+    if acc.eq_ignore_ascii_case("NONE") {
+        "VARIANT_CPU"
+    } else if acc.starts_with('V') || acc.starts_with('v') {
+        "VARIANT_TPU"
+    } else {
+        "VARIANT_GPU"
+    }
+}
+
 fn list_runtimes(mcp: &McpReagentConfig, auth: &Authority) -> Result<Value, Fail> {
     let timeout = remaining_timeout(auth)?;
     let resp = mcp_reagent::call_tool(mcp, "list_runtimes", &json!({}), timeout, auth.config)
         .map_err(|e| Fail::Failed(format!("colab.list_runtimes failed: {e}")))?;
+    // Real Colab MCP returns `{}` (no `runtimes` key) when there are no active runtimes.
     let items = resp
         .get("runtimes")
         .and_then(Value::as_array)
@@ -286,9 +346,7 @@ fn list_runtimes(mcp: &McpReagentConfig, auth: &Authority) -> Result<Value, Fail
                 .unwrap_or("")
                 .to_string();
             let accelerator = rt
-                .get("acceleratorType")
-                .or_else(|| rt.get("accelerator_type"))
-                .or_else(|| rt.get("accelerator"))
+                .pointer("/runtimeSpec/accelerator")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -312,7 +370,8 @@ fn acquire_runtime(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Re
     let fallback = args["fallback_accelerator"]
         .as_str()
         .filter(|s| !s.is_empty());
-    let base_req_id = args["request_id"].as_str().unwrap_or("");
+    let shape = args["shape"].as_str().unwrap_or("SHAPE_STANDARD");
+    let base_seed = args["request_id"].as_str().unwrap_or("");
     let max_attempts = args["max_attempts"]
         .as_u64()
         .unwrap_or(DEFAULT_MAX_ATTEMPTS)
@@ -322,15 +381,16 @@ fn acquire_runtime(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Re
         .unwrap_or(DEFAULT_BACKOFF_MS)
         .clamp(1, MAX_BACKOFF_MS);
 
-    let mut plan: Vec<(&str, String)> = vec![(primary, base_req_id.to_string())];
+    let mut plan: Vec<(&str, String)> = vec![(primary, deterministic_uuid4(base_seed))];
     if let Some(fb) = fallback {
         if fb != primary {
-            plan.push((fb, format!("{base_req_id}-fallback")));
+            plan.push((fb, deterministic_uuid4(&format!("{base_seed}:fallback:{fb}"))));
         }
     }
 
     let mut total_attempts: u64 = 0;
     for (acc, req_id) in plan {
+        let variant = variant_for_accelerator(acc);
         for attempt in 1..=max_attempts {
             if auth.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(json!({
@@ -343,14 +403,19 @@ fn acquire_runtime(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Re
             let timeout = remaining_timeout(auth)?;
             total_attempts += 1;
             let payload = json!({
-                "acceleratorType": acc,
+                "runtime": {
+                    "runtimeSpec": {
+                        "variant": variant,
+                        "accelerator": acc,
+                        "shape": shape,
+                    }
+                },
                 "requestId": req_id,
             });
             match mcp_reagent::call_tool(mcp, "create_runtime", &payload, timeout, auth.config) {
                 Ok(val) => {
                     let runtime_name = val
                         .get("name")
-                        .or_else(|| val.get("runtime"))
                         .and_then(Value::as_str)
                         .ok_or_else(|| {
                             Fail::Failed("create_runtime response missing runtime `name`".into())
@@ -363,7 +428,7 @@ fn acquire_runtime(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Re
                     }));
                 }
                 Err(msg) if is_deadline_exceeded(&msg) => {
-                    // DEADLINE_EXCEEDED: repeat the identical call with the same requestId.
+                    // DEADLINE_EXCEEDED: repeat the identical call with the same UUID4 requestId.
                     if attempt < max_attempts {
                         sleep_bounded(Duration::from_millis(backoff_ms), auth.deadline)?;
                     }
@@ -513,11 +578,45 @@ fn download(colab: &ColabConfig, mcp: &McpReagentConfig, args: &Value, auth: &Au
     }))
 }
 
+fn format_execution_output(val: &Value) -> (String, bool, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["stdout", "stderr", "result"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(s.to_string());
+        }
+    }
+    let mut failed = false;
+    if let Some(err) = val.get("executionError").and_then(Value::as_object) {
+        failed = true;
+        let name = err.get("name").and_then(Value::as_str).unwrap_or("Error");
+        let value = err.get("value").and_then(Value::as_str).unwrap_or("");
+        let mut msg = if value.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}: {value}")
+        };
+        if let Some(tb) = err.get("traceback").and_then(Value::as_array) {
+            let lines: Vec<&str> = tb.iter().filter_map(Value::as_str).collect();
+            if !lines.is_empty() {
+                msg.push('\n');
+                msg.push_str(&lines.join("\n"));
+            }
+        }
+        parts.push(msg);
+    }
+    let combined = parts.join("\n");
+    let truncated = val["outputTruncated"].as_bool().unwrap_or(false)
+        || combined.chars().count() > MAX_OUTPUT_CHARS;
+    let output: String = combined.chars().take(MAX_OUTPUT_CHARS).collect();
+    (output, truncated, failed)
+}
+
 fn execute_wait(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Result<Value, Fail> {
     let runtime = args["runtime"].as_str().unwrap_or("");
     let session = args["session"].as_str().unwrap_or("");
     let code = args["code"].as_str().unwrap_or("");
-    let execution_id = args["execution_id"].as_str().unwrap_or("");
+    let execution_seed = args["execution_id"].as_str().unwrap_or("");
+    let execution_id = deterministic_uuid4(execution_seed);
     let max_reattaches = args["max_reattaches"]
         .as_u64()
         .unwrap_or(DEFAULT_MAX_REATTACHES)
@@ -544,31 +643,7 @@ fn execute_wait(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Resul
         let timeout = remaining_timeout(auth)?;
         match mcp_reagent::call_tool(mcp, "execute_code", &payload, timeout, auth.config) {
             Ok(val) => {
-                let status = val
-                    .get("status")
-                    .or_else(|| val.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("ok");
-                if is_deadline_exceeded(status) {
-                    continue;
-                }
-                let raw_out = val
-                    .get("output")
-                    .or_else(|| val.get("stdout"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let mut output: String = raw_out.chars().take(MAX_OUTPUT_CHARS).collect();
-                let truncated = val["truncated"].as_bool().unwrap_or(false)
-                    || raw_out.chars().count() > MAX_OUTPUT_CHARS;
-                let failed = val["error"].is_string()
-                    || val["ok"].as_bool() == Some(false)
-                    || status.eq_ignore_ascii_case("error")
-                    || status.eq_ignore_ascii_case("failed");
-                if failed && output.is_empty() {
-                    if let Some(err) = val["error"].as_str() {
-                        output = err.chars().take(MAX_OUTPUT_CHARS).collect();
-                    }
-                }
+                let (output, truncated, failed) = format_execution_output(&val);
                 return Ok(json!({
                     "state": if failed { "failed" } else { "done" },
                     "output": output,
@@ -617,6 +692,7 @@ impl Reagent for Colab {
                 "properties": {
                     "accelerator": {"type": "string", "minLength": 1, "maxLength": 64},
                     "fallback_accelerator": {"type": "string", "maxLength": 64},
+                    "shape": {"type": "string", "enum": ["SHAPE_STANDARD", "SHAPE_HIGHMEM"]},
                     "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "max_attempts": {"type": "integer", "minimum": 1, "maximum": MAX_ATTEMPTS_CAP},
                     "backoff_ms": {"type": "integer", "minimum": 1, "maximum": MAX_BACKOFF_MS}
@@ -678,5 +754,22 @@ impl Reagent for Colab {
             "execute_wait" => execute_wait(mcp, args, auth),
             other => Err(Fail::Failed(format!("reagent `colab` has no tool `{other}`"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_uuid4_is_valid_and_stable() {
+        let a = deterministic_uuid4("colab-job-req-1");
+        let b = deterministic_uuid4("colab-job-req-1");
+        let c = deterministic_uuid4("colab-job-req-1:fallback:T4");
+        assert!(is_uuid4(&a), "must be valid UUID4: {a}");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        let existing = "550E8400-E29B-41D4-A716-446655440000";
+        assert_eq!(deterministic_uuid4(existing), existing.to_ascii_lowercase());
     }
 }

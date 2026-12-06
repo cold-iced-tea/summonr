@@ -195,6 +195,35 @@ fn handle_proxy(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>)
     write_http(stream, "404 Not Found", "text/plain", b"unknown");
 }
 
+fn is_uuid4(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b[14] == b'4'
+        && matches!(b[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn mcp_ok(sc: Value) -> Value {
+    json!({
+        "content": [{"type": "text", "text": sc.to_string()}],
+        "structuredContent": sc,
+        "isError": false
+    })
+}
+
+fn mcp_err(msg: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": msg}],
+        "isError": true
+    })
+}
+
 fn handle_mcp(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>) {
     let Some((_method, _path, headers, body)) = read_http(stream) else {
         return;
@@ -228,108 +257,140 @@ fn handle_mcp(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>) {
     let args = &req["params"]["arguments"];
     let mut st = state.lock().unwrap();
     let result = match tool {
-        "list_runtime_specs" => json!({
-            "structuredContent": {
-                "specs": [
-                    {"acceleratorType": "L4"},
-                    {"acceleratorType": "T4"}
-                ]
-            },
-            "isError": false
-        }),
+        "list_runtime_specs" => mcp_ok(json!({
+            "runtimeSpecs": [
+                {"eligible": true, "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM"}},
+                {"eligible": true, "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}},
+                {"eligible": true, "key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"}},
+                {"eligible": true, "key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"}},
+                {"key": {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}},
+                {"eligible": true, "key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}},
+                {"eligible": true, "key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}},
+                {"eligible": true, "key": {"variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD"}}
+            ]
+        })),
         "list_runtimes" => {
-            // Even when list_runtimes returns connectionInfo.token, Summonr must never leak it.
-            let runtimes: Vec<Value> = st
-                .runtimes
-                .iter()
-                .map(|r| {
-                    json!({
-                        "name": r["name"],
-                        "acceleratorType": r["acceleratorType"],
-                        "state": "RUNNING",
-                        "connectionInfo": {
-                            "url": st.proxy_url,
-                            "token": RUNTIME_LIST_SECRET,
-                            "expireTime": "2026-12-06T12:00:00Z"
-                        }
+            // Real Colab MCP returns `{}` (no `runtimes` key) when empty!
+            if st.runtimes.is_empty() {
+                mcp_ok(json!({}))
+            } else {
+                let runtimes: Vec<Value> = st
+                    .runtimes
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "name": r["name"],
+                            "runtimeSpec": r["runtimeSpec"],
+                            "connectionInfo": {
+                                "url": st.proxy_url,
+                                "token": RUNTIME_LIST_SECRET,
+                                "expireTime": "2026-12-06T12:00:00Z"
+                            }
+                        })
                     })
-                })
-                .collect();
-            json!({
-                "structuredContent": {"runtimes": runtimes},
-                "isError": false
-            })
+                    .collect();
+                mcp_ok(json!({"runtimes": runtimes}))
+            }
         }
         "create_runtime" => {
             st.create_calls += 1;
-            let acc = args["acceleratorType"].as_str().unwrap_or("L4");
-            if st.mode == "fallback_t4" && acc == "L4" {
-                json!({
-                    "content": [{"type": "text", "text": "FAILED_PRECONDITION: no L4 capacity"}],
-                    "isError": true
-                })
+            let Some(spec) = args.pointer("/runtime/runtimeSpec").and_then(Value::as_object) else {
+                let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": mcp_err("INVALID_ARGUMENT: runtime.runtimeSpec is required")});
+                write_http(stream, "200 OK", "application/json", resp.to_string().as_bytes());
+                return;
+            };
+            let acc = spec.get("accelerator").and_then(Value::as_str).unwrap_or("");
+            let variant = spec.get("variant").and_then(Value::as_str).unwrap_or("");
+            let shape = spec.get("shape").and_then(Value::as_str).unwrap_or("");
+            let req_id = args.get("requestId").and_then(Value::as_str).unwrap_or("");
+            if acc.is_empty() || variant.is_empty() || shape.is_empty() {
+                mcp_err("INVALID_ARGUMENT: runtimeSpec requires variant, accelerator, shape")
+            } else if !req_id.is_empty() && !is_uuid4(req_id) {
+                mcp_err("INVALID_ARGUMENT: requestId must be UUID4")
+            } else if st.mode == "fallback_t4" && acc == "L4" {
+                mcp_err("FAILED_PRECONDITION: no L4 capacity")
             } else {
                 let name = format!("runtimes/rt-{}", st.create_calls);
-                st.runtimes.push(json!({"name": name, "acceleratorType": acc}));
-                json!({
-                    "structuredContent": {
-                        "name": name,
-                        "acceleratorType": acc,
-                        "state": "RUNNING",
-                        "connectionInfo": {
-                            "url": st.proxy_url,
-                            "token": RUNTIME_LIST_SECRET,
-                            "expireTime": "2026-12-06T12:00:00Z"
-                        }
-                    },
-                    "isError": false
-                })
-            }
-        }
-        "get_runtime" => {
-            json!({
-                "structuredContent": {
-                    "name": args["name"],
+                let rt_spec = json!({"variant": variant, "accelerator": acc, "shape": shape});
+                st.runtimes.push(json!({"name": name, "runtimeSpec": rt_spec}));
+                mcp_ok(json!({
+                    "name": name,
+                    "runtimeSpec": rt_spec,
                     "connectionInfo": {
                         "url": st.proxy_url,
-                        "token": PROXY_SECRET,
+                        "token": RUNTIME_LIST_SECRET,
                         "expireTime": "2026-12-06T12:00:00Z"
                     }
-                },
-                "isError": false
-            })
+                }))
+            }
         }
-        "create_session" => json!({
-            "structuredContent": {"name": "sessions/sess-1"},
-            "isError": false
-        }),
+        "get_runtime" => mcp_ok(json!({
+            "name": args["name"],
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+            "connectionInfo": {
+                "url": st.proxy_url,
+                "token": PROXY_SECRET,
+                "expireTime": "2026-12-06T12:00:00Z"
+            }
+        })),
+        "create_session" => {
+            let Some(parent) = args.get("parent").and_then(Value::as_str).filter(|p| p.starts_with("runtimes/")) else {
+                let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": mcp_err("INVALID_ARGUMENT: parent `runtimes/{id}` is required")});
+                write_http(stream, "200 OK", "application/json", resp.to_string().as_bytes());
+                return;
+            };
+            mcp_ok(json!({"name": format!("{parent}/sessions/sess-1")}))
+        }
         "execute_code" => {
             st.exec_calls += 1;
-            if let Some(eid) = args["executionId"].as_str() {
-                st.exec_ids.push(eid.to_string());
-            }
-            if st.mode == "reattach" && st.exec_calls < 3 {
-                json!({
-                    "content": [{"type": "text", "text": "DEADLINE_EXCEEDED: still running"}],
-                    "isError": true
-                })
+            let eid = args.get("executionId").and_then(Value::as_str).unwrap_or("");
+            let sess = args.get("session").and_then(Value::as_str).unwrap_or("");
+            if !is_uuid4(eid) {
+                mcp_err("INVALID_ARGUMENT: executionId must be UUID4")
+            } else if !sess.contains("/sessions/") {
+                mcp_err("INVALID_ARGUMENT: session must be runtimes/{id}/sessions/{id}")
             } else {
-                json!({
-                    "structuredContent": {"status": "ok", "output": "done\n", "truncated": false},
-                    "isError": false
-                })
+                st.exec_ids.push(eid.to_string());
+                if st.mode == "reattach" && st.exec_calls < 3 {
+                    mcp_err("DEADLINE_EXCEEDED: still running")
+                } else if st.mode == "exec_error" {
+                    mcp_ok(json!({
+                        "executionCount": 1,
+                        "executionId": eid,
+                        "session": sess,
+                        "stdout": "starting...\n",
+                        "stderr": "",
+                        "outputTruncated": false,
+                        "executionError": {
+                            "name": "RuntimeError",
+                            "value": "boom",
+                            "traceback": ["Traceback:", "RuntimeError: boom"]
+                        }
+                    }))
+                } else {
+                    mcp_ok(json!({
+                        "executionCount": 1,
+                        "executionId": eid,
+                        "session": sess,
+                        "stdout": "done\n",
+                        "stderr": "",
+                        "result": "",
+                        "outputTruncated": false
+                    }))
+                }
             }
         }
         "delete_runtime" => {
             let target = args["name"].as_str().unwrap_or("").to_string();
-            st.deleted.push(target.clone());
-            st.runtimes.retain(|r| r["name"].as_str() != Some(target.as_str()));
-            json!({"structuredContent": {"deleted": target}, "isError": false})
+            if !target.starts_with("runtimes/") {
+                mcp_err("INVALID_ARGUMENT: name must be runtimes/{id}")
+            } else {
+                st.deleted.push(target.clone());
+                st.runtimes.retain(|r| r["name"].as_str() != Some(target.as_str()));
+                mcp_ok(json!({}))
+            }
         }
-        other => json!({
-            "content": [{"type": "text", "text": format!("unknown tool {other}")}],
-            "isError": true
-        }),
+        other => mcp_err(&format!("unknown tool {other}")),
     };
     let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
     write_http(stream, "200 OK", "application/json", resp.to_string().as_bytes());
@@ -550,8 +611,30 @@ fn colab_job_deadline_exceeded_reattaches_with_same_execution_id() {
     assert_eq!(out["outcome"], "returned");
     assert_eq!(out["data"]["result"]["state"], "done");
     let st = env.servers.state.lock().unwrap();
-    assert_eq!(st.exec_ids, vec!["req-reattach-exec", "req-reattach-exec", "req-reattach-exec"]);
+    assert_eq!(st.exec_ids.len(), 3);
+    assert!(is_uuid4(&st.exec_ids[0]), "executionId must be UUID4: {}", st.exec_ids[0]);
+    assert_eq!(st.exec_ids[0], st.exec_ids[1]);
+    assert_eq!(st.exec_ids[1], st.exec_ids[2]);
     assert!(st.runtimes.is_empty());
+}
+
+#[test]
+fn colab_job_execution_error_reports_failed_and_cleans_up() {
+    let env = Env::new("exec_error");
+    let (code, stdout, stderr) = env.summonr(&[
+        "run",
+        "colab-job",
+        "--arg", "job=tatqa-v3",
+        "--arg", "accelerator=L4",
+        "--wait",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "exec_error should return structured failed state: stdout={stdout}\nstderr={stderr}");
+    let out: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(out["outcome"], "returned");
+    assert_eq!(out["data"]["result"]["state"], "failed");
+    assert_eq!(out["data"]["result"]["runtimes_left"], 0);
+    assert!(env.servers.state.lock().unwrap().runtimes.is_empty());
 }
 
 #[test]
@@ -619,7 +702,7 @@ fn colab_mcp_generic_tool_scrubs_connection_info_token() {
     let servers = FakeServers::start("ok");
     servers.state.lock().unwrap().runtimes.push(json!({
         "name": "runtimes/rt-existing",
-        "acceleratorType": "L4"
+        "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
     }));
     let root = std::env::temp_dir().join(format!("summonr-colab-scrub-{}", std::process::id()));
     let home = root.join("home");
@@ -668,7 +751,10 @@ fn colab_mcp_generic_tool_scrubs_connection_info_token() {
             "    arguments: {}\n",
             "  - id: created\n",
             "    operation: colab_mcp.create_runtime\n",
-            "    arguments: {acceleratorType: L4, requestId: req-1}\n",
+            "    arguments:\n",
+            "      runtime:\n",
+            "        runtimeSpec: {variant: VARIANT_GPU, accelerator: L4, shape: SHAPE_STANDARD}\n",
+            "      requestId: 550e8400-e29b-41d4-a716-446655440000\n",
             "return:\n",
             "  listed: \"${steps.listed.output}\"\n",
             "  created: \"${steps.created.output}\"\n",
