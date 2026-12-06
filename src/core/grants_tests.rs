@@ -550,3 +550,89 @@ fn paused_grants_after_reinscribe_print_confirm_hint() {
         .collect();
     assert_eq!(cmds, vec![format!("summonr allow {NAME} --confirm")]);
 }
+
+#[test]
+fn grant_confirm_and_check_all_handle_legacy_essence_records_and_reject_dual_keys() {
+    let home = Home::new("");
+    home.inscribe_def(definition("v1"), false);
+    grant_search(&home);
+
+    // Rewrite v1's stored JSON to use the legacy `essence` key (as saved before the mana rename).
+    {
+        let db = home.core.db.lock().unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT def FROM rituals WHERE name=?1 AND version=1",
+                [NAME],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut obj: serde_json::Map<String, Value> = serde_json::from_str(&raw).unwrap();
+        let mana = obj.remove("mana").unwrap_or_else(|| json!({"requests": 0}));
+        obj.insert("essence".into(), mana);
+        let legacy_json = Value::Object(obj).to_string();
+        db.execute(
+            "UPDATE rituals SET def=?1 WHERE name=?2 AND version=1",
+            params![legacy_json, NAME],
+        )
+        .unwrap();
+    }
+
+    // Inscribe v2 with a changed `mana` budget, suspending v1's grants.
+    let mut v2 = definition("v2");
+    v2["mana"] = json!({"requests": 0, "tool_calls": 25});
+    home.inscribe_def(v2, true);
+
+    // `allow --confirm` review succeeds and reports the mana change in effect_diff.
+    let review = home.call("grant_confirm", json!({"ritual": NAME})).unwrap();
+    assert_eq!(review["pending"].as_array().unwrap().len(), 1, "{review}");
+    let diff = &review["effect_diff"][0];
+    assert!(
+        diff["definition_diff"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"].as_str().is_some_and(|p| p.starts_with("/mana"))),
+        "expected mana change in effect_diff: {diff}"
+    );
+
+    // Confirming with the reviewed hash restores the grants.
+    let confirmed = home
+        .call(
+            "grant_confirm",
+            json!({"ritual": NAME, "expected_hash": review["hash"]}),
+        )
+        .unwrap();
+    assert_eq!(confirmed["confirmed"].as_array().unwrap().len(), 1, "{confirmed}");
+    assert!(!missing(&home, json!({"target": NAME})));
+
+    // `inscribe --check-all` validates the legacy v1 record without a parse failure.
+    let (checked, invalid) = crate::store::Store::check_saved_rituals(
+        &home.core.db.lock().unwrap(),
+        &home.core.cfg,
+    )
+    .unwrap();
+    assert_eq!(checked, 2);
+    assert!(invalid.is_empty(), "unexpected invalid records: {invalid:?}");
+
+    // User-facing parsing still refuses `essence` with the rename hint.
+    let user_err = crate::ritual::parse_file(
+        "ritual: bad\nessence: {requests: 0}\nsteps:\n  - id: a\n    operation: data.count\n    arguments: {value: []}\n",
+    )
+    .unwrap_err();
+    assert!(
+        user_err.contains("Rename `essence:` to `mana:`"),
+        "{user_err}"
+    );
+
+    // A stored record containing BOTH `mana` and `essence` fails clearly.
+    let both_err = crate::ritual::decode_stored(
+        r#"{"ritual":"both","mana":{"requests":0},"essence":{"requests":0},"steps":[{"id":"a","operation":"data.count","arguments":{"value":[]}}]}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        both_err.contains("both `mana` and legacy `essence`"),
+        "{both_err}"
+    );
+}
