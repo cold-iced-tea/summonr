@@ -1,5 +1,9 @@
 # 1. A ritual with no model
 
+> *It's a dangerous business, Frodo, going out of your door. You step into the Road, and if you don't keep your feet, there is no knowing where you might be swept off to.*
+>
+> — J.R.R. Tolkien, *The Lord of the Rings*
+
 Assuming you have cleared [The Asylum](../asylum/index.md) and isolated your agent in [Step Zero](../start/agent-isolation.md), start `morning-brief` with zero grants and `mana.requests: 0` so Summonr proves at compile time it can never call a model. See [Ritual format](../language/ritual-format.md) and [The `data` standard library](../language/data.md) for field details.
 
 ## Hand this to your agent

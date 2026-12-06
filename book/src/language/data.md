@@ -1,5 +1,9 @@
 # The `data` standard library
 
+> *Calculemus! (Let us calculate!)*
+>
+> — Gottfried Wilhelm Leibniz
+
 `data` is Summonr's built-in pure reagent (48 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Outputs are size-capped (1 MiB) and integer arithmetic is overflow-checked.
 
 ## Arithmetic and numeric

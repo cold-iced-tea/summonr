@@ -1,5 +1,9 @@
 # Trial 1: Steps
 
+> *Yet such is oft the course of deeds that move the wheels of the world: small hands do them because they must, while the eyes of the great are elsewhere.*
+>
+> — J.R.R. Tolkien, *The Lord of the Rings*
+
 **Goal:** Fix `examples/asylum/01-steps/ritual.yaml` (`asylum-01`) so it ignores blank lines and `#` comments and returns the exact count using only pure `data` operations (`mana.requests: 0`).
 
 ## What to do

@@ -1,5 +1,9 @@
 # Install and `summonr demo`
 
+> *In that moment Ged understood the singing of the bird, and the language of the water falling in the basin of the fountain, and the shape of the clouds, and the beginning and end of the wind that stirred the leaves; it seemed to him that he himself was a word spoken by the sunlight.*
+>
+> — Ursula K. Le Guin, *A Wizard of Earthsea*
+
 Summonr is a single Rust binary with SQLite bundled. **Linux** is supported; **macOS** is untested; **Windows** is unsupported (the local core uses Unix domain sockets and `SO_PEERCRED`).
 
 You need:

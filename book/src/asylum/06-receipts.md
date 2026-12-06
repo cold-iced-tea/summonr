@@ -1,5 +1,9 @@
 # Trial 6: Receipts
 
+> *A man would know the end he goes to, but he cannot know it if he does not turn, and return to his beginning, and hold that beginning in his being. If he would not be a stick whirled and whelmed in the stream, he must be the stream itself, all of it, from its spring to its sinking in the sea.*
+>
+> — Ursula K. Le Guin, *A Wizard of Earthsea*
+
 **Goal:** Run `examples/asylum/06-receipts/ritual.yaml` (`asylum-06`), export its signed **epitaph** (receipt), create a tampered copy, and confirm `summonr verify --key` passes (`0`) on the original and fails (`15`) on the tampered copy.
 
 ## What to do

@@ -1,5 +1,9 @@
 # CLI reference
 
+> *As the Wheel of Time turns, places wear many names. Men wear many names, many faces. Different faces, but always the same man. Yet no one knows the Great Pattern the Wheel weaves, or even the Pattern of an Age. We can only watch, and study, and hope.*
+>
+> — Robert Jordan, *The Eye of the World*
+
 Every Summonr command accepts two spellings: **keyword form** (`invoke tidy-note given name=monday.md`) and **plain/flag form** (`run tidy-note --arg name=monday.md`). Set `style: flag` or `style: keyword` in `config.yaml` to choose which spelling appears in help and suggestions.
 
 Run `summonr help --json` or `summonr <command> --help --json` for machine-readable descriptors.

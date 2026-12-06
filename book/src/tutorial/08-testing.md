@@ -1,5 +1,9 @@
 # 8. Testing
 
+> *Even the very wise cannot see all ends.*
+>
+> — J.R.R. Tolkien, *The Lord of the Rings*
+
 Summonr gives you three testing tools—two that run offline without a model server, and one that scores a real model against a labeled baseline:
 
 - **Drills:** feed scripted model answers to a ritual to unit-test branching, schemas, abstention, and effect counts offline. *(Scripted answers belong here—in tests—not as a stand-in for a real model in live runs.)*

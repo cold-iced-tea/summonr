@@ -1,5 +1,9 @@
 # Trial 5: Holds
 
+> *What good is power when you're too wise to use it?*
+>
+> — Ursula K. Le Guin, *A Wizard of Earthsea*
+
 **Goal:** `examples/asylum/05-holds/ritual.yaml` (`asylum-05`) holds two writes to `/tmp/asylum-05/out`: `keep.txt` and `drop.txt`. Inspect both petitions, **permit** `keep.txt`, and **deny** `drop.txt`.
 
 ## What to do

@@ -1,5 +1,9 @@
 # Trial 7: The boss
 
+> *All's well that ends better.*
+>
+> — J.R.R. Tolkien, *The Lord of the Rings*
+
 **Goal:** Defeat `examples/asylum/07-boss/ritual.yaml` (`asylum-07`)—one ritual combining a real model step, two file grants, a 2-request **mana** ceiling, a held write, and a verified receipt.
 
 Like a good first boss, it beats you twice before you find the real fix:
