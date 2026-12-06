@@ -920,7 +920,7 @@ impl<'a> Cur<'a> {
     }
 
     fn peek(&self) -> Option<&'a str> {
-        self.a.get(self.i).map(|s| s.as_str())
+        self.a.get(self.i).map(std::string::String::as_str)
     }
     fn next(&mut self) -> Option<&'a str> {
         let t = self.peek();
@@ -1044,9 +1044,8 @@ pub fn parse_cli(args: &[String]) -> Result<Op, ParseError> {
 fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     let mut cur = Cur { a: args, i: 0, verb: "", clauses: BTreeMap::new() };
     let mut op = Op::default();
-    let first = match cur.next() {
-        Some(f) => f,
-        None => return Err(cur.err(0, "no command given", "summonr help")),
+    let Some(first) = cur.next() else {
+        return Err(cur.err(0, "no command given", "summonr help"));
     };
     let verb = match first {
         "--help" | "-h" => "help",
@@ -1069,33 +1068,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     // not hide help; everything after it is validated by the normal clause
     // parser so unknown flags, repeated clauses, and stray words fail (exit 2).
     if let Some(rel) = args[1..help_limit].iter().position(|a| a == "--help" || a == "-h") {
-        let help_pos = 1 + rel;
-        op.help = true;
-        let before = &args[1..help_pos];
-        op.positionals = before
-            .iter()
-            .enumerate()
-            .take_while(|(i, t)| !cur.is_clause_start(t, i + 1) && *t != "-h")
-            .map(|(_, token)| token.clone())
-            .collect();
-        let mut returning_seen = false;
-        if before.iter().any(|a| a == "--json") {
-            op.json = true;
-        }
-        if before.windows(2).any(|w| w[0] == "returning" && w[1] == "json") {
-            op.json = true;
-            returning_seen = true;
-        }
-        if before.windows(3).any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json") {
-            op.json = true;
-        }
-        cur.i = help_pos + 1;
-        parse_clauses(&mut cur, &mut op, &mut returning_seen)?;
-        check_response_timing(&cur, &op, returning_seen)?;
-        if executable {
-            check_command_clauses(&cur, &op)?;
-        }
-        return Ok(op);
+        return parse_help_invocation(args, 1 + rel, &mut cur, op, executable);
     }
     if first == "dataset" && cur.next() != Some("export") {
         return Err(cur.err(1, "expected dataset export", "dataset export FILE"));
@@ -1159,6 +1132,55 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     if executable {
         check_command_clauses(&cur, &op)?;
     }
+    validate_command_constraints(&cur, &op, verb, dashdash, positional_start, last, args.len())?;
+    Ok(op)
+}
+
+fn parse_help_invocation(
+    args: &[String],
+    help_pos: usize,
+    cur: &mut Cur,
+    mut op: Op,
+    executable: bool,
+) -> Result<Op, ParseError> {
+    op.help = true;
+    let before = &args[1..help_pos];
+    op.positionals = before
+        .iter()
+        .enumerate()
+        .take_while(|(i, t)| !cur.is_clause_start(t, i + 1) && *t != "-h")
+        .map(|(_, token)| token.clone())
+        .collect();
+    let mut returning_seen = false;
+    if before.iter().any(|a| a == "--json") {
+        op.json = true;
+    }
+    if before.windows(2).any(|w| w[0] == "returning" && w[1] == "json") {
+        op.json = true;
+        returning_seen = true;
+    }
+    if before.windows(3).any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json") {
+        op.json = true;
+    }
+    cur.i = help_pos + 1;
+    parse_clauses(cur, &mut op, &mut returning_seen)?;
+    check_response_timing(cur, &op, returning_seen)?;
+    if executable {
+        check_command_clauses(cur, &op)?;
+    }
+    Ok(op)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_command_constraints(
+    cur: &Cur,
+    op: &Op,
+    verb: &str,
+    dashdash: Option<usize>,
+    positional_start: usize,
+    last: usize,
+    args_len: usize,
+) -> Result<(), ParseError> {
     if verb == "possess" {
         let sub = op.positionals.first().map(String::as_str);
         match sub {
@@ -1228,11 +1250,11 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     }
     if verb == "grant" && op.positionals.first().is_some_and(|s| s == "list")
         && op.scopes.is_empty() && !op.confirm
-        && op != (Op { verb: op.verb.clone(), positionals: op.positionals.clone(), json: op.json, ..Op::default() })
+        && *op != (Op { verb: op.verb.clone(), positionals: op.positionals.clone(), json: op.json, ..Op::default() })
     {
         return Err(cur.err(last, "allow list takes only an optional ritual name and JSON output", "allow list [RITUAL] [--json]"));
     }
-    if op.confirm && (verb != "grant" || op != (Op {
+    if op.confirm && (verb != "grant" || *op != (Op {
         verb: op.verb.clone(),
         positionals: op.positionals.clone(),
         json: op.json,
@@ -1278,7 +1300,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
             "",
         ));
     }
-    if let Some((max, why)) = positional_limit(verb, &op) {
+    if let Some((max, why)) = positional_limit(verb, op) {
         if let Some(word) = op.positionals.get(max) {
             // Positionals occupy a contiguous prefix immediately after the verb.
             return Err(cur.err(positional_start + max, format!("unexpected word `{word}`: {why}"), ""));
@@ -1363,9 +1385,9 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     }
     if verb == "attune" {
         if op.positionals.is_empty() {
-            return Err(cur.err(usize::from(args.len() > 1), "attune takes one <provider>/<model>", ""));
+            return Err(cur.err(usize::from(args_len > 1), "attune takes one <provider>/<model>", ""));
         }
-        if op != (Op {
+        if *op != (Op {
             verb: op.verb.clone(),
             positionals: op.positionals.clone(),
             json: op.json,
@@ -1378,7 +1400,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
             return Err(cur.err(index, "attune accepts only the JSON output clause", "probe PROVIDER/MODEL --json"));
         }
     }
-    if op.check_all && op != (Op {
+    if op.check_all && *op != (Op {
         verb: "inscribe".into(),
         json: op.json,
         check_all: true,
@@ -1390,10 +1412,10 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     }
     if op.positionals.is_empty() && !op.check_all && !(verb == "banish" && op.all) {
         if let Some(what) = required_target_kind(verb) {
-            return Err(cur.err(usize::from(args.len() > 1), format!("this command needs {what}"), ""));
+            return Err(cur.err(usize::from(args_len > 1), format!("this command needs {what}"), ""));
         }
     }
-    Ok(op)
+    Ok(())
 }
 
 fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
@@ -1572,17 +1594,12 @@ fn parse_clauses(
             return Err(cur.err(pos, "--boundaries cannot be combined with --repo or --since", ""));
         }
 
+        if parse_value_clause(clause, cur, pos, attached, is_flag, op)?
+            || parse_flag_clause(clause, cur, pos, op, returning_seen)?
+        {
+            continue;
+        }
         match clause {
-            "help" => {
-                if op.help {
-                    return Err(cur.err(pos, "help is given more than once", ""));
-                }
-                op.help = true;
-            }
-            "through" => {
-                let v = value(cur, pos, attached, is_flag, "through ollama/model")?;
-                set_once(&mut op.model, v, cur, pos, "the model")?;
-            }
             "at" => assignments(
                 cur,
                 pos,
@@ -1600,22 +1617,6 @@ fn parse_clauses(
                 &mut op.into,
                 "into folder=Receipts",
             )?,
-            "as" => {
-                let v = value(cur, pos, attached, is_flag, "as inbox-rite")?;
-                set_once(&mut op.name, v, cur, pos, "the name")?;
-            }
-            "to" => {
-                let v = value(cur, pos, attached, is_flag, "to \"task text\"")?;
-                set_once(&mut op.task, v, cur, pos, "the task")?;
-            }
-            "key" => {
-                let v = value(cur, pos, attached, is_flag, "key ed25519:…")?;
-                set_once(&mut op.key, v, cur, pos, "the key")?;
-            }
-            "tsa-ca" => {
-                let v = value(cur, pos, attached, is_flag, "tsa-ca ./ca.pem")?;
-                set_once(&mut op.tsa_ca, v, cur, pos, "the timestamp CA file")?;
-            }
             // `--under DIR` is `--on under=DIR`: a file or sight grant for
             // any root beneath DIR.
             "under" => {
@@ -1623,74 +1624,6 @@ fn parse_clauses(
                 if op.on.insert("under".into(), v).is_some() {
                     return Err(cur.err(pos, "name one directory with `--under`", "--under /home/me/Work"));
                 }
-            }
-            "via" => {
-                let v = value(cur, pos, attached, is_flag, "via lab")?;
-                set_once(&mut op.via, v, cur, pos, "the peer")?;
-            }
-            "socket" => {
-                let v = value(cur, pos, attached, is_flag, "socket /run/summonr-agents/agent.sock")?;
-                set_once(&mut op.socket, v, cur, pos, "the agent socket path")?;
-            }
-            "children" => {
-                let v = value(cur, pos, attached, is_flag, "children s-1234")?;
-                set_once(&mut op.children, v, cur, pos, "the parent run")?;
-            }
-            "url" => {
-                let v = value(cur, pos, attached, is_flag, "url http://host:port")?;
-                set_once(&mut op.url, v, cur, pos, "the URL")?;
-            }
-            "pact" => {
-                let v = value(cur, pos, attached, is_flag, "pact order-parts")?;
-                set_once(&mut op.pact, v, cur, pos, "the pact")?;
-            }
-            "attuning" => {
-                let v = value(cur, pos, attached, is_flag, "attuning PROVIDER")?;
-                set_once(&mut op.attune, v, cur, pos, "the attunement provider")?;
-            }
-            "because" => {
-                let v = value(cur, pos, attached, is_flag, "because \"the reason\"")?;
-                set_once(&mut op.reason, v, cur, pos, "the reason")?;
-            }
-            "file" => {
-                let v = value(cur, pos, attached, is_flag, "file ./notes.txt")?;
-                set_once(&mut op.file, v, cur, pos, "the file path")?;
-            }
-            "schema" => {
-                let v = value(cur, pos, attached, is_flag, "schema '{\"type\":\"object\"}'")?;
-                set_once(&mut op.schema, v, cur, pos, "the schema")?;
-            }
-            "session" => {
-                let v = value(cur, pos, attached, is_flag, "session m-1234")?;
-                set_once(&mut op.session, v, cur, pos, "the session ID")?;
-            }
-            "format" => {
-                let v = value(cur, pos, attached, is_flag, "--format json")?;
-                set_once(&mut op.format, v, cur, pos, "the output format")?;
-            }
-            "parent" => {
-                let v = value(cur, pos, attached, is_flag, "parent root")?;
-                set_once(&mut op.parent, v, cur, pos, "the parent")?;
-            }
-            "scope" => {
-                let v = value(cur, pos, attached, is_flag, "scope scope.json")?;
-                set_once(&mut op.scope, v, cur, pos, "the scope file")?;
-            }
-            "signing" => {
-                let v = value(cur, pos, attached, is_flag, "signing root.key")?;
-                set_once(&mut op.signing, v, cur, pos, "the signing key file")?;
-            }
-            "custody" => {
-                let v = value(cur, pos, attached, is_flag, "custody device")?;
-                set_once(&mut op.custody, v, cur, pos, "the custody")?;
-            }
-            "template" => {
-                let v = value(cur, pos, attached, is_flag, "template admin")?;
-                set_once(&mut op.template, v, cur, pos, "the template")?;
-            }
-            "expires" => {
-                let v = value(cur, pos, attached, is_flag, "expires 30d")?;
-                set_once(&mut op.expires, v, cur, pos, "the expiry duration")?;
             }
             "seq" => {
                 let v = value(cur, pos, attached, is_flag, "seq 1")?;
@@ -1704,270 +1637,206 @@ fn parse_clauses(
                     return Err(cur.err(pos, "seq is given more than once", ""));
                 }
             }
-            "against" => {
-                let v = value(cur, pos, attached, is_flag, "against ./set.yaml")?;
-                set_once(&mut op.against, v, cur, pos, "the assay set")?;
-            }
-            "replaying" => {
-                let v = value(cur, pos, attached, is_flag, "replaying ./c.json")?;
-                set_once(&mut op.replay, v, cur, pos, "the cassette path")?;
-            }
-            "recording" => {
-                let v = value(cur, pos, attached, is_flag, "recording ./c.json")?;
-                set_once(&mut op.record, v, cur, pos, "the cassette path")?;
-            }
-            "within" => {
-                let v = value(cur, pos, attached, is_flag, "within 5m")?;
-                set_once(&mut op.timeout, v, cur, pos, "the wait timeout")?;
-            }
-            "returning" => {
-                if *returning_seen {
-                    return Err(cur.err(pos, "response timing is given more than once", ""));
-                }
-                *returning_seen = true;
-                if cur.peek() == Some("json") {
-                    if op.json {
-                        return Err(cur.err(cur.i, "JSON output is given more than once", ""));
-                    }
-                    cur.next();
-                    op.json = true;
-                }
-            }
-            "then" => {
-                if cur.peek() != Some("return") {
-                    return Err(cur.err(
-                        pos,
-                        "`then` must be followed by `return`",
-                        "then return json",
-                    ));
-                }
-                cur.next();
-                if op.wait {
-                    return Err(cur.err(pos, "response timing is given more than once", ""));
-                }
-                op.wait = true;
-                if cur.peek() == Some("json") {
-                    if op.json {
-                        return Err(cur.err(cur.i, "JSON output is given more than once", ""));
-                    }
-                    cur.next();
-                    op.json = true;
-                }
-            }
-            "wait" => {
-                if op.wait {
-                    return Err(cur.err(pos, "response timing is given more than once", ""));
-                }
-                op.wait = true;
-            }
-            "json" => {
-                if op.json {
-                    return Err(cur.err(pos, "JSON output is given more than once", ""));
-                }
-                op.json = true;
-            }
-            "dry-run" => {
-                if op.dry_run {
-                    return Err(cur.err(pos, "dry-run is given more than once", ""));
-                }
-                op.dry_run = true;
-            }
-            "check-all" => {
-                if op.check_all {
-                    return Err(cur.err(pos, "check all is given more than once", ""));
-                }
-                op.check_all = true;
-            }
-            "replacement" => {
-                if op.replace {
-                    return Err(cur.err(pos, "replacement is given more than once", ""));
-                }
-                op.replace = true;
-            }
-            "confirm" => {
-                if op.confirm {
-                    return Err(cur.err(pos, "confirm is given more than once", ""));
-                }
-                op.confirm = true;
-            }
-            "unbound" => {
-                if op.unbound {
-                    return Err(cur.err(pos, "unbound is given more than once", ""));
-                }
-                op.unbound = true;
-            }
-            "hash" => {
-                let v = value(cur, pos, attached, is_flag, "hash H")?;
-                set_once(&mut op.expected_hash, v, cur, pos, "the ritual hash")?;
-            }
-            "repo" => {
-                let v = value(cur, pos, attached, is_flag, "repo PATH")?;
-                set_once(&mut op.demo_repo, v, cur, pos, "the demo repository")?;
-            }
-            "since" => {
-                let v = value(cur, pos, attached, is_flag, "since DATE")?;
-                let slot = if op.verb == "exhume" { &mut op.dataset_since } else { &mut op.demo_since };
-                set_once(slot, v, cur, pos, "the start date")?;
-            }
-            "ritual" | "until" | "outcome" => {
-                let v = value(cur, pos, attached, is_flag, "ritual NAME / until DATE / outcome STATE")?;
-                let slot = match clause {
-                    "ritual" => &mut op.dataset_ritual,
-                    "until" => &mut op.dataset_until,
-                    _ => &mut op.dataset_outcome,
-                };
-                set_once(slot, v, cur, pos, clause)?;
-            }
-            "fingerprints-only" => {
-                if op.fingerprints_only {
-                    return Err(cur.err(pos, "fingerprints-only is given more than once", ""));
-                }
-                op.fingerprints_only = true;
-            }
-            "boundaries" => {
-                if op.boundaries {
-                    return Err(cur.err(pos, "boundaries is given more than once", ""));
-                }
-                op.boundaries = true;
-            }
-            "benchmark" => {
-                if op.benchmark {
-                    return Err(cur.err(pos, "benchmark is given more than once", ""));
-                }
-                op.benchmark = true;
-            }
-            "yes" => {
-                if op.yes {
-                    return Err(cur.err(pos, "yes is given more than once", ""));
-                }
-                op.yes = true;
-            }
-            "strict" => {
-                if op.strict {
-                    return Err(cur.err(pos, "strict is given more than once", ""));
-                }
-                op.strict = true;
-            }
-            "simulating" => {
-                if op.simulate {
-                    return Err(cur.err(pos, "simulation is given more than once", ""));
-                }
-                op.simulate = true;
-            }
-            "baseline" => {
-                if op.baseline {
-                    return Err(cur.err(pos, "baseline is given more than once", ""));
-                }
-                op.baseline = true;
-            }
-            "live" => {
-                if op.live {
-                    return Err(cur.err(pos, "live mode is given more than once", ""));
-                }
-                op.live = true;
-            }
-            "brief" => {
-                if op.brief {
-                    return Err(cur.err(pos, "brief is given more than once", ""));
-                }
-                op.brief = true;
-            }
-            "recursive" => {
-                if op.recursive {
-                    return Err(cur.err(pos, "recursive is given more than once", ""));
-                }
-                op.recursive = true;
-            }
-            "tethered" => {
-                if op.cancel_on_drop {
-                    return Err(cur.err(pos, "tethered is given more than once", ""));
-                }
-                op.cancel_on_drop = true;
-            }
-            "from" => {
-                let v = value(cur, pos, attached, is_flag, "from mail selecting read")?;
-                if op.scopes.iter().any(|s| s.reagent == v) {
-                    return Err(cur.err(
-                        pos,
-                        format!("reagent `{v}` is scoped more than once"),
-                        "",
-                    ));
-                }
-                op.scopes.push(ReagentScope {
-                    reagent: v,
-                    ..Default::default()
-                });
-                scope_open = true;
-            }
-            "selecting" => {
-                if !scope_open {
-                    return Err(cur.err(
-                        pos,
-                        "no reagent scope is open",
-                        "from mail selecting read",
-                    ));
-                }
-                let mut names: Vec<String> = Vec::new();
-                if is_flag {
-                    let v = value(cur, pos, attached, true, "--select read,search")?;
-                    after_select = Some((cur.i, v.clone()));
-                    names.extend(v.split(',').filter(|s| !s.is_empty()).map(String::from));
-                } else {
-                    while let Some(t) = cur.peek() {
-                        if cur.is_clause_start(t, cur.i) {
-                            break;
-                        }
-                        cur.next();
-                        names.push(t.to_string());
-                    }
-                }
-                if names.is_empty() {
-                    return Err(cur.err(
-                        pos,
-                        "expects at least one tool name",
-                        "selecting read search",
-                    ));
-                }
-                let scope = op.scopes.last_mut().unwrap();
-                for n in names {
-                    if scope.select.contains(&n) {
-                        return Err(cur.err(
-                            pos,
-                            format!("tool `{n}` is selected more than once"),
-                            "",
-                        ));
-                    }
-                    scope.select.push(n);
-                }
-            }
-            "pending" => {
-                if op.pending_fences {
-                    return Err(cur.err(pos, "pending is given more than once", ""));
-                }
-                op.pending_fences = true;
-            }
-            "all" => {
-                if scope_open {
-                    op.scopes.last_mut().unwrap().all = true;
-                } else if matches!(op.verb.as_str(), "petition" | "banish" | "help" | "fence") {
-                    // Include every target for these commands.
-                    op.all = true;
-                } else {
-                    return Err(cur.err(pos, "no reagent scope is open", "from mail all"));
-                }
-            }
-            "version" => {
-                let v = value(cur, pos, attached, is_flag, "version 3")?;
-                let n = number(&v, cur, pos)?;
-                if scope_open {
-                    let scope = op.scopes.last_mut().unwrap();
-                    set_once(&mut scope.version, n, cur, pos, "the reagent version")?;
-                } else {
-                    set_once(&mut op.version, n, cur, pos, "the version")?;
-                }
+            "from" | "selecting" | "all" | "version" => {
+                parse_scope_clause(
+                    clause,
+                    cur,
+                    pos,
+                    attached,
+                    is_flag,
+                    op,
+                    &mut scope_open,
+                    &mut after_select,
+                )?;
             }
             _ => unreachable!("clause table and match are out of step"),
         }
+    }
+    Ok(())
+}
+
+fn set_flag(slot: &mut bool, cur: &Cur, pos: usize, label: &str) -> Result<(), ParseError> {
+    if *slot {
+        return Err(cur.err(pos, format!("{label} is given more than once"), ""));
+    }
+    *slot = true;
+    Ok(())
+}
+
+fn parse_value_clause(
+    clause: &str,
+    cur: &mut Cur,
+    pos: usize,
+    attached: Option<&str>,
+    is_flag: bool,
+    op: &mut Op,
+) -> Result<bool, ParseError> {
+    let (slot, example, label): (&mut Option<String>, &str, &str) = match clause {
+        "through" => (&mut op.model, "through ollama/model", "the model"),
+        "as" => (&mut op.name, "as inbox-rite", "the name"),
+        "to" => (&mut op.task, "to \"task text\"", "the task"),
+        "key" => (&mut op.key, "key ed25519:…", "the key"),
+        "tsa-ca" => (&mut op.tsa_ca, "tsa-ca ./ca.pem", "the timestamp CA file"),
+        "via" => (&mut op.via, "via lab", "the peer"),
+        "socket" => (&mut op.socket, "socket /run/summonr-agents/agent.sock", "the agent socket path"),
+        "children" => (&mut op.children, "children s-1234", "the parent run"),
+        "url" => (&mut op.url, "url http://host:port", "the URL"),
+        "pact" => (&mut op.pact, "pact order-parts", "the pact"),
+        "attuning" => (&mut op.attune, "attuning PROVIDER", "the attunement provider"),
+        "because" => (&mut op.reason, "because \"the reason\"", "the reason"),
+        "file" => (&mut op.file, "file ./notes.txt", "the file path"),
+        "schema" => (&mut op.schema, "schema '{\"type\":\"object\"}'", "the schema"),
+        "session" => (&mut op.session, "session m-1234", "the session ID"),
+        "format" => (&mut op.format, "--format json", "the output format"),
+        "parent" => (&mut op.parent, "parent root", "the parent"),
+        "scope" => (&mut op.scope, "scope scope.json", "the scope file"),
+        "signing" => (&mut op.signing, "signing root.key", "the signing key file"),
+        "custody" => (&mut op.custody, "custody device", "the custody"),
+        "template" => (&mut op.template, "template admin", "the template"),
+        "expires" => (&mut op.expires, "expires 30d", "the expiry duration"),
+        "against" => (&mut op.against, "against ./set.yaml", "the assay set"),
+        "replaying" => (&mut op.replay, "replaying ./c.json", "the cassette path"),
+        "recording" => (&mut op.record, "recording ./c.json", "the cassette path"),
+        "within" => (&mut op.timeout, "within 5m", "the wait timeout"),
+        "hash" => (&mut op.expected_hash, "hash H", "the ritual hash"),
+        "repo" => (&mut op.demo_repo, "repo PATH", "the demo repository"),
+        "since" => {
+            let slot = if op.verb == "exhume" { &mut op.dataset_since } else { &mut op.demo_since };
+            (slot, "since DATE", "the start date")
+        }
+        "ritual" => (&mut op.dataset_ritual, "ritual NAME / until DATE / outcome STATE", "ritual"),
+        "until" => (&mut op.dataset_until, "ritual NAME / until DATE / outcome STATE", "until"),
+        "outcome" => (&mut op.dataset_outcome, "ritual NAME / until DATE / outcome STATE", "outcome"),
+        _ => return Ok(false),
+    };
+    let v = value(cur, pos, attached, is_flag, example)?;
+    set_once(slot, v, cur, pos, label)?;
+    Ok(true)
+}
+
+fn parse_flag_clause(
+    clause: &str,
+    cur: &mut Cur,
+    pos: usize,
+    op: &mut Op,
+    returning_seen: &mut bool,
+) -> Result<bool, ParseError> {
+    match clause {
+        "help" => set_flag(&mut op.help, cur, pos, "help")?,
+        "returning" => {
+            set_flag(returning_seen, cur, pos, "response timing")?;
+            if cur.peek() == Some("json") {
+                set_flag(&mut op.json, cur, cur.i, "JSON output")?;
+                cur.next();
+            }
+        }
+        "then" => {
+            if cur.peek() != Some("return") {
+                return Err(cur.err(pos, "`then` must be followed by `return`", "then return json"));
+            }
+            cur.next();
+            set_flag(&mut op.wait, cur, pos, "response timing")?;
+            if cur.peek() == Some("json") {
+                set_flag(&mut op.json, cur, cur.i, "JSON output")?;
+                cur.next();
+            }
+        }
+        "wait" => set_flag(&mut op.wait, cur, pos, "response timing")?,
+        "json" => set_flag(&mut op.json, cur, pos, "JSON output")?,
+        "dry-run" => set_flag(&mut op.dry_run, cur, pos, "dry-run")?,
+        "check-all" => set_flag(&mut op.check_all, cur, pos, "check all")?,
+        "replacement" => set_flag(&mut op.replace, cur, pos, "replacement")?,
+        "confirm" => set_flag(&mut op.confirm, cur, pos, "confirm")?,
+        "unbound" => set_flag(&mut op.unbound, cur, pos, "unbound")?,
+        "fingerprints-only" => set_flag(&mut op.fingerprints_only, cur, pos, "fingerprints-only")?,
+        "boundaries" => set_flag(&mut op.boundaries, cur, pos, "boundaries")?,
+        "benchmark" => set_flag(&mut op.benchmark, cur, pos, "benchmark")?,
+        "yes" => set_flag(&mut op.yes, cur, pos, "yes")?,
+        "strict" => set_flag(&mut op.strict, cur, pos, "strict")?,
+        "simulating" => set_flag(&mut op.simulate, cur, pos, "simulation")?,
+        "baseline" => set_flag(&mut op.baseline, cur, pos, "baseline")?,
+        "live" => set_flag(&mut op.live, cur, pos, "live mode")?,
+        "brief" => set_flag(&mut op.brief, cur, pos, "brief")?,
+        "recursive" => set_flag(&mut op.recursive, cur, pos, "recursive")?,
+        "tethered" => set_flag(&mut op.cancel_on_drop, cur, pos, "tethered")?,
+        "pending" => set_flag(&mut op.pending_fences, cur, pos, "pending")?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_scope_clause(
+    clause: &str,
+    cur: &mut Cur,
+    pos: usize,
+    attached: Option<&str>,
+    is_flag: bool,
+    op: &mut Op,
+    scope_open: &mut bool,
+    after_select: &mut Option<(usize, String)>,
+) -> Result<(), ParseError> {
+    match clause {
+        "from" => {
+            let v = value(cur, pos, attached, is_flag, "from mail selecting read")?;
+            if op.scopes.iter().any(|s| s.reagent == v) {
+                return Err(cur.err(pos, format!("reagent `{v}` is scoped more than once"), ""));
+            }
+            op.scopes.push(ReagentScope {
+                reagent: v,
+                ..Default::default()
+            });
+            *scope_open = true;
+        }
+        "selecting" => {
+            if !*scope_open {
+                return Err(cur.err(pos, "no reagent scope is open", "from mail selecting read"));
+            }
+            let mut names: Vec<String> = Vec::new();
+            if is_flag {
+                let v = value(cur, pos, attached, true, "--select read,search")?;
+                *after_select = Some((cur.i, v.clone()));
+                names.extend(v.split(',').filter(|s| !s.is_empty()).map(String::from));
+            } else {
+                while let Some(t) = cur.peek() {
+                    if cur.is_clause_start(t, cur.i) {
+                        break;
+                    }
+                    cur.next();
+                    names.push(t.to_string());
+                }
+            }
+            if names.is_empty() {
+                return Err(cur.err(pos, "expects at least one tool name", "selecting read search"));
+            }
+            let scope = op.scopes.last_mut().unwrap();
+            for n in names {
+                if scope.select.contains(&n) {
+                    return Err(cur.err(pos, format!("tool `{n}` is selected more than once"), ""));
+                }
+                scope.select.push(n);
+            }
+        }
+        "all" => {
+            if *scope_open {
+                op.scopes.last_mut().unwrap().all = true;
+            } else if matches!(op.verb.as_str(), "petition" | "banish" | "help" | "fence") {
+                op.all = true;
+            } else {
+                return Err(cur.err(pos, "no reagent scope is open", "from mail all"));
+            }
+        }
+        "version" => {
+            let v = value(cur, pos, attached, is_flag, "version 3")?;
+            let n = number(&v, cur, pos)?;
+            if *scope_open {
+                let scope = op.scopes.last_mut().unwrap();
+                set_once(&mut scope.version, n, cur, pos, "the reagent version")?;
+            } else {
+                set_once(&mut op.version, n, cur, pos, "the version")?;
+            }
+        }
+        _ => unreachable!(),
     }
     Ok(())
 }

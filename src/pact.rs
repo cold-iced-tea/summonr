@@ -210,13 +210,13 @@ pub fn check_shape(t: &Terms) -> Vec<String> {
     if let Some(r) = &t.checks.ritual {
         match crate::ritual::parse_file(&r.source) {
             Ok(def) if crate::ritual::content_hash(&def) != r.hash => {
-                errors.push(format!("acceptance ritual `{}`: its source does not match its hash", r.name))
+                errors.push(format!("acceptance ritual `{}`: its source does not match its hash", r.name));
             }
             Ok(def) if def.ritual != r.name => {
-                errors.push(format!("acceptance ritual is named `{}` in its source, `{}` in the terms", def.ritual, r.name))
+                errors.push(format!("acceptance ritual is named `{}` in its source, `{}` in the terms", def.ritual, r.name));
             }
             Ok(def) if def.bindings.values().any(|b| b.document.is_some()) => {
-                errors.push(format!("acceptance ritual `{}` must be self-contained and cannot reference external document files", r.name))
+                errors.push(format!("acceptance ritual `{}` must be self-contained and cannot reference external document files", r.name));
             }
             Ok(_) => {}
             Err(e) => errors.push(format!("acceptance ritual `{}`: {e}", r.name)),
@@ -354,7 +354,7 @@ pub fn check_next(thread: &[Entry], next: &Entry, t: &Terms) -> Result<(), Strin
     let state = if state == Some(Kind::End) && was_agreed { Some(Kind::Agree) } else { state };
     let need = |want: Side, what: &str| if side == want { Ok(()) } else { Err(format!("only the {what} may sign `{:?}`", next.kind).to_lowercase()) };
     match (state, next.kind) {
-        (None, Kind::Offer) => return Ok(()),
+        (None, Kind::Offer) | (Some(Kind::Offer), Kind::End) => return Ok(()),
         (None, _) => return Err("a thread starts with an offer".into()),
         (Some(Kind::End | Kind::Decline), _) => return Err("the pact has ended; nothing may follow".into()),
         (Some(Kind::Offer), Kind::Agree | Kind::Decline) => {
@@ -364,7 +364,6 @@ pub fn check_next(thread: &[Entry], next: &Entry, t: &Terms) -> Result<(), Strin
                 Ok(())
             };
         }
-        (Some(Kind::Offer), Kind::End) => return Ok(()),
         (Some(Kind::Offer), _) => return Err("nothing but agree, decline, or end may follow an offer".into()),
         (Some(_), Kind::Offer | Kind::Agree | Kind::Decline) => return Err("the pact is already agreed".into()),
         (Some(_), Kind::Call | Kind::Decide | Kind::Accept | Kind::Reject) => need(Side::Caller, "caller")?,

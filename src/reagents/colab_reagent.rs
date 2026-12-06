@@ -5,10 +5,9 @@
 
 use crate::mcp_reagent;
 use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
-use crate::util::{ColabConfig, McpReagentConfig};
+use crate::util::{sha256_hex, ColabConfig, McpReagentConfig};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -108,7 +107,7 @@ fn validate_proxy_url(raw: &str) -> Result<String, Fail> {
     }
     let is_loopback = matches!(
         parsed.host_str(),
-        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
     );
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
         return Err(Fail::Failed("colab runtime proxy URL must use https://".into()));
@@ -237,18 +236,6 @@ fn fetch_runtime_connection(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| Fail::Failed("get_runtime response missing connectionInfo.token".into()))?;
     Ok((validate_proxy_url(url)?, token.to_string()))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let digest = h.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn is_retryable_capacity(msg: &str) -> bool {
@@ -590,9 +577,7 @@ fn execute_wait(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Resul
                     "attempts": attempt,
                 }));
             }
-            Err(msg) if is_deadline_exceeded(&msg) => {
-                continue;
-            }
+            Err(msg) if is_deadline_exceeded(&msg) => {}
             Err(msg) => {
                 if msg.contains("cancelled") {
                     return Err(Fail::Cancelled);

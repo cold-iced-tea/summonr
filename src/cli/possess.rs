@@ -552,7 +552,6 @@ mod tests {
             self.calls.borrow_mut().push((method.to_string(), params));
             match method {
                 "possession_start" => Ok(json!({"id": "po-test123"})),
-                "possession_end" => Ok(json!({})),
                 _ => Ok(json!({})),
             }
         }

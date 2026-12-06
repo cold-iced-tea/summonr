@@ -2424,9 +2424,8 @@ fn mcp_cold_start_checks_the_recorded_database_writer() {
     let db = Connection::open(paths.db()).unwrap();
     db.execute("UPDATE core_meta SET value='0.2.0-test' WHERE key='last_written_version'", []).unwrap();
     assert!(check_mcp_start_version(&paths, "0.2.0-test").is_ok());
-    let error = match crate::cli::core::connect_mcp(&paths) {
-        Ok(_) => panic!("MCP must refuse a cold start with a different writer"),
-        Err(error) => error,
+    let Err(error) = crate::cli::core::connect_mcp(&paths) else {
+        panic!("MCP must refuse a cold start with a different writer");
     };
     assert_eq!(error.code, "core_version_mismatch");
     assert!(error.message.contains("0.2.0-test"), "{error:?}");

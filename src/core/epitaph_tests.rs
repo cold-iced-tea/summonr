@@ -187,7 +187,7 @@ fn deleted_elegy_is_not_checkable_not_tampered() {
 
 /// Rewrite the whole chain with the real key, as a dishonest owner could.
 fn reseal_all(h: &Home, change_first: impl Fn(&mut Value)) {
-    reseal_all_core(&h.core, change_first)
+    reseal_all_core(&h.core, change_first);
 }
 
 pub(super) fn reseal_all_core(core: &Core, change_first: impl Fn(&mut Value)) {

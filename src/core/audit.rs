@@ -702,8 +702,8 @@ impl Core {
             "bundle_hash": bundle_hash,
             "signature": sig,
         });
-        let audit_count = body["audit_log"].as_array().map(|a| a.len()).unwrap_or(0);
-        let epitaph_count = body["epitaphs"].as_array().map(|a| a.len()).unwrap_or(0);
+        let audit_count = body["audit_log"].as_array().map(std::vec::Vec::len).unwrap_or(0);
+        let epitaph_count = body["epitaphs"].as_array().map(std::vec::Vec::len).unwrap_or(0);
 
         let rendered_ndjson = if fmt == "ndjson" {
             let mut lines = Vec::with_capacity(audit_count + 1);

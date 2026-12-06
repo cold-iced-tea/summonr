@@ -182,6 +182,6 @@ mod lifecycle;
 mod thread;
 #[cfg(test)]
 pub(in crate::core) use calls::next_poll_ms;
-pub(in crate::core) use calls::{PactPart, PactTag};
+pub(crate) use calls::{PactPart, PactTag};
 use calls::used;
 use lifecycle::{Row, Which};

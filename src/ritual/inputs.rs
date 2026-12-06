@@ -31,16 +31,17 @@ pub(super) fn coerce(name: &str, decl: &InputDecl, raw: &Value) -> Result<Value,
             json!(n)
         }
         ("decimal", _) => return Err(bad("a decimal")),
-        ("boolean", Value::Bool(_)) => raw.clone(),
+        ("boolean", Value::Bool(_))
+        | ("string", Value::String(_))
+        | ("list" | "array", Value::Array(_))
+        | ("object", Value::Object(_)) => raw.clone(),
         ("boolean", Value::String(s)) => match s.as_str() {
             "true" => json!(true),
             "false" => json!(false),
             _ => return Err(bad("true or false")),
         },
         ("boolean", _) => return Err(bad("true or false")),
-        ("string", Value::String(_)) => raw.clone(),
         ("string", _) => return Err(bad("a string")),
-        ("list" | "array", Value::Array(_)) => raw.clone(),
         ("list" | "array", Value::String(s)) => {
             let v: Value =
                 serde_json::from_str(s).map_err(|_| bad("a JSON list such as '[\"a\",\"b\"]'"))?;
@@ -50,7 +51,6 @@ pub(super) fn coerce(name: &str, decl: &InputDecl, raw: &Value) -> Result<Value,
             v
         }
         ("list" | "array", _) => return Err(bad("a list")),
-        ("object", Value::Object(_)) => raw.clone(),
         ("object", Value::String(s)) => {
             let v: Value = serde_json::from_str(s).map_err(|_| bad("a JSON object such as '{\"a\":1}'"))?;
             if !v.is_object() {
@@ -242,7 +242,7 @@ fn expand_schema_depth(v: Value, depth: usize) -> Result<Value, String> {
                 }))
             } else if crate::schema::nullable_type_pair(&arr).is_some() {
                 Ok(json!({"type": arr}))
-            } else if arr.iter().all(|x| x.is_string()) {
+            } else if arr.iter().all(serde_json::Value::is_string) {
                 Ok(json!({"type": "string", "enum": arr}))
             } else {
                 Ok(json!({"enum": arr}))

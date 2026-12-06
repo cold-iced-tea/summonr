@@ -23,9 +23,8 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
             },
         ),
         (Some("export"), 4) => {
-            let (from, to) = match (p[1].parse::<i64>(), p[2].parse::<i64>()) {
-                (Ok(f), Ok(t)) => (f, t),
-                _ => return finish(Err(RpcErr::syntax("use: epitaph export FROM TO FILE")), op.json, |_| {}),
+            let (Ok(from), Ok(to)) = (p[1].parse::<i64>(), p[2].parse::<i64>()) else {
+                return finish(Err(RpcErr::syntax("use: epitaph export FROM TO FILE")), op.json, |_| {});
             };
             let res = client.call("epitaph_export", json!({"from": from, "to": to})).and_then(|d| {
                 std::fs::write(&p[3], serde_json::to_string_pretty(&d).unwrap())
@@ -128,7 +127,7 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
         }),
         (Some("drop"), 2) => finish(client.call("witness_drop", json!({"name": p[1]})), op.json, |d| println!("ward {} dropped", s(d, "name"))),
         (Some("tsa"), 2) => finish(client.call("witness_tsa", json!({"url": p[1]})), op.json, |d| {
-            println!("{} {} timestamped head #{}", paint(Ink::Verdigris, "✓"), s(d, "url"), d["seq"])
+            println!("{} {} timestamped head #{}", paint(Ink::Verdigris, "✓"), s(d, "url"), d["seq"]);
         }),
         (Some("compare"), n) if n >= 1 => {
             let peers: Vec<&str> = p[1..].iter().map(String::as_str).collect();
@@ -166,7 +165,7 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
             }
         }
         (Some(peer), 1) => finish(client.call("witness_to", json!({"peer": peer})), op.json, |d| {
-            println!("{} {} witnessed head #{}", paint(Ink::Verdigris, "✓"), s(d, "peer"), d["seq"])
+            println!("{} {} witnessed head #{}", paint(Ink::Verdigris, "✓"), s(d, "peer"), d["seq"]);
         }),
         _ => finish(
             Err::<Value, _>(RpcErr::syntax("use: witness PEER | witness accept NAME key K | witness list | witness drop NAME | witness tsa URL | witness compare [PEER...] [--live]")),
@@ -270,7 +269,7 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
             .and_then(|b| epitaph::verify_reveal(&b, &file["reveal"]));
         return match checked {
             Ok(()) => finish(Ok(json!({"ok": true})), op.json, |_| {
-                println!("{} {} of {} matches its epitaph", paint(Ink::Verdigris, "✓"), s(&file["reveal"], "part"), s(&file["reveal"], "run"))
+                println!("{} {} of {} matches its epitaph", paint(Ink::Verdigris, "✓"), s(&file["reveal"], "part"), s(&file["reveal"], "run"));
             }),
             Err(why) => failed(why, op.json),
         };
@@ -283,11 +282,11 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
         Err((seq, why)) => failed(format!("epitaph {seq}: {why}"), op.json),
         Ok(last) => match p.get(1) {
             None => finish(Ok(json!({"ok": true, "last": last})), op.json, |_| {
-                println!("{} the exported chain verifies through #{last}", paint(Ink::Verdigris, "✓"))
+                println!("{} the exported chain verifies through #{last}", paint(Ink::Verdigris, "✓"));
             }),
             Some(m) => match epitaph::parse_mark(m).ok_or("not a chain mark".to_string()).and_then(|mk| epitaph::verify_mark(&file, &mk)) {
                 Ok(n) => finish(Ok(json!({"ok": true, "added_since": n})), op.json, |_| {
-                    println!("{} The chain still contains this mark. {} added since.", paint(Ink::Verdigris, "✓"), count(n as u64, "epitaph", "epitaphs"))
+                    println!("{} The chain still contains this mark. {} added since.", paint(Ink::Verdigris, "✓"), count(n as u64, "epitaph", "epitaphs"));
                 }),
                 Err(why) => failed(why, op.json),
             },

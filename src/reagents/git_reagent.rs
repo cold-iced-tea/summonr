@@ -227,7 +227,7 @@ impl Drain {
                 if n == 0 {
                     break;
                 }
-                let mut b = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut b = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 b.extend_from_slice(&chunk[..n]);
                 // Trim only now and then, so keeping the end stays cheap.
                 if let Some(k) = keep {
@@ -245,7 +245,7 @@ impl Drain {
     /// What was read, once the stream closed or the grace period ran out.
     fn finish(self, until: Instant, keep: Option<usize>) -> String {
         let _ = self.done.recv_timeout(until.saturating_duration_since(Instant::now()));
-        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        let b = self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let from = keep.map_or(0, |k| b.len().saturating_sub(k));
         String::from_utf8_lossy(&b[from..]).into_owned()
     }
@@ -335,13 +335,7 @@ const SUMMARY_BYTES: usize = 300;
 /// A short, bounded description of changed paths for messages:
 /// `a.txt`, or `42 paths: a.txt, b.txt and 40 more`.
 pub(crate) fn change_summary(changed: &[String]) -> String {
-    fn cut(s: &str, max: usize) -> &str {
-        let mut end = s.len().min(max);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        &s[..end]
-    }
+    let cut = crate::util::truncate_bytes;
     match changed {
         [] => String::new(),
         [one] => cut(one, SUMMARY_BYTES).to_string(),
@@ -889,11 +883,10 @@ impl Reagent for Git {
             "status" => s(json!({"repo": repo, "worktree": {"type": "string", "minLength": 1, "maxLength": 4096}}), &["repo"]),
             "ahead_behind" => s(json!({"repo": repo, "from": name_s, "to": name_s}), &["repo", "from", "to"]),
             "merge_ff" => s(json!({"repo": repo, "branch": name_s, "expect": {"type": "string", "minLength": 40, "maxLength": 64}}), &["repo", "branch"]),
-            "merged" | "remote_head" | "push" | "delete_branch" | "delete_remote_branch" | "worktree_for" | "branch_exists" => {
+            "merged" | "remote_head" | "push" | "delete_branch" | "delete_remote_branch" | "worktree_for" | "branch_exists" | "worktree_add" => {
                 s(json!({"repo": repo, "branch": name_s}), &["repo", "branch"])
             }
-            "info" | "cleanup_plan" => s(json!({"repo": repo}), &["repo"]),
-            "worktree_add" => s(json!({"repo": repo, "branch": name_s}), &["repo", "branch"]),
+            "info" | "cleanup_plan" | "worktrees" | "branches" | "fetch" => s(json!({"repo": repo}), &["repo"]),
             "commit" => s(json!({"repo": repo, "branch": name_s, "message": {"type": "string", "minLength": 1, "maxLength": 10000}}), &["repo", "branch", "message"]),
             "hash_paths" => s(json!({
                 "repo": repo,
@@ -912,7 +905,6 @@ impl Reagent for Git {
             }), &["repo", "branch", "patch"]),
             "remove_worktree" => s(json!({"repo": repo, "path": {"type": "string", "minLength": 1, "maxLength": 4096}}), &["repo", "path"]),
             "head" => s(json!({"repo": repo, "ref": name_s}), &["repo", "ref"]),
-            "worktrees" | "branches" | "fetch" => s(json!({"repo": repo}), &["repo"]),
             _ => return None,
         })
     }
@@ -1009,7 +1001,37 @@ impl Reagent for Git {
                 git(cfg, main, &["fetch", "--quiet", &r.remote], d)?;
                 Ok(json!({"fetched": true}))
             }
-            "merge_ff" => {
+            "merge_ff" => op_merge_ff(cfg, r, main, args, auth, d),
+            "push" => {
+                let branch = arg(args, "branch")?;
+                let tip = write_tip(cfg, main, branch, auth)?;
+                let refspec = format!("{tip}:refs/heads/{branch}");
+                git(cfg, main, &[
+                    "push", "--quiet", "--no-follow-tags", "--recurse-submodules=no",
+                    &r.remote, &refspec,
+                ], d)?;
+                Ok(json!({"branch": branch, "commit": tip}))
+            }
+            "delete_branch" => op_delete_branch(cfg, r, main, args, d),
+            "delete_remote_branch" => op_delete_remote_branch(cfg, r, main, args, d),
+            "remove_worktree" => op_remove_worktree(cfg, r, main, args, d),
+            "worktree_add" => op_worktree_add(cfg, r, main, args, d),
+            "commit" => op_commit(cfg, r, args, auth, d),
+            "hash_paths" => {
+                let path = checkout_path(cfg, r, args, d)?;
+                let paths = args["paths"]
+                    .as_array()
+                    .ok_or_else(|| Fail::Invalid("`paths` must be an array of relative paths".into()))?;
+                hash_checkout_paths(&path, paths, auth)
+            }
+            "diff" => op_diff(cfg, r, main, args, d),
+            "apply_patch" => op_apply_patch(cfg, r, args, d),
+            other => Err(Fail::Failed(format!("reagent `git` has no tool `{other}`"))),
+        }
+    }
+}
+
+fn op_merge_ff(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, auth: &Authority, d: Option<Instant>) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
                 let (on, changed) = checkout_state(cfg, main, d)?;
                 if on.as_deref() != Some(r.trunk.as_str()) {
@@ -1053,18 +1075,9 @@ impl Reagent for Git {
                 git(cfg, main, &["merge", "--ff-only", "--quiet", &tip], d)?;
                 let commit = git(cfg, main, &["rev-parse", "HEAD"], d)?;
                 Ok(json!({"trunk": r.trunk, "commit": commit.trim()}))
-            }
-            "push" => {
-                let branch = arg(args, "branch")?;
-                let tip = write_tip(cfg, main, branch, auth)?;
-                let refspec = format!("{tip}:refs/heads/{branch}");
-                git(cfg, main, &[
-                    "push", "--quiet", "--no-follow-tags", "--recurse-submodules=no",
-                    &r.remote, &refspec,
-                ], d)?;
-                Ok(json!({"branch": branch, "commit": tip}))
-            }
-            "delete_branch" => {
+}
+
+fn op_delete_branch(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
                 if branch == r.trunk {
                     return Err(Fail::Invalid(format!("refusing to delete the trunk ({branch})")));
@@ -1087,8 +1100,9 @@ impl Reagent for Git {
                     return Ok(json!({"deleted": branch}));
                 }
                 Err(Fail::Invalid(format!("`{branch}` is not fully merged into {}", r.trunk)))
-            }
-            "delete_remote_branch" => {
+}
+
+fn op_delete_remote_branch(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
                 if branch == r.trunk {
                     return Err(Fail::Invalid(format!("refusing to delete the remote trunk ({branch})")));
@@ -1122,8 +1136,9 @@ impl Reagent for Git {
                     d,
                 )?;
                 Ok(json!({"deleted": branch, "remote": r.remote, "existed": true}))
-            }
-            "remove_worktree" => {
+}
+
+fn op_remove_worktree(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
                 let want = arg(args, "path")?;
                 let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
                 let target = canon(Path::new(want));
@@ -1155,8 +1170,9 @@ impl Reagent for Git {
                 let path = w.path.to_string_lossy().into_owned();
                 git(cfg, main, &["worktree", "remove", &path], d)?;
                 Ok(json!({"removed": path}))
-            }
-            "worktree_add" => {
+}
+
+fn op_worktree_add(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
                 let (on, _) = checkout_state(cfg, main, d)?;
                 if on.as_deref() != Some(r.trunk.as_str()) {
@@ -1207,8 +1223,9 @@ impl Reagent for Git {
                 git(cfg, main, &["worktree", "add", "--quiet", "-b", branch, &target, &r.trunk], d)?;
                 let commit = git(cfg, &path, &["rev-parse", "HEAD"], d)?;
                 Ok(json!({"path": path, "branch": branch, "commit": commit.trim()}))
-            }
-            "commit" => {
+}
+
+fn op_commit(cfg: &Config, r: &RepoConfig, args: &Value, auth: &Authority, d: Option<Instant>) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
                 let message = arg(args, "message")?;
                 if message.trim().is_empty() {
@@ -1278,15 +1295,9 @@ impl Reagent for Git {
                 })?;
                 let commit = git(cfg, &w.path, &["rev-parse", "HEAD"], d)?;
                 Ok(json!({"commit": commit.trim(), "files": changed}))
-            }
-            "hash_paths" => {
-                let path = checkout_path(cfg, r, args, d)?;
-                let paths = args["paths"]
-                    .as_array()
-                    .ok_or_else(|| Fail::Invalid("`paths` must be an array of relative paths".into()))?;
-                hash_checkout_paths(&path, paths, auth)
-            }
-            "diff" => {
+}
+
+fn op_diff(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
                 const MAX_DIFF_BYTES: usize = 256 * 1024;
                 let branch = arg(args, "branch")?;
                 let base_ref = args
@@ -1341,8 +1352,9 @@ impl Reagent for Git {
                     "patch": out,
                     "files": files,
                 }))
-            }
-            "apply_patch" => {
+}
+
+fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>) -> Result<Value, Fail> {
                 let branch = arg(args, "branch")?;
                 let w = commit_worktree(cfg, r, branch, d)?;
                 let patch = args["patch"]
@@ -1430,10 +1442,6 @@ impl Reagent for Git {
                         }))
                     }
                 }
-            }
-            other => Err(Fail::Failed(format!("reagent `git` has no tool `{other}`"))),
-        }
-    }
 }
 
 const MAX_HASH_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -1523,783 +1531,5 @@ fn hash_checkout_paths(root: &Path, paths: &[Value], auth: &Authority) -> Result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::git_fixture::{commit, dirty, fixture, fixture_at, sh, Fixture};
-    use serde_json::json;
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-
-    fn grants_all() -> Vec<crate::ritual::Grant> {
-        TOOLS.iter().map(|t| reagent::need("git", t.name, &[], &[])).collect()
-    }
-
-    fn call(f: &Fixture, tool: &str, args: Value) -> Result<Value, Fail> {
-        let grants = grants_all();
-        let selected = Mutex::new(HashSet::new());
-        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(&f.cfg) , summon_id: None };
-        Git.call(None, tool, &args, &auth)
-    }
-
-    #[test]
-    fn status_reports_clean_and_changed() {
-        let f = fixture();
-        let s = call(&f, "status", json!({"repo": "demo"})).unwrap();
-        assert_eq!(s["branch"], "master");
-        assert_eq!(s["clean"], true);
-        dirty(&f.main(), "a.txt");
-        let s = call(&f, "status", json!({"repo": "demo"})).unwrap();
-        assert_eq!(s["clean"], false);
-        assert_eq!(s["changed"], json!(["a.txt"]));
-        let wt = call(&f, "status", json!({"repo": "demo", "worktree": f.feature().to_str().unwrap()})).unwrap();
-        assert_eq!(wt["branch"], "feature");
-        assert_eq!(wt["clean"], true);
-    }
-
-    #[test]
-    fn status_refuses_a_worktree_it_does_not_list() {
-        let f = fixture();
-        let e = call(&f, "status", json!({"repo": "demo", "worktree": "/tmp"})).unwrap_err();
-        assert!(matches!(e, Fail::Denied(_)), "{e:?}");
-    }
-
-    #[test]
-    fn ahead_behind_counts() {
-        let f = fixture();
-        let ab = call(&f, "ahead_behind", json!({"repo": "demo", "from": "master", "to": "feature"})).unwrap();
-        assert_eq!((ab["ahead"].as_i64(), ab["behind"].as_i64()), (Some(0), Some(1)));
-    }
-
-    #[test]
-    fn merged_detects_containment() {
-        let f = fixture();
-        assert_eq!(call(&f, "merged", json!({"repo": "demo", "branch": "feature"})).unwrap()["merged"], false);
-        sh(&f.main(), &["merge", "-q", "--ff-only", "feature"]);
-        assert_eq!(call(&f, "merged", json!({"repo": "demo", "branch": "feature"})).unwrap()["merged"], true);
-    }
-
-    #[test]
-    fn head_and_remote_head() {
-        let f = fixture();
-        let local = call(&f, "head", json!({"repo": "demo", "ref": "master"})).unwrap();
-        assert_eq!(local["commit"].as_str().unwrap().len(), 40);
-        let remote = call(&f, "remote_head", json!({"repo": "demo", "branch": "master"})).unwrap();
-        assert_eq!(remote["commit"], local["commit"]);
-        assert_eq!(call(&f, "remote_head", json!({"repo": "demo", "branch": "feature"})).unwrap()["commit"], Value::Null);
-    }
-
-    #[test]
-    fn worktrees_lists_main_and_feature() {
-        let f = fixture();
-        let list = call(&f, "worktrees", json!({"repo": "demo"})).unwrap();
-        let list = list.as_array().unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0]["main"], true);
-        assert_eq!(list[0]["branch"], "master");
-        assert_eq!(list[1]["main"], false);
-        assert_eq!(list[1]["branch"], "feature");
-        assert_eq!(list[1]["clean"], true);
-    }
-
-    #[test]
-    fn branches_marks_merged_and_current() {
-        let f = fixture();
-        let b = call(&f, "branches", json!({"repo": "demo"})).unwrap();
-        let by = |n: &str| b.as_array().unwrap().iter().find(|x| x["name"] == n).unwrap().clone();
-        assert_eq!(by("master")["current"], true);
-        assert_eq!(by("feature")["merged"], false);
-    }
-
-    #[test]
-    fn repos_lists_configured_names() {
-        let f = fixture();
-        assert_eq!(call(&f, "repos", json!({})).unwrap(), json!(["demo"]));
-    }
-
-    #[test]
-    fn unknown_repo_is_denied() {
-        let f = fixture();
-        assert!(matches!(call(&f, "status", json!({"repo": "nope"})), Err(Fail::Denied(_))));
-    }
-
-    #[test]
-    fn bad_names_refused() {
-        let f = fixture();
-        for bad in ["-delete", "../x", "a b", "a..b", "x.lock", "@{u}", "x/", ""] {
-            assert!(call(&f, "merged", json!({"repo": "demo", "branch": bad})).is_err(), "{bad}");
-            assert!(valid_ref_name(bad).is_err(), "{bad}");
-        }
-        assert!(valid_ref_name("feature/one-2").is_ok());
-    }
-
-    #[test]
-    fn paths_with_spaces_and_unicode_work() {
-        let f = fixture_at("with space/ü");
-        assert_eq!(call(&f, "status", json!({"repo": "demo"})).unwrap()["clean"], true);
-        assert_eq!(call(&f, "worktrees", json!({"repo": "demo"})).unwrap().as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn fetch_changes_no_local_branch() {
-        let f = fixture();
-        let before = sh(&f.main(), &["rev-parse", "master"]);
-        // Someone else pushes to origin.
-        let other = f.root.join("other");
-        sh(&f.root, &["clone", "-q", "origin.git", "other"]);
-        commit(&other, "c.txt", "three");
-        sh(&other, &["push", "-q", "origin", "master"]);
-        assert_eq!(call(&f, "fetch", json!({"repo": "demo"})).unwrap()["fetched"], true);
-        assert_eq!(sh(&f.main(), &["rev-parse", "master"]), before, "local master untouched");
-        let ab = call(&f, "ahead_behind", json!({"repo": "demo", "from": "master", "to": "origin/master"})).unwrap();
-        assert_eq!(ab["behind"], 1);
-    }
-
-    // ------------------------------------------------------------- writes
-
-    #[test]
-    fn merge_ff_fast_forwards() {
-        let f = fixture();
-        let out = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        assert_eq!(out["commit"], sh(&f.feature(), &["rev-parse", "HEAD"]).as_str());
-        assert_eq!(sh(&f.main(), &["rev-parse", "master"]), sh(&f.feature(), &["rev-parse", "HEAD"]));
-    }
-
-    #[test]
-    fn merge_ff_refuses_non_ff() {
-        let f = fixture();
-        commit(&f.main(), "m.txt", "diverge");
-        let before = sh(&f.main(), &["rev-parse", "master"]);
-        let e = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
-        assert!(e.message().contains("does not fast-forward"), "{}", e.message());
-        assert_eq!(sh(&f.main(), &["rev-parse", "master"]), before);
-    }
-
-    #[test]
-    fn merge_ff_refuses_dirty_main() {
-        let f = fixture();
-        dirty(&f.main(), "a.txt");
-        let e = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
-        assert!(e.message().contains("uncommitted changes") && e.message().contains("a.txt"), "{}", e.message());
-        assert_eq!(std::fs::read_to_string(f.main().join("a.txt")).unwrap(), "uncommitted work");
-    }
-
-    #[test]
-    fn push_updates_remote() {
-        let f = fixture();
-        call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        let out = call(&f, "push", json!({"repo": "demo", "branch": "master"})).unwrap();
-        assert_eq!(call(&f, "remote_head", json!({"repo": "demo", "branch": "master"})).unwrap()["commit"], out["commit"]);
-    }
-
-    #[test]
-    fn push_rejected_by_hook_is_failed() {
-        let f = fixture();
-        let hook = f.origin().join("hooks/pre-receive");
-        std::fs::write(&hook, "#!/bin/sh\necho 'protected branch' >&2\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        let e = call(&f, "push", json!({"repo": "demo", "branch": "master"})).unwrap_err();
-        assert!(matches!(e, Fail::Failed(_)), "{e:?}");
-    }
-
-    #[test]
-    fn delete_branch_refuses_unmerged_and_trunk() {
-        let f = fixture();
-        assert!(call(&f, "delete_branch", json!({"repo": "demo", "branch": "master"})).unwrap_err().message().contains("trunk"));
-        sh(&f.main(), &["branch", "loose", "master"]);
-        sh(&f.main(), &["worktree", "add", "-q", "../wt-loose", "loose"]);
-        commit(&f.root.join("wt-loose"), "l.txt", "unmerged");
-        sh(&f.main(), &["worktree", "remove", "../wt-loose"]);
-        assert!(call(&f, "delete_branch", json!({"repo": "demo", "branch": "loose"})).unwrap_err().message().contains("not fully merged"));
-        sh(&f.main(), &["branch", "done", "master"]);
-        assert_eq!(call(&f, "delete_branch", json!({"repo": "demo", "branch": "done"})).unwrap()["deleted"], "done");
-    }
-
-    #[test]
-    fn delete_branch_accepts_branch_merged_into_remote_trunk() {
-        let f = fixture();
-        // Push feature, merge it into bare remote's master without advancing local master.
-        call(&f, "push", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        let tip = sh(&f.feature(), &["rev-parse", "HEAD"]);
-        sh(&f.origin(), &["update-ref", "refs/heads/master", &tip]);
-        call(&f, "fetch", json!({"repo": "demo"})).unwrap();
-        let path = f.feature().to_string_lossy().into_owned();
-        call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap();
-        // Local master is still behind origin/master, yet feature is merged into origin/master.
-        let out = call(&f, "delete_branch", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        assert_eq!(out["deleted"], "feature");
-        assert_eq!(call(&f, "branch_exists", json!({"repo": "demo", "branch": "feature"})).unwrap()["exists"], false);
-    }
-
-    #[test]
-    fn delete_remote_branch_refuses_trunk_and_unmerged_and_deletes_merged() {
-        let f = fixture();
-        // Refuses trunk.
-        let err = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "master"})).unwrap_err();
-        assert!(err.message().contains("trunk"), "{}", err.message());
-
-        // Refuses an unmerged remote branch.
-        call(&f, "push", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        let err = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
-        assert!(err.message().contains("not fully merged"), "{}", err.message());
-        assert!(call(&f, "remote_head", json!({"repo": "demo", "branch": "feature"})).unwrap()["commit"].is_string());
-
-        // Once merged into remote trunk and fetched, deletes the remote branch.
-        let tip = sh(&f.feature(), &["rev-parse", "HEAD"]);
-        sh(&f.origin(), &["update-ref", "refs/heads/master", &tip]);
-        call(&f, "fetch", json!({"repo": "demo"})).unwrap();
-        let out = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        assert_eq!(out, json!({"deleted": "feature", "remote": "origin", "existed": true}));
-        assert_eq!(call(&f, "remote_head", json!({"repo": "demo", "branch": "feature"})).unwrap()["commit"], Value::Null);
-
-        // Calling again when already absent succeeds cleanly with existed: false.
-        let again = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        assert_eq!(again, json!({"deleted": "feature", "remote": "origin", "existed": false}));
-    }
-
-    #[test]
-    fn remove_worktree_refuses_dirty_and_main() {
-        let f = fixture();
-        let main = f.main().to_string_lossy().into_owned();
-        assert!(call(&f, "remove_worktree", json!({"repo": "demo", "path": main})).unwrap_err().message().contains("main checkout"));
-        dirty(&f.feature(), "b.txt");
-        let path = f.feature().to_string_lossy().into_owned();
-        assert!(call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap_err().message().contains("uncommitted changes"));
-        assert_eq!(std::fs::read_to_string(f.feature().join("b.txt")).unwrap(), "uncommitted work");
-        sh(&f.feature(), &["checkout", "--", "b.txt"]);
-        call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap();
-        assert!(!f.feature().exists());
-    }
-
-    #[test]
-    fn no_forbidden_flags_in_source() {
-        let src = include_str!("git_reagent.rs");
-        let code = &src[..src.find("#[cfg(test)]").unwrap()];
-        // As git arguments; `"clean"` alone is also a JSON field name, so the
-        // `clean` command is matched where it would start a git call.
-        for bad in ["\"--force\"", "\"-f\"", "\"-D\"", "\"reset\"", "\"stash\"", "&[\"clean\"", "\"rebase\"", "\"switch\"", "\"checkout\""] {
-            assert!(!code.contains(bad), "forbidden {bad} in git_reagent.rs");
-        }
-    }
-
-
-    // ------------------------------------------------------ final-review fixes
-
-    fn ignore(path: &std::path::Path, pattern: &str) {
-        let mut text = std::fs::read_to_string(path.join(".git/info/exclude")).unwrap_or_default();
-        text.push_str(pattern);
-        text.push('\n');
-        std::fs::create_dir_all(path.join(".git/info")).unwrap();
-        std::fs::write(path.join(".git/info/exclude"), text).unwrap();
-    }
-
-    #[test]
-    fn merge_ff_refuses_to_overwrite_an_ignored_file() {
-        let f = fixture();
-        // The branch commits `.env`; the main checkout has its own, ignored one.
-        commit(&f.feature(), ".env", "from the branch");
-        ignore(&f.main(), ".env");
-        std::fs::write(f.main().join(".env"), "SECRET").unwrap();
-        let e = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
-        assert!(e.message().contains(".env"), "{}", e.message());
-        assert_eq!(std::fs::read_to_string(f.main().join(".env")).unwrap(), "SECRET");
-    }
-
-    #[test]
-    fn merge_ff_merges_only_the_expected_commit() {
-        let f = fixture();
-        let tested = sh(&f.feature(), &["rev-parse", "HEAD"]);
-        commit(&f.feature(), "late.txt", "after the tests");
-        let e = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature", "expect": tested})).unwrap_err();
-        assert!(e.message().contains("moved"), "{}", e.message());
-        let now = sh(&f.feature(), &["rev-parse", "HEAD"]);
-        let ok = call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature", "expect": now})).unwrap();
-        assert_eq!(ok["commit"], now.as_str());
-    }
-
-    #[test]
-    fn remove_worktree_keeps_ignored_files_unless_disposable() {
-        let mut f = fixture();
-        ignore(&f.main(), ".env.local");
-        ignore(&f.main(), "target/");
-        std::fs::write(f.feature().join(".env.local"), "notes").unwrap();
-        let path = f.feature().to_string_lossy().into_owned();
-        let e = call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap_err();
-        assert!(e.message().contains(".env.local"), "{}", e.message());
-        assert!(f.feature().join(".env.local").exists());
-        let plan = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
-        assert_eq!(plan["worktrees"][0]["action"], "keep", "{plan}");
-        // Build output the owner lists as disposable doesn't block removal.
-        std::fs::remove_file(f.feature().join(".env.local")).unwrap();
-        std::fs::create_dir_all(f.feature().join("target/debug")).unwrap();
-        std::fs::write(f.feature().join("target/debug/x"), "build").unwrap();
-        assert!(call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).is_err(), "target/ isn't disposable yet");
-        f.cfg.repos.get_mut("demo").unwrap().disposable = vec!["target/".into()];
-        sh(&f.main(), &["merge", "-q", "--ff-only", "feature"]);
-        call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap();
-        assert!(!f.feature().exists());
-    }
-
-    #[test]
-    fn cleanup_plan_respects_nested_disposable_paths_and_path_boundaries() {
-        let mut f = fixture();
-        ignore(&f.main(), "book/build/");
-        ignore(&f.main(), "book/build-notes.txt");
-        sh(&f.main(), &["merge", "-q", "--ff-only", "feature"]);
-
-        std::fs::create_dir_all(f.feature().join("book/build")).unwrap();
-        std::fs::write(f.feature().join("book/build/index.html"), "<html>").unwrap();
-
-        // Default disposable is empty: book/build keeps the merged worktree.
-        let plan0 = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
-        assert_eq!(plan0["worktrees"][0]["action"], "keep", "{plan0}");
-        assert!(plan0["worktrees"][0]["reason"].as_str().unwrap().contains("book/build"), "{plan0}");
-
-        // Listed as disposable: merged worktree with only book/build is removable.
-        f.cfg.repos.get_mut("demo").unwrap().disposable = vec!["book/build".into(), "target".into()];
-        let plan1 = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
-        assert_eq!(plan1["worktrees"][0]["action"], "remove", "{plan1}");
-
-        // A sibling path sharing the string prefix (book/build-notes.txt) is NOT disposable.
-        std::fs::write(f.feature().join("book/build-notes.txt"), "keep me").unwrap();
-        let plan2 = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
-        assert_eq!(plan2["worktrees"][0]["action"], "keep", "{plan2}");
-        assert!(plan2["worktrees"][0]["reason"].as_str().unwrap().contains("book/build-notes.txt"), "{plan2}");
-
-        // Removing the non-disposable file lets remove_worktree succeed even with book/build present.
-        std::fs::remove_file(f.feature().join("book/build-notes.txt")).unwrap();
-        let path = f.feature().to_string_lossy().into_owned();
-        call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap();
-        assert!(!f.feature().exists());
-    }
-
-    #[test]
-    fn prunable_and_locked_worktrees_are_reported_and_kept() {
-        let f = fixture();
-        sh(&f.main(), &["worktree", "add", "-q", "-b", "gone", "../wt-gone"]);
-        std::fs::remove_dir_all(f.root.join("wt-gone")).unwrap();
-        sh(&f.main(), &["worktree", "add", "-q", "-b", "held", "../wt-held"]);
-        sh(&f.main(), &["worktree", "lock", "../wt-held"]);
-        let list = call(&f, "worktrees", json!({"repo": "demo"})).unwrap();
-        assert_eq!(list.as_array().unwrap().len(), 4, "{list}");
-        let plan = call(&f, "cleanup_plan", json!({"repo": "demo"})).unwrap();
-        let reason = |b: &str| plan["worktrees"].as_array().unwrap().iter().find(|w| w["branch"] == b).unwrap()["reason"].as_str().unwrap().to_string();
-        assert!(reason("gone").contains("prunable"), "{plan}");
-        assert!(reason("held").contains("locked"), "{plan}");
-        let path = f.root.join("wt-held").to_string_lossy().into_owned();
-        assert!(call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap_err().message().contains("locked"));
-    }
-
-    #[test]
-    fn bounded_output_keeps_only_the_end() {
-        let script = "head -c 4000000 /dev/zero | tr '\\0' x; printf 'the end'";
-        let (code, out, _) = run_bounded_kept("sh", &["-c", script], Path::new("/"), None, 4096, None).unwrap();
-        assert_eq!(code, 0);
-        assert!(out.len() <= 4096 && out.ends_with("the end"), "{} bytes", out.len());
-    }
-
-    #[test]
-    fn change_summary_is_bounded() {
-        assert_eq!(change_summary(&[]), "");
-        assert_eq!(change_summary(&["a.txt".into()]), "a.txt");
-        let many: Vec<String> = (0..200).map(|i| format!("target/generated/module_{i:03}.rs")).collect();
-        let s = change_summary(&many);
-        assert!(s.len() <= 300 && s.starts_with("200 paths: target/generated/module_000.rs") && s.ends_with(" more"), "{s}");
-        let long = vec!["é".repeat(400)];
-        assert!(change_summary(&long).len() <= 300);
-    }
-
-    #[test]
-    fn git_commands_drop_inherited_location_variables() {
-        let mut cfg = Config::default();
-        cfg.http_auth.insert(
-            "api".into(),
-            crate::util::HttpAuthConfig {
-                origin: "https://api.example.com".into(),
-                header: "Authorization".into(),
-                prefix: "Bearer ".into(),
-                token_env: "MY_CUSTOM_HTTP_TOKEN".into(),
-            },
-        );
-        cfg.providers.insert(
-            "p".into(),
-            crate::util::ProviderConfig {
-                kind: "openai".into(),
-                url: "https://llm.example.com".into(),
-                api_key_env: Some("MY_CUSTOM_LLM_KEY".into()),
-                ..Default::default()
-            },
-        );
-        let cmd = command("git", true, Some(&cfg));
-        let envs: std::collections::HashMap<_, _> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
-        for var in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_GLOBAL",
-            "GH_REPO",
-            "GH_HOST",
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "SUMMONR_KEY_PASSPHRASE",
-            "MY_CUSTOM_HTTP_TOKEN",
-            "MY_CUSTOM_LLM_KEY",
-        ] {
-            assert_eq!(envs.get(var), None, "{var} is not passed after env_clear");
-        }
-        assert_eq!(envs.get("SSH_ASKPASS_REQUIRE"), Some(&Some("never".into())));
-        let plain = command("cargo", false, None);
-        assert!(!plain.get_envs().any(|(k, _)| k == "LC_ALL"), "the test command keeps the user's locale");
-    }
-
-    #[test]
-    fn git_child_receives_ssh_auth_sock_only_when_allowlisted() {
-        let dir = std::env::temp_dir();
-        // SAFETY: test-local sentinel values.
-        unsafe {
-            std::env::set_var("SSH_AUTH_SOCK", "/tmp/test-git-ssh.sock");
-            std::env::set_var("OPENAI_API_KEY", "sk-test-never-leak");
-        }
-        let mut cfg = Config::default();
-        let (code, out, _) = run_bounded_as(
-            "sh",
-            &["-c", "printf '%s' \"$SSH_AUTH_SOCK\""],
-            &dir,
-            None,
-            true,
-            Some(&cfg),
-        )
-        .unwrap();
-        assert_eq!(code, 0);
-        assert_eq!(out, "", "SSH_AUTH_SOCK must not reach git child by default");
-
-        cfg.git_env = vec!["SSH_AUTH_SOCK".into()];
-        let (code2, out2, _) = run_bounded_as(
-            "sh",
-            &["-c", "printf '%s' \"$SSH_AUTH_SOCK\""],
-            &dir,
-            None,
-            true,
-            Some(&cfg),
-        )
-        .unwrap();
-        assert_eq!(code2, 0);
-        assert_eq!(out2, "/tmp/test-git-ssh.sock");
-
-        cfg.git_env = vec!["OPENAI_API_KEY".into()];
-        let err = run_bounded_as("sh", &["-c", "true"], &dir, None, true, Some(&cfg)).unwrap_err();
-        assert!(matches!(err, Fail::Invalid(_)), "sensitive var must be refused: {err:?}");
-    }
-
-    #[test]
-    fn a_background_child_cannot_hang_the_run() {
-        let start = Instant::now();
-        let dir = std::env::temp_dir();
-        let (code, out, _) = run_bounded_as("sh", &["-c", "sleep 31.7 & echo started"], &dir, Some(Instant::now() + Duration::from_secs(20)), false, None).unwrap();
-        assert_eq!(code, 0);
-        assert_eq!(out.trim(), "started");
-        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
-        std::thread::sleep(Duration::from_millis(200));
-        let left = Command::new("pgrep").args(["-f", "sleep 31.7"]).output().unwrap();
-        assert!(left.stdout.is_empty(), "the background child was stopped");
-    }
-
-    #[test]
-    fn a_timeout_stops_the_whole_process_group() {
-        let dir = std::env::temp_dir();
-        let r = run_bounded_as("sh", &["-c", "sleep 32.3; true"], &dir, Some(Instant::now() + Duration::from_millis(500)), false, None);
-        assert!(matches!(r, Err(Fail::Exhausted(_))), "{r:?}");
-        std::thread::sleep(Duration::from_millis(200));
-        let left = Command::new("pgrep").args(["-f", "sleep 32.3"]).output().unwrap();
-        assert!(left.stdout.is_empty(), "the grandchild was stopped too");
-    }
-
-
-    // ---------------------------------------------- start-branch / commit-work
-
-    #[test]
-    fn worktree_add_creates_a_sibling_worktree_at_the_trunk() {
-        let f = fixture();
-        let out = call(&f, "worktree_add", json!({"repo": "demo", "branch": "pacts/one"})).unwrap();
-        let path = std::path::PathBuf::from(out["path"].as_str().unwrap());
-        assert_eq!(path, f.root.join("main-pacts-one"));
-        assert_eq!(sh(&path, &["rev-parse", "--abbrev-ref", "HEAD"]), "pacts/one");
-        assert_eq!(out["commit"], sh(&f.main(), &["rev-parse", "master"]).as_str());
-    }
-
-    #[test]
-    fn worktree_add_uses_worktree_root_and_preserves_setgid_group() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mut f = fixture();
-        let wt_root = f.root.join("shared-worktrees");
-        std::fs::create_dir_all(&wt_root).unwrap();
-        std::fs::set_permissions(&wt_root, std::fs::Permissions::from_mode(0o2770)).unwrap();
-        let root_gid = std::fs::metadata(&wt_root).unwrap().gid();
-
-        let cfg_home = f.root.join("cfg-home");
-        std::fs::create_dir_all(cfg_home.join("config")).unwrap();
-        let paths = crate::util::Paths {
-            runtime: cfg_home.join("run"),
-            state: cfg_home.join("state"),
-            config: cfg_home.join("config"),
-        };
-        std::fs::write(
-            paths.config.join("config.yaml"),
-            format!("repos:\n  demo:\n    path: {}\n    worktree_root: relative/dir\n", f.main().display()),
-        )
-        .unwrap();
-        assert!(Config::load(&paths).unwrap_err().contains("existing absolute directory"));
-        std::fs::write(
-            paths.config.join("config.yaml"),
-            format!("repos:\n  demo:\n    path: {}\n    worktree_root: /nonexistent/summonr-wt-root\n", f.main().display()),
-        )
-        .unwrap();
-        assert!(Config::load(&paths).unwrap_err().contains("existing absolute directory"));
-        std::fs::write(
-            paths.config.join("config.yaml"),
-            format!("repos:\n  demo:\n    path: {}\n    worktree_root: {}\n", f.main().display(), wt_root.display()),
-        )
-        .unwrap();
-        assert_eq!(
-            Config::load(&paths).unwrap().repos["demo"].worktree_root.as_deref(),
-            Some(wt_root.to_str().unwrap())
-        );
-
-        f.cfg.repos.get_mut("demo").unwrap().worktree_root = Some(wt_root.to_string_lossy().into_owned());
-        let out = call(&f, "worktree_add", json!({"repo": "demo", "branch": "feat/shared"})).unwrap();
-        let path = std::path::PathBuf::from(out["path"].as_str().unwrap());
-        assert_eq!(path, wt_root.join("feat-shared"));
-        assert!(path.is_dir());
-
-        let wt_meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(wt_meta.gid(), root_gid, "worktree dir must keep root's group");
-        assert_ne!(wt_meta.mode() & 0o2000, 0, "worktree dir must keep setgid bit");
-
-        let new_file = path.join("worker-output.txt");
-        std::fs::write(&new_file, "ok").unwrap();
-        assert_eq!(
-            std::fs::metadata(&new_file).unwrap().gid(),
-            root_gid,
-            "new files in setgid worktree must land with root's group"
-        );
-    }
-
-    #[test]
-    fn worktree_add_refuses_existing_branch_path_and_stale_trunk() {
-        let f = fixture();
-        assert!(call(&f, "worktree_add", json!({"repo": "demo", "branch": "feature"})).unwrap_err().message().contains("already exists"));
-        std::fs::create_dir_all(f.root.join("main-taken")).unwrap();
-        assert!(call(&f, "worktree_add", json!({"repo": "demo", "branch": "taken"})).unwrap_err().message().contains("already exists"));
-        sh(&f.root, &["clone", "-q", "origin.git", "other"]);
-        commit(&f.root.join("other"), "o.txt", "elsewhere");
-        sh(&f.root.join("other"), &["push", "-q", "origin", "master"]);
-        assert!(call(&f, "worktree_add", json!({"repo": "demo", "branch": "fresh"})).unwrap_err().message().contains("behind"));
-    }
-
-    #[test]
-    fn worktree_add_explains_a_remote_without_the_trunk() {
-        let f = fixture();
-        // The likely real case: the remote's trunk was deleted or renamed
-        // after we fetched it, so a stale origin/master is still here.
-        sh(&f.root.join("origin.git"), &["branch", "-m", "master", "main"]);
-        let err = call(&f, "worktree_add", json!({"repo": "demo", "branch": "fresh"})).unwrap_err().message();
-        assert!(err.contains("origin has no branch `master`"), "{err}");
-        assert!(!err.contains("rev-list"), "{err}");
-    }
-
-    #[test]
-    fn commit_commits_everything_in_the_branch_worktree() {
-        let f = fixture();
-        std::fs::write(f.feature().join("b.txt"), "changed").unwrap();
-        std::fs::write(f.feature().join("new.txt"), "new").unwrap();
-        let out = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "-starts with a dash\n\nbody"})).unwrap();
-        assert_eq!(out["commit"], sh(&f.feature(), &["rev-parse", "HEAD"]).as_str());
-        assert_eq!(sh(&f.feature(), &["log", "-1", "--format=%B"]), "-starts with a dash\n\nbody");
-        let mut files: Vec<String> = out["files"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-        files.sort();
-        assert_eq!(files, ["b.txt", "new.txt"]);
-        assert_eq!(call(&f, "status", json!({"repo": "demo", "worktree": f.feature().to_str().unwrap()})).unwrap()["clean"], true);
-    }
-
-    #[test]
-    fn commit_refuses_secrets_and_leaves_them_untouched() {
-        let f = fixture();
-        std::fs::write(f.feature().join(".env"), "TOKEN=1").unwrap();
-        std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
-        let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
-        assert!(e.message().contains(".env"), "{}", e.message());
-        assert_eq!(std::fs::read_to_string(f.feature().join(".env")).unwrap(), "TOKEN=1");
-        assert_eq!(sh(&f.feature(), &["diff", "--cached", "--name-only"]), "", "nothing was staged");
-    }
-
-    #[test]
-    fn commit_refuses_large_files_empty_commits_trunk_and_main() {
-        let f = fixture();
-        std::fs::write(f.feature().join("big.bin"), vec![0u8; 5 * 1024 * 1024 + 1]).unwrap();
-        assert!(call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err().message().contains("big.bin"));
-        std::fs::remove_file(f.feature().join("big.bin")).unwrap();
-        assert!(call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err().message().contains("nothing to commit"));
-        dirty(&f.main(), "a.txt");
-        assert!(call(&f, "commit", json!({"repo": "demo", "branch": "master", "message": "m"})).unwrap_err().message().contains("trunk"));
-        assert!(call(&f, "commit", json!({"repo": "demo", "branch": "nowhere", "message": "m"})).unwrap_err().message().contains("worktree"));
-        assert!(call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "  "})).is_err(), "an empty message");
-    }
-
-
-    #[test]
-    fn commit_refuses_an_unfinished_merge() {
-        let f = fixture();
-        commit(&f.main(), "c.txt", "main side");
-        commit(&f.feature(), "c.txt", "branch side");
-        let _ = Command::new("git").args(["merge", "-q", "master"]).current_dir(f.feature()).output().unwrap();
-        let before = sh(&f.feature(), &["rev-parse", "HEAD"]);
-        let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
-        assert!(e.message().contains("merge"), "{}", e.message());
-        assert_eq!(sh(&f.feature(), &["rev-parse", "HEAD"]), before);
-    }
-
-    #[test]
-    fn commit_checks_oddly_named_files() {
-        let f = fixture();
-        let big = vec![0u8; 5 * 1024 * 1024 + 1];
-        for name in ["q\"x.bin", "a -> b", "tab\tx"] {
-            std::fs::write(f.feature().join(name), &big).unwrap();
-            let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
-            assert!(e.message().contains(name), "{name}: {}", e.message());
-            std::fs::remove_file(f.feature().join(name)).unwrap();
-        }
-    }
-
-    #[test]
-    fn commit_refuses_more_credential_files() {
-        let f = fixture();
-        for name in [".git-credentials", ".netrc", ".npmrc", ".pypirc", ".pgpass", ".envrc", "store.jks", "x.gpg", "secrets.yaml", "service-account-prod.json", "sub/dir/.env"] {
-            let path = f.feature().join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "x").unwrap();
-            let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
-            assert!(e.message().contains(name.rsplit('/').next().unwrap()), "{name}: {}", e.message());
-            std::fs::remove_file(&path).unwrap();
-        }
-    }
-
-    #[test]
-    fn commit_rejects_control_characters_before_staging() {
-        let f = fixture();
-        std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
-        assert!(call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "a\u{0}b"})).is_err());
-        assert_eq!(sh(&f.feature(), &["diff", "--cached", "--name-only"]), "", "nothing was staged");
-    }
-
-    #[test]
-    fn a_failed_commit_says_the_changes_are_staged() {
-        let f = fixture();
-        let hooks = f.main().join(".git/hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\necho hook says no >&2\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(hooks.join("pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
-        let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
-        assert!(e.message().contains("staged") && e.message().contains("nothing was committed"), "{}", e.message());
-    }
-
-    #[test]
-    fn hash_paths_digests_files_and_refuses_symlinks_and_escapes() {
-        let f = fixture();
-        std::fs::write(f.feature().join("pinned.txt"), "v1\n").unwrap();
-        let wt_buf = f.feature();
-        let wt = wt_buf.to_str().unwrap();
-        let first = call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": ["pinned.txt", "absent.txt"]})).unwrap();
-        assert_eq!(first["hashes"]["pinned.txt"], crate::util::sha256_hex(b"v1\n"));
-        assert_eq!(first["hashes"]["absent.txt"], "missing");
-
-        std::fs::write(f.feature().join("pinned.txt"), "v2\n").unwrap();
-        let second = call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": ["pinned.txt", "absent.txt"]})).unwrap();
-        assert_ne!(first["digest"], second["digest"]);
-
-        // Refuses .., absolute, .git, and symlinks.
-        for bad in ["../outside.txt", "/etc/passwd", ".git/config"] {
-            assert!(
-                call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": [bad]})).is_err(),
-                "{bad} must be refused"
-            );
-        }
-        std::os::unix::fs::symlink(f.feature().join("pinned.txt"), f.feature().join("sym.txt")).unwrap();
-        let sym_err = call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": ["sym.txt"]})).unwrap_err();
-        assert!(matches!(sym_err, Fail::Denied(_)), "symlink should be denied: {}", sym_err.message());
-    }
-
-    #[test]
-    fn apply_patch_is_idempotent_and_refuses_escapes_before_writing() {
-        let f = fixture();
-        std::fs::write(f.feature().join("app.txt"), "old\n").unwrap();
-        sh(&f.feature(), &["add", "app.txt"]);
-        sh(&f.feature(), &["commit", "-m", "add app.txt"]);
-
-        let good_patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+good\n";
-        let first = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": good_patch})).unwrap();
-        assert_eq!(first["applied"], true);
-        assert_eq!(first["already_applied"], false);
-        assert_eq!(std::fs::read_to_string(f.feature().join("app.txt")).unwrap(), "good\n");
-        assert_eq!(sh(&f.feature(), &["diff", "--cached", "--name-only"]).trim(), "app.txt");
-
-        // Second call with the same patch is idempotent.
-        let second = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": good_patch})).unwrap();
-        assert_eq!(second["applied"], true);
-        assert_eq!(second["already_applied"], true);
-
-        // Bad patch returns applied: false without erroring.
-        let bad_patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-nonexistent\n+other\n";
-        let bad = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": bad_patch})).unwrap();
-        assert_eq!(bad["applied"], false);
-        assert!(bad["reason"].is_string());
-
-        // Escape patch is Denied before touching the filesystem.
-        let escape_patch = "diff --git a/../escaped.txt b/../escaped.txt\nnew file mode 100644\n--- /dev/null\n+++ b/../escaped.txt\n@@ -0,0 +1 @@\n+nope\n";
-        let err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": escape_patch})).unwrap_err();
-        assert!(matches!(err, Fail::Denied(_)), "escape should be denied: {}", err.message());
-        assert!(!f.feature().parent().unwrap().join("escaped.txt").exists());
-
-        // Trunk branch is refused.
-        let trunk_err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "master", "patch": good_patch})).unwrap_err();
-        assert!(trunk_err.message().contains("trunk"));
-    }
-
-    #[test]
-    fn diff_returns_base_head_patch_files_and_enforces_size_cap() {
-        let f = fixture();
-        std::fs::write(f.feature().join("hello.txt"), "world\n").unwrap();
-        sh(&f.feature(), &["add", "hello.txt"]);
-        sh(&f.feature(), &["commit", "-m", "add hello"]);
-
-        let out = call(&f, "diff", json!({"repo": "demo", "branch": "feature"})).unwrap();
-        assert_eq!(out["base_sha"].as_str().unwrap().len(), 40);
-        assert_eq!(out["head_sha"].as_str().unwrap().len(), 40);
-        assert_ne!(out["base_sha"], out["head_sha"]);
-        assert!(out["files"].as_array().unwrap().contains(&json!("hello.txt")));
-        assert!(out["patch"].as_str().unwrap().contains("+world"));
-
-        // Explicit base equals branch -> empty diff.
-        let empty = call(&f, "diff", json!({"repo": "demo", "branch": "feature", "base": "feature"})).unwrap();
-        assert_eq!(empty["files"], json!([]));
-        assert_eq!(empty["patch"], "");
-
-        // Invalid base ref is refused.
-        assert!(call(&f, "diff", json!({"repo": "demo", "branch": "feature", "base": "--exec"})).is_err());
-
-        // Oversized diff (> 256 KiB) is refused.
-        let big = "x".repeat(300 * 1024);
-        std::fs::write(f.feature().join("big.txt"), big).unwrap();
-        sh(&f.feature(), &["add", "big.txt"]);
-        sh(&f.feature(), &["commit", "-m", "big"]);
-        let err = call(&f, "diff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
-        assert!(err.message().contains("256 KiB"), "{}", err.message());
-    }
-
-}
+#[path = "git_reagent_tests.rs"]
+mod tests;

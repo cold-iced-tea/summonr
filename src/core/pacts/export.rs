@@ -113,7 +113,7 @@ impl Core {
             json!({"v": 1, "kind": "pact-thread", "terms": t, "caller_key": t.caller, "callee_key": t.callee, "entries": entries})
         };
         std::fs::write(&file, serde_json::to_string_pretty(&export).unwrap()).map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))?;
-        Ok(json!({"pact": row.name, "file": file, "entries": export["entries"].as_array().map(|e| e.len())}))
+        Ok(json!({"pact": row.name, "file": file, "entries": export["entries"].as_array().map(std::vec::Vec::len)}))
     }
 
     /// Check an exported thread with keys this core trusts: its own, pinned

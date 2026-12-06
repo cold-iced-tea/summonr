@@ -244,7 +244,7 @@ impl Core {
                     eprintln!("pact: reaction after storing entry on {pact} failed: {}", e.message);
                 }
                 // Forward stored caller entries from the callee to any pinned witnesses.
-                if self.pact_row(pact).ok().is_some_and(|r| r.side == "callee") {
+                if self.pact_row(pact).is_ok_and(|r| r.side == "callee") {
                     self.push_to_witnesses_async(pact, entry.clone());
                 }
                 json!({"stored": "stored"})
@@ -282,7 +282,7 @@ impl Core {
     /// Entry kinds that drive calls.
     pub(super) fn on_received_more(self: &Arc<Self>, pact: &str, e: &Entry) -> Result<(), RpcErr> {
         // Witnesses record the signed thread only; they never execute calls or holds.
-        if self.pact_row(pact).ok().is_some_and(|r| r.side == "witness") {
+        if self.pact_row(pact).is_ok_and(|r| r.side == "witness") {
             return Ok(());
         }
         match e.kind {

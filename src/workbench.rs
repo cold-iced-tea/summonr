@@ -1589,7 +1589,7 @@ mod tests {
         );
         let text = lines
             .iter()
-            .map(|l| l.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
         for label in [

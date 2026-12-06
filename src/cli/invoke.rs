@@ -532,7 +532,7 @@ pub(crate) fn follow_command(op: &Op, client: &mut Client) -> i32 {
                         after = after.max(seq);
                     }
                     if op.json {
-                        println!("{}", item);
+                        println!("{item}");
                     } else {
                         let (mark, ink) = theme::event_mark(s(item, "kind"));
                         println!(

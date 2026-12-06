@@ -216,10 +216,10 @@ return:
         assert_eq!(effects[0].what, "one of mock/fast, ollama/big, mycli/default");
         // Every member is a model site, so fingerprints, rehearsal and assays see them all.
         let sites = model_sites(&good, &none, Some("mock/override"));
-        assert_eq!(sites, ["mock/fast", "ollama/big", "mycli/default"].iter().map(|s| s.to_string()).collect());
+        assert_eq!(sites, ["mock/fast", "ollama/big", "mycli/default"].iter().map(std::string::ToString::to_string).collect());
         // The new fields are omitted when unused, so existing hashes are unchanged.
         let plain = base(json!({"name": "mock/fast", "prompt": "hi"}));
-        let text = canonical_json(&plain).to_string();
+        let text = canonical_json(&plain).clone();
         assert!(!text.contains("one_of") && !text.contains("choose"), "{text}");
         for (model, why) in [
             (json!({"one_of": ["mock/a"], "prompt": "hi"}), "needs `choose`"),
@@ -277,7 +277,7 @@ return:
         let effects = validate(&good, &none, &crate::reagent::tool, 3).unwrap();
         assert!(effects.iter().any(|e| e.what == "one of mock/keyword, mock/zzz"), "{effects:?}");
         let sites = model_sites(&good, &none, None);
-        assert_eq!(sites, ["mock/keyword", "mock/zzz"].iter().map(|s| s.to_string()).collect());
+        assert_eq!(sites, ["mock/keyword", "mock/zzz"].iter().map(std::string::ToString::to_string).collect());
 
         // `mana.requests: 0` still refuses `one_of` + `choose` inside `each`.
         let zero = each_ritual(
@@ -564,13 +564,13 @@ steps:
     #[test]
     fn descend_into_null_is_error() {
         let v = json!({"inputs": {"o": null}});
-        let path: Vec<String> = ["inputs", "o", "score"].iter().map(|s| s.to_string()).collect();
+        let path: Vec<String> = ["inputs", "o", "score"].iter().map(std::string::ToString::to_string).collect();
         let err = descend(v.clone(), &path, &path).unwrap_err();
         assert!(err.contains("inputs.o.score"), "{err}");
         assert!(err.contains("null"), "{err}");
 
         // Leaf null itself is still allowed.
-        let leaf: Vec<String> = ["inputs", "o"].iter().map(|s| s.to_string()).collect();
+        let leaf: Vec<String> = ["inputs", "o"].iter().map(std::string::ToString::to_string).collect();
         assert_eq!(descend(v, &leaf, &leaf).unwrap(), Value::Null);
     }
 

@@ -12,3 +12,7 @@ pub(crate) mod proposal;
 pub(crate) mod session;
 pub(crate) mod trust;
 pub(crate) mod work;
+pub(crate) mod grants;
+pub(crate) mod grimoire;
+pub(crate) mod org;
+pub(crate) mod runs;

@@ -136,7 +136,7 @@ pub(crate) fn request(
         };
     };
     let _ = stream.set_nodelay(true);
-    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let payload = body.map(std::string::ToString::to_string).unwrap_or_default();
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
         t.path, t.authority

@@ -26,3 +26,16 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 
 [profile.release]
 opt-level = 2
+
+[lints.clippy]
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+match_same_arms = "warn"
+unnested_or_patterns = "warn"
+manual_is_variant_and = "warn"
+uninlined_format_args = "warn"
+needless_continue = "warn"
+manual_let_else = "warn"
+nonminimal_bool = "warn"
+unnecessary_semicolon = "warn"
+implicit_clone = "warn"

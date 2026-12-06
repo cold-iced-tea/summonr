@@ -448,7 +448,7 @@ impl Reagent for Files {
         let mut required = vec!["root", "path"];
         match name {
             "read_text" => {
-                properties["max_bytes"] = json!({"type":"integer","minimum":1,"maximum":1048576})
+                properties["max_bytes"] = json!({"type":"integer","minimum":1,"maximum":1048576});
             }
             "read_json" => {
                 properties["max_bytes"] = json!({"type":"integer","minimum":1,"maximum":1048576});
@@ -462,7 +462,7 @@ impl Reagent for Files {
                 properties["ext"] = json!({"type":"string","maxLength":255});
             }
             "list" => {
-                properties["max_entries"] = json!({"type":"integer","minimum":1,"maximum":10000})
+                properties["max_entries"] = json!({"type":"integer","minimum":1,"maximum":10000});
             }
             "write_text" => {
                 properties["text"] = json!({"type":"string","maxLength":1048576});
@@ -473,7 +473,7 @@ impl Reagent for Files {
                 required.push("record");
             }
             _ => return None,
-        };
+        }
         Some(
             json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
         )

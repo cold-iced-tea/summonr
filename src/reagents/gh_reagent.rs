@@ -6,7 +6,7 @@ use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use crate::util::Config;
+use crate::util::{is_commit_sha, truncate_chars as cap_text, Config};
 
 pub struct Gh;
 
@@ -29,14 +29,6 @@ const TOOLS: &[ToolSpec] = &[
 
 const MAX_ISSUE_BODY_CHARS: usize = 65_536;
 const MAX_ISSUE_LIST_LIMIT: u64 = 100;
-
-fn cap_text(s: &str, max_chars: usize) -> String {
-    if s.chars().count() > max_chars {
-        s.chars().take(max_chars).collect()
-    } else {
-        s.to_string()
-    }
-}
 
 fn gh(auth: &Authority, cwd: &Path, args: &[&str]) -> Result<String, Fail> {
     gh_command(config(auth)?, cwd, args, auth.deadline)
@@ -80,9 +72,6 @@ impl PullRequest {
     }
 
     fn is_bound(&self) -> bool {
-        let is_commit_sha = |value: &str| {
-            matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
-        };
         !self.is_cross_repository && self.state == "OPEN"
             && is_commit_sha(&self.head_ref_oid)
             && !self.base_ref_name.is_empty()
@@ -129,10 +118,6 @@ struct PrWithChecks {
     state: String,
     #[serde(default)]
     status_check_rollup: Vec<Value>,
-}
-
-fn is_commit_sha(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn pr_checks(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
@@ -427,7 +412,8 @@ fn issue_comment(auth: &Authority, main: &Path, args: &Value) -> Result<Value, F
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Fail::Invalid("gh.issue_comment requires a non-empty `body`".into()))?;
     let num_s = number.to_string();
-    let key = &crate::util::sha256_hex(body.as_bytes())[..16];
+    let digest = crate::util::sha256_hex(body.as_bytes());
+    let key = crate::util::short_hash(&digest, 16);
     let marker = format!("<!-- summonr-key:{key} -->");
 
     let raw = gh(auth, main, &["issue", "view", &num_s, "--json=comments"])?;

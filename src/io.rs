@@ -584,7 +584,7 @@ impl Io for Replay {
             }
             _ => Err(format!(
                 "no recording for model step `{step}` (request {}); re-record the cassette",
-                &hash[..12]
+                crate::util::short_hash(&hash, 12)
             )),
         }
     }
@@ -616,7 +616,7 @@ impl Io for Replay {
             }) => Err(error.to_fail()),
             _ => Err(reagent::Fail::Failed(format!(
                 "no recording for {operation} (request {}); re-record the cassette",
-                &hash[..12]
+                crate::util::short_hash(&hash, 12)
             ))),
         }
     }
@@ -811,7 +811,7 @@ mod tests {
             &auth,
         ) {
             Err(reagent::Fail::Failed(m)) => {
-                assert!(m.starts_with("cassette could not be saved"), "{m}")
+                assert!(m.starts_with("cassette could not be saved"), "{m}");
             }
             other => panic!("expected save failure, got {other:?}"),
         }

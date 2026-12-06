@@ -803,7 +803,7 @@ fn message_files(dir: &Path) -> Vec<(String, PathBuf)> {
             p.is_file()
                 && matches!(
                     p.extension().and_then(|e| e.to_str()),
-                    Some("eml") | Some("txt")
+                    Some("eml" | "txt")
                 )
         })
         .filter_map(|p| Some((p.file_stem()?.to_str()?.to_string(), p)))

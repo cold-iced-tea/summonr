@@ -108,7 +108,7 @@ pub(crate) fn job_command(op: &Op, client: &mut Client) -> i32 {
         client.call(method, params)
     })();
     finish(result, op.json, |v| {
-        println!("{}", serde_json::to_string_pretty(v).unwrap())
+        println!("{}", serde_json::to_string_pretty(v).unwrap());
     })
 }
 
@@ -125,7 +125,7 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
         (Some("show"), 2) => client.call("pact_show", json!({"pact": arg(1)})),
         (Some("agree"), 2) => client.call("pact_agree", json!({"pact": arg(1)})),
         (Some("decline"), 2) => client.call("pact_decline", json!({"pact": arg(1), "reason": op.reason})),
-        (Some("call"), 2) | (Some("call"), 3) if p.get(2).is_none_or(|w| w == "wait") => {
+        (Some("call"), 2 | 3) if p.get(2).is_none_or(|w| w == "wait") => {
             let wait = op.wait || p.get(2).is_some_and(|w| w == "wait");
             client.call("pact_call", json!({"pact": arg(1), "args": op.args})).and_then(|started| {
                 if wait {
@@ -135,7 +135,7 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
                 }
             })
         }
-        (Some("status"), 3) | (Some("status"), 4) if p.get(3).is_none_or(|w| w == "wait") => {
+        (Some("status"), 3 | 4) if p.get(3).is_none_or(|w| w == "wait") => {
             let wait = op.wait || p.get(3).is_some_and(|w| w == "wait");
             client.call("pact_call_status", json!({"pact": arg(1), "call": call_no(2), "wait_ms": if wait { Some(300_000) } else { None }}))
         }
@@ -254,11 +254,11 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
             "reliquary_show",
             json!({"peer": arg(1), "name": arg(2), "version": op.version}),
         ),
-        (Some("inscribe") | Some("save"), 2) => client.call(
+        (Some("inscribe" | "save"), 2) => client.call(
             "reliquary_inscribe",
             json!({"name": arg(1), "version": op.version, "replace": op.replace}),
         ),
-        (Some("inscribe") | Some("save"), 3) => client.call(
+        (Some("inscribe" | "save"), 3) => client.call(
             "reliquary_inscribe",
             json!({"peer": arg(1), "name": arg(2), "version": op.version, "replace": op.replace}),
         ),
@@ -365,7 +365,7 @@ pub(crate) fn rite_command(op: &Op, client: &mut Client) -> i32 {
         (Some("start"), 2) => {
             client.call("rite_start", json!({"file": abs(&arg(1)), "args": op.args}))
         }
-        (Some("advance") | Some("resume"), 2) => {
+        (Some("advance" | "resume"), 2) => {
             client.call("rite_advance", json!({"rite": arg(1)}))
         }
         (Some("show"), 2) => client.call("rite_show", json!({"rite": arg(1)})),

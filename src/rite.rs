@@ -298,7 +298,7 @@ pub fn prepare_and_validate_rite(
 
         if let Some(ref mut gate) = s.gate {
             match gate.kind {
-                GateKind::Owner => {}
+                GateKind::Owner | GateKind::Assay => {}
                 GateKind::Touchstone => {
                     let Some(ref tr) = gate.ritual else {
                         errors.push(format!(
@@ -326,7 +326,6 @@ pub fn prepare_and_validate_rite(
                         }
                     }
                 }
-                GateKind::Assay => {}
             }
         }
     }

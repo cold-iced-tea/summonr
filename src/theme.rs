@@ -193,7 +193,6 @@ pub fn event_mark(kind: &str) -> (&'static str, Ink) {
         "summon.start" => (if a { ">" } else { "☉" }, Ink::Gold),
         "summon.end" => (if a { "." } else { "∎" }, Ink::Gold),
         "model" => (if a { "~" } else { "✶" }, Ink::Ember),
-        "op" => (if a { "-" } else { "·" }, Ink::Dim),
         "op.refused" | "invalid" | "model.error" => (if a { "!" } else { "✕" }, Ink::Rubric),
         "item" => (if a { "+" } else { "❧" }, Ink::Verdigris),
         "abstain" => (if a { "?" } else { "◌" }, Ink::Gold),
