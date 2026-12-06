@@ -5,14 +5,20 @@ use crate::git_reagent::{allowlisted_env, config, repo, run_bounded_launch, vali
 use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use crate::util::Config;
 
 pub struct Gh;
 
+const DEFAULT_CHECKS_INTERVAL_MS: u64 = 30_000;
+const MAX_CHECKS_INTERVAL_MS: u64 = 300_000;
+const DEFAULT_CHECKS_TIMEOUT_MS: u64 = 2_700_000;
+const MAX_CHECKS_TIMEOUT_MS: u64 = 7_200_000;
+
 const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "gh", name: "pr_for", effect: "read", determinism: "deterministic over live state", description: "The open pull request for a branch, if any" },
     ToolSpec { reagent: "gh", name: "pr_checks", effect: "read", determinism: "deterministic over live state", description: "CI checks for a pull request's head commit" },
+    ToolSpec { reagent: "gh", name: "pr_checks_wait", effect: "read", determinism: "deterministic over live state", description: "Poll CI checks for a pull request until complete, head moves, or timeout" },
     ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "The open pull request for a branch, opening one into the trunk if there is none" },
     ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk" },
     ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit" },
@@ -216,6 +222,80 @@ fn pr_checks(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail>
         "complete": all_complete,
         "passed": all_complete && all_passed,
     }))
+}
+
+fn pr_checks_wait(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    let expect_head = args["expect_head"].as_str();
+    let interval_ms = args["interval_ms"].as_u64().unwrap_or(DEFAULT_CHECKS_INTERVAL_MS);
+    let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(DEFAULT_CHECKS_TIMEOUT_MS);
+    let wait_deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let effective_deadline = match auth.deadline {
+        Some(d) if d < wait_deadline => d,
+        _ => wait_deadline,
+    };
+
+    loop {
+        if crate::cancel::requested() {
+            return Err(Fail::Cancelled);
+        }
+        let snap = pr_checks(auth, main, args)?;
+        let head = snap["head"].as_str().unwrap_or("").to_string();
+        let complete = snap["complete"].as_bool().unwrap_or(false);
+        let passed = snap["passed"].as_bool().unwrap_or(false);
+        let checks = snap["checks"].clone();
+
+        if let Some(want) = expect_head {
+            if head != want {
+                return Ok(json!({
+                    "state": "head_moved",
+                    "head": head,
+                    "complete": complete,
+                    "passed": false,
+                    "checks": checks,
+                }));
+            }
+        }
+        if complete {
+            let state = if passed { "passed" } else { "ci_failed" };
+            return Ok(json!({
+                "state": state,
+                "head": head,
+                "complete": true,
+                "passed": passed,
+                "checks": checks,
+            }));
+        }
+        let now = Instant::now();
+        if now >= effective_deadline {
+            return Ok(json!({
+                "state": "timed_out",
+                "head": head,
+                "complete": false,
+                "passed": false,
+                "checks": checks,
+            }));
+        }
+        let sleep_until = (now + Duration::from_millis(interval_ms)).min(effective_deadline);
+        loop {
+            if crate::cancel::requested() {
+                return Err(Fail::Cancelled);
+            }
+            let cur = Instant::now();
+            if cur >= sleep_until {
+                break;
+            }
+            std::thread::sleep((sleep_until - cur).min(Duration::from_millis(25)));
+        }
+        if Instant::now() >= effective_deadline {
+            return Ok(json!({
+                "state": "timed_out",
+                "head": head,
+                "complete": false,
+                "passed": false,
+                "checks": checks,
+            }));
+        }
+    }
 }
 
 fn label_names(v: &Value) -> Vec<String> {
@@ -440,11 +520,20 @@ impl Reagent for Gh {
             "pr_checks" => json!({"type": "object", "properties": {
                 "repo": repo, "branch": branch, "number": {"type": "integer", "minimum": 1}
             }, "required": ["repo"], "additionalProperties": false}),
+            "pr_checks_wait" => json!({"type": "object", "properties": {
+                "repo": repo,
+                "branch": branch,
+                "number": {"type": "integer", "minimum": 1},
+                "expect_head": {"type": "string", "minLength": 40, "maxLength": 64},
+                "interval_ms": {"type": "integer", "minimum": 1, "maximum": MAX_CHECKS_INTERVAL_MS},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_CHECKS_TIMEOUT_MS}
+            }, "required": ["repo"], "additionalProperties": false}),
             "pr_create" => json!({"type": "object", "properties": {"repo": repo, "branch": branch,
                 "title": {"type": "string", "minLength": 1, "maxLength": 256}, "body": {"type": "string", "maxLength": 65536}},
                 "required": ["repo", "branch", "title", "body"], "additionalProperties": false}),
             "pr_merge" => json!({"type":"object", "properties":{
-                "repo":repo, "branch":branch, "number":{"type":"integer","minimum":1}
+                "repo":repo, "branch":branch, "number":{"type":"integer","minimum":1},
+                "expect_head":{"type":"string","minLength":40,"maxLength":64}
             }, "required":["repo"], "additionalProperties":false}),
             "issue_list" => json!({"type": "object", "properties": {
                 "repo": repo,
@@ -469,9 +558,9 @@ impl Reagent for Gh {
         let repo_name = args["repo"].as_str().ok_or_else(|| Fail::Invalid("`repo` is required".into()))?;
         repo(auth, repo_name)?;
         match (name, args["branch"].as_str(), args["number"].as_u64()) {
-            ("pr_merge" | "pr_checks", None, Some(n)) if n > 0 => (),
-            ("pr_merge" | "pr_checks", Some(branch), None) => valid_ref_name(branch)?,
-            ("pr_merge" | "pr_checks", _, _) => {
+            ("pr_merge" | "pr_checks" | "pr_checks_wait", None, Some(n)) if n > 0 => (),
+            ("pr_merge" | "pr_checks" | "pr_checks_wait", Some(branch), None) => valid_ref_name(branch)?,
+            ("pr_merge" | "pr_checks" | "pr_checks_wait", _, _) => {
                 return Err(Fail::Invalid(format!("gh.{name} requires either branch or number")));
             }
             ("issue_list", _, _) => (),
@@ -480,6 +569,29 @@ impl Reagent for Gh {
                 return Err(Fail::Invalid(format!("gh.{name} requires a positive issue `number`")));
             }
             (_, branch, _) => valid_ref_name(branch.unwrap_or(""))?,
+        }
+        if matches!(name, "pr_merge" | "pr_checks_wait") {
+            if let Some(expect) = args.get("expect_head").and_then(Value::as_str) {
+                if !is_commit_sha(expect) {
+                    return Err(Fail::Invalid(format!("gh.{name}: `expect_head` must be a commit SHA")));
+                }
+            }
+        }
+        if name == "pr_checks_wait" {
+            if let Some(ms) = args.get("interval_ms").and_then(Value::as_u64) {
+                if ms == 0 || ms > MAX_CHECKS_INTERVAL_MS {
+                    return Err(Fail::Invalid(format!(
+                        "gh.pr_checks_wait: `interval_ms` must be between 1 and {MAX_CHECKS_INTERVAL_MS}"
+                    )));
+                }
+            }
+            if let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64) {
+                if ms == 0 || ms > MAX_CHECKS_TIMEOUT_MS {
+                    return Err(Fail::Invalid(format!(
+                        "gh.pr_checks_wait: `timeout_ms` must be between 1 and {MAX_CHECKS_TIMEOUT_MS}"
+                    )));
+                }
+            }
         }
         reagent::require(auth, reagent::need("gh", name, &[("repo", repo_name)], &[]))
     }
@@ -491,6 +603,7 @@ impl Reagent for Gh {
         match name {
             "pr_for" => Ok(json!({"url": open_pr(auth, main, branch)?})),
             "pr_checks" => pr_checks(auth, main, args),
+            "pr_checks_wait" => pr_checks_wait(auth, main, args),
             // One grant, one write: the open pull request, or a new one.
             "pr_open" => {
                 if let Some(url) = open_pr(auth, main, branch)? {
@@ -514,6 +627,14 @@ impl Reagent for Gh {
                 } else {
                     target?
                 };
+                if let Some(want) = args["expect_head"].as_str() {
+                    if target.head_ref_oid != want {
+                        return Err(Fail::Invalid(format!(
+                            "pull request head moved (expected {want}, now {})",
+                            target.head_ref_oid
+                        )));
+                    }
+                }
                 let result = gh(auth, main, &[
                     "pr", "merge", &target.url, "--merge", "--match-head-commit", &target.head_ref_oid,
                 ]);
@@ -810,6 +931,146 @@ mod tests {
 
         let calls: Vec<String> = std::fs::read_to_string(log).unwrap().lines().map(String::from).collect();
         assert_eq!(calls, ["issue view", "issue comment", "issue view"]);
+    }
+
+    #[test]
+    fn pr_checks_wait_polls_until_passed_failed_moved_or_timed_out() {
+        let head_a = "a".repeat(40);
+        let head_b = "b".repeat(40);
+
+        // 1. Pending once, then green -> state: passed.
+        let f = fixture();
+        let counter = f.root.join("count");
+        let script = f.root.join("gh-poll-pass");
+        let pending = json!([{
+            "number": 11,
+            "url": "https://github.com/alice/demo/pull/11",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": head_a,
+            "statusCheckRollup": [{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}]
+        }])
+        .to_string();
+        let green = json!([{
+            "number": 11,
+            "url": "https://github.com/alice/demo/pull/11",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": head_a,
+            "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        }])
+        .to_string();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 n=0\n\
+                 if [ -f '{c}' ]; then n=$(cat '{c}'); fi\n\
+                 n=$((n + 1))\n\
+                 echo \"$n\" > '{c}'\n\
+                 if [ \"$n\" -lt 2 ]; then printf '%s\\n' '{p}'; else printf '%s\\n' '{g}'; fi\n",
+                c = counter.display(),
+                p = pending,
+                g = green,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = f.cfg.clone();
+        cfg.gh = Some(script.to_string_lossy().into_owned());
+
+        let out = call(
+            &cfg,
+            "pr_checks_wait",
+            json!({"repo": "demo", "branch": "feature", "expect_head": head_a, "interval_ms": 5, "timeout_ms": 5000}),
+        )
+        .unwrap();
+        assert_eq!(out["state"], "passed");
+        assert_eq!(out["head"], head_a);
+        assert_eq!(out["complete"], true);
+        assert_eq!(out["passed"], true);
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
+
+        // 2. Red check -> state: ci_failed.
+        let red = json!([{
+            "number": 11,
+            "url": "https://github.com/alice/demo/pull/11",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": head_a,
+            "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        }])
+        .to_string();
+        let (cfg_red, _) = stub(&f, &red, 0);
+        let out_red = call(
+            &cfg_red,
+            "pr_checks_wait",
+            json!({"repo": "demo", "branch": "feature", "expect_head": head_a, "interval_ms": 5, "timeout_ms": 1000}),
+        )
+        .unwrap();
+        assert_eq!(out_red["state"], "ci_failed");
+        assert_eq!(out_red["complete"], true);
+        assert_eq!(out_red["passed"], false);
+
+        // 3. Head moved -> state: head_moved.
+        let moved = json!([{
+            "number": 11,
+            "url": "https://github.com/alice/demo/pull/11",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": head_b,
+            "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        }])
+        .to_string();
+        let (cfg_moved, _) = stub(&f, &moved, 0);
+        let out_moved = call(
+            &cfg_moved,
+            "pr_checks_wait",
+            json!({"repo": "demo", "branch": "feature", "expect_head": head_a, "interval_ms": 5, "timeout_ms": 1000}),
+        )
+        .unwrap();
+        assert_eq!(out_moved["state"], "head_moved");
+        assert_eq!(out_moved["head"], head_b);
+        assert_eq!(out_moved["passed"], false);
+
+        // 4. Always pending -> state: timed_out.
+        let (cfg_pend, _) = stub(&f, &pending, 0);
+        let out_to = call(
+            &cfg_pend,
+            "pr_checks_wait",
+            json!({"repo": "demo", "branch": "feature", "expect_head": head_a, "interval_ms": 5, "timeout_ms": 20}),
+        )
+        .unwrap();
+        assert_eq!(out_to["state"], "timed_out");
+        assert_eq!(out_to["complete"], false);
+        assert_eq!(out_to["passed"], false);
+    }
+
+    #[test]
+    fn pr_merge_refuses_mismatched_expect_head() {
+        let f = fixture();
+        let head_a = "a".repeat(40);
+        let head_b = "b".repeat(40);
+        let reply = json!([{
+            "number": 12,
+            "url": "https://github.com/alice/demo/pull/12",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": head_b,
+            "baseRefName": "master",
+            "baseRefOid": "c".repeat(40)
+        }])
+        .to_string();
+        let (cfg, log) = stub(&f, &reply, 0);
+        let err = call(
+            &cfg,
+            "pr_merge",
+            json!({"repo": "demo", "branch": "feature", "expect_head": head_a}),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("head moved"), "{}", err.message());
+        let logged = std::fs::read_to_string(log).unwrap();
+        assert!(!logged.contains("merge"), "must not invoke gh pr merge when head moved: {logged}");
     }
 
 }
