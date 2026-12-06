@@ -401,6 +401,13 @@ const DATA_TOOLS: &[ToolSpec] = &[
         determinism: "deterministic",
         description: "Return paths not matching or nested beneath any owned path boundary",
     },
+    ToolSpec {
+        reagent: "data",
+        name: "flag_diff_claims",
+        effect: "pure",
+        determinism: "deterministic",
+        description: "Flag added diff lines that contain unverifiable test, CI, or approval claims",
+    },
 ];
 const MAIL_TOOLS: &[ToolSpec] = &[
     ToolSpec {

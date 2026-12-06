@@ -338,6 +338,11 @@ pub(super) fn operation_output_type(
             ("files", Ty::List(Box::new(Ty::Str))),
             ("reason", nullable(Ty::Str)),
         ]),
+        "data.flag_diff_claims" => closed_obj([
+            ("patch", Ty::Str),
+            ("flagged_count", Ty::Int),
+            ("flagged_lines", Ty::List(Box::new(Ty::Str))),
+        ]),
         "data.range" => Ty::List(Box::new(Ty::Int)),
         "data.index_of" => nullable(Ty::Int),
         // An empty or all-null list gives null.
@@ -719,6 +724,12 @@ pub(super) fn operation_output_type(
         "git.hash_paths" => closed_obj([
             ("hashes", Ty::Obj { fields: BTreeMap::new(), closed: false }),
             ("digest", Ty::Str),
+        ]),
+        "git.diff" => closed_obj([
+            ("base_sha", Ty::Str),
+            ("head_sha", Ty::Str),
+            ("patch", Ty::Str),
+            ("files", Ty::List(Box::new(Ty::Str))),
         ]),
         "git.apply_patch" => closed_obj([
             ("applied", Ty::Bool),
