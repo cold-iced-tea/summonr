@@ -1,0 +1,107 @@
+#!/bin/sh
+# Run a verification check inside a worktree as a configured OS user via
+# `sudo -n -u <user> -- /usr/bin/env -i PATH=... <cmd>`.
+# The user name always comes from config (--user), never hard-coded.
+set -eu
+
+WORKER_USER=""
+WORKTREE=""
+CHECK_NAME=""
+SUDO_BIN="${SUMMONR_SUDO:-sudo}"
+CLEAN_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --user) WORKER_USER="$2"; shift 2 ;;
+        --worktree) WORKTREE="$2"; shift 2 ;;
+        --check) CHECK_NAME="$2"; shift 2 ;;
+        --sudo) SUDO_BIN="$2"; shift 2 ;;
+        --path) CLEAN_PATH="$2"; shift 2 ;;
+        --) shift; break ;;
+        *)
+            echo "worker-check: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$WORKER_USER" ]; then
+    echo "worker-check: --user is required (configure it in config.yaml, never hard-coded)" >&2
+    exit 2
+fi
+
+case "$WORKER_USER" in
+    *[!a-z0-9_-]*|[0-9-]*|"" )
+        echo "worker-check: invalid user name '$WORKER_USER'" >&2
+        exit 2
+        ;;
+esac
+
+if [ -z "$WORKTREE" ]; then
+    echo "worker-check: --worktree is required" >&2
+    exit 2
+fi
+
+case "$WORKTREE" in
+    /*) ;;
+    *)
+        echo "worker-check: --worktree must be an absolute path: '$WORKTREE'" >&2
+        exit 2
+        ;;
+esac
+
+case "/$WORKTREE/" in
+    */../*)
+        echo "worker-check: --worktree may not contain '..': '$WORKTREE'" >&2
+        exit 2
+        ;;
+esac
+
+if [ ! -d "$WORKTREE" ]; then
+    echo "worker-check: worktree directory does not exist: '$WORKTREE'" >&2
+    exit 2
+fi
+
+if [ "$#" -eq 0 ]; then
+    if [ -z "$CHECK_NAME" ]; then
+        echo "worker-check: --check is required" >&2
+        exit 2
+    fi
+    case "$CHECK_NAME" in
+        cargo-test)
+            set -- cargo test --locked
+            ;;
+        cargo-test-offline)
+            set -- cargo test --offline
+            ;;
+        check-offline)
+            set -- python3 -B scripts/check_offline.py
+            ;;
+        *)
+            case "$CHECK_NAME" in
+                /*|*..*|*\\.git*|*.git/*|.git)
+                    echo "worker-check: invalid check name '$CHECK_NAME'" >&2
+                    exit 2
+                    ;;
+            esac
+            if [ -f "$WORKTREE/$CHECK_NAME" ]; then
+                set -- /bin/sh "$WORKTREE/$CHECK_NAME"
+            else
+                echo "worker-check: unknown check '$CHECK_NAME'" >&2
+                exit 2
+            fi
+            ;;
+    esac
+fi
+
+# Probe the sudo rule first so a missing sudoers entry is never confused with a
+# failing check command.
+if ! PROBE_ERR=$("$SUDO_BIN" -n -u "$WORKER_USER" -- /usr/bin/env -i "PATH=$CLEAN_PATH" /bin/true 2>&1); then
+    OWNER_USER="${USER:-$(id -un 2>/dev/null || echo alice)}"
+    printf 'worker-check: missing NOPASSWD sudo rule for user '\''%s'\'' (%s)\n' "$WORKER_USER" "$PROBE_ERR" >&2
+    printf 'Add to /etc/sudoers.d/summonr:\n  %s ALL=(%s) NOPASSWD: /usr/bin/env\n' "$OWNER_USER" "$WORKER_USER" >&2
+    exit 126
+fi
+
+exec "$SUDO_BIN" -n -u "$WORKER_USER" -- /usr/bin/env -i "PATH=$CLEAN_PATH" "LC_ALL=C" \
+    /bin/sh -c 'cd "$1" && shift && exec "$@"' _ "$WORKTREE" "$@"

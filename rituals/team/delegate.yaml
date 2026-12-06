@@ -1,0 +1,289 @@
+ritual: delegate
+description: Delegate a bounded task to a worker in a fresh worktree, verify pinned check files and run the check locally, and return a deterministic verdict.
+inputs:
+  repo: {type: string}
+  branch: {type: string}
+  brief: {type: string}
+  owned:
+    type: list
+    schema:
+      type: array
+      items: {type: string}
+  check:
+    type: object
+    schema:
+      type: object
+      required: [kind, name]
+      additionalProperties: false
+      properties:
+        kind: {type: string, enum: [command]}
+        name: {type: string, minLength: 1, maxLength: 256}
+  pinned:
+    type: list
+    default: []
+    schema:
+      type: array
+      items: {type: string}
+  gpu: {type: string}
+  time_limit: {type: integer, min: 1, max: 14400}
+reagents:
+  git: {select: [worktree_add, hash_paths, apply_patch, status]}
+  cmd: {select: [write, read]}
+  data: {select: [assert, join, decode_result, inspect_patch, paths_outside, select, coalesce, arithmetic]}
+requires:
+  - {reagent: git, action: worktree_add, on: {repo: "${inputs.repo}"}}
+  - {reagent: git, action: hash_paths, on: {repo: "${inputs.repo}"}}
+  - {reagent: git, action: apply_patch, on: {repo: "${inputs.repo}"}}
+  - {reagent: git, action: status, on: {repo: "${inputs.repo}"}}
+  - {reagent: cmd, action: write, on: {command: colab-worker}}
+  - {reagent: cmd, action: read, on: {command: worker-check}}
+mana: {requests: 0, tool_calls: 60, time: 4h}
+steps:
+  - id: valid_gpu
+    assert: inputs.gpu == "T4" or inputs.gpu == "L4" or inputs.gpu == "V100" or inputs.gpu == "A100" or inputs.gpu == "H100"
+    message: "unknown GPU '${inputs.gpu}'; expected one of: T4, L4, V100, A100, H100"
+
+  # 1. Worktree: create the branch from trunk in the configured worktree root.
+  - id: wt
+    operation: git.worktree_add
+    arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+
+  # 2. Pin the check: record content hashes of every pinned path before launch.
+  - id: pin_before
+    operation: git.hash_paths
+    arguments:
+      repo: "${inputs.repo}"
+      worktree: "${steps.wt.output.path}"
+      paths: "${inputs.pinned}"
+
+  # 3. Run the worker via configured cmd.write `colab-worker`.
+  - id: owned_csv
+    operation: data.join
+    arguments: {values: "${inputs.owned}", separator: ","}
+  - id: worker
+    operation: cmd.write
+    arguments:
+      command: colab-worker
+      params:
+        repo: "${inputs.repo}"
+        branch: "${inputs.branch}"
+        commit: "${steps.wt.output.commit}"
+        owned: "${steps.owned_csv.output}"
+        gpu: "${inputs.gpu}"
+        time_limit: "${inputs.time_limit}"
+        brief: "${inputs.brief}"
+
+  # Decode the untrusted SUMMONR-RESULT <base64 JSON> line (pure, size-capped).
+  - id: decoded
+    operation: data.decode_result
+    arguments:
+      text: "${steps.worker.output.stdout}"
+      prefix: "SUMMONR-RESULT "
+
+  # 4 & 5. Inspect patch, apply locally, verify pinned hashes, and run worker-check.
+  - if: steps.worker.output.code == 124
+    then:
+      - id: v_timeout
+        operation: data.select
+        arguments: {condition: true, then: "timed_out", else: "timed_out"}
+      - id: t_timeout
+        operation: data.select
+        arguments: {condition: true, then: "worker timed out", else: ""}
+    else:
+      - if: not steps.decoded.output.valid or steps.decoded.output.report == null
+        then:
+          - id: v_noreport
+            operation: data.select
+            arguments: {condition: true, then: "no_report", else: "no_report"}
+          - id: t_noreport
+            operation: data.coalesce
+            arguments: {values: ["${steps.decoded.output.error}", "missing or invalid worker report"]}
+        else:
+          - if: steps.decoded.output.report_status == "blocked"
+            then:
+              - id: v_blocked
+                operation: data.select
+                arguments: {condition: true, then: "blocked", else: "blocked"}
+              - id: t_blocked
+                operation: data.select
+                arguments: {condition: true, then: "worker reported blocked", else: ""}
+            else:
+              - id: patch_check
+                operation: data.inspect_patch
+                arguments: {patch: "${steps.decoded.output.patch}"}
+              - if: not steps.patch_check.output.safe
+                then:
+                  - id: v_escape
+                    operation: data.select
+                    arguments: {condition: true, then: "rejected", else: "rejected"}
+                  - id: t_escape
+                    operation: data.coalesce
+                    arguments: {values: ["${steps.patch_check.output.reason}", "unsafe patch rejected"]}
+                else:
+                  - id: apply
+                    operation: git.apply_patch
+                    arguments:
+                      repo: "${inputs.repo}"
+                      branch: "${inputs.branch}"
+                      patch: "${steps.decoded.output.patch}"
+                  - if: not steps.apply.output.applied
+                    then:
+                      - id: v_badpatch
+                        operation: data.select
+                        arguments: {condition: true, then: "rejected", else: "rejected"}
+                      - id: t_badpatch
+                        operation: data.coalesce
+                        arguments: {values: ["${steps.apply.output.reason}", "patch did not apply"]}
+                    else:
+                      - id: pin_after
+                        operation: git.hash_paths
+                        arguments:
+                          repo: "${inputs.repo}"
+                          worktree: "${steps.wt.output.path}"
+                          paths: "${inputs.pinned}"
+                      - id: wt_status
+                        operation: git.status
+                        arguments:
+                          repo: "${inputs.repo}"
+                          worktree: "${steps.wt.output.path}"
+                      - id: oos
+                        operation: data.paths_outside
+                        arguments:
+                          paths: "${steps.wt_status.output.changed}"
+                          owned: "${inputs.owned}"
+                      - if: steps.pin_after.output.digest != steps.pin_before.output.digest
+                        then:
+                          - id: v_tamper
+                            operation: data.select
+                            arguments: {condition: true, then: "check_tampered", else: "check_tampered"}
+                          - id: t_tamper
+                            operation: data.select
+                            arguments: {condition: true, then: "pinned check files were modified", else: ""}
+                        else:
+                          - id: run_check
+                            operation: cmd.read
+                            arguments:
+                              command: worker-check
+                              params:
+                                worktree: "${steps.wt.output.path}"
+                                check: "${inputs.check.name}"
+                          - id: v_check
+                            operation: data.select
+                            arguments:
+                              condition: "${steps.run_check.output.passed}"
+                              then: "verified"
+                              else: "rejected"
+                          - id: t_check
+                            operation: data.select
+                            arguments:
+                              condition: true
+                              then: "${steps.run_check.output.tail}"
+                              else: ""
+
+  # 6. Assemble deterministic return fields.
+  - id: final_verdict
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.v_timeout.output}"
+        - "${steps.v_noreport.output}"
+        - "${steps.v_blocked.output}"
+        - "${steps.v_escape.output}"
+        - "${steps.v_badpatch.output}"
+        - "${steps.v_tamper.output}"
+        - "${steps.v_check.output}"
+  - id: final_passed
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.run_check.output.passed}"
+        - false
+  - id: final_tail
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.t_timeout.output}"
+        - "${steps.t_noreport.output}"
+        - "${steps.t_blocked.output}"
+        - "${steps.t_escape.output}"
+        - "${steps.t_badpatch.output}"
+        - "${steps.t_tamper.output}"
+        - "${steps.t_check.output}"
+        - ""
+  - id: final_oos
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.oos.output}"
+        - []
+  - id: final_gpu
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.decoded.output.gpu}"
+        - "${inputs.gpu}"
+  - id: check_ms
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.run_check.output.duration_ms}"
+        - 0
+  - id: total_ms
+    operation: data.arithmetic
+    arguments:
+      left: "${steps.worker.output.duration_ms}"
+      right: "${steps.check_ms.output}"
+      operator: add
+  - id: duration_secs
+    operation: data.arithmetic
+    arguments:
+      left: "${steps.total_ms.output}"
+      right: 1000
+      operator: divide
+
+output_schema:
+  type: object
+  required: [verdict, claim, check, out_of_scope, model, agent, gpu, duration, colab_seconds, worker_exit]
+  additionalProperties: false
+  properties:
+    verdict:
+      type: string
+      enum: [verified, rejected, check_tampered, no_report, timed_out, blocked]
+    claim:
+      type: [object, "null"]
+    check:
+      type: object
+      required: [passed, tail]
+      additionalProperties: false
+      properties:
+        passed: {type: boolean}
+        tail: {type: string}
+    out_of_scope:
+      type: array
+      items: {type: string}
+    model:
+      type: [string, "null"]
+    agent:
+      type: [string, "null"]
+    gpu:
+      type: string
+    duration:
+      type: number
+    colab_seconds:
+      type: [number, "null"]
+    worker_exit:
+      type: integer
+
+return:
+  verdict: "${steps.final_verdict.output}"
+  claim: "${steps.decoded.output.report}"
+  check:
+    passed: "${steps.final_passed.output}"
+    tail: "${steps.final_tail.output}"
+  out_of_scope: "${steps.final_oos.output}"
+  model: "${steps.decoded.output.model}"
+  agent: "${steps.decoded.output.agent}"
+  gpu: "${steps.final_gpu.output}"
+  duration: "${steps.duration_secs.output}"
+  colab_seconds: "${steps.decoded.output.seconds}"
+  worker_exit: "${steps.worker.output.code}"
