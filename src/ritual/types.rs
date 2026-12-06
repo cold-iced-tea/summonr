@@ -711,6 +711,11 @@ pub(super) fn operation_output_type(
         "git.merge_ff" => closed_obj([("trunk", Ty::Str), ("commit", Ty::Str)]),
         "git.push" => closed_obj([("branch", Ty::Str), ("commit", Ty::Str)]),
         "git.delete_branch" => closed_obj([("deleted", Ty::Str)]),
+        "git.delete_remote_branch" => closed_obj([
+            ("deleted", Ty::Str),
+            ("remote", Ty::Str),
+            ("existed", Ty::Bool),
+        ]),
         "git.remove_worktree" => closed_obj([("removed", Ty::Str)]),
         "git.worktree_add" => closed_obj([
             ("path", Ty::Str),
