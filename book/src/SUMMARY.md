@@ -22,7 +22,7 @@
   - [6. Receipts](asylum/06-receipts.md)
   - [7. The boss](asylum/07-boss.md)
 
-# Tutorial: build your vizier
+# Tutorial: build your first familiar
 
 - [Overview](tutorial/index.md)
   - [1. A ritual with no model](tutorial/01-first-ritual.md)
@@ -34,7 +34,7 @@
   - [7. Receipts and records](tutorial/07-receipts.md)
   - [8. Testing](tutorial/08-testing.md)
   - [9. Composition](tutorial/09-composition.md)
-  - [10. Your vizier](tutorial/10-your-vizier.md)
+  - [10. Your first familiar](tutorial/10-your-first-familiar.md)
 - [After the tutorial: trust escalation](after-the-tutorial.md)
 
 # Koans

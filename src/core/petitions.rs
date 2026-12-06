@@ -288,12 +288,22 @@ impl Core {
                 self.apply_held_write(&pet, deadline)
             };
             let decided_ms = now_ms();
+            let decided_by = if by_caller {
+                "pact:caller".to_string()
+            } else {
+                let actor = super::audit::current_actor();
+                if actor.starts_with("local:") {
+                    "owner".to_string()
+                } else {
+                    actor
+                }
+            };
             let write_res: rusqlite::Result<usize> = (|| {
                 let mut db = self.db.lock().unwrap();
                 let tx = db.transaction()?;
                 let n = tx.execute(
-                    "UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1 AND status='executing'",
-                    params![id, status.as_str(), decided_ms, result.to_string()],
+                    "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5 WHERE id=?1 AND status='executing'",
+                    params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str()],
                 )?;
                 super::epitaphs::write_petition_epitaph(
                     &tx,
@@ -302,13 +312,29 @@ impl Core {
                     &pet.summon,
                     status.as_str(),
                     decided_ms,
+                    &decided_by,
                     &result,
+                )?;
+                super::audit::append_audit_tx(
+                    &tx,
+                    &self.key,
+                    &decided_by,
+                    "petition.decide",
+                    &id,
+                    status.as_str(),
+                    &json!({
+                        "summon": pet.summon,
+                        "ritual": pet.ritual,
+                        "operation": pet.operation,
+                        "permit": permit,
+                        "decided_by": decided_by,
+                    }),
                 )?;
                 tx.commit()?;
                 Ok(n)
             })();
             self.persisted(write_res);
-            decided.push(json!({"id": id, "status": status, "operation": pet.operation, "arguments": pet.arguments, "result": result, "warning": warning}));
+            decided.push(json!({"id": id, "status": status, "decided_by": decided_by, "operation": pet.operation, "arguments": pet.arguments, "result": result, "warning": warning}));
         }
         self.storage_health()?;
         for d in &decided {

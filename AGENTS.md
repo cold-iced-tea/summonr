@@ -13,7 +13,7 @@ cargo test
 
 ```bash
 cargo build
-./target/debug/summonr demo     # zero-setup ephemeral Git playground with automatic cleanup
+./target/debug/summonr demo --model ollama/qwen3:4b   # requires a real model (Ollama, OpenAI-compatible, or Anthropic); cleans up its ephemeral SUMMONR_HOME
 ```
 
 Or drive it manually in an isolated temp home:

@@ -2359,3 +2359,54 @@ fn a_panic_with_the_database_lock_exits_and_reopens_cleanly() {
     assert_eq!(core.dispatch("chain_verify", json!({})).unwrap()["ok"], true);
     assert!(core.dispatch("identity", json!({})).is_ok());
 }
+
+#[test]
+fn fresh_core_creates_private_dirs_and_db_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_temp, p) = paths();
+    let core = Core::open(p.clone()).unwrap();
+    for d in [&p.runtime, &p.state, &p.config] {
+        let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "dir {} has mode {mode:o}", d.display());
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let file = PathBuf::from(format!("{}{suffix}", p.db().display()));
+        if file.exists() {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file {} has mode {mode:o}", file.display());
+        }
+    }
+    drop(core);
+}
+
+#[test]
+fn existing_loose_dirs_and_db_are_tightened_on_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_temp, p) = paths();
+    let core = Core::open(p.clone()).unwrap();
+    // Force WAL/SHM creation via a write.
+    let _ = core.dispatch("identity", json!({})).unwrap();
+    drop(core);
+    for d in [&p.runtime, &p.state, &p.config] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let file = PathBuf::from(format!("{}{suffix}", p.db().display()));
+        if file.exists() {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    let core = Core::open(p.clone()).unwrap();
+    for d in [&p.runtime, &p.state, &p.config] {
+        let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "dir {} was not tightened ({mode:o})", d.display());
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let file = PathBuf::from(format!("{}{suffix}", p.db().display()));
+        if file.exists() {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file {} was not tightened ({mode:o})", file.display());
+        }
+    }
+    drop(core);
+}

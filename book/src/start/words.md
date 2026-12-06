@@ -73,7 +73,7 @@ The book organizes advanced capabilities into eight schools, each paired with it
 
 | School | Plain meaning |
 | --- | --- |
-| **Conjuration** | the art of calling helpers (familiars, the vizier, MCP, sessions, pacts, peers, reliquaries, external MCP/Wasm tools) |
+| **Conjuration** | the art of calling helpers (familiars, MCP, sessions, pacts, peers, reliquaries, external MCP/Wasm tools) |
 | **Abjuration** | the study of wards (grants, petitions, mana, fences, path/egress/sandbox rules, authority, RBAC, org charters, limits) |
 | **Evocation** | the art of calling forth (shared jobs, rites, `listen`, and planned triggers) |
 | **Divination** | the art of seeing (`scry`, workbench, observer, desktop, `audit`, `chain`, `witness`, `verify`) |
@@ -88,7 +88,6 @@ The book organizes advanced capabilities into eight schools, each paired with it
 
 | Word | Planned meaning | State |
 | --- | --- | --- |
-| **vizier** | Your named always-on familiar coordinator. Today Chapter 10 builds its first version (a named familiar with two rituals); the always-on host, triggers, and memory are not built yet. | Not built yet ([status](../not-built-yet.md)) |
 | **cantrip** | A known fix the owner approved after handling an issue once or twice, which a familiar may apply on its own, paid from its mana pool. | Not built yet ([status](../not-built-yet.md)) |
 | **mana pool** | A familiar's standing mana allowance that refills on a schedule. | Not built yet ([status](../not-built-yet.md)) |
 | **communion** | A unified owner inbox for reviewing summaries, petitions, and proposals from resident familiars. | Not built yet ([status](../not-built-yet.md)) |

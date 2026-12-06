@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Summonr
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you are reporting a security vulnerability, please do **not** open a public issue—use our [private Security Advisories](https://github.com/cold-iced-tea/summonr/security/advisories/new) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Summonr version and OS
+      placeholder: "summonr 0.3.1 on Ubuntu 24.04 x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Commands, ritual YAML, or config snippet to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+      description: Include exact exit code and CLI/JSON output if applicable.
+    validations:
+      required: true

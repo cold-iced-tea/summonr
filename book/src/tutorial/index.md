@@ -1,6 +1,6 @@
-# Tutorial: build your vizier
+# Tutorial: build your first familiar
 
-This tutorial assumes you have cleared [The Asylum](../asylum/index.md) and already know how `compile`, `inscribe`, `allow`, `mana`, `petition`, and `verify` work—it does not re-explain those basics. Here you build `morning-brief` alongside an AI agent and assemble the first version of your **vizier** (a named familiar with two rituals).
+This tutorial assumes you have cleared [The Asylum](../asylum/index.md) and already know how `compile`, `inscribe`, `allow`, `mana`, `petition`, and `verify` work—it does not re-explain those basics. Here you build `morning-brief` alongside an AI agent and assemble your first **familiar** (a named agent identity with its own key and an allowlist of rituals over MCP).
 
 > **If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.**
 
@@ -15,7 +15,7 @@ Point your agent at [For agents](../start/for-agents.md) before starting. Every 
 
 ## Why it ends with a named familiar
 
-Summonr is built for trust escalation: start with deterministic code and zero permissions, add one bounded model call at a time, and widen authority only after you have tests and receipts. In Chapter 10 you build the first version of your **vizier**: a named familiar with two rituals. The always-on coordinator it grows into is where Summonr is heading.
+Summonr is built for trust escalation: start with deterministic code and zero permissions, add one bounded model call at a time, and widen authority only after you have tests and receipts. In Chapter 10 you build your first familiar: a named familiar with its own key and an allowlist of two rituals over MCP.
 
 > **Not built yet:** Scheduled triggers, the persistent familiar host, persistent familiar memory, **cantrips** (approved fixes a familiar can apply on its own), and a recurring **mana pool** are not built yet. Chapters 1–10 run end to end on today's binary (`summonr 0.3.0`); Chapter 10 marks the unbuilt pieces explicitly. See [What is not built yet](../not-built-yet.md).
 
@@ -42,6 +42,6 @@ Every pasted model output in Chapters 2–10 comes from a real run on `summonr 0
 7. [Receipts and records](07-receipts.md) — epitaphs, `verify`, export, elegies, and ledgers
 8. [Testing](08-testing.md) — drills, record and replay (`--strict` / `drifted`), and assays with baselines
 9. [Composition](09-composition.md) — child rituals, `each`, `if`, `retry`, `fallback`, and shared mana
-10. [Your vizier](10-your-vizier.md) — naming your familiar, charter, morning-brief + pending-brief capstone, and what comes next
+10. [Your first familiar](10-your-first-familiar.md) — naming your familiar, its own key, allowlist of rituals over MCP, and what comes next
 
 After Chapter 10, continue to [After the tutorial: trust escalation](../after-the-tutorial.md), or practice fixing broken rituals in [Koans](../koans/index.md).

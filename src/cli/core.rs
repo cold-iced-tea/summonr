@@ -106,7 +106,7 @@ fn connect_cold_with_timeout(
 ) -> Result<Client, RpcErr> {
     let sock = paths.socket();
     let deadline = std::time::Instant::now() + timeout;
-    let _ = std::fs::create_dir_all(&paths.state);
+    let _ = crate::util::ensure_private_dir(&paths.state);
     // `core.lock` is acquired by the spawned `summonr core` child only after
     // exec, so a separate `core.start.lock` serializes cold-start callers
     // during the spawn window without blocking the child from taking `core.lock`.

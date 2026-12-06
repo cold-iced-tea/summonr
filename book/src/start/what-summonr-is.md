@@ -25,7 +25,7 @@ Summonr is designed for **trust escalation**:
 2. **Add grants and one bounded model judgment.** Watch an ungranted run fail (exit `4`) before issuing a grant, constrain model replies with a JSON schema, allow abstention, and connect an agent over MCP (Model Context Protocol) as a named **familiar** (an agent identity with its own Ed25519 key).
 3. **Hold writes, inspect receipts, and test offline.** Approve held writes from their raw arguments and digests, verify receipts, and run offline drills, cassettes, and assays before widening authority.
 
-> **Not built yet:** Scheduled triggers, an always-on familiar host, persistent familiar memory, **cantrips** (approved fixes a familiar can apply on its own), and a recurring **mana pool** across runs are not built yet. Today Chapter 10 builds the first version of your **vizier** (a named familiar with two rituals); the always-on coordinator it grows into is where Summonr is heading. See [What is not built yet](../not-built-yet.md).
+> **Not built yet:** Scheduled triggers, an always-on assistant, persistent familiar memory, **cantrips** (approved fixes a familiar can apply on its own), and a recurring **mana pool** across runs are not built yet. Today Chapter 10 builds your first familiar (a named familiar with its own key and an allowlist of rituals over MCP); see [What is not built yet](../not-built-yet.md).
 
 ## Where to go next
 
@@ -34,4 +34,4 @@ Summonr is designed for **trust escalation**:
 - [The Asylum](../asylum/index.md) — seven gated trials that prove the fundamentals before the tutorial.
 - [The words](words.md) — plain glosses for every Summonr term.
 - [Isolating your agent](agent-isolation.md) — how to run an agent as a separate OS user or MCP-only.
-- [Tutorial: build your vizier](../tutorial/index.md) — ten short chapters from zero-model code to a named familiar.
+- [Tutorial: build your first familiar](../tutorial/index.md) — ten short chapters from zero-model code to a named familiar over MCP.

@@ -32,12 +32,15 @@ If your agent needs a shell (for example Claude Code or Codex editing files in a
 # 1. Create a dedicated OS user for the agent (as root / sudo)
 sudo useradd -m -s /bin/bash summonr-agent
 
-# 2. Ensure your Summonr home and socket directory are owner-only (0700)
+# 2. Summonr creates and tightens its state, config (where core.key lives), and runtime dirs to 0700 on start
+#    (and summonr.db / -wal / -shm to 0600). If you use a custom SUMMONR_HOME, ensure the parent dir is 0700 too:
 chmod 700 "${SUMMONR_HOME:-$HOME/.local/state/summonr}"
+chmod 700 "${XDG_CONFIG_HOME:-$HOME/.config}/summonr" 2>/dev/null || true
 chmod 700 "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/summonr" 2>/dev/null || true
 
-# 3. Verify the agent user cannot access your core or keys
+# 3. Verify the agent user cannot access your core, database, or core.key
 sudo -u summonr-agent ls "${SUMMONR_HOME:-$HOME/.local/state/summonr}"
+sudo -u summonr-agent ls "${XDG_CONFIG_HOME:-$HOME/.config}/summonr" 2>/dev/null || true
 # Expected: Permission denied
 ```
 

@@ -44,7 +44,7 @@
 | **grant** vs **petition** | A **grant** (`allow`) is standing permission for a ritual to use a tool on a scope; a **petition** (`hold: true`) pauses one specific write for your per-action `permit` or `deny`. |
 | **epitaph** vs **record** | A **record** (`elegy`) holds full local inputs, prompts, payloads, and logs; an **epitaph** (`receipt`) is a compact, Ed25519-signed, fingerprint-only proof you can verify without sharing private payloads. |
 | **mana** vs **mana pool** *(next)* | **Mana** caps one run (and its children); a **mana pool** *(not built yet)* is a recurring cross-run allowance for a familiar. |
-| **familiar** vs **vizier** | A **familiar** is any named Ed25519 agent identity today; your **vizier** is the always-on resident coordinator *(next)* that your named familiar in Chapter 10 grows into. |
+| **familiar** vs **always-on assistant** *(next)* | A **familiar** is a named Ed25519 agent identity with an allowlist of rituals over MCP today; an always-on assistant is planned, with its design not yet settled. |
 | **drill** vs **assay** | A **drill** feeds scripted model answers offline to unit-test ritual logic; an **assay** scores a real model against labeled cases (or a touchstone) to baseline and detect drift. |
 
 Next: prove you have the fundamentals in [The Asylum](../asylum/index.md).

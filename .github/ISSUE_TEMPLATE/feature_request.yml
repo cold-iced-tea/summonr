@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest a capability, reagent, or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe the workflow or boundary you want to express in a ritual.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design or interface
+      description: Optional sketch of ritual YAML, CLI flags/keywords, or config.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or existing features you tried.

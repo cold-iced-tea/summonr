@@ -904,7 +904,7 @@ pub fn token(paths: &Paths) -> Result<String, String> {
         .and_then(|mut f| f.read_exact(&mut bytes))
         .map_err(|e| format!("cannot read random bytes: {e}"))?;
     let t: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::create_dir_all(&paths.config).map_err(|e| e.to_string())?;
+    crate::util::ensure_private_dir(&paths.config)?;
     use std::os::unix::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new()
         .write(true)

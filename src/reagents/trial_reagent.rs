@@ -1,7 +1,7 @@
 //! The `trial` reagent: run a repository's test command, as the owner wrote
 //! it in config.yaml, split into words and never given to a shell.
 
-use crate::git_reagent::{checkout_path, config, repo, run_bounded_kept};
+use crate::git_reagent::{allowlisted_env, checkout_path, config, repo, run_bounded_launch, Launch};
 use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
 use serde_json::{json, Value};
 
@@ -83,7 +83,12 @@ impl Reagent for Trial {
         let r = repo(auth, args["repo"].as_str().unwrap_or(""))?;
         let cwd = checkout_path(cfg, r, args, auth.deadline)?;
         let words: Vec<&str> = r.test.as_deref().unwrap_or("").split_whitespace().collect();
-        match run_bounded_kept(words[0], &words[1..], &cwd, auth.deadline, KEEP_BYTES, Some(cfg)) {
+        let launch = if r.test_env.is_empty() {
+            Launch::default()
+        } else {
+            Launch { env: Some(allowlisted_env(&r.test_env, cfg)?), stdin: None }
+        };
+        match run_bounded_launch(words[0], &words[1..], &cwd, auth.deadline, KEEP_BYTES, Some(cfg), &launch) {
             Ok((code, out, err)) => Ok(json!({"passed": code == 0, "code": code, "tail": report(&out, &err)})),
             Err(Fail::Exhausted(_)) => Ok(json!({"passed": false, "code": null, "tail": "stopped: the tests ran past the time limit"})),
             Err(e) => Err(e),
@@ -191,5 +196,35 @@ mod tests {
         let f = fixture();
         let out = run(&f, Some("echo $HOME;"), None).unwrap();
         assert!(out["tail"].as_str().unwrap().contains("$HOME;"), "{out}");
+    }
+
+    #[test]
+    fn trial_run_strips_ambient_secrets_unless_allowlisted() {
+        let f = fixture();
+        // SAFETY: test-local env vars with unique sentinel values.
+        unsafe {
+            std::env::set_var("GH_TOKEN", "ghp_test_secret_12345");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "aws_test_secret_67890");
+            std::env::set_var("SSH_AUTH_SOCK", "/tmp/fake-ssh-agent.sock");
+        }
+        std::fs::write(
+            f.main().join("dump_env.sh"),
+            "printf 'GH=%s|AWS=%s|SSH=%s\\n' \"$GH_TOKEN\" \"$AWS_SECRET_ACCESS_KEY\" \"$SSH_AUTH_SOCK\"\n",
+        )
+        .unwrap();
+        let out = run(&f, Some("sh dump_env.sh"), None).unwrap();
+        let tail = out["tail"].as_str().unwrap();
+        assert_eq!(tail, "GH=|AWS=|SSH=", "ambient secrets leaked into trial child: {tail}");
+
+        let mut cfg = f.cfg.clone();
+        let demo = cfg.repos.get_mut("demo").unwrap();
+        demo.test = Some("sh dump_env.sh".into());
+        demo.test_env = vec!["SSH_AUTH_SOCK".into()];
+        let grants = vec![reagent::need("trial", "run", &[], &[])];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(&cfg) };
+        let out2 = Trial.call(None, "run", &json!({"repo": "demo"}), &auth).unwrap();
+        let tail2 = out2["tail"].as_str().unwrap();
+        assert_eq!(tail2, "GH=|AWS=|SSH=/tmp/fake-ssh-agent.sock", "allowlisted var missing: {tail2}");
     }
 }

@@ -1,7 +1,7 @@
 //! The `gh` reagent: find or open a pull request with the user's own `gh`
 //! login. Summonr stores no GitHub token.
 
-use crate::git_reagent::{config, repo, run_bounded_kept, valid_ref_name};
+use crate::git_reagent::{allowlisted_env, config, repo, run_bounded_launch, valid_ref_name, Launch};
 use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -23,7 +23,12 @@ fn gh(auth: &Authority, cwd: &Path, args: &[&str]) -> Result<String, Fail> {
 
 fn gh_command(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Instant>) -> Result<String, Fail> {
     let prog = cfg.gh.clone().unwrap_or_else(|| "gh".into());
-    let (code, out, err) = run_bounded_kept(&prog, args, cwd, deadline, 1 << 20, Some(cfg))?;
+    let launch = if cfg.gh_env.is_empty() {
+        Launch::default()
+    } else {
+        Launch { env: Some(allowlisted_env(&cfg.gh_env, cfg)?), stdin: None }
+    };
+    let (code, out, err) = run_bounded_launch(&prog, args, cwd, deadline, 1 << 20, Some(cfg), &launch)?;
     if code != 0 {
         let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         return Err(Fail::Failed(format!("gh {}: {last}", args.first().unwrap_or(&""))));

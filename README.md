@@ -53,7 +53,7 @@ Read the full worked example—including `summonr rehearse`, the stale-rollback 
 
 ## Quick start
 
-Requires **Rust 1.88+**, a **C compiler and linker** (for bundled SQLite), and **Git** on Linux/Unix (a cold build fetches dependencies), plus a real model backend: local Ollama (`ollama serve` if not running, then `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic ([model setup & `config.yaml`](book/src/start/install.md#connect-a-model)).
+Requires **Rust 1.88+** (install or update via [rustup](https://rustup.rs/): `rustup update stable`), a **C compiler and linker** (for bundled SQLite), and **Git**, plus a real model backend: local Ollama (`ollama serve`, then `ollama pull qwen3:4b`), any OpenAI-compatible server, or Anthropic ([model setup & `config.yaml`](book/src/start/install.md#connect-a-model)). **Linux** is supported; **macOS** is untested; **Windows** is unsupported.
 
 ```bash
 git clone https://github.com/cold-iced-tea/summonr && cd summonr
@@ -96,7 +96,7 @@ Receipt: verified.
 
 ### 2. Write your first ritual (and see the refusal before the grant)
 
-Save `tidy-note.yaml` to read one note under `/home/me/notes`, ask a model to tidy it, and hold the write to `/home/me/tidy` for approval:
+Save `tidy-note.yaml` to read one note under `/path/to/notes`, ask a model to tidy it, and hold the write to `/path/to/tidy` for approval. Replace `/path/to/notes` and `/path/to/tidy` with real absolute paths (`file` roots do not expand `~`):
 
 ```yaml
 language_version: 1
@@ -108,13 +108,13 @@ model: ollama/qwen3:4b
 reagents:
   file: {select: [read_text, write_text]}
 requires:
-  - {reagent: file, action: read_text, on: {root: /home/me/notes}}
-  - {reagent: file, action: write_text, on: {root: /home/me/tidy}}
+  - {reagent: file, action: read_text, on: {root: /path/to/notes}}
+  - {reagent: file, action: write_text, on: {root: /path/to/tidy}}
 mana: {requests: 1, tokens: 8000, time: 2m}
 steps:
   - id: note
     operation: file.read_text
-    arguments: {root: /home/me/notes, path: "${inputs.name}"}
+    arguments: {root: /path/to/notes, path: "${inputs.name}"}
   - id: tidy
     model:
       instructions: Fix spelling and formatting. Do not add or remove facts.
@@ -126,7 +126,7 @@ steps:
         properties: {text: {type: string}}
   - id: save
     operation: file.write_text
-    arguments: {root: /home/me/tidy, path: "${inputs.name}", text: "${steps.tidy.output.text}"}
+    arguments: {root: /path/to/tidy, path: "${inputs.name}", text: "${steps.tidy.output.text}"}
     hold: true
 return:
   saved: "${inputs.name}"
@@ -138,25 +138,25 @@ Save it to your local **grimoire** (ritual store) and run it **before** issuing 
 $ summonr inscribe tidy-note.yaml
 $ summonr run tidy-note --arg name=monday.md --wait
 summonr: ritual `tidy-note` requires authority it has not been granted:
-  file.read_text on root=/home/me/notes
-  file.write_text on root=/home/me/tidy
+  file.read_text on root=/path/to/notes
+  file.write_text on root=/path/to/tidy
   to grant it:
-    summonr allow tidy-note --from file --select read_text --on root=/home/me/notes
-    summonr allow tidy-note --from file --select write_text --on root=/home/me/tidy
+    summonr allow tidy-note --from file --select read_text --on root=/path/to/notes
+    summonr allow tidy-note --from file --select write_text --on root=/path/to/tidy
 ```
 
-That ungranted run exits `4` (`not_authorized`) before touching files or calling the model. Create `/home/me/notes/monday.md` and `/home/me/tidy`, issue those two grants, rerun, permit the held write, and verify the receipt chain:
+That ungranted run exits `4` (`not_authorized`) before touching files or calling the model. Create `/path/to/notes/monday.md` and `/path/to/tidy`, issue those two grants, rerun, permit the held write, and verify the receipt chain:
 
 ```bash
-summonr allow tidy-note --from file --select read_text --on root=/home/me/notes
-summonr allow tidy-note --from file --select write_text --on root=/home/me/tidy
+summonr allow tidy-note --from file --select read_text --on root=/path/to/notes
+summonr allow tidy-note --from file --select write_text --on root=/path/to/tidy
 summonr run tidy-note --arg name=monday.md --wait
 summonr petition                      # inspect held write, full text, and SHA-256 digest
 summonr petition permit PETITION_ID   # re-check digest and grants, then write
 summonr verify                        # verify the epitaph receipt chain
 ```
 
-Grants bind to the ritual's name **and content hash**: editing and re-inscribing pauses grants until you review the diff and confirm with `summonr allow tidy-note --confirm`.
+Grants bind to the ritual's name **and content hash**: editing and re-inscribing (`summonr inscribe tidy-note.yaml --replace`) pauses grants until you review the diff and confirm with `summonr allow tidy-note --confirm` (adding `--hash HASH` if asked).
 
 ### 3. Have your agent write one
 
@@ -173,11 +173,11 @@ Your agent can call only allowed rituals and draft new ones via `propose_ritual`
 ## Where to go next
 
 1. **[Core ideas](book/src/start/core-ideas.md)** & **[The Asylum](book/src/asylum/index.md)** — seven gated trials that prove the fundamentals before the tutorial.
-2. **[The Tutorial](book/src/tutorial/index.md)** — Step Zero isolates your agent; ten short chapters ending in [Chapter 10: Your vizier](book/src/tutorial/10-your-vizier.md) *(always-on vizier, triggers, memory, recurring **mana pool**, and **cantrips** are **next** — see [What is not built yet](book/src/not-built-yet.md))*.
+2. **[The Tutorial: Build your first familiar](book/src/tutorial/index.md)** — Step Zero isolates your agent; ten short chapters ending in [Chapter 10: Your first familiar](book/src/tutorial/10-your-first-familiar.md) *(an always-on assistant, triggers, memory, recurring **mana pool**, and **cantrips** are **next** — see [What is not built yet](book/src/not-built-yet.md))*.
 3. **[Koans](book/src/koans/index.md)** & **[By example](book/src/examples/index.md)** — broken drills in `examples/koans/` and complete rituals in `examples/`.
 4. **[The Reference](book/src/introduction.md)** — [Language](book/src/language/ritual-format.md), [Reagents](book/src/reagents/file.md), [Core & config](book/src/runtime/config.md), [CLI](book/src/cli-mcp/cli.md), [MCP](book/src/cli-mcp/mcp.md), and [For agents](book/src/start/for-agents.md).
 5. **The eight schools — built today:**
-   - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, MCP/Wasm *(always-on vizier is next)*.
+   - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, MCP/Wasm *(an always-on assistant is next)*.
    - **[Abjuration, the study of wards](book/src/schools/abjuration/index.md)** — grants, petitions, mana, fences, RBAC, org charters, agent isolation.
    - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — workbench, `scry`, desktop, audit log, chain marks, `verify`.
    - **[Necromancy, the art of raising the dead](book/src/schools/necromancy/index.md)** — records, receipts, cassettes/replay, `revive`/`recast`, `glean`, `exhume`.

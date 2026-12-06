@@ -175,10 +175,12 @@ impl Client {
                 format!("cannot find own binary: {e}"),
             )
         })?;
-        std::fs::create_dir_all(&paths.state).ok();
+        let _ = crate::util::ensure_private_dir(&paths.state);
+        use std::os::unix::fs::OpenOptionsExt;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(paths.state.join("core.log"))
             .map_err(|e| {
                 RpcErr::new(

@@ -8,6 +8,7 @@ sandbox: {repos: [bughunt-target]}
 cases:
   - id: triage-dismisses-false-positive-without-writing-test
     inputs:
+      hold_exec: false
       triage: true
       findings:
         - {kind: bug, severity: high, confidence: 0.9, claim: "false alarm", trigger: "none", snippet: "role.starts_with(\"admin\")", file: src/auth.rs, start: 0, quoted: true}
@@ -22,6 +23,7 @@ cases:
       model_calls: 2
   - id: cross-file-context-triage-and-repro-proves-bug
     inputs:
+      hold_exec: false
       triage: true
       findings:
         - {kind: bypass, severity: high, confidence: 0.9, claim: "wrong hunter claim", trigger: "x", snippet: "role.starts_with(\"admin\")", file: src/auth.rs, start: 0, quoted: true}
@@ -38,6 +40,7 @@ cases:
       model_calls: 3
   - id: uncertain-triage-still-writes-repro
     inputs:
+      hold_exec: false
       triage: true
       findings:
         - {kind: bypass, severity: high, confidence: 0.9, claim: "unseen caller bound", trigger: "x", snippet: "role.starts_with(\"admin\")", file: src/auth.rs, start: 0, quoted: true}
@@ -54,6 +57,7 @@ cases:
       model_calls: 3
   - id: missing-sibling-file-falls-back-gracefully
     inputs:
+      hold_exec: false
       triage: true
       findings:
         - {kind: bug, severity: high, confidence: 0.9, claim: "hallucinated ref", trigger: "x", snippet: "role.starts_with(\"admin\")", file: src/auth.rs, start: 0, quoted: true}
@@ -68,6 +72,7 @@ cases:
       model_calls: 2
   - id: passing-repro-refutes-without-triage
     inputs:
+      hold_exec: false
       triage: false
       findings:
         - {kind: bug, severity: low, confidence: 0.8, claim: "maybe panics", trigger: "x", snippet: "role.starts_with(\"admin\")", file: src/auth.rs, start: 0, quoted: true}
@@ -82,6 +87,7 @@ cases:
   # and judged as a unittest run (drill.sh's fake trial prints one).
   - id: python-triage-and-repro-proves-bug
     inputs:
+      hold_exec: false
       lang: python
       triage: true
       findings:
@@ -99,6 +105,7 @@ cases:
       model_calls: 3
   - id: python-import-error-retries-then-refutes
     inputs:
+      hold_exec: false
       lang: python
       triage: false
       findings:
@@ -112,3 +119,15 @@ cases:
       outcome: returned
       result: {confirmed: 0, dismissed: 0, untested: 0}
       model_calls: 2
+  - id: default-holds-model-written-code-execution
+    inputs:
+      triage: false
+      findings:
+        - {kind: bug, severity: low, confidence: 0.8, claim: "maybe panics", trigger: "x", snippet: "role.starts_with(\"admin\")", file: src/auth.rs, start: 0, quoted: true}
+    model:
+      write_repro:
+        - rust_source: "use crate::auth::allowed;\n#[test]\nfn repro() {\n    assert!(!allowed(\"adminx\"), \"BUGHUNT-CONFIRMED: prefix bypass\");\n}\n"
+    expect:
+      outcome: returned
+      result: {confirmed: 0, dismissed: 0, untested: 0}
+      model_calls: 1

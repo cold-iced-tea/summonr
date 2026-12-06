@@ -177,7 +177,7 @@ fn run(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr> {
         config: home.join("config"),
     };
     for path in [&paths.runtime, &paths.state, &paths.config] {
-        std::fs::create_dir_all(path).map_err(storage)?;
+        crate::util::ensure_private_dir(path).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
     }
     let providers = config
         .providers
