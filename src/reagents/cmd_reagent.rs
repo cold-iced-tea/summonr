@@ -100,7 +100,23 @@ struct Prepared<'a> {
 impl Prepared<'_> {
     fn run(&self, deadline: Option<Instant>, cfg: &Config) -> Result<(i32, String, String), Fail> {
         let arg_refs: Vec<&str> = self.args.iter().map(String::as_str).collect();
-        run_bounded_launch(&self.cfg.program, &arg_refs, Path::new(&self.cfg.cwd), deadline, KEEP_BYTES, Some(cfg), &self.launch)
+        let cmd_deadline = self
+            .cfg
+            .timeout_ms
+            .map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
+        let effective = match (deadline, cmd_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        run_bounded_launch(
+            &self.cfg.program,
+            &arg_refs,
+            Path::new(&self.cfg.cwd),
+            effective,
+            KEEP_BYTES,
+            Some(cfg),
+            &self.launch,
+        )
     }
 }
 
@@ -163,6 +179,19 @@ fn prepare_command<'a>(
     }
     validate_root(&cmd_cfg.cwd)
         .map_err(|e| Fail::Denied(format!("command `{cmd_name}` cwd: {e}")))?;
+    if let Some(ms) = cmd_cfg.timeout_ms {
+        if ms == 0 {
+            return Err(Fail::Invalid(format!(
+                "command `{cmd_name}`: `timeout_ms` must be positive"
+            )));
+        }
+        if ms > crate::util::MAX_CMD_TIMEOUT_MS {
+            return Err(Fail::Invalid(format!(
+                "command `{cmd_name}`: `timeout_ms` ({ms}) exceeds maximum of {} ms (4 hours)",
+                crate::util::MAX_CMD_TIMEOUT_MS
+            )));
+        }
+    }
 
     let mut needed = BTreeSet::new();
     for tpl in &cmd_cfg.args {
@@ -488,6 +517,7 @@ mod tests {
                 digest_command: None,
                 env: None,
                 stdin: None,
+                timeout_ms: None,
             },
         );
         commands.insert(
@@ -502,6 +532,7 @@ mod tests {
                 digest_command: None,
                 env: None,
                 stdin: None,
+                timeout_ms: None,
             },
         );
         commands.insert(
@@ -521,6 +552,7 @@ mod tests {
                 digest_command: Some("read-state".into()),
                 env: None,
                 stdin: None,
+                timeout_ms: None,
             },
         );
         Config {
@@ -716,5 +748,63 @@ mod tests {
         let out = Cmd.call(None, "write", &args, &ok_auth).unwrap();
         assert_eq!(out["passed"], true);
         assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "v2");
+    }
+
+    #[test]
+    fn cmd_timeout_ms_allows_up_to_four_hours_and_enforces_limit() {
+        let dir = crate::store::test_support::TempDir::new("summonr-cmd-timeout");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let paths = crate::util::Paths {
+            runtime: dir.join("run"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+        };
+
+        // Valid at exact 4-hour maximum (14_400_000 ms).
+        let ok_yaml = format!(
+            "commands:\n  worker:\n    program: true\n    cwd: {}\n    timeout_ms: 14400000\n",
+            dir.display()
+        );
+        std::fs::write(paths.config.join("config.yaml"), &ok_yaml).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        assert_eq!(cfg.commands["worker"].timeout_ms, Some(14_400_000));
+
+        // Above maximum -> invalid config naming 14400000.
+        let over_yaml = format!(
+            "commands:\n  worker:\n    program: true\n    cwd: {}\n    timeout_ms: 14400001\n",
+            dir.display()
+        );
+        std::fs::write(paths.config.join("config.yaml"), &over_yaml).unwrap();
+        let err = Config::load(&paths).unwrap_err();
+        assert!(err.contains("14400000"), "{err}");
+
+        // Zero -> invalid config.
+        let zero_yaml = format!(
+            "commands:\n  worker:\n    program: true\n    cwd: {}\n    timeout_ms: 0\n",
+            dir.display()
+        );
+        std::fs::write(paths.config.join("config.yaml"), &zero_yaml).unwrap();
+        let err0 = Config::load(&paths).unwrap_err();
+        assert!(err0.contains("positive"), "{err0}");
+
+        // Runtime enforcement: short timeout kills a slow command.
+        let slow_yaml = format!(
+            "commands:\n  slow:\n    program: sleep\n    args: [\"5\"]\n    cwd: {}\n    timeout_ms: 100\n",
+            dir.display()
+        );
+        std::fs::write(paths.config.join("config.yaml"), &slow_yaml).unwrap();
+        let slow_cfg = Config::load(&paths).unwrap();
+        let grants = vec![reagent::need("cmd", "read", &[("command", "slow")], &[])];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: None,
+            config: Some(&slow_cfg),
+        };
+        let res = Cmd.call(None, "read", &json!({"command": "slow"}), &auth);
+        assert!(matches!(res, Err(Fail::Exhausted(_))), "{res:?}");
     }
 }
