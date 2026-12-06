@@ -18,6 +18,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit" },
     ToolSpec { reagent: "gh", name: "issue_list", effect: "read", determinism: "deterministic over live state", description: "List issues in a configured repository" },
     ToolSpec { reagent: "gh", name: "issue_read", effect: "read", determinism: "deterministic over live state", description: "Read one issue and its comments from a configured repository" },
+    ToolSpec { reagent: "gh", name: "issue_comment", effect: "idempotent write", determinism: "deterministic over live state", description: "Post a comment on an issue once, keyed by content so retries do not double-post" },
 ];
 
 const MAX_ISSUE_BODY_CHARS: usize = 65_536;
@@ -335,6 +336,56 @@ fn issue_read(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail
     }))
 }
 
+fn issue_comment(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    let number = args["number"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Fail::Invalid("gh.issue_comment requires a positive issue `number`".into()))?;
+    let body = args["body"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Fail::Invalid("gh.issue_comment requires a non-empty `body`".into()))?;
+    let num_s = number.to_string();
+    let key = &crate::util::sha256_hex(body.as_bytes())[..16];
+    let marker = format!("<!-- summonr-key:{key} -->");
+
+    let raw = gh(auth, main, &["issue", "view", &num_s, "--json=comments"])?;
+    let view: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| Fail::Failed("gh issue view: unexpected output".into()))?;
+    if let Some(existing) = view["comments"].as_array().into_iter().flatten().find(|c| {
+        let cb = c["body"].as_str().unwrap_or("");
+        cb.contains(&marker) || cb.trim() == body
+    }) {
+        return Ok(json!({
+            "number": number,
+            "url": existing["url"].as_str(),
+            "key": key,
+            "existing": true,
+        }));
+    }
+
+    let full_body = if body.contains(&marker) {
+        body.to_string()
+    } else {
+        format!("{body}\n\n{marker}")
+    };
+    let body_arg = format!("--body={full_body}");
+    let out = gh(auth, main, &["issue", "comment", &num_s, &body_arg])?;
+    let url = out
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("https://"))
+        .map(String::from);
+    Ok(json!({
+        "number": number,
+        "url": url,
+        "key": key,
+        "existing": false,
+    }))
+}
+
 pub(crate) fn target_digest(
     cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
 ) -> Result<String, Fail> {
@@ -406,6 +457,11 @@ impl Reagent for Gh {
                 "repo": repo,
                 "number": {"type": "integer", "minimum": 1}
             }, "required": ["repo", "number"], "additionalProperties": false}),
+            "issue_comment" => json!({"type": "object", "properties": {
+                "repo": repo,
+                "number": {"type": "integer", "minimum": 1},
+                "body": {"type": "string", "minLength": 1, "maxLength": 65536}
+            }, "required": ["repo", "number", "body"], "additionalProperties": false}),
             _ => return None,
         })
     }
@@ -419,9 +475,9 @@ impl Reagent for Gh {
                 return Err(Fail::Invalid(format!("gh.{name} requires either branch or number")));
             }
             ("issue_list", _, _) => (),
-            ("issue_read", _, Some(n)) if n > 0 => (),
-            ("issue_read", _, _) => {
-                return Err(Fail::Invalid("gh.issue_read requires a positive issue `number`".into()));
+            ("issue_read" | "issue_comment", _, Some(n)) if n > 0 => (),
+            ("issue_read" | "issue_comment", _, _) => {
+                return Err(Fail::Invalid(format!("gh.{name} requires a positive issue `number`")));
             }
             (_, branch, _) => valid_ref_name(branch.unwrap_or(""))?,
         }
@@ -474,6 +530,7 @@ impl Reagent for Gh {
             }
             "issue_list" => issue_list(auth, main, args),
             "issue_read" => issue_read(auth, main, args),
+            "issue_comment" => issue_comment(auth, main, args),
             other => Err(Fail::Failed(format!("reagent `gh` has no tool `{other}`"))),
         }
     }
@@ -707,6 +764,52 @@ mod tests {
         assert_eq!(out["comments"][0]["author"], "bob");
         assert_eq!(out["comments"][0]["body"], "first comment");
         assert_eq!(out["comments"][0]["created"], "2026-12-05T12:05:00Z");
+    }
+
+    #[test]
+    fn issue_comment_is_idempotent_by_content_key() {
+        let f = fixture();
+        let log = f.root.join("gh-comment.log");
+        let state_file = f.root.join("gh-comments.json");
+        std::fs::write(&state_file, r#"{"comments":[]}"#).unwrap();
+        let script = f.root.join("gh-idemp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s %s\\n' \"$1\" \"$2\" >> '{}'\n\
+                 if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n\
+                   cat '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n\
+                   body=\"${{4#--body=}}\"\n\
+                   python3 -c 'import json,sys; p=sys.argv[1]; b=sys.argv[2]; d=json.load(open(p)); d[\"comments\"].append({{\"url\":\"https://github.com/o/r/issues/7#issuecomment-1\",\"body\":b}}); json.dump(d, open(p,\"w\"))' '{}' \"$body\"\n\
+                   echo 'https://github.com/o/r/issues/7#issuecomment-1'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n",
+                log.display(),
+                state_file.display(),
+                state_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = f.cfg.clone();
+        cfg.gh = Some(script.to_string_lossy().into_owned());
+
+        let first = call(&cfg, "issue_comment", json!({"repo": "demo", "number": 7, "body": "Triaged."})).unwrap();
+        assert_eq!(first["existing"], false);
+        assert_eq!(first["url"], "https://github.com/o/r/issues/7#issuecomment-1");
+
+        let second = call(&cfg, "issue_comment", json!({"repo": "demo", "number": 7, "body": "Triaged."})).unwrap();
+        assert_eq!(second["existing"], true);
+        assert_eq!(second["url"], "https://github.com/o/r/issues/7#issuecomment-1");
+        assert_eq!(second["key"], first["key"]);
+
+        let calls: Vec<String> = std::fs::read_to_string(log).unwrap().lines().map(String::from).collect();
+        assert_eq!(calls, ["issue view", "issue comment", "issue view"]);
     }
 
 }
