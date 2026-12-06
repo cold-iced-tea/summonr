@@ -448,7 +448,12 @@ impl Core {
         let mut user_parts = Vec::new();
         for t in &s.turns {
             if let (Some(u), Some(a)) = (t["prompt"].as_str(), t["content"].as_str()) {
-                user_parts.push(format!("User: {u}\nAssistant: {a}"));
+                let mut block = format!("User: {u}\nAssistant: {a}");
+                if let Some(m) = t["meter"].as_str() {
+                    block.push('\n');
+                    block.push_str(m);
+                }
+                user_parts.push(block);
             }
         }
         user_parts.push(p.prompt.clone());
@@ -554,6 +559,15 @@ impl Core {
             Value::String(resp.content.clone())
         };
         let turn_idx = s.turns.len() + 1;
+        let elapsed_ms = now_ms().saturating_sub(s.created).max(0) as u64;
+        let meter = format_mana_meter(
+            turn_idx,
+            s.used_requests,
+            s.used_tokens,
+            s.used_cost_microusd,
+            elapsed_ms,
+            &s.mana,
+        );
         s.turns.push(json!({
             "turn": turn_idx,
             "prompt": p.prompt,
@@ -563,6 +577,7 @@ impl Core {
             "constrained": resp.constrained,
             "prompt_tokens": resp.prompt_tokens,
             "output_tokens": resp.output_tokens,
+            "meter": meter,
         }));
         let turns_s = serde_json::to_string(&s.turns).unwrap();
         self.db
@@ -579,6 +594,7 @@ impl Core {
             "turn": turn_idx,
             "output": parsed,
             "constrained": resp.constrained,
+            "meter": meter,
             "usage": {
                 "prompt_tokens": resp.prompt_tokens,
                 "output_tokens": resp.output_tokens,
@@ -664,6 +680,86 @@ impl Core {
         saved["session"] = json!(session.id);
         Ok(saved)
     }
+}
+
+fn fmt_meter_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        if n % 1_000_000 == 0 {
+            format!("{}M", n / 1_000_000)
+        } else {
+            format!("{:.1}M", n as f64 / 1_000_000.0)
+        }
+    } else if n >= 1_000 {
+        if n % 1_000 == 0 {
+            format!("{}k", n / 1_000)
+        } else {
+            format!("{:.1}k", n as f64 / 1_000.0)
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+fn fmt_meter_cost(microusd: u64) -> String {
+    format!("${:.2}", microusd as f64 / 1_000_000.0)
+}
+
+fn fmt_meter_duration(ms: u64) -> String {
+    if ms >= 60_000 {
+        format!("{} min", ms / 60_000)
+    } else {
+        format!("{} s", ms / 1_000)
+    }
+}
+
+/// One-line mana meter appended after each live-session turn (Freehand,
+/// arXiv:2612.02442). Pure formatting with no advice; shows ceilings only where
+/// the session declared them.
+pub(crate) fn format_mana_meter(
+    turn: usize,
+    used_requests: u64,
+    used_tokens: u64,
+    used_cost_microusd: u64,
+    elapsed_ms: u64,
+    mana: &Mana,
+) -> String {
+    let req_part = match mana.requests {
+        Some(limit) => format!("requests {used_requests}/{limit}"),
+        None => format!("requests {used_requests}"),
+    };
+    let tok_part = match mana.tokens {
+        Some(limit) => format!(
+            "tokens {}/{}",
+            fmt_meter_tokens(used_tokens),
+            fmt_meter_tokens(limit)
+        ),
+        None => format!("tokens {}", fmt_meter_tokens(used_tokens)),
+    };
+    let cost_part = match mana
+        .cost
+        .as_deref()
+        .and_then(|c| crate::util::parse_cost_microusd(c).ok())
+    {
+        Some(limit) => format!(
+            "cost {}/{}",
+            fmt_meter_cost(used_cost_microusd),
+            fmt_meter_cost(limit)
+        ),
+        None => format!("cost {}", fmt_meter_cost(used_cost_microusd)),
+    };
+    let time_part = match mana
+        .time
+        .as_deref()
+        .and_then(|t| crate::util::parse_duration(t).ok())
+    {
+        Some(limit_ms) => format!(
+            "{}/{}",
+            fmt_meter_duration(elapsed_ms),
+            fmt_meter_duration(limit_ms)
+        ),
+        None => fmt_meter_duration(elapsed_ms),
+    };
+    format!("[summonr] turn {turn} | {req_part} | {tok_part} | {cost_part} | {time_part}")
 }
 
 #[cfg(test)]
@@ -951,5 +1047,57 @@ mod tests {
             .dispatch("session_lethe", json!({"session": sid}))
             .unwrap_err();
         assert_eq!(closed_err.code, "state_conflict");
+    }
+
+    #[test]
+    fn mana_meter_formats_with_and_without_ceilings_and_records_in_turns() {
+        let all_caps = Mana {
+            requests: Some(50),
+            tokens: Some(200_000),
+            cost: Some("$1.00".into()),
+            time: Some("30m".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_mana_meter(7, 7, 12_400, 30_000, 180_000, &all_caps),
+            "[summonr] turn 7 | requests 7/50 | tokens 12.4k/200k | cost $0.03/$1.00 | 3 min/30 min"
+        );
+
+        let no_caps = Mana::default();
+        assert_eq!(
+            format_mana_meter(1, 1, 450, 0, 12_000, &no_caps),
+            "[summonr] turn 1 | requests 1 | tokens 450 | cost $0.00 | 12 s"
+        );
+
+        let partial = Mana {
+            requests: Some(10),
+            tokens: None,
+            cost: Some("$0.50".into()),
+            time: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_mana_meter(2, 2, 1_500, 10_000, 90_000, &partial),
+            "[summonr] turn 2 | requests 2/10 | tokens 1.5k | cost $0.01/$0.50 | 1 min"
+        );
+
+        // Live session bid records the meter line in turn evidence and returns it.
+        let h = Home::new("");
+        let opened = h
+            .call(
+                "session_open",
+                json!({"model": "mock/keyword", "mana": {"requests": 5, "tokens": 5000}}),
+            )
+            .unwrap();
+        let sid = opened["session"].as_str().unwrap().to_string();
+        let bid = h
+            .call("session_bid", json!({"session": sid, "prompt": "hello"}))
+            .unwrap();
+        let meter = bid["meter"].as_str().unwrap();
+        assert!(meter.starts_with("[summonr] turn 1 | requests 1/5 | tokens "), "{meter}");
+        assert!(meter.contains("/5k | cost "), "{meter}");
+
+        let shown = h.call("session_get", json!({"session": sid})).unwrap();
+        assert_eq!(shown["turns"][0]["meter"], meter);
     }
 }
