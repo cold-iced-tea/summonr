@@ -9,6 +9,8 @@
 > We live in a historic moment. This is my attempt at providing a true language of spellcraft for all the modern wizards out there. A way to bridge the best of both worlds, to bring together the spiritual and the physical, and with it achieve the impossible.
 >
 > — Kash, [@cold-iced-tea](https://github.com/cold-iced-tea)
+>
+> 🎵 [Buffy Sainte-Marie — God Is Alive, Magic Is Afoot](https://youtu.be/i-GonR4S1to)
 
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
