@@ -1,6 +1,6 @@
 [book]
 title = "The Summonr Book"
-description = "Working with bounded intelligence: the full-release vision, practical guide, and reference"
+description = "Write exactly what your AI processes do. Summonr makes sure that's all they do."
 language = "en"
 src = "src"
 
@@ -11,6 +11,9 @@ build-dir = "build"
 default-theme = "coal"
 preferred-dark-theme = "coal"
 additional-css = ["theme/summonr.css"]
+site-url = "/summonr/"
+git-repository-url = "https://github.com/cold-iced-tea/summonr"
+edit-url-template = "https://github.com/cold-iced-tea/summonr/edit/master/book/{path}"
 no-section-label = false
 
 [output.html.search]

@@ -186,6 +186,8 @@ Through Summonr, your agent can call only allowed rituals and draft new ones via
 
 ## Where to go next
 
+Read the book online at **https://cold-iced-tea.github.io/summonr/** (or in this repository under `book/src`).
+
 1. **[Core ideas](book/src/start/core-ideas.md)** & **[The Asylum](book/src/asylum/index.md)** — seven gated trials that prove the fundamentals before the tutorial.
 2. **[The Tutorial: Build your first familiar](book/src/tutorial/index.md)** — Step Zero isolates your agent; ten short chapters ending in [Chapter 10: Your first familiar](book/src/tutorial/10-your-first-familiar.md) *(an always-on assistant, triggers, memory, recurring **mana pool**, and **cantrips** are **next** — see [What is not built yet](book/src/not-built-yet.md))*.
 3. **[Koans](book/src/koans/index.md)** & **[By example](book/src/examples/index.md)** — broken drills in `examples/koans/` and complete rituals in `examples/`.
