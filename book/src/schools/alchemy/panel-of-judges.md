@@ -12,6 +12,24 @@ When a single model reviews a code change—a patch, a branch diff, or a claim�
 
 An unsafe merge costs far more than a delayed one. Under a symmetric rule ("4 of 5 either way"), a single dissenting judge who spots a real bug can be outvoted, and borderline splits leave bad changes slipping through when rubber-stamping models sit on the panel. Requiring **all-but-one approvals with zero rejections** to approve—while letting **2 rejections** block and routing every split to `inconclusive`—turns disagreement into a human review instead of a silent merge.
 
+## What we measured (local 2–7B models, December 2026)
+
+We ran the gate on 76 labelled cases (56 bad changes, 20 good). The labels came from a generator, never from a model. Ollama ran on one machine, with three random draws.
+
+| Configuration | Bad changes approved | Good changes rejected | Sent to you (inconclusive) | Cost |
+| --- | --- | --- | --- | --- |
+| Best single judge (`qwen3:4b`) | 0% | 30% | 0% | 1× |
+| Panel, "4 of 5 either way" | 30% | 20% | 3% | 3× |
+| Qualified panel, asymmetric rule, claim pre-filter | 4% (0–11%) | 20% | 33% | 3× |
+
+The panel's members were 3 judges, one from each of the 3 families that beat chance.
+
+**The honest reading:** with today's small local models, **one strong judge was safer than the panel.** Only three families beat chance at all, and with three seats every panel contains all three families, so the draw adds little unpredictability. The panel rejected fewer good changes, but it sent a third of cases to the owner, at three times the cost.
+
+**A panel pays off when you have several competent families.** Its strength is that an attacker can't predict which judge they face, and one family's loophole can't capture the vote. Neither helps when most candidates are rubber stamps. Qualify every model before it sits on a panel, and re-run `scripts/panel_experiment.py --qualify` whenever your pool changes.
+
+Caveats: the pool was qualified on the same cases it was then measured on, so use a held-out split before trusting the numbers. 76 cases also leave wide error bars.
+
 ## Qualification (Condorcet's jury theorem)
 
 Condorcet's jury theorem has a sharp prerequisite: a majority vote only outperforms its individual members when each member is **better than chance**. Below 50% accuracy—for example, a small model that approves nearly every diff regardless of bugs—adding it to a voting panel actively makes the panel *worse*.
