@@ -389,6 +389,7 @@ pub(crate) fn elegy_summary(d: &Value) {
     for c in d["cleanup"].as_array().into_iter().flatten() {
         match c.get("finally") {
             Some(f) => row("finally", &finally_line(f)),
+            None if s(c, "result") == "not applicable (mock backend)" => {},
             None => row("release", &format!("{}: {}", s(c, "model"), s(c, "result"))),
         }
     }
