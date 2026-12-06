@@ -114,7 +114,7 @@ pub(crate) fn build_terminate_argv(target_user: &str, pgid: i32) -> Vec<String> 
     ]
 }
 
-fn current_username() -> String {
+pub(crate) fn current_username() -> String {
     // SAFETY: `geteuid` and `getpwuid_r` are safe with our owned buffer.
     let uid = unsafe { libc::geteuid() };
     let mut buf = vec![0u8; 4096];

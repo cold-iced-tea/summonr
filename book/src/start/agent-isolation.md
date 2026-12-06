@@ -87,6 +87,34 @@ If your agent needs a shell (for example Claude Code or Codex editing files in a
 
    `summonr possess` clears the environment (`env -i`), sets `SUMMONR_SOCKET=/run/summonr-agents/agent.sock`, records the possession in `audit_log` (`summonr launch list` / `summonr launch end ID`), and returns the child's exit code. See [Possession](../schools/conjuration/possession.md).
 
+### Check your setup
+
+Run `summonr launch check` (or `summonr possess check`) at any point during or after setup. It is strictly read-only—it checks your `agents:` config, group membership in this session, socket directory and `tmpfiles.d` rule, running core and `agent.sock`, each OS user, familiar, `sudo -n`, `summonr` version on the possession `PATH`, and that the agent user **cannot** read your state, config, `core.key`, or connect to `core.sock`—and prints the exact fix for each failure in order:
+
+```text
+$ summonr launch check
+CHECK            USER               STATUS DETAIL
+config           -                  ok     agents: configured (group `summonr-agents`, 1 user(s))
+group            -                  ok     group `summonr-agents` exists (gid 980)
+owner_in_group   -                  ok     `alice` is in `summonr-agents` in this session
+socket_dir       -                  ok     /run/summonr-agents (alice:summonr-agents, 0750)
+tmpfiles         -                  warn   /run/summonr-agents is under /run and not in /etc/tmpfiles.d/*.conf (will be cleared on reboot)
+core             -                  ok     core running; /run/summonr-agents/agent.sock (group summonr-agents, 0660)
+user             summonr-agent      ok     user `summonr-agent` exists (uid 1001)
+user_in_group    summonr-agent      ok     `summonr-agent` is in `summonr-agents`
+familiar         summonr-agent      ok     familiar `builder` exists and is active
+sudo             summonr-agent      ok     sudo -n -u summonr-agent -- /usr/bin/env true succeeded
+binary           summonr-agent      ok     summonr 0.3.2 on possession PATH
+boundary         summonr-agent      ok     cannot read state dir, config dir, core.key, or connect to core.sock
+
+All checks passed (1 warning).
+
+Warnings:
+1. echo "d /run/summonr-agents 0750 alice summonr-agents -" | sudo tee /etc/tmpfiles.d/summonr-agents.conf
+```
+
+Pass a familiar name (`summonr launch check builder`) to check one user, or `--json` for machine-readable output. The command exits `0` when all checks pass (warnings allowed) and `15` when any check fails.
+
 4. **Verify the boundary:**
 
    ```bash

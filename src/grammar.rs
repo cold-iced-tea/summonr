@@ -328,7 +328,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Draft release notes from Git history and review the held write",
     ),
     ("exhume", "dataset", false, "Export ended runs' model steps to a local JSONL dataset"),
-    ("possess", "launch", true, "Run an agent CLI as a familiar's mapped OS user, or list / end possessions"),
+    ("possess", "launch", true, "Run an agent CLI as a familiar's mapped OS user, or list / end / check possessions"),
     ("graveyard", "history", false, "List ended summons"),
     (
         "epitaph",
@@ -1164,6 +1164,15 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
                     ));
                 }
             }
+            Some("check") => {
+                if op.positionals.len() > 2 || dashdash.is_some() {
+                    return Err(cur.err(
+                        last,
+                        "`launch check` takes at most one familiar name",
+                        "summonr launch check [NAME] [--json]",
+                    ));
+                }
+            }
             Some(_) => {
                 if op.positionals.len() != 1 || dashdash.is_none() || op.argv.is_empty() {
                     return Err(cur.err(
@@ -1176,7 +1185,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
             None => {
                 return Err(cur.err(
                     0,
-                    "expected familiar name (`-- CMD`), `list`, or `end ID`",
+                    "expected familiar name (`-- CMD`), `list`, `end ID`, or `check [NAME]`",
                     "summonr launch NAME -- CMD",
                 ));
             }
@@ -2123,6 +2132,8 @@ mod tests {
         ("possess lilith -- claude -c", "launch lilith -- claude -c"),
         ("possess list returning json", "launch list --json"),
         ("possess end po-123 returning json", "launch end po-123 --json"),
+        ("possess check returning json", "launch check --json"),
+        ("possess check lilith returning json", "launch check lilith --json"),
         (
             "exhume ./runs.jsonl ritual classify since 2026-01-01 until 2026-02-01 outcome returned fingerprints-only replacement returning json",
             "dataset export ./runs.jsonl --ritual classify --since 2026-01-01 --until 2026-02-01 --outcome returned --fingerprints-only --replace --json",
@@ -2698,5 +2709,18 @@ mod tests {
         assert_eq!(p("possess list returning json").unwrap(), p("launch list --json").unwrap());
         assert_eq!(p("possess end po-123").unwrap(), p("launch end po-123").unwrap());
         assert_eq!(p("possess end po-123 returning json").unwrap(), p("launch end po-123 --json").unwrap());
+    }
+
+    #[test]
+    fn possess_check_pairs() {
+        assert_eq!(p("possess check").unwrap(), p("launch check").unwrap());
+        assert_eq!(p("possess check returning json").unwrap(), p("launch check --json").unwrap());
+        assert_eq!(p("possess check lilith").unwrap(), p("launch check lilith").unwrap());
+        assert_eq!(
+            p("possess check lilith returning json").unwrap(),
+            p("launch check lilith --json").unwrap()
+        );
+        assert!(p("launch check a b").is_err());
+        assert!(p("launch check -- true").is_err());
     }
 }
