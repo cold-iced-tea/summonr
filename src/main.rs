@@ -107,8 +107,12 @@ fn main() {
     };
     let _ = VERB.set(op.verb.clone());
     JSON_OUTPUT.store(op.json && op.verb != "mcp", std::sync::atomic::Ordering::Relaxed);
-    if let Some(warning) = cli::agent_warning::warning(&op) {
-        note_warning(warning, op.json);
+    let has_agent_socket = std::env::var_os("SUMMONR_SOCKET")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !has_agent_socket {
+        if let Some(warning) = cli::agent_warning::warning(&op) {
+            note_warning(warning, op.json);
+        }
     }
     if let Err(e) = read_arg_files(&mut op) {
         std::process::exit(finish(Err(e), wants_json, |_| {}));
@@ -528,33 +532,6 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             );
         }
         "validate" => return finish(validate_file(&op, paths), json_out, |v| println!("{}", v)),
-        "inscribe" if op.check_all => {
-            return finish(cli::core::check_saved_rituals(paths), json_out, |report| {
-                let invalid = report["invalid"].as_array().expect("saved ritual failures");
-                for item in invalid {
-                    print!("{} v{}", s(item, "ritual"), item["version"]);
-                    if let Some(path) = item["source_path"].as_str() {
-                        print!(" ({path})");
-                    }
-                    println!(": {}", s(item, "error"));
-                }
-                println!("Checked {} saved ritual versions. {} failed validation.", report["checked"], invalid.len());
-            });
-        }
-        "core" => return core_command(&op, paths),
-        "console" => return finish(workbench::run(paths).map(|_| Value::Null), false, |_| {}),
-        "listen" => {
-            return match op.positionals.first() {
-                Some(addr) if op.positionals.len() == 1 => listen::listen(paths, addr),
-                _ => finish(
-                    Err(syntax_at(0,
-                        "give one address to listen on, such as `listen 0.0.0.0:7744`",
-                    )),
-                    json_out,
-                    |_| {},
-                ),
-            };
-        }
         "mcp" => {
             if let Err(e) = mcp::transport_clauses(
                 op.positionals.first().map(String::as_str),
@@ -604,6 +581,77 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 ),
             }
         }
+        _ => {}
+    }
+    let possessed = match cli::core::possessed_session(paths) {
+        Ok(p) => p,
+        Err(e) => return finish(Err(e), json_out, |_| {}),
+    };
+    if let Some(ref sess) = possessed {
+        if op.verb == "core" && op.positionals.first().map(String::as_str) == Some("status") {
+            return finish(
+                Ok(json!({
+                    "running": true,
+                    "possessed": true,
+                    "familiar": sess.familiar,
+                    "user": sess.user,
+                    "socket": sess.socket,
+                })),
+                json_out,
+                |d| {
+                    println!(
+                        "possessed by `{}`, connected through `agent.sock` ({})",
+                        s(d, "familiar"),
+                        s(d, "socket"),
+                    );
+                },
+            );
+        }
+        if !cli::core::is_familiar_cli_allowed(&op) {
+            let cmd = cli::core::command_label(&op);
+            return finish(
+                Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!(
+                        "this session is possessed by familiar `{}`; `{cmd}` belongs to the owner. Use your MCP tools, or ask the owner.\nnext: run `summonr core status` or use your MCP tools",
+                        sess.familiar,
+                    ),
+                )),
+                json_out,
+                |_| {},
+            );
+        }
+    }
+    if possessed.is_none() {
+        match op.verb.as_str() {
+        "inscribe" if op.check_all => {
+            return finish(cli::core::check_saved_rituals(paths), json_out, |report| {
+                let invalid = report["invalid"].as_array().expect("saved ritual failures");
+                for item in invalid {
+                    print!("{} v{}", s(item, "ritual"), item["version"]);
+                    if let Some(path) = item["source_path"].as_str() {
+                        print!(" ({path})");
+                    }
+                    println!(": {}", s(item, "error"));
+                }
+                println!("Checked {} saved ritual versions. {} failed validation.", report["checked"], invalid.len());
+            });
+        }
+        "core" => return core_command(&op, paths),
+        "console" => return finish(workbench::run(paths).map(|_| Value::Null), false, |_| {}),
+        "listen" => {
+            return match op.positionals.first() {
+                Some(addr) if op.positionals.len() == 1 => listen::listen(paths, addr),
+                _ => finish(
+                    Err(syntax_at(0,
+                        "give one address to listen on, such as `listen 0.0.0.0:7744`",
+                    )),
+                    json_out,
+                    |_| {},
+                ),
+            };
+        }
         "daemon" => return finish(tui::daemon_panel(paths).map(|_| Value::Null), false, |_| {}),
         "scry" => {
             return finish(
@@ -621,10 +669,18 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             return cli::possess_check::command(&op, paths);
         }
         _ => {}
+        }
     }
-    let mut client = match connect_core(paths) {
-        Ok(c) => c,
-        Err(e) => return finish(Err(e), json_out, |_| {}),
+    let mut client = if let Some(ref sess) = possessed {
+        match rpc::Client::connect_socket(&sess.socket) {
+            Ok(c) => c,
+            Err(e) => return finish(Err(e), json_out, |_| {}),
+        }
+    } else {
+        match connect_core(paths) {
+            Ok(c) => c,
+            Err(e) => return finish(Err(e), json_out, |_| {}),
+        }
     };
     match op.verb.as_str() {
         "invoke" => invoke(&op, &mut client),

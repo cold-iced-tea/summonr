@@ -98,6 +98,100 @@ fn core_lock_held(paths: &Paths) -> bool {
     )
 }
 
+/// Active possession context when the CLI is running inside a possessed session
+/// (via `SUMMONR_SOCKET` or a discovered `agent.sock` that authenticates this UID).
+#[derive(Clone, Debug)]
+pub(crate) struct PossessedSession {
+    pub socket: std::path::PathBuf,
+    pub user: String,
+    pub familiar: String,
+}
+
+/// Detect whether the plain CLI is running inside a possessed session.
+///
+/// Never auto-starts a core. If `SUMMONR_SOCKET` is set, the session is
+/// unconditionally treated as possessed (failing closed with exit 8 if the
+/// socket is unreachable). Otherwise, if `core.sock` is absent/unreachable and
+/// a discovered `agent.sock` authenticates our OS UID via `agent_whoami`, the
+/// session is possessed as that familiar.
+pub(crate) fn possessed_session(paths: &Paths) -> Result<Option<PossessedSession>, RpcErr> {
+    if let Some(env_sock) = std::env::var_os("SUMMONR_SOCKET") {
+        let s = env_sock.to_string_lossy();
+        if !s.trim().is_empty() {
+            let sock = std::path::PathBuf::from(env_sock);
+            let mut client = Client::connect_socket(&sock).map_err(|e| {
+                RpcErr::new(
+                    "core_unavailable",
+                    8,
+                    format!(
+                        "this session is possessed, but agent.sock at {} is not reachable ({}); ask the owner to start the core",
+                        sock.display(),
+                        e.message
+                    ),
+                )
+            })?;
+            let who = client.call("agent_whoami", json!({})).map_err(|e| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("agent.sock at {} refused this OS user: {}", sock.display(), e.message),
+                )
+            })?;
+            crate::rpc::report_core_version(&who);
+            let familiar = who["familiar"]
+                .as_str()
+                .ok_or_else(|| RpcErr::new("not_authorized", 4, "agent.sock did not return a familiar identity"))?
+                .to_string();
+            let user = who["user"].as_str().unwrap_or("").to_string();
+            return Ok(Some(PossessedSession {
+                socket: sock,
+                user,
+                familiar,
+            }));
+        }
+    }
+    if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
+        if let Some(sock) = crate::link::discover_agent_socket(paths) {
+            if let Ok(mut client) = Client::connect_socket(&sock) {
+                if let Ok(who) = client.call("agent_whoami", json!({})) {
+                    if let Some(familiar) = who["familiar"].as_str() {
+                        crate::rpc::report_core_version(&who);
+                        return Ok(Some(PossessedSession {
+                            socket: sock,
+                            user: who["user"].as_str().unwrap_or("").to_string(),
+                            familiar: familiar.to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a plain CLI command maps to the familiar-allowed `agent.sock`
+/// surface (the core still enforces the exact same `SIGNED_METHODS` boundary).
+pub(crate) fn is_familiar_cli_allowed(op: &Op) -> bool {
+    let sub = op.positionals.first().map(String::as_str);
+    match op.verb.as_str() {
+        "invoke" | "record" | "await" | "stop" | "attune" => true,
+        "grimoire" => matches!(sub, None | Some("list" | "read")),
+        "petition" => matches!(sub, None | Some("list")),
+        "fence" => matches!(sub, None | Some("list")),
+        "pact" => matches!(sub, None | Some("list" | "show" | "call" | "status")),
+        "proposal" => matches!(sub, Some("submit")),
+        _ => false,
+    }
+}
+
+/// Render a human-readable command label for possessed-session refusal messages.
+pub(crate) fn command_label(op: &Op) -> String {
+    match op.positionals.first() {
+        Some(sub) => format!("{} {sub}", op.verb),
+        None => op.verb.clone(),
+    }
+}
+
 /// Connect to the core, validating `config.yaml` once before autostart so
 /// config errors report `invalid_config` (exit 2) immediately, and waiting
 /// under one 5 s deadline when another core is already starting.
