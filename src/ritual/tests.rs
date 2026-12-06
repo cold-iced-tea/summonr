@@ -242,6 +242,53 @@ return:
     }
 
     #[test]
+    fn per_item_model_requires_closed_one_of_and_refuses_bare_template_name() {
+        let none = |_: &str, _: Option<u32>| None;
+        let each_ritual = |model_obj: Value, requests: u64| {
+            parse_file(&serde_json::to_string(&json!({
+                "ritual": "panel",
+                "mana": {"requests": requests},
+                "steps": [{
+                    "id": "votes",
+                    "each": "j in [\"mock/keyword\", \"mock/zzz\"]",
+                    "parallel": 2,
+                    "steps": [{"id": "vote", "model": model_obj}]
+                }],
+                "return": {"out": "${steps.votes.output}"}
+            })).unwrap())
+            .unwrap()
+        };
+
+        // Bare template in `name` must be refused at compile time (closing compile/run mismatch).
+        let bare_tpl = each_ritual(json!({"name": "${j}", "prompt": "judge"}), 2);
+        let errs = validate(&bare_tpl, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("cannot be a template") && e.contains("one_of")), "{errs:?}");
+
+        // Malformed literal `name` (missing backend/model) is also refused at compile time.
+        let bad_lit = each_ritual(json!({"name": "justmodel", "prompt": "judge"}), 2);
+        let errs = validate(&bad_lit, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("backend/model")), "{errs:?}");
+
+        // Declared closed set (`one_of` + `choose`) inside `each` compiles and lists all candidates.
+        let good = each_ritual(
+            json!({"one_of": ["mock/keyword", "mock/zzz"], "choose": "${j}", "prompt": "judge"}),
+            2,
+        );
+        let effects = validate(&good, &none, &crate::reagent::tool, 3).unwrap();
+        assert!(effects.iter().any(|e| e.what == "one of mock/keyword, mock/zzz"), "{effects:?}");
+        let sites = model_sites(&good, &none, None);
+        assert_eq!(sites, ["mock/keyword", "mock/zzz"].iter().map(|s| s.to_string()).collect());
+
+        // `mana.requests: 0` still refuses `one_of` + `choose` inside `each`.
+        let zero = each_ritual(
+            json!({"one_of": ["mock/keyword", "mock/zzz"], "choose": "${j}", "prompt": "judge"}),
+            0,
+        );
+        let errs = validate(&zero, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("`mana.requests` is 0")), "{errs:?}");
+    }
+
+    #[test]
     fn object_input_accepts_object() {
         let v = coerce("delivery", &obj_decl(None), &json!({"accept": true})).unwrap();
         assert_eq!(v, json!({"accept": true}));
