@@ -330,6 +330,8 @@ impl Validate for Weigh {}
 #[serde(deny_unknown_fields)]
 pub struct FenceList {
     pub summon: Option<String>,
+    #[serde(default)]
+    pub pending: bool,
 }
 impl Validate for FenceList {}
 #[derive(Deserialize)]
@@ -463,6 +465,15 @@ pub struct GrantCheck {
     pub ritual: Option<String>,
 }
 impl Validate for GrantCheck {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantList {
+    /// One ritual; absent: every ritual.
+    #[serde(default)]
+    pub ritual: Option<String>,
+}
+impl Validate for GrantList {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -2007,7 +2007,17 @@ impl Core {
     fn fence_list(&self, p: Value) -> Result<Value, RpcErr> {
         let req: requests::FenceList = decode(p)?;
         let db = self.db.lock().unwrap();
-        let rows = if let Some(summon) = req.summon {
+        let rows = if req.pending {
+            let mut query = db.prepare(
+                "SELECT fence_key, summon, step, operation, effect, state, error, updated
+                 FROM effect_fence f WHERE (?1 IS NULL OR f.summon=?1)
+                 AND f.state IN ('failed', 'dispatched')
+                 AND NOT EXISTS (SELECT 1 FROM summons s WHERE s.id=f.summon AND s.status!='ended')
+                 ORDER BY updated DESC, fence_key",
+            ).map_err(storage_error)?;
+            let mapped = query.query_map([req.summon], Self::fence_row).map_err(storage_error)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        } else if let Some(summon) = req.summon {
             Self::fences_for_conn(&db, &summon)?
         } else {
             let mut q = db
@@ -3055,7 +3065,7 @@ impl Core {
         let actor = audit::current_actor();
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
-        let ((_, hash, current), pending) = {
+        let ((version, hash, current), pending) = {
             let db = self.db.lock().unwrap();
             if !actor.starts_with("local:")
                 && matches!(Self::org_mode_in(&db), Ok(org::OrgMode::Off | org::OrgMode::Initialized))
@@ -3068,11 +3078,19 @@ impl Core {
             Self::check_grant_hash(p.expected_hash.as_deref(), &current.1)?;
             let pending = Self::pending_bindings(&db, name, &current.1)?;
             Self::org_authorize_grants(&db, &actor, "grant_confirm", name, pending.iter().map(|(grant, _)| grant))?;
+            if pending.is_empty() {
+                let active: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM grants WHERE ritual=?1 AND ritual_hash=?2)",
+                    params![name, current.1], |row| row.get(0),
+                ).map_err(storage_error)?;
+                return Ok(json!({
+                    "ritual": name, "hash": current.1, "version": current.0,
+                    "pending": [], "confirmed": [], "effect_diff": [],
+                    "approved": false, "next": null, "active": active,
+                }));
+            }
             (current, pending)
         };
-        if pending.is_empty() {
-            return Ok(json!({"ritual":name, "hash":hash, "pending":[], "confirmed":[], "effect_diff":[]}));
-        }
         let resolver = self.resolver();
         let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
             .map(|effects| effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>());
@@ -3098,9 +3116,11 @@ impl Core {
         }
         let grants: Vec<_> = pending.iter().map(|(grant, _)| grant).collect();
         if p.expected_hash.is_none() {
+            let command = format!("summonr allow {name} --confirm --hash {hash}");
             return Ok(json!({
-                "ritual": name, "hash": hash, "pending": grants, "confirmed": [], "effect_diff": diffs,
-                "confirm_command": format!("summonr allow {name} --confirm --hash {hash}"),
+                "ritual": name, "hash": hash, "version": version, "pending": grants,
+                "confirmed": [], "effect_diff": diffs, "approved": false,
+                "next": command, "confirm_command": command,
             }));
         }
         let mut db = self.db.lock().unwrap();
@@ -3127,7 +3147,30 @@ impl Core {
         audit::append_audit_tx(&tx, &self.key, &actor, "grant.confirm", name, "ok", &detail)
             .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
-        Ok(json!({"ritual":name, "hash":hash, "pending":[], "confirmed":grants, "effect_diff":diffs}))
+        Ok(json!({
+            "ritual": name, "hash": hash, "version": version, "pending": [],
+            "confirmed": grants, "effect_diff": diffs, "approved": true, "next": null,
+        }))
+    }
+
+    fn grant_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let p: requests::GrantList = decode(p)?;
+        let db = self.db.lock().unwrap();
+        let actor = audit::current_actor();
+        if let Some(ritual) = p.ritual.as_deref() {
+            Self::org_authorize_grants(&db, &actor, "grant_list", ritual, [])?;
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rituals WHERE name=?1)", [ritual], |row| row.get(0),
+            ).map_err(storage_error)?;
+            if !exists {
+                return Err(RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")));
+            }
+        }
+        let mut grants = Store::standing_grants(&db, p.ritual.as_deref())?;
+        grants.retain(|row| {
+            Self::org_authorize_grants(&db, &actor, "grant_list", &row.ritual, [&row.grant]).is_ok()
+        });
+        Ok(json!({"grants": grants}))
     }
 
     /// Which declared requirements are not yet granted: for one ritual and
@@ -3458,7 +3501,7 @@ impl Core {
                 let limit = i64::from(p.limit);
                 Ok(Value::Array(match p.scope {
                     requests::ListScope::Ended => self.summons(
-                        "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC",
+                        "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC, rowid DESC",
                         "",
                         limit,
                         false,
@@ -3497,6 +3540,7 @@ impl Core {
             "grant" => self.grant(p),
             "grant_confirm" => self.grant_confirm(p),
             "grant_check" => self.grant_check(p),
+            "grant_list" => self.grant_list(p),
             "revoke" => self.revoke(p),
             "assay" => self.assay(p),
             "assay_compare" => self.assay_compare(p),

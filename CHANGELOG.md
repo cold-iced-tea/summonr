@@ -4,6 +4,20 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+- `record last`, `logs last`, and `epitaph last` select the latest ended top-level run.
+- Human fence listings show failed and uncertain writes that need attention. Use `--all` for history or `--pending --json` to opt into filtering in scripts.
+- Formatted grant scopes as assignments and grouped the human grant list by ritual and content hash.
+- Grouped the terminal help by task. Use `summonr help all` for the full command and clause reference.
+
+### CLI & Docs
+
+- `summonr allow list [RITUAL] --json` reports standing grant bindings, scopes, suspension relative to the latest version, and familiar assignments. The Asylum grants checker uses this command.
+- Grant confirmation reviews explicitly say that approval is pending and show the command for the reviewed hash. JSON includes `approved` and `next`.
+
+### Reagents
+
+- `gh.pr_open` checks that a newly created PR is open on the requested branch and that the URL matches. Existing `open-pr` rituals pick up this check when the core is upgraded.
+
 ### Reagents & Rituals
 
 - **Remote Streamable HTTP MCP transport and `token_command` (`mcp_reagents`):** `mcp_reagents.<name>` now supports remote Streamable HTTP MCP servers (`url: https://...`, plus loopback `http://` for local tests) alongside local stdio `command:` servers, parsing both `application/json` and `text/event-stream` responses with `Mcp-Session-Id` propagation and `redirects(0)`. Optional `token_command` / `token_env` / `token_ttl_secs` mints short-lived `Authorization: Bearer` tokens inside the core with in-process caching and automatic refresh on HTTP `401`, never storing tokens in `config.yaml` or recording them in evidence/cassettes.

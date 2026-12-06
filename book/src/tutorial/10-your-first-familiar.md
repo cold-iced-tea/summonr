@@ -81,7 +81,7 @@ return:
      "petition": "p-57f3935598e99c6df3a95e6c9768baec",
      "priority": "urgent"
    }
-   * ELEGY AT REST (returned) · 00:00 · 1 requests · 114 tokens
+   * ELEGY AT REST (returned) · 00:00 · 1 request · 114 tokens
      release    gemma/local-worker: not applicable (stateless HTTP backend)
 
    $ HELD="$(summonr petition --json)"
@@ -90,7 +90,7 @@ return:
      "count": 1,
      "summary": "There is 1 pending action: saving a morning brief to a file. This action would write a text file detailing an urgent risk of a database outage caused by disk space exhaustion and backup failures. Before permitting, you should verify that the file path is correct and that you intend to save this specific warning to the system."
    }
-   * ELEGY AT REST (returned) · 00:00 · 1 requests · 468 tokens
+   * ELEGY AT REST (returned) · 00:00 · 1 request · 468 tokens
      release    gemma/local-worker: not applicable (stateless HTTP backend)
    ```
 4. **Decide the held petition yourself** with `summonr petition` followed by `summonr petition permit p-…` or `summonr petition deny p-…`. **Always review and approve from the raw `summonr petition` arguments and target digest—never approve solely from a model's summary of potentially attacker-influenced input.**

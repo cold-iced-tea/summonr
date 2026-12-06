@@ -1,3 +1,4 @@
+use super::output::count;
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{self, bold, paint, Ink};
@@ -5,6 +6,15 @@ use crate::util::{self, fmt_ago, fmt_dur, fmt_offset};
 use crate::{cwd, effects, elegy_summary, finish, outcome_exit, print_result, row, rubric, s, target};
 use serde_json::{json, Value};
 
+
+pub(crate) fn resolve_run(client: &mut Client, run: &str) -> Result<String, RpcErr> {
+    if run != "last" {
+        return Ok(run.to_owned());
+    }
+    let runs = client.call("list", json!({"scope": "ended", "limit": 1}))?;
+    runs[0]["id"].as_str().map(str::to_owned)
+        .ok_or_else(|| RpcErr::not_found("No summon has ended yet."))
+}
 
 pub(crate) fn wait_for(client: &mut Client, id: &str, op: &Op) -> Result<Value, RpcErr> {
     let timeout = match &op.timeout {
@@ -120,15 +130,12 @@ pub(crate) fn progress_line(root: &Value, tree: Option<&[Value]>, elapsed_ms: i6
                 .iter()
                 .filter(|r| r["status"] == "ended" && !matches!(r["outcome"].as_str(), Some("returned" | "abstained")))
                 .count();
-            let noun = if tree.len() == 1 { "child" } else { "children" };
-            parts.push(match failed {
-                0 => format!("{} {noun}", tree.len()),
-                f => format!("{} {noun}, {f} failed", tree.len()),
-            });
+            let children = count(tree.len() as u64, "child", "children");
+            parts.push(if failed == 0 { children } else { format!("{children}, {failed} failed") });
         }
     }
-    parts.push(format!("{} requests", util::thousands(root["requests"].as_u64().unwrap_or(0))));
-    parts.push(format!("{} tokens", util::thousands(root["tokens"].as_u64().unwrap_or(0))));
+    parts.push(count(root["requests"].as_u64().unwrap_or(0), "request", "requests"));
+    parts.push(count(root["tokens"].as_u64().unwrap_or(0), "token", "tokens"));
     parts.push(fmt_dur(elapsed_ms));
     parts.join(" · ")
 }
@@ -174,8 +181,8 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             for site in d["generation_caps"].as_array().into_iter().flatten() {
                 if let Some(cap) = site["generation_cap"].as_u64() {
                     row("generation cap", &format!(
-                        "{} through {} · {} tokens ({})",
-                        s(site, "step"), s(site, "model"), cap, s(site, "generation_cap_source"),
+                        "{} through {} · {} ({})",
+                        s(site, "step"), s(site, "model"), count(cap, "token", "tokens"), s(site, "generation_cap_source"),
                     ));
                 }
             }
@@ -213,12 +220,11 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             }
             for m in missing {
                 println!(
-                    "  {} {}.{} on {} into {}",
+                    "  {} {}.{}{}",
                     paint(Ink::Rubric, "missing"),
                     s(&m, "reagent"),
                     s(&m, "action"),
-                    m["on"],
-                    m["into"]
+                    super::output::grant_scope(&m)
                 );
             }
             for w in d["warnings"].as_array().into_iter().flatten() {
@@ -316,11 +322,15 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
 
 pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
     let sub = op.positionals.first().map(String::as_str);
+    let pending = op.pending_fences || (!op.json && !op.all);
     let res = match sub {
-        None | Some("list") => client.call(
-            "fence_list",
-            json!({"summon": op.positionals.get(1)}),
-        ),
+        None | Some("list") => {
+            let mut args = json!({"summon": op.positionals.get(1)});
+            if pending {
+                args["pending"] = json!(true);
+            }
+            client.call("fence_list", args)
+        }
         Some("apply") => match op.positionals.get(1) {
             Some(k) => client.call("fence_resolve", json!({"fence_key": k, "action": "applied"})),
             None => Err(crate::syntax_at(1, "`fence apply` needs a fence key")),
@@ -336,7 +346,7 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
     finish(res, op.json, |d| {
         if let Some(arr) = d.as_array() {
             if arr.is_empty() {
-                println!("no effect fences recorded.");
+                println!("{}", if pending { "No fences need you." } else { "No effect fences recorded." });
             } else {
                 for row in arr {
                     println!(
@@ -344,9 +354,12 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
                         s(row, "fence_key"),
                         s(row, "step"),
                         s(row, "operation"),
-                        s(row, "state"),
+                        if pending && row["state"] == "dispatched" { "uncertain" } else { s(row, "state") },
                         row["error"].as_str().unwrap_or("")
                     );
+                    if pending {
+                        println!("  To clear after checking the effect, run `summonr fence clear {}`.", s(row, "fence_key"));
+                    }
                 }
             }
         } else {
@@ -381,8 +394,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                     println!("{} already has all required authority.", s(d, "ritual"));
                 } else {
                     println!(
-                        "requested {} standing permission(s) for {}: {}",
-                        pids.len(),
+                        "requested {} for {}: {}",
+                        count(pids.len() as u64, "standing permission", "standing permissions"),
                         s(d, "ritual"),
                         pids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
                     );
@@ -392,7 +405,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
         None | Some("list") => finish(client.call("petitions", json!({"status": "pending"})), op.json, |d| {
             let list = d.as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                println!("{}", paint(Ink::Dim, "No petitions await. Nothing is held."));
+                println!("{}", paint(Ink::Dim, "No petitions await review."));
                 return;
             }
             rubric(&format!("{} PETITIONS AWAIT", list.len()));
@@ -416,11 +429,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 match operation {
                     "authority.grant" => {
                         println!("    Standing permission for {ritual} until revoked");
-                        println!("    Tool: {}.{}   Resource: {}   Destination: {}",
-                            s(arguments, "reagent"), s(arguments, "action"), arguments["on"], arguments["into"]);
-                        if ["on", "into"].iter().any(|key| arguments[key].as_object().is_some_and(|scope| scope.is_empty())) {
-                            println!("    {{}} means this grant adds no restriction for that scope.");
-                        }
+                        println!("    Tool: {}.{}{}", s(arguments, "reagent"),
+                            s(arguments, "action"), super::output::grant_scope(arguments));
                     }
                     "rite.gate" | "pact.decide" | "pact.accept" => {
                         println!("    Forward this decision to {operation} for {ritual}");

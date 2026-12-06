@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-import json, os, sqlite3, subprocess, sys
-from pathlib import Path
+import json, os, subprocess, sys
 
 BIN = os.environ.get("SUMMONR_BIN", "summonr")
 r = subprocess.run([BIN, "allow", "check", "asylum-03", "--json"], capture_output=True, text=True)
@@ -10,15 +9,14 @@ data = json.loads(r.stdout)["data"]
 if not data.get("ready"):
     sys.exit(f"FAIL: missing grants: {data}")
 
-home = os.environ.get("SUMMONR_HOME")
-db = Path(home) / "state/summonr.db" if home else Path.home() / ".local/state/summonr/summonr.db"
-con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-rows = [json.loads(row[0]) for row in con.execute("SELECT grant_json FROM grants WHERE ritual='asylum-03'").fetchall()]
-con.close()
+listing = subprocess.run([BIN, "allow", "list", "asylum-03", "--json"], capture_output=True, text=True)
+if listing.returncode != 0:
+    sys.exit(f"FAIL: allow list exited {listing.returncode}: {listing.stderr.strip()}")
+grants = json.loads(listing.stdout)["data"]["grants"]
 
 expected = {"reagent": "file", "action": "read_text", "on": {"root": "/tmp/asylum-03/inbox"}, "into": {}}
-if len(rows) != 1 or rows[0] != expected:
-    sys.exit(f"FAIL: grant must be exact {expected}, found {rows}")
+if len(grants) != 1 or grants[0]["suspended"] or any(grants[0][key] != value for key, value in expected.items()):
+    sys.exit(f"FAIL: grant must be active and exact {expected}, found {grants}")
 
 r2 = subprocess.run([BIN, "run", "asylum-03", "--arg", "name=note.txt", "--wait", "--json"], capture_output=True, text=True)
 if r2.returncode != 0:

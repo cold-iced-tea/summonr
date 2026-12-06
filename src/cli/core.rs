@@ -368,65 +368,87 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
 }
 
 
-pub(crate) fn help(style: Style) {
-    println!(
-        "{}",
-        bold(Ink::Rubric, &format!("{} SUMMONR", theme::sun()))
-    );
-    println!("An explicit language and runtime for invoking models as bounded capabilities.\n");
-    rubric("COMMANDS");
-    for (ritual, plain, _, meaning) in grammar::VERBS {
-        let (lead, other) = if style == Style::Flag && !plain.is_empty() {
-            (*plain, *ritual)
-        } else {
-            (*ritual, *plain)
-        };
-        println!(
-            "  {} {} {meaning}",
-            bold(Ink::Bone, &format!("{lead:<12}")),
-            paint(Ink::Dim, &format!("{other:<12}"))
-        );
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    ("Run", &["invoke", "rehearse", "circle", "await", "banish", "revive", "recast", "follow", "job", "rite"]),
+    ("Write rituals", &["validate", "inscribe", "grimoire", "satchel", "reliquary"]),
+    ("Permissions and approvals", &["grant", "revoke", "petition", "offering", "fence"]),
+    ("Records and evidence", &["graveyard", "elegy", "ledger", "epitaph", "chain", "verify", "audit", "exhume"]),
+    ("Sessions", &["summon", "soul", "bind", "imbue", "bid", "lethe"]),
+    ("Testing and experiments", &["assay", "drill", "glean", "sweep", "judge", "weigh", "attune", "demo"]),
+    ("Agents, peers and pacts", &["familiar", "possess", "mcp", "peer", "pact", "listen", "witness", "identity", "key"]),
+    ("Organisation", &["org", "operator", "rbac"]),
+    ("The core", &["core", "daemon", "scry", "console", "help", "version"]),
+];
+
+pub(crate) fn help(style: Style, all: bool) {
+    println!("{}", bold(Ink::Rubric, &format!("{} SUMMONR", theme::sun())));
+    for (group, verbs) in HELP_GROUPS {
+        rubric(group);
+        let mut names = Vec::new();
+        for name in *verbs {
+            let (ritual, plain, _, meaning) = grammar::VERBS.iter()
+                .find(|(ritual, _, _, _)| ritual == name).expect("help group command");
+            let plain = if *ritual == "rehearse" { "run --dry-run" } else { plain };
+            let (lead, other) = if style == Style::Flag && !plain.is_empty() {
+                (plain, *ritual)
+            } else {
+                (*ritual, plain)
+            };
+            if all {
+                println!("  {} {} {meaning}", bold(Ink::Bone, &format!("{lead:<16}")), paint(Ink::Dim, &format!("{other:<16}")));
+            } else if other.is_empty() || *ritual == "rehearse" {
+                names.push(lead.to_string());
+            } else {
+                names.push(format!("{lead}/{other}"));
+            }
+        }
+        if !all {
+            let mut line = String::new();
+            for name in names {
+                if !line.is_empty() && 2 + line.chars().count() + 3 + name.chars().count() > 96 {
+                    println!("  {line}");
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push_str(" · ");
+                }
+                line.push_str(&name);
+            }
+            println!("  {line}");
+        }
     }
     println!();
-    rubric("CLAUSES · each has two spellings that mean the same thing");
+    rubric(if all { "Clauses" } else { "Common clauses" });
+    const COMMON: &[&str] = &["through M", "given k=v ...", "returning json", "then return [json]", "from R", "on k=v"];
     for (kw, flag, meaning) in grammar::CLAUSES {
-        let (lead, other) = if style == Style::Flag {
-            (*flag, *kw)
-        } else {
-            (*kw, *flag)
-        };
-        println!(
-            "  {:<20} {} {meaning}",
-            lead,
-            paint(Ink::Dim, &format!("{other:<18}"))
-        );
+        if !all && !COMMON.contains(kw) {
+            continue;
+        }
+        let (lead, other) = if style == Style::Flag { (*flag, *kw) } else { (*kw, *flag) };
+        println!("  {lead:<22} {} {meaning}", paint(Ink::Dim, &format!("{other:<22}")));
     }
-    println!();
-    rubric("EXAMPLE");
-    let example: Vec<String> = "invoke inbox-triage given count=10 then return json within 5m"
-        .split(' ')
-        .map(String::from)
-        .collect();
-    if let Ok(op) = grammar::parse(&example) {
-        println!(
-            "  summonr {}",
-            grammar::render(&op, Style::Keyword).join(" ")
-        );
-        println!("  summonr {}", grammar::render(&op, Style::Flag).join(" "));
+    if all {
+        let example = "invoke inbox-triage given count=10 then return json within 5m";
+        let args = example.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let op = grammar::parse(&args).expect("help example");
+        println!("\nExample: summonr {}", grammar::render(&op, style).join(" "));
     }
-    println!(
-        "\n{}",
-        paint(
-            Ink::Dim,
-            "Run `summonr` for the command workbench; `summonr scry` opens the observer. Closing either leaves work running."
-        )
-    );
+    println!("\nUse `summonr help COMMAND` for usage or `summonr help all` for both spellings and every clause.");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::new_id;
+
+    #[test]
+    fn help_groups_cover_every_command_once() {
+        let mut grouped: Vec<_> = HELP_GROUPS.iter().flat_map(|(_, names)| names.iter().copied()).collect();
+        grouped.sort_unstable();
+        let mut declared: Vec<_> = grammar::VERBS.iter().map(|(name, _, _, _)| *name).collect();
+        declared.sort_unstable();
+        assert_eq!(grouped, declared);
+    }
 
     #[test]
     fn invalid_config_fails_autostart_with_invalid_config_exit_2() {

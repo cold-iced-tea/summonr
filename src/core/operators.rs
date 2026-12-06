@@ -97,7 +97,7 @@ impl OperatorRole {
         let read_only = Self::is_read_only(method);
         match self {
             Self::Admin => true,
-            Self::Auditor => read_only,
+            Self::Auditor => read_only || method == "grant_list",
             Self::PolicyAuthor => {
                 read_only
                     || matches!(
@@ -184,6 +184,7 @@ impl OperatorRole {
                     || matches!(
                         method,
                         "grant"
+                            | "grant_list"
                             | "revoke"
                             | "familiar_new"
                             | "familiar_add"
