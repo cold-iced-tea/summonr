@@ -120,7 +120,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "elegy",
-        usage: "record SUMMON [--brief] [--json]",
+        usage: "record SUMMON|last [--brief] [--json]",
         flags: &["--brief", "--json"],
         examples: &["summonr record s-1234 --brief --json"],
         data: &[
@@ -134,7 +134,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "ledger",
-        usage: "logs SUMMON [--json]",
+        usage: "logs SUMMON|last [--json]",
         flags: &["--json"],
         examples: &["summonr logs s-1234 --json"],
         data: &[("[]", "events: {seq, ts, kind, text, data}")],

@@ -7,6 +7,15 @@ use crate::{cwd, effects, elegy_summary, finish, outcome_exit, print_result, row
 use serde_json::{json, Value};
 
 
+pub(crate) fn resolve_run(client: &mut Client, run: &str) -> Result<String, RpcErr> {
+    if run != "last" {
+        return Ok(run.to_owned());
+    }
+    let runs = client.call("list", json!({"scope": "ended", "limit": 1}))?;
+    runs[0]["id"].as_str().map(str::to_owned)
+        .ok_or_else(|| RpcErr::not_found("No summon has ended yet."))
+}
+
 pub(crate) fn wait_for(client: &mut Client, id: &str, op: &Op) -> Result<Value, RpcErr> {
     let timeout = match &op.timeout {
         Some(t) => Some(util::parse_duration(t).map_err(RpcErr::invalid)?),

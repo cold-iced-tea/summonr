@@ -73,6 +73,10 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | — | `help` | Show this help |
 | — | `version` | Print the version |
 
+## Latest run
+
+Use `last` in place of a run ID with `record`, `ledger` (or `logs`), and `epitaph`. It selects the most recent ended top-level run shown by `summonr history`.
+
 ## Effect fences
 
 `summonr fence list` shows failed or uncertain writes that need attention, newest first. Use `summonr fence list all` or `summonr reconcile list --all` for history. JSON output shows history by default. Use `summonr reconcile list --pending --json` for the filtered list.

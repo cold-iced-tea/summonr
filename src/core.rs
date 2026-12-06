@@ -3501,7 +3501,7 @@ impl Core {
                 let limit = i64::from(p.limit);
                 Ok(Value::Array(match p.scope {
                     requests::ListScope::Ended => self.summons(
-                        "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC",
+                        "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC, rowid DESC",
                         "",
                         limit,
                         false,

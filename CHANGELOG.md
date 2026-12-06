@@ -4,6 +4,7 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+- `record last`, `logs last`, and `epitaph last` select the latest ended top-level run.
 - Human fence listings show failed and uncertain writes that need attention. Use `--all` for history or `--pending --json` to opt into filtering in scripts.
 - Formatted grant scopes as assignments and grouped the human grant list by ritual and content hash.
 - Grouped the terminal help by task. Use `summonr help all` for the full command and clause reference.

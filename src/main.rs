@@ -1127,6 +1127,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         }
         "elegy" => {
             let res = target(&op, "a summon ID").and_then(|id| {
+                let id = cli::invoke::resolve_run(&mut client, &id)?;
                 if op.brief {
                     return client.call("get", json!({"summon": id, "brief": true}));
                 }
@@ -1202,6 +1203,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         }
         "ledger" => {
             let res = target(&op, "a summon ID").and_then(|id| {
+                let id = cli::invoke::resolve_run(&mut client, &id)?;
                 let d = client.call("get", json!({"summon": id}))?;
                 let ev = client.call(
                     "events",

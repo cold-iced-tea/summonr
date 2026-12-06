@@ -9,9 +9,10 @@ use serde_json::{json, Value};
 
 pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
+    let resolve = |client: &mut Client, run| super::invoke::resolve_run(client, run);
     match (p.first().map(String::as_str), p.len()) {
         (Some("prove"), 2) => finish(
-            client.call("epitaph_prove", json!({"run": p[1]})),
+            resolve(client, &p[1]).and_then(|run| client.call("epitaph_prove", json!({"run": run}))),
             op.json,
             |d| {
                 rubric(&format!("MERKLE PROOF · {}", s(d, "run")));
@@ -34,11 +35,11 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
             finish(res, op.json, |d| println!("Wrote {} to {}.", count(d["count"].as_u64().unwrap_or(0), "epitaph", "epitaphs"), s(d, "file")))
         }
         (Some(run), 3) if p[1] == "reveal" => finish(
-            client.call("epitaph_reveal", json!({"run": run, "part": p[2]})),
+            resolve(client, run).and_then(|run| client.call("epitaph_reveal", json!({"run": run, "part": p[2]}))),
             op.json,
             |d| println!("{}", serde_json::to_string_pretty(d).unwrap()),
         ),
-        (Some(run), 1) => finish(client.call("epitaph_get", json!({"run": run})), op.json, |d| {
+        (Some(run), 1) => finish(resolve(client, run).and_then(|run| client.call("epitaph_get", json!({"run": run}))), op.json, |d| {
             let body: Value = serde_json::from_str(s(d, "body")).unwrap_or_default();
             let link: Value = serde_json::from_str(s(d, "link")).unwrap_or_default();
             rubric(&format!(
