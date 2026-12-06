@@ -1,0 +1,177 @@
+ritual: land
+description: Push a clean branch, open or find its pull request, wait for CI, merge on green, and clean up the remote branch, worktree, and local branch.
+inputs:
+  repo: {type: string}
+  branch: {type: string}
+  title: {type: string, default: ""}
+  body: {type: string, default: ""}
+  interval_ms: {type: integer, default: 30000}
+  timeout_ms: {type: integer, default: 2700000}
+reagents:
+  git:
+    select:
+      - info
+      - worktree_for
+      - head
+      - push
+      - remote_head
+      - fetch
+      - delete_remote_branch
+      - remove_worktree
+      - delete_branch
+      - branch_exists
+  gh: {select: [pr_open, pr_checks_wait, pr_merge, pr_for]}
+  data: {select: [assert, select, coalesce]}
+requires:
+  - {reagent: git, action: info}
+  - {reagent: git, action: worktree_for}
+  - {reagent: git, action: head}
+  - {reagent: git, action: push}
+  - {reagent: git, action: remote_head}
+  - {reagent: git, action: fetch}
+  - {reagent: git, action: delete_remote_branch}
+  - {reagent: git, action: remove_worktree}
+  - {reagent: git, action: delete_branch}
+  - {reagent: git, action: branch_exists}
+  - {reagent: gh, action: pr_open}
+  - {reagent: gh, action: pr_checks_wait}
+  - {reagent: gh, action: pr_merge}
+  - {reagent: gh, action: pr_for}
+mana: {requests: 0, tool_calls: 40, time: 50m}
+steps:
+  - id: info
+    operation: git.info
+    arguments: {repo: "${inputs.repo}"}
+  - if: inputs.branch == steps.info.output.trunk
+    then:
+      - id: is_trunk
+        operation: data.assert
+        arguments: {condition: false, message: "land a branch, not the trunk (${inputs.branch})"}
+  - id: tree
+    operation: git.worktree_for
+    arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+  - if: steps.tree.output.path == null
+    then:
+      - id: no_worktree
+        operation: data.assert
+        arguments: {condition: false, message: "${inputs.branch} has no checked-out worktree"}
+  - if: not steps.tree.output.clean
+    then:
+      - id: dirty
+        operation: data.assert
+        arguments: {condition: false, message: "the ${inputs.branch} worktree has uncommitted changes: ${steps.tree.output.summary}"}
+  - id: tip
+    operation: git.head
+    arguments: {repo: "${inputs.repo}", ref: "${inputs.branch}"}
+  - id: push
+    operation: git.push
+    arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+    verify:
+      observe: git.remote_head
+      arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+      expect: {commit: "${steps.tip.output.commit}"}
+  - id: pr
+    operation: gh.pr_open
+    arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}", title: "${inputs.title}", body: "${inputs.body}"}
+  - id: ci
+    operation: gh.pr_checks_wait
+    arguments:
+      repo: "${inputs.repo}"
+      branch: "${inputs.branch}"
+      expect_head: "${steps.tip.output.commit}"
+      interval_ms: "${inputs.interval_ms}"
+      timeout_ms: "${inputs.timeout_ms}"
+  - if: steps.ci.output.state == "passed"
+    then:
+      - id: merge
+        operation: gh.pr_merge
+        arguments:
+          repo: "${inputs.repo}"
+          branch: "${inputs.branch}"
+          expect_head: "${steps.ci.output.head}"
+        verify:
+          observe: gh.pr_for
+          arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+          expect: {url: null}
+      - id: fetch
+        operation: git.fetch
+        arguments: {repo: "${inputs.repo}"}
+      - id: trunk_head
+        operation: git.head
+        arguments: {repo: "${inputs.repo}", ref: "${steps.info.output.remote}/${steps.info.output.trunk}"}
+      - id: del_remote
+        operation: git.delete_remote_branch
+        arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+        verify:
+          observe: git.remote_head
+          arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+          expect: {commit: null}
+      - id: rm_tree
+        operation: git.remove_worktree
+        arguments: {repo: "${inputs.repo}", path: "${steps.tree.output.path}"}
+        verify:
+          observe: git.worktree_for
+          arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+          expect: {path: null}
+      - id: del_local
+        operation: git.delete_branch
+        arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+        verify:
+          observe: git.branch_exists
+          arguments: {repo: "${inputs.repo}", branch: "${inputs.branch}"}
+          expect: {exists: false}
+  - id: final_state
+    operation: data.select
+    arguments:
+      condition: "${steps.ci.output.passed}"
+      then: "landed"
+      else: "${steps.ci.output.state}"
+  - id: final_merge_commit
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.trunk_head.output.commit}"
+        - null
+  - id: did_clean
+    operation: data.select
+    arguments:
+      condition: "${steps.ci.output.passed}"
+      then: true
+      else: false
+output_schema:
+  type: object
+  required: [state, pr, head_sha, merge_commit, checks, cleaned]
+  additionalProperties: false
+  properties:
+    state: {type: string, enum: [landed, ci_failed, head_moved, timed_out]}
+    pr: {type: string}
+    head_sha: {type: string}
+    merge_commit: {type: [string, "null"]}
+    checks:
+      type: array
+      items:
+        type: object
+        required: [name, status, conclusion]
+        additionalProperties: false
+        properties:
+          name: {type: string}
+          status: {type: string}
+          conclusion: {type: [string, "null"]}
+    cleaned:
+      type: object
+      required: [remote_branch, worktree, local_branch]
+      additionalProperties: false
+      properties:
+        remote_branch: {type: boolean}
+        worktree: {type: boolean}
+        local_branch: {type: boolean}
+return:
+  state: "${steps.final_state.output}"
+  pr: "${steps.pr.output.url}"
+  head_sha: "${steps.ci.output.head}"
+  merge_commit: "${steps.final_merge_commit.output}"
+  checks: "${steps.ci.output.checks}"
+  cleaned:
+    remote_branch: "${steps.did_clean.output}"
+    worktree: "${steps.did_clean.output}"
+    local_branch: "${steps.did_clean.output}"
