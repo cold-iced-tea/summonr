@@ -444,9 +444,12 @@ pub struct Config {
     /// Scoped commands the `cmd` reagent may execute, by name.
     #[serde(default)]
     pub commands: std::collections::BTreeMap<String, CommandConfig>,
-    /// External MCP stdio servers configured as reagents, by name.
+    /// External MCP servers (local stdio or remote Streamable HTTP) configured as reagents, by name.
     #[serde(default)]
     pub mcp_reagents: std::collections::BTreeMap<String, McpReagentConfig>,
+    /// Colab reagent configuration (binds file transfers and bounded retry/reattach loops to a remote MCP reagent).
+    #[serde(default)]
+    pub colab: Option<ColabConfig>,
     /// Capability-sandboxed WebAssembly (WASI) reagents pinned by SHA-256, by name.
     #[serde(default)]
     pub wasm_reagents: std::collections::BTreeMap<String, WasmReagentConfig>,
@@ -697,6 +700,17 @@ pub struct McpReagentConfig {
     pub env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub tools: std::collections::BTreeMap<String, McpToolConfig>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColabConfig {
+    /// Name of the remote MCP reagent in `mcp_reagents` pointing at Colab's MCP endpoint.
+    pub mcp: String,
+    /// Allowed root directory for `colab.upload` local files (absolute directory).
+    pub upload_root: String,
+    /// Allowed root directory for `colab.download` local files (absolute directory).
+    pub download_root: String,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -1018,6 +1032,34 @@ impl Config {
                 if ttl == 0 || ttl > 3600 {
                     return Err(format!(
                         "{}: mcp_reagents.{name}: `token_ttl_secs` must be between 1 and 3600",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        if let Some(colab) = &cfg.colab {
+            match cfg.mcp_reagents.get(&colab.mcp) {
+                Some(m) if m.url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {}
+                Some(_) => {
+                    return Err(format!(
+                        "{}: colab.mcp `{}` must be a remote HTTP MCP reagent (`url:`)",
+                        p.display(),
+                        colab.mcp
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{}: colab.mcp `{}` is not declared under `mcp_reagents`",
+                        p.display(),
+                        colab.mcp
+                    ));
+                }
+            }
+            for (field, val) in [("upload_root", &colab.upload_root), ("download_root", &colab.download_root)] {
+                let path = std::path::Path::new(val);
+                if val.is_empty() || val.contains('\0') || !path.is_absolute() {
+                    return Err(format!(
+                        "{}: colab.{field} must be an absolute path",
                         p.display()
                     ));
                 }

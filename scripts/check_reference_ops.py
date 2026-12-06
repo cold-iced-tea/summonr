@@ -27,6 +27,7 @@ DOC_MAP = {
     "cmd": ROOT / "book/src/reagents/cmd.md",
     "sight": ROOT / "book/src/reagents/sight.md",
     "trial": ROOT / "book/src/reagents/trial.md",
+    "colab": ROOT / "book/src/reagents/colab.md",
 }
 
 ROW_RE = re.compile(r"^\|\s*`([a-z0-9_]+\.[a-z0-9_]+)`\s*\|\s*([^|]+?)\s*\|", re.M)

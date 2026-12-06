@@ -772,6 +772,30 @@ pub(super) fn operation_output_type(
         ]),
         "gh.pr_open" => closed_obj([("url", Ty::Str), ("existing", Ty::Bool)]),
         "gh.pr_merge" => closed_obj([("url", Ty::Str), ("number", Ty::Int), ("head", Ty::Str)]),
+        "colab.acquire_runtime" => closed_obj([
+            ("state", Ty::Str),
+            ("runtime", nullable(Ty::Str)),
+            ("accelerator", nullable(Ty::Str)),
+            ("attempts", Ty::Int),
+        ]),
+        "colab.upload" => closed_obj([
+            ("remote_path", Ty::Str),
+            ("bytes", Ty::Int),
+            ("sha256", Ty::Str),
+        ]),
+        "colab.download" => closed_obj([
+            ("local_path", Ty::Str),
+            ("bytes", Ty::Int),
+            ("sha256", nullable(Ty::Str)),
+            ("found", Ty::Bool),
+        ]),
+        "colab.execute_wait" => closed_obj([
+            ("state", Ty::Str),
+            ("output", Ty::Str),
+            ("truncated", Ty::Bool),
+            ("duration_ms", Ty::Int),
+            ("attempts", Ty::Int),
+        ]),
         _ => Ty::Any,
     }
 }

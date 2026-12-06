@@ -558,6 +558,7 @@ static REAGENTS: &[&dyn Reagent] = &[
     &crate::http_reagent::Http,
     &crate::lot_reagent::Lot,
     &crate::sight_reagent::Sight,
+    &crate::colab_reagent::Colab,
 ];
 fn reagent(name: &str) -> Option<&'static dyn Reagent> {
     REAGENTS.iter().copied().find(|r| r.name() == name)

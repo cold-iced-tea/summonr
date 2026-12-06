@@ -1,0 +1,623 @@
+//! The `colab` reagent: keeps Colab runtime proxy tokens strictly internal
+//! (never exposed to models, records, epitaphs, or cassettes) and provides
+//! bounded retry/reattach loops for `create_runtime` and `execute_code` on top
+//! of an owner-configured remote Colab MCP server.
+
+use crate::mcp_reagent;
+use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::util::{ColabConfig, McpReagentConfig};
+use base64::Engine as _;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub struct Colab;
+
+const MAX_TRANSFER_BYTES: usize = 50 * 1024 * 1024;
+const DEFAULT_MAX_ATTEMPTS: u64 = 5;
+const MAX_ATTEMPTS_CAP: u64 = 30;
+const DEFAULT_BACKOFF_MS: u64 = 5_000;
+const MAX_BACKOFF_MS: u64 = 120_000;
+const DEFAULT_MAX_REATTACHES: u64 = 20;
+const MAX_REATTACHES_CAP: u64 = 100;
+const MAX_OUTPUT_CHARS: usize = 256 * 1024;
+
+const TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        reagent: "colab",
+        name: "acquire_runtime",
+        effect: "write",
+        determinism: "external",
+        description: "Create a Colab runtime with bounded retries on DEADLINE_EXCEEDED/FAILED_PRECONDITION and optional fallback accelerator",
+    },
+    ToolSpec {
+        reagent: "colab",
+        name: "upload",
+        effect: "write",
+        determinism: "external",
+        description: "Upload a file from the configured upload_root to a Colab runtime, keeping the runtime proxy token internal",
+    },
+    ToolSpec {
+        reagent: "colab",
+        name: "download",
+        effect: "write",
+        determinism: "external",
+        description: "Download a file from a Colab runtime into the configured download_root, keeping the runtime proxy token internal",
+    },
+    ToolSpec {
+        reagent: "colab",
+        name: "execute_wait",
+        effect: "write",
+        determinism: "external",
+        description: "Execute code in a Colab session, reattaching with the same executionId on DEADLINE_EXCEEDED until done",
+    },
+];
+
+fn colab_cfg<'a>(auth: &'a Authority<'a>) -> Result<(&'a ColabConfig, &'a McpReagentConfig), Fail> {
+    let cfg = auth
+        .config
+        .ok_or_else(|| Fail::Denied("colab reagent is not configured".into()))?;
+    let colab = cfg
+        .colab
+        .as_ref()
+        .ok_or_else(|| Fail::Denied("colab reagent is not configured in config.yaml".into()))?;
+    let mcp = cfg.mcp_reagents.get(&colab.mcp).ok_or_else(|| {
+        Fail::Denied(format!(
+            "colab.mcp `{}` is not configured under mcp_reagents",
+            colab.mcp
+        ))
+    })?;
+    if mcp.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+        return Err(Fail::Denied(format!(
+            "colab.mcp `{}` must be a remote HTTP MCP reagent (`url:`)",
+            colab.mcp
+        )));
+    }
+    Ok((colab, mcp))
+}
+
+fn validate_remote_path(p: &str) -> Result<String, Fail> {
+    let trimmed = p.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f || b == b'\\')
+    {
+        return Err(Fail::Invalid("invalid remote_path".into()));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(Fail::Invalid("remote_path must not contain `.`, `..`, or empty segments".into()));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_proxy_url(raw: &str) -> Result<String, Fail> {
+    let parsed = url::Url::parse(raw).map_err(|_| Fail::Failed("colab runtime returned an invalid proxy URL".into()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Fail::Failed("colab runtime proxy URL must not embed credentials".into()));
+    }
+    let is_loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+    );
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+        return Err(Fail::Failed("colab runtime proxy URL must use https://".into()));
+    }
+    Ok(raw.trim_end_matches('/').to_string())
+}
+
+fn resolve_under_root(root: &str, candidate: &str, must_exist: bool) -> Result<PathBuf, Fail> {
+    let root_canon = std::fs::canonicalize(root)
+        .map_err(|e| Fail::Denied(format!("configured colab root `{root}` is unavailable: {e}")))?;
+    let cand = Path::new(candidate);
+    let joined = if cand.is_absolute() {
+        cand.to_path_buf()
+    } else {
+        root_canon.join(cand)
+    };
+    if must_exist {
+        let canon = std::fs::canonicalize(&joined)
+            .map_err(|e| Fail::Failed(format!("cannot access `{}`: {e}", joined.display())))?;
+        if !canon.starts_with(&root_canon) {
+            return Err(Fail::Denied("path escapes configured colab upload_root".into()));
+        }
+        return Ok(canon);
+    }
+    // For outputs that may not exist yet: normalize relative components and ensure
+    // the nearest existing ancestor canonicalizes inside download_root.
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Fail::Denied("local_path must not contain `..`".into()));
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    let parent = normalized
+        .parent()
+        .ok_or_else(|| Fail::Invalid("local_path must have a parent directory".into()))?;
+    // Find nearest existing ancestor and verify it stays inside root_canon.
+    let mut anc = parent;
+    while !anc.exists() {
+        anc = anc
+            .parent()
+            .ok_or_else(|| Fail::Denied("local_path escapes configured colab download_root".into()))?;
+    }
+    let anc_canon = std::fs::canonicalize(anc)
+        .map_err(|e| Fail::Failed(format!("cannot inspect `{}`: {e}", anc.display())))?;
+    if !anc_canon.starts_with(&root_canon) {
+        return Err(Fail::Denied("local_path escapes configured colab download_root".into()));
+    }
+    if normalized.exists() {
+        let meta = std::fs::symlink_metadata(&normalized)
+            .map_err(|e| Fail::Failed(format!("cannot stat `{}`: {e}", normalized.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(Fail::Denied("refusing to overwrite a symlink in download_root".into()));
+        }
+    }
+    let rel_after_anc = normalized
+        .strip_prefix(anc)
+        .map_err(|_| Fail::Denied("local_path escapes configured colab download_root".into()))?;
+    let final_path = anc_canon.join(rel_after_anc);
+    if !final_path.starts_with(&root_canon) {
+        return Err(Fail::Denied("local_path escapes configured colab download_root".into()));
+    }
+    Ok(final_path)
+}
+
+fn remaining_timeout(auth: &Authority) -> Result<Option<Duration>, Fail> {
+    if crate::cancel::requested() {
+        return Err(Fail::Cancelled);
+    }
+    match auth.deadline {
+        Some(d) => {
+            let rem = d.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                Err(Fail::Exhausted("colab operation reached the time limit".into()))
+            } else {
+                Ok(Some(rem))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn sleep_bounded(dur: Duration, deadline: Option<Instant>) -> Result<(), Fail> {
+    let target = match deadline {
+        Some(d) => (Instant::now() + dur).min(d),
+        None => Instant::now() + dur,
+    };
+    loop {
+        if crate::cancel::requested() {
+            return Err(Fail::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= target {
+            return Ok(());
+        }
+        std::thread::sleep((target - now).min(Duration::from_millis(25)));
+    }
+}
+
+/// Call `get_runtime` internally and return `(proxy_url, proxy_token)`.
+/// The token stays in local memory and is never returned to the caller or logged.
+fn fetch_runtime_connection(
+    mcp: &McpReagentConfig,
+    runtime: &str,
+    auth: &Authority,
+) -> Result<(String, String), Fail> {
+    let timeout = remaining_timeout(auth)?;
+    let resp = mcp_reagent::call_tool(mcp, "get_runtime", &json!({"name": runtime}), timeout, auth.config)
+        .map_err(|e| Fail::Failed(format!("get_runtime failed: {e}")))?;
+    let conn = resp
+        .get("connectionInfo")
+        .or_else(|| resp.get("connection_info"))
+        .unwrap_or(&resp);
+    let url = conn
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Fail::Failed("get_runtime response missing connectionInfo.url".into()))?;
+    let token = conn
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Fail::Failed("get_runtime response missing connectionInfo.token".into()))?;
+    Ok((validate_proxy_url(url)?, token.to_string()))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn is_retryable_capacity(msg: &str) -> bool {
+    let upper = msg.to_ascii_uppercase();
+    upper.contains("FAILED_PRECONDITION") || upper.contains("RESOURCE_EXHAUSTED")
+}
+
+fn is_deadline_exceeded(msg: &str) -> bool {
+    msg.to_ascii_uppercase().contains("DEADLINE_EXCEEDED")
+}
+
+fn acquire_runtime(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Result<Value, Fail> {
+    let primary = args["accelerator"].as_str().unwrap_or("");
+    let fallback = args["fallback_accelerator"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    let base_req_id = args["request_id"].as_str().unwrap_or("");
+    let max_attempts = args["max_attempts"]
+        .as_u64()
+        .unwrap_or(DEFAULT_MAX_ATTEMPTS)
+        .clamp(1, MAX_ATTEMPTS_CAP);
+    let backoff_ms = args["backoff_ms"]
+        .as_u64()
+        .unwrap_or(DEFAULT_BACKOFF_MS)
+        .clamp(1, MAX_BACKOFF_MS);
+
+    let mut plan: Vec<(&str, String)> = vec![(primary, base_req_id.to_string())];
+    if let Some(fb) = fallback {
+        if fb != primary {
+            plan.push((fb, format!("{base_req_id}-fallback")));
+        }
+    }
+
+    let mut total_attempts: u64 = 0;
+    for (acc, req_id) in plan {
+        for attempt in 1..=max_attempts {
+            if auth.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(json!({
+                    "state": "no_capacity",
+                    "runtime": null,
+                    "accelerator": null,
+                    "attempts": total_attempts,
+                }));
+            }
+            let timeout = remaining_timeout(auth)?;
+            total_attempts += 1;
+            let payload = json!({
+                "acceleratorType": acc,
+                "requestId": req_id,
+            });
+            match mcp_reagent::call_tool(mcp, "create_runtime", &payload, timeout, auth.config) {
+                Ok(val) => {
+                    let runtime_name = val
+                        .get("name")
+                        .or_else(|| val.get("runtime"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            Fail::Failed("create_runtime response missing runtime `name`".into())
+                        })?;
+                    return Ok(json!({
+                        "state": "acquired",
+                        "runtime": runtime_name,
+                        "accelerator": acc,
+                        "attempts": total_attempts,
+                    }));
+                }
+                Err(msg) if is_deadline_exceeded(&msg) => {
+                    // DEADLINE_EXCEEDED: repeat the identical call with the same requestId.
+                    if attempt < max_attempts {
+                        sleep_bounded(Duration::from_millis(backoff_ms), auth.deadline)?;
+                    }
+                }
+                Err(msg) if is_retryable_capacity(&msg) => {
+                    if attempt < max_attempts {
+                        sleep_bounded(Duration::from_millis(backoff_ms), auth.deadline)?;
+                    }
+                }
+                Err(msg) => {
+                    if msg.contains("cancelled") {
+                        return Err(Fail::Cancelled);
+                    }
+                    return Err(Fail::Failed(format!("colab.acquire_runtime failed: {msg}")));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "state": "no_capacity",
+        "runtime": null,
+        "accelerator": null,
+        "attempts": total_attempts,
+    }))
+}
+
+fn upload(colab: &ColabConfig, mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Result<Value, Fail> {
+    let runtime = args["runtime"].as_str().unwrap_or("");
+    let local_arg = args["local_path"].as_str().unwrap_or("");
+    let remote_path = validate_remote_path(args["remote_path"].as_str().unwrap_or(""))?;
+    let local_path = resolve_under_root(&colab.upload_root, local_arg, true)?;
+
+    let meta = std::fs::metadata(&local_path)
+        .map_err(|e| Fail::Failed(format!("cannot stat `{}`: {e}", local_path.display())))?;
+    if meta.len() as usize > MAX_TRANSFER_BYTES {
+        return Err(Fail::Invalid(format!(
+            "colab.upload file exceeds 50 MiB limit ({} bytes)",
+            meta.len()
+        )));
+    }
+    let bytes = std::fs::read(&local_path)
+        .map_err(|e| Fail::Failed(format!("cannot read `{}`: {e}", local_path.display())))?;
+    if bytes.len() > MAX_TRANSFER_BYTES {
+        return Err(Fail::Invalid("colab.upload file exceeds 50 MiB limit".into()));
+    }
+    let digest = sha256_hex(&bytes);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let (proxy_url, proxy_token) = fetch_runtime_connection(mcp, runtime, auth)?;
+    let target = format!("{proxy_url}/api/contents/{remote_path}");
+    let rem = remaining_timeout(auth)?.unwrap_or(Duration::from_secs(120));
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(rem.min(Duration::from_secs(30)))
+        .timeout(rem)
+        .build();
+    let body = json!({
+        "type": "file",
+        "format": "base64",
+        "content": b64,
+    });
+    let payload = serde_json::to_vec(&body)
+        .map_err(|e| Fail::Failed(format!("upload serialization failed: {e}")))?;
+    let resp = agent
+        .put(&target)
+        .set("X-Colab-Runtime-Proxy-Token", &proxy_token)
+        .set("Content-Type", "application/json")
+        .send_bytes(&payload);
+    drop(proxy_token);
+    match resp {
+        Ok(r) if (200..300).contains(&r.status()) => Ok(json!({
+            "remote_path": remote_path,
+            "bytes": bytes.len(),
+            "sha256": digest,
+        })),
+        Ok(r) => Err(Fail::Failed(format!("colab upload returned HTTP {}", r.status()))),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(Fail::Failed(format!("colab upload returned HTTP {code}")))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(Fail::Failed(format!("colab upload transport error: {}", t.kind())))
+        }
+    }
+}
+
+fn download(colab: &ColabConfig, mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Result<Value, Fail> {
+    let runtime = args["runtime"].as_str().unwrap_or("");
+    let remote_path = validate_remote_path(args["remote_path"].as_str().unwrap_or(""))?;
+    let local_arg = args["local_path"].as_str().unwrap_or("");
+    let optional = args["optional"].as_bool().unwrap_or(false);
+    let local_path = resolve_under_root(&colab.download_root, local_arg, false)?;
+
+    let (proxy_url, proxy_token) = fetch_runtime_connection(mcp, runtime, auth)?;
+    let target = format!("{proxy_url}/files/{remote_path}");
+    let rem = remaining_timeout(auth)?.unwrap_or(Duration::from_secs(120));
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(rem.min(Duration::from_secs(30)))
+        .timeout(rem)
+        .build();
+    let resp = agent
+        .get(&target)
+        .set("X-Colab-Runtime-Proxy-Token", &proxy_token)
+        .call();
+    drop(proxy_token);
+
+    let r = match resp {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) if optional => {
+            return Ok(json!({
+                "local_path": local_path.to_string_lossy(),
+                "bytes": 0,
+                "sha256": null,
+                "found": false,
+            }));
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(Fail::Failed(format!("colab download returned HTTP {code}")));
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(Fail::Failed(format!("colab download transport error: {}", t.kind())));
+        }
+    };
+    let mut buf = Vec::new();
+    r.into_reader()
+        .take(MAX_TRANSFER_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| Fail::Failed(format!("colab download read failed: {e}")))?;
+    if buf.len() > MAX_TRANSFER_BYTES {
+        return Err(Fail::Failed("colab download exceeded 50 MiB limit".into()));
+    }
+    if let Some(parent) = local_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Fail::Failed(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    let tmp = local_path.with_extension("tmp.summonr");
+    std::fs::write(&tmp, &buf)
+        .map_err(|e| Fail::Failed(format!("cannot write {}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, &local_path)
+        .map_err(|e| Fail::Failed(format!("cannot move {}: {e}", local_path.display())))?;
+    let digest = sha256_hex(&buf);
+    Ok(json!({
+        "local_path": local_path.to_string_lossy(),
+        "bytes": buf.len(),
+        "sha256": digest,
+        "found": true,
+    }))
+}
+
+fn execute_wait(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Result<Value, Fail> {
+    let runtime = args["runtime"].as_str().unwrap_or("");
+    let session = args["session"].as_str().unwrap_or("");
+    let code = args["code"].as_str().unwrap_or("");
+    let execution_id = args["execution_id"].as_str().unwrap_or("");
+    let max_reattaches = args["max_reattaches"]
+        .as_u64()
+        .unwrap_or(DEFAULT_MAX_REATTACHES)
+        .clamp(1, MAX_REATTACHES_CAP);
+
+    let started = Instant::now();
+    let payload = json!({
+        "runtime": runtime,
+        "session": session,
+        "code": code,
+        "executionId": execution_id,
+    });
+
+    for attempt in 1..=max_reattaches {
+        if auth.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(json!({
+                "state": "timed_out",
+                "output": "",
+                "truncated": false,
+                "duration_ms": started.elapsed().as_millis() as u64,
+                "attempts": attempt - 1,
+            }));
+        }
+        let timeout = remaining_timeout(auth)?;
+        match mcp_reagent::call_tool(mcp, "execute_code", &payload, timeout, auth.config) {
+            Ok(val) => {
+                let status = val
+                    .get("status")
+                    .or_else(|| val.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("ok");
+                if is_deadline_exceeded(status) {
+                    continue;
+                }
+                let raw_out = val
+                    .get("output")
+                    .or_else(|| val.get("stdout"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut output: String = raw_out.chars().take(MAX_OUTPUT_CHARS).collect();
+                let truncated = val["truncated"].as_bool().unwrap_or(false)
+                    || raw_out.chars().count() > MAX_OUTPUT_CHARS;
+                let failed = val["error"].is_string()
+                    || val["ok"].as_bool() == Some(false)
+                    || status.eq_ignore_ascii_case("error")
+                    || status.eq_ignore_ascii_case("failed");
+                if failed && output.is_empty() {
+                    if let Some(err) = val["error"].as_str() {
+                        output = err.chars().take(MAX_OUTPUT_CHARS).collect();
+                    }
+                }
+                return Ok(json!({
+                    "state": if failed { "failed" } else { "done" },
+                    "output": output,
+                    "truncated": truncated,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "attempts": attempt,
+                }));
+            }
+            Err(msg) if is_deadline_exceeded(&msg) => {
+                continue;
+            }
+            Err(msg) => {
+                if msg.contains("cancelled") {
+                    return Err(Fail::Cancelled);
+                }
+                return Err(Fail::Failed(format!("colab.execute_wait failed: {msg}")));
+            }
+        }
+    }
+
+    Ok(json!({
+        "state": "timed_out",
+        "output": "",
+        "truncated": false,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "attempts": max_reattaches,
+    }))
+}
+
+impl Reagent for Colab {
+    fn name(&self) -> &'static str {
+        "colab"
+    }
+    fn tools(&self) -> &'static [ToolSpec] {
+        TOOLS
+    }
+    fn schema(&self, name: &str) -> Option<Value> {
+        let non_empty = json!({"type": "string", "minLength": 1, "maxLength": 512});
+        Some(match name {
+            "acquire_runtime" => json!({
+                "type": "object",
+                "properties": {
+                    "accelerator": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "fallback_accelerator": {"type": "string", "maxLength": 64},
+                    "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "max_attempts": {"type": "integer", "minimum": 1, "maximum": MAX_ATTEMPTS_CAP},
+                    "backoff_ms": {"type": "integer", "minimum": 1, "maximum": MAX_BACKOFF_MS}
+                },
+                "required": ["accelerator", "request_id"],
+                "additionalProperties": false
+            }),
+            "upload" => json!({
+                "type": "object",
+                "properties": {
+                    "runtime": non_empty,
+                    "local_path": non_empty,
+                    "remote_path": non_empty
+                },
+                "required": ["runtime", "local_path", "remote_path"],
+                "additionalProperties": false
+            }),
+            "download" => json!({
+                "type": "object",
+                "properties": {
+                    "runtime": non_empty,
+                    "remote_path": non_empty,
+                    "local_path": non_empty,
+                    "optional": {"type": "boolean"}
+                },
+                "required": ["runtime", "remote_path", "local_path"],
+                "additionalProperties": false
+            }),
+            "execute_wait" => json!({
+                "type": "object",
+                "properties": {
+                    "runtime": non_empty,
+                    "session": non_empty,
+                    "code": {"type": "string", "minLength": 1, "maxLength": 262144},
+                    "execution_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "max_reattaches": {"type": "integer", "minimum": 1, "maximum": MAX_REATTACHES_CAP}
+                },
+                "required": ["runtime", "session", "code", "execution_id"],
+                "additionalProperties": false
+            }),
+            _ => return None,
+        })
+    }
+    fn authorize(&self, _: Option<&str>, name: &str, args: &Value, auth: &Authority) -> Result<(), Fail> {
+        colab_cfg(auth)?;
+        if matches!(name, "upload" | "download") {
+            validate_remote_path(args["remote_path"].as_str().unwrap_or(""))?;
+        }
+        reagent::require(auth, reagent::need("colab", name, &[], &[]))
+    }
+    fn call(&self, root: Option<&str>, name: &str, args: &Value, auth: &Authority) -> Result<Value, Fail> {
+        self.authorize(root, name, args, auth)?;
+        let (colab, mcp) = colab_cfg(auth)?;
+        match name {
+            "acquire_runtime" => acquire_runtime(mcp, args, auth),
+            "upload" => upload(colab, mcp, args, auth),
+            "download" => download(colab, mcp, args, auth),
+            "execute_wait" => execute_wait(mcp, args, auth),
+            other => Err(Fail::Failed(format!("reagent `colab` has no tool `{other}`"))),
+        }
+    }
+}

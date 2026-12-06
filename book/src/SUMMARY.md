@@ -77,6 +77,7 @@
 - [`cmd`](reagents/cmd.md)
 - [`sight`](reagents/sight.md)
 - [`trial`](reagents/trial.md)
+- [`colab`](reagents/colab.md)
 - [MCP reagents](reagents/mcp.md)
 - [WebAssembly (`wasm`) reagents](reagents/wasm.md)
 
