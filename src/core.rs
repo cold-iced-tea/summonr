@@ -3143,6 +3143,26 @@ impl Core {
         }))
     }
 
+    fn grant_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let p: requests::GrantList = decode(p)?;
+        let db = self.db.lock().unwrap();
+        let actor = audit::current_actor();
+        if let Some(ritual) = p.ritual.as_deref() {
+            Self::org_authorize_grants(&db, &actor, "grant_list", ritual, [])?;
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rituals WHERE name=?1)", [ritual], |row| row.get(0),
+            ).map_err(storage_error)?;
+            if !exists {
+                return Err(RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")));
+            }
+        }
+        let mut grants = Store::standing_grants(&db, p.ritual.as_deref())?;
+        grants.retain(|row| {
+            Self::org_authorize_grants(&db, &actor, "grant_list", &row.ritual, [&row.grant]).is_ok()
+        });
+        Ok(json!({"grants": grants}))
+    }
+
     /// Which declared requirements are not yet granted: for one ritual and
     /// every child in its tree, or for every ritual in the grimoire. Only a
     /// ritual invoked directly needs grants; a child runs under its caller's.
@@ -3510,6 +3530,7 @@ impl Core {
             "grant" => self.grant(p),
             "grant_confirm" => self.grant_confirm(p),
             "grant_check" => self.grant_check(p),
+            "grant_list" => self.grant_list(p),
             "revoke" => self.revoke(p),
             "assay" => self.assay(p),
             "assay_compare" => self.assay_compare(p),

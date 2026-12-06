@@ -879,6 +879,26 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 }
             })
         }
+        "grant" if op.positionals.first().is_some_and(|name| name == "list") && op.scopes.is_empty() => {
+            let res = client.call("grant_list", json!({"ritual": op.positionals.get(1)}));
+            finish(res, json_out, |d| {
+                let grants = d["grants"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for grant in grants {
+                    println!("{}: {}.{} on {} into {} ({}, hash {})",
+                        s(grant, "ritual"), s(grant, "reagent"), s(grant, "action"),
+                        grant["on"], grant["into"],
+                        if grant["suspended"] == true { "suspended for the latest version" } else { "active" },
+                        grant["hash"].as_str().unwrap_or("unknown"),
+                    );
+                    if grant["familiars"].as_array().is_some_and(|names| !names.is_empty()) {
+                        println!("  Familiars allowed to invoke: {}", grant["familiars"]);
+                    }
+                }
+                if grants.is_empty() {
+                    println!("No standing grants.");
+                }
+            })
+        }
         // `allow check [RITUAL]`; a ritual named `check` is still granted with `--from`.
         "grant" if op.positionals.first().map(String::as_str) == Some("check") && op.scopes.is_empty() => {
             let ritual = op.positionals.get(1).cloned();

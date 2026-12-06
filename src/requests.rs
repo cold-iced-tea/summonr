@@ -466,6 +466,15 @@ impl Validate for GrantCheck {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GrantList {
+    /// One ritual; absent: every ritual.
+    #[serde(default)]
+    pub ritual: Option<String>,
+}
+impl Validate for GrantList {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Inscribe {
     #[serde(deserialize_with = "nonempty")]
     pub path: String,

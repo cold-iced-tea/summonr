@@ -272,15 +272,16 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "grant",
-        usage: "allow RITUAL --from REAGENT (--select a,b | --all) [--on k=v] [--under DIR] [--into k=v] [--hash H] [--json]  |  allow check [RITUAL]  |  allow RITUAL --confirm [--hash H] [--json]",
+        usage: "allow RITUAL --from REAGENT (--select a,b | --all) [--on k=v] [--under DIR] [--into k=v] [--hash H] [--json]  |  allow check [RITUAL]  |  allow list [RITUAL] [--json]  |  allow RITUAL --confirm [--hash H] [--json]",
         flags: &["--from", "--select", "--all", "--on", "--under", "--into", "--version", "--confirm", "--hash", "--json"],
         examples: &[
             "summonr allow inbox-triage --from mail --select search,read --on folder=Inbox",
             "summonr allow scan --from file --select read_text --under /home/me/Work",
             "summonr allow check",
+            "summonr allow list inbox-triage --json",
             "summonr allow inbox-triage --confirm",
         ],
-        data: &[("granted", "the grants added"), ("missing", "with `check`: what each ritual still needs"), ("pending", "suspended grants in a read-only confirmation review"), ("confirmed", "grants added for the reviewed hash"), ("effect_diff", "effect and definition changes by previous hash")],
+        data: &[("granted", "the grants added"), ("grants", "with `list`: standing bindings, scopes, suspension, and familiar assignments"), ("missing", "with `check`: what each ritual still needs"), ("pending", "suspended grants in a read-only confirmation review"), ("confirmed", "grants added for the reviewed hash"), ("effect_diff", "effect and definition changes by previous hash")],
         exits: &[(3, "no such ritual or reagent"), (5, "hash changed or grants are suspended")],
     },
     Spec {

@@ -552,6 +552,9 @@ fn positional_limit(verb: &str, op: &Op) -> Option<(usize, &'static str)> {
                     Some("check") if op.scopes.is_empty() && !op.confirm => {
                         Some((2, "allow check takes at most one ritual name"))
                     }
+                    Some("list") if op.scopes.is_empty() && !op.confirm => {
+                        Some((2, "allow list takes at most one ritual name"))
+                    }
                     _ => Some((1, "allow takes one ritual name")),
                 },
                 "assay" => match sub {
@@ -902,7 +905,7 @@ impl<'a> Cur<'a> {
         // command-local clause. The optional name in `allow check` also
         // takes precedence. Use `allow check --confirm` for a ritual named check.
         let name_operand = match self.verb {
-            "grant" => pos == 1 || (pos == 2 && self.subcommand() == Some("check")),
+            "grant" => pos == 1 || (pos == 2 && matches!(self.subcommand(), Some("check" | "list"))),
             "invoke" | "rehearse" => pos == 1,
             _ => false,
         };
@@ -1217,6 +1220,12 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     }
     if op.pact.is_some() && op.verb != "familiar" {
         return Err(cur.err(cur.clause_index("pact"), "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
+    }
+    if verb == "grant" && op.positionals.first().is_some_and(|s| s == "list")
+        && op.scopes.is_empty() && !op.confirm
+        && op != (Op { verb: op.verb.clone(), positionals: op.positionals.clone(), json: op.json, ..Op::default() })
+    {
+        return Err(cur.err(last, "allow list takes only an optional ritual name and JSON output", "allow list [RITUAL] [--json]"));
     }
     if op.confirm && (verb != "grant" || op != (Op {
         verb: op.verb.clone(),
@@ -2265,6 +2274,9 @@ mod tests {
         ("rite start ./r.yaml reading hunts=./h.json given n=2", "workflow start ./r.yaml --arg-file hunts=./h.json --arg n=2"),
         ("graveyard children s-1 returning json", "history --children s-1 --json"),
         ("grant check bughunt-bench", "allow check bughunt-bench"),
+        ("grant list returning json", "allow list --json"),
+        ("grant list inbox-rite returning json", "allow list inbox-rite --json"),
+        ("grant list from mail selecting read", "allow list --from mail --select read"),
         ("invoke bench then return tethered", "run bench --wait --cancel-on-drop"),
         ("banish all", "stop --all"),
         ("graveyard children s-1 recursive", "history --children s-1 --recursive"),

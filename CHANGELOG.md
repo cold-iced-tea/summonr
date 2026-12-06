@@ -6,6 +6,7 @@ All notable changes to Summonr are documented in this file.
 
 ### CLI & Docs
 
+- `summonr allow list [RITUAL] --json` reports standing grant bindings, scopes, suspension relative to the latest version, and familiar assignments. The Asylum grants checker uses this command.
 - Grant confirmation reviews explicitly say that approval is pending and show the command for the reviewed hash. JSON includes `approved` and `next`.
 
 ## [0.3.2] — 2026-12-06

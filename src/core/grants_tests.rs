@@ -644,3 +644,38 @@ fn grant_confirm_and_check_all_handle_legacy_essence_records_and_reject_dual_key
         "{both_err}"
     );
 }
+
+#[test]
+fn standing_grant_list_reports_scope_binding_and_familiar_assignments() {
+    let home = Home::new("");
+    home.inscribe_def(definition("reviewed"), false);
+    grant_search(&home);
+    let original = home.call("grant_list", json!({})).unwrap();
+    assert_eq!(original["grants"][0]["suspended"], false);
+    assert_eq!(original["grants"][0]["familiars"], json!([]));
+
+    for familiar in ["alice", "other", "revoked"] {
+        home.call("familiar_new", json!({"name": familiar})).unwrap();
+    }
+    for familiar in ["alice", "revoked"] {
+        home.call("familiar_allow", json!({"name": familiar, "rituals": [NAME]})).unwrap();
+    }
+    home.call("familiar_revoke", json!({"name":"revoked"})).unwrap();
+    home.inscribe_def(definition("edited"), true);
+
+    let list = || home.call("grant_list", json!({"ritual":NAME})).unwrap();
+    let suspended = list();
+    assert_eq!(suspended["grants"], json!([{
+        "ritual": NAME, "reagent": "mail", "action": "search",
+        "on": {"folder": "Inbox"}, "into": {}, "hash": original["grants"][0]["hash"],
+        "suspended": true, "familiars": ["alice"],
+    }]));
+    assert_eq!(home.call("grant_list", json!({"ritual":"missing"})).unwrap_err().exit, 3);
+    assert!(missing(&home, json!({"target":NAME})), "listing did not confirm the grant");
+    let review = home.call("grant_confirm", json!({"ritual":NAME})).unwrap();
+    home.call("grant_confirm", json!({"ritual":NAME, "expected_hash":review["hash"]})).unwrap();
+    let listed = list();
+    let rows = listed["grants"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row["hash"] == review["hash"] && row["suspended"] == false));
+}

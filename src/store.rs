@@ -9,7 +9,7 @@ use crate::{
     rpc::RpcErr,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::ops::{Deref, DerefMut};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError};
@@ -90,6 +90,16 @@ fn decode<T: DeserializeOwned>(raw: &str) -> Result<T, RpcErr> {
     serde_json::from_str(raw)
         .map_err(|e| RpcErr::new("storage_failed", 11, format!("invalid stored record: {e}")))
 }
+#[derive(Serialize)]
+pub(crate) struct StandingGrant {
+    pub ritual: String,
+    #[serde(flatten)]
+    pub grant: Grant,
+    hash: Option<String>,
+    suspended: bool,
+    familiars: Vec<String>,
+}
+
 impl Store {
     pub fn new(connection: Connection) -> Self {
         Self {
@@ -221,6 +231,30 @@ impl Store {
             .query_map(params![ritual, hash], |r| r.get::<_, String>(0))
             .map_err(error)?;
         rows.map(|row| decode(&row.map_err(error)?)).collect()
+    }
+
+    pub(crate) fn standing_grants(
+        db: &Connection, ritual: Option<&str>,
+    ) -> Result<Vec<StandingGrant>, RpcErr> {
+        let mut query = db.prepare(
+            "SELECT g.ritual, g.grant_json, g.ritual_hash,
+                    g.ritual_hash IS NULL OR g.ritual_hash IS NOT (SELECT hash FROM rituals WHERE name=g.ritual ORDER BY version DESC LIMIT 1),
+                    (SELECT json_group_array(name) FROM (
+                        SELECT f.name FROM familiars f WHERE f.revoked IS NULL
+                        AND (f.expires_at IS NULL OR f.expires_at >= ?2)
+                        AND EXISTS (SELECT 1 FROM json_each(f.allowed) WHERE value=g.ritual)
+                        ORDER BY f.name
+                    ))
+             FROM grants g WHERE ?1 IS NULL OR g.ritual=?1
+             ORDER BY g.ritual, g.grant_json, g.ritual_hash",
+        ).map_err(error)?;
+        let rows = query.query_map(params![ritual, crate::util::now_ms()], |row| Ok((
+            row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?, row.get::<_, String>(4)?,
+        ))).map_err(error)?;
+        rows.map(|row| {
+            let (ritual, grant, hash, suspended, familiars) = row.map_err(error)?;
+            Ok(StandingGrant { ritual, grant: decode(&grant)?, hash, suspended, familiars: decode(&familiars)? })
+        }).collect()
     }
 
     pub(crate) fn grant_bindings(
