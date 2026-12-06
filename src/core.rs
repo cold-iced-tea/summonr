@@ -1,6 +1,7 @@
 //! The persistent core. It owns every summon; the CLI and the observer are
 //! thin clients of its socket. Closing a client never stops work.
 
+mod agent_socket;
 mod assays;
 mod attune;
 pub(crate) mod audit;
@@ -401,6 +402,7 @@ pub struct Core {
     storage_error: Mutex<Option<String>>,
     admission: Mutex<()>,
     event_subs: Mutex<Vec<EventSub>>,
+    resolved_agents: Option<Arc<agent_socket::ResolvedAgents>>,
 }
 
 pub use requests::Invoke as Spec;
@@ -638,6 +640,15 @@ impl Core {
                 .map_err(|e| e.to_string())?
         };
         let key = load_or_create_core_key(&paths)?;
+        let resolved_agents = match &cfg.agents {
+            Some(agents_cfg) => Some(Arc::new(agent_socket::ResolvedAgents::resolve(
+                agents_cfg,
+                &paths,
+                &db,
+                &agent_socket::RealOs,
+            )?)),
+            None => None,
+        };
         let core = Arc::new(Core {
             key,
             last_refusal: Mutex::new(None),
@@ -653,6 +664,7 @@ impl Core {
             storage_error: Mutex::new(None),
             admission: Mutex::new(()),
             event_subs: Mutex::new(Vec::new()),
+            resolved_agents,
         });
         for id in lost {
             // The end event, the ended row and the epitaph commit together, so
@@ -3605,6 +3617,19 @@ impl Core {
         };
         let bound = socket_id(&sock);
         let mut checked = std::time::Instant::now();
+        let agent_listener = match &self.resolved_agents {
+            Some(resolved) => {
+                let (listener, path) = agent_socket::bind_agent_socket(resolved)?;
+                eprintln!(
+                    "summonr core {} serving agent.sock at {} (group {})",
+                    env!("CARGO_PKG_VERSION"),
+                    path.display(),
+                    resolved.group
+                );
+                Some((listener, path, resolved.clone()))
+            }
+            None => None,
+        };
         let poller = self.clone();
         std::thread::spawn(move || poller.pact_poller());
         eprintln!(
@@ -3613,6 +3638,19 @@ impl Core {
             sock.display()
         );
         while !self.stop.load(Ordering::SeqCst) {
+            let mut accepted = false;
+            if let Some((ref alistener, _, ref resolved)) = agent_listener {
+                match alistener.accept() {
+                    Ok((stream, _)) => {
+                        accepted = true;
+                        let core = self.clone();
+                        let resolved = resolved.clone();
+                        std::thread::spawn(move || core.serve_agent_connection(resolved, stream));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => eprintln!("agent.sock accept failed: {e}"),
+                }
+            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let core = self.clone();
@@ -3695,7 +3733,9 @@ impl Core {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(25))
+                    if !accepted {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                 }
                 Err(e) => eprintln!("accept failed: {e}"),
             }
@@ -3704,9 +3744,15 @@ impl Core {
                 if socket_id(&sock) != bound {
                     eprintln!("summonr core: {} was removed or replaced; stopping", sock.display());
                     self.stop.store(true, Ordering::SeqCst);
+                    if let Some((_, ref apath, _)) = agent_listener {
+                        let _ = std::fs::remove_file(apath);
+                    }
                     return Ok(());
                 }
             }
+        }
+        if let Some((_, ref apath, _)) = agent_listener {
+            let _ = std::fs::remove_file(apath);
         }
         let _ = std::fs::remove_file(&sock);
         Ok(())

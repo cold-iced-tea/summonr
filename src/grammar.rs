@@ -45,6 +45,7 @@ pub struct Op {
     pub tsa_ca: Option<String>,
     /// The pinned peer core `mcp` talks to, as the familiar named by `as`.
     pub via: Option<String>,
+    pub socket: Option<String>,
     /// With `graveyard` / `history`: list this run's child summons instead.
     pub children: Option<String>,
     /// With `children`: every descendant as a tree (`recursive` / `--recursive`).
@@ -627,6 +628,7 @@ fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
             | "key"
             | "url"
             | "via"
+            | "socket"
             | "children"
             | "tsa-ca"
             | "pact"
@@ -746,6 +748,11 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
         "With mcp: reach this pinned peer core instead of this device's",
     ),
     (
+        "socket PATH",
+        "--socket PATH",
+        "With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)",
+    ),
+    (
         "children RUN",
         "--children RUN",
         "With history: list a run's child summons, ended or not",
@@ -818,6 +825,7 @@ const KEYWORDS: &[&str] = &[
     "key",
     "url",
     "via",
+    "socket",
     "children",
     "recursive",
     "tsa-ca",
@@ -1305,6 +1313,7 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
         ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org"),
             "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, or org"),
         ("via", verb == "mcp", "via is valid only with mcp"),
+        ("socket", verb == "mcp", "socket is valid only with mcp"),
         ("url", verb == "peer", "url is valid only with peer add"),
         ("live", matches!(verb, "assay" | "witness"), "live is valid only with assay or witness compare"),
     ] {
@@ -1421,6 +1430,7 @@ fn parse_clauses(
                 "key" => "key",
                 "url" => "url",
                 "via" => "via",
+                "socket" => "socket",
                 "children" => "children",
                 "recursive" => "recursive",
                 "tsa-ca" => "tsa-ca",
@@ -1510,6 +1520,10 @@ fn parse_clauses(
             "via" => {
                 let v = value(cur, pos, attached, is_flag, "via lab")?;
                 set_once(&mut op.via, v, cur, pos, "the peer")?;
+            }
+            "socket" => {
+                let v = value(cur, pos, attached, is_flag, "socket /run/summonr-agents/agent.sock")?;
+                set_once(&mut op.socket, v, cur, pos, "the agent socket path")?;
             }
             "children" => {
                 let v = value(cur, pos, attached, is_flag, "children s-1234")?;
@@ -1919,6 +1933,7 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     push_assignments(&mut out, if kw { "on" } else { "--on" }, &op.on);
     push_assignments(&mut out, if kw { "into" } else { "--into" }, &op.into);
     pair(&mut out, "via", "via", &op.via);
+    pair(&mut out, "socket", "socket", &op.socket);
     pair(&mut out, "children", "children", &op.children);
     pair(&mut out, "tsa-ca", "tsa-ca", &op.tsa_ca);
     pair(&mut out, "url", "url", &op.url);

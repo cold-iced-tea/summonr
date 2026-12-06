@@ -379,6 +379,23 @@ impl Core {
     }
 
     /// An active familiar by key id: its name, key and allowed entries.
+    pub(super) fn familiar_allowed_by_name(&self, name: &str) -> Option<Vec<String>> {
+        let now = now_ms();
+        let allowed: String = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT allowed FROM familiars WHERE name=?1 AND revoked IS NULL AND (expires_at IS NULL OR expires_at >= ?2)",
+                params![name, now],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some(serde_json::from_str(&allowed).unwrap_or_default())
+    }
+
     pub(crate) fn familiar_by_key(&self, key_id: &str) -> Option<(String, PublicKey, Vec<String>)> {
         let now = now_ms();
         let row: Option<(String, String, String)> = self

@@ -535,21 +535,35 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             };
         }
         "mcp" => {
-            if let Err(e) = mcp::transport_clauses(op.positionals.first().map(String::as_str), op.name.as_deref(), op.via.as_deref()) {
+            if let Err(e) = mcp::transport_clauses(
+                op.positionals.first().map(String::as_str),
+                op.name.as_deref(),
+                op.via.as_deref(),
+                op.socket.as_deref(),
+            ) {
                 return finish(Err(RpcErr::syntax(e)), json_out, |_| {});
             }
             return match op.positionals.first().map(String::as_str) {
                 None | Some("stdio") => {
-                    let link = match link::factory(paths, op.name.as_deref(), op.via.as_deref()) {
+                    let (link, agent_id) = match link::factory_with_socket(
+                        paths,
+                        op.name.as_deref(),
+                        op.via.as_deref(),
+                        op.socket.as_deref().map(std::path::Path::new),
+                    ) {
                         Ok(l) => l,
                         Err(e) => {
                             return finish(Err(RpcErr::new("not_authenticated", 4, e)), json_out, |_| {});
                         }
                     };
-                    match (&op.name, &op.via) {
-                        (None, _) => eprintln!("summonr mcp: running as the anonymous agent; create a familiar: summonr familiar new NAME"),
-                        (Some(n), None) => eprintln!("summonr mcp: signing as familiar `{n}` to this device's core"),
-                        (Some(n), Some(v)) => eprintln!("summonr mcp: signing as familiar `{n}` to pinned peer `{v}`"),
+                    if let Some((user, fam)) = agent_id {
+                        eprintln!("summonr mcp: connected via agent.sock as familiar `{fam}` (OS user `{user}`)");
+                    } else {
+                        match (&op.name, &op.via) {
+                            (None, _) => eprintln!("summonr mcp: running as the anonymous agent; create a familiar: summonr familiar new NAME"),
+                            (Some(n), None) => eprintln!("summonr mcp: signing as familiar `{n}` to this device's core"),
+                            (Some(n), Some(v)) => eprintln!("summonr mcp: signing as familiar `{n}` to pinned peer `{v}`"),
+                        }
                     }
                     mcp::stdio(&link)
                 }

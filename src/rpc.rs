@@ -94,6 +94,41 @@ impl Client {
         Ok(self)
     }
 
+    /// Connect directly to an explicit Unix socket path (for example `agent.sock`)
+    /// without starting a core or loading local owner keys.
+    pub fn connect_socket(path: &std::path::Path) -> Result<Client, RpcErr> {
+        let stream = UnixStream::connect(path).map_err(|e| {
+            RpcErr::new(
+                "core_unavailable",
+                8,
+                format!("cannot connect to socket {}: {e}", path.display()),
+            )
+        })?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(330)))
+            .map_err(|e| {
+                RpcErr::new(
+                    "core_unavailable",
+                    8,
+                    format!("cannot configure socket {}: {e}", path.display()),
+                )
+            })?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| {
+                RpcErr::new(
+                    "core_unavailable",
+                    8,
+                    format!("cannot configure socket {}: {e}", path.display()),
+                )
+            })?;
+        Ok(Client {
+            stream,
+            next: 1,
+            signer: None,
+        })
+    }
+
     /// Observe without restarting a daemon the user deliberately stopped.
     pub fn connect_existing(paths: &Paths) -> Result<Client, RpcErr> {
         let stream = UnixStream::connect(paths.socket()).map_err(|e| {

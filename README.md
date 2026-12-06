@@ -174,7 +174,7 @@ Grants bind to the ritual's name **and content hash**: editing and re-inscribing
 
 Give any MCP client a named **familiar** (an agent identity with its own Ed25519 key).
 
-> **Before you connect an agent that has a shell** (Claude Code, Codex, Gemini CLI and most coding agents): if it runs as your OS user, it can open Summonr's socket and act as you, including approving its own held writes. The limits below then bind the rituals it runs through Summonr, not the agent. For a real boundary, run the agent as a separate OS user or in a container and connect it only over MCP ([isolate your agent](book/src/start/agent-isolation.md)). An MCP-only client with no shell is fine as is.
+> **Before you connect an agent that has a shell** (Claude Code, Codex, Gemini CLI and most coding agents): if it runs as your OS user, it can open Summonr's socket and act as you, including approving its own held writes. The limits below then bind the rituals it runs through Summonr, not the agent. For a real boundary on Linux, run the agent as a separate OS user and connect it to `agent.sock` (`summonr mcp --socket /run/summonr-agents/agent.sock`), where the kernel's peer UID maps directly to its familiar ([isolate your agent](book/src/start/agent-isolation.md)). An MCP-only client with no shell is fine as is.
 
 ```bash
 summonr familiar new claude

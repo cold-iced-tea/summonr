@@ -783,9 +783,12 @@ fn handle_mcp(link: &LinkFactory, req: &Value, anonymous: bool) -> Option<Value>
 
 /// Which clauses each MCP transport accepts. The secret-URL HTTP server is
 /// always the anonymous agent, so it refuses a name rather than ignore it.
-pub fn transport_clauses(transport: Option<&str>, name: Option<&str>, via: Option<&str>) -> Result<(), String> {
-    if transport == Some("http") && (name.is_some() || via.is_some()) {
-        return Err("`mcp http` serves the anonymous agent and takes no name or via; for familiars use `summonr listen` on the core and `summonr mcp --name NAME --via PEER` on the agent's device".into());
+pub fn transport_clauses(transport: Option<&str>, name: Option<&str>, via: Option<&str>, socket: Option<&str>) -> Result<(), String> {
+    if transport == Some("http") && (name.is_some() || via.is_some() || socket.is_some()) {
+        return Err("`mcp http` serves the anonymous agent and takes no name, via, or socket; for familiars use `summonr mcp --socket PATH` (separate OS user) or `summonr listen` + `summonr mcp --name NAME --via PEER`".into());
+    }
+    if socket.is_some() && via.is_some() {
+        return Err("`--socket` cannot be combined with `--via`".into());
     }
     if via.is_some() && name.is_none() {
         return Err("via needs a familiar: give `as NAME` (--name NAME) too".into());
@@ -1825,12 +1828,15 @@ mod tests {
 
     #[test]
     fn mcp_http_refuses_name_and_via() {
-        assert!(transport_clauses(Some("http"), Some("codex"), None).is_err());
-        assert!(transport_clauses(Some("http"), None, Some("lab")).is_err());
-        assert!(transport_clauses(None, None, Some("lab")).is_err(), "via needs a name");
-        assert!(transport_clauses(None, Some("codex"), Some("lab")).is_ok());
-        assert!(transport_clauses(Some("stdio"), Some("codex"), None).is_ok());
-        assert!(transport_clauses(Some("http"), None, None).is_ok());
+        assert!(transport_clauses(Some("http"), Some("codex"), None, None).is_err());
+        assert!(transport_clauses(Some("http"), None, Some("lab"), None).is_err());
+        assert!(transport_clauses(Some("http"), None, None, Some("/run/summonr-agents/agent.sock")).is_err());
+        assert!(transport_clauses(None, None, Some("lab"), Some("/run/summonr-agents/agent.sock")).is_err());
+        assert!(transport_clauses(None, None, Some("lab"), None).is_err(), "via needs a name");
+        assert!(transport_clauses(None, Some("codex"), Some("lab"), None).is_ok());
+        assert!(transport_clauses(Some("stdio"), Some("codex"), None, None).is_ok());
+        assert!(transport_clauses(Some("stdio"), None, None, Some("/run/summonr-agents/agent.sock")).is_ok());
+        assert!(transport_clauses(Some("http"), None, None, None).is_ok());
     }
 
 
