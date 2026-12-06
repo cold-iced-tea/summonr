@@ -1,5 +1,9 @@
 # Isolating your agent (Step Zero)
 
+> *One Ring to rule them all, One Ring to find them, One Ring to bring them all and in the darkness bind them.*
+>
+> — J.R.R. Tolkien, *The Lord of the Rings*
+
 > **If your agent shares your OS user and shell, Summonr's wards bind the rituals it runs, not the agent itself.**
 
 Summonr's local **core** (daemon) authenticates Unix socket connections (`core.sock`, mode `0600`) by OS user credentials. An agent with a shell running as your OS user can talk directly to `core.sock` (or read local key files) and act as you—including running `summonr allow`, `summonr petition permit`, or `summonr proposal accept`.

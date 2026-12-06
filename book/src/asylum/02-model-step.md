@@ -1,5 +1,9 @@
 # Trial 2: A model step
 
+> *For a word to be spoken, there must be silence. Before, and after.*
+>
+> — Ursula K. Le Guin, *A Wizard of Earthsea*
+
 **Goal:** Fix `examples/asylum/02-model-step/ritual.yaml` (`asylum-02`) so the JSON schema matches the model's typed `low | medium | high` severity reply, then run it on your real model.
 
 ## What to do

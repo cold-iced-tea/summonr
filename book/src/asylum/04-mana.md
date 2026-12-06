@@ -1,5 +1,9 @@
 # Trial 4: Mana
 
+> *To light a candle is to cast a shadow...*
+>
+> — Ursula K. Le Guin, *A Wizard of Earthsea*
+
 **Goal:** `examples/asylum/04-mana/ritual.yaml` (`asylum-04`) hits its 2-request **mana** ceiling (`exhausted`, exit `10`) because it sends blank lines and `#` comments to the model. Fix the ritual so it does less work—**do not raise `mana.requests`**.
 
 ## What to do

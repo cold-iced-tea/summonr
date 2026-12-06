@@ -1,5 +1,9 @@
 # What Summonr is
 
+> *You thought, as a boy, that a mage is one who can do anything. So I thought, once. So did we all. And the truth is that as a man's real power grows and his knowledge widens, ever the way he can follow grows narrower: until at last he chooses nothing, but does only and wholly what he must do.*
+>
+> — Ursula K. Le Guin, *A Wizard of Earthsea*
+
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
 Summonr is a language and a local daemon (the **core**, listening on Unix socket `core.sock`, mode `0600`) for processes that use large language models. It is **not a library** you embed: your scripts, terminal, and AI agents talk to it over the CLI or MCP (Model Context Protocol), so permission checks, budgets, and approvals run outside the program being checked.

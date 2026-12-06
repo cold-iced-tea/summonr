@@ -1,5 +1,9 @@
 # 4. Asking a model
 
+> *The lord whose oracle is in Delphi neither speaks nor conceals, but gives a sign.*
+>
+> — Heraclitus
+
 Parsing lines belongs in code. Deciding whether a note is urgent belongs to a model—bounded by a JSON schema and allowed to **abstain** (explicitly decline to decide, which blocks any downstream writes in its scope). When a reply violates the schema, Summonr stops the run as `invalid` (exit `11`); when `abstain_if` triggers, it stops cleanly as `abstained` (`KEPT SILENCE`, exit `0`) instead of forcing a guess.
 
 See [Schemas and abstention](../language/schemas.md) and [Outcomes and exit codes](../language/outcomes.md) for the exact rules.

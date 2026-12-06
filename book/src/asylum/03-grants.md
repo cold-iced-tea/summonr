@@ -1,5 +1,9 @@
 # Trial 3: Grants
 
+> *But need alone is not enough to set power free: there must be knowledge.*
+>
+> — Ursula K. Le Guin, *A Wizard of Earthsea*
+
 **Goal:** Run `examples/asylum/03-grants/ritual.yaml` (`asylum-03`), read the exit-`4` refusal, and grant **only** the exact scope required—nothing broader.
 
 ## What to do

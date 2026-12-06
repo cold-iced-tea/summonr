@@ -1,5 +1,9 @@
 # Templates
 
+> *The trouble with having an open mind, of course, is that people will insist on coming along and trying to put things in it.*
+>
+> — Terry Pratchett, *Diggers*
+
 String values in `arguments`, `prompt`, `return`, and `requires` scopes support `${ref}` templates. Templates contain only dotted references (no operators or function calls); `${inputs.count + 1}` is a compile error. Escape a literal `${` as `$${`.
 
 ## Single reference vs. mixed template
