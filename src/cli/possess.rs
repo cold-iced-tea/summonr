@@ -230,6 +230,7 @@ fn resolve_familiar_user(cfg: &Config, paths: &Paths, familiar: &str) -> Result<
     Ok((user, sock, agents.possession_env.clone()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_possession(
     familiar: &str,
     cmd: &[String],
@@ -507,19 +508,20 @@ mod tests {
     use std::cell::RefCell;
 
     fn sample_cfg() -> Config {
-        let mut cfg = Config::default();
-        cfg.agents = Some(AgentsConfig {
-            group: "summonr-agents".into(),
-            dir: Some("/run/summonr-agents".into()),
-            users: std::collections::BTreeMap::from([(
-                "summonr-agent".into(),
-                AgentUserConfig {
-                    familiar: "lilith".into(),
-                },
-            )]),
-            possession_env: vec![],
-        });
-        cfg
+        Config {
+            agents: Some(AgentsConfig {
+                group: "summonr-agents".into(),
+                dir: Some("/run/summonr-agents".into()),
+                users: std::collections::BTreeMap::from([(
+                    "summonr-agent".into(),
+                    AgentUserConfig {
+                        familiar: "lilith".into(),
+                    },
+                )]),
+                possession_env: vec![],
+            }),
+            ..Default::default()
+        }
     }
 
     fn sample_paths() -> Paths {
