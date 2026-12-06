@@ -564,11 +564,14 @@ pub(crate) fn legacy_content_hash(def: &Ritual) -> String {
 pub(crate) fn decode_stored_value(mut value: Value) -> serde_json::Result<(Ritual, bool)> {
     let mut legacy = false;
     if let Some(fields) = value.as_object_mut() {
-        if !fields.contains_key("mana") {
-            if let Some(mana) = fields.remove("essence") {
-                fields.insert("mana".into(), mana);
-                legacy = true;
-            }
+        if fields.contains_key("mana") && fields.contains_key("essence") {
+            return Err(serde::de::Error::custom(
+                "stored ritual cannot contain both `mana` and legacy `essence`",
+            ));
+        }
+        if let Some(mana) = fields.remove("essence") {
+            fields.insert("mana".into(), mana);
+            legacy = true;
         }
     }
     serde_json::from_value(value).map(|definition| (definition, legacy))

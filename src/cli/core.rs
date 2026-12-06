@@ -31,7 +31,7 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let resolve = |name: &str, version: Option<u32>| -> Option<ritual::Resolved> {
         let db = db.as_ref()?;
         let row: (u32,String,String) = db.query_row("SELECT version,hash,def FROM rituals WHERE name=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1",rusqlite::params![name,version], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok()?;
-        Some((row.0, row.1, serde_json::from_str(&row.2).ok()?))
+        Some((row.0, row.1, ritual::decode_stored(&row.2).ok()?))
     };
     ritual::prepare(
         &mut def,

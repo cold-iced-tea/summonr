@@ -34,6 +34,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Fixed
 
+- **Stored historical rituals with legacy `essence` no longer break `allow --confirm`:** `Store::ritual_by_hash` and the offline `compile` dependency resolver now use `ritual::decode_stored`, accepting legacy `essence` as `mana` on stored records while refusing records that contain both keys. User-facing parses (`compile`, `inscribe`, MCP `propose_ritual`) continue to reject `essence`.
 - **Model step `name` templates now fail at compile time instead of run time:** `summonr compile` validates literal `model.name` (and top-level `model`) for `backend/model` form and refuses bare templates such as `name: "${j}"` at compile time, pointing authors to the closed-set `one_of` + `choose` form (which works per item inside `each` / `parallel`).
 - Startup verification failures include recovery commands. The book covers mixed installations, leftover MCP processes, Linux group refresh, and ritual revalidation.
 - Core status reports the running version and binary path. The CLI and MCP warn on a version mismatch, and MCP cold starts check the database’s recorded writer version.
