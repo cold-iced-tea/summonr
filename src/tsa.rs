@@ -13,11 +13,15 @@ pub fn program(configured: Option<&str>) -> String {
 }
 
 pub fn available(prog: &str) -> bool {
-    Command::new(prog).arg("version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    let mut c = Command::new(prog);
+    crate::git_reagent::apply_base_env(&mut c, None);
+    c.arg("version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 fn run(prog: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new(prog)
+    let mut c = Command::new(prog);
+    crate::git_reagent::apply_base_env(&mut c, None);
+    let out = c
         .args(args)
         .stdin(Stdio::null())
         .output()

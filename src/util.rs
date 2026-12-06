@@ -457,6 +457,9 @@ pub struct Config {
     /// The `git` and `gh` programs (default: the ones on PATH).
     pub git: Option<String>,
     pub gh: Option<String>,
+    /// Explicit environment variable names passed through to `gh` (e.g. `["GH_TOKEN"]`).
+    #[serde(default)]
+    pub gh_env: Vec<String>,
     /// Lowered limits for images sent to model steps (`max_bytes`, `max_per_step`).
     pub sight: Option<SightConfig>,
 }
@@ -814,6 +817,9 @@ pub struct RepoConfig {
     pub remote: String,
     /// The test command `trial.run` may run, split into words (never a shell).
     pub test: Option<String>,
+    /// Explicit environment variable names passed through to `trial.run`.
+    #[serde(default)]
+    pub test_env: Vec<String>,
     /// Ignored paths a worktree may lose when it is removed (e.g. `target/`).
     /// Any other ignored file keeps the worktree.
     #[serde(default)]

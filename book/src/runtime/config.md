@@ -15,12 +15,13 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `max_active_runs` | `16` | Maximum admitted active top-level runs (`busy` when full) |
 | `max_depth` | `3` | Maximum ritual-to-ritual call nesting depth |
 | `style` | `keyword` | `keyword` or `flag`: spelling used in help and suggestions |
-| `repos` | none | Repositories for `git`, `gh`, and `trial`: `NAME: {path, trunk, remote, test, disposable}` |
+| `repos` | none | Repositories for `git`, `gh`, and `trial`: `NAME: {path, trunk, remote, test, test_env, disposable}` |
 | `mail_root` | none | Mailbox root required by the `mail` reagent |
 | `commands` | none | Named allowlisted programs for the `cmd` reagent |
 | `mcp_reagents` | none | External stdio MCP servers configured as reagents |
 | `wasm_reagents` | none | SHA-256-pinned WebAssembly (WASI) reagents |
 | `git`, `gh`, `openssl` | on `PATH` | Explicit executable paths for `git`, `gh`, and RFC 3161 timestamps |
+| `gh_env` | `[]` | Explicit environment variable names passed through to `gh` (for example `["GH_TOKEN"]`); child processes clear the environment and inherit only a minimal non-secret baseline (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `USER`, `XDG_*`) |
 | `sight` | `{max_bytes: 10485760, max_per_step: 8}` | Image limits for `sight` (may only lower the defaults; higher values fail to load) |
 | `egress` | none | HTTP egress policy (`allow_hosts`, `deny_hosts`, `block_private_ips`) |
 | `http_auth` | none | Named HTTP credential bindings (`NAME: {origin, header, prefix, token_env}`) |
