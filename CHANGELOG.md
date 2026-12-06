@@ -2,7 +2,7 @@
 
 All notable changes to Summonr are documented in this file.
 
-## [0.3.1] — Unreleased
+## [0.3.1] — 2026-12-05
 
 ### Breaking
 
