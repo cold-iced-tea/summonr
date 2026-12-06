@@ -18,11 +18,12 @@ Everything after `--` is passed verbatim to the agent CLI (never parsed as Summo
 
 1. **Non-interactive `sudo -n`:** Summonr never prompts for a password. If no `NOPASSWD` sudoers rule exists, it refuses with exit `4` and prints the exact rule to add:
    ```text
-   <owner> ALL=(<agent-user>) NOPASSWD: /usr/bin/env  # needed to run `<cmd>` as <agent-user>
+   <owner> ALL=(<agent-user>) NOPASSWD: /usr/bin/env  # lets <owner> run any command as less-privileged user <agent-user>
    ```
+   *(Allowing `/usr/bin/env` lets your owner account run any command as `<agent-user>`; that is acceptable because `<agent-user>` is a less-privileged account you own, and `summonr launch end` reuses the same rule to stop it.)*
 2. **Cleared environment (`env -i`):** The child receives only `PATH`, `HOME` (the target user's home from passwd), `LANG`, `TERM`, `USER`, `SUMMONR_SOCKET`, plus any extra variable names explicitly listed in `agents.possession_env` in `config.yaml`. Ambient secrets (`GH_TOKEN`, AWS keys, `SSH_AUTH_SOCK`, etc.) and Summonr's own sensitive variables never reach the child.
 3. **Kernel-authenticated MCP (`SUMMONR_SOCKET`):** `summonr mcp` honours `SUMMONR_SOCKET` automatically, so the agent connects to `agent.sock` with familiar-only authority and no private key file.
-4. **Process-group lifecycle & audit records:** The child runs in its own process group; `SIGINT` and `SIGTERM` forward to the group without orphaning it. Start and end (with exit code or signal) are recorded in the `possessions` table and `audit_log` (`possession.start`, `possession.end`). Multiple concurrent possessions of the same familiar get distinct `po-…` IDs.
+4. **Process lifecycle & audit records:** `sudo` relays `SIGINT` (Ctrl-C) and `SIGTERM` from the launching terminal to its child. `summonr launch end ID` checks that the recorded PID is still alive and owned by the target user, then signals its process group via `sudo -n -u <user> -- /usr/bin/env kill -TERM -- -<pgid>` (reusing the same sudoers rule rather than calling `kill` directly from the owner UID, which would fail with `EPERM`). Start and end (with exit code or signal) are recorded in the `possessions` table and `audit_log` (`possession.start`, `possession.end`). Multiple concurrent possessions of the same familiar get distinct `po-…` IDs.
 
 ## Example
 

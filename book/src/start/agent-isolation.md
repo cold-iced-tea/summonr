@@ -69,7 +69,7 @@ If your agent needs a shell (for example Claude Code or Codex editing files in a
    Possession always requires a separate OS user (there is no same-user mode). Add a `NOPASSWD` rule in `/etc/sudoers.d/summonr-possess` (via `sudo visudo -f /etc/sudoers.d/summonr-possess`) so `sudo -n` can run `env -i` as `summonr-agent`:
 
    ```text
-   <your-username> ALL=(summonr-agent) NOPASSWD: /usr/bin/env
+   <your-username> ALL=(summonr-agent) NOPASSWD: /usr/bin/env  # lets <your-username> run any command as less-privileged user summonr-agent
    ```
 
    Configure `summonr-agent`'s MCP client once (it honours `SUMMONR_SOCKET` automatically):
