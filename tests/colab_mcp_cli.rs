@@ -345,7 +345,9 @@ fn handle_mcp(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>) {
             st.exec_calls += 1;
             let eid = args.get("executionId").and_then(Value::as_str).unwrap_or("");
             let sess = args.get("session").and_then(Value::as_str).unwrap_or("");
-            if !is_uuid4(eid) {
+            if args.get("session").is_some() && args.get("runtime").is_some() {
+                mcp_err("INVALID_ARGUMENT: only one of runtime or session may be set")
+            } else if !is_uuid4(eid) {
                 mcp_err("INVALID_ARGUMENT: executionId must be UUID4")
             } else if !sess.contains("/sessions/") {
                 mcp_err("INVALID_ARGUMENT: session must be runtimes/{id}/sessions/{id}")

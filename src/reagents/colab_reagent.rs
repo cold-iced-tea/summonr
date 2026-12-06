@@ -623,12 +623,17 @@ fn execute_wait(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Resul
         .clamp(1, MAX_REATTACHES_CAP);
 
     let started = Instant::now();
-    let payload = json!({
-        "runtime": runtime,
-        "session": session,
-        "code": code,
-        "executionId": execution_id,
-    });
+    // Colab accepts exactly one target: an existing session, or a runtime
+    // (which opens a new session that stays open).
+    let mut payload = json!({"code": code, "executionId": execution_id});
+    if session.is_empty() {
+        if runtime.is_empty() {
+            return Err(Fail::Failed("colab.execute_wait needs a session or a runtime".into()));
+        }
+        payload["runtime"] = json!(runtime);
+    } else {
+        payload["session"] = json!(session);
+    }
 
     for attempt in 1..=max_reattaches {
         if auth.deadline.is_some_and(|d| Instant::now() >= d) {
