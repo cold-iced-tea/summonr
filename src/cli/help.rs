@@ -98,7 +98,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "rehearse",
-        usage: "run RITUAL --dry-run [--arg k=v ...] [--json]",
+        usage: "rehearse RITUAL [given k=v ...] [returning json] | run RITUAL --dry-run [--arg k=v ...] [--json]",
         flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--json"],
         examples: &["summonr run inbox-triage --dry-run --arg count=10 --json"],
         data: &[

@@ -326,7 +326,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "demo",
         "",
         false,
-        "Draft release notes from Git history and review the held write",
+        "Draft release notes with a model or replay a recorded run offline",
     ),
     ("exhume", "dataset", false, "Export ended runs' model steps to a local JSONL dataset"),
     ("possess", "launch", true, "Run an agent CLI as a familiar's mapped OS user, or list / end / check possessions"),

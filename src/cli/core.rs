@@ -388,10 +388,11 @@ pub(crate) fn help(style: Style, all: bool) {
         for name in *verbs {
             let (ritual, plain, _, meaning) = grammar::VERBS.iter()
                 .find(|(ritual, _, _, _)| ritual == name).expect("help group command");
+            let plain = if *ritual == "rehearse" { "run --dry-run" } else { plain };
             let (lead, other) = if style == Style::Flag && !plain.is_empty() {
-                (*plain, *ritual)
+                (plain, *ritual)
             } else {
-                (*ritual, *plain)
+                (*ritual, plain)
             };
             if all {
                 println!("  {} {} {meaning}", bold(Ink::Bone, &format!("{lead:<16}")), paint(Ink::Dim, &format!("{other:<16}")));

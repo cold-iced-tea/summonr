@@ -14,7 +14,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | --- | --- | --- |
 | `compile` | `validate` | Check a ritual file offline and return its compiled contract |
 | `run` | `invoke` | Execute a saved ritual or a ritual file |
-| — | `rehearse` | Validate and preview an invocation without executing it |
+| `run RITUAL --dry-run` | `rehearse` | Validate and preview an invocation without executing it |
 | `save` | `inscribe` | Save a ritual file (or live session) as a new versioned ritual |
 | `session` | `summon` | Open an interactive summon session (or `list` / `close ID`) |
 | `system` | `soul` | Set or inspect the system prompt of a live summon session |
@@ -46,7 +46,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | — | `recast` | Branch from an earlier checkpoint of an ended summon: RUN STEP |
 | `tail` | `follow` | Follow a summon's live events until it ends |
 | — | `key` | Manage keys: new FILE, init-root FILE, sign-grant ... |
-| — | `demo` | Draft release notes from Git history and review the held write (`--boundaries` runs the prompt injection and budget demo) |
+| — | `demo` | Draft release notes with a model or replay a recorded run offline |
 | `launch` | `possess` | Run an agent CLI as a familiar's mapped OS user (`NAME -- CMD`), or `list` / `end ID` / `check [NAME]` possessions |
 | `history` | `graveyard` | List ended summons |
 | `receipt` | `epitaph` | A run's signed epitaph: RUN, RUN reveal PART, or export FROM TO FILE |
