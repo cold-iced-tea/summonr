@@ -12,6 +12,18 @@
 4. **Every run leaves evidence and data.** Every run that starts appends a signed receipt (**epitaph**) and stores its inputs, payloads, replies, and your approval decisions locally.
 5. **Trust widens only with evidence and your yes.** Start bounded with zero grants and held writes; widen only after records and assays justify it, and re-confirm whenever a ritual changes.
 
+## What a ritual is
+
+A ritual is a fusion of a function and a skill.
+
+- **From functions it takes the shape.** Inputs and outputs are typed, and unknown inputs are refused. Rituals compose by calling child rituals, which are pinned to a version. Every version is hashed, a run can be replayed exactly, and the deterministic steps really are deterministic.
+- **From skills it takes the know-how.** Like a skill, a ritual packages *how to do something*. An agent can find it (`list_rituals`, `describe_ritual`) and use it without knowing the details. A ritual can also call for judgment through bounded model steps, which no plain function can.
+- **What neither has on its own:**
+  - A skill is advice: an agent can follow it badly or skip steps. A ritual is enforced: its steps run in order, outside the model.
+  - A function knows nothing about authority or cost. A ritual carries its grants (what it may touch), its mana (how much it may spend) and its evidence (a signed record of what happened).
+
+In short: a skill tells an agent what to do; a ritual is what to do, made into a function the agent can't bend. The model supplies judgment inside the bounds, and code holds the bounds.
+
 ## How the pieces fit together
 
 > *It is no secret. All power is one in source and end, I think. Years and distances, stars and candles, water and wind and wizardry, the craft in a man's hand and the wisdom in a tree's root: they all arise together. My name, and yours, and the true name of the sun, or a spring of water, or an unborn child, all are syllables of the great word that is very slowly spoken by the shining of the stars. There is no other power. No other name.*
