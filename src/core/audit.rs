@@ -19,6 +19,10 @@ pub(super) struct ActorGuard {
     prev: Option<String>,
 }
 
+/// Runs that ended before this time (2026-12-01T00:00:00Z) may predate audit
+/// cross-anchoring; every released build anchors its runs.
+const LEGACY_ANCHOR_CUTOFF_MS: i64 = 1_796_083_200_000;
+
 impl ActorGuard {
     pub(super) fn enter(actor: String) -> Self {
         let prev = CURRENT_ACTOR.with(|c| c.borrow_mut().replace(actor));
@@ -332,6 +336,7 @@ impl Core {
         let mut checked = 0usize;
         let mut problem: Option<(i64, String)> = None;
         let mut finished_anchors: HashMap<String, (i64, String)> = HashMap::new();
+        let mut legacy_unanchored = 0usize;
         for (expected_seq, row) in (1i64..).zip(rows) {
             let AuditRow {
                 seq,
@@ -399,18 +404,38 @@ impl Core {
         if problem.is_none() {
             let mut ep_st = db
                 .prepare(
-                    "SELECT seq, run, hash FROM epitaphs
+                    "SELECT seq, run, hash, body FROM epitaphs
                      WHERE run NOT LIKE 'petition:%' AND run NOT LIKE 'pact:%'
                      ORDER BY seq",
                 )
                 .map_err(storage_error)?;
-            let run_epitaphs: Vec<(i64, String, String)> = ep_st
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            let run_epitaphs: Vec<(i64, String, String, String)> = ep_st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .map_err(storage_error)?
                 .collect::<Result<_, _>>()
                 .map_err(storage_error)?;
-            for (ep_seq, run, ep_hash) in run_epitaphs {
+            // Runs recorded before cross-anchoring existed (local builds from before
+            // 2026-12-01) have epitaphs but no `summon.finished` entry. Such an epitaph is
+            // legacy only if it comes before the first anchored epitaph AND its signed
+            // `ended` time is before the cutoff. Truncating the audit tail can remove
+            // anchors, so the seq floor alone is not enough; the cutoff keeps every run
+            // from a released build fully checked. (The epitaph chain, verified next,
+            // covers the body's integrity.)
+            let anchor_floor = finished_anchors
+                .values()
+                .map(|(s, _)| *s)
+                .filter(|s| *s > 0)
+                .min()
+                .unwrap_or(i64::MAX);
+            for (ep_seq, run, ep_hash, body) in run_epitaphs {
+                let ended = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|b| b["ended"].as_i64())
+                    .unwrap_or(i64::MAX);
                 match finished_anchors.get(&run) {
+                    None if ep_seq < anchor_floor && ended < LEGACY_ANCHOR_CUTOFF_MS => {
+                        legacy_unanchored += 1;
+                    }
                     None => {
                         problem = Some((
                             checked as i64 + 1,
@@ -437,6 +462,7 @@ impl Core {
             "ok": problem.is_none(),
             "checked": checked,
             "head": if checked == 0 { Value::Null } else { json!(prev) },
+            "legacy_unanchored_runs": legacy_unanchored,
             "problem": problem.map(|(seq, reason)| json!({"seq": seq, "reason": reason})),
         }))
     }
@@ -1213,6 +1239,59 @@ mod tests {
         assert_eq!(after["ok"], false, "expected tamper detection: {after}");
         assert_eq!(after["problem"]["seq"], exec_seq, "{after}");
 
+        drop(core);
+    }
+
+    #[test]
+    fn pre_anchoring_epitaphs_are_legacy_but_later_gaps_fail() {
+        let (_temp, p) = test_paths("legacy-anchors");
+        let core = Core::open(p.clone()).unwrap();
+        let dir = p.state.parent().unwrap().to_path_buf();
+        // Two runs recorded before cross-anchoring existed: epitaphs, no summon.finished.
+        {
+            let db = core.db.lock().unwrap();
+            for (seq, run) in [(1, "s-legacy-one"), (2, "s-legacy-two")] {
+                db.execute(
+                    "INSERT INTO epitaphs (seq, run, link, body, sig, hash) VALUES (?1, ?2, '', '{\"ended\":1794831937477}', '', ?3)",
+                    rusqlite::params![seq, run, format!("h{seq}")],
+                )
+                .unwrap();
+            }
+        }
+        let only_legacy = core.audit_verify().unwrap();
+        assert_eq!(only_legacy["ok"], true, "{only_legacy}");
+        assert_eq!(only_legacy["legacy_unanchored_runs"], 2, "{only_legacy}");
+
+        // A run under the current version is anchored; the legacy ones stay legacy.
+        let rf = dir.join("pure.yaml");
+        std::fs::write(
+            &rf,
+            "ritual: pure-legacy\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+        )
+        .unwrap();
+        core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        let started = core.invoke(json!({"target": "pure-legacy", "cwd": "/"})).unwrap();
+        let sid = started["summon"].as_str().unwrap().to_string();
+        core.wait(json!({"summon": sid, "timeout_ms": 10_000})).unwrap();
+        let mixed = core.audit_verify().unwrap();
+        assert_eq!(mixed["ok"], true, "{mixed}");
+        assert_eq!(mixed["legacy_unanchored_runs"], 2, "{mixed}");
+
+        // An unanchored epitaph after the first anchored one is still a failure.
+        {
+            let db = core.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO epitaphs (seq, run, link, body, sig, hash) VALUES (100, 's-forged', '', '{}', '', 'hx')",
+                [],
+            )
+            .unwrap();
+        }
+        let gap = core.audit_verify().unwrap();
+        assert_eq!(gap["ok"], false, "{gap}");
+        assert!(
+            gap["problem"]["reason"].as_str().unwrap().contains("s-forged"),
+            "{gap}"
+        );
         drop(core);
     }
 
