@@ -1086,7 +1086,7 @@ impl Reagent for Git {
                     git(cfg, main, &["update-ref", "-d", &refname, &oid], d)?;
                     return Ok(json!({"deleted": branch}));
                 }
-                return Err(Fail::Invalid(format!("`{branch}` is not fully merged into {}", r.trunk)));
+                Err(Fail::Invalid(format!("`{branch}` is not fully merged into {}", r.trunk)))
             }
             "delete_remote_branch" => {
                 let branch = arg(args, "branch")?;
