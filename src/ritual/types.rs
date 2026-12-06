@@ -743,6 +743,33 @@ pub(super) fn operation_output_type(
             ("reason", nullable(Ty::Str)),
         ]),
         "gh.pr_for" | "gh.pr_create" => closed_obj([("url", nullable(Ty::Str))]),
+        "gh.pr_checks" => closed_obj([
+            ("head", Ty::Str),
+            (
+                "checks",
+                Ty::List(Box::new(closed_obj([
+                    ("name", Ty::Str),
+                    ("status", Ty::Str),
+                    ("conclusion", nullable(Ty::Str)),
+                ]))),
+            ),
+            ("complete", Ty::Bool),
+            ("passed", Ty::Bool),
+        ]),
+        "gh.pr_checks_wait" => closed_obj([
+            ("state", Ty::Str),
+            ("head", Ty::Str),
+            (
+                "checks",
+                Ty::List(Box::new(closed_obj([
+                    ("name", Ty::Str),
+                    ("status", Ty::Str),
+                    ("conclusion", nullable(Ty::Str)),
+                ]))),
+            ),
+            ("complete", Ty::Bool),
+            ("passed", Ty::Bool),
+        ]),
         "gh.pr_open" => closed_obj([("url", Ty::Str), ("existing", Ty::Bool)]),
         "gh.pr_merge" => closed_obj([("url", Ty::Str), ("number", Ty::Int), ("head", Ty::Str)]),
         _ => Ty::Any,
