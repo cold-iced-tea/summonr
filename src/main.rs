@@ -1116,6 +1116,10 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         "chain" => chain_command(&op, &mut client),
         "audit" => audit_command(&op, &mut client),
         "exhume" => cli::trust::dataset_command(&op, &mut client),
+        "possess" => match cli::possess::command(&op, paths, &mut client) {
+            Ok(code) => code,
+            Err(e) => finish(Err(e), json_out, |_| {}),
+        },
         "operator" => operator_command(&op, &mut client),
         "org" => org_command(&op, paths, &mut client),
         "rbac" => rbac_command(&op, &mut client),

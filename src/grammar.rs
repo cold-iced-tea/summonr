@@ -65,6 +65,7 @@ pub struct Op {
     pub demo_since: Option<String>,
     pub boundaries: bool,
     pub benchmark: bool,
+    pub argv: Vec<String>,
     pub dataset_ritual: Option<String>,
     pub dataset_since: Option<String>,
     pub dataset_until: Option<String>,
@@ -327,6 +328,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Draft release notes from Git history and review the held write",
     ),
     ("exhume", "dataset", false, "Export ended runs' model steps to a local JSONL dataset"),
+    ("possess", "launch", true, "Run an agent CLI as a familiar's mapped OS user, or list / end possessions"),
     ("graveyard", "history", false, "List ended summons"),
     (
         "epitaph",
@@ -497,6 +499,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("key", Arity::Dispatcher),
     ("demo", Arity::Max(0, "demo takes no positional arguments")),
     ("exhume", Arity::Max(1, "dataset export takes one output file")),
+    ("possess", Arity::Dispatcher),
     ("graveyard", Arity::Max(0, "history takes no positional arguments; use `--children RUN` to list a run's children")),
     ("epitaph", Arity::Contextual),
     ("chain", Arity::Max(1, "chain takes no arguments or `mark`")),
@@ -1041,11 +1044,17 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     };
     cur.verb = verb;
     op.verb = verb.to_string();
+    let dashdash = if verb == "possess" {
+        args[1..].iter().position(|a| a == "--").map(|i| 1 + i)
+    } else {
+        None
+    };
+    let help_limit = dashdash.unwrap_or(args.len());
     // `CMD --help` / `-h` shows that command's help. Tokens before the first
     // `--help` / `-h` stay lenient so an invalid flag earlier on the line does
     // not hide help; everything after it is validated by the normal clause
     // parser so unknown flags, repeated clauses, and stray words fail (exit 2).
-    if let Some(rel) = args[1..].iter().position(|a| a == "--help" || a == "-h") {
+    if let Some(rel) = args[1..help_limit].iter().position(|a| a == "--help" || a == "-h") {
         let help_pos = 1 + rel;
         op.help = true;
         let before = &args[1..help_pos];
@@ -1076,6 +1085,10 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     }
     if first == "dataset" && cur.next() != Some("export") {
         return Err(cur.err(1, "expected dataset export", "dataset export FILE"));
+    }
+    if let Some(dd) = dashdash {
+        op.argv = args[dd + 1..].to_vec();
+        cur.a = &args[..dd];
     }
     let positional_start = cur.i;
     if verb == "rehearse" {
@@ -1129,6 +1142,45 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     check_response_timing(&cur, &op, returning_seen)?;
     if executable {
         check_command_clauses(&cur, &op)?;
+    }
+    if verb == "possess" {
+        let sub = op.positionals.first().map(String::as_str);
+        match sub {
+            Some("list") => {
+                if op.positionals.len() > 1 || dashdash.is_some() {
+                    return Err(cur.err(
+                        last,
+                        "`launch list` takes no extra arguments",
+                        "summonr launch list [--json]",
+                    ));
+                }
+            }
+            Some("end") => {
+                if op.positionals.len() != 2 || dashdash.is_some() {
+                    return Err(cur.err(
+                        last,
+                        "`launch end` requires one possession ID",
+                        "summonr launch end po-...",
+                    ));
+                }
+            }
+            Some(_) => {
+                if op.positionals.len() != 1 || dashdash.is_none() || op.argv.is_empty() {
+                    return Err(cur.err(
+                        last,
+                        "expected `-- CMD [ARGS...]` after familiar name",
+                        "summonr launch NAME -- CMD",
+                    ));
+                }
+            }
+            None => {
+                return Err(cur.err(
+                    0,
+                    "expected familiar name (`-- CMD`), `list`, or `end ID`",
+                    "summonr launch NAME -- CMD",
+                ));
+            }
+        }
     }
     if op.timeout.is_some() && !op.wait && op.verb != "await" {
         return Err(cur.err(
@@ -2044,6 +2096,10 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
         }
     }
     pair(&mut out, "within", "timeout", &op.timeout);
+    if !op.argv.is_empty() {
+        out.push("--".into());
+        out.extend(op.argv.iter().cloned());
+    }
     out
 }
 
@@ -2064,6 +2120,9 @@ mod tests {
         ("demo repo ./checkout since 2026-12-01", "demo --repo ./checkout --since 2026-12-01"),
         ("demo boundaries", "demo --boundaries"),
         ("demo benchmark", "demo --benchmark"),
+        ("possess lilith -- claude -c", "launch lilith -- claude -c"),
+        ("possess list returning json", "launch list --json"),
+        ("possess end po-123 returning json", "launch end po-123 --json"),
         (
             "exhume ./runs.jsonl ritual classify since 2026-01-01 until 2026-02-01 outcome returned fingerprints-only replacement returning json",
             "dataset export ./runs.jsonl --ritual classify --since 2026-01-01 --until 2026-02-01 --outcome returned --fingerprints-only --replace --json",
@@ -2610,5 +2669,34 @@ mod tests {
             assert_eq!(p(&format!("peer remove {name}")).unwrap().positionals, ["remove", *name]);
             assert!(p(&format!("org show alice --{name} unused")).is_err());
         }
+    }
+
+    #[test]
+    fn possess_and_launch_parse_identically() {
+        let a = p("possess lilith -- claude -c --help").unwrap();
+        let b = p("launch lilith -- claude -c --help").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.verb, "possess");
+        assert_eq!(a.positionals, ["lilith"]);
+        assert_eq!(a.argv, ["claude", "-c", "--help"]);
+        assert!(!a.help);
+    }
+
+    #[test]
+    fn possess_requires_double_dash() {
+        let err = p("possess lilith claude").unwrap_err();
+        assert!(err.msg.contains("--"), "{err:?}");
+        let err2 = p("launch lilith").unwrap_err();
+        assert!(err2.msg.contains("--"), "{err2:?}");
+        let err3 = p("launch lilith --").unwrap_err();
+        assert!(err3.msg.contains("--"), "{err3:?}");
+    }
+
+    #[test]
+    fn possess_list_and_end_pair() {
+        assert_eq!(p("possess list").unwrap(), p("launch list").unwrap());
+        assert_eq!(p("possess list returning json").unwrap(), p("launch list --json").unwrap());
+        assert_eq!(p("possess end po-123").unwrap(), p("launch end po-123").unwrap());
+        assert_eq!(p("possess end po-123 returning json").unwrap(), p("launch end po-123 --json").unwrap());
     }
 }
