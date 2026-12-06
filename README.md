@@ -10,7 +10,7 @@
 >
 > — Kash, [@cold-iced-tea](https://github.com/cold-iced-tea)
 >
-> 🎵 [Buffy Sainte-Marie — God Is Alive, Magic Is Afoot](https://youtu.be/i-GonR4S1to)
+> 🎵 [Buffy Sainte-Marie — God Is Alive, Magic Is Afoot](https://youtu.be/dJynaL4gON8)
 
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
