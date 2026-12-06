@@ -2,6 +2,26 @@
 
 All notable changes to Summonr are documented in this file.
 
+## [0.3.1] — Unreleased
+
+### Breaking
+
+- **Child processes no longer inherit your ambient environment.** `git`, `gh`, `trial`, `cmd`, `mcp`, `wasm`, and `tsa` child processes clear the environment (`env_clear()`) and inherit only a minimal non-secret baseline (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `USER`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR`). If your workflows need credentials or agent sockets, allowlist them explicitly in `config.yaml`: `git_env: [SSH_AUTH_SOCK]`, `gh_env: [GH_TOKEN]`, or `repos.<name>.test_env`. Summonr's own sensitive variables remain refused.
+
+### Security
+
+- State, runtime, and config directories are created with mode `0700`, and `summonr.db` / `-wal` / `-shm` with mode `0600`. Existing installs with looser permissions are tightened on core startup and logged once.
+- Petition decisions record `decided_by` (`owner` when unsigned, or the signed caller identity) in the `petitions` row, the sealed petition epitaph (re-verified on `summonr verify`), and `audit_log` (`petition.decide`).
+- `audit verify` now checks that every run epitaph (including crash-recovered `interrupted` runs) has a matching `summon.finished` cross-anchor in `audit_log`, catching tail truncation across finished runs.
+- `examples/10-bughunt/test.yaml` holds `trial.run` by default (`hold_exec: true`, `unbound: true`) so model-written test code is reviewed before execution.
+
+### CLI & Docs
+
+- Runs refused for paused grants after `inscribe --replace` now say grants are paused and suggest `summonr allow NAME --confirm`.
+- `summonr verify --help` now lists `--key K`, `--tsa-ca F`, and exit code `15`; refreshed the `demo` row in `book/src/cli-mcp/cli.md`.
+- Added `SECURITY.md`, `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/`, and a SHA-pinned `.github/workflows/release.yml` for Linux x86_64/aarch64 tarballs and `SHA256SUMS`.
+- Retitled the tutorial to **Build your first familiar** and removed the `vizier` name from current docs.
+
 ## [0.3.0] — 2026-12-05
 
 ### Language

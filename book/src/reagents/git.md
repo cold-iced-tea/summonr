@@ -2,6 +2,12 @@
 
 Scoped Git operations over repositories declared under `repos:` in `config.yaml`. Commands run directly without a shell, with timeouts and process-group cleanup.
 
+Child processes clear the host environment and inherit only a minimal non-secret baseline (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `USER`, `XDG_*`). If `git push` or `git fetch` needs `ssh-agent` (`SSH_AUTH_SOCK`) or a credential-helper environment variable, allowlist it explicitly in `config.yaml` (Summonr's own sensitive variables remain refused):
+
+```yaml
+git_env: [SSH_AUTH_SOCK]
+```
+
 ## Operations
 
 | Operation | Effect | Purpose |

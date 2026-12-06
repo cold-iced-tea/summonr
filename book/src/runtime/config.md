@@ -21,6 +21,7 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `mcp_reagents` | none | External stdio MCP servers configured as reagents |
 | `wasm_reagents` | none | SHA-256-pinned WebAssembly (WASI) reagents |
 | `git`, `gh`, `openssl` | on `PATH` | Explicit executable paths for `git`, `gh`, and RFC 3161 timestamps |
+| `git_env` | `[]` | Explicit environment variable names passed through to `git` (for example `["SSH_AUTH_SOCK"]` for passphrase-protected SSH keys); Summonr's own sensitive variables are refused |
 | `gh_env` | `[]` | Explicit environment variable names passed through to `gh` (for example `["GH_TOKEN"]`); child processes clear the environment and inherit only a minimal non-secret baseline (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `USER`, `XDG_*`) |
 | `sight` | `{max_bytes: 10485760, max_per_step: 8}` | Image limits for `sight` (may only lower the defaults; higher values fail to load) |
 | `egress` | none | HTTP egress policy (`allow_hosts`, `deny_hosts`, `block_private_ips`) |

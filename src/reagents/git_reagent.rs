@@ -255,6 +255,17 @@ fn run_bounded_inner(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Ins
         cmd.env_clear();
         cmd.envs(vars.iter().map(|(k, v)| (k, v)));
         no_prompts(&mut cmd);
+        if git {
+            cmd.env("LC_ALL", "C");
+        }
+    } else if git {
+        if let Some(c) = cfg.filter(|c| !c.git_env.is_empty()) {
+            let vars = allowlisted_env(&c.git_env, c)?;
+            cmd.env_clear();
+            cmd.envs(vars.iter().map(|(k, v)| (k, v)));
+            no_prompts(&mut cmd);
+            cmd.env("LC_ALL", "C");
+        }
     }
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
@@ -1512,6 +1523,45 @@ mod tests {
         assert_eq!(envs.get("SSH_ASKPASS_REQUIRE"), Some(&Some("never".into())));
         let plain = command("cargo", false, None);
         assert!(!plain.get_envs().any(|(k, _)| k == "LC_ALL"), "the test command keeps the user's locale");
+    }
+
+    #[test]
+    fn git_child_receives_ssh_auth_sock_only_when_allowlisted() {
+        let dir = std::env::temp_dir();
+        // SAFETY: test-local sentinel values.
+        unsafe {
+            std::env::set_var("SSH_AUTH_SOCK", "/tmp/test-git-ssh.sock");
+            std::env::set_var("OPENAI_API_KEY", "sk-test-never-leak");
+        }
+        let mut cfg = Config::default();
+        let (code, out, _) = run_bounded_as(
+            "sh",
+            &["-c", "printf '%s' \"$SSH_AUTH_SOCK\""],
+            &dir,
+            None,
+            true,
+            Some(&cfg),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out, "", "SSH_AUTH_SOCK must not reach git child by default");
+
+        cfg.git_env = vec!["SSH_AUTH_SOCK".into()];
+        let (code2, out2, _) = run_bounded_as(
+            "sh",
+            &["-c", "printf '%s' \"$SSH_AUTH_SOCK\""],
+            &dir,
+            None,
+            true,
+            Some(&cfg),
+        )
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(out2, "/tmp/test-git-ssh.sock");
+
+        cfg.git_env = vec!["OPENAI_API_KEY".into()];
+        let err = run_bounded_as("sh", &["-c", "true"], &dir, None, true, Some(&cfg)).unwrap_err();
+        assert!(matches!(err, Fail::Invalid(_)), "sensitive var must be refused: {err:?}");
     }
 
     #[test]

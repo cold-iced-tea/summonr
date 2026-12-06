@@ -457,6 +457,9 @@ pub struct Config {
     /// The `git` and `gh` programs (default: the ones on PATH).
     pub git: Option<String>,
     pub gh: Option<String>,
+    /// Explicit environment variable names passed through to `git` (e.g. `["SSH_AUTH_SOCK"]`).
+    #[serde(default)]
+    pub git_env: Vec<String>,
     /// Explicit environment variable names passed through to `gh` (e.g. `["GH_TOKEN"]`).
     #[serde(default)]
     pub gh_env: Vec<String>,
