@@ -671,11 +671,26 @@ fn default_clock_skew_secs() -> u64 {
     60
 }
 
-/// An external MCP stdio server configured by the owner as a reagent.
+/// An external MCP server (local stdio or remote Streamable HTTP) configured by the owner as a reagent.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct McpReagentConfig {
+    /// Local stdio MCP server command (mutually exclusive with `url`).
+    #[serde(default)]
     pub command: Vec<String>,
+    /// Remote Streamable HTTP MCP endpoint URL (`https://...`, or loopback `http://` for tests).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Owner-configured command that prints a short-lived bearer token on stdout.
+    /// Run by the core; never stored in config, never visible to models, never logged or recorded.
+    #[serde(default)]
+    pub token_command: Vec<String>,
+    /// Environment variables allowlisted for `token_command` (Summonr's secrets remain refused).
+    #[serde(default)]
+    pub token_env: Vec<String>,
+    /// Cache TTL in seconds for `token_command` output (default: 300, max: 3600).
+    #[serde(default)]
+    pub token_ttl_secs: Option<u64>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -956,6 +971,56 @@ impl Config {
                     .map_err(|e| format!("{}: providers.{name}: {e}", p.display()))?;
             } else if provider.url.trim().is_empty() {
                 return Err(format!("{}: providers.{name}: `url` is required for kind `{}`", p.display(), provider.kind));
+            }
+        }
+        for (name, mcp) in &cfg.mcp_reagents {
+            let has_cmd = !mcp.command.is_empty();
+            let has_url = mcp.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            if has_cmd == has_url {
+                return Err(format!(
+                    "{}: mcp_reagents.{name}: specify either `command` (stdio) or `url` (remote HTTP), not both",
+                    p.display()
+                ));
+            }
+            if let Some(raw_url) = &mcp.url {
+                let parsed = url::Url::parse(raw_url).map_err(|e| {
+                    format!("{}: mcp_reagents.{name}: invalid `url`: {e}", p.display())
+                })?;
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `url` must not contain credentials (use `token_command`)",
+                        p.display()
+                    ));
+                }
+                let is_loopback = matches!(
+                    parsed.host_str(),
+                    Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+                );
+                if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `url` must use https:// (or loopback http:// for local tests)",
+                        p.display()
+                    ));
+                }
+                if mcp.cwd.is_some() {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `cwd` applies only to stdio `command` servers",
+                        p.display()
+                    ));
+                }
+            } else if !mcp.token_command.is_empty() || !mcp.token_env.is_empty() || mcp.token_ttl_secs.is_some() {
+                return Err(format!(
+                    "{}: mcp_reagents.{name}: `token_command`/`token_env`/`token_ttl_secs` apply only to remote `url` servers",
+                    p.display()
+                ));
+            }
+            if let Some(ttl) = mcp.token_ttl_secs {
+                if ttl == 0 || ttl > 3600 {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `token_ttl_secs` must be between 1 and 3600",
+                        p.display()
+                    ));
+                }
             }
         }
         for (name, cmd) in &cfg.commands {

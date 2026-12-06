@@ -3344,14 +3344,13 @@ return: {kept: "${steps.kept.output}"}
             "ext".into(),
             crate::util::McpReagentConfig {
                 command: vec!["touch".into(), marker.to_string_lossy().into_owned()],
-                cwd: None,
-                env: Default::default(),
                 tools: [(
                     "send".to_string(),
                     crate::util::McpToolConfig { effect: "write".into(), description: None },
                 )]
                 .into_iter()
                 .collect(),
+                ..Default::default()
             },
         );
         let def = definition(json!({"ritual":"mcp-sim",
