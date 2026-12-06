@@ -84,7 +84,7 @@ pub(crate) fn warning(op: &Op) -> Option<String> {
 }
 
 fn warning_line(agent: &str) -> String {
-    format!("Owner in {agent}. https://cold-iced-tea.github.io/summonr/start/agent-isolation.html")
+    format!("{agent} is you: https://cold-iced-tea.github.io/summonr/start/agent-isolation.html")
 }
 
 #[cfg(test)]

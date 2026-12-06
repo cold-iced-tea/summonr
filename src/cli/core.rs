@@ -396,12 +396,25 @@ pub(crate) fn help(style: Style, all: bool) {
             };
             if all {
                 println!("  {} {} {meaning}", bold(Ink::Bone, &format!("{lead:<16}")), paint(Ink::Dim, &format!("{other:<16}")));
+            } else if other.is_empty() || *ritual == "rehearse" {
+                names.push(lead.to_string());
             } else {
-                names.push(lead);
+                names.push(format!("{lead}/{other}"));
             }
         }
         if !all {
-            println!("  {}", names.join(" · "));
+            let mut line = String::new();
+            for name in names {
+                if !line.is_empty() && 2 + line.chars().count() + 3 + name.chars().count() > 96 {
+                    println!("  {line}");
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push_str(" · ");
+                }
+                line.push_str(&name);
+            }
+            println!("  {line}");
         }
     }
     println!();
