@@ -1,0 +1,615 @@
+//! Ritual resolution, compilation, authority checks, and run assembly.
+
+use super::*;
+
+impl Core {
+    // ---------------------------------------------------------- resolution
+
+    pub(super) fn resolver(&self) -> impl Fn(&str, Option<u32>) -> Option<ritual::Resolved> + '_ {
+        move |n, v| match self.load_ritual(n, v) {
+            Ok(value) => value,
+            Err(e) => {
+                *self.storage_error.lock().unwrap() = Some(e.message);
+                None
+            }
+        }
+    }
+
+    pub(super) fn load_file(&self, path: &Path) -> Result<Ritual, RpcErr> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        let mut def = ritual::parse_definition(path, &text)
+            .map_err(|e| RpcErr::invalid(format!("{}: {e}", path.display())))?;
+        ritual::prepare(
+            &mut def,
+            path.parent().unwrap_or(Path::new(".")),
+            &self.resolver(),
+        )
+        .map_err(RpcErr::invalid)?;
+        Ok(def)
+    }
+
+    pub(super) fn compile(&self, p: Value) -> Result<Value, RpcErr> {
+        self.compile_as(p, None)
+    }
+
+    /// Compile an inline definition. With `visible`, `ritual:` steps resolve
+    /// only against those rituals, and any other name answers as missing.
+    pub(crate) fn compile_as(&self, p: Value, visible: Option<&[String]>) -> Result<Value, RpcErr> {
+        let p: requests::Compile = decode(p)?;
+        let all = self.resolver();
+        let resolver = |n: &str, v: Option<u32>| match visible {
+            Some(names) if !names.iter().any(|a| a == n) => None,
+            _ => all(n, v),
+        };
+        let def: Ritual = match p.definition {
+            Value::String(s) => ritual::parse_file(&s).map_err(RpcErr::invalid)?,
+            other => serde_json::from_value(other).map_err(|e| RpcErr::invalid(ritual::definition_error(&e)))?,
+        };
+        let InlineContract { def, effects, return_types, mut warnings } = self.prepare_inline(def, &resolver)?;
+        warnings.extend(ritual::lint(&def));
+        Ok(json!({
+            "valid": true,
+            "language_version": def.language_version,
+            "hash": ritual::content_hash(&def),
+            "effects": effects,
+            "warnings": warnings,
+            "return_types": return_types,
+            "output_schema": def.output_schema,
+            "definition": def,
+        }))
+    }
+
+    pub(super) fn prepare_inline(
+        &self,
+        mut def: Ritual,
+        resolver: ritual::Resolver<'_>,
+    ) -> Result<InlineContract, RpcErr> {
+        if !def.bindings.is_empty() {
+            return Err(RpcErr::invalid(
+                "inline compile_ritual cannot read host binding files; use `summonr compile FILE` locally",
+            ));
+        }
+        ritual::prepare(&mut def, Path::new("."), resolver).map_err(RpcErr::invalid)?;
+        let (effects, return_types, warnings) = ritual::validate_with_return_types_cfg(
+            &def,
+            resolver,
+            &self.cfg,
+            self.cfg.max_depth(),
+        )
+        .map_err(|errors| {
+            RpcErr::invalid(ritual::contract_message(&errors)).with(json!({
+                "diagnostics": errors.into_iter().map(|message| json!({
+                    "code": "invalid_definition",
+                    "message": message,
+                })).collect::<Vec<_>>()
+            }))
+        })?;
+        Ok(InlineContract { def, effects, return_types, warnings })
+    }
+
+    /// Where a caller's named cassettes live. The owner's are in
+    /// `cassettes/`; every agent, familiar and pact has its own directory,
+    /// so none can replay or overwrite another's recordings.
+    pub(super) fn cassette_dir(&self, caller: &str) -> PathBuf {
+        let dir = self.paths.state.join("cassettes");
+        if caller.is_empty() {
+            return dir;
+        }
+        let safe: String = caller
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        dir.join("callers").join(format!("{safe}-{}", &crate::util::sha256_hex(caller.as_bytes())[..8]))
+    }
+
+    /// Everything that can be decided before any work starts: the definition,
+    /// typed inputs, effective model, authority, effects, and drift state.
+    pub fn resolve(&self, spec: &Spec) -> Result<Resolved, RpcErr> {
+        Self::check_path_target(&spec.target, &spec.caller)?;
+        let (def, version, hash) = if is_path(&spec.target) {
+            let def = self.load_file(&PathBuf::from(&spec.cwd).join(&spec.target))?;
+            let hash = ritual::content_hash(&def);
+            (def, 0, hash)
+        } else {
+            let (v, h, d) =
+                self.load_ritual(&spec.target, spec.version)?
+                    .ok_or_else(|| match spec.version {
+                        Some(v) => RpcErr::not_found(format!(
+                            "ritual `{}` has no version {v}",
+                            spec.target
+                        )),
+                        None => RpcErr::not_found(format!(
+                            "no ritual `{}` in the grimoire; `summonr grimoire` lists them",
+                            spec.target
+                        )),
+                    })?;
+            (d, v, h)
+        };
+        self.resolve_definition(spec, def, version, hash, true)
+    }
+
+    pub(super) fn resolve_definition(
+        &self,
+        spec: &Spec,
+        def: Ritual,
+        version: u32,
+        hash: String,
+        standing_grants: bool,
+    ) -> Result<Resolved, RpcErr> {
+        if spec.expected_hash.as_ref().is_some_and(|h| h != &hash) {
+            return Err(RpcErr::conflict(
+                "ritual contract changed; describe it again before running",
+            ));
+        }
+        if let Some(c) = &spec.limits.cost {
+            crate::util::parse_cost_microusd(c).map_err(RpcErr::invalid)?;
+        }
+        if let Some(t) = &spec.limits.time {
+            crate::util::parse_duration(t).map_err(RpcErr::invalid)?;
+        }
+        let effects =
+            ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
+                .map_err(|errs| {
+                    RpcErr::invalid(format!(
+                        "ritual `{}` is not valid:\n  {}",
+                        def.ritual,
+                        errs.join("\n  ")
+                    ))
+                })?;
+        let mut def = def;
+        fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        def.mana.requests = lower(def.mana.requests, spec.limits.requests);
+        def.mana.tokens = lower(def.mana.tokens, spec.limits.tokens);
+        def.mana.tool_calls = lower(def.mana.tool_calls, spec.limits.tool_calls);
+        def.mana.items = lower(def.mana.items, spec.limits.items);
+        if let Some(c) = &spec.limits.cost {
+            let incoming = crate::util::parse_cost_microusd(c).map_err(RpcErr::invalid)?;
+            let existing = def
+                .mana
+                .cost
+                .as_deref()
+                .map(crate::util::parse_cost_microusd)
+                .transpose()
+                .map_err(RpcErr::invalid)?;
+            def.mana.cost = Some(crate::util::fmt_cost_microusd(
+                lower(existing, Some(incoming)).unwrap(),
+            ));
+        }
+        if let Some(t) = &spec.limits.time {
+            let incoming = crate::util::parse_duration(t).map_err(RpcErr::invalid)?;
+            let existing = def
+                .mana
+                .time
+                .as_deref()
+                .map(crate::util::parse_duration)
+                .transpose()
+                .map_err(RpcErr::invalid)?;
+            def.mana.time = Some(format!("{}ms", lower(existing, Some(incoming)).unwrap()));
+        }
+        let inputs = ritual::resolve_inputs(&def, &spec.args).map_err(RpcErr::invalid)?;
+        if signed::is_agent(&spec.caller) {
+            let changed = ritual::user_only_changes(&def, &spec.args);
+            if !changed.is_empty() {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!(
+                        "only the user can change {} on `{}`; a calling agent runs with the default. Leave it out, and tell the user if they want it changed.",
+                        changed.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", "),
+                        def.ritual
+                    ),
+                ));
+            }
+        }
+        if let Some(m) = &spec.model {
+            backend::split_model(m).map_err(RpcErr::invalid)?;
+        }
+        let model = spec.model.clone().or_else(|| def.model.clone());
+        let settings = spec
+            .settings
+            .iter()
+            .map(|(k, v)| (k.clone(), setting_value(v)))
+            .collect();
+        backend::validate_settings(&settings).map_err(RpcErr::invalid)?;
+        if !spec.scripted {
+            crate::plan::validate_model_settings(
+                &def,
+                &self.resolver(),
+                spec.model.as_deref(),
+                &settings,
+            )
+            .map_err(RpcErr::invalid)?;
+        }
+        let grants = if standing_grants {
+            self.grants_for(&def.ritual, &hash)?
+        } else {
+            Vec::new()
+        };
+        let rendered_requires = Self::render_requires(&def.requires, &inputs)?;
+        let missing: Vec<Grant> = rendered_requires
+            .iter()
+            .flat_map(Requirement::atoms)
+            .filter(|need| !grants.iter().any(|g| g.covers(need)))
+            .collect();
+
+        let mut warnings = ritual::lint(&def);
+        let mut refuse = None;
+        let replaying = spec.replay.is_some();
+        if replaying {
+            warnings.push("drift not checked during replay".to_string());
+        } else if spec.scripted {
+            // A drill's answers are scripted: no backend is consulted.
+        } else if let Some(base) = self.baseline(&def.ritual, version)? {
+            let sites = ritual::model_sites(&def, &self.resolver(), spec.model.as_deref());
+            let now = self.full_fingerprint(&sites);
+            if base["fingerprint"].get("sites").is_none() {
+                let msg = format!(
+                    "the baseline for `{}` version {version} predates fingerprints that cover every model site; re-record it with `summonr assay {} baseline`",
+                    def.ritual, def.ritual
+                );
+                match def.drift.on_mismatch.as_deref().unwrap_or("warn") {
+                    "refuse" => refuse = Some(msg),
+                    "note" => {}
+                    _ => warnings.push(msg),
+                }
+            } else if now != base["fingerprint"] {
+                let msg = format!(
+                    "the backend no longer matches the baseline recorded for `{}` version {version}; run `summonr assay {}` to check for drift",
+                    def.ritual, def.ritual
+                );
+                match def.drift.on_mismatch.as_deref().unwrap_or("warn") {
+                    "refuse" => refuse = Some(msg),
+                    "note" => {}
+                    _ => warnings.push(msg),
+                }
+            }
+        }
+        let grants = ritual::narrow_grants(&grants, &rendered_requires);
+        let paused_grants = if !missing.is_empty() && version > 0 {
+            let db = self.db.lock().unwrap();
+            Self::pending_bindings(&db, &def.ritual, &hash)?
+                .into_iter()
+                .map(|(g, _)| g)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Resolved {
+            caller: spec.caller.clone(),
+            def,
+            version,
+            hash,
+            inputs,
+            model,
+            settings,
+            grants,
+            missing,
+            paused_grants,
+            effects,
+            warnings,
+            refuse,
+        })
+    }
+
+    pub(super) fn check_path_target(target: &str, caller: &str) -> Result<(), RpcErr> {
+        if is_path(target) && (!caller.is_empty() || !audit::current_actor().starts_with("local:")) {
+            return Err(RpcErr::new(
+                "missing_permissions", 4,
+                "ritual file targets require the owner's local unsigned socket. Use a saved ritual name.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The backend fingerprint of every model site, keyed by model id.
+    pub(super) fn full_fingerprint(&self, sites: &BTreeSet<String>) -> Value {
+        json!({ "sites": backend::fingerprints_for_cfg(&self.cfg, sites) })
+    }
+
+    pub(crate) fn render_requires(
+        requires: &[Requirement],
+        inputs: &Value,
+    ) -> Result<Vec<Requirement>, RpcErr> {
+        let input_scope = crate::exec::Scope {
+            inputs: inputs.clone(),
+            frames: vec![],
+        };
+        let mut out = Vec::with_capacity(requires.len());
+        for req in requires {
+            let mut r = req.clone();
+            let mut on_out = BTreeMap::new();
+            for (k, v) in &req.on {
+                let rv = ritual::render_value(&Value::String(v.clone()), &input_scope)
+                    .map_err(RpcErr::invalid)?;
+                let s = match rv {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                on_out.insert(k.clone(), s);
+            }
+            r.on = on_out;
+            let mut into_out = BTreeMap::new();
+            for (k, v) in &req.into {
+                into_out.insert(
+                    k.clone(),
+                    ritual::render_value(v, &input_scope).map_err(RpcErr::invalid)?,
+                );
+            }
+            r.into = into_out;
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn check_authority(r: &Resolved) -> Result<(), RpcErr> {
+        if let Some(msg) = &r.refuse {
+            return Err(RpcErr::conflict(msg.clone()));
+        }
+        if r.missing.is_empty() {
+            return Ok(());
+        }
+        let lines: Vec<String> = r.missing.iter().map(Grant::describe).collect();
+        let any_paused = r
+            .missing
+            .iter()
+            .any(|need| r.paused_grants.iter().any(|g| g.covers(need)));
+        if any_paused {
+            let mut commands = vec![format!("summonr allow {} --confirm", r.def.ritual)];
+            for g in &r.missing {
+                if !r.paused_grants.iter().any(|p| p.covers(g)) {
+                    commands.push(allow_command(&r.def.ritual, g));
+                }
+            }
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!(
+                    "ritual `{}` was updated and its grants are paused until confirmed:\n  {}",
+                    r.def.ritual,
+                    lines.join("\n  ")
+                ),
+            )
+            .with(json!({"missing": r.missing, "paused": true, "grant_commands": commands})));
+        }
+        let commands: Vec<String> = r.missing.iter().map(|g| allow_command(&r.def.ritual, g)).collect();
+        Err(RpcErr::new(
+            "not_authorized",
+            4,
+            format!(
+                "ritual `{}` requires authority it has not been granted:\n  {}",
+                r.def.ritual,
+                lines.join("\n  ")
+            ),
+        )
+        .with(json!({"missing": r.missing, "grant_commands": commands})))
+    }
+
+    pub(super) fn make_run(
+        self: &Arc<Self>,
+        r: Resolved,
+        model_override: Option<String>,
+        series: Option<&str>,
+        io: Option<Arc<dyn crate::io::Io>>,
+    ) -> (String, Run, Arc<AtomicBool>) {
+        let id = new_id("s");
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.insert_summon(
+            &id,
+            None,
+            &r.def.ritual,
+            r.version,
+            &r.hash,
+            r.model.as_deref(),
+            &r.inputs,
+            &r.def.mana,
+            series,
+        );
+        if !r.caller.is_empty() {
+            // Children are found through their root, which records who asked.
+            self.persisted(self.db.lock().unwrap().execute(
+                "UPDATE summons SET familiar=?2 WHERE id=?1",
+                params![id, r.caller],
+            ));
+        }
+        self.active
+            .lock()
+            .unwrap()
+            .insert(id.clone(), cancel.clone());
+        self.emit(
+            &id,
+            "summon.start",
+            &format!("{} version {} invoked", r.def.ritual, r.version),
+            json!({
+                "hash": r.hash,
+                "inputs": r.inputs,
+                "model": r.model,
+                "model_override": model_override,
+                "settings_override": r.settings,
+                "warnings": r.warnings,
+            }),
+        );
+        for w in &r.warnings {
+            self.emit(&id, "drift", w, json!({}));
+        }
+        let root_ritual = r.def.ritual.clone();
+        let cur_actor = audit::current_actor();
+        let org_active = !matches!(
+            self.org_mode(),
+            Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+        );
+        let actor = if r.caller.starts_with("operator:") {
+            Some(self.actor_context_for(&Self::normalize_actor_id(&r.caller)))
+        } else if org_active && r.caller.starts_with("familiar:") {
+            Some(self.actor_context_for(&r.caller))
+        } else if cur_actor.starts_with("operator:") || self.cfg.rbac.enforce || org_active {
+            Some(self.actor_context_for(&Self::normalize_actor_id(&cur_actor)))
+        } else {
+            None
+        };
+        let run = Run {
+            pact_call: r.caller.starts_with("pact:"),
+            job_claim: None,
+            core: self.clone(),
+            id: id.clone(),
+            root_id: id.clone(),
+            fence_prefix: String::new(),
+            meters: vec![Arc::new(Meter::new(&r.def.mana))],
+            def: r.def,
+            inputs: r.inputs,
+            model_override,
+            settings_override: r.settings,
+            selected: Arc::new(Mutex::new(HashSet::new())),
+            cancel: cancel.clone(),
+            grants: Arc::new(r.grants),
+            depth: 0,
+            io: io.unwrap_or_else(|| Arc::new(crate::io::Live)),
+            models_used: Arc::new(Mutex::new(BTreeSet::new())),
+            root_ritual,
+            actor,
+            done: 0,
+            total: 0,
+            finally_report: None,
+        };
+        (id, run, cancel)
+    }
+
+    /// Clean up a run created by `make_run` if a setup step fails before its
+    /// thread starts, so neither the `running` row nor the `active` slot leaks.
+    pub(crate) fn fail_unstarted(&self, id: &str, err: &RpcErr) {
+        let fin = Finished {
+            outcome: Outcome::Failed,
+            result: Value::Null,
+            error: Some(err.message.clone()),
+        };
+        self.finish_summon(id, &fin, json!([]));
+        self.active.lock().unwrap().remove(id);
+    }
+
+    /// Recover the original `model_override` and `settings_override` from a
+    /// root summon's `summon.start` event so revive and recast do not clobber
+    /// child models or drop caller settings.
+    pub(super) fn load_start_overrides(&self, old_id: &str) -> (Option<String>, BTreeMap<String, String>) {
+        let raw: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT data FROM events WHERE summon=?1 AND kind='summon.start' ORDER BY seq ASC LIMIT 1",
+                params![old_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some(raw) = raw else {
+            return (None, BTreeMap::new());
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            return (None, BTreeMap::new());
+        };
+        let model_override = v
+            .get("model_override")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let settings_override = v
+            .get("settings_override")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, val)| {
+                        let s = match val {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        (k.clone(), s)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (model_override, settings_override)
+    }
+
+    /// Run to completion and record the end, releasing models unless another
+    /// summon still needs them.
+    pub(super) fn complete(self: &Arc<Self>, run: Run, hold_models: bool) -> Finished {
+        self.complete_with_replay(run, hold_models, None, false)
+    }
+
+    pub(super) fn complete_with_replay(
+        self: &Arc<Self>,
+        mut run: Run,
+        hold_models: bool,
+        replay: Option<Arc<crate::io::Replay>>,
+        replay_strict: bool,
+    ) -> Finished {
+        let mut fin = run.execute();
+        if let Some(replay) = &replay {
+            let unused = replay.unused_entries(Some(&self.cfg));
+            if !unused.is_empty() {
+                let msg = crate::io::format_unused_warning(&unused);
+                self.emit(&run.id, "replay.unused", &msg, json!({"unused": unused}));
+                if replay_strict && matches!(fin.outcome, Outcome::Returned | Outcome::Abstained) {
+                    fin.outcome = Outcome::Drifted;
+                    fin.error = Some(msg);
+                }
+            }
+        }
+        let others = {
+            let active = self.active.lock().unwrap();
+            active.keys().filter(|k| k.as_str() != run.id.as_str()).count()
+        };
+        let models: Vec<String> = run.models_used.lock().unwrap().iter().cloned().collect();
+        let mut cleanup: Vec<Value> = models
+            .iter()
+            .map(|m| {
+                let result = if run.io.offline() {
+                    "not applicable (replay)".to_string()
+                } else if run.io.scripted() {
+                    "not applicable (scripted)".to_string()
+                } else if hold_models {
+                    "held for the rest of the series".to_string()
+                } else if others > 0 {
+                    format!("left loaded: {others} other summon(s) active")
+                } else {
+                    backend::unload(&self.cfg.backend_url_for(m), m)
+                };
+                json!({"model": m, "result": result})
+            })
+            .collect();
+        for c in &cleanup {
+            self.emit(
+                &run.id,
+                "release",
+                &format!(
+                    "{}: {}",
+                    c["model"].as_str().unwrap_or(""),
+                    c["result"].as_str().unwrap_or("")
+                ),
+                c.clone(),
+            );
+        }
+        if let Some(report) = run.finally_report.take() {
+            cleanup.push(json!({"finally": report}));
+        }
+        self.finish_summon_with_tools(
+            &run.id,
+            &fin,
+            Value::Array(cleanup),
+            Some(run.meters[0].tool_calls.load(Ordering::SeqCst)),
+        );
+        if run.depth == 0 {
+            self.on_run_end(&run.id);
+        }
+        // Leave `active` only after the terminal record is durable so a clean
+        // shutdown cannot exit mid-finalization and seal this run interrupted.
+        self.active.lock().unwrap().remove(&run.id);
+        fin
+    }
+
+}

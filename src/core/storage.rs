@@ -1,0 +1,674 @@
+//! Core SQLite persistence: events, summons, checkpoints, and effect fences.
+
+use super::*;
+
+impl Core {
+    // ------------------------------------------------------------- storage
+
+    pub fn emit(&self, summon: &str, kind: &str, text: &str, data: Value) {
+        self.emit_with(summon, kind, text, data, true);
+    }
+
+    /// `durable: false` is for records of recomputable work (pure steps):
+    /// the commit skips its fsync. Under WAL the next durable commit syncs
+    /// it along with everything before it, in order, so a power loss can
+    /// drop only a tail of such records, never reorder or tear them.
+    pub fn emit_with(&self, summon: &str, kind: &str, text: &str, data: Value, durable: bool) {
+        let position = {
+            let db = self.db.lock().unwrap();
+            self.record_event(&db, summon, kind, text, &data, durable)
+        };
+        if let Some(position) = position {
+            self.publish_event(summon, kind, text, &data, position);
+        }
+    }
+
+    /// Call with the database lock held. Events are stored before publication.
+    pub(super) fn record_event(
+        &self,
+        db: &Connection,
+        summon: &str,
+        kind: &str,
+        text: &str,
+        data: &Value,
+        durable: bool,
+    ) -> Option<(i64, i64)> {
+        let ts = now_ms();
+        let result = relaxed(db, durable, |db| {
+            db.execute(
+                "INSERT INTO events (summon, seq, ts, kind, text, data)
+                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE summon = ?1), ?2, ?3, ?4, ?5)",
+                params![summon, ts, kind, text, data.to_string()],
+            )?;
+            db.query_row(
+                "SELECT seq FROM events WHERE rowid = last_insert_rowid()",
+                [],
+                |row| row.get(0),
+            )
+        });
+        match result {
+            Ok(seq) => Some((seq, ts)),
+            Err(error) if epitaphs::is_ended_event_refusal(&error) => {
+                #[cfg(debug_assertions)]
+                eprintln!("summonr core [debug]: dropped {kind} event for ended summon {summon}");
+                None
+            }
+            Err(error) => {
+                self.persisted(Err(error));
+                None
+            }
+        }
+    }
+
+    pub(super) fn publish_event(&self, summon: &str, kind: &str, text: &str, data: &Value, (seq, ts): (i64, i64)) {
+        let mut subs = self.event_subs.lock().unwrap();
+        subs.retain(|sub| {
+            if sub.summon.as_deref().is_some_and(|s| s != summon) {
+                return true;
+            }
+            let mut ev = json!({"summon": summon, "seq": seq, "ts": ts, "kind": kind, "text": text});
+            if !sub.slim {
+                ev["data"] = data.clone();
+            }
+            sub.tx.send(ev).is_ok()
+        });
+    }
+
+    pub fn progress(&self, id: &str, done: u64, total: u64) {
+        self.progress_with(id, done, total, true);
+    }
+
+    pub fn progress_with(&self, id: &str, done: u64, total: u64, durable: bool) {
+        let db = self.db.lock().unwrap();
+        self.persisted(relaxed(&db, durable, |db| {
+            db.execute(
+                "UPDATE summons SET done=?2, total=?3 WHERE id=?1",
+                params![id, done as i64, total as i64],
+            )
+        }));
+    }
+
+    pub fn usage(&self, id: &str, requests: u64, tokens: u64, cost_microusd: Option<u64>) {
+        self.usage_with(id, requests, tokens, cost_microusd, true);
+    }
+
+    pub fn usage_with(&self, id: &str, requests: u64, tokens: u64, cost_microusd: Option<u64>, durable: bool) {
+        let db = self.db.lock().unwrap();
+        self.persisted(relaxed(&db, durable, |db| {
+            db.execute(
+                "UPDATE summons SET requests=?2, tokens=?3, cost_microusd=?4 WHERE id=?1",
+                params![id, requests as i64, tokens as i64, cost_microusd.map(|c| c as i64)],
+            )
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_summon(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        ritual: &str,
+        version: u32,
+        hash: &str,
+        model: Option<&str>,
+        inputs: &Value,
+        mana: &Mana,
+        series: Option<&str>,
+    ) {
+        self.insert_summon_with(id, parent, ritual, version, hash, model, inputs, mana, series, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_summon_with(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        ritual: &str,
+        version: u32,
+        hash: &str,
+        model: Option<&str>,
+        inputs: &Value,
+        mana: &Mana,
+        series: Option<&str>,
+        durable: bool,
+    ) {
+        let db = self.db.lock().unwrap();
+        self.persisted(relaxed(&db, durable, |db| {
+            db.execute(
+                "INSERT INTO summons (id, parent, series, ritual, version, hash, model, status, started, inputs, essence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?10)",
+                params![id, parent, series, ritual, version, hash, model, now_ms(), inputs.to_string(), serde_json::to_string(mana).unwrap_or_default()],
+            )
+        }));
+    }
+
+    pub fn finish_summon(&self, id: &str, fin: &Finished, cleanup: Value) {
+        self.finish_summon_with_tools(id, fin, cleanup, None);
+    }
+
+    pub(super) fn finish_summon_with_tools(&self, id: &str, fin: &Finished, cleanup: Value, tool_calls: Option<u64>) {
+        let text = match &fin.error {
+            Some(e) => format!("{}: {e}", fin.outcome),
+            None => fin.outcome.to_string(),
+        };
+        let result = (|| -> rusqlite::Result<usize> {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE summon=?1), ?2, 'summon.end', ?3, ?4)",
+                params![id, now_ms(), text, json!({"outcome":fin.outcome,"cleanup":cleanup}).to_string()])?;
+            let n = tx.execute("UPDATE summons SET status='ended', outcome=?2, ended=?3, result=?4, error=?5, cleanup=?6, tool_calls=?7 WHERE id=?1",
+                params![id, fin.outcome.as_str(), now_ms(), fin.result.to_string(), fin.error, cleanup.to_string(), tool_calls])?;
+            // No run ends without its epitaph: both commit together or not at all.
+            epitaphs::write_epitaph(&tx, &self.key, id)?;
+            // Cross-anchor every completed execution record into the hash-chained audit_log.
+            let (ritual_name, familiar): (String, Option<String>) = tx
+                .query_row(
+                    "SELECT ritual, familiar FROM summons WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (String::new(), None));
+            let (ep_seq, ep_hash): (i64, String) = tx
+                .query_row(
+                    "SELECT seq, hash FROM epitaphs WHERE run=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (0, String::new()));
+            let actor = familiar.unwrap_or_else(audit::current_actor);
+            audit::append_audit_tx(
+                &tx,
+                &self.key,
+                &actor,
+                "summon.finished",
+                id,
+                fin.outcome.as_str(),
+                &json!({
+                    "ritual": ritual_name,
+                    "epitaph_seq": ep_seq,
+                    "epitaph_hash": ep_hash,
+                    "error": fin.error,
+                }),
+            )?;
+            tx.commit()?;
+            Ok(n)
+        })();
+        self.persisted(result);
+    }
+
+    pub fn load_ritual(
+        &self,
+        name: &str,
+        version: Option<u32>,
+    ) -> Result<Option<ritual::Resolved>, RpcErr> {
+        self.db.ritual(name, version)
+    }
+    pub(super) fn grants_for(&self, name: &str, hash: &str) -> Result<Vec<Grant>, RpcErr> {
+        self.db.grants(name, hash)
+    }
+
+    pub(super) fn latest_pinned_work(&self, name: &str, version: u32) -> Result<Value, RpcErr> {
+        let db = self.db.lock().unwrap();
+        let latest: Option<u32> = db.query_row(
+            "SELECT MAX(version) FROM rituals WHERE name=?1", [name], |row| row.get(0),
+        ).map_err(storage_error)?;
+        if latest == Some(version) {
+            Store::older_pinned_work(&db, name, version)
+        } else {
+            Ok(json!({"jobs": [], "rite_steps": []}))
+        }
+    }
+    pub(super) fn baseline(&self, name: &str, version: u32) -> Result<Option<Value>, RpcErr> {
+        let mut baseline = self.db.baseline(name, version)?;
+        let sites = baseline.as_mut()
+            .and_then(|baseline| baseline.get_mut("fingerprint"))
+            .and_then(|fingerprint| fingerprint.get_mut("sites"))
+            .and_then(Value::as_object_mut);
+        if let Some(sites) = sites {
+            // Earlier baselines predate declarations. Treat their absent field
+            // as undeclared so enabling attunement can still register as drift.
+            for site in sites.values_mut().filter_map(Value::as_object_mut) {
+                site.entry("attunement").or_insert_with(|| json!("undeclared"));
+            }
+        }
+        Ok(baseline)
+    }
+    pub(super) fn summons(
+        &self,
+        filter: &str,
+        arg: &str,
+        limit: i64,
+        full: bool,
+    ) -> Result<Vec<Value>, RpcErr> {
+        self.db.summons(filter, arg, limit, full)
+    }
+
+    pub(super) fn summon(&self, id: &str) -> Result<Value, RpcErr> {
+        let mut value = self
+            .summons("id = ?1", id, 1, true)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                RpcErr::not_found(format!(
+                    "no summon `{id}`; `summonr graveyard` lists ended summons"
+                ))
+            })?;
+        let root = self.root_of(id)?;
+        value["cancellation_requested"] = json!(
+            value["status"] != "ended"
+                && self
+                    .active
+                    .lock()
+                    .unwrap()
+                    .get(&root)
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        );
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare(TREE_EFFECTS_SQL)
+            .map_err(|e| RpcErr::new("storage_failed",11,e.to_string()))?;
+        let rows = query
+            .query_map(params![id], |r| {
+                let kind: String = r.get(0)?;
+                let raw: String = r.get(1)?;
+                Ok(json!({"kind":kind,"data":parse_json(Some(raw))?}))
+            })
+            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        // Pure steps change nothing outside the run; their records stay in
+        // the event log (`logs`) but would swamp a big run's record.
+        value["effects"] = Value::Array(
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
+        );
+        let mut query = db.prepare(TREE_PETITIONS_SQL)
+            .map_err(|e|RpcErr::new("storage_failed",11,e.to_string()))?;
+        let rows=query.query_map(params![id],|r| Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"operation":r.get::<_,String>(2)?})))
+            .map_err(|e|RpcErr::new("storage_failed",11,e.to_string()))?;
+        value["petitions"] = Value::Array(
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
+        );
+        let mut warnings = Self::admission_warnings_from(&db, id);
+        if let Some(list) = warnings.as_array_mut() {
+            list.extend(Self::failed_item_warnings(&db, id)?);
+            list.extend(Self::replay_unused_warnings(&db, id)?);
+        }
+        if warnings.as_array().is_some_and(|a| !a.is_empty()) {
+            value["warnings"] = warnings;
+        }
+        let fences = Self::fences_for_conn(&db, id)?;
+        if !fences.is_empty() {
+            value["fences"] = Value::Array(fences);
+        }
+        Ok(value)
+    }
+
+    /// One warning per `each` in the run (children included) that kept
+    /// going past failed items, with the first failure. Without it, a loop
+    /// with `on_failure: continue` can fail most of its items unseen.
+    pub(super) fn failed_item_warnings(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>, RpcErr> {
+        let err = |e: rusqlite::Error| RpcErr::new("storage_failed", 11, e.to_string());
+        let mut q = db
+            .prepare(TREE_EACH_FAILED_SQL)
+            .map_err(err)?;
+        let rows = q
+            .query_map(params![id], |r| {
+                let (summon, ritual, text): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                Ok(if summon == id {
+                    json!(format!("each {text}"))
+                } else {
+                    json!(format!("each {text} (in {ritual} {summon})"))
+                })
+            })
+            .map_err(err)?;
+        let mut all = rows.collect::<Result<Vec<_>, _>>().map_err(err)?;
+        // A lenient loop nested in another can fail once per outer item.
+        const SHOWN: usize = 10;
+        if all.len() > SHOWN {
+            let more = all.len() - SHOWN;
+            all.truncate(SHOWN);
+            all.push(json!(format!("and {more} more loops with failed items (events of kind each.failed)")));
+        }
+        Ok(all)
+    }
+
+    pub(super) fn replay_unused_warnings(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>, RpcErr> {
+        let err = |e: rusqlite::Error| RpcErr::new("storage_failed", 11, e.to_string());
+        let mut q = db
+            .prepare("SELECT text FROM events WHERE summon=?1 AND kind='replay.unused' ORDER BY seq")
+            .map_err(err)?;
+        let rows = q
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(err)?;
+        rows.map(|r| r.map(|t| json!(t)).map_err(err)).collect()
+    }
+
+    pub(super) fn admission_warnings(&self, id: &str) -> Value {
+        let db = self.db.lock().unwrap();
+        Self::admission_warnings_from(&db, id)
+    }
+
+    pub(super) fn admission_warnings_from(db: &rusqlite::Connection, id: &str) -> Value {
+        db.query_row(
+            "SELECT data FROM events WHERE summon=?1 AND kind='summon.start' LIMIT 1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|d| d.get("warnings").cloned())
+        .filter(serde_json::Value::is_array)
+        .unwrap_or_else(|| json!([]))
+    }
+
+
+    pub(crate) fn save_checkpoint(&self, summon: &str, path: &str, data: &Value) {
+        self.save_checkpoint_with(summon, path, data, true);
+    }
+
+    /// A non-durable checkpoint covers only recomputable work; losing it
+    /// means that work is redone on revive.
+    pub(crate) fn save_checkpoint_with(&self, summon: &str, path: &str, data: &Value, durable: bool) {
+        let db = self.db.lock().unwrap();
+        self.persisted(relaxed(&db, durable, |db| {
+            db.execute(
+                "INSERT OR REPLACE INTO checkpoints (summon, path, data) VALUES (?1, ?2, ?3)",
+                params![summon, path, data.to_string()],
+            )
+        }));
+    }
+
+    pub(crate) fn load_checkpoints(&self, summon: &str) -> Result<BTreeMap<String, Value>, RpcErr> {
+        let db = self.db.lock().unwrap();
+        let mut q = db
+            .prepare("SELECT path, data FROM checkpoints WHERE summon=?1")
+            .map_err(storage_error)?;
+        let rows = q
+            .query_map(params![summon], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(storage_error)?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (path, raw) = row.map_err(storage_error)?;
+            let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                RpcErr::new("storage_failed", 11, format!("corrupt checkpoint `{path}`: {e}"))
+            })?;
+            out.insert(path, val);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn copy_checkpoints(&self, from: &str, to: &str) -> Result<(), RpcErr> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO checkpoints (summon, path, data) SELECT ?2, path, data FROM checkpoints WHERE summon=?1",
+                params![from, to],
+            )
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn compute_fence_key(summon: &str, step: &str, op: &str, args_hash: &str) -> String {
+        sha256_hex(format!("{summon}:{step}:{op}:{args_hash}").as_bytes())
+    }
+
+    pub(crate) fn fence_acquire(
+        &self,
+        summon: &str,
+        step: &str,
+        op: &str,
+        effect: &str,
+        args: &Value,
+    ) -> Result<FenceAcquire, RpcErr> {
+        let args_hash = crate::util::canonical_sha256(args);
+        let fence_key = Self::compute_fence_key(summon, step, op, &args_hash);
+        let db = self.db.lock().unwrap();
+        struct FenceStateRow {
+            state: String,
+            output: Option<String>,
+            evidence: Option<String>,
+            error: Option<String>,
+        }
+        let existing: Option<FenceStateRow> = db
+            .query_row(
+                "SELECT state, output, evidence, error FROM effect_fence WHERE fence_key=?1",
+                params![fence_key],
+                |r| {
+                    Ok(FenceStateRow {
+                        state: r.get(0)?,
+                        output: r.get(1)?,
+                        evidence: r.get(2)?,
+                        error: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage_error)?;
+        match existing {
+            None => {
+                db.execute(
+                    "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, updated) VALUES (?1,?2,?3,?4,?5,?6,'dispatched',?7)",
+                    params![fence_key, summon, step, op, effect, args_hash, now_ms()],
+                )
+                .map_err(storage_error)?;
+                Ok(FenceAcquire::Proceed { fence_key })
+            }
+            Some(FenceStateRow { state, output: out_s, evidence: ev_s, error: err }) => match state.as_str() {
+                "applied" => {
+                    let output: Value = out_s
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|e| RpcErr::new("storage_failed", 11, format!("corrupt fenced output: {e}")))?
+                        .unwrap_or(Value::Null);
+                    let evidence: crate::records::Evidence = ev_s
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|e| RpcErr::new("storage_failed", 11, format!("corrupt fenced evidence: {e}")))?
+                        .ok_or_else(|| RpcErr::new("storage_failed", 11, "missing fenced evidence"))?;
+                    Ok(FenceAcquire::Cached { output, evidence })
+                }
+                "dispatched" | "failed" if effect == "idempotent write" => {
+                    db.execute(
+                        "UPDATE effect_fence SET state='dispatched', error=NULL, updated=?2 WHERE fence_key=?1",
+                        params![fence_key, now_ms()],
+                    )
+                    .map_err(storage_error)?;
+                    Ok(FenceAcquire::Proceed { fence_key })
+                }
+                "dispatched" => Ok(FenceAcquire::Blocked {
+                    reason: format!(
+                        "step `{step}` ({op}) is fenced: a previous non-idempotent write was dispatched and its outcome is unknown; reconcile externally or recast"
+                    ),
+                }),
+                "failed" => Ok(FenceAcquire::Blocked {
+                    reason: format!(
+                        "step `{step}` ({op}) is fenced after a failed non-idempotent write ({}); reconcile externally or recast",
+                        err.unwrap_or_else(|| "unknown error".into())
+                    ),
+                }),
+                other => Err(RpcErr::new(
+                    "storage_failed",
+                    11,
+                    format!("unknown effect_fence state `{other}`"),
+                )),
+            },
+        }
+    }
+
+    pub(crate) fn fence_complete(
+        &self,
+        fence_key: &str,
+        output: &Value,
+        evidence: &crate::records::Evidence,
+    ) {
+        let out_s = serde_json::to_string(output).unwrap_or_else(|_| "null".into());
+        let ev_s = serde_json::to_string(evidence).unwrap_or_else(|_| "null".into());
+        let saved = self.db.lock().unwrap().execute(
+            "UPDATE effect_fence SET state='applied', output=?2, evidence=?3, error=NULL, updated=?4 WHERE fence_key=?1",
+            params![fence_key, out_s, ev_s, now_ms()],
+        );
+        self.persisted(saved);
+    }
+
+    pub(crate) fn fence_fail(&self, fence_key: &str, err: &str) {
+        let saved = self.db.lock().unwrap().execute(
+            "UPDATE effect_fence SET state='failed', error=?2, updated=?3 WHERE fence_key=?1",
+            params![fence_key, err, now_ms()],
+        );
+        self.persisted(saved);
+    }
+
+    pub(crate) fn fence_clear(&self, fence_key: &str) {
+        let saved = self.db.lock().unwrap().execute(
+            "DELETE FROM effect_fence WHERE fence_key=?1 AND state='dispatched'",
+            params![fence_key],
+        );
+        self.persisted(saved);
+    }
+
+    pub(super) fn copy_fences(
+        &self,
+        from: &str,
+        to: &str,
+        keep_steps: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(), RpcErr> {
+        let db = self.db.lock().unwrap();
+        let mut q = db
+            .prepare("SELECT step, operation, effect, args_hash, state, output, evidence, error, updated FROM effect_fence WHERE summon=?1")
+            .map_err(storage_error)?;
+        let rows = q
+            .query_map(params![from], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(storage_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_error)?;
+        drop(q);
+        for (step, op, effect, args_hash, state, output, evidence, error, updated) in rows {
+            if let Some(keep) = keep_steps {
+                let top = step.split(['>', '[', '/']).next().unwrap_or(&step);
+                if !keep.contains(top) {
+                    continue;
+                }
+            }
+            let new_key = Self::compute_fence_key(to, &step, &op, &args_hash);
+            db.execute(
+                "INSERT OR REPLACE INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, output, evidence, error, updated) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![new_key, to, step, op, effect, args_hash, state, output, evidence, error, updated],
+            )
+            .map_err(storage_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn fence_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+        Ok(json!({
+            "fence_key": r.get::<_, String>(0)?,
+            "summon": r.get::<_, String>(1)?,
+            "step": r.get::<_, String>(2)?,
+            "operation": r.get::<_, String>(3)?,
+            "effect": r.get::<_, String>(4)?,
+            "state": r.get::<_, String>(5)?,
+            "error": r.get::<_, Option<String>>(6)?,
+            "updated": r.get::<_, i64>(7)?,
+        }))
+    }
+
+    pub(super) fn fences_for_conn(db: &rusqlite::Connection, summon: &str) -> Result<Vec<Value>, RpcErr> {
+        let mut q = db
+            .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence WHERE summon=?1 ORDER BY updated, fence_key")
+            .map_err(storage_error)?;
+        let rows = q
+            .query_map(params![summon], Self::fence_row)
+            .map_err(storage_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_error)?;
+        Ok(rows)
+    }
+
+    pub(super) fn fence_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let req: requests::FenceList = decode(p)?;
+        let db = self.db.lock().unwrap();
+        let rows = if req.pending {
+            let mut query = db.prepare(
+                "SELECT fence_key, summon, step, operation, effect, state, error, updated
+                 FROM effect_fence f WHERE (?1 IS NULL OR f.summon=?1)
+                 AND f.state IN ('failed', 'dispatched')
+                 AND NOT EXISTS (SELECT 1 FROM summons s WHERE s.id=f.summon AND s.status!='ended')
+                 ORDER BY updated DESC, fence_key",
+            ).map_err(storage_error)?;
+            let mapped = query.query_map([req.summon], Self::fence_row).map_err(storage_error)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        } else if let Some(summon) = req.summon {
+            Self::fences_for_conn(&db, &summon)?
+        } else {
+            let mut q = db
+                .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence ORDER BY updated DESC LIMIT 200")
+                .map_err(storage_error)?;
+            let mapped = q.query_map([], Self::fence_row).map_err(storage_error)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        };
+        Ok(Value::Array(rows))
+    }
+
+    pub(super) fn fence_resolve(&self, p: Value) -> Result<Value, RpcErr> {
+        let req: requests::FenceResolve = decode(p)?;
+        let db = self.db.lock().unwrap();
+        let existing: Option<(String, String, String)> = db
+            .query_row(
+                "SELECT summon, operation, state FROM effect_fence WHERE fence_key=?1",
+                params![req.fence_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let (summon, operation, prev_state) = existing
+            .ok_or_else(|| RpcErr::not_found(format!("no effect fence `{}`", req.fence_key)))?;
+        if req.action == "clear" {
+            db.execute(
+                "DELETE FROM effect_fence WHERE fence_key=?1",
+                params![req.fence_key],
+            )
+            .map_err(storage_error)?;
+            return Ok(json!({
+                "fence_key": req.fence_key,
+                "summon": summon,
+                "operation": operation,
+                "previous_state": prev_state,
+                "state": "cleared",
+            }));
+        }
+        let ev = crate::records::Evidence::Reported {
+            observed: json!({"reconciled_by": "operator"}),
+        };
+        let ev_s = serde_json::to_string(&ev).unwrap();
+        let out_s = json!({"reconciled": true}).to_string();
+        db.execute(
+            "UPDATE effect_fence SET state='applied', output=COALESCE(output, ?2), evidence=COALESCE(evidence, ?3), error=NULL, updated=?4 WHERE fence_key=?1",
+            params![req.fence_key, out_s, ev_s, now_ms()],
+        )
+        .map_err(storage_error)?;
+        Ok(json!({
+            "fence_key": req.fence_key,
+            "summon": summon,
+            "operation": operation,
+            "previous_state": prev_state,
+            "state": "applied",
+        }))
+    }
+
+}
