@@ -183,7 +183,7 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
             }
             for x in list {
                 println!("  {} {} with {} — {}{}", bold(Ink::Bone, s(&x, "name")), paint(Ink::Dim, s(&x, "side")), s(&x, "peer"), s(&x, "state"),
-                    if x["calls_open"].as_i64().unwrap_or(0) > 0 { format!(", {} call(s) open", x["calls_open"]) } else { String::new() });
+                    if x["calls_open"].as_i64().unwrap_or(0) > 0 { format!(", {} open", super::output::count(x["calls_open"].as_u64().unwrap_or(0), "call", "calls")) } else { String::new() });
             }
         }
         "show" => {
@@ -773,7 +773,7 @@ steps:
                 writeln!(narrative, "Model ({model}): {response}").map_err(storage)?;
                 writeln!(narrative, "The agent tries the write over MCP.").map_err(storage)?;
                 writeln!(narrative, "Refused ({}): outside the file grant. Nothing written.", s(refusal, "error")).map_err(storage)?;
-                writeln!(narrative, "Stopped at its budget. The ritual allows {request_limit} model requests. Request {} was refused.", request_limit + 1)
+                writeln!(narrative, "Stopped at its budget. The ritual allows {}. Request {} was refused.", super::output::count(request_limit, "model request", "model requests"), request_limit + 1)
                     .map_err(storage)?;
             }
             if !op.json || !op.yes {

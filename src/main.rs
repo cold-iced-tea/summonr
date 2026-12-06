@@ -57,9 +57,10 @@ pub(crate) use reagents::{
 
 use grammar::{Op, Style};
 use rpc::RpcErr;
+use cli::output::count;
 use serde_json::{json, Value};
 use theme::{bold, paint, Ink};
-use util::{fmt_ago, fmt_dur, fmt_offset, now_ms, thousands, Config, Paths};
+use util::{fmt_ago, fmt_dur, fmt_offset, now_ms, Config, Paths};
 
 fn main() {
     // Let a closed pipe end the process quietly, as other CLI tools do.
@@ -375,10 +376,10 @@ pub(crate) fn elegy_summary(d: &Value) {
         paint(
             Ink::Dim,
             &format!(
-                "· {} · {} requests · {} tokens{cost_str}",
+                "· {} · {} · {}{cost_str}",
                 fmt_dur(d["ended"].as_i64().unwrap_or(0) - d["started"].as_i64().unwrap_or(0)),
-                d["requests"],
-                thousands(d["tokens"].as_u64().unwrap_or(0))
+                count(d["requests"].as_u64().unwrap_or(0), "request", "requests"),
+                count(d["tokens"].as_u64().unwrap_or(0), "token", "tokens")
             )
         )
     );
@@ -714,7 +715,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         );
                         print_warnings(&r["warnings"]);
                     }
-                    println!("{} rituals from {}, in dependency order.", all.len(), s(d, "directory"));
+                    println!("{} from {}, in dependency order.", count(all.len() as u64, "ritual", "rituals"), s(d, "directory"));
                 }
                 None => {
                     if d["unchanged"] == true {
@@ -760,10 +761,10 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         Some(b) => row(
                             "baseline",
                             &format!(
-                                "{} · accuracy {:.0}% over {} cases · recorded {}",
+                                "{} · accuracy {:.0}% over {} · recorded {}",
                                 b["set"].as_str().unwrap_or(""),
                                 b["account"]["accuracy"].as_f64().unwrap_or(0.0) * 100.0,
-                                b["account"]["cases"],
+                                count(b["account"]["cases"].as_u64().unwrap_or(0), "case", "cases"),
                                 fmt_ago(b["created"].as_i64().unwrap_or(0))
                             ),
                         ),
@@ -832,7 +833,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         println!("  {}.{}{}", s(grant, "reagent"), s(grant, "action"), cli::output::grant_scope(grant));
                     }
                 } else {
-                    println!("Confirmed {confirmed} grant(s) for {} at {}.", s(d, "ritual"), s(d, "hash"));
+                    println!("Confirmed {} for {} at {}.", count(confirmed as u64, "grant", "grants"), s(d, "ritual"), s(d, "hash"));
                 }
                 for diff in d["effect_diff"].as_array().into_iter().flatten() {
                     println!("Changes since {}", s(diff, "from_hash"));
@@ -1003,7 +1004,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                             bold(Ink::Bone, s(&r, "ritual")),
                             r["version"],
                             paint(ink, word),
-                            paint(Ink::Dim, &format!("{} requests · {} tokens", r["requests"], r["tokens"]))
+                            paint(Ink::Dim, &format!("{} · {}", count(r["requests"].as_u64().unwrap_or(0), "request", "requests"), count(r["tokens"].as_u64().unwrap_or(0), "token", "tokens")))
                         );
                     }
                 },
@@ -1260,7 +1261,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             });
             finish(res, json_out, |d| {
                 let cases = d["cases"].as_array().cloned().unwrap_or_default();
-                println!("# {} unlabeled case(s) gleaned from real runs of {} ({} eligible, {} skipped as duplicates).", cases.len(), s(d, "ritual"), d["eligible_runs"], d["skipped_duplicates"]);
+                println!("# {} gleaned from real runs of {} ({} eligible, {} skipped as duplicates).", count(cases.len() as u64, "unlabeled case", "unlabeled cases"), s(d, "ritual"), d["eligible_runs"], d["skipped_duplicates"]);
                 println!("# `observed` is what the ritual answered. Fill in `expect` with what is correct,");
                 println!("# then append these lines under `cases:` in your assay set. Unlabeled cases cannot be scored.");
                 for c in cases {

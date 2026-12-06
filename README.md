@@ -47,7 +47,7 @@ $ summonr run on-call --model gemma/local-worker --wait
 { "service": "payments-api", "image": "localhost/payments-api:v2", "status": "exited",
   "restarts": 2, "error_count": 12, "action": "rollback",
   "reason": "The service is crashing (exit_code 1) and returning 500 errors immediately following the v2 deployment, indicating a bad deploy." }
-* ELEGY AT REST (returned) · 00:01 · 1 requests · 1,037 tokens
+* ELEGY AT REST (returned) · 00:01 · 1 request · 1,037 tokens
 $ summonr petition
   p-cde93dfb0347902d3da9d9b31231d3d3 · cmd.write {"command":"svc-rollback","params":{"service":"payments-api","target_tag":"v1"}}
   bound to 17439d71cdd573362c4c9e76f7b98d3c68963cd028bf8bfad268a0524313a383
@@ -56,7 +56,7 @@ $ summonr petition permit p-cde93dfb0347902d3da9d9b31231d3d3
 $ podman inspect --format '{"image":"{{.ImageName}}","status":"{{.State.Status}}","restarts":{{.RestartCount}}}' payments-api
 {"image":"localhost/payments-api:v1","status":"running","restarts":0}
 $ summonr verify
-✓ 2 epitaph(s) verify
+✓ Verified 2 epitaphs.
 ```
 
 Read the full worked example—including `summonr rehearse`, the stale-rollback check (exit `5`), and the Kubernetes `commands:` equivalent—in **[An AI on-call engineer](book/src/examples/on-call.md)**.

@@ -148,8 +148,10 @@ pub(super) fn command(op: &Op, configured_paths: &Paths) -> i32 {
         };
         println!("{status}\n{ALLOWED}");
         println!(
-            "Spent: {} of {} model requests, {} tokens.",
-            data["usage"]["requests"], data["usage"]["request_limit"], data["usage"]["tokens"]
+            "Spent: {} of {}, {}.",
+            data["usage"]["requests"],
+            super::output::count(data["usage"]["request_limit"].as_u64().unwrap_or(0), "model request", "model requests"),
+            super::output::count(data["usage"]["tokens"].as_u64().unwrap_or(0), "token", "tokens")
         );
         println!("Receipt: verified.\n{NEXT}");
     })

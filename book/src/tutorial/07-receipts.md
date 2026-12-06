@@ -45,7 +45,7 @@ $ summonr record s-392740916bff382236af4dec8af3899f
   "petition": "p-91a1c279891ee9881eca07be2aa51c11",
   "priority": "urgent"
 }
-* ELEGY AT REST (returned) · 00:00 · 1 requests · 114 tokens
+* ELEGY AT REST (returned) · 00:00 · 1 request · 114 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
   Exact outgoing payloads: add `returning json` (`--json`).
 
@@ -57,7 +57,7 @@ $ summonr receipt s-392740916bff382236af4dec8af3899f
   signed by  11cd e453 4ac8 9870   ✓ verifies
 
 $ summonr verify
-✓ 6 epitaph(s) verify
+✓ Verified 6 epitaphs.
 
 $ summonr chain mark
 summonr-mark:v1:6:122a658cee1a4f591b50b541fa33d73c929e4994314a7b0a1da524ec85a7c08b  2026-12-05T21:24Z
@@ -69,7 +69,7 @@ $ summonr identity
   fingerprint 0914 6a8f bed3 8ab3 38e3 32b3 4e32 6a22 e22f a215 1f77 751b b37f 7c6b 0b9b 2b09
 
 $ summonr receipt export 1 2 chain-export.json
-wrote 2 epitaph(s) to chain-export.json
+Wrote 2 epitaphs to chain-export.json.
 
 # Verify on another machine using this core's public key:
 $ summonr verify chain-export.json --key ed25519:KgGhKyvnsb2Qwj700DUVAjLRMJZKeBDkKf--917Rwi4

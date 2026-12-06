@@ -1,3 +1,4 @@
+use super::output::count;
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{self, bold, paint, Ink};
@@ -120,15 +121,12 @@ pub(crate) fn progress_line(root: &Value, tree: Option<&[Value]>, elapsed_ms: i6
                 .iter()
                 .filter(|r| r["status"] == "ended" && !matches!(r["outcome"].as_str(), Some("returned" | "abstained")))
                 .count();
-            let noun = if tree.len() == 1 { "child" } else { "children" };
-            parts.push(match failed {
-                0 => format!("{} {noun}", tree.len()),
-                f => format!("{} {noun}, {f} failed", tree.len()),
-            });
+            let children = count(tree.len() as u64, "child", "children");
+            parts.push(if failed == 0 { children } else { format!("{children}, {failed} failed") });
         }
     }
-    parts.push(format!("{} requests", util::thousands(root["requests"].as_u64().unwrap_or(0))));
-    parts.push(format!("{} tokens", util::thousands(root["tokens"].as_u64().unwrap_or(0))));
+    parts.push(count(root["requests"].as_u64().unwrap_or(0), "request", "requests"));
+    parts.push(count(root["tokens"].as_u64().unwrap_or(0), "token", "tokens"));
     parts.push(fmt_dur(elapsed_ms));
     parts.join(" · ")
 }
@@ -174,8 +172,8 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             for site in d["generation_caps"].as_array().into_iter().flatten() {
                 if let Some(cap) = site["generation_cap"].as_u64() {
                     row("generation cap", &format!(
-                        "{} through {} · {} tokens ({})",
-                        s(site, "step"), s(site, "model"), cap, s(site, "generation_cap_source"),
+                        "{} through {} · {} ({})",
+                        s(site, "step"), s(site, "model"), count(cap, "token", "tokens"), s(site, "generation_cap_source"),
                     ));
                 }
             }
@@ -380,8 +378,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                     println!("{} already has all required authority.", s(d, "ritual"));
                 } else {
                     println!(
-                        "requested {} standing permission(s) for {}: {}",
-                        pids.len(),
+                        "requested {} for {}: {}",
+                        count(pids.len() as u64, "standing permission", "standing permissions"),
                         s(d, "ritual"),
                         pids.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
                     );

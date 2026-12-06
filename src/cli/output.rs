@@ -36,10 +36,21 @@ pub(crate) fn fit_column(value: &str, width: usize) -> String {
     format!("{}…{}", &value[..end], " ".repeat(width - used - 1))
 }
 
+pub(crate) fn count(n: u64, singular: &str, plural: &str) -> String {
+    format!("{} {}", crate::util::thousands(n), if n == 1 { singular } else { plural })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn counts_use_singular_only_for_one() {
+        assert_eq!(count(0, "request", "requests"), "0 requests");
+        assert_eq!(count(1, "request", "requests"), "1 request");
+        assert_eq!(count(1_000, "entry", "entries"), "1,000 entries");
+    }
 
     #[test]
     fn scopes_use_assignment_syntax_and_omit_empty_clauses() {

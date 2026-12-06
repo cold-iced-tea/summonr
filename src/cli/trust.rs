@@ -1,3 +1,4 @@
+use super::output::count;
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{self, bold, paint, Ink};
@@ -30,7 +31,7 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
                     .map_err(|e| RpcErr::new("storage_failed", 11, format!("cannot write {}: {e}", p[3])))?;
                 Ok(json!({"file": p[3], "count": d["epitaphs"].as_array().map(Vec::len)}))
             });
-            finish(res, op.json, |d| println!("wrote {} epitaph(s) to {}", d["count"], s(d, "file")))
+            finish(res, op.json, |d| println!("Wrote {} to {}.", count(d["count"].as_u64().unwrap_or(0), "epitaph", "epitaphs"), s(d, "file")))
         }
         (Some(run), 3) if p[1] == "reveal" => finish(
             client.call("epitaph_reveal", json!({"run": run, "part": p[2]})),
@@ -54,7 +55,7 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
             row("chain", &format!("#{}   after {}", d["seq"], short(s(&link, "prev"))));
             let events = body["fingerprints"]["events"]["count"].as_u64().unwrap_or(0);
             let children = body["children"].as_array().map(Vec::len).unwrap_or(0);
-            row("contents", &format!("inputs, result and {events} event(s); {children} child run(s) — fingerprints only"));
+            row("contents", &format!("inputs, result and {}. {}. Fingerprints only.", count(events, "event", "events"), count(children as u64, "child run", "child runs")));
             let key = keys::PublicKey::parse(s(d, "core_key")).map(|k| k.id()).unwrap_or_default();
             let mark = if d["verifies"] == true { paint(Ink::Verdigris, "✓ verifies") } else { paint(Ink::Rubric, "✕ does not verify") };
             row("signed by", &format!("{}   {mark}", short(&key)));
@@ -119,7 +120,7 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
                 let held = if w["seq"] == 0 { "not yet witnessed".to_string() } else { format!("witnessed through #{} {}", w["seq"], fmt_ago(w["time"].as_i64().unwrap_or(0))) };
                 let forks = match w["forks"].as_i64().unwrap_or(0) {
                     0 => String::new(),
-                    n => paint(Ink::Rubric, &format!("  {n} fork(s): this ward offered a rewritten history")),
+                    n => paint(Ink::Rubric, &format!("  {}: this ward offered a rewritten history", count(n as u64, "fork", "forks"))),
                 };
                 println!("  {} {}{forks}", bold(Ink::Bone, s(&w, "name")), paint(Ink::Dim, &held));
             }
@@ -208,14 +209,14 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
         let ok = res.as_ref().map(|d| d["ok"] == true).unwrap_or(false);
         let code = finish(res, op.json, |d| {
             match &d["problem"] {
-                Value::Null => println!("{} {} epitaph(s) verify", paint(Ink::Verdigris, "✓"), d["checked"]),
+                Value::Null => println!("{} Verified {}.", paint(Ink::Verdigris, "✓"), count(d["checked"].as_u64().unwrap_or(0), "epitaph", "epitaphs")),
                 pr => println!("{} epitaph {}: {}", paint(Ink::Rubric, "✕"), pr["seq"], s(pr, "reason")),
             }
             for run in d["not_checkable"].as_array().into_iter().flatten() {
                 println!("  {} {}: its elegy is gone, so its contents can't be re-checked", paint(Ink::Gold, "?"), run.as_str().unwrap_or(""));
             }
             match (&d["mark"]["added_since"], d["mark"]["error"].as_str()) {
-                (Value::Number(n), _) => println!("{} the chain still contains this mark; {n} epitaph(s) added since, none altered", paint(Ink::Verdigris, "✓")),
+                (Value::Number(n), _) => println!("{} The chain still contains this mark. {} added since.", paint(Ink::Verdigris, "✓"), count(n.as_u64().unwrap_or(0), "epitaph", "epitaphs")),
                 (_, Some(e)) => println!("{} {e}", paint(Ink::Rubric, "✕")),
                 _ => {}
             }
@@ -248,9 +249,9 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
         let ok = res.as_ref().map(|d| d["ok"] == true).unwrap_or(false);
         let code = finish(res, op.json, |d| {
             if d["ok"] == true {
-                println!("{} the pact thread verifies: {} entries, {} call(s), {} delivery epitaph(s) checked", paint(Ink::Verdigris, "✓"), d["entries"], d["calls"], d["epitaphs_checked"]);
+                println!("{} Pact thread verified: {}, {}, {} checked.", paint(Ink::Verdigris, "✓"), count(d["entries"].as_u64().unwrap_or(0), "entry", "entries"), count(d["calls"].as_u64().unwrap_or(0), "call", "calls"), count(d["epitaphs_checked"].as_u64().unwrap_or(0), "delivery epitaph", "delivery epitaphs"));
             } else if let Some(f) = d["forks"].as_array().filter(|f| !f.is_empty()) {
-                println!("{} {} fork(s): a core signed two different entries on the same previous entry — signed evidence that it equivocated", paint(Ink::Rubric, "✕"), f.len());
+                println!("{} {}: a core signed two different entries on the same previous entry — signed evidence that it equivocated", paint(Ink::Rubric, "✕"), count(f.len() as u64, "fork", "forks"));
             } else {
                 println!("{} entry {}: {}", paint(Ink::Rubric, "✕"), d["problem"]["entry"], s(&d["problem"], "reason"));
             }
@@ -285,7 +286,7 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
             }),
             Some(m) => match epitaph::parse_mark(m).ok_or("not a chain mark".to_string()).and_then(|mk| epitaph::verify_mark(&file, &mk)) {
                 Ok(n) => finish(Ok(json!({"ok": true, "added_since": n})), op.json, |_| {
-                    println!("{} the chain still contains this mark; {n} epitaph(s) added since, none altered", paint(Ink::Verdigris, "✓"))
+                    println!("{} The chain still contains this mark. {} added since.", paint(Ink::Verdigris, "✓"), count(n as u64, "epitaph", "epitaphs"))
                 }),
                 Err(why) => failed(why, op.json),
             },
@@ -475,11 +476,11 @@ pub(crate) fn epitaph_verify_command(op: &Op) -> i32 {
     })();
     finish(res, op.json, |d| {
         println!(
-            "{} Merkle proof verified for {} (#{}, {} step(s))",
+            "{} Merkle proof verified for {} (#{}, {})",
             paint(Ink::Verdigris, "✓"),
             s(d, "run"),
             d["seq"],
-            d["steps"]
+            count(d["steps"].as_u64().unwrap_or(0), "step", "steps")
         );
     })
 }
@@ -608,7 +609,7 @@ pub(crate) fn dataset_command(op: &Op, client: &mut Client) -> i32 {
             "replace":op.replace, "fingerprints_only":op.fingerprints_only,
         })));
     finish(result, op.json, |d| {
-        println!("Exported {} model steps to {}", d["lines"], s(d, "file"));
+        println!("Exported {} to {}.", count(d["lines"].as_u64().unwrap_or(0), "model step", "model steps"), s(d, "file"));
     })
 }
 
@@ -674,9 +675,9 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
         "verify" => {
             if d["ok"] == true {
                 println!(
-                    "{} audit_log verified ({} entries, head {})",
+                    "{} audit_log verified ({}, head {})",
                     paint(Ink::Verdigris, "✓"),
-                    d["checked"],
+                    count(d["checked"].as_u64().unwrap_or(0), "entry", "entries"),
                     short(s(d, "head"))
                 );
             } else {
@@ -690,10 +691,10 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
         }
         "verify-bundle" => {
             println!(
-                "{} evidence bundle verified ({} audit entries, {} epitaphs, merkle {})",
+                "{} evidence bundle verified ({}, {}, merkle {})",
                 paint(Ink::Verdigris, "✓"),
-                d["audit_entries"],
-                d["epitaphs"],
+                count(d["audit_entries"].as_u64().unwrap_or(0), "audit entry", "audit entries"),
+                count(d["epitaphs"].as_u64().unwrap_or(0), "epitaph", "epitaphs"),
                 short(s(d, "epitaph_merkle_root"))
             );
         }
@@ -702,10 +703,10 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
                 print!("{nd}");
             } else if d["file"].is_string() {
                 println!(
-                    "Exported evidence bundle to {} ({} audit entries, {} epitaphs, hash {})",
+                    "Exported evidence bundle to {} ({}, {}, hash {})",
                     bold(Ink::Bone, s(d, "file")),
-                    d["audit_entries"],
-                    d["epitaphs"],
+                    count(d["audit_entries"].as_u64().unwrap_or(0), "audit entry", "audit entries"),
+                    count(d["epitaphs"].as_u64().unwrap_or(0), "epitaph", "epitaphs"),
                     short(s(d, "bundle_hash"))
                 );
             } else {
@@ -714,9 +715,9 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
         }
         "prune" => {
             if d["dry_run"] == true {
-                println!("Dry run: would prune {} ended summon(s).", d["would_prune"]);
+                println!("Dry run: would prune {}.", count(d["would_prune"].as_u64().unwrap_or(0), "ended summon", "ended summons"));
             } else {
-                println!("Pruned {} ended summon(s); epitaph chain preserved.", d["pruned"]);
+                println!("Pruned {}. Epitaph chain preserved.", count(d["pruned"].as_u64().unwrap_or(0), "ended summon", "ended summons"));
             }
         }
         _ => {
