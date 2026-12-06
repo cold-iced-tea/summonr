@@ -13,6 +13,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Reagents
 
+- **Recorded random draw (`lot.draw`):** added the core-provided `lot` reagent (`lot.draw`, effect `read`, determinism `random draw, recorded`) for drawing `count` items without replacement using multi-source SHA-256 CSPRNG randomness (`os_csprng`, `run_id`, `step_inputs`, with an `EntropySource` extension point following Mowbray & Gollmann 2007) and optional `distinct_by` expressions. Needs no grant, counts against `mana.tool_calls`, records `{drawn, seed, sources}` in run evidence and cassettes for exact `--replay --strict`, and keeps `data.*` strictly pure.
 - **`delegate` ritual (stage 1 preview) and supporting ops:** added `rituals/team/delegate.yaml` (zero-model delegation with worktree creation, pinned-file hash verification, untrusted result decoding, patch safety checks, isolated check execution, and deterministic verdicts), `examples/team/stub-worker`, and `examples/team/worker-check` (runs checks via `sudo -n -u <user> -- /usr/bin/env -i` with the user configured in `config.yaml`).
 - **`git.hash_paths` and `git.apply_patch`:** added `git.hash_paths` (read: SHA-256 hashes and combined digest of relative paths using `O_NOFOLLOW`, refusing symlinks, `..`, and `.git`) and `git.apply_patch` (idempotent write: applies unified patches in a branch worktree via `git apply --index`, refusing trunk, absolute paths, `..`, `.git`, symlinks, and submodules before touching disk).
 - **Pure worker-result and patch ops (`data`):** added `data.decode_result` (bounded `SUMMONR-RESULT <base64 JSON>` decoder and worker report validator), `data.inspect_patch` (unified diff path/mode validator), and `data.paths_outside` (path-boundary scope check). `cmd.read` and `cmd.write` now also include `duration_ms`.
@@ -26,6 +27,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Fixed
 
+- **Model step `name` templates now fail at compile time instead of run time:** `summonr compile` validates literal `model.name` (and top-level `model`) for `backend/model` form and refuses bare templates such as `name: "${j}"` at compile time, pointing authors to the closed-set `one_of` + `choose` form (which works per item inside `each` / `parallel`).
 - Startup verification failures include recovery commands. The book covers mixed installations, leftover MCP processes, Linux group refresh, and ritual revalidation.
 - Core status reports the running version and binary path. The CLI and MCP warn on a version mismatch, and MCP cold starts check the database’s recorded writer version.
 - **The core refused to start on databases with runs from before audit cross-anchoring.** v0.3.1's startup check required a `summon.finished` audit entry for every run, so a database with runs recorded by builds from before anchoring existed failed with `audit_log is missing summon.finished cross-anchor`. Such a run is now counted as `legacy_unanchored_runs` in `summonr audit verify`. Only runs that come before the first anchored run and ended before 2026-12-01 qualify; every later run must still be anchored, so truncating the audit log's tail is still detected.

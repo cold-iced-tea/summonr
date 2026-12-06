@@ -70,6 +70,7 @@
 
 - [`file`](reagents/file.md)
 - [`http`](reagents/http.md)
+- [`lot`](reagents/lot.md)
 - [`git`](reagents/git.md)
 - [`gh`](reagents/gh.md)
 - [`mail`](reagents/mail.md)
@@ -122,6 +123,7 @@
 - [Assays and drift](schools/alchemy/assays.md)
 - [Experiments and gleaning](schools/alchemy/experiments.md)
 - [Attune](schools/alchemy/attune.md)
+- [A panel of judges](schools/alchemy/panel-of-judges.md)
 
 # Enchantment, the craft of imbuing
 

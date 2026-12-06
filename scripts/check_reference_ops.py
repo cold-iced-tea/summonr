@@ -20,6 +20,7 @@ DOC_MAP = {
     "data": ROOT / "book/src/language/data.md",
     "file": ROOT / "book/src/reagents/file.md",
     "http": ROOT / "book/src/reagents/http.md",
+    "lot": ROOT / "book/src/reagents/lot.md",
     "git": ROOT / "book/src/reagents/git.md",
     "gh": ROOT / "book/src/reagents/gh.md",
     "mail": ROOT / "book/src/reagents/mail.md",
