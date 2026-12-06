@@ -368,8 +368,7 @@ impl Core {
             let selected = Mutex::new(pet.selection.clone());
             let auth = reagent::Authority {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,
-                expected_digest: pet.digest.as_deref(), config: Some(&self.cfg),
-            };
+                expected_digest: pet.digest.as_deref(), config: Some(&self.cfg), summon_id: None };
             let root = self.cfg.mail_root.as_deref();
             reagent::authorize(root, &pet.operation, &pet.arguments, &auth)?;
             if pet.digest.is_some() && !reagent::can_bind(Some(&self.cfg), &pet.operation, &pet.arguments) {

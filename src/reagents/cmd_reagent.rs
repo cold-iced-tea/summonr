@@ -582,8 +582,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: Some(&cfg),
-        };
+            config: Some(&cfg), summon_id: None };
         Cmd.call(None, "read", &json!({"command": "c", "params": params}), &auth)
     }
 
@@ -667,8 +666,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: Some(&cfg),
-        };
+            config: Some(&cfg), summon_id: None };
         let out = Cmd
             .call(
                 None,
@@ -736,8 +734,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: Some(&digest),
-            config: Some(&cfg),
-        };
+            config: Some(&cfg), summon_id: None };
         let res = Cmd.call(None, "write", &args, &stale_auth);
         assert!(matches!(res, Err(Fail::Stale { .. })), "{res:?}");
         assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "tampered");
@@ -805,8 +802,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: Some(&slow_cfg),
-        };
+            config: Some(&slow_cfg), summon_id: None };
         let res = Cmd.call(None, "read", &json!({"command": "slow"}), &auth);
         assert!(matches!(res, Err(Fail::Exhausted(_))), "{res:?}");
     }

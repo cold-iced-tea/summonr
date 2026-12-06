@@ -853,6 +853,7 @@ impl Run {
                             selected: &self.selected,
                             expected_digest: None,
                             config: Some(&self.core.cfg),
+                            summon_id: Some(&self.id),
                         };
                         reagent::adopt(&op.operation, &scope.frames[0].steps[&id].output, &auth);
                     }
@@ -1052,6 +1053,7 @@ impl Run {
                     selected: &self.selected,
                     expected_digest: None,
                     config: Some(&self.core.cfg),
+                    summon_id: Some(&self.id),
                 },
             )?;
             self.check_live()?;
@@ -1136,6 +1138,7 @@ impl Run {
             selected: &self.selected,
             expected_digest: None,
             config: Some(&self.core.cfg),
+            summon_id: Some(&self.id),
         };
         self.check_live()?;
         let is_write = !matches!(effect, "read" | "pure");
@@ -1402,6 +1405,7 @@ impl Run {
                 selected: &self.selected,
                 expected_digest: None,
                 config: Some(&self.core.cfg),
+                summon_id: Some(&self.id),
             };
             reagent::authorize(
                 self.core.cfg.mail_root.as_deref(),
@@ -3000,6 +3004,53 @@ return: {kept: "${steps.kept.output}"}
         assert!(error.contains("`mock/other`") && error.contains("mock/fast, mock/big"), "{error}");
         assert!(f.model_events().is_empty(), "nothing is sent for a refused choice");
         assert_eq!(run.meters[0].requests.load(Ordering::SeqCst), 0, "and no request is spent");
+    }
+
+    #[test]
+    fn each_item_runs_its_chosen_model_from_one_of_and_refuses_outside_set() {
+        let panel = |items: &str| {
+            definition(json!({
+                "ritual": "panel-each",
+                "mana": {"requests": 4},
+                "steps": [{
+                    "id": "votes",
+                    "each": format!("j in {items}"),
+                    "parallel": 2,
+                    "steps": [{
+                        "id": "vote",
+                        "model": {
+                            "one_of": ["mock/keyword", "mock/zzz"],
+                            "choose": "${j}",
+                            "prompt": "hello"
+                        }
+                    }]
+                }],
+                "return": {"votes": "${steps.votes.output}"},
+            }))
+        };
+        let f = Fixture::new();
+        let mut run = f.run(panel(r#"["mock/keyword", "mock/zzz"]"#), None);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        let used: std::collections::BTreeSet<String> = f
+            .model_events()
+            .into_iter()
+            .map(|e| e["model"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            used,
+            ["mock/keyword", "mock/zzz"].iter().map(|s| s.to_string()).collect()
+        );
+
+        // An item outside `one_of` is refused at run time.
+        let f2 = Fixture::new();
+        let mut bad = f2.run(panel(r#"["mock/keyword", "mock/unlisted"]"#), None);
+        let fin2 = bad.execute();
+        assert_eq!(fin2.outcome, Outcome::Invalid, "{:?}", fin2.error);
+        assert!(
+            fin2.error.unwrap_or_default().contains("mock/unlisted"),
+            "error should name the unlisted model"
+        );
     }
 
     #[test]

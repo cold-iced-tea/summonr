@@ -1,0 +1,425 @@
+//! The `lot` reagent: core-provided, recorded random draws bound to the run and
+//! step inputs.
+//!
+//! `data.*` operations remain pure and deterministic. Random selection lives
+//! here as a non-pure `read` (`determinism: "random draw, recorded"`) so every
+//! draw is recorded in run evidence and cassettes and reproduces identically on
+//! replay.
+//!
+//! ## Multi-source randomness (Mowbray & Gollmann)
+//!
+//! Following Mowbray & Gollmann ("Electing the Doge of Venice: analysis of a
+//! 13th Century protocol", IEEE CSF 2007), the draw seed combines multiple
+//! independent sources with SHA-256 so the outcome remains unpredictable if any
+//! single source is unpredictable:
+//! 1. `os_csprng`: 32 bytes from the OS CSPRNG (`getrandom`).
+//! 2. `run_id`: SHA-256 of the run's summon ID.
+//! 3. `step_inputs`: SHA-256 of the canonical JSON of the step's arguments
+//!    (binding the draw to the candidate pool and constraints that already
+//!    exist when the draw runs).
+//!
+//! Additional sources can implement [`EntropySource`] and be appended to the
+//! source list without changing the draw algorithm or output shape.
+
+use crate::reagent::{Authority, Fail, Reagent, ToolSpec};
+use crate::ritual::{self, Env, Expr};
+use crate::util::canonical_json;
+use rand_core::{OsRng, RngCore};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub struct Lot;
+
+pub(crate) const TOOLS: &[ToolSpec] = &[ToolSpec {
+    reagent: "lot",
+    name: "draw",
+    effect: "read",
+    determinism: "random draw, recorded",
+    description: "Draw `count` items without replacement using multi-source CSPRNG randomness bound to the run and inputs, optionally enforcing `distinct_by`",
+}];
+
+const DOMAIN: &[u8] = b"summonr-lot-draw-v1";
+
+/// Context available to an [`EntropySource`] when contributing to a draw seed.
+pub struct DrawContext<'a> {
+    pub run_id: &'a str,
+    pub args: &'a Value,
+}
+
+/// One independent 32-byte contribution mixed into a draw's seed.
+pub struct EntropyContribution {
+    pub name: &'static str,
+    pub bytes: [u8; 32],
+}
+
+/// Extension point for mixing additional independent entropy sources into
+/// `lot.draw` (following Mowbray & Gollmann's multi-source fix).
+pub trait EntropySource: Sync {
+    fn contribute(&self, ctx: &DrawContext<'_>) -> Result<EntropyContribution, Fail>;
+}
+
+struct OsCsprngSource;
+impl EntropySource for OsCsprngSource {
+    fn contribute(&self, _: &DrawContext<'_>) -> Result<EntropyContribution, Fail> {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        Ok(EntropyContribution {
+            name: "os_csprng",
+            bytes,
+        })
+    }
+}
+
+struct RunIdSource;
+impl EntropySource for RunIdSource {
+    fn contribute(&self, ctx: &DrawContext<'_>) -> Result<EntropyContribution, Fail> {
+        let mut h = Sha256::new();
+        h.update(b"run_id:");
+        h.update(ctx.run_id.as_bytes());
+        Ok(EntropyContribution {
+            name: "run_id",
+            bytes: h.finalize().into(),
+        })
+    }
+}
+
+struct StepInputsSource;
+impl EntropySource for StepInputsSource {
+    fn contribute(&self, ctx: &DrawContext<'_>) -> Result<EntropyContribution, Fail> {
+        let mut h = Sha256::new();
+        h.update(b"step_inputs:");
+        h.update(canonical_json(ctx.args).as_bytes());
+        Ok(EntropyContribution {
+            name: "step_inputs",
+            bytes: h.finalize().into(),
+        })
+    }
+}
+
+static DEFAULT_SOURCES: &[&dyn EntropySource] = &[&OsCsprngSource, &RunIdSource, &StepInputsSource];
+
+fn combine_sources(contributions: &[EntropyContribution]) -> ([u8; 32], Vec<&'static str>) {
+    let mut h = Sha256::new();
+    h.update(DOMAIN);
+    let mut names = Vec::with_capacity(contributions.len());
+    for c in contributions {
+        h.update((c.name.len() as u64).to_be_bytes());
+        h.update(c.name.as_bytes());
+        h.update(c.bytes);
+        names.push(c.name);
+    }
+    (h.finalize().into(), names)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Deterministic counter-mode SHA-256 stream derived from the 32-byte seed,
+/// with rejection sampling for exact uniformity.
+struct SeedStream {
+    seed: [u8; 32],
+    counter: u64,
+    buf: [u8; 32],
+    pos: usize,
+}
+
+impl SeedStream {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            counter: 0,
+            buf: [0u8; 32],
+            pos: 32,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        if self.pos + 8 > 32 {
+            let mut h = Sha256::new();
+            h.update(self.seed);
+            h.update(self.counter.to_be_bytes());
+            self.buf = h.finalize().into();
+            self.counter = self.counter.wrapping_add(1);
+            self.pos = 0;
+        }
+        let chunk: [u8; 8] = self.buf[self.pos..self.pos + 8].try_into().unwrap();
+        self.pos += 8;
+        u64::from_be_bytes(chunk)
+    }
+
+    /// Uniform integer in `0..bound` without modulo bias.
+    fn gen_range(&mut self, bound: usize) -> usize {
+        debug_assert!(bound > 0);
+        let b = bound as u64;
+        let zone = u64::MAX - (u64::MAX % b);
+        loop {
+            let v = self.next_u64();
+            if v < zone {
+                return (v % b) as usize;
+            }
+        }
+    }
+}
+
+/// Parse and validate a `distinct_by` expression (must reference only `item` or `index`).
+pub(crate) fn validate_distinct_by(expr_src: &str) -> Result<Expr, String> {
+    if expr_src.contains("${") {
+        return Err(
+            "`distinct_by` cannot contain `${...}`: write an expression over `item` (for example `item.family`)"
+                .into(),
+        );
+    }
+    let expr = ritual::parse_expr(expr_src)?;
+    let mut refs = Vec::new();
+    ritual::expr_refs(&expr, &mut refs);
+    for path in &refs {
+        if !matches!(path.first().map(String::as_str), Some("item" | "index")) {
+            return Err(format!(
+                "`distinct_by` references `{}`; only `item` and `index` are in scope",
+                path.join(".")
+            ));
+        }
+    }
+    Ok(expr)
+}
+
+struct ItemEnv(Value);
+impl Env for ItemEnv {
+    fn lookup(&self, path: &[String]) -> Result<Value, String> {
+        ritual::descend(self.0.clone(), path, path)
+    }
+}
+
+pub(crate) fn draw_with_sources(
+    args: &Value,
+    run_id: &str,
+    sources: &[&dyn EntropySource],
+) -> Result<Value, Fail> {
+    let from = args["from"]
+        .as_array()
+        .ok_or_else(|| Fail::Invalid("lot.draw requires `from` to be a non-empty array".into()))?;
+    let count = args["count"]
+        .as_u64()
+        .ok_or_else(|| Fail::Invalid("lot.draw requires `count` to be a positive integer".into()))?
+        as usize;
+    if count == 0 {
+        return Err(Fail::Invalid("lot.draw `count` must be at least 1".into()));
+    }
+    if count > from.len() {
+        return Err(Fail::Invalid(format!(
+            "lot.draw cannot draw {count} item(s) from a pool of {}",
+            from.len()
+        )));
+    }
+
+    let distinct_expr = match args.get("distinct_by") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some((
+            s.as_str(),
+            validate_distinct_by(s).map_err(Fail::Invalid)?,
+        )),
+        Some(_) => {
+            return Err(Fail::Invalid(
+                "lot.draw `distinct_by` must be an expression string".into(),
+            ))
+        }
+    };
+
+    let ctx = DrawContext { run_id, args };
+    let mut contributions = Vec::with_capacity(sources.len());
+    for src in sources {
+        contributions.push(src.contribute(&ctx)?);
+    }
+    let (seed, source_names) = combine_sources(&contributions);
+    let mut stream = SeedStream::new(seed);
+
+    let drawn: Vec<Value> = match distinct_expr {
+        None => {
+            let mut idxs: Vec<usize> = (0..from.len()).collect();
+            for i in 0..count {
+                let j = i + stream.gen_range(idxs.len() - i);
+                idxs.swap(i, j);
+            }
+            idxs.into_iter().take(count).map(|i| from[i].clone()).collect()
+        }
+        Some((expr_src, expr)) => {
+            let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, item) in from.iter().enumerate() {
+                let env = ItemEnv(json!({"item": item, "index": idx}));
+                let key_val = ritual::eval(&expr, &env).map_err(|e| {
+                    Fail::Invalid(format!(
+                        "lot.draw `distinct_by` failed on item {idx}: {e}"
+                    ))
+                })?;
+                let key = canonical_json(&key_val);
+                groups.entry(key).or_default().push(idx);
+            }
+            if groups.len() < count {
+                return Err(Fail::Invalid(format!(
+                    "lot.draw cannot draw {count} item(s) distinct by `{expr_src}`: only {} distinct group(s) exist in pool of {}",
+                    groups.len(),
+                    from.len()
+                )));
+            }
+            let mut group_lists: Vec<Vec<usize>> = groups.into_values().collect();
+            for i in 0..count {
+                let j = i + stream.gen_range(group_lists.len() - i);
+                group_lists.swap(i, j);
+            }
+            let mut picked = Vec::with_capacity(count);
+            for members in group_lists.into_iter().take(count) {
+                let pick = members[stream.gen_range(members.len())];
+                picked.push(from[pick].clone());
+            }
+            picked
+        }
+    };
+
+    Ok(json!({
+        "drawn": drawn,
+        "seed": hex_encode(&seed),
+        "sources": source_names,
+    }))
+}
+
+impl Reagent for Lot {
+    fn name(&self) -> &'static str {
+        "lot"
+    }
+    fn tools(&self) -> &'static [ToolSpec] {
+        TOOLS
+    }
+    fn schema(&self, name: &str) -> Option<Value> {
+        match name {
+            "draw" => Some(json!({
+                "type": "object",
+                "properties": {
+                    "from": {"type": "array", "minItems": 1, "maxItems": 10000},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "distinct_by": {"type": "string", "minLength": 1, "maxLength": 4096}
+                },
+                "required": ["from", "count"],
+                "additionalProperties": false
+            })),
+            _ => None,
+        }
+    }
+    fn authorize(
+        &self,
+        _: Option<&str>,
+        name: &str,
+        _: &Value,
+        _: &Authority,
+    ) -> Result<(), Fail> {
+        // `lot.draw` reads nothing outside the run, so it needs no grant.
+        if name == "draw" {
+            Ok(())
+        } else {
+            Err(Fail::Failed(format!("reagent `lot` has no tool `{name}`")))
+        }
+    }
+    fn call(
+        &self,
+        root: Option<&str>,
+        name: &str,
+        args: &Value,
+        auth: &Authority,
+    ) -> Result<Value, Fail> {
+        self.authorize(root, name, args, auth)?;
+        match name {
+            "draw" => draw_with_sources(args, auth.summon_id.unwrap_or("direct"), DEFAULT_SOURCES),
+            other => Err(Fail::Failed(format!("reagent `lot` has no tool `{other}`"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn pool() -> Value {
+        json!([
+            {"model": "mock/qwen-a", "family": "qwen"},
+            {"model": "mock/qwen-b", "family": "qwen"},
+            {"model": "mock/gemma-a", "family": "gemma"},
+            {"model": "mock/llama-a", "family": "llama"},
+            {"model": "mock/mistral-a", "family": "mistral"},
+            {"model": "mock/phi-a", "family": "phi"},
+        ])
+    }
+
+    #[test]
+    fn draw_returns_shape_enforces_distinct_by_and_fails_when_impossible() {
+        let args = json!({
+            "from": pool(),
+            "count": 5,
+            "distinct_by": "item.family"
+        });
+        let out = draw_with_sources(&args, "sm-1", DEFAULT_SOURCES).unwrap();
+        let drawn = out["drawn"].as_array().unwrap();
+        assert_eq!(drawn.len(), 5);
+        assert_eq!(out["seed"].as_str().unwrap().len(), 64);
+        assert_eq!(out["sources"], json!(["os_csprng", "run_id", "step_inputs"]));
+
+        // No two drawn judges share a family.
+        let families: HashSet<&str> = drawn
+            .iter()
+            .map(|j| j["family"].as_str().unwrap())
+            .collect();
+        assert_eq!(families.len(), 5, "families must all be distinct: {drawn:?}");
+
+        // Impossible constraint: only 5 distinct families exist, cannot draw 6.
+        let impossible = json!({
+            "from": pool(),
+            "count": 6,
+            "distinct_by": "item.family"
+        });
+        let err = draw_with_sources(&impossible, "sm-1", DEFAULT_SOURCES).unwrap_err();
+        assert!(
+            err.message().contains("only 5 distinct group(s)"),
+            "{}",
+            err.message()
+        );
+
+        // Drawing more than pool length fails clearly.
+        let too_many = json!({"from": ["a", "b"], "count": 3});
+        let err2 = draw_with_sources(&too_many, "sm-1", DEFAULT_SOURCES).unwrap_err();
+        assert!(err2.message().contains("pool of 2"), "{}", err2.message());
+    }
+
+    #[test]
+    fn two_live_draws_have_distinct_seeds() {
+        let args = json!({"from": pool(), "count": 4, "distinct_by": "item.family"});
+        let a = draw_with_sources(&args, "sm-a", DEFAULT_SOURCES).unwrap();
+        let b = draw_with_sources(&args, "sm-a", DEFAULT_SOURCES).unwrap();
+        assert_ne!(a["seed"], b["seed"], "OS CSPRNG must produce distinct seeds");
+    }
+
+    #[test]
+    fn extra_entropy_source_changes_seed() {
+        struct FixedSource;
+        impl EntropySource for FixedSource {
+            fn contribute(&self, _: &DrawContext<'_>) -> Result<EntropyContribution, Fail> {
+                Ok(EntropyContribution {
+                    name: "fixed_test",
+                    bytes: [7u8; 32],
+                })
+            }
+        }
+        let args = json!({"from": ["a", "b", "c"], "count": 2});
+        let base_sources: &[&dyn EntropySource] = &[&RunIdSource, &StepInputsSource];
+        let ext_sources: &[&dyn EntropySource] = &[&RunIdSource, &StepInputsSource, &FixedSource];
+        let r1 = draw_with_sources(&args, "sm-x", base_sources).unwrap();
+        let r2 = draw_with_sources(&args, "sm-x", ext_sources).unwrap();
+        assert_ne!(r1["seed"], r2["seed"]);
+        assert_eq!(r2["sources"], json!(["run_id", "step_inputs", "fixed_test"]));
+    }
+}

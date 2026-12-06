@@ -615,6 +615,17 @@ pub(super) fn operation_output_type(
             ("code", nullable(Ty::Int)),
             ("tail", Ty::Str),
         ]),
+        "lot.draw" => {
+            let drawn_ty = match arg_types.get("from") {
+                Some(Ty::List(elem)) => Ty::List(elem.clone()),
+                _ => Ty::List(Box::new(Ty::Any)),
+            };
+            closed_obj([
+                ("drawn", drawn_ty),
+                ("seed", Ty::Str),
+                ("sources", Ty::List(Box::new(Ty::Str))),
+            ])
+        }
         "cmd.list" => Ty::List(Box::new(closed_obj([
             ("command", Ty::Str),
             ("effect", Ty::Str),

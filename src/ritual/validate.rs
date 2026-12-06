@@ -696,6 +696,7 @@ impl V<'_, '_> {
         let effect = spec.effect;
         let determinism = spec.determinism;
         if effect != "pure"
+            && reagent != "lot"
             && !self
                 .def
                 .requires
@@ -705,6 +706,13 @@ impl V<'_, '_> {
             self.errors.push(format!(
                 "step {at}: `{op}` is used but no entry under `requires` declares {reagent}.{tool}"
             ));
+        }
+        if op == "lot.draw" {
+            if let Some(Value::String(expr_src)) = s.arguments.as_ref().and_then(|a| a.get("distinct_by")) {
+                if let Err(e) = crate::lot_reagent::validate_distinct_by(expr_src) {
+                    self.errors.push(format!("step {at} arguments.distinct_by: {e}"));
+                }
+            }
         }
         let mut arg_types = BTreeMap::new();
         let mut coalesced = None;
@@ -1094,6 +1102,23 @@ impl V<'_, '_> {
             None => {
                 if m.choose.is_some() {
                     self.errors.push(format!("step {at}: `choose` needs `one_of`, the models it chooses among"));
+                }
+                if let Some(n) = &m.name {
+                    if n.contains("${") {
+                        self.errors.push(format!(
+                            "step {at}: `name` cannot be a template (`{n}`); declare a closed set with `one_of` and pick from it with `choose`"
+                        ));
+                    } else if let Err(e) = crate::backend::split_model(n) {
+                        self.errors.push(format!("step {at}: `name`: {e}"));
+                    }
+                } else if let Some(dm) = &self.def.model {
+                    if dm.contains("${") {
+                        self.errors.push(format!(
+                            "step {at}: ritual `model` cannot be a template (`{dm}`); declare a closed set with `one_of` and pick from it with `choose`"
+                        ));
+                    } else if let Err(e) = crate::backend::split_model(dm) {
+                        self.errors.push(format!("step {at}: ritual `model`: {e}"));
+                    }
                 }
                 m.name.clone().or_else(|| self.def.model.clone())
             }

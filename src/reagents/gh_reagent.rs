@@ -559,7 +559,7 @@ mod tests {
     fn call(cfg: &crate::util::Config, tool: &str, args: Value) -> Result<Value, Fail> {
         let grants: Vec<_> = TOOLS.iter().map(|t| reagent::need("gh", t.name, &[], &[])).collect();
         let selected = Mutex::new(HashSet::new());
-        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(cfg) };
+        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(cfg) , summon_id: None };
         Gh.call(None, tool, &args, &auth)
     }
 
