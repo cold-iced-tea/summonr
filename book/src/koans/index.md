@@ -1,5 +1,9 @@
 # Koans
 
+> *I do not deny that what happened to us is a thing worth laughing at. But it is not worth telling, for not everyone is sufficiently intelligent to be able to see things from the right point of view.*
+>
+> — Miguel de Cervantes, *Don Quixote*
+
 Learn Summonr by fixing small, broken rituals—like Rustlings or Ruby Koans. Each koan lives under `examples/koans/` and teaches one idea through the compiler, a runtime refusal, or a failing **drill** (an offline check file).
 
 Run every koan in a temporary `SUMMONR_HOME` so your own grimoire stays clean:

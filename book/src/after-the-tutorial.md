@@ -1,5 +1,9 @@
 # After the tutorial: trust escalation
 
+> *Where no paths exist, a man strays only when he misses his destination. There is no crime, no transgression, no sin save foolishness or incompetence, and no obscenity save the tyranny of custom.*
+>
+> — R. Scott Bakker, *The Darkness That Comes Before*
+
 Summonr is a **trust escalation** platform. You start as bounded as you can—pure deterministic code, `mana.requests: 0`, zero grants, `hold: true` on every write—and widen authority only when your own records and tests justify it.
 
 ## What you can do today

@@ -1,5 +1,9 @@
 # Alchemy, the craft of testing and refining
 
+> *Faith is the truth of passion. Since no passion is more true than another, faith is the truth of nothing.*
+>
+> — R. Scott Bakker
+
 Alchemy is how you prove a ritual works before granting it authority—and catch regressions when models, prompts, or providers change underneath you.
 
 ## Built today

@@ -1,5 +1,9 @@
 # Divination, the art of seeing
 
+> *The truth may be stretched thin, but it never breaks, and it always surfaces above lies, as oil floats on water.*
+>
+> — Miguel de Cervantes, *Don Quixote*
+
 Divination is how you watch live runs, inspect what the core is doing, and verify that nothing in your records was altered after the fact. Closing any observer never stops work in the core.
 
 ## Built today

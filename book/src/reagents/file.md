@@ -1,5 +1,12 @@
 # `file` reagent
 
+> *For beauty is nothing but the beginning of terror*<br>
+> *which we are barely able to endure, and it amazes us so,*<br>
+> *because it serenely disdains to destroy us.*<br>
+> *Every angel is terrible.*
+>
+> — Rainer Maria Rilke, *Duino Elegies*
+
 Scoped, descriptor-relative filesystem operations. Every path component is opened relative to the granted `root` with `O_NOFOLLOW`: `..`, `.`, absolute paths, and symlinks anywhere beneath `root` are refused.
 
 ## Operations

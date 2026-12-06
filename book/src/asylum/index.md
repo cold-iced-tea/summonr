@@ -1,5 +1,9 @@
 # The Asylum: prove the fundamentals
 
+> *The purpose of life is to be defeated by greater and greater things.*
+>
+> — Rainer Maria Rilke
+
 This section is short and hard on purpose. Seven trials teach the seven core mechanics—one per room—by making you fix broken rituals, read refusals, and pass a concrete check before moving on.
 
 Nothing after the Asylum re-explains these basics. Once you clear Trial 7, the [Tutorial](../tutorial/index.md) assumes you know how to compile, grant, hold, verify, and read records on your own.

@@ -1,5 +1,9 @@
 # By example
 
+> *The work of the eyes is done. Go now and do the heart-work on the images imprisoned within you.*
+>
+> — Rainer Maria Rilke, “Turning-point”
+
 Short, complete rituals drawn from the tested `examples/` folder in the repository. Run any of them in a temporary `SUMMONR_HOME`:
 
 ```bash

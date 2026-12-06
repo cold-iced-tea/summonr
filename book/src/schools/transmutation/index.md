@@ -1,5 +1,9 @@
 # Transmutation, the art of change
 
+> *I live my life in widening circles that reach out across the world.*
+>
+> — Rainer Maria Rilke, *Book of Hours*
+
 Transmutation is how rituals evolve safely over time—from human-reviewed drafts to tighter budgets, fewer manual holds, and eventually turning proven model steps into deterministic code. Every change stays an explicit, owner-approved transition.
 
 ## Built today

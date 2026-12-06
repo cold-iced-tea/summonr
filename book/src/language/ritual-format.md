@@ -1,5 +1,9 @@
 # Ritual format
 
+> *One cannot raise walls against what has been forgotten.*
+>
+> — R. Scott Bakker, *The Darkness That Comes Before*
+
 A **ritual** is a versioned YAML or strict JSON document that declares inputs, capabilities, **mana** (per-run budget), ordered steps, cleanup, and a return shape. Unknown fields and duplicate keys are rejected at parse time.
 
 ## Top-level fields

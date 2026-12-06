@@ -1,5 +1,9 @@
 # Necromancy, the art of raising the dead
 
+> *The thoughts of all men arise from the darkness. If you are the movement of your soul, and the cause of that movement precedes you, then how could you ever call your thoughts your own? How could you be anything other than a slave to the darkness that comes before?*
+>
+> — R. Scott Bakker
+
 **Every run is data you keep.** Without adding any logging code, every Summonr run leaves behind a durable, content-hashed record of what went in, what the model saw and answered, what tools ran, and how you decided held writes—ready to inspect, replay offline, branch from checkpoints, or sample into test sets.
 
 ## What every run leaves behind today

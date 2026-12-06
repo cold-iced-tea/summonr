@@ -1,5 +1,9 @@
 # The Summonr Book
 
+> *This is the problem of all great revelations: their significance so often exceeds the frame of our comprehension. We understand only after, always after. Not simply when it is too late, but precisely because it is too late.*
+>
+> — R. Scott Bakker, *The Darkness That Comes Before*
+
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
 That holds for the processes you run through Summonr. If your agent shares your OS user and shell, the wards bind the rituals it runs, not the agent itself ([isolate your agent](start/agent-isolation.md)).
