@@ -169,7 +169,7 @@ fn new_familiar_sees_no_rituals() {
 fn owner_only_methods_refused() {
     let h = home();
     let a = agent(&h, "alpha", &["total-receipt"]);
-    for method in ["grant", "grant_confirm", "inscribe", "petition_decide", "familiar_new", "familiar_allow", "peer_add", "assay", "drill", "glean", "job_create", "shutdown", "list", "identity"] {
+    for method in ["grant", "grant_confirm", "grant_list", "inscribe", "petition_decide", "familiar_new", "familiar_allow", "peer_add", "assay", "drill", "glean", "job_create", "shutdown", "list", "identity"] {
         let e = signed(&h, &a, method, json!({})).unwrap_err();
         assert_eq!(e.code, "not_authorized", "{method}");
     }

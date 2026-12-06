@@ -4,6 +4,15 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### CLI & Docs
+
+- `summonr allow list [RITUAL] --json` reports standing grant bindings, scopes, suspension relative to the latest version, and familiar assignments. The Asylum grants checker uses this command.
+- Grant confirmation reviews explicitly say that approval is pending and show the command for the reviewed hash. JSON includes `approved` and `next`.
+
+### Reagents
+
+- `gh.pr_open` checks that a newly created PR is open on the requested branch and that the URL matches. Existing `open-pr` rituals pick up this check when the core is upgraded.
+
 ### Reagents & Rituals
 
 - **Zero-model `land` ritual (`rituals/repo/land.yaml`):** pushes a clean branch worktree, opens or finds its pull request, polls CI checks in a bounded loop, merges on green bound to the exact passing head SHA (`gh.pr_merge` with `expect_head`), and cleans up the remote branch, worktree, and local branch — returning `{state: landed | ci_failed | head_moved | timed_out, pr, head_sha, merge_commit, checks, cleaned}` cleanly without merging on red CI, moved head, or timeout.

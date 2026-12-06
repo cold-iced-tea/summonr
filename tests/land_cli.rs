@@ -165,6 +165,7 @@ if args[:2] == ["pr", "list"]:
         sys.exit(0)
     print(json.dumps([{{
         "url": "https://github.com/alice/demo/pull/42",
+        "state": "OPEN",
         "isCrossRepository": False,
     }}]))
     sys.exit(0)

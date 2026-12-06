@@ -283,7 +283,7 @@ fn open_pr_creates_then_reports_existing() {
     let gh = f.root.join("gh");
     let state = f.root.join("pr-open");
     std::fs::write(&gh, format!(
-        "#!/bin/sh\nif [ \"$2\" = list ]; then if [ -f '{s}' ]; then printf '[{{\"url\":\"https://github.com/o/r/pull/9\",\"isCrossRepository\":false}}]'; else printf '[]'; fi; else touch '{s}'; echo https://github.com/o/r/pull/9; fi\n",
+        "#!/bin/sh\nif [ \"$2\" = list ]; then if [ -f '{s}' ]; then printf '[{{\"url\":\"https://github.com/o/r/pull/9\",\"state\":\"OPEN\",\"isCrossRepository\":false}}]'; else printf '[]'; fi; else touch '{s}'; echo https://github.com/o/r/pull/9; fi\n",
         s = state.display()
     )).unwrap();
     use std::os::unix::fs::PermissionsExt;

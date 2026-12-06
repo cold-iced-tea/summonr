@@ -25,7 +25,7 @@ $ python3 examples/asylum/03-grants/check.py
 PASS: asylum-03 exact grant verified and run returned
 ```
 
-*(The check verifies `summonr allow check asylum-03 --json` reports `ready: true`, verifies the stored grant in SQLite is exactly `file.read_text` on `root=/tmp/asylum-03/inbox`, and confirms the run returns.)*
+*(The check verifies `summonr allow check asylum-03 --json` reports `ready: true`, verifies with `summonr allow list asylum-03 --json` that the active grant is exactly `file.read_text` on `root=/tmp/asylum-03/inbox`, and confirms the run returns.)*
 
 <details>
 <summary>Hint</summary>
