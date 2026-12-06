@@ -156,7 +156,7 @@ summonr petition permit PETITION_ID   # re-check digest and grants, then write
 summonr verify                        # verify the epitaph receipt chain
 ```
 
-Grants bind to the ritual's name **and content hash**: editing and re-inscribing pauses grants until you review the diff and confirm with `summonr allow tidy-note --confirm`.
+Grants bind to the ritual's name **and content hash**: editing and re-inscribing (`summonr inscribe tidy-note.yaml --replace`) pauses grants until you review the diff and confirm with `summonr allow tidy-note --confirm` (adding `--hash HASH` if asked).
 
 ### 3. Have your agent write one
 

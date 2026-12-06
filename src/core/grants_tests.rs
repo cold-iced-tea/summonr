@@ -527,3 +527,26 @@ fn upgrade_keeps_grants_for_current_hash() {
     let home = home.restart();
     assert!(missing(&home, json!({"target":NAME})));
 }
+
+#[test]
+fn paused_grants_after_reinscribe_print_confirm_hint() {
+    let home = Home::new("");
+    home.inscribe_def(definition("v1"), false);
+    grant_search(&home);
+    home.inscribe_def(definition("v2"), true);
+    let err = home.call("invoke", json!({"target": NAME})).unwrap_err();
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(
+        err.message.contains("paused"),
+        "expected paused-grants message, got: {}",
+        err.message
+    );
+    assert_eq!(err.data["paused"], true, "{err:?}");
+    let cmds: Vec<&str> = err.data["grant_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(cmds, vec![format!("summonr allow {NAME} --confirm")]);
+}

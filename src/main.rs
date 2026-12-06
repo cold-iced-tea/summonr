@@ -297,7 +297,12 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
             } else {
                 eprintln!("{} {}", paint(Ink::Rubric, "summonr:"), e.message);
                 if let Some(cmds) = e.data["grant_commands"].as_array() {
-                    eprintln!("{}", paint(Ink::Dim, "  to grant it:"));
+                    let label = if e.data["paused"].as_bool() == Some(true) {
+                        "  to confirm the paused grants:"
+                    } else {
+                        "  to grant it:"
+                    };
+                    eprintln!("{}", paint(Ink::Dim, label));
                     for c in cmds {
                         eprintln!("    {}", c.as_str().unwrap_or(""));
                     }

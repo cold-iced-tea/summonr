@@ -416,6 +416,7 @@ pub struct Resolved {
     pub settings: BTreeMap<String, Value>,
     pub grants: Vec<Grant>,
     pub missing: Vec<Grant>,
+    pub paused_grants: Vec<Grant>,
     pub effects: Vec<Effect>,
     pub warnings: Vec<String>,
     pub refuse: Option<String>,
@@ -1345,6 +1346,15 @@ impl Core {
             }
         }
         let grants = ritual::narrow_grants(&grants, &rendered_requires);
+        let paused_grants = if !missing.is_empty() && version > 0 {
+            let db = self.db.lock().unwrap();
+            Self::pending_bindings(&db, &def.ritual, &hash)?
+                .into_iter()
+                .map(|(g, _)| g)
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Resolved {
             caller: spec.caller.clone(),
             def,
@@ -1355,6 +1365,7 @@ impl Core {
             settings,
             grants,
             missing,
+            paused_grants,
             effects,
             warnings,
             refuse,
@@ -1419,6 +1430,28 @@ impl Core {
             return Ok(());
         }
         let lines: Vec<String> = r.missing.iter().map(Grant::describe).collect();
+        let any_paused = r
+            .missing
+            .iter()
+            .any(|need| r.paused_grants.iter().any(|g| g.covers(need)));
+        if any_paused {
+            let mut commands = vec![format!("summonr allow {} --confirm", r.def.ritual)];
+            for g in &r.missing {
+                if !r.paused_grants.iter().any(|p| p.covers(g)) {
+                    commands.push(allow_command(&r.def.ritual, g));
+                }
+            }
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!(
+                    "ritual `{}` was updated and its grants are paused until confirmed:\n  {}",
+                    r.def.ritual,
+                    lines.join("\n  ")
+                ),
+            )
+            .with(json!({"missing": r.missing, "paused": true, "grant_commands": commands})));
+        }
         let commands: Vec<String> = r.missing.iter().map(|g| allow_command(&r.def.ritual, g)).collect();
         Err(RpcErr::new(
             "not_authorized",
