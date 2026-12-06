@@ -335,13 +335,7 @@ const SUMMARY_BYTES: usize = 300;
 /// A short, bounded description of changed paths for messages:
 /// `a.txt`, or `42 paths: a.txt, b.txt and 40 more`.
 pub(crate) fn change_summary(changed: &[String]) -> String {
-    fn cut(s: &str, max: usize) -> &str {
-        let mut end = s.len().min(max);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        &s[..end]
-    }
+    let cut = crate::util::truncate_bytes;
     match changed {
         [] => String::new(),
         [one] => cut(one, SUMMARY_BYTES).to_string(),

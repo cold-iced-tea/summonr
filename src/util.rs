@@ -39,7 +39,40 @@ pub fn now_ms() -> i64 {
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Prefix of `s` at most `max_bytes` bytes long, cut on a UTF-8 char boundary.
+pub(crate) fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Prefix of `s` at most `max_chars` Unicode scalar values long.
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        s.chars().take(max_chars).collect()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Shorten a hex digest or identifier to at most `len` bytes on a UTF-8 boundary.
+pub(crate) fn short_hash(h: &str, len: usize) -> &str {
+    truncate_bytes(h, len)
+}
+
+/// Whether `value` is a full Git commit SHA (40-char SHA-1 or 64-char SHA-256 hex).
+pub(crate) fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn new_id(prefix: &str) -> String {
@@ -289,7 +322,7 @@ impl Paths {
                 if let Ok(r) = std::env::var("XDG_RUNTIME_DIR") {
                     runtime = PathBuf::from(r).join(format!(
                         "summonr-{}",
-                        &sha256_hex(h.to_string_lossy().as_bytes())[..12]
+                        short_hash(&sha256_hex(h.to_string_lossy().as_bytes()), 12)
                     ));
                 }
             }

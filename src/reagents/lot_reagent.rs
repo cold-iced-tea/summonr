@@ -112,14 +112,7 @@ fn combine_sources(contributions: &[EntropyContribution]) -> ([u8; 32], Vec<&'st
     (h.finalize().into(), names)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+use crate::util::hex as hex_encode;
 
 /// Deterministic counter-mode SHA-256 stream derived from the 32-byte seed,
 /// with rejection sampling for exact uniformity.

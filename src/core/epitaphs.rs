@@ -17,9 +17,7 @@ pub(super) use crate::epitaph::ZEROS;
 const LEGACY_MANA_PIECE: &str = "essence";
 pub(super) const PIECES: [&str; 5] = ["inputs", "result", "error", "mana", "cleanup"];
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
+use crate::util::hex;
 
 /// Fingerprint `bytes` with a fresh salt, keeping the salt beside the elegy.
 fn fingerprint_part(tx: &rusqlite::Transaction, run: &str, part: &str, bytes: &[u8]) -> rusqlite::Result<String> {
