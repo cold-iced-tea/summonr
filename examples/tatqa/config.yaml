@@ -1,0 +1,12 @@
+# Owner-configured deterministic calculator for the TAT-QA example.
+# Replace /path/to/summonr with your checkout path when running standalone.
+commands:
+  tatqa-calc:
+    program: python3
+    args: ["/path/to/summonr/examples/tatqa/tatqa-calc.py", "--expr=${expression}"]
+    stdin: context
+    cwd: /tmp
+    effect: read
+    params:
+      expression: {max_length: 300}
+      context: {max_length: 65536}

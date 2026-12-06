@@ -46,9 +46,9 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "demo",
-        usage: "demo [--repo PATH] [--since DATE] [--yes] [--json] [--model M] | demo --boundaries [--yes] [--json] [--model M]",
-        flags: &["--repo", "--since", "--boundaries", "--yes", "--json", "--model"],
-        examples: &["summonr demo --model ollama/qwen3:4b", "summonr demo --yes --json"],
+        usage: "demo [--repo PATH] [--since DATE] [--yes] [--json] [--model M] | demo --benchmark [--json] [--model M] | demo --boundaries [--yes] [--json] [--model M]",
+        flags: &["--repo", "--since", "--benchmark", "--boundaries", "--yes", "--json", "--model"],
+        examples: &["summonr demo", "summonr demo --benchmark --model ollama/qwen3:4b", "summonr demo --yes --json"],
         data: &[
             ("history", "commit, author and file counts computed from Git history"),
             ("model_response", "the model's structured release notes or boundary-demo response"),

@@ -50,6 +50,7 @@
 
 - [Overview](examples/index.md)
   - [An AI on-call engineer](examples/on-call.md)
+  - [TAT-QA: let code do the arithmetic](examples/tatqa.md)
   - [Check a service manifest](examples/check-manifest.md)
   - [Read a receipt, add in code](examples/receipt-total.md)
   - [Route a contact form](examples/route-form.md)

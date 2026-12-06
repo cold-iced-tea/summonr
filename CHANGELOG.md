@@ -8,6 +8,11 @@ All notable changes to Summonr are documented in this file.
 
 - **Child processes no longer inherit your ambient environment.** `git`, `gh`, `trial`, `cmd`, `mcp`, `wasm`, and `tsa` child processes clear the environment (`env_clear()`) and inherit only a minimal non-secret baseline (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `USER`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR`). If your workflows need credentials or agent sockets, allowlist them explicitly in `config.yaml`: `git_env: [SSH_AUTH_SOCK]`, `gh_env: [GH_TOKEN]`, or `repos.<name>.test_env`. Summonr's own sensitive variables remain refused.
 
+### Demo
+
+- With no model found, `summonr demo` replays a real recorded run (local Gemma 4 26B, 2026-12-05) of five TAT-QA questions offline, labelled as a replay, instead of exiting 8. It verifies the cassette and makes no model calls. `summonr demo --benchmark` runs the same five questions live with your model.
+- New example `examples/tatqa/` and the book page "TAT-QA: let code do the arithmetic", with the 300-question result: direct 53.0%, chain of thought 57.3%, Summonr 78.0% exact match, on one local model.
+
 ### Security
 
 - State, runtime, and config directories are created with mode `0700`, and `summonr.db` / `-wal` / `-shm` with mode `0600`. Existing installs with looser permissions are tightened on core startup and logged once.

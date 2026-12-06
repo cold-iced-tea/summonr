@@ -302,7 +302,11 @@ fn demo_honors_configured_and_explicit_models() {
 #[test]
 fn demo_refuses_fake_or_missing_inference_before_creating_a_workspace() {
     let fixture = Fixture::new(&[]);
-    for args in [&[][..], &["--model", "mock/keyword"][..]] {
+    for args in [
+        &["--boundaries"][..],
+        &["--benchmark"][..],
+        &["--model", "mock/keyword"][..],
+    ] {
         let output = fixture
             .demo()
             .env("TMPDIR", &fixture.path)
@@ -310,7 +314,7 @@ fn demo_refuses_fake_or_missing_inference_before_creating_a_workspace() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(8), "{output:?}");
+        assert_eq!(output.status.code(), Some(8), "{args:?}: {output:?}");
         let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert!(envelope["error"]["message"]
             .as_str()
@@ -323,6 +327,45 @@ fn demo_refuses_fake_or_missing_inference_before_creating_a_workspace() {
         .collect();
     assert_eq!(entries, ["config"]);
     assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn demo_without_model_replays_recorded_tatqa_run_and_exits_0() {
+    let fixture = Fixture::new(&[]);
+    // 1. Human-readable output
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_summonr"));
+    cmd.arg("demo")
+        .env("SUMMONR_HOME", &fixture.path)
+        .env("OLLAMA_HOST", format!("http://{}", fixture.endpoint))
+        .env("TMPDIR", &fixture.path)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY");
+    let text_out = cmd.output().unwrap();
+    assert_eq!(text_out.status.code(), Some(0), "{text_out:?}");
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    let first_line = stdout.lines().next().unwrap_or("");
+    assert!(
+        first_line.starts_with("No model found: replaying a real recorded run (Gemma 4 26B, 2026-12-05). Get a model to run it live:"),
+        "unexpected first line: {first_line}"
+    );
+    assert!(stdout.contains("78.0%"), "{stdout}");
+    assert!(stdout.contains("0 live model calls"), "{stdout}");
+
+    // 2. JSON output
+    let json_out = fixture
+        .demo()
+        .env("TMPDIR", &fixture.path)
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0), "{json_out:?}");
+    let data = result(&json_out.stdout);
+    assert_eq!(data["mode"], "replay");
+    assert_eq!(data["live_model_calls"], 0);
+    assert_eq!(data["total"], 5);
+    assert_eq!(data["matched"], 4);
+    assert_eq!(data["refused"], 1);
+    assert_eq!(data["chain_verified"], true);
+    assert_eq!(data["cleaned_up"], true);
 }
 
 const DRAFT: &str = "RELEASE-NOTES.draft.md";

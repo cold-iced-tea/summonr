@@ -1,0 +1,449 @@
+{
+  "cassette_version": 2,
+  "entries": [
+    {
+      "kind": "model",
+      "step": "items[0]/plan",
+      "model": "openai/local-worker",
+      "request_hash": "4b5ee8b8e560d72312470c2d9a0fb4d49d117a10026a60434d805424c7705c01",
+      "payload": {
+        "max_tokens": 60000,
+        "messages": [
+          {
+            "content": "You answer questions about a company's financial report, given as a table and paragraphs.\nDo not calculate. Write the calculation as an arithmetic expression using only numbers copied exactly\nfrom the report, + - * / and parentheses. Leave out currency signs, percent signs and thousands\nseparators; write a negative value shown in parentheses with a minus sign.\nRead the question's wording literally:\n- \"change\", \"difference\", \"increase\" or \"decrease\" without the word percentage: later minus earlier,\n  in the report's own unit. \"Change from 2018 to 2019\" is 2019 value - 2018 value.\n- \"percentage change\" or \"% change\": (later - earlier) / earlier * 100.\n- \"average\": the sum divided by how many values.\n- \"ratio\" or \"proportion\": the first named value divided by the second.\nKeep the report's signs: a value shown as a loss or in parentheses is negative.\nAlso give the scale of the result: percent if the answer is a percentage; otherwise the unit the report\nstates for those numbers (thousand, million or billion, from the table header or the text), or none if\nit states no unit.\nAnswer with JSON only.",
+            "role": "system"
+          },
+          {
+            "content": "TABLE\n |  | Year Ended December 31, | \n | 2019 | 2018 | 2017\nBalance at January 1 | $1,402 | $1,271 | $276\nIncreases for tax positions related to the current year | — | 131 | 995\nDecreases for tax positions related to the current year | (1,402) | — | —\nBalance at December 31 | $— | $1,402 | $1,271\n\nTEXT\n[1] A reconciliation of the beginning and ending amount of unrecognized tax benefits is as follows (in thousands):\n[2] The provision for uncertain tax positions relates to business in territories outside of the US.\n[3] The Company’s policy is to classify interest and penalties on uncertain tax positions as a component of tax expense. The Company does not expect the change in uncertain tax positions to have a material impact on its financial position, results of operations, or liquidity.\n[4] The Company is subject to US federal income tax as well as to income tax in multiple state and foreign jurisdictions, including the UK. Federal income tax returns of the Company are subject to IRS examination for the 2016 through 2019 tax years. State income tax returns are subject to examination for the 2015 through 2019 tax years.\n[5] Currently, an audit is occurring in the United Kingdom for the year ended December 31, 2017. There are no ongoing audits in any other significant foreign tax jurisdictions.\n\nQUESTION: What is the change in balance between 2017 and 2018 at January 1?\n",
+            "role": "user"
+          }
+        ],
+        "model": "local-worker",
+        "response_format": {
+          "json_schema": {
+            "name": "summonr_output",
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "expression": {
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "scale": {
+                  "enum": [
+                    "none",
+                    "thousand",
+                    "million",
+                    "billion",
+                    "percent"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expression",
+                "scale"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          },
+          "type": "json_schema"
+        },
+        "stream": false,
+        "temperature": 0
+      },
+      "content": "{\"expression\": \"1271 - 276\", \"scale\": \"thousand\"}",
+      "prompt_tokens": 671,
+      "output_tokens": 26,
+      "status": "ok"
+    },
+    {
+      "kind": "tool",
+      "operation": "cmd.read",
+      "request_hash": "2dff1a3985d73093e8481e054e9bc41ba8f462fbef2349482cc639b85bb41c5f",
+      "arguments": {
+        "command": "tatqa-calc",
+        "params": {
+          "context": "TABLE\n |  | Year Ended December 31, | \n | 2019 | 2018 | 2017\nBalance at January 1 | $1,402 | $1,271 | $276\nIncreases for tax positions related to the current year | — | 131 | 995\nDecreases for tax positions related to the current year | (1,402) | — | —\nBalance at December 31 | $— | $1,402 | $1,271\n\nTEXT\n[1] A reconciliation of the beginning and ending amount of unrecognized tax benefits is as follows (in thousands):\n[2] The provision for uncertain tax positions relates to business in territories outside of the US.\n[3] The Company’s policy is to classify interest and penalties on uncertain tax positions as a component of tax expense. The Company does not expect the change in uncertain tax positions to have a material impact on its financial position, results of operations, or liquidity.\n[4] The Company is subject to US federal income tax as well as to income tax in multiple state and foreign jurisdictions, including the UK. Federal income tax returns of the Company are subject to IRS examination for the 2016 through 2019 tax years. State income tax returns are subject to examination for the 2015 through 2019 tax years.\n[5] Currently, an audit is occurring in the United Kingdom for the year ended December 31, 2017. There are no ongoing audits in any other significant foreign tax jurisdictions.",
+          "expression": "1271 - 276"
+        }
+      },
+      "output": {
+        "code": 0,
+        "command": "tatqa-calc",
+        "json": {
+          "numbers": [
+            "1271",
+            "276"
+          ],
+          "rounded": 995.0,
+          "ungrounded": [],
+          "value": 995.0
+        },
+        "passed": true,
+        "stderr": "",
+        "stdout": "{\"value\": 995.0, \"rounded\": 995.0, \"numbers\": [\"1271\", \"276\"], \"ungrounded\": []}",
+        "tail": "{\"value\": 995.0, \"rounded\": 995.0, \"numbers\": [\"1271\", \"276\"], \"ungrounded\": []}"
+      },
+      "error": null
+    },
+    {
+      "kind": "model",
+      "step": "items[1]/plan",
+      "model": "openai/local-worker",
+      "request_hash": "1ce978979b78ec30f84cf78ef5fd4141a23f8e7c8495eb78be2a3cb62194b0c6",
+      "payload": {
+        "max_tokens": 59303,
+        "messages": [
+          {
+            "content": "You answer questions about a company's financial report, given as a table and paragraphs.\nDo not calculate. Write the calculation as an arithmetic expression using only numbers copied exactly\nfrom the report, + - * / and parentheses. Leave out currency signs, percent signs and thousands\nseparators; write a negative value shown in parentheses with a minus sign.\nRead the question's wording literally:\n- \"change\", \"difference\", \"increase\" or \"decrease\" without the word percentage: later minus earlier,\n  in the report's own unit. \"Change from 2018 to 2019\" is 2019 value - 2018 value.\n- \"percentage change\" or \"% change\": (later - earlier) / earlier * 100.\n- \"average\": the sum divided by how many values.\n- \"ratio\" or \"proportion\": the first named value divided by the second.\nKeep the report's signs: a value shown as a loss or in parentheses is negative.\nAlso give the scale of the result: percent if the answer is a percentage; otherwise the unit the report\nstates for those numbers (thousand, million or billion, from the table header or the text), or none if\nit states no unit.\nAnswer with JSON only.",
+            "role": "system"
+          },
+          {
+            "content": "TABLE\n |  | Year Ended February 28, | \n | 2019 | 2018 | 2017\nUnited States | 268,453 | 265,613 | 259,974\nEurope, Middle East and Africa | 49,496 | 45,830 | 49,918\nSouth America | 15,134 | 20,699 | 17,738\nCanada | 9,815 | 14,958 | 8,412\nAsia and Pacific Rim | 13,958 | 12,873 | 8,967\nAll other | 6,944 | 5,939 | 6,093\n | 363,800 | 365,912 | 351,102\n\nTEXT\n[1] Revenue by geographic area are as follows (in thousands):\n[2] Revenues by geographic area are based upon the country of billing. The geographic location of distributors and OEM customers may be different from the geographic location of the ultimate end users of the products and services provided by us. No single non-U.S. country accounted for more than 10% of our revenue in fiscal years ended February 28, 2019, 2018 and 2017.\n\nQUESTION: What is the revenue from Canada in 2019 as a percentage of the total revenue in 2019?\n",
+            "role": "user"
+          }
+        ],
+        "model": "local-worker",
+        "response_format": {
+          "json_schema": {
+            "name": "summonr_output",
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "expression": {
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "scale": {
+                  "enum": [
+                    "none",
+                    "thousand",
+                    "million",
+                    "billion",
+                    "percent"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expression",
+                "scale"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          },
+          "type": "json_schema"
+        },
+        "stream": false,
+        "temperature": 0
+      },
+      "content": "{\"expression\": \"9815 / 363800 * 100\", \"scale\": \"percent\"}",
+      "prompt_tokens": 657,
+      "output_tokens": 34,
+      "status": "ok"
+    },
+    {
+      "kind": "tool",
+      "operation": "cmd.read",
+      "request_hash": "a10d8c7e4a53ec4e5e216f9121754681329c62f8acb0d49fe778ffab7d8fcd9c",
+      "arguments": {
+        "command": "tatqa-calc",
+        "params": {
+          "context": "TABLE\n |  | Year Ended February 28, | \n | 2019 | 2018 | 2017\nUnited States | 268,453 | 265,613 | 259,974\nEurope, Middle East and Africa | 49,496 | 45,830 | 49,918\nSouth America | 15,134 | 20,699 | 17,738\nCanada | 9,815 | 14,958 | 8,412\nAsia and Pacific Rim | 13,958 | 12,873 | 8,967\nAll other | 6,944 | 5,939 | 6,093\n | 363,800 | 365,912 | 351,102\n\nTEXT\n[1] Revenue by geographic area are as follows (in thousands):\n[2] Revenues by geographic area are based upon the country of billing. The geographic location of distributors and OEM customers may be different from the geographic location of the ultimate end users of the products and services provided by us. No single non-U.S. country accounted for more than 10% of our revenue in fiscal years ended February 28, 2019, 2018 and 2017.",
+          "expression": "9815 / 363800 * 100"
+        }
+      },
+      "output": {
+        "code": 0,
+        "command": "tatqa-calc",
+        "json": {
+          "numbers": [
+            "9815",
+            "363800",
+            "100"
+          ],
+          "rounded": 2.7,
+          "ungrounded": [],
+          "value": 2.6979109400769654
+        },
+        "passed": true,
+        "stderr": "",
+        "stdout": "{\"value\": 2.6979109400769654, \"rounded\": 2.7, \"numbers\": [\"9815\", \"363800\", \"100\"], \"ungrounded\": []}",
+        "tail": "{\"value\": 2.6979109400769654, \"rounded\": 2.7, \"numbers\": [\"9815\", \"363800\", \"100\"], \"ungrounded\": []}"
+      },
+      "error": null
+    },
+    {
+      "kind": "model",
+      "step": "items[2]/plan",
+      "model": "openai/local-worker",
+      "request_hash": "9a195181f1b96a3b583df387dfdf2871be664c08eb53095110a014c07f78a9e5",
+      "payload": {
+        "max_tokens": 58612,
+        "messages": [
+          {
+            "content": "You answer questions about a company's financial report, given as a table and paragraphs.\nDo not calculate. Write the calculation as an arithmetic expression using only numbers copied exactly\nfrom the report, + - * / and parentheses. Leave out currency signs, percent signs and thousands\nseparators; write a negative value shown in parentheses with a minus sign.\nRead the question's wording literally:\n- \"change\", \"difference\", \"increase\" or \"decrease\" without the word percentage: later minus earlier,\n  in the report's own unit. \"Change from 2018 to 2019\" is 2019 value - 2018 value.\n- \"percentage change\" or \"% change\": (later - earlier) / earlier * 100.\n- \"average\": the sum divided by how many values.\n- \"ratio\" or \"proportion\": the first named value divided by the second.\nKeep the report's signs: a value shown as a loss or in parentheses is negative.\nAlso give the scale of the result: percent if the answer is a percentage; otherwise the unit the report\nstates for those numbers (thousand, million or billion, from the table header or the text), or none if\nit states no unit.\nAnswer with JSON only.",
+            "role": "system"
+          },
+          {
+            "content": "TABLE\n |  | Year Ended December 31, 2019 |  | \n | Activision | Blizzard | King | Total\nSegment Revenues |  |  |  | \nNet revenues from external customers | $2,219 | $1,676 | $2,031 | $5,926\nIntersegment net revenues (1) | — | 43 | — | 43\nSegment net revenues | $2,219 | $1,719 | $2,031 | $5,969\nSegment operating income | $850 | $464 | $740 | $2,054\n |  | Year Ended December 31, 2018 |  | \n | Activision | Blizzard | King | Total\nSegment Revenues |  |  |  | \nNet revenues from external customers | $2,458 | $2,238 | $2,086 | $6,782\nIntersegment net revenues (1) | — | 53 | — | 53\nSegment net revenues | $2,458 | $2,291 | $2,086 | $6,835\nSegment operating income | $1,011 | $685 | $750 | $2,446\n |  | Year Ended December 31, 2017 |  | \n | Activision | Blizzard | King | Total\nSegment Revenues |  |  |  | \nNet revenues from external customers | $2,628 | $2,120 | $1,998 | $6,746\nIntersegment net revenues (1) | — | 19 | — | 19\nSegment net revenues | $2,628 | $2,139 | $1,998 | $6,765\nSegment operating income | $1,005 | $712 | $700 | $2,417\n\nTEXT\n[1] Information on the reportable segment net revenues and segment operating income are presented below (amounts in millions):\n[2] (1) Intersegment revenues reflect licensing and service fees charged between segments.\n\nQUESTION: What is the percentage change in total segment net revenues between 2018 and 2019?\n",
+            "role": "user"
+          }
+        ],
+        "model": "local-worker",
+        "response_format": {
+          "json_schema": {
+            "name": "summonr_output",
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "expression": {
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "scale": {
+                  "enum": [
+                    "none",
+                    "thousand",
+                    "million",
+                    "billion",
+                    "percent"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expression",
+                "scale"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          },
+          "type": "json_schema"
+        },
+        "stream": false,
+        "temperature": 0
+      },
+      "content": "{\"expression\": \"(5969 - 6835) / 6835 * 100\", \"scale\": \"percent\"}",
+      "prompt_tokens": 826,
+      "output_tokens": 39,
+      "status": "ok"
+    },
+    {
+      "kind": "tool",
+      "operation": "cmd.read",
+      "request_hash": "4bfb229124816076850bb2c6cfdc887516b842cf0accde23ab355f12624c74a8",
+      "arguments": {
+        "command": "tatqa-calc",
+        "params": {
+          "context": "TABLE\n |  | Year Ended December 31, 2019 |  | \n | Activision | Blizzard | King | Total\nSegment Revenues |  |  |  | \nNet revenues from external customers | $2,219 | $1,676 | $2,031 | $5,926\nIntersegment net revenues (1) | — | 43 | — | 43\nSegment net revenues | $2,219 | $1,719 | $2,031 | $5,969\nSegment operating income | $850 | $464 | $740 | $2,054\n |  | Year Ended December 31, 2018 |  | \n | Activision | Blizzard | King | Total\nSegment Revenues |  |  |  | \nNet revenues from external customers | $2,458 | $2,238 | $2,086 | $6,782\nIntersegment net revenues (1) | — | 53 | — | 53\nSegment net revenues | $2,458 | $2,291 | $2,086 | $6,835\nSegment operating income | $1,011 | $685 | $750 | $2,446\n |  | Year Ended December 31, 2017 |  | \n | Activision | Blizzard | King | Total\nSegment Revenues |  |  |  | \nNet revenues from external customers | $2,628 | $2,120 | $1,998 | $6,746\nIntersegment net revenues (1) | — | 19 | — | 19\nSegment net revenues | $2,628 | $2,139 | $1,998 | $6,765\nSegment operating income | $1,005 | $712 | $700 | $2,417\n\nTEXT\n[1] Information on the reportable segment net revenues and segment operating income are presented below (amounts in millions):\n[2] (1) Intersegment revenues reflect licensing and service fees charged between segments.",
+          "expression": "(5969 - 6835) / 6835 * 100"
+        }
+      },
+      "output": {
+        "code": 0,
+        "command": "tatqa-calc",
+        "json": {
+          "numbers": [
+            "5969",
+            "6835",
+            "6835",
+            "100"
+          ],
+          "rounded": -12.67,
+          "ungrounded": [],
+          "value": -12.670080468178494
+        },
+        "passed": true,
+        "stderr": "",
+        "stdout": "{\"value\": -12.670080468178494, \"rounded\": -12.67, \"numbers\": [\"5969\", \"6835\", \"6835\", \"100\"], \"ungrounded\": []}",
+        "tail": "{\"value\": -12.670080468178494, \"rounded\": -12.67, \"numbers\": [\"5969\", \"6835\", \"6835\", \"100\"], \"ungrounded\": []}"
+      },
+      "error": null
+    },
+    {
+      "kind": "model",
+      "step": "items[3]/plan",
+      "model": "openai/local-worker",
+      "request_hash": "3300e8291530af54625be86d371ae71002b6ead082365a5e73de21011471abbb",
+      "payload": {
+        "max_tokens": 57747,
+        "messages": [
+          {
+            "content": "You answer questions about a company's financial report, given as a table and paragraphs.\nDo not calculate. Write the calculation as an arithmetic expression using only numbers copied exactly\nfrom the report, + - * / and parentheses. Leave out currency signs, percent signs and thousands\nseparators; write a negative value shown in parentheses with a minus sign.\nRead the question's wording literally:\n- \"change\", \"difference\", \"increase\" or \"decrease\" without the word percentage: later minus earlier,\n  in the report's own unit. \"Change from 2018 to 2019\" is 2019 value - 2018 value.\n- \"percentage change\" or \"% change\": (later - earlier) / earlier * 100.\n- \"average\": the sum divided by how many values.\n- \"ratio\" or \"proportion\": the first named value divided by the second.\nKeep the report's signs: a value shown as a loss or in parentheses is negative.\nAlso give the scale of the result: percent if the answer is a percentage; otherwise the unit the report\nstates for those numbers (thousand, million or billion, from the table header or the text), or none if\nit states no unit.\nAnswer with JSON only.",
+            "role": "system"
+          },
+          {
+            "content": "TABLE\n | FY19 EAIP NEO Payout Amounts |  |  |  | \nNEO | Base Salary | Annual Incentive Target (%) | Company Performance Funding (%) | Individual Performance Factor (%) | Individual Payout Amount ($)(4)\nGregory S. Clark(1) | 1,000,000 | 150 | n/a | n/a | 0\nNicholas R. Noviello(2) | 650,000 | 100 | n/a | n/a | 487,500\nAmy L. Cappellanti-Wolf(3) | 440,000 | 70 | 35.6 | 100 | 109,648\nSamir Kapuria(3) | 450,000 | 100 | 35.6 | 100 | 152,172\nScott C. Taylor(3) | 600,000 | 100 | 35.6 | 100 | 213,600\n\nTEXT\n[1] (1) Mr. Clark did not receive a FY19 EAIP payout.\n[2] (2) Pursuant to the terms of Mr. Noviello’s Transition Services Agreement dated January 31, 2019 (the ‘‘Transition Services Agreement’’), Mr. Noviello received 75% of his target FY19 EAIP amount under the Company’s Executive Severance Plan because it was greater than the amount that he would have earned under the FY19 EAIP irrespective of individual performance.\n[3] (3) Ms. Cappellanti-Wolf and Messrs. Kapuria and Taylor each earned an individual performance factor of 100%. In determining the appropriate individual performance factor for each of these executives, the Compensation Committee, with recommendation of the CEO, considered leadership, contributions to NortonLifeLock’s achievement of its goals, and strategic planning among other factors.\n[4] (4) The Compensation Committee did not exercise its discretion to reduce any payouts.\n\nQUESTION: What is the average FY19 individual payout amount?\n",
+            "role": "user"
+          }
+        ],
+        "model": "local-worker",
+        "response_format": {
+          "json_schema": {
+            "name": "summonr_output",
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "expression": {
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "scale": {
+                  "enum": [
+                    "none",
+                    "thousand",
+                    "million",
+                    "billion",
+                    "percent"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expression",
+                "scale"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          },
+          "type": "json_schema"
+        },
+        "stream": false,
+        "temperature": 0
+      },
+      "content": "{\"expression\": \"(0 + 487500 + 109648 + 152172 + 213600) / 5\", \"scale\": \"thousand\"}",
+      "prompt_tokens": 774,
+      "output_tokens": 54,
+      "status": "ok"
+    },
+    {
+      "kind": "tool",
+      "operation": "cmd.read",
+      "request_hash": "699f64dc6c20489c4f6f3ce1423e6a154d688add4717952001755e3466026410",
+      "arguments": {
+        "command": "tatqa-calc",
+        "params": {
+          "context": "TABLE\n | FY19 EAIP NEO Payout Amounts |  |  |  | \nNEO | Base Salary | Annual Incentive Target (%) | Company Performance Funding (%) | Individual Performance Factor (%) | Individual Payout Amount ($)(4)\nGregory S. Clark(1) | 1,000,000 | 150 | n/a | n/a | 0\nNicholas R. Noviello(2) | 650,000 | 100 | n/a | n/a | 487,500\nAmy L. Cappellanti-Wolf(3) | 440,000 | 70 | 35.6 | 100 | 109,648\nSamir Kapuria(3) | 450,000 | 100 | 35.6 | 100 | 152,172\nScott C. Taylor(3) | 600,000 | 100 | 35.6 | 100 | 213,600\n\nTEXT\n[1] (1) Mr. Clark did not receive a FY19 EAIP payout.\n[2] (2) Pursuant to the terms of Mr. Noviello’s Transition Services Agreement dated January 31, 2019 (the ‘‘Transition Services Agreement’’), Mr. Noviello received 75% of his target FY19 EAIP amount under the Company’s Executive Severance Plan because it was greater than the amount that he would have earned under the FY19 EAIP irrespective of individual performance.\n[3] (3) Ms. Cappellanti-Wolf and Messrs. Kapuria and Taylor each earned an individual performance factor of 100%. In determining the appropriate individual performance factor for each of these executives, the Compensation Committee, with recommendation of the CEO, considered leadership, contributions to NortonLifeLock’s achievement of its goals, and strategic planning among other factors.\n[4] (4) The Compensation Committee did not exercise its discretion to reduce any payouts.",
+          "expression": "(0 + 487500 + 109648 + 152172 + 213600) / 5"
+        }
+      },
+      "output": {
+        "code": 0,
+        "command": "tatqa-calc",
+        "json": {
+          "numbers": [
+            "0",
+            "487500",
+            "109648",
+            "152172",
+            "213600",
+            "5"
+          ],
+          "rounded": 192584.0,
+          "ungrounded": [
+            "5"
+          ],
+          "value": 192584.0
+        },
+        "passed": true,
+        "stderr": "",
+        "stdout": "{\"value\": 192584.0, \"rounded\": 192584.0, \"numbers\": [\"0\", \"487500\", \"109648\", \"152172\", \"213600\", \"5\"], \"ungrounded\": [\"5\"]}",
+        "tail": "{\"value\": 192584.0, \"rounded\": 192584.0, \"numbers\": [\"0\", \"487500\", \"109648\", \"152172\", \"213600\", \"5\"], \"ungrounded\": [\"5\"]}"
+      },
+      "error": null
+    },
+    {
+      "kind": "model",
+      "step": "items[4]/plan",
+      "model": "openai/local-worker",
+      "request_hash": "81339a5ab14ede89fedf222beaa3b0c36e8d183d1818b5e8dbe2409e9ca38765",
+      "payload": {
+        "max_tokens": 56919,
+        "messages": [
+          {
+            "content": "You answer questions about a company's financial report, given as a table and paragraphs.\nDo not calculate. Write the calculation as an arithmetic expression using only numbers copied exactly\nfrom the report, + - * / and parentheses. Leave out currency signs, percent signs and thousands\nseparators; write a negative value shown in parentheses with a minus sign.\nRead the question's wording literally:\n- \"change\", \"difference\", \"increase\" or \"decrease\" without the word percentage: later minus earlier,\n  in the report's own unit. \"Change from 2018 to 2019\" is 2019 value - 2018 value.\n- \"percentage change\" or \"% change\": (later - earlier) / earlier * 100.\n- \"average\": the sum divided by how many values.\n- \"ratio\" or \"proportion\": the first named value divided by the second.\nKeep the report's signs: a value shown as a loss or in parentheses is negative.\nAlso give the scale of the result: percent if the answer is a percentage; otherwise the unit the report\nstates for those numbers (thousand, million or billion, from the table header or the text), or none if\nit states no unit.\nAnswer with JSON only.",
+            "role": "system"
+          },
+          {
+            "content": "TABLE\n | Level 1 | Level 2 | Level 3 | Total\n | RMB’Million | RMB’Million | RMB’Million | RMB’Million\nAs at 31 December 2019 |  |  |  | \nFVPL | 14,766 | 5,091 | 116,079 | 135,936\nFVOCI | 74,707 | – | 7,014 | 81,721\nOFA | – | 375 | – | 375\nOther financial liabilities | – | 523 | 1,873 | 2,396\nAs at 31 December 2018 |  |  |  | \nFVPL | 10,875 | 5,009 | 81,993 | 97,877\nFVOCI | 41,578 | – | 1,941 | 43,519\nOFA | – | 2,032 | – | 2,032\nOther financial liabilities | – | 40 | 4,466 | 4,506\n\nTEXT\n[1] 3.3 Fair value estimation The table below analyses the Group’s financial instruments carried at fair value as at 31 December 2019 by level of the inputs to valuation techniques used to measure fair value. Such inputs are categorised into three levels within a fair value hierarchy as follows:\n[2] Quoted prices (unadjusted) in active markets for identical assets or liabilities (level 1);\n[3] Inputs other than quoted prices included within level 1 that are observable for the asset or liability, either directly (that is, as prices) or indirectly (that is, derived from prices) (level 2); and\n[4] Inputs for the asset or liability that are not based on observable market data (that is, unobservable inputs) (level 3).\n[5] The fair value of financial instruments traded in active markets is determined with reference to quoted market prices at the end of the reporting period. A market is regarded as active if quoted prices are readily and regularly available from an exchange, dealer, broker, industry group, pricing service, or regulatory agency, and those prices represent actual and regularly occurring market transactions on an arm’s length basis. These instruments are included in level 1.\n[6] The fair value of financial instruments that are not traded in an active market is determined by using valuation techniques. These valuation techniques maximise the use of observable market data where it is available and rely as little as possible on entity specific estimates. If all significant inputs required for evaluating the fair value of a financial instrument are observable, the instrument is included in level 2.\n[7] If one or more of the significant inputs are not based on observable market data, the instrument is included in level 3.\n[8] Specific valuation techniques used to value financial instruments mainly include: • Dealer quotes for similar instruments; • The fair value of interest rate swaps is calculated as the present value of the estimated future cash flows based on observable yield curves; and • Other techniques, such as discounted cash flow analysis, are used to determine fair value for financial instruments.\n\nQUESTION: How much did the level 1 FVOCI change by from 2018 year end to 2019 year end?\n",
+            "role": "user"
+          }
+        ],
+        "model": "local-worker",
+        "response_format": {
+          "json_schema": {
+            "name": "summonr_output",
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "expression": {
+                  "maxLength": 300,
+                  "type": "string"
+                },
+                "scale": {
+                  "enum": [
+                    "none",
+                    "thousand",
+                    "million",
+                    "billion",
+                    "percent"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "expression",
+                "scale"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          },
+          "type": "json_schema"
+        },
+        "stream": false,
+        "temperature": 0
+      },
+      "content": "{\"expression\": \"74707 - 41578\", \"scale\": \"million\"}",
+      "prompt_tokens": 1046,
+      "output_tokens": 29,
+      "status": "ok"
+    },
+    {
+      "kind": "tool",
+      "operation": "cmd.read",
+      "request_hash": "5e0f893f4633b3b1e3fca0c0d340d451c0652429f41619f1db4ba4291e0cd833",
+      "arguments": {
+        "command": "tatqa-calc",
+        "params": {
+          "context": "TABLE\n | Level 1 | Level 2 | Level 3 | Total\n | RMB’Million | RMB’Million | RMB’Million | RMB’Million\nAs at 31 December 2019 |  |  |  | \nFVPL | 14,766 | 5,091 | 116,079 | 135,936\nFVOCI | 74,707 | – | 7,014 | 81,721\nOFA | – | 375 | – | 375\nOther financial liabilities | – | 523 | 1,873 | 2,396\nAs at 31 December 2018 |  |  |  | \nFVPL | 10,875 | 5,009 | 81,993 | 97,877\nFVOCI | 41,578 | – | 1,941 | 43,519\nOFA | – | 2,032 | – | 2,032\nOther financial liabilities | – | 40 | 4,466 | 4,506\n\nTEXT\n[1] 3.3 Fair value estimation The table below analyses the Group’s financial instruments carried at fair value as at 31 December 2019 by level of the inputs to valuation techniques used to measure fair value. Such inputs are categorised into three levels within a fair value hierarchy as follows:\n[2] Quoted prices (unadjusted) in active markets for identical assets or liabilities (level 1);\n[3] Inputs other than quoted prices included within level 1 that are observable for the asset or liability, either directly (that is, as prices) or indirectly (that is, derived from prices) (level 2); and\n[4] Inputs for the asset or liability that are not based on observable market data (that is, unobservable inputs) (level 3).\n[5] The fair value of financial instruments traded in active markets is determined with reference to quoted market prices at the end of the reporting period. A market is regarded as active if quoted prices are readily and regularly available from an exchange, dealer, broker, industry group, pricing service, or regulatory agency, and those prices represent actual and regularly occurring market transactions on an arm’s length basis. These instruments are included in level 1.\n[6] The fair value of financial instruments that are not traded in an active market is determined by using valuation techniques. These valuation techniques maximise the use of observable market data where it is available and rely as little as possible on entity specific estimates. If all significant inputs required for evaluating the fair value of a financial instrument are observable, the instrument is included in level 2.\n[7] If one or more of the significant inputs are not based on observable market data, the instrument is included in level 3.\n[8] Specific valuation techniques used to value financial instruments mainly include: • Dealer quotes for similar instruments; • The fair value of interest rate swaps is calculated as the present value of the estimated future cash flows based on observable yield curves; and • Other techniques, such as discounted cash flow analysis, are used to determine fair value for financial instruments.",
+          "expression": "74707 - 41578"
+        }
+      },
+      "output": {
+        "code": 0,
+        "command": "tatqa-calc",
+        "json": {
+          "numbers": [
+            "74707",
+            "41578"
+          ],
+          "rounded": 33129.0,
+          "ungrounded": [],
+          "value": 33129.0
+        },
+        "passed": true,
+        "stderr": "",
+        "stdout": "{\"value\": 33129.0, \"rounded\": 33129.0, \"numbers\": [\"74707\", \"41578\"], \"ungrounded\": []}",
+        "tail": "{\"value\": 33129.0, \"rounded\": 33129.0, \"numbers\": [\"74707\", \"41578\"], \"ungrounded\": []}"
+      },
+      "error": null
+    }
+  ]
+}
