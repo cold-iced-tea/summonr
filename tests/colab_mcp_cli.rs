@@ -114,7 +114,9 @@ impl Drop for FakeServers {
     }
 }
 
-fn read_http(stream: &mut std::net::TcpStream) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
+type HttpReq = (String, String, HashMap<String, String>, Vec<u8>);
+
+fn read_http(stream: &mut std::net::TcpStream) -> Option<HttpReq> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).ok()? == 0 {
