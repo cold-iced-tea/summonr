@@ -2320,7 +2320,9 @@ fn version_zero_upgrade_is_atomic_and_runs_only_once() {
          INSERT INTO principals VALUES ('old','remote','key','kid',0,NULL,'[]');
          CREATE TABLE patrons (unexpected);"
     ).unwrap();
-    assert!(Core::open(paths.clone()).is_err());
+    let failure = Core::open(paths.clone()).err().unwrap();
+    assert!(failure.contains("state migration 1 failed"), "{failure}");
+    assert!(failure.contains("\nnext: run `summonr audit verify --json`"), "{failure}");
     assert_eq!(db.query_row("SELECT name FROM principals", [], |r| r.get::<_, String>(0)).unwrap(), "old");
     assert_eq!(db.query_row("SELECT COUNT(*) FROM familiars", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     db.execute("DROP TABLE patrons", []).unwrap();
@@ -2333,7 +2335,10 @@ fn version_zero_upgrade_is_atomic_and_runs_only_once() {
     assert_eq!(reopened.dispatch("familiar_list", json!({})).unwrap()[0]["name"], "old");
     drop(reopened);
     db.pragma_update(None, "user_version", i32::MAX).unwrap();
-    assert!(Core::open(paths).is_err());
+    db.execute("DELETE FROM core_meta WHERE key='last_written_version'", []).unwrap();
+    let failure = Core::open(paths).err().unwrap();
+    assert!(failure.contains("writer version unknown"), "{failure}");
+    assert!(failure.contains(&format!("\nnext: {}", crate::rpc::VERSION_FIX)), "{failure}");
 }
 
 #[test]

@@ -78,6 +78,17 @@ pub(crate) fn open_core_log(paths: &Paths) -> std::io::Result<std::fs::File> {
         .open(paths.state.join("core.log"))
 }
 
+fn startup_refusal(paths: &Paths, offset: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut log = std::fs::File::open(paths.state.join("core.log")).ok()?;
+    log.seek(SeekFrom::Start(offset)).ok()?;
+    let mut text = String::new();
+    log.take(8192).read_to_string(&mut text).ok()?;
+    // Ignore progress messages preceding the final error from this launch.
+    let (_, message) = text.rsplit_once("summonr core: ")?;
+    Some(message.trim_end().to_string())
+}
+
 pub(crate) fn core_version_info() -> Value {
     serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "binary_path": binary_path()})
 }
@@ -274,13 +285,14 @@ impl Client {
         let log = open_core_log(paths).map_err(|e| {
             RpcErr::new("backend_unavailable", 8, format!("cannot open core log: {e}"))
         })?;
+        let log_start = log.metadata().map(|meta| meta.len()).ok();
         let mut command = std::process::Command::new(exe);
         if mcp {
             command.env(MCP_AUTOSTART, "1");
         } else {
             command.env_remove(MCP_AUTOSTART);
         }
-        command.arg("core")
+        let mut child = command.arg("core")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(log)
@@ -296,6 +308,15 @@ impl Client {
         while Instant::now() < deadline {
             if let Some(client) = Self::try_connect(paths) {
                 return Ok(client);
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                if let Some(client) = Self::try_connect(paths) {
+                    return Ok(client);
+                }
+                if let Some(message) = log_start.and_then(|offset| startup_refusal(paths, offset)) {
+                    return Err(RpcErr::new("backend_unavailable", 8, message));
+                }
+                break;
             }
             std::thread::sleep(Duration::from_millis(40));
         }

@@ -118,3 +118,24 @@ fn core_status_reports_an_old_core_once_in_json() {
     assert!(warning.contains("/home/alice/.cargo/bin/summonr"), "{warning}");
     fake.join().unwrap();
 }
+
+#[test]
+fn autostart_returns_the_migration_recovery_hint() {
+    let home = Home::new();
+    let state = home.0.join("state");
+    std::fs::create_dir(&state).unwrap();
+    let db = rusqlite::Connection::open(state.join("summonr.db")).unwrap();
+    db.pragma_update(None, "user_version", i32::MAX).unwrap();
+    drop(db);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .args(["grimoire", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(8), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = body["error"]["message"].as_str().unwrap();
+    assert!(error.contains("writer version unknown"), "{error}");
+    assert!(error.contains("\nnext: install the same binary everywhere"), "{error}");
+}

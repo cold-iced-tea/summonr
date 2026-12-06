@@ -617,7 +617,7 @@ impl Core {
         let mut db = Connection::open(&db_path)
             .map_err(|e| format!("cannot open the state database: {e}"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| startup_recovery(format!("cannot initialize state database: {e}")))?;
         migrate_schema(&mut db)?;
         db.execute(
             "INSERT INTO core_meta (key, value) VALUES ('last_written_version', ?1)
@@ -636,7 +636,7 @@ impl Core {
                 tightened.join(", ")
             );
         }
-        migrate_principal_key_folders(&paths)?;
+        migrate_principal_key_folders(&paths).map_err(startup_recovery)?;
         jobs::recover(&db).map_err(|e| e.message)?;
         // Work that was running when a previous core died cannot be shown as
         // done; its completion is unknown.
@@ -3839,29 +3839,38 @@ pub(crate) fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<()
     }
     let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(storage_error)?;
+    if let Some(last) = recorded_writer_version(&db).map_err(storage_error)?.filter(|last| last != version) {
+        return Err(RpcErr::new("core_version_mismatch", 8, format!(
+            "MCP binary version {version} differs from database writer version {last}\nnext: {}",
+            crate::rpc::VERSION_FIX,
+        )));
+    }
+    Ok(())
+}
+
+fn recorded_writer_version(db: &Connection) -> rusqlite::Result<Option<String>> {
     let has_meta: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='core_meta')",
         [], |row| row.get(0),
-    ).map_err(storage_error)?;
-    if has_meta {
-        let last: Option<String> = db.query_row(
-            "SELECT value FROM core_meta WHERE key='last_written_version'",
-            [], |row| row.get(0),
-        ).optional().map_err(storage_error)?;
-        if let Some(last) = last.filter(|last| last != version) {
-            return Err(RpcErr::new("core_version_mismatch", 8, format!(
-                "MCP binary version {version} differs from database writer version {last}; {}",
-                crate::rpc::VERSION_FIX,
-            )));
-        }
+    )?;
+    if !has_meta {
+        return Ok(None);
     }
-    Ok(())
+    db.query_row(
+        "SELECT value FROM core_meta WHERE key='last_written_version'",
+        [], |row| row.get(0),
+    ).optional()
+}
+
+fn startup_recovery(message: String) -> String {
+    format!("{message}\nnext: run `summonr audit verify --json` for details and see \
+             the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
 const SCHEMA_VERSION: i64 = 6;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
-    let err = |e: rusqlite::Error| e.to_string();
+    let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
     for (version, migrate) in [
         (1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
         (2, record_pact_tool_usage),
@@ -3873,10 +3882,16 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
         if current > SCHEMA_VERSION {
-            return Err(format!("state database schema version {current} is newer than supported version {SCHEMA_VERSION}"));
+            let writer = recorded_writer_version(&tx).map_err(err)?;
+            return Err(format!(
+                "state database schema version {current} (writer version {}) is newer than schema version {SCHEMA_VERSION} supported by binary {}\nnext: {}",
+                writer.as_deref().unwrap_or("unknown"),
+                env!("CARGO_PKG_VERSION"),
+                crate::rpc::VERSION_FIX,
+            ));
         }
         if current < version {
-            migrate(&tx).map_err(|e| format!("state migration {version}: {e}"))?;
+            migrate(&tx).map_err(|e| startup_recovery(format!("state migration {version} failed: {e}")))?;
             tx.pragma_update(None, "user_version", version).map_err(err)?;
         }
         tx.commit().map_err(err)?;

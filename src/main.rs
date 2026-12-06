@@ -106,7 +106,7 @@ fn main() {
         }
     };
     let _ = VERB.set(op.verb.clone());
-    JSON_OUTPUT.store(op.json, std::sync::atomic::Ordering::Relaxed);
+    JSON_OUTPUT.store(op.json && op.verb != "mcp", std::sync::atomic::Ordering::Relaxed);
     if let Some(warning) = cli::agent_warning::warning(&op) {
         note_warning(warning, op.json);
     }

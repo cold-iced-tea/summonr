@@ -284,7 +284,9 @@ impl Core {
                 Ok(report) => report["problem"].to_string(),
                 Err(error) => error.message,
             };
-            self.note_storage_error(format!("startup {chain} verification failed: {problem}"));
+            let message = startup_recovery(format!("startup {chain} verification failed: {problem}"));
+            self.note_storage_error(message.clone());
+            eprintln!("summonr core: {message}");
             false
         };
         if checked("audit_log", self.audit_verify()) {
@@ -1093,6 +1095,8 @@ mod tests {
         core.verify_integrity_on_startup();
         let error = core.storage_health().unwrap_err();
         assert!(error.message.contains("startup audit_log verification"), "{error:?}");
+        assert!(error.message.contains("\nnext: run `summonr audit verify --json`"), "{error:?}");
+        assert!(error.message.contains("Upgrading and recovering"), "{error:?}");
     }
 
     #[test]
