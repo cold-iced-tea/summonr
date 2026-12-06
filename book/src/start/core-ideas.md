@@ -1,5 +1,9 @@
 # Core ideas
 
+> *The would-be sorcerer alone has faith in the efficacy of pure knowledge; rational people know that things act of themselves or not at all.*
+>
+> — Gene Wolfe, *The Shadow of the Torturer*
+
 ## The philosophy
 
 1. **Processes are written down before they run.** You declare inputs, steps, tools, and ceilings in a versioned file—not ad hoc inside a chat loop.

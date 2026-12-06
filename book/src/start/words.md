@@ -1,5 +1,9 @@
 # The words
 
+> *We believe that we invent symbols. The truth is that they invent us; we are their creatures, shaped by their hard, defining edges.*
+>
+> — Gene Wolfe, *The Shadow of the Torturer*
+
 Short, grep-able names with one meaning per word. Every page in this book defines a term on first use; this page is the complete reference list.
 
 ## Core concepts
