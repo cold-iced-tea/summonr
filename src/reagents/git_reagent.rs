@@ -35,6 +35,8 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "git", name: "remove_worktree", effect: "write", determinism: LIVE, description: "Remove a clean, listed worktree" },
     ToolSpec { reagent: "git", name: "worktree_add", effect: "write", determinism: LIVE, description: "Create a branch at an up-to-date trunk in a new worktree beside the main checkout" },
     ToolSpec { reagent: "git", name: "commit", effect: "write", determinism: LIVE, description: "Commit a branch worktree, or its reviewed staged tree when held" },
+    ToolSpec { reagent: "git", name: "hash_paths", effect: READ, determinism: LIVE, description: "SHA-256 content hashes of relative paths in a checkout or listed worktree; refuses symlinks, `..`, and `.git`" },
+    ToolSpec { reagent: "git", name: "apply_patch", effect: "idempotent write", determinism: LIVE, description: "Apply a unified patch in a branch worktree with `git apply --index`, refusing escapes and `.git`" },
 ];
 
 /// Branch, ref and remote names: git's rules plus a conservative alphabet.
@@ -545,7 +547,7 @@ pub(crate) fn checkout_path(cfg: &Config, r: &RepoConfig, args: &Value, deadline
 fn names_in(name: &str) -> &'static [&'static str] {
     match name {
         "ahead_behind" => &["from", "to"],
-        "merged" | "remote_head" | "merge_ff" | "push" | "delete_branch" | "worktree_for" | "branch_exists" | "worktree_add" | "commit" => &["branch"],
+        "merged" | "remote_head" | "merge_ff" | "push" | "delete_branch" | "worktree_for" | "branch_exists" | "worktree_add" | "commit" | "apply_patch" => &["branch"],
         "head" => &["ref"],
         _ => &[],
     }
@@ -891,6 +893,16 @@ impl Reagent for Git {
             "info" | "cleanup_plan" => s(json!({"repo": repo}), &["repo"]),
             "worktree_add" => s(json!({"repo": repo, "branch": name_s}), &["repo", "branch"]),
             "commit" => s(json!({"repo": repo, "branch": name_s, "message": {"type": "string", "minLength": 1, "maxLength": 10000}}), &["repo", "branch", "message"]),
+            "hash_paths" => s(json!({
+                "repo": repo,
+                "worktree": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "paths": {"type": "array", "maxItems": 1000, "items": {"type": "string", "minLength": 1, "maxLength": 1024}}
+            }), &["repo", "paths"]),
+            "apply_patch" => s(json!({
+                "repo": repo,
+                "branch": name_s,
+                "patch": {"type": "string", "maxLength": 1048576}
+            }), &["repo", "branch", "patch"]),
             "remove_worktree" => s(json!({"repo": repo, "path": {"type": "string", "minLength": 1, "maxLength": 4096}}), &["repo", "path"]),
             "head" => s(json!({"repo": repo, "ref": name_s}), &["repo", "ref"]),
             "worktrees" | "branches" | "fetch" => s(json!({"repo": repo}), &["repo"]),
@@ -1210,9 +1222,191 @@ impl Reagent for Git {
                 let commit = git(cfg, &w.path, &["rev-parse", "HEAD"], d)?;
                 Ok(json!({"commit": commit.trim(), "files": changed}))
             }
+            "hash_paths" => {
+                let path = checkout_path(cfg, r, args, d)?;
+                let paths = args["paths"]
+                    .as_array()
+                    .ok_or_else(|| Fail::Invalid("`paths` must be an array of relative paths".into()))?;
+                hash_checkout_paths(&path, paths, auth)
+            }
+            "apply_patch" => {
+                let branch = arg(args, "branch")?;
+                let w = commit_worktree(cfg, r, branch, d)?;
+                let patch = args["patch"]
+                    .as_str()
+                    .ok_or_else(|| Fail::Invalid("`patch` must be a string".into()))?;
+                let insp = crate::stdlib::inspect_patch(patch);
+                if !insp.safe {
+                    return Err(Fail::Denied(
+                        insp.reason.unwrap_or_else(|| "unsafe patch rejected".into()),
+                    ));
+                }
+                if patch.trim().is_empty() {
+                    return Ok(json!({
+                        "applied": false,
+                        "already_applied": false,
+                        "files": [],
+                        "reason": "empty patch",
+                    }));
+                }
+                let prog = cfg.git.as_deref().unwrap_or("git");
+                let launch = Launch { env: None, stdin: Some(patch.to_string()) };
+                let (check_code, check_out, check_err) = run_bounded_inner(
+                    prog,
+                    &["apply", "--check", "--index"],
+                    &w.path,
+                    d,
+                    true,
+                    Some(65_536),
+                    Some(cfg),
+                    &launch,
+                    None,
+                )?;
+                if check_code == 0 {
+                    let (apply_code, apply_out, apply_err) = run_bounded_inner(
+                        prog,
+                        &["apply", "--index"],
+                        &w.path,
+                        d,
+                        true,
+                        Some(65_536),
+                        Some(cfg),
+                        &launch,
+                        None,
+                    )?;
+                    if apply_code == 0 {
+                        Ok(json!({
+                            "applied": true,
+                            "already_applied": false,
+                            "files": insp.files,
+                            "reason": Value::Null,
+                        }))
+                    } else {
+                        Ok(json!({
+                            "applied": false,
+                            "already_applied": false,
+                            "files": [],
+                            "reason": crate::util::tail_lines(&format!("{apply_out}{apply_err}"), 20),
+                        }))
+                    }
+                } else {
+                    let (rev_code, _, _) = run_bounded_inner(
+                        prog,
+                        &["apply", "--reverse", "--check", "--index"],
+                        &w.path,
+                        d,
+                        true,
+                        Some(65_536),
+                        Some(cfg),
+                        &launch,
+                        None,
+                    )?;
+                    if rev_code == 0 {
+                        Ok(json!({
+                            "applied": true,
+                            "already_applied": true,
+                            "files": insp.files,
+                            "reason": Value::Null,
+                        }))
+                    } else {
+                        Ok(json!({
+                            "applied": false,
+                            "already_applied": false,
+                            "files": [],
+                            "reason": crate::util::tail_lines(&format!("{check_out}{check_err}"), 20),
+                        }))
+                    }
+                }
+            }
             other => Err(Fail::Failed(format!("reagent `git` has no tool `{other}`"))),
         }
     }
+}
+
+const MAX_HASH_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn hash_one_rel_path(root: &Path, rel: &str, auth: &Authority) -> Result<String, Fail> {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let parts = crate::file_reagent::segments(rel)?;
+    if parts.is_empty() {
+        return Err(Fail::Invalid("hash_paths requires non-empty relative paths".into()));
+    }
+    for part in &parts {
+        if part.eq_ignore_ascii_case(".git") {
+            return Err(Fail::Denied(format!("hash_paths refuses `.git` path `{rel}`")));
+        }
+    }
+    let root_c = CString::new(root.to_string_lossy().as_bytes())
+        .map_err(|_| Fail::Invalid("invalid worktree path".into()))?;
+    let root_fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if root_fd < 0 {
+        return Err(Fail::Failed(format!("cannot open worktree {}: {}", root.display(), std::io::Error::last_os_error())));
+    }
+    let mut dir = unsafe { File::from_raw_fd(root_fd) };
+    let (&leaf, parents) = parts.split_last().expect("non-empty parts");
+    for part in parents {
+        let name = CString::new(*part).map_err(|_| Fail::Invalid("invalid path segment".into()))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT) => Ok("missing".to_string()),
+                Some(libc::ELOOP) => Err(Fail::Denied(format!("symlinks are not allowed in hash_paths: `{rel}`"))),
+                Some(libc::ENOTDIR) => {
+                    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+                    if rc == 0 {
+                        let st = unsafe { st.assume_init() };
+                        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                            return Err(Fail::Denied(format!("symlinks are not allowed in hash_paths: `{rel}`")));
+                        }
+                    }
+                    Ok("missing".to_string())
+                }
+                _ => Err(Fail::Failed(format!("hash_paths `{rel}`: {err}"))),
+            };
+        }
+        dir = unsafe { File::from_raw_fd(fd) };
+    }
+    let leaf_c = CString::new(leaf).map_err(|_| Fail::Invalid("invalid path segment".into()))?;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), leaf_c.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Ok("missing".to_string()),
+            Some(libc::ELOOP) => Err(Fail::Denied(format!("symlinks are not allowed in hash_paths: `{rel}`"))),
+            _ => Err(Fail::Failed(format!("hash_paths `{rel}`: {err}"))),
+        };
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let data = crate::file_reagent::read_bounded_bytes(&mut file, MAX_HASH_FILE_BYTES, Some(auth))?;
+    Ok(crate::util::sha256_hex(&data))
+}
+
+fn hash_checkout_paths(root: &Path, paths: &[Value], auth: &Authority) -> Result<Value, Fail> {
+    let mut hashes = serde_json::Map::new();
+    let mut sorted = std::collections::BTreeMap::new();
+    for item in paths {
+        let rel = item
+            .as_str()
+            .ok_or_else(|| Fail::Invalid("each entry in `paths` must be a string".into()))?;
+        let digest = hash_one_rel_path(root, rel, auth)?;
+        sorted.insert(rel.to_string(), digest);
+    }
+    for (k, v) in &sorted {
+        hashes.insert(k.clone(), Value::String(v.clone()));
+    }
+    let hashes_val = Value::Object(hashes);
+    let digest = crate::util::sha256_hex(crate::util::canonical_json(&hashes_val).as_bytes());
+    Ok(json!({
+        "hashes": hashes_val,
+        "digest": digest,
+    }))
 }
 
 #[cfg(test)]
@@ -1858,6 +2052,68 @@ mod tests {
         std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
         let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
         assert!(e.message().contains("staged") && e.message().contains("nothing was committed"), "{}", e.message());
+    }
+
+    #[test]
+    fn hash_paths_digests_files_and_refuses_symlinks_and_escapes() {
+        let f = fixture();
+        std::fs::write(f.feature().join("pinned.txt"), "v1\n").unwrap();
+        let wt_buf = f.feature();
+        let wt = wt_buf.to_str().unwrap();
+        let first = call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": ["pinned.txt", "absent.txt"]})).unwrap();
+        assert_eq!(first["hashes"]["pinned.txt"], crate::util::sha256_hex(b"v1\n"));
+        assert_eq!(first["hashes"]["absent.txt"], "missing");
+
+        std::fs::write(f.feature().join("pinned.txt"), "v2\n").unwrap();
+        let second = call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": ["pinned.txt", "absent.txt"]})).unwrap();
+        assert_ne!(first["digest"], second["digest"]);
+
+        // Refuses .., absolute, .git, and symlinks.
+        for bad in ["../outside.txt", "/etc/passwd", ".git/config"] {
+            assert!(
+                call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": [bad]})).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        std::os::unix::fs::symlink(f.feature().join("pinned.txt"), f.feature().join("sym.txt")).unwrap();
+        let sym_err = call(&f, "hash_paths", json!({"repo": "demo", "worktree": wt, "paths": ["sym.txt"]})).unwrap_err();
+        assert!(matches!(sym_err, Fail::Denied(_)), "symlink should be denied: {}", sym_err.message());
+    }
+
+    #[test]
+    fn apply_patch_is_idempotent_and_refuses_escapes_before_writing() {
+        let f = fixture();
+        std::fs::write(f.feature().join("app.txt"), "old\n").unwrap();
+        sh(&f.feature(), &["add", "app.txt"]);
+        sh(&f.feature(), &["commit", "-m", "add app.txt"]);
+
+        let good_patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+good\n";
+        let first = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": good_patch})).unwrap();
+        assert_eq!(first["applied"], true);
+        assert_eq!(first["already_applied"], false);
+        assert_eq!(std::fs::read_to_string(f.feature().join("app.txt")).unwrap(), "good\n");
+        assert_eq!(sh(&f.feature(), &["diff", "--cached", "--name-only"]).trim(), "app.txt");
+
+        // Second call with the same patch is idempotent.
+        let second = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": good_patch})).unwrap();
+        assert_eq!(second["applied"], true);
+        assert_eq!(second["already_applied"], true);
+
+        // Bad patch returns applied: false without erroring.
+        let bad_patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-nonexistent\n+other\n";
+        let bad = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": bad_patch})).unwrap();
+        assert_eq!(bad["applied"], false);
+        assert!(bad["reason"].is_string());
+
+        // Escape patch is Denied before touching the filesystem.
+        let escape_patch = "diff --git a/../escaped.txt b/../escaped.txt\nnew file mode 100644\n--- /dev/null\n+++ b/../escaped.txt\n@@ -0,0 +1 @@\n+nope\n";
+        let err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": escape_patch})).unwrap_err();
+        assert!(matches!(err, Fail::Denied(_)), "escape should be denied: {}", err.message());
+        assert!(!f.feature().parent().unwrap().join("escaped.txt").exists());
+
+        // Trunk branch is refused.
+        let trunk_err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "master", "patch": good_patch})).unwrap_err();
+        assert!(trunk_err.message().contains("trunk"));
     }
 
 }

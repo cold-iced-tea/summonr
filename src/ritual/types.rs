@@ -318,7 +318,26 @@ pub(super) fn operation_output_type(
         | "data.sha256"
         | "data.canonical_json"
         | "data.case" => Ty::Str,
-        "data.keys" | "data.split" | "data.lines" => Ty::List(Box::new(Ty::Str)),
+        "data.keys" | "data.split" | "data.lines" | "data.paths_outside" => Ty::List(Box::new(Ty::Str)),
+        "data.decode_result" => closed_obj([
+            ("found", Ty::Bool),
+            ("valid", Ty::Bool),
+            ("error", nullable(Ty::Str)),
+            ("value", Ty::Any),
+            ("patch", Ty::Str),
+            ("has_patch", Ty::Bool),
+            ("report", Ty::Any),
+            ("report_status", nullable(Ty::Str)),
+            ("model", nullable(Ty::Str)),
+            ("agent", nullable(Ty::Str)),
+            ("gpu", nullable(Ty::Str)),
+            ("seconds", nullable(Ty::Num)),
+        ]),
+        "data.inspect_patch" => closed_obj([
+            ("safe", Ty::Bool),
+            ("files", Ty::List(Box::new(Ty::Str))),
+            ("reason", nullable(Ty::Str)),
+        ]),
         "data.range" => Ty::List(Box::new(Ty::Int)),
         "data.index_of" => nullable(Ty::Int),
         // An empty or all-null list gives null.
@@ -609,6 +628,7 @@ pub(super) fn operation_output_type(
             ("stderr", Ty::Str),
             ("tail", Ty::Str),
             ("json", Ty::Any),
+            ("duration_ms", Ty::Int),
             ("held", nullable(Ty::Bool)),
             ("petition", nullable(Ty::Str)),
         ]),
@@ -684,6 +704,16 @@ pub(super) fn operation_output_type(
         "git.commit" => closed_obj([
             ("commit", Ty::Str),
             ("files", Ty::List(Box::new(Ty::Str))),
+        ]),
+        "git.hash_paths" => closed_obj([
+            ("hashes", Ty::Obj { fields: BTreeMap::new(), closed: false }),
+            ("digest", Ty::Str),
+        ]),
+        "git.apply_patch" => closed_obj([
+            ("applied", Ty::Bool),
+            ("already_applied", Ty::Bool),
+            ("files", Ty::List(Box::new(Ty::Str))),
+            ("reason", nullable(Ty::Str)),
         ]),
         "gh.pr_for" | "gh.pr_create" => closed_obj([("url", nullable(Ty::Str))]),
         "gh.pr_open" => closed_obj([("url", Ty::Str), ("existing", Ty::Bool)]),

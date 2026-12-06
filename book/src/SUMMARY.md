@@ -83,6 +83,7 @@
 
 - [Overview](schools/conjuration/index.md)
 - [Possession: run any agent as a familiar](schools/conjuration/possession.md)
+- [Delegate (preview)](schools/conjuration/delegate.md)
 - [Live sessions](schools/conjuration/sessions.md)
 - [Pacts](schools/conjuration/pacts.md)
 - [Reliquary](schools/conjuration/reliquary.md)

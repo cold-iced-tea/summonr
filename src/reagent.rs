@@ -380,6 +380,27 @@ const DATA_TOOLS: &[ToolSpec] = &[
         determinism: "deterministic",
         description: "Index of the first equal (or containing) element, or null",
     },
+    ToolSpec {
+        reagent: "data",
+        name: "decode_result",
+        effect: "pure",
+        determinism: "deterministic",
+        description: "Decode a bounded tagged base64 JSON result line from worker output",
+    },
+    ToolSpec {
+        reagent: "data",
+        name: "inspect_patch",
+        effect: "pure",
+        determinism: "deterministic",
+        description: "Validate unified diff paths and modes, refusing absolute paths, `..`, `.git`, and symlinks",
+    },
+    ToolSpec {
+        reagent: "data",
+        name: "paths_outside",
+        effect: "pure",
+        determinism: "deterministic",
+        description: "Return paths not matching or nested beneath any owned path boundary",
+    },
 ];
 const MAIL_TOOLS: &[ToolSpec] = &[
     ToolSpec {

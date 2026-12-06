@@ -119,6 +119,25 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({"values":array,"needle":{},"match":{"enum":["equal","contains"]}}),
             vec!["values", "needle"],
         ),
+        "decode_result" => (
+            json!({
+                "text": text,
+                "prefix": {"type": "string", "minLength": 1, "maxLength": 128},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576}
+            }),
+            vec!["text"],
+        ),
+        "inspect_patch" => (
+            json!({"patch": text}),
+            vec!["patch"],
+        ),
+        "paths_outside" => (
+            json!({
+                "paths": {"type": "array", "maxItems": 10000, "items": {"type": "string"}},
+                "owned": {"type": "array", "maxItems": 10000, "items": {"type": "string"}}
+            }),
+            vec!["paths", "owned"],
+        ),
         _ => return None,
     };
     Some(json!({"type":"object","properties":p,"required":r,"additionalProperties":false}))
@@ -493,6 +512,30 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
             }
             found
         }
+        "decode_result" => {
+            let prefix = a
+                .get("prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("SUMMONR-RESULT ");
+            let max_bytes = a
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(MAX_BYTES as u64) as usize;
+            decode_tagged_result(s("text"), prefix, max_bytes.min(MAX_BYTES))
+        }
+        "inspect_patch" => {
+            let insp = inspect_patch(s("patch"));
+            json!({
+                "safe": insp.safe,
+                "files": insp.files,
+                "reason": insp.reason,
+            })
+        }
+        "paths_outside" => {
+            let paths = a["paths"].as_array().unwrap();
+            let owned = a["owned"].as_array().unwrap();
+            json!(paths_outside_scope(paths, owned))
+        }
         _ => return Err(format!("unknown primitive data operation {name}")),
     };
     bounded(out)
@@ -665,6 +708,416 @@ pub fn validate_collection(op: &str, args: &Value) -> Result<(), String> {
         crate::reagent::validate_arguments(name, body, false)?;
     }
     Ok(())
+}
+
+/// Validate the worker report contract:
+/// `{status: done|blocked|failed, summary, changed_files: [..], checks_claimed: [{name, result}], questions: [..]}`
+fn valid_worker_report(v: &Value) -> Option<&str> {
+    let obj = v.as_object()?;
+    let status = obj.get("status")?.as_str()?;
+    if !matches!(status, "done" | "blocked" | "failed") {
+        return None;
+    }
+    obj.get("summary")?.as_str()?;
+    let changed = obj.get("changed_files")?.as_array()?;
+    if !changed.iter().all(Value::is_string) {
+        return None;
+    }
+    let checks = obj.get("checks_claimed")?.as_array()?;
+    for c in checks {
+        let co = c.as_object()?;
+        co.get("name")?.as_str()?;
+        co.get("result")?.as_str()?;
+    }
+    let questions = obj.get("questions")?.as_array()?;
+    if !questions.iter().all(Value::is_string) {
+        return None;
+    }
+    Some(status)
+}
+
+fn empty_decoded(found: bool, error: &str) -> Value {
+    json!({
+        "found": found,
+        "valid": false,
+        "error": error,
+        "value": Value::Null,
+        "patch": "",
+        "has_patch": false,
+        "report": Value::Null,
+        "report_status": Value::Null,
+        "model": Value::Null,
+        "agent": Value::Null,
+        "gpu": Value::Null,
+        "seconds": Value::Null,
+    })
+}
+
+fn decode_tagged_result(text: &str, prefix: &str, max_bytes: usize) -> Value {
+    use base64::Engine as _;
+    let last_line = text
+        .lines()
+        .rev()
+        .map(|l| l.trim_end_matches('\r'))
+        .find(|l| !l.trim().is_empty());
+    let Some(line) = last_line else {
+        return empty_decoded(false, "missing result line");
+    };
+    let Some(b64_raw) = line.strip_prefix(prefix) else {
+        return empty_decoded(false, "missing result line");
+    };
+    let b64 = b64_raw.trim();
+    if b64.is_empty() {
+        return empty_decoded(true, "empty result payload");
+    }
+    let max_b64 = (max_bytes / 3 + 2).saturating_mul(4);
+    if b64.len() > max_b64 {
+        return empty_decoded(true, "result payload exceeds size limit");
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return empty_decoded(true, "invalid base64 in result line");
+    };
+    if bytes.len() > max_bytes {
+        return empty_decoded(true, "decoded result exceeds size limit");
+    }
+    let Ok(utf8) = std::str::from_utf8(&bytes) else {
+        return empty_decoded(true, "decoded result is not valid UTF-8");
+    };
+    let Ok(val) = serde_json::from_str::<Value>(utf8) else {
+        return empty_decoded(true, "decoded result is not valid JSON");
+    };
+    let Some(obj) = val.as_object() else {
+        return empty_decoded(true, "decoded result must be a JSON object");
+    };
+    let (has_patch, patch) = match obj.get("patch").and_then(Value::as_str) {
+        Some(p) => (true, p.to_string()),
+        None => (false, String::new()),
+    };
+    let (report, report_status) = match obj.get("report").and_then(|r| valid_worker_report(r).map(|st| (r.clone(), st))) {
+        Some((r, st)) => (r, Value::String(st.to_string())),
+        None => (Value::Null, Value::Null),
+    };
+    let opt_str = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(|s| Value::String(s.to_string()))
+            .unwrap_or(Value::Null)
+    };
+    let seconds = obj
+        .get("seconds")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .and_then(serde_json::Number::from_f64)
+        .map(Value::Number)
+        .unwrap_or(Value::Null);
+    json!({
+        "found": true,
+        "valid": true,
+        "error": Value::Null,
+        "value": val,
+        "patch": patch,
+        "has_patch": has_patch,
+        "report": report,
+        "report_status": report_status,
+        "model": opt_str("model"),
+        "agent": opt_str("agent"),
+        "gpu": opt_str("gpu"),
+        "seconds": seconds,
+    })
+}
+
+pub(crate) struct PatchInspection {
+    pub safe: bool,
+    pub files: Vec<String>,
+    pub reason: Option<String>,
+}
+
+fn unquote_diff_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim_end_matches('\r');
+    if !trimmed.starts_with('"') {
+        return Ok(trimmed.to_string());
+    }
+    if !trimmed.ends_with('"') || trimmed.len() < 2 {
+        return Err(format!("unterminated quoted path in patch: `{trimmed}`"));
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return Err("dangling escape in quoted patch path".into());
+            }
+            match bytes[i] {
+                b'"' => { out.push(b'"'); i += 1; }
+                b'\\' => { out.push(b'\\'); i += 1; }
+                b't' => { out.push(b'\t'); i += 1; }
+                b'n' => { out.push(b'\n'); i += 1; }
+                b'r' => { out.push(b'\r'); i += 1; }
+                b'0'..=b'7' => {
+                    if i + 2 >= bytes.len() {
+                        return Err("truncated octal escape in quoted patch path".into());
+                    }
+                    let oct = std::str::from_utf8(&bytes[i..i + 3])
+                        .map_err(|_| "invalid octal escape in quoted patch path")?;
+                    let val = u8::from_str_radix(oct, 8)
+                        .map_err(|_| "invalid octal escape in quoted patch path")?;
+                    out.push(val);
+                    i += 3;
+                }
+                _ => return Err("unsupported escape in quoted patch path".into()),
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "quoted patch path is not valid UTF-8".into())
+}
+
+fn validate_patch_rel_path(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("patch contains an empty path".into());
+    }
+    if path.contains('\0') || path.contains('\r') || path.contains('\n') {
+        return Err("patch path contains control characters".into());
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(format!("patch refuses absolute path `{path}`"));
+    }
+    if path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic() {
+        return Err(format!("patch refuses drive-prefixed path `{path}`"));
+    }
+    for comp in path.split(['/', '\\']) {
+        if comp.is_empty() {
+            return Err(format!("patch refuses empty path segment in `{path}`"));
+        }
+        if comp == "." {
+            return Err(format!("patch refuses `.` path segment in `{path}`"));
+        }
+        if comp == ".." {
+            return Err(format!("patch refuses parent traversal `..` in `{path}`"));
+        }
+        if comp.eq_ignore_ascii_case(".git") {
+            return Err(format!("patch refuses `.git` path `{path}`"));
+        }
+    }
+    Ok(path.to_string())
+}
+
+fn parse_two_diff_tokens(rest: &str) -> Result<(String, String), String> {
+    let bytes = rest.as_bytes();
+    let parse_one = |start: usize| -> Result<(String, usize), String> {
+        if start >= bytes.len() {
+            return Err("truncated `diff --git` header".into());
+        }
+        if bytes[start] == b'"' {
+            let mut i = start + 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    let raw = &rest[start..=i];
+                    return Ok((unquote_diff_path(raw)?, i + 1));
+                }
+                i += 1;
+            }
+            Err("unterminated quoted path in `diff --git` header".into())
+        } else {
+            let mut i = start;
+            while i < bytes.len() && bytes[i] != b' ' {
+                i += 1;
+            }
+            Ok((rest[start..i].to_string(), i))
+        }
+    };
+    let (lhs, next) = parse_one(0)?;
+    if bytes.get(next) != Some(&b' ') {
+        return Err("malformed `diff --git` header".into());
+    }
+    let (rhs, end) = parse_one(next + 1)?;
+    if end != bytes.len() {
+        return Err("unexpected trailing tokens in `diff --git` header".into());
+    }
+    Ok((lhs, rhs))
+}
+
+fn strip_ab<'a>(path: &'a str, prefix: &str) -> &'a str {
+    path.strip_prefix(prefix).unwrap_or(path)
+}
+
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end = rest.find(" @@")?;
+    let range = &rest[..end];
+    let (old_s, new_s) = range.split_once(" +")?;
+    let count = |part: &str| -> Option<usize> {
+        match part.split_once(',') {
+            Some((_, c)) => c.parse().ok(),
+            None => Some(1),
+        }
+    };
+    Some((count(old_s)?, count(new_s)?))
+}
+
+/// Inspect a unified / git diff for unsafe target paths or modes.
+/// Refuses absolute paths, `..`, `.git`, symlink (`120000`) and submodule (`160000`) modes.
+pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
+    let mut files = std::collections::BTreeSet::new();
+    let reject = |reason: String| PatchInspection {
+        safe: false,
+        files: Vec::new(),
+        reason: Some(reason),
+    };
+    let mut old_rem: usize = 0;
+    let mut new_rem: usize = 0;
+    for raw_line in patch.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if old_rem > 0 || new_rem > 0 {
+            if let Some(first) = line.as_bytes().first() {
+                match first {
+                    b' ' => {
+                        old_rem = old_rem.saturating_sub(1);
+                        new_rem = new_rem.saturating_sub(1);
+                        continue;
+                    }
+                    b'-' => {
+                        old_rem = old_rem.saturating_sub(1);
+                        continue;
+                    }
+                    b'+' => {
+                        new_rem = new_rem.saturating_sub(1);
+                        continue;
+                    }
+                    b'\\' => continue,
+                    _ => {
+                        old_rem = 0;
+                        new_rem = 0;
+                    }
+                }
+            } else {
+                // Empty line in a hunk is an empty context line.
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+        }
+        if let Some((o, n)) = parse_hunk_counts(line) {
+            old_rem = o;
+            new_rem = n;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let (lhs, rhs) = match parse_two_diff_tokens(rest) {
+                Ok(pair) => pair,
+                Err(e) => return reject(e),
+            };
+            let lp = strip_ab(&lhs, "a/");
+            let rp = strip_ab(&rhs, "b/");
+            match validate_patch_rel_path(lp) {
+                Ok(p) => { files.insert(p); }
+                Err(e) => return reject(e),
+            }
+            match validate_patch_rel_path(rp) {
+                Ok(p) => { files.insert(p); }
+                Err(e) => return reject(e),
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let token = rest.split('\t').next().unwrap_or(rest);
+            let unquoted = match unquote_diff_path(token) {
+                Ok(u) => u,
+                Err(e) => return reject(e),
+            };
+            if unquoted != "/dev/null" {
+                let p = strip_ab(&unquoted, "a/");
+                match validate_patch_rel_path(p) {
+                    Ok(valid) => { files.insert(valid); }
+                    Err(e) => return reject(e),
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let token = rest.split('\t').next().unwrap_or(rest);
+            let unquoted = match unquote_diff_path(token) {
+                Ok(u) => u,
+                Err(e) => return reject(e),
+            };
+            if unquoted != "/dev/null" {
+                let p = strip_ab(&unquoted, "b/");
+                match validate_patch_rel_path(p) {
+                    Ok(valid) => { files.insert(valid); }
+                    Err(e) => return reject(e),
+                }
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let unquoted = match unquote_diff_path(rest) {
+                Ok(u) => u,
+                Err(e) => return reject(e),
+            };
+            match validate_patch_rel_path(&unquoted) {
+                Ok(valid) => { files.insert(valid); }
+                Err(e) => return reject(e),
+            }
+        } else if let Some(mode) = line
+            .strip_prefix("new file mode ")
+            .or_else(|| line.strip_prefix("deleted file mode "))
+            .or_else(|| line.strip_prefix("old mode "))
+            .or_else(|| line.strip_prefix("new mode "))
+        {
+            let m = mode.trim();
+            if m == "120000" {
+                return reject("patch refuses symlink file mode 120000".into());
+            }
+            if m == "160000" {
+                return reject("patch refuses submodule file mode 160000".into());
+            }
+        } else if let Some(rest) = line.strip_prefix("index ") {
+            if let Some(mode) = rest.split_whitespace().nth(1) {
+                if mode == "120000" {
+                    return reject("patch refuses symlink file mode 120000".into());
+                }
+                if mode == "160000" {
+                    return reject("patch refuses submodule file mode 160000".into());
+                }
+            }
+        }
+    }
+    PatchInspection {
+        safe: true,
+        files: files.into_iter().collect(),
+        reason: None,
+    }
+}
+
+fn paths_outside_scope(paths: &[Value], owned: &[Value]) -> Vec<String> {
+    let owned_norm: Vec<&str> = owned
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = std::collections::BTreeSet::new();
+    for p in paths.iter().filter_map(Value::as_str) {
+        let norm = p.trim().trim_start_matches("./").trim_end_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        let inside = owned_norm.iter().any(|o| {
+            norm == *o || (norm.starts_with(o) && norm.as_bytes().get(o.len()) == Some(&b'/'))
+        });
+        if !inside {
+            out.insert(norm.to_string());
+        }
+    }
+    out.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -973,5 +1426,96 @@ mod tests {
             run("lines", json!({"text":"a\nb", "number_from":10})).unwrap(),
             json!(["10: a", "11: b"])
         );
+    }
+
+    #[test]
+    fn decode_result_handles_valid_missing_malformed_and_size_caps() {
+        use base64::Engine as _;
+        let payload = json!({
+            "patch": "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+            "report": {
+                "status": "done",
+                "summary": "updated a.txt",
+                "changed_files": ["a.txt"],
+                "checks_claimed": [{"name": "test", "result": "passed"}],
+                "questions": []
+            },
+            "model": "stub/qwen",
+            "agent": "stub-worker",
+            "gpu": "L4",
+            "seconds": 3.5
+        });
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload.to_string());
+        let text = format!("heartbeat: 1\nheartbeat: 2\nSUMMONR-RESULT {b64}\n\n");
+        let out = run("decode_result", json!({"text": text})).unwrap();
+        assert_eq!(out["found"], true);
+        assert_eq!(out["valid"], true);
+        assert_eq!(out["report_status"], "done");
+        assert_eq!(out["model"], "stub/qwen");
+        assert_eq!(out["gpu"], "L4");
+        assert_eq!(out["seconds"], 3.5);
+        assert_eq!(out["has_patch"], true);
+
+        // Missing result line.
+        let miss = run("decode_result", json!({"text": "heartbeat: only\n"})).unwrap();
+        assert_eq!(miss["found"], false);
+        assert_eq!(miss["valid"], false);
+        assert_eq!(miss["report"], Value::Null);
+
+        // Invalid base64.
+        let bad_b64 = run("decode_result", json!({"text": "SUMMONR-RESULT !!!not-b64!!!"})).unwrap();
+        assert_eq!(bad_b64["found"], true);
+        assert_eq!(bad_b64["valid"], false);
+
+        // Exceeds max_bytes cap.
+        let capped = run("decode_result", json!({"text": format!("SUMMONR-RESULT {b64}"), "max_bytes": 16})).unwrap();
+        assert_eq!(capped["found"], true);
+        assert_eq!(capped["valid"], false);
+        assert!(capped["error"].as_str().unwrap().contains("size limit"));
+
+        // Valid JSON object but invalid report schema -> report is null.
+        let bad_rep = base64::engine::general_purpose::STANDARD
+            .encode(json!({"patch": "", "report": {"status": "bogus"}}).to_string());
+        let out_bad_rep = run("decode_result", json!({"text": format!("SUMMONR-RESULT {bad_rep}")})).unwrap();
+        assert_eq!(out_bad_rep["valid"], true);
+        assert_eq!(out_bad_rep["report"], Value::Null);
+        assert_eq!(out_bad_rep["report_status"], Value::Null);
+    }
+
+    #[test]
+    fn inspect_patch_validates_paths_modes_and_hunk_bodies() {
+        // Safe patch that deletes a line starting with `-- ` inside a hunk (must not false-positive as `--- ` header).
+        let safe = "diff --git a/doc.sql b/doc.sql\n--- a/doc.sql\n+++ b/doc.sql\n@@ -1,2 +1,2 @@\n--- /etc/passwd\n+-- safe comment\n SELECT 1;\n";
+        let ok = run("inspect_patch", json!({"patch": safe})).unwrap();
+        assert_eq!(ok["safe"], true);
+        assert_eq!(ok["files"], json!(["doc.sql"]));
+
+        for (label, bad_patch) in [
+            ("parent traversal", "diff --git a/../out.txt b/../out.txt\n--- /dev/null\n+++ b/../out.txt\n@@ -0,0 +1 @@\n+x\n"),
+            ("nested traversal", "diff --git a/sub/../../out.txt b/sub/../../out.txt\n--- /dev/null\n+++ b/sub/../../out.txt\n@@ -0,0 +1 @@\n+x\n"),
+            ("absolute path", "--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n-a\n+b\n"),
+            ("double-slash root", "diff --git a//etc/passwd b//etc/passwd\n--- a//etc/passwd\n+++ b//etc/passwd\n@@ -1 +1 @@\n-a\n+b\n"),
+            ("dot-git config", "diff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n"),
+            ("case-folded dot-git", "diff --git a/sub/.GIT/HEAD b/sub/.GIT/HEAD\n--- a/sub/.GIT/HEAD\n+++ b/sub/.GIT/HEAD\n@@ -1 +1 @@\n-a\n+b\n"),
+            ("symlink mode", "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd\n"),
+            ("submodule mode", "diff --git a/sub b/sub\nnew file mode 160000\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject\n"),
+        ] {
+            let res = run("inspect_patch", json!({"patch": bad_patch})).unwrap();
+            assert_eq!(res["safe"], false, "{label} should be rejected: {res}");
+            assert!(res["reason"].is_string(), "{label} should include a reason");
+        }
+    }
+
+    #[test]
+    fn paths_outside_enforces_path_boundaries() {
+        let out = run(
+            "paths_outside",
+            json!({
+                "paths": ["src/lib.rs", "src/sub/mod.rs", "src2/lib.rs", "./README.md", "docs/guide.md"],
+                "owned": ["src/", "./docs/guide.md"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(out, json!(["README.md", "src2/lib.rs"]));
     }
 }

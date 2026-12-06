@@ -449,8 +449,10 @@ impl Reagent for Cmd {
                             format!("resource state for command `{cmd_name}` changed after its petition was filed"))?;
                     }
                 }
+                let started = Instant::now();
                 match prepared.run(auth.deadline, cfg) {
                     Ok((code, out, err)) => {
+                        let duration_ms = started.elapsed().as_millis() as u64;
                         if code != 0 && !cmd_cfg.allow_nonzero {
                             // Both streams' ends, as trial reports them: the
                             // cause is usually on stderr, not the last line.
@@ -479,6 +481,7 @@ impl Reagent for Cmd {
                             "stderr": stderr,
                             "tail": crate::util::tail_lines(&format!("{out}{err}"), 30),
                             "json": parsed_json,
+                            "duration_ms": duration_ms,
                         }))
                     }
                     Err(e) => Err(e),

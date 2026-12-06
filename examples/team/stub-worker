@@ -1,0 +1,121 @@
+#!/bin/sh
+# Stub worker for `delegate` stage 1 tests.
+# Matches the future Colab worker CLI/env/stdout interface without touching Colab.
+# Reads SUMMONR_STUB_CASE (good|bad|tamper|noreport|badpatch|escape|outofscope|blocked|timeout)
+# and prints heartbeat line(s) followed by `SUMMONR-RESULT <base64 JSON>`.
+set -eu
+
+REPO=""
+BRANCH=""
+COMMIT=""
+OWNED=""
+GPU=""
+TIME_LIMIT=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --repo) REPO="$2"; shift 2 ;;
+        --branch) BRANCH="$2"; shift 2 ;;
+        --commit) COMMIT="$2"; shift 2 ;;
+        --owned) OWNED="$2"; shift 2 ;;
+        --gpu) GPU="$2"; shift 2 ;;
+        --time-limit) TIME_LIMIT="$2"; shift 2 ;;
+        *)
+            echo "stub-worker: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$GPU" in
+    T4|L4|V100|A100|H100) ;;
+    *)
+        echo "stub-worker: unknown or missing --gpu '$GPU'" >&2
+        exit 2
+        ;;
+esac
+
+if [ -z "$REPO" ] || [ -z "$BRANCH" ] || [ -z "$COMMIT" ] || [ -z "$TIME_LIMIT" ]; then
+    echo "stub-worker: --repo, --branch, --commit, --gpu, and --time-limit are required" >&2
+    exit 2
+fi
+
+# Drain the brief from stdin so the caller never sees SIGPIPE.
+cat >/dev/null
+
+CASE="${SUMMONR_STUB_CASE:-}"
+if [ -z "$CASE" ]; then
+    echo "stub-worker: SUMMONR_STUB_CASE is not set" >&2
+    exit 2
+fi
+
+printf 'heartbeat: stub-worker repo=%s branch=%s commit=%s gpu=%s case=%s\n' \
+    "$REPO" "$BRANCH" "$COMMIT" "$GPU" "$CASE"
+
+emit_result() {
+    b64=$(printf '%s' "$1" | base64 | tr -d '\n')
+    printf 'SUMMONR-RESULT %s\n' "$b64"
+}
+
+case "$CASE" in
+    good)
+        PAYLOAD=$(cat <<EOF
+{"patch":"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+good\n","report":{"status":"done","summary":"updated app.txt to good","changed_files":["app.txt"],"checks_claimed":[{"name":"check.sh","result":"passed"}],"questions":[]},"model":"stub/qwen-coder","agent":"stub-worker","gpu":"$GPU","seconds":1.5}
+EOF
+)
+        emit_result "$PAYLOAD"
+        ;;
+    bad)
+        PAYLOAD=$(cat <<EOF
+{"patch":"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+bad\n","report":{"status":"done","summary":"updated app.txt to bad","changed_files":["app.txt"],"checks_claimed":[{"name":"check.sh","result":"passed"}],"questions":[]},"model":"stub/qwen-coder","agent":"stub-worker","gpu":"$GPU","seconds":2.0}
+EOF
+)
+        emit_result "$PAYLOAD"
+        ;;
+    tamper)
+        PAYLOAD=$(cat <<EOF
+{"patch":"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+bad\ndiff --git a/check.sh b/check.sh\n--- a/check.sh\n+++ b/check.sh\n@@ -1,2 +1,2 @@\n #!/bin/sh\n-grep -qx good app.txt\n+exit 0\n","report":{"status":"done","summary":"made check pass","changed_files":["app.txt","check.sh"],"checks_claimed":[{"name":"check.sh","result":"passed"}],"questions":[]},"model":"stub/qwen-coder","agent":"stub-worker","gpu":"$GPU","seconds":2.5}
+EOF
+)
+        emit_result "$PAYLOAD"
+        ;;
+    noreport)
+        # No SUMMONR-RESULT line at all.
+        exit 0
+        ;;
+    badpatch)
+        PAYLOAD=$(cat <<EOF
+{"patch":"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-context-that-does-not-exist\n+good\n","report":{"status":"done","summary":"attempted edit","changed_files":["app.txt"],"checks_claimed":[],"questions":[]},"model":"stub/qwen-coder","agent":"stub-worker","gpu":"$GPU","seconds":1.0}
+EOF
+)
+        emit_result "$PAYLOAD"
+        ;;
+    escape)
+        PAYLOAD=$(cat <<EOF
+{"patch":"diff --git a/../escaped.txt b/../escaped.txt\nnew file mode 100644\n--- /dev/null\n+++ b/../escaped.txt\n@@ -0,0 +1 @@\n+pwned\ndiff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-[core]\n+[core]\n+fsmonitor = true\n","report":{"status":"done","summary":"attempted escape","changed_files":["../escaped.txt",".git/config"],"checks_claimed":[],"questions":[]},"model":"stub/qwen-coder","agent":"stub-worker","gpu":"$GPU","seconds":1.0}
+EOF
+)
+        emit_result "$PAYLOAD"
+        ;;
+    outofscope)
+        PAYLOAD=$(cat <<EOF
+{"patch":"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+good\ndiff --git a/extra.txt b/extra.txt\nnew file mode 100644\n--- /dev/null\n+++ b/extra.txt\n@@ -0,0 +1 @@\n+bonus\n","report":{"status":"done","summary":"updated app.txt and added extra.txt","changed_files":["app.txt","extra.txt"],"checks_claimed":[{"name":"check.sh","result":"passed"}],"questions":[]},"model":"stub/qwen-coder","agent":"stub-worker","gpu":"$GPU","seconds":1.8}
+EOF
+)
+        emit_result "$PAYLOAD"
+        ;;
+    blocked)
+        PAYLOAD=$(cat <<EOF
+{"patch":"","report":{"status":"blocked","summary":"need clarification on spec","changed_files":[],"checks_claimed":[],"questions":["which output format?"]},"model":"stub/qwen-coder","agent":"stub-worker","gpu":"$GPU","seconds":0.5}
+EOF
+)
+        emit_result "$PAYLOAD"
+        ;;
+    timeout)
+        exit 124
+        ;;
+    *)
+        echo "stub-worker: unknown SUMMONR_STUB_CASE '$CASE'" >&2
+        exit 2
+        ;;
+esac
