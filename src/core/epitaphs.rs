@@ -508,7 +508,7 @@ impl Core {
 
     /// Check this core's whole chain against its key and its elegies.
     pub(super) fn chain_verify(&self, p: Value) -> Result<Value, RpcErr> {
-        let args: VerifyArgs = if p.as_object().is_some_and(|m| m.is_empty()) { VerifyArgs::default() } else { parse(p)? };
+        let args: VerifyArgs = if p.as_object().is_some_and(serde_json::Map::is_empty) { VerifyArgs::default() } else { parse(p)? };
         let key = self.key.public();
         // WAL gives the verifier one consistent read snapshot while runs continue writing.
         let mut reader = Connection::open_with_flags(self.paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

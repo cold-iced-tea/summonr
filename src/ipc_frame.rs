@@ -18,7 +18,7 @@ pub fn read_frame(s: &mut impl Read) -> std::io::Result<Option<Value>> {
         match s.read(&mut len[..1]) {
             Ok(0) => return Ok(None),
             Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }

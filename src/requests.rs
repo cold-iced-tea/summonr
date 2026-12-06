@@ -560,7 +560,7 @@ impl Validate for Grant {
             if scope.version.is_some_and(|v| v != 1) {
                 return Err("built-in reagents only support version 1".into());
             }
-            if scope.all == !scope.select.is_empty() {
+            if scope.all != scope.select.is_empty() {
                 return Err("choose either all or a nonempty tool selection".into());
             }
             if scope.select.iter().any(|s| s.trim().is_empty()) {
@@ -683,7 +683,7 @@ impl Validate for Decide {
         if self.ritual.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err("ritual must not be empty".into());
         }
-        if self.all == !self.ids.is_empty() {
+        if self.all != self.ids.is_empty() {
             return Err("choose either all or nonempty petition IDs".into());
         }
         if !self.all && self.ritual.is_some() {

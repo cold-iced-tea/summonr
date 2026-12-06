@@ -811,7 +811,7 @@ mod tests {
             &auth,
         ) {
             Err(reagent::Fail::Failed(m)) => {
-                assert!(m.starts_with("cassette could not be saved"), "{m}")
+                assert!(m.starts_with("cassette could not be saved"), "{m}");
             }
             other => panic!("expected save failure, got {other:?}"),
         }

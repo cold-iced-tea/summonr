@@ -32,7 +32,7 @@ fn new_refuses_bad_names() {
         assert_eq!(err.exit, 2, "{name}: {}", err.message);
     }
     assert!(!h.core.paths.config.join("evil.key").exists());
-    assert!(std::fs::read_dir(h.core.paths.config.join("familiars")).map(|d| d.count()).unwrap_or(0) == 0);
+    assert!(std::fs::read_dir(h.core.paths.config.join("familiars")).map(std::iter::Iterator::count).unwrap_or(0) == 0);
 }
 
 #[test]

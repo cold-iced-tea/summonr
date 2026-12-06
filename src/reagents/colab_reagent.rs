@@ -107,7 +107,7 @@ fn validate_proxy_url(raw: &str) -> Result<String, Fail> {
     }
     let is_loopback = matches!(
         parsed.host_str(),
-        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
     );
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
         return Err(Fail::Failed("colab runtime proxy URL must use https://".into()));
@@ -577,9 +577,7 @@ fn execute_wait(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Resul
                     "attempts": attempt,
                 }));
             }
-            Err(msg) if is_deadline_exceeded(&msg) => {
-                continue;
-            }
+            Err(msg) if is_deadline_exceeded(&msg) => {}
             Err(msg) => {
                 if msg.contains("cancelled") {
                     return Err(Fail::Cancelled);

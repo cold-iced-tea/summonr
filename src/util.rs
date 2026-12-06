@@ -1045,7 +1045,7 @@ impl Config {
                 }
                 let is_loopback = matches!(
                     parsed.host_str(),
-                    Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+                    Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
                 );
                 if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
                     return Err(format!(
@@ -1219,7 +1219,7 @@ impl Config {
 
     pub(crate) fn provider_output_cap(&self, model_id: &str) -> Option<u64> {
         let (provider, _) = crate::backend::split_model(model_id).ok()?;
-        self.providers.get(provider)?.max_output_tokens.map(|cap| cap.get())
+        self.providers.get(provider)?.max_output_tokens.map(std::num::NonZero::get)
     }
 
     pub fn max_depth(&self) -> u32 {

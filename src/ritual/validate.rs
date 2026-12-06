@@ -1021,8 +1021,7 @@ impl V<'_, '_> {
                 }
             }
             let ok = match &inner {
-                Ty::Any => true,
-                Ty::Obj { closed: false, .. } => true,
+                Ty::Any | Ty::Obj { closed: false, .. } => true,
                 other => *other == handle,
             };
             if !ok {
@@ -1544,10 +1543,10 @@ fn validate_inner(
     if let Some(t) = &def.mana.cleanup_time {
         match crate::util::parse_duration(t) {
             Ok(ms) if ms > crate::exec::MAX_CLEANUP_MS => {
-                v.errors.push(format!("mana cleanup_time: at most 10m, not {t}"))
+                v.errors.push(format!("mana cleanup_time: at most 10m, not {t}"));
             }
             Ok(_) if def.finally.is_empty() => {
-                v.errors.push("mana cleanup_time: the ritual has no `finally` steps".into())
+                v.errors.push("mana cleanup_time: the ritual has no `finally` steps".into());
             }
             Ok(_) => {}
             Err(e) => v.errors.push(format!("mana cleanup_time: {e}")),

@@ -166,7 +166,7 @@ pub fn load(path: &Path) -> Result<Cassette, LoadError> {
     let invalid = |e: String| LoadError::Invalid(format!("{}: {e}", path.display()));
     let yaml = matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("yaml") | Some("yml")
+        Some("yaml" | "yml")
     );
     let c: Cassette = if yaml {
         serde_yaml::from_str(&text).map_err(|e| invalid(e.to_string()))?

@@ -23,14 +23,14 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({"value":{},"path":text,"default":{}}),
             vec!["value", "path"],
         ),
-        "keys" => (json!({"value":{"type":"object"}}), vec!["value"]),
+        "keys" | "entries" => (json!({"value":{"type":"object"}}), vec!["value"]),
         "concat" => (json!({"left":array,"right":array}), vec!["left", "right"]),
         "slice" => (
             json!({"values":array,"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}}),
             vec!["values", "start", "end"],
         ),
-        "sort" | "unique" => (json!({"values":array}), vec!["values"]),
-        "trim" => (json!({"text":text}), vec!["text"]),
+        "sort" | "unique" | "coalesce" | "flatten" => (json!({"values":array}), vec!["values"]),
+        "trim" | "sha256" => (json!({"text":text}), vec!["text"]),
         "split" => (
             json!({"text":text,"separator":{"type":"string","minLength":1,"maxLength":1048576}}),
             vec!["text", "separator"],
@@ -91,9 +91,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({"value":{"type":"object"},"fields":{"type":"array","maxItems":10000,"items":{"type":"string"}}}),
             vec!["value", "fields"],
         ),
-        "entries" => (json!({"value":{"type":"object"}}), vec!["value"]),
         "from_entries" => (json!({"entries":array}), vec!["entries"]),
-        "sha256" => (json!({"text":text}), vec!["text"]),
         "canonical_json" => (json!({"value":{}}), vec!["value"]),
         "contains" => (json!({"value":{},"needle":{}}), vec!["value", "needle"]),
         "starts_with" => (json!({"text":text,"prefix":text}), vec!["text", "prefix"]),
@@ -106,7 +104,6 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({"text":text,"number_from":{"type":"integer"}}),
             vec!["text"],
         ),
-        "coalesce" | "flatten" => (json!({"values":array}), vec!["values"]),
         "unique_by" => (
             json!({"values":array,"fields":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"string"}}}),
             vec!["values", "fields"],
@@ -127,7 +124,7 @@ pub fn schema(name: &str) -> Option<Value> {
             }),
             vec!["text"],
         ),
-        "inspect_patch" => (
+        "inspect_patch" | "flag_diff_claims" => (
             json!({"patch": text}),
             vec!["patch"],
         ),
@@ -137,10 +134,6 @@ pub fn schema(name: &str) -> Option<Value> {
                 "owned": {"type": "array", "maxItems": 10000, "items": {"type": "string"}}
             }),
             vec!["paths", "owned"],
-        ),
-        "flag_diff_claims" => (
-            json!({"patch": text}),
-            vec!["patch"],
         ),
         _ => return None,
     };

@@ -920,7 +920,7 @@ impl<'a> Cur<'a> {
     }
 
     fn peek(&self) -> Option<&'a str> {
-        self.a.get(self.i).map(|s| s.as_str())
+        self.a.get(self.i).map(std::string::String::as_str)
     }
     fn next(&mut self) -> Option<&'a str> {
         let t = self.peek();
@@ -1044,9 +1044,8 @@ pub fn parse_cli(args: &[String]) -> Result<Op, ParseError> {
 fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     let mut cur = Cur { a: args, i: 0, verb: "", clauses: BTreeMap::new() };
     let mut op = Op::default();
-    let first = match cur.next() {
-        Some(f) => f,
-        None => return Err(cur.err(0, "no command given", "summonr help")),
+    let Some(first) = cur.next() else {
+        return Err(cur.err(0, "no command given", "summonr help"));
     };
     let verb = match first {
         "--help" | "-h" => "help",

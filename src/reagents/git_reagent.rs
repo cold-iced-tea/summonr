@@ -227,7 +227,7 @@ impl Drain {
                 if n == 0 {
                     break;
                 }
-                let mut b = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut b = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 b.extend_from_slice(&chunk[..n]);
                 // Trim only now and then, so keeping the end stays cheap.
                 if let Some(k) = keep {
@@ -245,7 +245,7 @@ impl Drain {
     /// What was read, once the stream closed or the grace period ran out.
     fn finish(self, until: Instant, keep: Option<usize>) -> String {
         let _ = self.done.recv_timeout(until.saturating_duration_since(Instant::now()));
-        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        let b = self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let from = keep.map_or(0, |k| b.len().saturating_sub(k));
         String::from_utf8_lossy(&b[from..]).into_owned()
     }
@@ -883,11 +883,10 @@ impl Reagent for Git {
             "status" => s(json!({"repo": repo, "worktree": {"type": "string", "minLength": 1, "maxLength": 4096}}), &["repo"]),
             "ahead_behind" => s(json!({"repo": repo, "from": name_s, "to": name_s}), &["repo", "from", "to"]),
             "merge_ff" => s(json!({"repo": repo, "branch": name_s, "expect": {"type": "string", "minLength": 40, "maxLength": 64}}), &["repo", "branch"]),
-            "merged" | "remote_head" | "push" | "delete_branch" | "delete_remote_branch" | "worktree_for" | "branch_exists" => {
+            "merged" | "remote_head" | "push" | "delete_branch" | "delete_remote_branch" | "worktree_for" | "branch_exists" | "worktree_add" => {
                 s(json!({"repo": repo, "branch": name_s}), &["repo", "branch"])
             }
-            "info" | "cleanup_plan" => s(json!({"repo": repo}), &["repo"]),
-            "worktree_add" => s(json!({"repo": repo, "branch": name_s}), &["repo", "branch"]),
+            "info" | "cleanup_plan" | "worktrees" | "branches" | "fetch" => s(json!({"repo": repo}), &["repo"]),
             "commit" => s(json!({"repo": repo, "branch": name_s, "message": {"type": "string", "minLength": 1, "maxLength": 10000}}), &["repo", "branch", "message"]),
             "hash_paths" => s(json!({
                 "repo": repo,
@@ -906,7 +905,6 @@ impl Reagent for Git {
             }), &["repo", "branch", "patch"]),
             "remove_worktree" => s(json!({"repo": repo, "path": {"type": "string", "minLength": 1, "maxLength": 4096}}), &["repo", "path"]),
             "head" => s(json!({"repo": repo, "ref": name_s}), &["repo", "ref"]),
-            "worktrees" | "branches" | "fetch" => s(json!({"repo": repo}), &["repo"]),
             _ => return None,
         })
     }

@@ -357,7 +357,7 @@ pub(crate) fn cwd() -> String {
 pub(crate) fn outcome_exit(outcome: &str) -> i32 {
     outcome
         .parse::<outcome::Outcome>()
-        .map(|o| o.exit_code())
+        .map(outcome::Outcome::exit_code)
         .unwrap_or(11)
 }
 
@@ -533,7 +533,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 |_| println!("summonr {}", env!("CARGO_PKG_VERSION")),
             );
         }
-        "validate" => return finish(validate_file(&op, paths), json_out, |v| println!("{}", v)),
+        "validate" => return finish(validate_file(&op, paths), json_out, |v| println!("{v}")),
         "mcp" => {
             if let Err(e) = mcp::transport_clauses(
                 op.positionals.first().map(String::as_str),
@@ -1053,7 +1053,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 println!(
                     "Banishing {}. Commands and plain-HTTP model requests stop at once; an HTTPS backend may keep generating.",
                     s(d, "summon")
-                )
+                );
             })
         }
         "revive" => {
@@ -1212,7 +1212,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 Ok(json!({"summon": id, "started": d["started"], "events": ev}))
             });
             finish(res, json_out, |d| {
-                ledger(&d["events"], d["started"].as_i64().unwrap_or(0))
+                ledger(&d["events"], d["started"].as_i64().unwrap_or(0));
             })
         }
         "assay" => assay(&op, &mut client),
@@ -1345,7 +1345,7 @@ fn format_scope_summary(scope: &Value) -> String {
     if !rituals.is_empty() {
         parts.push(format!("runs {}", rituals.join(", ")));
     }
-    let grants = scope["grants"].as_array().map(|a| a.len()).unwrap_or(0);
+    let grants = scope["grants"].as_array().map(std::vec::Vec::len).unwrap_or(0);
     if grants > 0 {
         parts.push(format!("grants {grants}"));
     }
@@ -1378,8 +1378,7 @@ fn render_org_subtree(nodes: &[Value], parent: &str, prefix: &str) {
         let custody = node["custody"].as_str().unwrap_or("");
         let summary = format_scope_summary(&node["scope"]);
         println!(
-            "{prefix}{branch}{:<14} {kind} · custody: {custody} · {summary}",
-            name
+            "{prefix}{branch}{name:<14} {kind} · custody: {custody} · {summary}"
         );
         let child_prefix = if is_last {
             format!("{prefix}   ")

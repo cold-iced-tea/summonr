@@ -279,7 +279,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             core::Core::open_mcp(paths.clone())
         } else {
             core::Core::open(paths.clone())
-        }.and_then(|c| c.serve()) {
+        }.and_then(super::super::core::Core::serve) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("summonr core: {e}");
@@ -288,10 +288,10 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
         },
         Some("stop") => match stop_running_core(paths) {
             Ok(false) => finish(Ok(json!({"running":false})), op.json, |_| {
-                println!("No core is running.")
+                println!("No core is running.");
             }),
             Ok(true) => finish(Ok(json!({"stopping":true})), op.json, |_| {
-                println!("The core is stopping.")
+                println!("The core is stopping.");
             }),
             Err(e) => finish(Err(e), op.json, |_| {}),
         },
@@ -301,13 +301,13 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     "The core restarted: pid {}, socket {}.",
                     d["pid"],
                     s(d, "socket")
-                )
+                );
             } else {
                 println!(
                     "The core started: pid {}, socket {}.",
                     d["pid"],
                     s(d, "socket")
-                )
+                );
             }
         }),
         Some("status") => {
@@ -465,9 +465,8 @@ mod tests {
         )
         .unwrap();
 
-        let err = match connect_core(&paths) {
-            Ok(_) => panic!("expected invalid_config error"),
-            Err(e) => e,
+        let Err(err) = connect_core(&paths) else {
+            panic!("expected invalid_config error");
         };
         assert_eq!(err.code, "invalid_config");
         assert_eq!(err.exit, 2);
@@ -502,9 +501,8 @@ mod tests {
             "socket is not bound yet while core is initializing"
         );
         // Core lock semantics remain strict: a second Core::open is refused.
-        let dup_err = match core::Core::open(paths.clone()) {
-            Ok(_) => panic!("expected duplicate Core::open to fail"),
-            Err(e) => e,
+        let Err(dup_err) = core::Core::open(paths.clone()) else {
+            panic!("expected duplicate Core::open to fail");
         };
         assert!(dup_err.contains("another core owns"), "{dup_err}");
 
@@ -550,9 +548,8 @@ mod tests {
         let start_guard = crate::util::try_lock_file(&paths.state.join("core.start.lock"), true)
             .unwrap()
             .expect("acquired start lock");
-        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) {
-            Ok(_) => panic!("expected backend_unavailable when start lock is held"),
-            Err(e) => e,
+        let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {
+            panic!("expected backend_unavailable when start lock is held");
         };
         assert_eq!(err.code, "backend_unavailable");
         assert_eq!(err.exit, 8);
@@ -564,9 +561,8 @@ mod tests {
         let core_guard = crate::util::try_lock_file(&paths.state.join("core.lock"), true)
             .unwrap()
             .expect("acquired core lock");
-        let err = match connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) {
-            Ok(_) => panic!("expected backend_unavailable when core.lock is held"),
-            Err(e) => e,
+        let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {
+            panic!("expected backend_unavailable when core.lock is held");
         };
         assert_eq!(err.code, "backend_unavailable");
         assert_eq!(err.exit, 8);

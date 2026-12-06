@@ -337,7 +337,7 @@ fn http_with_headers(
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(result) => return result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("backend request thread ended without an answer".into())
             }
@@ -1199,7 +1199,7 @@ fn mock_chat(req: ChatReq) -> ChatResp {
                         .map(|(t, _)| t)
                     {
                         Some("boolean") => json!(false),
-                        Some("integer") | Some("number") => json!(0),
+                        Some("integer" | "number") => json!(0),
                         Some("array") => json!([]),
                         Some("object") => json!({}),
                         Some("null") => Value::Null,
@@ -1324,7 +1324,7 @@ mod tests {
             f(&ChatReq {
                 model: "m", system: "", user: "hi", schema: None, settings,
                 timeout: None, max_output_tokens: None, provider_output_tokens: None, images: &[],
-            })
+            });
         };
         let on = BTreeMap::from([("think".to_string(), json!(true))]);
         let off = BTreeMap::from([("think".to_string(), json!(false))]);

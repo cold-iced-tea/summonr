@@ -802,7 +802,7 @@ impl Core {
     // ------------------------------------------------------------- storage
 
     pub fn emit(&self, summon: &str, kind: &str, text: &str, data: Value) {
-        self.emit_with(summon, kind, text, data, true)
+        self.emit_with(summon, kind, text, data, true);
     }
 
     /// `durable: false` is for records of recomputable work (pure steps):
@@ -871,7 +871,7 @@ impl Core {
     }
 
     pub fn progress(&self, id: &str, done: u64, total: u64) {
-        self.progress_with(id, done, total, true)
+        self.progress_with(id, done, total, true);
     }
 
     pub fn progress_with(&self, id: &str, done: u64, total: u64, durable: bool) {
@@ -885,7 +885,7 @@ impl Core {
     }
 
     pub fn usage(&self, id: &str, requests: u64, tokens: u64, cost_microusd: Option<u64>) {
-        self.usage_with(id, requests, tokens, cost_microusd, true)
+        self.usage_with(id, requests, tokens, cost_microusd, true);
     }
 
     pub fn usage_with(&self, id: &str, requests: u64, tokens: u64, cost_microusd: Option<u64>, durable: bool) {
@@ -911,7 +911,7 @@ impl Core {
         mana: &Mana,
         series: Option<&str>,
     ) {
-        self.insert_summon_with(id, parent, ritual, version, hash, model, inputs, mana, series, true)
+        self.insert_summon_with(id, parent, ritual, version, hash, model, inputs, mana, series, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1152,7 +1152,7 @@ impl Core {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|d| d.get("warnings").cloned())
-        .filter(|w| w.is_array())
+        .filter(serde_json::Value::is_array)
         .unwrap_or_else(|| json!([]))
     }
 
@@ -1766,7 +1766,7 @@ impl Core {
     }
 
     pub(crate) fn save_checkpoint(&self, summon: &str, path: &str, data: &Value) {
-        self.save_checkpoint_with(summon, path, data, true)
+        self.save_checkpoint_with(summon, path, data, true);
     }
 
     /// A non-durable checkpoint covers only recomputable work; losing it
@@ -2729,7 +2729,7 @@ impl Core {
         let path = path.to_path_buf();
         let mut def = self.load_file(&path)?;
         if let Some(name) = &p.name {
-            def.ritual = name.to_string();
+            def.ritual = name.clone();
         }
         let (effects, mut warnings) =
             ritual::validate_with_warnings_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())

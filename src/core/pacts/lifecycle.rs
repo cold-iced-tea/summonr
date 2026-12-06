@@ -291,7 +291,7 @@ impl Core {
             .into_iter()
             .filter(|(terms, s)| {
                 let t: Option<Terms> = serde_json::from_str(terms).ok();
-                let by_me = serde_json::from_str::<Value>(&s.bytes).ok().is_some_and(|v| v["by"] == mine);
+                let by_me = serde_json::from_str::<Value>(&s.bytes).is_ok_and(|v| v["by"] == mine);
                 by_me && t.is_some_and(|t| key_id_of(&t.caller) == key.id())
             })
             .map(|(_, s)| s)
@@ -536,9 +536,7 @@ impl Core {
             let Some((ord, kind, call, data, mut s)) = next else { return Ok(()) };
             let (head_n, head_prev) = self.local_head(&row.id)?;
             let matches_head = !s.bytes.is_empty()
-                && serde_json::from_str::<Entry>(&s.bytes)
-                    .ok()
-                    .is_some_and(|e| e.n == head_n + 1 && e.prev == head_prev);
+                && serde_json::from_str::<Entry>(&s.bytes).is_ok_and(|e| e.n == head_n + 1 && e.prev == head_prev);
             if !matches_head {
                 let kind_val: Kind = serde_json::from_str(&kind).map_err(|e| RpcErr::invalid(e.to_string()))?;
                 let data_val: Value = serde_json::from_str(&data).map_err(|e| RpcErr::invalid(e.to_string()))?;

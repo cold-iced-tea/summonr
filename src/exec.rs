@@ -1871,7 +1871,7 @@ impl Run {
             Err(f) if !keep_going => Some(f),
             _ => None,
         };
-        let interrupted = matches!(fatal, Some(Fail::Exhausted(_)) | Some(Fail::Cancelled));
+        let interrupted = matches!(fatal, Some(Fail::Exhausted(_) | Fail::Cancelled));
         items.push(BatchItem {
             item: label.clone(),
             status,
@@ -2541,7 +2541,7 @@ mod tests {
 
     #[test]
     fn bookkeeping_is_synced_when_a_child_ritual_did_impure_work() {
-        let relaxed = || crate::core::RELAXED_WRITES.with(|n| n.get());
+        let relaxed = || crate::core::RELAXED_WRITES.with(std::cell::Cell::get);
         let f = Fixture::new();
         f.save(&definition(json!({
             "ritual": "pure-leaf-imp",
@@ -2575,7 +2575,7 @@ mod tests {
 
     #[test]
     fn top_checkpoints_are_synced_after_impure_steps_only() {
-        let relaxed = || crate::core::RELAXED_WRITES.with(|n| n.get());
+        let relaxed = || crate::core::RELAXED_WRITES.with(std::cell::Cell::get);
         let f = Fixture::new();
         let def = definition(json!({
             "ritual": "top-imp", "model": "mock/keyword", "mana": {"requests": 1},
@@ -2690,7 +2690,7 @@ return: {kept: "${steps.kept.output}"}
             loop {
                 match s.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
+                    Ok(_) => {}
                 }
             }
             let _ = tx.send(Instant::now());
@@ -3039,7 +3039,7 @@ return: {kept: "${steps.kept.output}"}
             .collect();
         assert_eq!(
             used,
-            ["mock/keyword", "mock/zzz"].iter().map(|s| s.to_string()).collect()
+            ["mock/keyword", "mock/zzz"].iter().map(std::string::ToString::to_string).collect()
         );
 
         // An item outside `one_of` is refused at run time.

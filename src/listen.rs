@@ -41,7 +41,7 @@ impl ConnectionLimiter {
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionPermit> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (total, by_ip) = &mut *guard;
         let ip_count = by_ip.get(&ip).copied().unwrap_or(0);
         if *total >= self.max_total || ip_count >= self.max_per_ip {
@@ -58,7 +58,7 @@ impl ConnectionLimiter {
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        let mut guard = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.limiter.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (total, by_ip) = &mut *guard;
         *total = total.saturating_sub(1);
         if let Some(count) = by_ip.get_mut(&self.ip) {
@@ -123,12 +123,12 @@ pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// Accept connections until the process ends.
 #[allow(dead_code)]
 pub fn serve(listener: TcpListener, paths: Paths) {
-    serve_with(listener, paths, REQUEST_DEADLINE)
+    serve_with(listener, paths, REQUEST_DEADLINE);
 }
 
 #[allow(dead_code)]
 pub fn serve_with(listener: TcpListener, paths: Paths, deadline: Duration) {
-    serve_with_tls(listener, paths, deadline, None)
+    serve_with_tls(listener, paths, deadline, None);
 }
 
 pub fn serve_with_tls(
@@ -264,7 +264,7 @@ fn serve_one(stream: NetStream, paths: &Paths, deadline: Duration) {
         Ok(reply) => respond(&mut stream, "200 OK", &json!({"signed": reply["signed"]}).to_string()),
         Err(e) => {
             eprintln!("summonr listen: {}", e.message);
-            respond(&mut stream, "503 Service Unavailable", r#"{"error":"core unavailable"}"#)
+            respond(&mut stream, "503 Service Unavailable", r#"{"error":"core unavailable"}"#);
         }
     }
 }

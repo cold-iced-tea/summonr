@@ -255,7 +255,7 @@ impl Core {
     pub(super) fn session_close(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionId = decode(p)?;
         let lock = self.session_lock(&p.session);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let ended = now_ms();
@@ -273,7 +273,7 @@ impl Core {
     pub(super) fn session_soul(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionSoul = decode(p)?;
         let lock = self.session_lock(&p.session);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         self.db
@@ -290,7 +290,7 @@ impl Core {
     pub(super) fn session_bind(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionBind = decode(p)?;
         let lock = self.session_lock(&p.session);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let hash = sha256_hex(p.text.as_bytes());
@@ -315,7 +315,7 @@ impl Core {
     pub(super) fn session_imbue(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionImbue = decode(p)?;
         let lock = self.session_lock(&p.session);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         if let Some(m) = p.model {
@@ -351,7 +351,7 @@ impl Core {
     pub(super) fn session_bid(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionBid = decode(p)?;
         let lock = self.session_lock(&p.session);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let model = s.model.clone().ok_or_else(|| {
@@ -609,7 +609,7 @@ impl Core {
     pub(super) fn session_lethe(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionLethe = decode(p)?;
         let lock = self.session_lock(&p.session);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let total = s.turns.len();

@@ -172,7 +172,13 @@ impl Ty {
         schema: Option<&Value>,
     ) -> Option<(String, String)> {
         match (self, expected) {
-            (Ty::Any, _) | (_, Ty::Any) => None,
+            (Ty::Any, _)
+            | (_, Ty::Any)
+            | (Ty::Int, Ty::Int | Ty::Num)
+            | (Ty::Num, Ty::Num)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::Str, Ty::Str)
+            | (Ty::Null, Ty::Null) => None,
             (Ty::Nullable(a), Ty::Nullable(b)) => a.first_mismatch(b, path, schema),
             (Ty::Nullable(a), b) => {
                 if matches!(b, Ty::Null) {
@@ -195,11 +201,6 @@ impl Ty {
                     }
                 }
             }
-            (Ty::Int, Ty::Int | Ty::Num)
-            | (Ty::Num, Ty::Num)
-            | (Ty::Bool, Ty::Bool)
-            | (Ty::Str, Ty::Str)
-            | (Ty::Null, Ty::Null) => None,
             (Ty::List(a), Ty::List(b)) => {
                 let elem_path = format!("{path}[]");
                 a.first_mismatch(b, &elem_path, schema.and_then(|s| s.get("items")))
@@ -318,7 +319,7 @@ pub(super) fn operation_output_type(
         | "data.sha256"
         | "data.canonical_json"
         | "data.case" => Ty::Str,
-        "data.keys" | "data.split" | "data.lines" | "data.paths_outside" => Ty::List(Box::new(Ty::Str)),
+        "data.keys" | "data.split" | "data.lines" | "data.paths_outside" | "git.repos" => Ty::List(Box::new(Ty::Str)),
         "data.decode_result" => closed_obj([
             ("found", Ty::Bool),
             ("valid", Ty::Bool),
@@ -505,7 +506,6 @@ pub(super) fn operation_output_type(
             fields: BTreeMap::new(),
             closed: false,
         },
-        "data.get" => Ty::Any,
         "mail.search" => Ty::List(Box::new(closed_obj([
             ("id", Ty::Str),
             ("from", Ty::Str),
@@ -648,7 +648,6 @@ pub(super) fn operation_output_type(
             ("held", nullable(Ty::Bool)),
             ("petition", nullable(Ty::Str)),
         ]),
-        "git.repos" => Ty::List(Box::new(Ty::Str)),
         "git.log" => Ty::List(Box::new(closed_obj([
             ("id", Ty::Str),
             ("author", Ty::Str),

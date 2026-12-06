@@ -62,7 +62,7 @@ fn obtain_token(
         Launch::default()
     } else {
         let base = root_cfg.cloned().unwrap_or_default();
-        let vars = allowlisted_env(&cfg.token_env, &base).map_err(|e| e.message().to_string())?;
+        let vars = allowlisted_env(&cfg.token_env, &base).map_err(|e| e.message().clone())?;
         Launch { env: Some(vars), stdin: None }
     };
     let (code, out, _err) = run_bounded_launch(
@@ -172,8 +172,7 @@ fn http_post_jsonrpc(
     let body_bytes = serde_json::to_vec(payload)
         .map_err(|e| format!("mcp HTTP request serialization failed: {e}"))?;
     let resp = match req.send_bytes(&body_bytes) {
-        Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(t)) => {
             return Err(format!("mcp HTTP request failed: {}", t.kind()));
         }

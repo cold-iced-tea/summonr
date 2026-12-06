@@ -1339,14 +1339,8 @@ fn serve_connection_with_hosts(
         if method != "POST" {
             let out_stream = &mut reader.get_mut().stream;
             let sent = match method.as_str() {
-                // No server-initiated stream is offered.
-                "GET" => respond(
-                    out_stream,
-                    "405 Method Not Allowed",
-                    b"",
-                    "Allow: POST, DELETE\r\n",
-                ),
                 "DELETE" => respond(out_stream, "200 OK", b"{}", ""),
+                // No server-initiated stream is offered (GET and other methods return 405).
                 _ => respond(
                     out_stream,
                     "405 Method Not Allowed",

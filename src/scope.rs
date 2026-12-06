@@ -67,11 +67,9 @@ pub fn pattern_covers(have: &str, want: &str) -> bool {
     };
     match (h, w) {
         (Pattern::Any, _) => true,
-        (Pattern::Prefix(_), Pattern::Any) => false,
-        (Pattern::Prefix(hp), Pattern::Prefix(wp)) => wp.starts_with(hp),
-        (Pattern::Prefix(hp), Pattern::Exact(we)) => we.starts_with(hp),
-        (Pattern::Exact(_), Pattern::Any | Pattern::Prefix(_)) => false,
+        (Pattern::Prefix(hp), Pattern::Prefix(wp) | Pattern::Exact(wp)) => wp.starts_with(hp),
         (Pattern::Exact(he), Pattern::Exact(we)) => he == we,
+        (Pattern::Prefix(_), Pattern::Any) | (Pattern::Exact(_), Pattern::Any | Pattern::Prefix(_)) => false,
     }
 }
 

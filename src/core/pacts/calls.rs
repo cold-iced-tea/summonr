@@ -248,7 +248,7 @@ impl Core {
     /// Sign a delivery for `call` and record the call's new state.
     pub(in crate::core) fn deliver(self: &Arc<Self>, pact: &str, call: i64, data: Value) -> Result<(), RpcErr> {
         let usage = data.get("usage").map(Value::to_string);
-        let closed = data["outcome"] != "returned" && data["held"].as_array().is_none_or(|h| h.is_empty());
+        let closed = data["outcome"] != "returned" && data["held"].as_array().is_none_or(std::vec::Vec::is_empty);
         let s = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
@@ -725,7 +725,7 @@ impl Core {
         // Settled once every held action in the delivery has a settle entry.
         let call = e.call.unwrap_or(0);
         let thread = thread_of(&db, pact)?;
-        let held = thread.iter().find(|(x, _)| x.kind == Kind::Deliver && x.call == Some(call)).map(|(x, _)| x.data["held"].as_array().map(|h| h.len()).unwrap_or(0)).unwrap_or(0);
+        let held = thread.iter().find(|(x, _)| x.kind == Kind::Deliver && x.call == Some(call)).map(|(x, _)| x.data["held"].as_array().map(std::vec::Vec::len).unwrap_or(0)).unwrap_or(0);
         let settled = thread.iter().filter(|(x, _)| x.kind == Kind::Settle && x.call == Some(call)).count();
         if settled >= held {
             let returned = thread.iter().any(|(x, _)| x.kind == Kind::Deliver && x.call == Some(call) && x.data["outcome"] == "returned");
