@@ -39,6 +39,21 @@ In addition to one dynamic `ritual_<name>` shortcut tool per allowed ritual, Sum
 | `call_pact` | Invoke a pact's pinned ritual on the callee core. |
 | `check_pact_call` | Get a pact call's state (`sent`, `delivered`, `awaiting_decision`, `settled`, `accepted`, `rejected`, `closed`). |
 
+## Run results and mana meter
+
+`run_ritual`, `check_run`, `simulate_ritual`, `record_ritual`, `replay_ritual`, and projected `ritual_<name>` tools include a structured `mana` summary alongside `usage` (following Freehand, arXiv:2612.02442):
+
+```json
+"mana": {
+  "requests": {"used": 3, "limit": 10},
+  "tokens": {"used": 1200, "limit": 50000},
+  "cost": {"used": "$0.045", "limit": "$1.00"},
+  "time": {"used_ms": 3500, "limit": "5m"}
+}
+```
+
+Any limit not declared on the ritual is `null`.
+
 ## What MCP tools can never do
 
 MCP exposes **no** tools to issue or confirm grants (`allow`), approve or deny held writes (`petition permit/deny`), accept proposals (`proposal accept`), manage operators/familiars, or record assay baselines. Those actions belong strictly to the human owner.

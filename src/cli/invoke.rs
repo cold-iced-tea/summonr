@@ -156,7 +156,10 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
     };
     let record = op.record.as_ref().map(absolute);
     let replay = op.replay.as_ref().map(absolute);
-    let params = json!({"target": name, "version": op.version, "model": op.model, "settings": op.settings, "args": args, "cwd": cwd(), "record": record, "replay": replay, "strict": op.strict, "simulate": op.simulate});
+    let mut params = json!({"target": name, "version": op.version, "model": op.model, "args": args, "cwd": cwd(), "record": record, "replay": replay, "strict": op.strict, "simulate": op.simulate});
+    if !op.settings.is_empty() {
+        params["settings"] = json!(op.settings);
+    }
     if op.dry_run {
         return finish(client.call("rehearse", params), op.json, |d| {
             rubric(&format!(

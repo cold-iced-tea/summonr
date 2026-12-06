@@ -313,11 +313,37 @@ fn slice_utf8(s: &str, offset: usize, limit: usize) -> (usize, usize, Option<usi
 
 pub fn compact(d: &Value) -> Value {
     let running = d["status"] != "ended";
+    let mana_def = &d["mana"];
+    let started = d["started"].as_i64().unwrap_or(0);
+    let ended = d["ended"].as_i64().unwrap_or_else(crate::util::now_ms);
+    let elapsed_ms = ended.saturating_sub(started).max(0) as u64;
+    let cost_used = d["cost_microusd"]
+        .as_u64()
+        .map(crate::util::fmt_cost_microusd);
+    let mana_summary = json!({
+        "requests": {
+            "used": d["requests"],
+            "limit": mana_def.get("requests").cloned().unwrap_or(Value::Null),
+        },
+        "tokens": {
+            "used": d["tokens"],
+            "limit": mana_def.get("tokens").cloned().unwrap_or(Value::Null),
+        },
+        "cost": {
+            "used": cost_used,
+            "limit": mana_def.get("cost").cloned().unwrap_or(Value::Null),
+        },
+        "time": {
+            "used_ms": elapsed_ms,
+            "limit": mana_def.get("time").cloned().unwrap_or(Value::Null),
+        },
+    });
     let mut out = json!({
         "run_id": d["id"], "ritual": d["ritual"], "version": d["version"], "hash": d["hash"],
         "state": if running { json!("running") } else { d["outcome"].clone() },
         "progress": {"done":d["done"],"total":d["total"]},
         "usage": {"requests":d["requests"],"reported_tokens":d["tokens"]},
+        "mana": mana_summary,
         "evidence": {"run_id":d["id"],"access":"get_record(run_id) or summonr record RUN_ID --json"},
     });
     let mut result_truncated = false;
@@ -2700,5 +2726,54 @@ return: {out: "${steps.inc.output}"}
 
         core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn compact_run_results_include_mana_usage_and_limits() {
+        let with_limits = compact(&json!({
+            "id": "sm-1",
+            "ritual": "demo",
+            "version": 1,
+            "hash": "abc",
+            "status": "ended",
+            "outcome": "returned",
+            "done": 2,
+            "total": 2,
+            "requests": 3,
+            "tokens": 1200,
+            "cost_microusd": 45_000,
+            "started": 1_000,
+            "ended": 4_500,
+            "mana": {"requests": 10, "tokens": 50_000, "cost": "$1.00", "time": "5m"},
+            "result": {"ok": true},
+            "petitions": []
+        }));
+        assert_eq!(with_limits["mana"]["requests"], json!({"used": 3, "limit": 10}));
+        assert_eq!(with_limits["mana"]["tokens"], json!({"used": 1200, "limit": 50_000}));
+        assert_eq!(with_limits["mana"]["cost"], json!({"used": "$0.045", "limit": "$1.00"}));
+        assert_eq!(with_limits["mana"]["time"], json!({"used_ms": 3500, "limit": "5m"}));
+
+        let without_limits = compact(&json!({
+            "id": "sm-2",
+            "ritual": "demo",
+            "version": 1,
+            "hash": "abc",
+            "status": "ended",
+            "outcome": "returned",
+            "done": 1,
+            "total": 1,
+            "requests": 0,
+            "tokens": 0,
+            "cost_microusd": null,
+            "started": 2_000,
+            "ended": 2_250,
+            "mana": {},
+            "result": {"ok": true},
+            "petitions": []
+        }));
+        assert_eq!(without_limits["mana"]["requests"], json!({"used": 0, "limit": null}));
+        assert_eq!(without_limits["mana"]["tokens"], json!({"used": 0, "limit": null}));
+        assert_eq!(without_limits["mana"]["cost"], json!({"used": null, "limit": null}));
+        assert_eq!(without_limits["mana"]["time"], json!({"used_ms": 250, "limit": null}));
     }
 }
