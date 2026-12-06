@@ -4,6 +4,8 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+- Grouped the terminal help by task. Use `summonr help all` for the full command and clause reference.
+
 ### CLI & Docs
 
 - `summonr allow list [RITUAL] --json` reports standing grant bindings, scopes, suspension relative to the latest version, and familiar assignments. The Asylum grants checker uses this command.

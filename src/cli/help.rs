@@ -430,7 +430,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "help",
-        usage: "help [COMMAND] [--json]",
+        usage: "help [COMMAND | all | --all] [--json]",
         flags: &["--json"],
         examples: &["summonr help run --json", "summonr run --help"],
         data: &[("command", "with COMMAND: this descriptor"), ("commands", "without: every command")],

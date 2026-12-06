@@ -90,7 +90,7 @@ fn main() {
                 |_| {},
             ));
         }
-        help(Style::Keyword);
+        help(Style::Keyword, false);
         return;
     }
     let typed_flags = args.iter().any(|a| a.starts_with("--"));
@@ -521,7 +521,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                     |_| {},
                 );
             }
-            help(style);
+            help(style, op.all);
             return 0;
         }
         "version" => {

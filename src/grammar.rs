@@ -1928,8 +1928,8 @@ fn parse_clauses(
             "all" => {
                 if scope_open {
                     op.scopes.last_mut().unwrap().all = true;
-                } else if matches!(op.verb.as_str(), "petition" | "banish") {
-                    // Every pending petition; every running summon.
+                } else if matches!(op.verb.as_str(), "petition" | "banish" | "help") {
+                    // Include every target for these commands.
                     op.all = true;
                 } else {
                     return Err(cur.err(pos, "no reagent scope is open", "from mail all"));
@@ -2274,6 +2274,7 @@ mod tests {
         ("rite start ./r.yaml reading hunts=./h.json given n=2", "workflow start ./r.yaml --arg-file hunts=./h.json --arg n=2"),
         ("graveyard children s-1 returning json", "history --children s-1 --json"),
         ("grant check bughunt-bench", "allow check bughunt-bench"),
+        ("help all", "help --all"),
         ("grant list returning json", "allow list --json"),
         ("grant list inbox-rite returning json", "allow list inbox-rite --json"),
         ("grant list from mail selecting read", "allow list --from mail --select read"),
