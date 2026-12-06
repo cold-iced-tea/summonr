@@ -172,7 +172,9 @@ Grants bind to the ritual's name **and content hash**: editing and re-inscribing
 
 ### 3. Have your agent write one
 
-Give any MCP client a named **familiar** (an agent identity with its own Ed25519 key):
+Give any MCP client a named **familiar** (an agent identity with its own Ed25519 key).
+
+> **Before you connect an agent that has a shell** (Claude Code, Codex, Gemini CLI and most coding agents): if it runs as your OS user, it can open Summonr's socket and act as you, including approving its own held writes. The limits below then bind the rituals it runs through Summonr, not the agent. For a real boundary, run the agent as a separate OS user or in a container and connect it only over MCP ([isolate your agent](book/src/start/agent-isolation.md)). An MCP-only client with no shell is fine as is.
 
 ```bash
 summonr familiar new claude
@@ -180,7 +182,7 @@ summonr familiar allow claude tidy-note
 claude mcp add --scope user summonr -- summonr mcp --name claude
 ```
 
-Your agent can call only allowed rituals and draft new ones via `propose_ritual`—it cannot grant itself permissions or accept proposals. You inspect (`summonr proposal show ID`) and accept (`summonr proposal accept ID`), and accepted rituals start with zero grants ([Chapter 3](book/src/tutorial/03-your-agent-writes-one.md)).
+Through Summonr, your agent can call only allowed rituals and draft new ones via `propose_ritual`: over MCP it cannot grant itself permissions or accept proposals (an isolated agent cannot reach around MCP either). You inspect (`summonr proposal show ID`) and accept (`summonr proposal accept ID`), and accepted rituals start with zero grants ([Chapter 3](book/src/tutorial/03-your-agent-writes-one.md)).
 
 ## Where to go next
 
