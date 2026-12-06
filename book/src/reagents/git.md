@@ -33,6 +33,7 @@ Optional per-repository keys under `repos.<name>`:
 | `git.merge_ff` | write | Fast-forward the trunk to a branch in a clean main checkout; nothing else. |
 | `git.push` | write | Push one branch to the remote, never forced (disables automatic tag and submodule pushes). |
 | `git.delete_branch` | write | Delete a branch fully merged into the trunk. |
+| `git.delete_remote_branch` | write | Delete a remote branch fully merged into the remote trunk. |
 | `git.remove_worktree` | write | Remove a clean, listed worktree. |
 | `git.worktree_add` | write | Create a branch at an up-to-date trunk in a new worktree beside the main checkout. |
 | `git.commit` | write | Commit everything in a branch's own worktree, refusing secrets and large files. |
@@ -52,4 +53,4 @@ summonr allow land-branch --from git --select status,ahead_behind,merge_ff,push 
 ## Held-write binding
 
 - **Bound (`git.push`, `git.merge_ff`):** bound to the reviewed branch/source commit SHA (and trunk state for `merge_ff`) at hold time and re-checked at permit time. *(Note: if the trunk was rewound to an earlier ancestor while approval was pending, `merge_ff` can still fast-forward through additional ancestor commits; see [What is not built yet](../not-built-yet.md).)*
-- **Unbound (`git.commit`, `git.delete_branch`, `git.remove_worktree`, `git.worktree_add`, `git.apply_patch`):** no target-digest binding adapter; holding these writes requires explicit `unbound: true` on the step.
+- **Unbound (`git.commit`, `git.delete_branch`, `git.delete_remote_branch`, `git.remove_worktree`, `git.worktree_add`, `git.apply_patch`):** no target-digest binding adapter; holding these writes requires explicit `unbound: true` on the step.

@@ -14,6 +14,7 @@ gh_env: [GH_TOKEN]
 | --- | --- | --- |
 | `gh.pr_for` | read | The open pull request for a branch, if any. |
 | `gh.pr_checks` | read | CI checks for a pull request's head commit (`{head, checks, complete, passed}`; zero checks reports `complete: false, passed: false`). |
+| `gh.pr_checks_wait` | read | Poll CI checks for a pull request until complete, head moves, or timeout (`{state, head, checks, complete, passed}`). |
 | `gh.pr_open` | idempotent write | Return the open pull request for a branch, or open a new one into the trunk and check its URL against a fresh lookup of open pull requests. |
 | `gh.pr_create` | write | Open a pull request from a branch into the trunk. |
 | `gh.pr_merge` | write | Merge an open pull request, matching its exact head commit. |

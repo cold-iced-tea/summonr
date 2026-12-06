@@ -32,6 +32,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "git", name: "merge_ff", effect: "write", determinism: LIVE, description: "Fast-forward the trunk to a branch in a clean main checkout; nothing else" },
     ToolSpec { reagent: "git", name: "push", effect: "write", determinism: LIVE, description: "Push one branch to the remote, never forced" },
     ToolSpec { reagent: "git", name: "delete_branch", effect: "write", determinism: LIVE, description: "Delete a branch fully merged into the trunk" },
+    ToolSpec { reagent: "git", name: "delete_remote_branch", effect: "write", determinism: LIVE, description: "Delete a remote branch fully merged into the remote trunk" },
     ToolSpec { reagent: "git", name: "remove_worktree", effect: "write", determinism: LIVE, description: "Remove a clean, listed worktree" },
     ToolSpec { reagent: "git", name: "worktree_add", effect: "write", determinism: LIVE, description: "Create a branch at an up-to-date trunk in a new worktree beside the main checkout" },
     ToolSpec { reagent: "git", name: "commit", effect: "write", determinism: LIVE, description: "Commit a branch worktree, or its reviewed staged tree when held" },
@@ -548,7 +549,7 @@ pub(crate) fn checkout_path(cfg: &Config, r: &RepoConfig, args: &Value, deadline
 fn names_in(name: &str) -> &'static [&'static str] {
     match name {
         "ahead_behind" => &["from", "to"],
-        "merged" | "remote_head" | "merge_ff" | "push" | "delete_branch" | "worktree_for" | "branch_exists" | "worktree_add" | "commit" | "apply_patch" | "diff" => &["branch"],
+        "merged" | "remote_head" | "merge_ff" | "push" | "delete_branch" | "delete_remote_branch" | "worktree_for" | "branch_exists" | "worktree_add" | "commit" | "apply_patch" | "diff" => &["branch"],
         "head" => &["ref"],
         _ => &[],
     }
@@ -888,7 +889,7 @@ impl Reagent for Git {
             "status" => s(json!({"repo": repo, "worktree": {"type": "string", "minLength": 1, "maxLength": 4096}}), &["repo"]),
             "ahead_behind" => s(json!({"repo": repo, "from": name_s, "to": name_s}), &["repo", "from", "to"]),
             "merge_ff" => s(json!({"repo": repo, "branch": name_s, "expect": {"type": "string", "minLength": 40, "maxLength": 64}}), &["repo", "branch"]),
-            "merged" | "remote_head" | "push" | "delete_branch" | "worktree_for" | "branch_exists" => {
+            "merged" | "remote_head" | "push" | "delete_branch" | "delete_remote_branch" | "worktree_for" | "branch_exists" => {
                 s(json!({"repo": repo, "branch": name_s}), &["repo", "branch"])
             }
             "info" | "cleanup_plan" => s(json!({"repo": repo}), &["repo"]),
@@ -1071,11 +1072,56 @@ impl Reagent for Git {
                 if list_worktrees(cfg, r, d)?.iter().any(|w| w.branch.as_deref() == Some(branch)) {
                     return Err(Fail::Invalid(format!("`{branch}` is checked out in a worktree")));
                 }
-                if !git_test(cfg, main, &["merge-base", "--is-ancestor", branch, &r.trunk], d)? {
-                    return Err(Fail::Invalid(format!("`{branch}` is not fully merged into {}", r.trunk)));
+                if git_test(cfg, main, &["merge-base", "--is-ancestor", branch, &r.trunk], d)? {
+                    git(cfg, main, &["branch", "--delete", branch], d)?;
+                    return Ok(json!({"deleted": branch}));
                 }
-                git(cfg, main, &["branch", "--delete", branch], d)?;
-                Ok(json!({"deleted": branch}))
+                let remote_trunk = format!("refs/remotes/{}/{}", r.remote, r.trunk);
+                let refname = format!("refs/heads/{branch}");
+                let oid = branch_tip(cfg, main, branch, d)?;
+                let remote_trunk_exists = git_test(cfg, main, &["show-ref", "--verify", "--quiet", &remote_trunk], d)?;
+                if remote_trunk_exists
+                    && git_test(cfg, main, &["merge-base", "--is-ancestor", &oid, &remote_trunk], d)?
+                {
+                    git(cfg, main, &["update-ref", "-d", &refname, &oid], d)?;
+                    return Ok(json!({"deleted": branch}));
+                }
+                Err(Fail::Invalid(format!("`{branch}` is not fully merged into {}", r.trunk)))
+            }
+            "delete_remote_branch" => {
+                let branch = arg(args, "branch")?;
+                if branch == r.trunk {
+                    return Err(Fail::Invalid(format!("refusing to delete the remote trunk ({branch})")));
+                }
+                let refname = format!("refs/heads/{branch}");
+                let out = git(cfg, main, &["ls-remote", &r.remote, &refname], d)?;
+                let Some(remote_sha) = out.split_whitespace().next() else {
+                    return Ok(json!({"deleted": branch, "remote": r.remote, "existed": false}));
+                };
+                let remote_trunk = format!("refs/remotes/{}/{}", r.remote, r.trunk);
+                let remote_trunk_exists = git_test(cfg, main, &["show-ref", "--verify", "--quiet", &remote_trunk], d)?;
+                let known_commit = git_test(
+                    cfg,
+                    main,
+                    &["rev-parse", "--verify", "--quiet", &format!("{remote_sha}^{{commit}}")],
+                    d,
+                )?;
+                if !remote_trunk_exists
+                    || !known_commit
+                    || !git_test(cfg, main, &["merge-base", "--is-ancestor", remote_sha, &remote_trunk], d)?
+                {
+                    return Err(Fail::Invalid(format!(
+                        "remote `{branch}` is not fully merged into {}/{}",
+                        r.remote, r.trunk
+                    )));
+                }
+                git(
+                    cfg,
+                    main,
+                    &["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", &r.remote, "--delete", &refname],
+                    d,
+                )?;
+                Ok(json!({"deleted": branch, "remote": r.remote, "existed": true}))
             }
             "remove_worktree" => {
                 let want = arg(args, "path")?;
@@ -1668,6 +1714,48 @@ mod tests {
         assert!(call(&f, "delete_branch", json!({"repo": "demo", "branch": "loose"})).unwrap_err().message().contains("not fully merged"));
         sh(&f.main(), &["branch", "done", "master"]);
         assert_eq!(call(&f, "delete_branch", json!({"repo": "demo", "branch": "done"})).unwrap()["deleted"], "done");
+    }
+
+    #[test]
+    fn delete_branch_accepts_branch_merged_into_remote_trunk() {
+        let f = fixture();
+        // Push feature, merge it into bare remote's master without advancing local master.
+        call(&f, "push", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        let tip = sh(&f.feature(), &["rev-parse", "HEAD"]);
+        sh(&f.origin(), &["update-ref", "refs/heads/master", &tip]);
+        call(&f, "fetch", json!({"repo": "demo"})).unwrap();
+        let path = f.feature().to_string_lossy().into_owned();
+        call(&f, "remove_worktree", json!({"repo": "demo", "path": path})).unwrap();
+        // Local master is still behind origin/master, yet feature is merged into origin/master.
+        let out = call(&f, "delete_branch", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        assert_eq!(out["deleted"], "feature");
+        assert_eq!(call(&f, "branch_exists", json!({"repo": "demo", "branch": "feature"})).unwrap()["exists"], false);
+    }
+
+    #[test]
+    fn delete_remote_branch_refuses_trunk_and_unmerged_and_deletes_merged() {
+        let f = fixture();
+        // Refuses trunk.
+        let err = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "master"})).unwrap_err();
+        assert!(err.message().contains("trunk"), "{}", err.message());
+
+        // Refuses an unmerged remote branch.
+        call(&f, "push", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        let err = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
+        assert!(err.message().contains("not fully merged"), "{}", err.message());
+        assert!(call(&f, "remote_head", json!({"repo": "demo", "branch": "feature"})).unwrap()["commit"].is_string());
+
+        // Once merged into remote trunk and fetched, deletes the remote branch.
+        let tip = sh(&f.feature(), &["rev-parse", "HEAD"]);
+        sh(&f.origin(), &["update-ref", "refs/heads/master", &tip]);
+        call(&f, "fetch", json!({"repo": "demo"})).unwrap();
+        let out = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        assert_eq!(out, json!({"deleted": "feature", "remote": "origin", "existed": true}));
+        assert_eq!(call(&f, "remote_head", json!({"repo": "demo", "branch": "feature"})).unwrap()["commit"], Value::Null);
+
+        // Calling again when already absent succeeds cleanly with existed: false.
+        let again = call(&f, "delete_remote_branch", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        assert_eq!(again, json!({"deleted": "feature", "remote": "origin", "existed": false}));
     }
 
     #[test]

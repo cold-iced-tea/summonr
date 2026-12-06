@@ -13,6 +13,12 @@ All notable changes to Summonr are documented in this file.
 
 - `gh.pr_open` checks that a newly created PR is open on the requested branch and that the URL matches. Existing `open-pr` rituals pick up this check when the core is upgraded.
 
+### Reagents & Rituals
+
+- **Zero-model `land` ritual (`rituals/repo/land.yaml`):** pushes a clean branch worktree, opens or finds its pull request, polls CI checks in a bounded loop, merges on green bound to the exact passing head SHA (`gh.pr_merge` with `expect_head`), and cleans up the remote branch, worktree, and local branch — returning `{state: landed | ci_failed | head_moved | timed_out, pr, head_sha, merge_commit, checks, cleaned}` cleanly without merging on red CI, moved head, or timeout.
+- **`gh.pr_checks_wait` and `gh.pr_merge` `expect_head`:** added `gh.pr_checks_wait` (read: bounded polling over `gh.pr_checks` honoring `interval_ms`, `timeout_ms`, `auth.deadline`, cancellation, and optional `expect_head`) and optional `expect_head` SHA verification on `gh.pr_merge`.
+- **`git.delete_remote_branch`:** added `git.delete_remote_branch` (write: refuses trunk and unmerged remote branches, deletes merged remote branches without `--force`, and succeeds cleanly with `existed: false` if already deleted); `git.delete_branch` also accepts branches merged into the fetched remote trunk (`<remote>/<trunk>`) via compare-and-swap `git update-ref -d`.
+
 ## [0.3.2] — 2026-12-06
 
 ### Security

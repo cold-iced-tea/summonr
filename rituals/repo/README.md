@@ -1,6 +1,6 @@
 # Repository rituals
 
-Six zero-model rituals for small repository chores. They refuse anything off-script and never touch uncommitted work. See the book's *Repositories* guide for details.
+Seven zero-model rituals for small repository chores. They refuse anything off-script and never touch uncommitted work. See the book's *Repositories* guide for details.
 
 | Ritual | Does |
 | --- | --- |
@@ -10,6 +10,7 @@ Six zero-model rituals for small repository chores. They refuse anything off-scr
 | `land-branch REPO BRANCH` | Checks everything is clean and a fast-forward, runs the tests, fast-forwards the trunk, pushes, verifies the remote |
 | `clean-merged REPO` | Removes worktrees and branches fully merged and clean; keeps the rest and says why |
 | `open-pr REPO BRANCH` | Pushes a clean branch and opens a pull request into the trunk, or reports the open one |
+| `land REPO BRANCH` | Pushes a clean branch, opens or finds its PR, waits for CI, merges on green bound to the exact passing head SHA, and cleans up the remote branch, worktree, and local branch |
 
 Each ritual publishes its result schema in `describe_ritual`. `repo-status`
 returns one item per repository. Read `outputs.report` for a completed item
@@ -31,7 +32,7 @@ or `error` for an item that failed.
 2. Inscribe the rituals and grant them their reagents:
 
    ```bash
-   for r in repo-status start-branch commit-work land-branch clean-merged open-pr; do summonr inscribe rituals/repo/$r.yaml; done
+   for r in repo-status start-branch commit-work land-branch clean-merged open-pr land; do summonr inscribe rituals/repo/$r.yaml; done
    summonr allow repo-status --from git --all
    summonr allow land-branch --from git --all
    summonr allow land-branch --from trial --all
@@ -40,12 +41,14 @@ or `error` for an item that failed.
    summonr allow commit-work --from git --all
    summonr allow open-pr --from git --all
    summonr allow open-pr --from gh --all
+   summonr allow land --from git --all
+   summonr allow land --from gh --all
    ```
 
 3. To let an agent run them (one call instead of many):
 
    ```bash
    summonr familiar new claude
-   summonr familiar allow claude repo-status start-branch commit-work land-branch clean-merged open-pr
+   summonr familiar allow claude repo-status start-branch commit-work land-branch clean-merged open-pr land
    claude mcp add --scope user summonr -- summonr mcp --name claude
    ```
