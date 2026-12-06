@@ -414,6 +414,12 @@ pub(crate) fn help(style: Style, all: bool) {
         let (lead, other) = if style == Style::Flag { (*flag, *kw) } else { (*kw, *flag) };
         println!("  {lead:<22} {} {meaning}", paint(Ink::Dim, &format!("{other:<22}")));
     }
+    if all {
+        let example = "invoke inbox-triage given count=10 then return json within 5m";
+        let args = example.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let op = grammar::parse(&args).expect("help example");
+        println!("\nExample: summonr {}", grammar::render(&op, style).join(" "));
+    }
     println!("\nUse `summonr help COMMAND` for usage or `summonr help all` for both spellings and every clause.");
 }
 

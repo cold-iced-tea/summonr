@@ -4,6 +4,7 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+- Formatted grant scopes as assignments and grouped the human grant list by ritual and content hash.
 - Grouped the terminal help by task. Use `summonr help all` for the full command and clause reference.
 
 ### CLI & Docs

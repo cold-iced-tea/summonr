@@ -213,12 +213,11 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             }
             for m in missing {
                 println!(
-                    "  {} {}.{} on {} into {}",
+                    "  {} {}.{}{}",
                     paint(Ink::Rubric, "missing"),
                     s(&m, "reagent"),
                     s(&m, "action"),
-                    m["on"],
-                    m["into"]
+                    super::output::grant_scope(&m)
                 );
             }
             for w in d["warnings"].as_array().into_iter().flatten() {
@@ -416,11 +415,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 match operation {
                     "authority.grant" => {
                         println!("    Standing permission for {ritual} until revoked");
-                        println!("    Tool: {}.{}   Resource: {}   Destination: {}",
-                            s(arguments, "reagent"), s(arguments, "action"), arguments["on"], arguments["into"]);
-                        if ["on", "into"].iter().any(|key| arguments[key].as_object().is_some_and(|scope| scope.is_empty())) {
-                            println!("    {{}} means this grant adds no restriction for that scope.");
-                        }
+                        println!("    Tool: {}.{}{}", s(arguments, "reagent"),
+                            s(arguments, "action"), super::output::grant_scope(arguments));
                     }
                     "rite.gate" | "pact.decide" | "pact.accept" => {
                         println!("    Forward this decision to {operation} for {ritual}");

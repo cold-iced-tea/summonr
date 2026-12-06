@@ -754,14 +754,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         row("grants", "none");
                     }
                     for g in grants {
-                        let mut line = format!("{}.{}", s(&g, "reagent"), s(&g, "action"));
-                        for (k, v) in g["on"].as_object().into_iter().flatten() {
-                            line.push_str(&format!(" on {k}={}", v.as_str().unwrap_or("")));
-                        }
-                        for (k, v) in g["into"].as_object().into_iter().flatten() {
-                            line.push_str(&format!(" into {k}={}", v.as_str().unwrap_or("")));
-                        }
-                        row("grant", &line);
+                        row("grant", &format!("{}.{}{}", s(&g, "reagent"), s(&g, "action"), cli::output::grant_scope(&g)));
                     }
                     match d["baseline"].as_object() {
                         Some(b) => row(
@@ -836,7 +829,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                     println!("Review only — nothing approved yet.");
                     println!("Review suspended grants for {} at {}.", s(d, "ritual"), s(d, "hash"));
                     for grant in pending {
-                        println!("  {}.{} on {} into {}", s(grant, "reagent"), s(grant, "action"), grant["on"], grant["into"]);
+                        println!("  {}.{}{}", s(grant, "reagent"), s(grant, "action"), cli::output::grant_scope(grant));
                     }
                 } else {
                     println!("Confirmed {confirmed} grant(s) for {} at {}.", s(d, "ritual"), s(d, "hash"));
@@ -883,15 +876,32 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             let res = client.call("grant_list", json!({"ritual": op.positionals.get(1)}));
             finish(res, json_out, |d| {
                 let grants = d["grants"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let mut bindings = std::collections::BTreeMap::<_, Vec<_>>::new();
                 for grant in grants {
-                    println!("{}: {}.{} on {} into {} ({}, hash {})",
-                        s(grant, "ritual"), s(grant, "reagent"), s(grant, "action"),
-                        grant["on"], grant["into"],
-                        if grant["suspended"] == true { "suspended for the latest version" } else { "active" },
-                        grant["hash"].as_str().unwrap_or("unknown"),
-                    );
-                    if grant["familiars"].as_array().is_some_and(|names| !names.is_empty()) {
-                        println!("  Familiars allowed to invoke: {}", grant["familiars"]);
+                    bindings.entry((s(grant, "ritual"), s(grant, "hash"))).or_default().push(grant);
+                }
+                let mut previous = None;
+                for ((ritual, hash), rows) in bindings {
+                    if previous != Some(ritual) {
+                        println!("{ritual}");
+                        let names: Vec<_> = rows[0]["familiars"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                        if !names.is_empty() {
+                            println!("  Familiars allowed to invoke: {}", names.join(", "));
+                        }
+                        previous = Some(ritual);
+                    }
+                    let hash = if hash.is_empty() { "unknown" } else { hash.get(..12).unwrap_or(hash) };
+                    let state = if rows[0]["suspended"] == true { "suspended for the latest version" } else { "active" };
+                    println!("  {hash} · {state}");
+                    let tools: Vec<_> = rows.iter().map(|grant| format!("{}.{}", s(grant, "reagent"), s(grant, "action"))).collect();
+                    let width = tools.iter().map(String::len).max().unwrap_or(0);
+                    for (tool, grant) in tools.iter().zip(rows) {
+                        let scope = cli::output::grant_scope(grant);
+                        if scope.is_empty() {
+                            println!("    {tool}");
+                        } else {
+                            println!("    {tool:<width$}{scope}");
+                        }
                     }
                 }
                 if grants.is_empty() {
@@ -944,11 +954,11 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 }
                 for g in items {
                     println!(
-                        "{word} {} {}.{} {}",
+                        "{word} {} {}.{}{}",
                         s(d, "ritual"),
                         s(&g, "reagent"),
                         s(&g, "action"),
-                        paint(Ink::Dim, &format!("on {} into {}", g["on"], g["into"]))
+                        paint(Ink::Dim, &cli::output::grant_scope(&g))
                     );
                 }
             })
