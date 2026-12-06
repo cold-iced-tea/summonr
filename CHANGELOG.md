@@ -2,6 +2,13 @@
 
 All notable changes to Summonr are documented in this file.
 
+## [0.3.2] — Unreleased
+
+### Security
+
+- **Linux `agent.sock` (`SO_PEERCRED` familiar boundary):** configure `agents: {group, dir?, users: {<os-user>: {familiar: <name>}}}` in `config.yaml` to expose a second group-accessible socket (`0660` in a `0750` group-owned directory, keeping `core.sock` `0600` owner-only). The core authenticates every connection from the kernel's peer UID, refuses unmapped UIDs before reading any frame, refuses owner-only methods and spoofed `caller`/signed frames with exit `4`, and audits refusals as `agent_socket.refused` under actor `agent:<user>/<familiar>`.
+- Added `summonr mcp --socket PATH` (`socket PATH` in keyword spelling) and `agent.sock` auto-discovery so a shell-capable agent running as a separate OS user connects with familiar-only authority and no private key file.
+
 ## [0.3.1] — 2026-12-05
 
 ### Breaking

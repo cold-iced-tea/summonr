@@ -344,9 +344,9 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "mcp",
-        usage: "mcp [stdio | http ADDR:PORT] [--name FAMILIAR] [--via PEER]",
-        flags: &["--name", "--via"],
-        examples: &["summonr mcp --name codex", "summonr mcp --home ./lab"],
+        usage: "mcp [stdio | http ADDR:PORT] [--name FAMILIAR] [--via PEER] [--socket PATH]",
+        flags: &["--name", "--via", "--socket"],
+        examples: &["summonr mcp --name codex", "summonr mcp --socket /run/summonr-agents/agent.sock", "summonr mcp --home ./lab"],
         data: &[],
         exits: &[(4, "the familiar cannot sign")],
     },

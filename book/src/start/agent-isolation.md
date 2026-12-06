@@ -24,31 +24,67 @@ summonr familiar new builder
 **What your agent cannot do in Option A:**
 - It cannot reach `core.sock`, inscribe rituals directly, issue or confirm grants (`allow`), permit or deny petitions, accept proposals, record assay baselines, or see any ritual you did not allow.
 
-## Option B: Separate OS user or container (for a shell-capable agent)
+## Option B: Separate OS user with `agent.sock` (Linux, for a shell-capable agent)
 
-If your agent needs a shell (for example Claude Code or Codex editing files in a workspace), run it as a **separate OS user** (or inside an unprivileged container) that cannot read your `$SUMMONR_HOME` or `core.sock`:
+If your agent needs a shell (for example Claude Code or Codex editing files in a workspace), run it as a **separate OS user** and connect it to Summonr's second socket, **`agent.sock`** (Linux-only; authenticates every connection by kernel `SO_PEERCRED` peer UID).
 
-```bash
-# 1. Create a dedicated OS user for the agent (as root / sudo)
-sudo useradd -m -s /bin/bash summonr-agent
+`core.sock` stays mode `0600` in your `0700` runtime directory so the agent user can never reach owner authority. `agent.sock` lives in a separate `0750` group-owned directory (mode `0660`, group `summonr-agents`)—separate because on systemd Linux `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) is mode `0700` and cannot be traversed by another user.
 
-# 2. Summonr creates and tightens its state, config (where core.key lives), and runtime dirs to 0700 on start
-#    (and summonr.db / -wal / -shm to 0600). If you use a custom SUMMONR_HOME, ensure the parent dir is 0700 too:
-chmod 700 "${SUMMONR_HOME:-$HOME/.local/state/summonr}"
-chmod 700 "${XDG_CONFIG_HOME:-$HOME/.config}/summonr" 2>/dev/null || true
-chmod 700 "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/summonr" 2>/dev/null || true
+1. **Create the group, agent user, and socket directory (owner, with `sudo`):**
 
-# 3. Verify the agent user cannot access your core, database, or core.key
-sudo -u summonr-agent ls "${SUMMONR_HOME:-$HOME/.local/state/summonr}"
-sudo -u summonr-agent ls "${XDG_CONFIG_HOME:-$HOME/.config}/summonr" 2>/dev/null || true
-# Expected: Permission denied
-```
+   ```bash
+   sudo groupadd summonr-agents
+   sudo useradd -m -s /bin/bash -G summonr-agents summonr-agent
+   sudo usermod -aG summonr-agents "$USER"   # log out/in (or `newgrp summonr-agents`) so your core can chgrp the socket
+   sudo install -d -m 0750 -o "$USER" -g summonr-agents /run/summonr-agents
+   ```
+
+2. **Create the familiar and map the OS user in `~/.config/summonr/config.yaml` (owner):**
+
+   ```bash
+   summonr familiar new builder
+   summonr familiar allow builder morning-brief
+   ```
+
+   ```yaml
+   agents:
+     group: summonr-agents
+     dir: /run/summonr-agents
+     users:
+       summonr-agent: {familiar: builder}
+   ```
+
+   Restart the core (`summonr core restart`). Unknown OS users, missing familiars, or listing your own owner UID are rejected at startup.
+
+3. **Connect Claude Code as `summonr-agent` (no `--name` or key file needed—the kernel UID identifies `builder`):**
+
+   ```bash
+   sudo -u summonr-agent claude mcp add --scope user summonr -- \
+     summonr mcp --socket /run/summonr-agents/agent.sock
+   ```
+
+   If `--name` is passed, it must match the UID's mapped familiar or the connection is refused. When `core.sock` is not readable, `summonr mcp` also auto-discovers `/run/summonr-agents/agent.sock`.
+
+4. **Verify the boundary:**
+
+   ```bash
+   # Agent user cannot read your state, config, or core.key (Summonr sets 0700 / 0600 on start):
+   sudo -u summonr-agent ls "${XDG_STATE_HOME:-$HOME/.local/state}/summonr"
+   sudo -u summonr-agent ls "${XDG_CONFIG_HOME:-$HOME/.config}/summonr"
+   # Expected: Permission denied
+
+   # An owner command over agent.sock is refused with exit 4 and audited as `agent_socket.refused`
+   # under actor `agent:summonr-agent/builder`:
+   sudo -u summonr-agent summonr --home /tmp/agent-check allow morning-brief --from file --select read_text --on root=/tmp
+   # Expected: cannot reach owner's core.sock; over agent.sock, owner RPCs (grant, petition_decide,
+   # proposal_accept, familiar_new, inscribe, exhume, assay) return exit 4 (`not_authorized`).
+   ```
 
 **What your agent can do in Option B:**
-- Draft YAML files in a shared project directory, run `summonr compile` offline, and test with its own throwaway `SUMMONR_HOME` (or connect to your core over Streamable HTTP MCP `summonr mcp http 127.0.0.1:8787` using a named familiar / OAuth 2.1 `mcp_auth`).
+- Use its shell inside its own workspace, and call `compile_ritual`, `propose_ritual`, allowed rituals (`morning-brief`), and familiar read tools over `agent.sock` with `builder`'s exact authority.
 
 **What your agent cannot do in Option B:**
-- It cannot touch your `$SUMMONR_HOME`, `core.sock`, or key files. **You** run `inscribe`, `allow`, `--confirm`, `petition permit`, `familiar allow`, `proposal accept`, and `assay --baseline` from your own OS user's terminal.
+- It cannot read `$SUMMONR_HOME`, `core.sock`, `core.key`, or `summonr.db`. Any owner RPC or spoofed `caller` sent to `agent.sock` is refused in the core with exit `4` and logged to `audit_log` as `agent_socket.refused` under `agent:summonr-agent/builder`. **You** run `inscribe`, `allow`, `--confirm`, `petition permit`, `familiar allow`, `proposal accept`, and `assay --baseline` from your own OS user's terminal.
 
 ## Summonr warns you
 

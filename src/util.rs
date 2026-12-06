@@ -324,6 +324,20 @@ impl Paths {
     pub fn db(&self) -> PathBuf {
         self.state.join("summonr.db")
     }
+    /// Directory for the group-accessible `agent.sock` (mode `0750`), kept
+    /// separate from `runtime` (`0700`) so `core.sock` stays owner-only.
+    pub fn agent_socket_dir(&self, agents: &AgentsConfig) -> PathBuf {
+        if let Some(dir) = &agents.dir {
+            return PathBuf::from(dir);
+        }
+        if let Some(home) = self.home() {
+            return home.join("agents");
+        }
+        self.runtime
+            .parent()
+            .unwrap_or(&self.runtime)
+            .join("summonr-agents")
+    }
 }
 
 /// Create `path` with mode `0o700` if absent, or tighten an existing directory
@@ -465,6 +479,29 @@ pub struct Config {
     pub gh_env: Vec<String>,
     /// Lowered limits for images sent to model steps (`max_bytes`, `max_per_step`).
     pub sight: Option<SightConfig>,
+    /// Linux `SO_PEERCRED`-authenticated agent socket (`agent.sock`) mapping OS users to familiars.
+    pub agents: Option<AgentsConfig>,
+}
+
+/// Configuration for the Linux `SO_PEERCRED`-authenticated agent socket (`agent.sock`).
+#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// Existing OS group name that owns `agent.sock` (mode 0660) and its directory (mode 0750).
+    pub group: String,
+    /// Map of OS user name -> familiar binding.
+    #[serde(default)]
+    pub users: std::collections::BTreeMap<String, AgentUserConfig>,
+    /// Optional directory for `agent.sock` (mode 0750, group-owned). Useful on
+    /// systemd Linux where `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) is mode 0700.
+    pub dir: Option<String>,
+}
+
+/// One OS user -> familiar mapping under `agents.users`.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUserConfig {
+    pub familiar: String,
 }
 
 /// Owner limits for `sight` images. They may only lower the defaults.

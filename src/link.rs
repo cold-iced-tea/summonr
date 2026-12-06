@@ -120,6 +120,66 @@ pub fn link_for(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result
     }
 }
 
+/// Auto-discover an `agent.sock` when `core.sock` is not readable/present.
+pub fn discover_agent_socket(paths: &Paths) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = paths.home() {
+        candidates.push(home.join("agents").join("agent.sock"));
+    }
+    if let Some(parent) = paths.runtime.parent() {
+        candidates.push(parent.join("summonr-agents").join("agent.sock"));
+    }
+    candidates.push(std::path::PathBuf::from("/run/summonr-agents/agent.sock"));
+    candidates
+        .into_iter()
+        .find(|p| p.exists() && std::os::unix::net::UnixStream::connect(p).is_ok())
+}
+
+/// Like `factory`, with support for connecting to an owner's `agent.sock` via
+/// `--socket PATH` (or auto-discovery when `core.sock` is not readable).
+/// Returns `(factory, Some((os_user, familiar)))` when using `agent.sock`.
+pub fn factory_with_socket(
+    paths: &Paths,
+    name: Option<&str>,
+    peer: Option<&str>,
+    socket: Option<&std::path::Path>,
+) -> Result<(LinkFactory, Option<(String, String)>), String> {
+    let resolved_sock = match socket {
+        Some(p) => {
+            if peer.is_some() {
+                return Err("`--socket` cannot be combined with `--via`".into());
+            }
+            Some(p.to_path_buf())
+        }
+        None if peer.is_none() && std::os::unix::net::UnixStream::connect(paths.socket()).is_err() => {
+            discover_agent_socket(paths)
+        }
+        None => None,
+    };
+    if let Some(sock_path) = resolved_sock {
+        let mut client = Client::connect_socket(&sock_path).map_err(|e| e.message)?;
+        let who = client.call("agent_whoami", json!({})).map_err(|e| e.message)?;
+        let fam = who["familiar"]
+            .as_str()
+            .ok_or_else(|| "agent.sock did not return a familiar identity".to_string())?
+            .to_string();
+        let user = who["user"].as_str().unwrap_or("").to_string();
+        if let Some(expected) = name {
+            if expected != fam {
+                return Err(format!(
+                    "familiar mismatch: `--name {expected}` does not match agent.sock familiar `{fam}` (OS user `{user}`)"
+                ));
+            }
+        }
+        let sock_clone = sock_path.clone();
+        let factory: LinkFactory = Arc::new(move || {
+            Client::connect_socket(&sock_clone).map(|c| Box::new(c) as Box<dyn CoreLink>)
+        });
+        return Ok((factory, Some((user, fam))));
+    }
+    factory(paths, name, peer).map(|f| (f, None))
+}
+
 /// A factory over `link_for`, checked once up front so a bad name or key file
 /// fails at startup rather than on the first tool call.
 pub fn factory(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result<LinkFactory, String> {

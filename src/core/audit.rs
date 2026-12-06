@@ -43,6 +43,32 @@ pub(super) fn current_actor() -> String {
     })
 }
 
+/// Extract the peer UID from a connected Unix domain socket via `SO_PEERCRED` on Linux.
+#[cfg(target_os = "linux")]
+pub(super) fn peer_cred_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(cred.uid)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn peer_cred_uid(_stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    None
+}
+
 /// Extract `(uid, pid)` from a connected Unix domain socket via `SO_PEERCRED` on Linux.
 #[cfg(target_os = "linux")]
 pub(super) fn peer_cred_actor(stream: &std::os::unix::net::UnixStream) -> String {
