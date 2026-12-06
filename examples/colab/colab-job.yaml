@@ -22,7 +22,7 @@ reagents:
       - download
       - execute_wait
   cmd: {select: [read]}
-  data: {select: [assert, select, coalesce, count, map, get, parse_json, contains, compare]}
+  data: {select: [assert, select, coalesce, count, filter, map, merge, get, parse_json, contains, compare]}
 requires:
   - {reagent: colab_mcp, action: list_runtime_specs}
   - {reagent: colab_mcp, action: create_session}
@@ -38,12 +38,26 @@ steps:
   - id: specs
     operation: colab_mcp.list_runtime_specs
     arguments: {}
+  - id: norm_specs
+    operation: data.map
+    arguments:
+      values: "${steps.specs.output.runtimeSpecs}"
+      operation: data.merge
+      arguments:
+        left: {eligible: false}
+        right: "${item}"
+        conflict: right
+  - id: eligible_specs
+    operation: data.filter
+    arguments:
+      values: "${steps.norm_specs.output}"
+      predicate: "item.eligible == true"
   - id: eligible_accs
     operation: data.map
     arguments:
-      values: "${steps.specs.output.specs}"
+      values: "${steps.eligible_specs.output}"
       operation: data.get
-      arguments: {value: "${item}", path: "/acceleratorType"}
+      arguments: {value: "${item}", path: "/key/accelerator"}
   - id: acc_ok
     operation: data.contains
     arguments:
@@ -125,7 +139,7 @@ steps:
       - id: sess
         operation: colab_mcp.create_session
         arguments:
-          runtime: "${steps.runtime_name.output}"
+          parent: "${steps.runtime_name.output}"
       - id: exec
         operation: colab.execute_wait
         arguments:
@@ -159,6 +173,7 @@ steps:
             operation: colab_mcp.delete_runtime
             arguments:
               name: "${steps.acq.output.runtime}"
+              allowMissing: true
 
   - id: after_runtimes
     operation: colab.list_runtimes
@@ -211,6 +226,7 @@ finally:
         operation: colab_mcp.delete_runtime
         arguments:
           name: "${steps.acq.output.runtime}"
+          allowMissing: true
       - id: cleanup_verify
         operation: colab.list_runtimes
         arguments: {}
