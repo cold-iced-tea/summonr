@@ -794,6 +794,9 @@ fn deserialize_provider_output_cap<'de, D: serde::Deserializer<'de>>(
     std::num::NonZeroU64::deserialize(deserializer).map(Some)
 }
 
+/// Maximum per-command timeout for `commands.<name>.timeout_ms` (4 hours).
+pub const MAX_CMD_TIMEOUT_MS: u64 = 14_400_000;
+
 /// One scoped command the owner lets rituals invoke via the `cmd` reagent.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -829,6 +832,9 @@ pub struct CommandConfig {
     /// appear in `args`, and it is required.
     #[serde(default)]
     pub stdin: Option<String>,
+    /// Optional per-command timeout in milliseconds (1..=14_400_000, up to 4 hours).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Constraints on one parameter of a configured `cmd` command.
@@ -868,6 +874,10 @@ pub struct RepoConfig {
     /// Any other ignored file keeps the worktree.
     #[serde(default)]
     pub disposable: Vec<String>,
+    /// Optional existing absolute directory where `git.worktree_add` creates
+    /// worktrees (`<worktree_root>/<branch-slug>`) instead of beside the main checkout.
+    #[serde(default)]
+    pub worktree_root: Option<String>,
 }
 
 fn default_trunk() -> String {
@@ -946,6 +956,48 @@ impl Config {
                     .map_err(|e| format!("{}: providers.{name}: {e}", p.display()))?;
             } else if provider.url.trim().is_empty() {
                 return Err(format!("{}: providers.{name}: `url` is required for kind `{}`", p.display(), provider.kind));
+            }
+        }
+        for (name, cmd) in &cfg.commands {
+            if let Some(ms) = cmd.timeout_ms {
+                if ms == 0 {
+                    return Err(format!(
+                        "{}: commands.{name}: `timeout_ms` must be positive",
+                        p.display()
+                    ));
+                }
+                if ms > MAX_CMD_TIMEOUT_MS {
+                    return Err(format!(
+                        "{}: commands.{name}: `timeout_ms` ({ms}) exceeds maximum of {MAX_CMD_TIMEOUT_MS} ms (4 hours)",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        for (name, repo) in &cfg.repos {
+            if let Some(ref root) = repo.worktree_root {
+                let rp = std::path::Path::new(root);
+                if root.contains('\0') || !rp.is_absolute() || !std::fs::metadata(rp).is_ok_and(|m| m.is_dir()) {
+                    return Err(format!(
+                        "{}: repos.{name}.worktree_root: `{root}` must be an existing absolute directory",
+                        p.display()
+                    ));
+                }
+            }
+            for entry in &repo.disposable {
+                let trimmed = entry.trim().trim_end_matches('/');
+                if trimmed.is_empty()
+                    || trimmed.starts_with('/')
+                    || trimmed.contains('\0')
+                    || std::path::Path::new(trimmed)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+                {
+                    return Err(format!(
+                        "{}: repos.{name}.disposable: `{entry}` must be a non-empty relative path without `..`",
+                        p.display()
+                    ));
+                }
             }
         }
         crate::backend::register_config(&cfg);

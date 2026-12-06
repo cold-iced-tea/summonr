@@ -12,10 +12,25 @@ pub struct Gh;
 
 const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "gh", name: "pr_for", effect: "read", determinism: "deterministic over live state", description: "The open pull request for a branch, if any" },
+    ToolSpec { reagent: "gh", name: "pr_checks", effect: "read", determinism: "deterministic over live state", description: "CI checks for a pull request's head commit" },
     ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "The open pull request for a branch, opening one into the trunk if there is none" },
     ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk" },
     ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit" },
+    ToolSpec { reagent: "gh", name: "issue_list", effect: "read", determinism: "deterministic over live state", description: "List issues in a configured repository" },
+    ToolSpec { reagent: "gh", name: "issue_read", effect: "read", determinism: "deterministic over live state", description: "Read one issue and its comments from a configured repository" },
+    ToolSpec { reagent: "gh", name: "issue_comment", effect: "idempotent write", determinism: "deterministic over live state", description: "Post a comment on an issue once, keyed by content so retries do not double-post" },
 ];
+
+const MAX_ISSUE_BODY_CHARS: usize = 65_536;
+const MAX_ISSUE_LIST_LIMIT: u64 = 100;
+
+fn cap_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        s.chars().take(max_chars).collect()
+    } else {
+        s.to_string()
+    }
+}
 
 fn gh(auth: &Authority, cwd: &Path, args: &[&str]) -> Result<String, Fail> {
     gh_command(config(auth)?, cwd, args, auth.deadline)
@@ -99,6 +114,278 @@ fn merge_target(cfg: &Config, main: &Path, args: &Value, deadline: Option<Instan
     Err(Fail::Failed("no open pull request with a known head and base in this repository".into()))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrWithChecks {
+    number: u64,
+    is_cross_repository: bool,
+    head_ref_oid: String,
+    state: String,
+    #[serde(default)]
+    status_check_rollup: Vec<Value>,
+}
+
+fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn pr_checks(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    const FIELDS: &str = "--json=number,url,state,isCrossRepository,headRefOid,statusCheckRollup";
+    let parse_error = |_| Fail::Failed("gh returned an invalid pull request checks description".into());
+    let pr = if let Some(number) = args["number"].as_u64() {
+        let raw = gh(auth, main, &["pr", "view", &number.to_string(), FIELDS])?;
+        let pr: PrWithChecks = serde_json::from_str(&raw).map_err(parse_error)?;
+        if pr.number != number || pr.is_cross_repository || !is_commit_sha(&pr.head_ref_oid) {
+            return Err(Fail::Failed("no pull request with a known head in this repository".into()));
+        }
+        pr
+    } else {
+        let head = format!("--head={}", args["branch"].as_str().unwrap_or(""));
+        let raw = gh(auth, main, &["pr", "list", &head, "--state=all", FIELDS, "--limit=20"])?;
+        let prs: Vec<PrWithChecks> = serde_json::from_str(&raw).map_err(parse_error)?;
+        let own: Vec<PrWithChecks> = prs
+            .into_iter()
+            .filter(|p| !p.is_cross_repository && is_commit_sha(&p.head_ref_oid))
+            .collect();
+        let open: Vec<&PrWithChecks> = own.iter().filter(|p| p.state == "OPEN").collect();
+        if open.len() > 1 {
+            return Err(Fail::Invalid("multiple open pull requests match the branch. Use its PR number.".into()));
+        }
+        if let Some(pos) = own.iter().position(|p| p.state == "OPEN") {
+            own.into_iter().nth(pos).unwrap()
+        } else if own.len() == 1 {
+            own.into_iter().next().unwrap()
+        } else if own.is_empty() {
+            return Err(Fail::Failed("no pull request with a known head in this repository".into()));
+        } else {
+            return Err(Fail::Invalid("multiple pull requests match the branch. Use its PR number.".into()));
+        }
+    };
+
+    let mut checks = Vec::with_capacity(pr.status_check_rollup.len());
+    let mut all_complete = !pr.status_check_rollup.is_empty();
+    let mut all_passed = !pr.status_check_rollup.is_empty();
+
+    for item in &pr.status_check_rollup {
+        let is_status_ctx = item["__typename"].as_str() == Some("StatusContext")
+            || (item.get("context").is_some() && item.get("name").is_none());
+        let (name, status, conclusion): (String, String, Option<String>) = if is_status_ctx {
+            let name = item["context"].as_str().unwrap_or("").to_string();
+            let state = item["state"].as_str().unwrap_or("");
+            if state.is_empty()
+                || state.eq_ignore_ascii_case("PENDING")
+                || state.eq_ignore_ascii_case("EXPECTED")
+            {
+                (name, "PENDING".to_string(), None)
+            } else {
+                (name, "COMPLETED".to_string(), Some(state.to_string()))
+            }
+        } else {
+            let name = item["name"].as_str().unwrap_or("").to_string();
+            let status = item["status"].as_str().unwrap_or("").to_string();
+            let conclusion = item["conclusion"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            (name, status, conclusion)
+        };
+
+        let is_done = status.eq_ignore_ascii_case("COMPLETED");
+        let is_ok = is_done
+            && conclusion.as_deref().is_some_and(|c| {
+                c.eq_ignore_ascii_case("SUCCESS")
+                    || c.eq_ignore_ascii_case("NEUTRAL")
+                    || c.eq_ignore_ascii_case("SKIPPED")
+            });
+        if !is_done {
+            all_complete = false;
+        }
+        if !is_ok {
+            all_passed = false;
+        }
+        checks.push(json!({
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+        }));
+    }
+
+    Ok(json!({
+        "head": pr.head_ref_oid,
+        "checks": checks,
+        "complete": all_complete,
+        "passed": all_complete && all_passed,
+    }))
+}
+
+fn label_names(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().or_else(|| l.as_str()).map(String::from))
+        .collect()
+}
+
+fn author_login(v: &Value) -> String {
+    v["login"]
+        .as_str()
+        .or_else(|| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn issue_list(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    let state = args["state"].as_str().unwrap_or("open");
+    if !matches!(state, "open" | "closed" | "all") {
+        return Err(Fail::Invalid(format!(
+            "gh.issue_list: invalid state `{state}`; use open, closed, or all"
+        )));
+    }
+    let limit = args["limit"].as_u64().unwrap_or(30);
+    if limit == 0 || limit > MAX_ISSUE_LIST_LIMIT {
+        return Err(Fail::Invalid(format!(
+            "gh.issue_list: limit must be between 1 and {MAX_ISSUE_LIST_LIMIT}"
+        )));
+    }
+    let state_arg = format!("--state={state}");
+    let limit_arg = format!("--limit={limit}");
+    let mut owned_args: Vec<String> = vec![
+        "issue".into(),
+        "list".into(),
+        state_arg,
+        limit_arg,
+        "--json=number,title,labels,author,updatedAt".into(),
+    ];
+    if let Some(labels) = args["labels"].as_array() {
+        for l in labels {
+            let s = l
+                .as_str()
+                .filter(|s| !s.is_empty() && !s.contains('\0') && !s.contains('\n'))
+                .ok_or_else(|| Fail::Invalid("gh.issue_list: each label must be a non-empty single-line string".into()))?;
+            owned_args.push(format!("--label={s}"));
+        }
+    }
+    let since = args["since"].as_str().filter(|s| !s.is_empty());
+    if let Some(s) = since {
+        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(Fail::Invalid("gh.issue_list: `since` must be an ISO-8601 date or timestamp with no whitespace".into()));
+        }
+        owned_args.push(format!("--search=updated:>={s}"));
+    }
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let raw = gh(auth, main, &arg_refs)?;
+    let list: Vec<Value> = serde_json::from_str(raw.trim())
+        .map_err(|_| Fail::Failed("gh issue list: unexpected output".into()))?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let updated = item["updatedAt"].as_str().unwrap_or("").to_string();
+        if let Some(s) = since {
+            if !updated.is_empty() && updated.as_str() < s {
+                continue;
+            }
+        }
+        out.push(json!({
+            "number": item["number"].as_u64().unwrap_or(0),
+            "title": cap_text(item["title"].as_str().unwrap_or(""), 1024),
+            "labels": label_names(&item["labels"]),
+            "author": author_login(&item["author"]),
+            "updated": updated,
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+fn issue_read(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    let number = args["number"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Fail::Invalid("gh.issue_read requires a positive issue `number`".into()))?;
+    let num_s = number.to_string();
+    let raw = gh(
+        auth,
+        main,
+        &[
+            "issue",
+            "view",
+            &num_s,
+            "--json=number,title,labels,author,updatedAt,body,comments",
+        ],
+    )?;
+    let item: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| Fail::Failed("gh issue view: unexpected output".into()))?;
+    let comments: Vec<Value> = item["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            json!({
+                "author": author_login(&c["author"]),
+                "body": cap_text(c["body"].as_str().unwrap_or(""), MAX_ISSUE_BODY_CHARS),
+                "created": c["createdAt"].as_str().unwrap_or(""),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "number": item["number"].as_u64().unwrap_or(number),
+        "title": cap_text(item["title"].as_str().unwrap_or(""), 1024),
+        "labels": label_names(&item["labels"]),
+        "author": author_login(&item["author"]),
+        "updated": item["updatedAt"].as_str().unwrap_or(""),
+        "body": cap_text(item["body"].as_str().unwrap_or(""), MAX_ISSUE_BODY_CHARS),
+        "comments": comments,
+    }))
+}
+
+fn issue_comment(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    let number = args["number"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Fail::Invalid("gh.issue_comment requires a positive issue `number`".into()))?;
+    let body = args["body"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Fail::Invalid("gh.issue_comment requires a non-empty `body`".into()))?;
+    let num_s = number.to_string();
+    let key = &crate::util::sha256_hex(body.as_bytes())[..16];
+    let marker = format!("<!-- summonr-key:{key} -->");
+
+    let raw = gh(auth, main, &["issue", "view", &num_s, "--json=comments"])?;
+    let view: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| Fail::Failed("gh issue view: unexpected output".into()))?;
+    if let Some(existing) = view["comments"].as_array().into_iter().flatten().find(|c| {
+        let cb = c["body"].as_str().unwrap_or("");
+        cb.contains(&marker) || cb.trim() == body
+    }) {
+        return Ok(json!({
+            "number": number,
+            "url": existing["url"].as_str(),
+            "key": key,
+            "existing": true,
+        }));
+    }
+
+    let full_body = if body.contains(&marker) {
+        body.to_string()
+    } else {
+        format!("{body}\n\n{marker}")
+    };
+    let body_arg = format!("--body={full_body}");
+    let out = gh(auth, main, &["issue", "comment", &num_s, &body_arg])?;
+    let url = out
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("https://"))
+        .map(String::from);
+    Ok(json!({
+        "number": number,
+        "url": url,
+        "key": key,
+        "existing": false,
+    }))
+}
+
 pub(crate) fn target_digest(
     cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
 ) -> Result<String, Fail> {
@@ -150,12 +437,31 @@ impl Reagent for Gh {
                 "title": {"type": "string", "maxLength": 256}, "body": {"type": "string", "maxLength": 65536}},
                 "required": ["repo", "branch"], "additionalProperties": false}),
             "pr_for" => json!({"type": "object", "properties": {"repo": repo, "branch": branch}, "required": ["repo", "branch"], "additionalProperties": false}),
+            "pr_checks" => json!({"type": "object", "properties": {
+                "repo": repo, "branch": branch, "number": {"type": "integer", "minimum": 1}
+            }, "required": ["repo"], "additionalProperties": false}),
             "pr_create" => json!({"type": "object", "properties": {"repo": repo, "branch": branch,
                 "title": {"type": "string", "minLength": 1, "maxLength": 256}, "body": {"type": "string", "maxLength": 65536}},
                 "required": ["repo", "branch", "title", "body"], "additionalProperties": false}),
             "pr_merge" => json!({"type":"object", "properties":{
                 "repo":repo, "branch":branch, "number":{"type":"integer","minimum":1}
             }, "required":["repo"], "additionalProperties":false}),
+            "issue_list" => json!({"type": "object", "properties": {
+                "repo": repo,
+                "state": {"type": "string", "enum": ["open", "closed", "all"]},
+                "labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100}, "maxItems": 20},
+                "since": {"type": "string", "minLength": 1, "maxLength": 64},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ISSUE_LIST_LIMIT}
+            }, "required": ["repo"], "additionalProperties": false}),
+            "issue_read" => json!({"type": "object", "properties": {
+                "repo": repo,
+                "number": {"type": "integer", "minimum": 1}
+            }, "required": ["repo", "number"], "additionalProperties": false}),
+            "issue_comment" => json!({"type": "object", "properties": {
+                "repo": repo,
+                "number": {"type": "integer", "minimum": 1},
+                "body": {"type": "string", "minLength": 1, "maxLength": 65536}
+            }, "required": ["repo", "number", "body"], "additionalProperties": false}),
             _ => return None,
         })
     }
@@ -163,9 +469,16 @@ impl Reagent for Gh {
         let repo_name = args["repo"].as_str().ok_or_else(|| Fail::Invalid("`repo` is required".into()))?;
         repo(auth, repo_name)?;
         match (name, args["branch"].as_str(), args["number"].as_u64()) {
-            ("pr_merge", None, Some(n)) if n > 0 => (),
-            ("pr_merge", Some(branch), None) => valid_ref_name(branch)?,
-            ("pr_merge", _, _) => return Err(Fail::Invalid("gh.pr_merge requires either branch or number".into())),
+            ("pr_merge" | "pr_checks", None, Some(n)) if n > 0 => (),
+            ("pr_merge" | "pr_checks", Some(branch), None) => valid_ref_name(branch)?,
+            ("pr_merge" | "pr_checks", _, _) => {
+                return Err(Fail::Invalid(format!("gh.{name} requires either branch or number")));
+            }
+            ("issue_list", _, _) => (),
+            ("issue_read" | "issue_comment", _, Some(n)) if n > 0 => (),
+            ("issue_read" | "issue_comment", _, _) => {
+                return Err(Fail::Invalid(format!("gh.{name} requires a positive issue `number`")));
+            }
             (_, branch, _) => valid_ref_name(branch.unwrap_or(""))?,
         }
         reagent::require(auth, reagent::need("gh", name, &[("repo", repo_name)], &[]))
@@ -177,6 +490,7 @@ impl Reagent for Gh {
         let branch = args["branch"].as_str().unwrap_or("");
         match name {
             "pr_for" => Ok(json!({"url": open_pr(auth, main, branch)?})),
+            "pr_checks" => pr_checks(auth, main, args),
             // One grant, one write: the open pull request, or a new one.
             "pr_open" => {
                 if let Some(url) = open_pr(auth, main, branch)? {
@@ -214,6 +528,9 @@ impl Reagent for Gh {
                 result?;
                 Ok(json!({"url":target.url,"number":target.number,"head":target.head_ref_oid}))
             }
+            "issue_list" => issue_list(auth, main, args),
+            "issue_read" => issue_read(auth, main, args),
+            "issue_comment" => issue_comment(auth, main, args),
             other => Err(Fail::Failed(format!("reagent `gh` has no tool `{other}`"))),
         }
     }
@@ -288,6 +605,211 @@ mod tests {
         let f = fixture();
         let (cfg, _) = stub(&f, r#"[{"url":"https://github.com/fork/r/pull/3","isCrossRepository":true}]"#, 0);
         assert_eq!(call(&cfg, "pr_for", json!({"repo": "demo", "branch": "feature"})).unwrap()["url"], Value::Null);
+    }
+
+    #[test]
+    fn pr_checks_zero_checks_is_incomplete_and_not_passed() {
+        let f = fixture();
+        let sha = "a".repeat(40);
+        let reply = json!({
+            "number": 21,
+            "url": "https://github.com/o/r/pull/21",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": []
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &reply, 0);
+        let out = call(&cfg, "pr_checks", json!({"repo": "demo", "number": 21})).unwrap();
+        assert_eq!(out["head"], sha);
+        assert_eq!(out["checks"], json!([]));
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["passed"], false);
+    }
+
+    #[test]
+    fn pr_checks_handles_passing_pending_and_failing_checks() {
+        let f = fixture();
+        let sha = "b".repeat(40);
+        let passing = json!({
+            "number": 21,
+            "url": "https://github.com/o/r/pull/21",
+            "state": "MERGED",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "lint", "state": "SUCCESS"}
+            ]
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &passing, 0);
+        let out = call(&cfg, "pr_checks", json!({"repo": "demo", "number": 21})).unwrap();
+        assert_eq!(out["head"], sha);
+        assert_eq!(out["complete"], true);
+        assert_eq!(out["passed"], true);
+        assert_eq!(out["checks"].as_array().unwrap().len(), 2);
+
+        // Pending check -> complete: false, passed: false.
+        let pending = json!([{
+            "number": 22,
+            "url": "https://github.com/o/r/pull/22",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "conclusion": ""}
+            ]
+        }])
+        .to_string();
+        let (cfg, _) = stub(&f, &pending, 0);
+        let out2 = call(&cfg, "pr_checks", json!({"repo": "demo", "branch": "feat/x"})).unwrap();
+        assert_eq!(out2["complete"], false);
+        assert_eq!(out2["passed"], false);
+
+        // Failed check -> complete: true, passed: false.
+        let failed = json!({
+            "number": 23,
+            "url": "https://github.com/o/r/pull/23",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "FAILURE"}
+            ]
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &failed, 0);
+        let out3 = call(&cfg, "pr_checks", json!({"repo": "demo", "number": 23})).unwrap();
+        assert_eq!(out3["complete"], true);
+        assert_eq!(out3["passed"], false);
+    }
+
+    #[test]
+    fn pr_checks_requires_either_branch_or_number() {
+        let f = fixture();
+        let (cfg, _) = stub(&f, "{}", 0);
+        assert!(call(&cfg, "pr_checks", json!({"repo": "demo"})).is_err());
+        assert!(call(&cfg, "pr_checks", json!({"repo": "demo", "branch": "a", "number": 1})).is_err());
+    }
+
+    #[test]
+    fn issue_list_passes_filters_and_enforces_limit() {
+        let f = fixture();
+        let reply = json!([
+            {
+                "number": 12,
+                "title": "Fix timeout",
+                "labels": [{"name": "bug"}, {"name": "team"}],
+                "author": {"login": "alice"},
+                "updatedAt": "2026-12-05T10:00:00Z"
+            },
+            {
+                "number": 10,
+                "title": "Old issue",
+                "labels": [],
+                "author": {"login": "bob"},
+                "updatedAt": "2026-11-01T00:00:00Z"
+            }
+        ])
+        .to_string();
+        let (cfg, log) = stub(&f, &reply, 0);
+        let out = call(
+            &cfg,
+            "issue_list",
+            json!({"repo": "demo", "state": "open", "labels": ["bug"], "since": "2026-12-01", "limit": 50}),
+        )
+        .unwrap();
+        let arr = out.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["number"], 12);
+        assert_eq!(arr[0]["title"], "Fix timeout");
+        assert_eq!(arr[0]["labels"], json!(["bug", "team"]));
+        assert_eq!(arr[0]["author"], "alice");
+        assert_eq!(arr[0]["updated"], "2026-12-05T10:00:00Z");
+
+        let logged: Vec<String> = std::fs::read_to_string(log).unwrap().lines().map(String::from).collect();
+        assert!(logged.contains(&"--state=open".to_string()), "{logged:?}");
+        assert!(logged.contains(&"--limit=50".to_string()), "{logged:?}");
+        assert!(logged.contains(&"--label=bug".to_string()), "{logged:?}");
+        assert!(logged.contains(&"--search=updated:>=2026-12-01".to_string()), "{logged:?}");
+
+        assert!(call(&cfg, "issue_list", json!({"repo": "demo", "limit": 101})).is_err());
+        assert!(call(&cfg, "issue_list", json!({"repo": "unknown"})).is_err());
+    }
+
+    #[test]
+    fn issue_read_returns_comments_and_caps_long_bodies() {
+        let f = fixture();
+        let huge = "x".repeat(MAX_ISSUE_BODY_CHARS + 500);
+        let reply = json!({
+            "number": 42,
+            "title": "Big report",
+            "labels": [{"name": "triage"}],
+            "author": {"login": "alice"},
+            "updatedAt": "2026-12-05T12:00:00Z",
+            "body": huge,
+            "comments": [
+                {"author": {"login": "bob"}, "body": "first comment", "createdAt": "2026-12-05T12:05:00Z"}
+            ]
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &reply, 0);
+        let out = call(&cfg, "issue_read", json!({"repo": "demo", "number": 42})).unwrap();
+        assert_eq!(out["number"], 42);
+        assert_eq!(out["body"].as_str().unwrap().chars().count(), MAX_ISSUE_BODY_CHARS);
+        assert_eq!(out["comments"].as_array().unwrap().len(), 1);
+        assert_eq!(out["comments"][0]["author"], "bob");
+        assert_eq!(out["comments"][0]["body"], "first comment");
+        assert_eq!(out["comments"][0]["created"], "2026-12-05T12:05:00Z");
+    }
+
+    #[test]
+    fn issue_comment_is_idempotent_by_content_key() {
+        let f = fixture();
+        let log = f.root.join("gh-comment.log");
+        let state_file = f.root.join("gh-comments.json");
+        std::fs::write(&state_file, r#"{"comments":[]}"#).unwrap();
+        let script = f.root.join("gh-idemp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s %s\\n' \"$1\" \"$2\" >> '{}'\n\
+                 if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n\
+                   cat '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n\
+                   body=\"${{4#--body=}}\"\n\
+                   python3 -c 'import json,sys; p=sys.argv[1]; b=sys.argv[2]; d=json.load(open(p)); d[\"comments\"].append({{\"url\":\"https://github.com/o/r/issues/7#issuecomment-1\",\"body\":b}}); json.dump(d, open(p,\"w\"))' '{}' \"$body\"\n\
+                   echo 'https://github.com/o/r/issues/7#issuecomment-1'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n",
+                log.display(),
+                state_file.display(),
+                state_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = f.cfg.clone();
+        cfg.gh = Some(script.to_string_lossy().into_owned());
+
+        let first = call(&cfg, "issue_comment", json!({"repo": "demo", "number": 7, "body": "Triaged."})).unwrap();
+        assert_eq!(first["existing"], false);
+        assert_eq!(first["url"], "https://github.com/o/r/issues/7#issuecomment-1");
+
+        let second = call(&cfg, "issue_comment", json!({"repo": "demo", "number": 7, "body": "Triaged."})).unwrap();
+        assert_eq!(second["existing"], true);
+        assert_eq!(second["url"], "https://github.com/o/r/issues/7#issuecomment-1");
+        assert_eq!(second["key"], first["key"]);
+
+        let calls: Vec<String> = std::fs::read_to_string(log).unwrap().lines().map(String::from).collect();
+        assert_eq!(calls, ["issue view", "issue comment", "issue view"]);
     }
 
 }

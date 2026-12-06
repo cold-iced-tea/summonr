@@ -1,6 +1,6 @@
 # `cmd` reagent
 
-Scoped local commands declared by the owner under `commands:` in `config.yaml`. Commands run directly (`exec`, never through a shell) with validated parameter allowlists, leading-dash flag-injection defense, explicit `env` allowlists, optional `stdin: PARAM`, timeouts, and process-group cleanup.
+Scoped local commands declared by the owner under `commands:` in `config.yaml`. Commands run directly (`exec`, never through a shell) with validated parameter allowlists, leading-dash flag-injection defense, explicit `env` allowlists, optional `stdin: PARAM`, per-command `timeout_ms` (up to `14400000` ms / 4 hours; larger values fail config load), and process-group cleanup.
 
 ## Operations
 
