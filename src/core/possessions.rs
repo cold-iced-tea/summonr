@@ -247,6 +247,7 @@ mod tests {
                 },
             )]),
             dir: None,
+            possession_env: vec![],
         };
         let resolved = {
             let db = h.core.db.lock().unwrap();

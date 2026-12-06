@@ -495,6 +495,10 @@ pub struct AgentsConfig {
     /// Optional directory for `agent.sock` (mode 0750, group-owned). Useful on
     /// systemd Linux where `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) is mode 0700.
     pub dir: Option<String>,
+    /// Extra environment variable names passed through to possessed agent CLIs
+    /// (`summonr possess` / `summonr launch`). Summonr's sensitive variables are always refused.
+    #[serde(default)]
+    pub possession_env: Vec<String>,
 }
 
 /// One OS user -> familiar mapping under `agents.users`.
