@@ -694,6 +694,10 @@ pub struct McpReagentConfig {
     /// Cache TTL in seconds for `token_command` output (default: 300, max: 3600).
     #[serde(default)]
     pub token_ttl_secs: Option<u64>,
+    /// Static, non-secret HTTP headers sent on every request to a remote `url` server
+    /// (for example `x-goog-user-project`). Credentials belong in `token_command`.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -1022,9 +1026,14 @@ impl Config {
                         p.display()
                     ));
                 }
-            } else if !mcp.token_command.is_empty() || !mcp.token_env.is_empty() || mcp.token_ttl_secs.is_some() {
+                for (header, value) in &mcp.headers {
+                    if let Err(why) = check_static_mcp_header(header, value) {
+                        return Err(format!("{}: mcp_reagents.{name}.headers.{header}: {why}", p.display()));
+                    }
+                }
+            } else if !mcp.token_command.is_empty() || !mcp.token_env.is_empty() || mcp.token_ttl_secs.is_some() || !mcp.headers.is_empty() {
                 return Err(format!(
-                    "{}: mcp_reagents.{name}: `token_command`/`token_env`/`token_ttl_secs` apply only to remote `url` servers",
+                    "{}: mcp_reagents.{name}: `token_command`/`token_env`/`token_ttl_secs`/`headers` apply only to remote `url` servers",
                     p.display()
                 ));
             }
@@ -1256,6 +1265,15 @@ mod pricing_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn static_mcp_headers_refuse_credentials_and_line_breaks() {
+        assert!(check_static_mcp_header("x-goog-user-project", "summonr-colab").is_ok());
+        for bad in ["Authorization", "cookie", "x-api-key", "x-goog-api-key", "X-Auth-Token", "client-secret", "bad header", ""] {
+            assert!(check_static_mcp_header(bad, "v").is_err(), "{bad} should be refused");
+        }
+        assert!(check_static_mcp_header("x-goog-user-project", "a\r\nInjected: 1").is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -1419,6 +1437,27 @@ mod canonical_tests {
             canonical_sha256(&json!([2, 1]))
         );
     }
+}
+
+/// A static header for a remote MCP server must be a plain, non-secret value:
+/// a valid header name, no line breaks, and never a credential or a header the
+/// client manages itself.
+pub(crate) fn check_static_mcp_header(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("header names may contain only letters, digits and `-`".into());
+    }
+    let lower = name.to_ascii_lowercase();
+    const MANAGED: &[&str] = &["authorization", "proxy-authorization", "cookie", "content-type", "content-length", "accept", "host", "mcp-session-id"];
+    if MANAGED.contains(&lower.as_str()) {
+        return Err(format!("`{name}` is set by Summonr or carries credentials; use `token_command` for credentials"));
+    }
+    if ["key", "token", "secret", "password", "auth"].iter().any(|w| lower.contains(w)) {
+        return Err(format!("`{name}` looks like a credential; static headers are stored in plain config, so use `token_command` instead"));
+    }
+    if value.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err("header values may not contain line breaks".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
