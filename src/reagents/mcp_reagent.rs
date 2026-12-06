@@ -1,16 +1,307 @@
-//! MCP-backed reagent client: spawns an owner-configured stdio MCP server
-//! (never via a shell), performs the JSON-RPC 2.0 handshake, calls one tool,
-//! and tears the process down cleanly.
+//! MCP-backed reagent client: supports both owner-configured stdio MCP
+//! servers (spawned directly, never via a shell) and remote Streamable HTTP
+//! MCP servers with optional bearer tokens from an owner-configured
+//! `token_command`.
 
+use crate::git_reagent::{allowlisted_env, run_bounded_launch, Launch};
 use crate::util::McpReagentConfig;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_TOKEN_TTL_SECS: u64 = 300;
+const MAX_TOKEN_TTL_SECS: u64 = 3600;
+const MAX_TOKEN_OUTPUT_BYTES: usize = 16 * 1024;
+
+#[derive(Hash, PartialEq, Eq)]
+struct TokenKey {
+    command: Vec<String>,
+    env: Vec<String>,
+}
+
+fn token_cache() -> &'static Mutex<HashMap<TokenKey, (String, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<TokenKey, (String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn obtain_token(
+    cfg: &McpReagentConfig,
+    deadline: Instant,
+    root_cfg: Option<&crate::util::Config>,
+    force_refresh: bool,
+) -> Result<Option<String>, String> {
+    if cfg.token_command.is_empty() {
+        return Ok(None);
+    }
+    let key = TokenKey {
+        command: cfg.token_command.clone(),
+        env: cfg.token_env.clone(),
+    };
+    if !force_refresh {
+        if let Ok(guard) = token_cache().lock() {
+            if let Some((tok, exp)) = guard.get(&key) {
+                if Instant::now() < *exp {
+                    return Ok(Some(tok.clone()));
+                }
+            }
+        }
+    }
+    let (prog, rest) = cfg
+        .token_command
+        .split_first()
+        .ok_or_else(|| "mcp token_command must not be empty".to_string())?;
+    let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let tok_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
+    let launch = if cfg.token_env.is_empty() {
+        Launch::default()
+    } else {
+        let base = root_cfg.cloned().unwrap_or_default();
+        let vars = allowlisted_env(&cfg.token_env, &base).map_err(|e| e.message().to_string())?;
+        Launch { env: Some(vars), stdin: None }
+    };
+    let (code, out, _err) = run_bounded_launch(
+        prog,
+        &rest_refs,
+        Path::new("."),
+        Some(tok_deadline),
+        MAX_TOKEN_OUTPUT_BYTES,
+        root_cfg,
+        &launch,
+    )
+    .map_err(|e| format!("mcp token_command failed: {}", e.message()))?;
+    if code != 0 {
+        return Err(format!("mcp token_command `{prog}` exited with status {code}"));
+    }
+    let token = out.trim().to_string();
+    if token.is_empty() || token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(format!("mcp token_command `{prog}` returned an empty or invalid token"));
+    }
+    let ttl_secs = cfg
+        .token_ttl_secs
+        .unwrap_or(DEFAULT_TOKEN_TTL_SECS)
+        .clamp(1, MAX_TOKEN_TTL_SECS);
+    if let Ok(mut guard) = token_cache().lock() {
+        guard.insert(key, (token.clone(), Instant::now() + Duration::from_secs(ttl_secs)));
+    }
+    Ok(Some(token))
+}
+
+fn parse_sse_jsonrpc(body: &str, expected_id: u64) -> Result<Value, String> {
+    let mut last_json: Option<Value> = None;
+    let mut data_buf = String::new();
+    let flush = |buf: &mut String, last: &mut Option<Value>| -> Option<Value> {
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            buf.clear();
+            return None;
+        }
+        let parsed = serde_json::from_str::<Value>(trimmed).ok();
+        buf.clear();
+        if let Some(val) = parsed {
+            if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                return Some(val);
+            }
+            *last = Some(val);
+        }
+        None
+    };
+    for line in body.lines() {
+        if line.is_empty() {
+            if let Some(matched) = flush(&mut data_buf, &mut last_json) {
+                return Ok(matched);
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(rest.trim_start());
+        }
+    }
+    if let Some(matched) = flush(&mut data_buf, &mut last_json) {
+        return Ok(matched);
+    }
+    last_json.ok_or_else(|| "mcp HTTP SSE response contained no JSON-RPC message".to_string())
+}
+
+struct HttpReply {
+    status: u16,
+    session_id: Option<String>,
+    content_type: String,
+    body: String,
+}
+
+fn http_post_jsonrpc(
+    url: &str,
+    session_id: Option<&str>,
+    token: Option<&str>,
+    payload: &Value,
+    deadline: Instant,
+) -> Result<HttpReply, String> {
+    if crate::cancel::requested() {
+        return Err("mcp reagent stopped: the run was cancelled".into());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("mcp reagent timed out".into());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(remaining.min(Duration::from_secs(30)))
+        .timeout(remaining)
+        .build();
+    let mut req = agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream");
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    if let Some(sid) = session_id {
+        req = req.set("Mcp-Session-Id", sid);
+    }
+    let body_bytes = serde_json::to_vec(payload)
+        .map_err(|e| format!("mcp HTTP request serialization failed: {e}"))?;
+    let resp = match req.send_bytes(&body_bytes) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(t)) => {
+            return Err(format!("mcp HTTP request failed: {}", t.kind()));
+        }
+    };
+    let status = resp.status();
+    let sid = resp.header("mcp-session-id").map(String::from);
+    let content_type = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(MAX_LINE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("mcp HTTP response read failed: {e}"))?;
+    if buf.len() > MAX_LINE_BYTES {
+        return Err("mcp HTTP response exceeded 4 MiB limit".into());
+    }
+    let body = String::from_utf8(buf)
+        .map_err(|e| format!("mcp HTTP server sent non-UTF-8 response: {e}"))?;
+    Ok(HttpReply {
+        status,
+        session_id: sid,
+        content_type,
+        body,
+    })
+}
+
+fn decode_http_jsonrpc(reply: &HttpReply, expected_id: u64) -> Result<Value, String> {
+    if reply.content_type.contains("text/event-stream") {
+        parse_sse_jsonrpc(&reply.body, expected_id)
+    } else {
+        serde_json::from_str::<Value>(reply.body.trim())
+            .map_err(|e| format!("mcp HTTP server sent invalid JSON: {e}"))
+    }
+}
+
+fn parse_tool_call_response(tool_name: &str, call_resp: &Value) -> Result<Value, String> {
+    if let Some(err) = call_resp.get("error") {
+        let msg = err["message"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!("mcp tool `{tool_name}` failed: {msg}"));
+    }
+    let result = &call_resp["result"];
+    if result["isError"].as_bool() == Some(true) {
+        let msg = result["content"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|c| c["text"].as_str())
+            .map(String::from)
+            .unwrap_or_else(|| result.to_string());
+        return Err(format!("mcp tool `{tool_name}` failed: {msg}"));
+    }
+    if let Some(sc) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        return Ok(sc.clone());
+    }
+    if let Some(text) = result["content"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|c| c["text"].as_str())
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+            return Ok(parsed);
+        }
+        return Ok(Value::String(text.to_string()));
+    }
+    Ok(result.clone())
+}
+
+fn call_tool_http(
+    cfg: &McpReagentConfig,
+    url: &str,
+    tool_name: &str,
+    args: &Value,
+    deadline: Instant,
+    root_cfg: Option<&crate::util::Config>,
+) -> Result<Value, String> {
+    let mut token = obtain_token(cfg, deadline, root_cfg, false)?;
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "summonr", "version": env!("CARGO_PKG_VERSION")},
+        }
+    });
+    let mut init_reply = http_post_jsonrpc(url, None, token.as_deref(), &init_req, deadline)?;
+    if init_reply.status == 401 && !cfg.token_command.is_empty() {
+        token = obtain_token(cfg, deadline, root_cfg, true)?;
+        init_reply = http_post_jsonrpc(url, None, token.as_deref(), &init_req, deadline)?;
+    }
+    if !(200..300).contains(&init_reply.status) {
+        return Err(format!("mcp HTTP initialize returned status {}", init_reply.status));
+    }
+    let init_resp = decode_http_jsonrpc(&init_reply, 1)?;
+    if let Some(err) = init_resp.get("error") {
+        return Err(format!("mcp reagent initialize failed: {err}"));
+    }
+    let session_id = init_reply.session_id;
+
+    let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let notif_reply = http_post_jsonrpc(url, session_id.as_deref(), token.as_deref(), &notif, deadline)?;
+    if !(200..300).contains(&notif_reply.status) {
+        return Err(format!(
+            "mcp HTTP notifications/initialized returned status {}",
+            notif_reply.status
+        ));
+    }
+
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": if args.is_null() { json!({}) } else { args.clone() },
+        }
+    });
+    let mut call_reply =
+        http_post_jsonrpc(url, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
+    if call_reply.status == 401 && !cfg.token_command.is_empty() {
+        token = obtain_token(cfg, deadline, root_cfg, true)?;
+        call_reply =
+            http_post_jsonrpc(url, session_id.as_deref(), token.as_deref(), &call_req, deadline)?;
+    }
+    if !(200..300).contains(&call_reply.status) {
+        return Err(format!("mcp HTTP tools/call returned status {}", call_reply.status));
+    }
+    let call_resp = decode_http_jsonrpc(&call_reply, 2)?;
+    parse_tool_call_response(tool_name, &call_resp)
+}
 
 struct ChildGuard(Child);
 
@@ -104,6 +395,9 @@ pub fn call_tool(
     root_cfg: Option<&crate::util::Config>,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout.unwrap_or(DEFAULT_TIMEOUT);
+    if let Some(url) = cfg.url.as_deref() {
+        return call_tool_http(cfg, url, tool_name, args, deadline, root_cfg);
+    }
     let (prog, rest) = cfg
         .command
         .split_first()
@@ -176,37 +470,7 @@ pub fn call_tool(
     let call_resp = read_response(&rx, 2, deadline)?;
     drop(stdin);
 
-    if let Some(err) = call_resp.get("error") {
-        let msg = err["message"]
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| err.to_string());
-        return Err(format!("mcp tool `{tool_name}` failed: {msg}"));
-    }
-    let result = &call_resp["result"];
-    if result["isError"].as_bool() == Some(true) {
-        let msg = result["content"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|c| c["text"].as_str())
-            .map(String::from)
-            .unwrap_or_else(|| result.to_string());
-        return Err(format!("mcp tool `{tool_name}` failed: {msg}"));
-    }
-    if let Some(sc) = result.get("structuredContent").filter(|v| !v.is_null()) {
-        return Ok(sc.clone());
-    }
-    if let Some(text) = result["content"]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|c| c["text"].as_str())
-    {
-        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-            return Ok(parsed);
-        }
-        return Ok(Value::String(text.to_string()));
-    }
-    Ok(result.clone())
+    parse_tool_call_response(tool_name, &call_resp)
 }
 
 #[cfg(test)]
@@ -244,9 +508,8 @@ for line in sys.stdin:
             "calc".into(),
             McpReagentConfig {
                 command: vec!["python3".into(), "-c".into(), script.into()],
-                cwd: None,
-                env: BTreeMap::new(),
                 tools,
+                ..Default::default()
             },
         );
         Config {
@@ -359,9 +622,8 @@ return:
                 "-c".into(),
                 "import time; time.sleep(10)".into(),
             ],
-            cwd: None,
-            env: BTreeMap::new(),
             tools,
+            ..Default::default()
         };
         let err = call_tool(&srv, "hang", &json!({}), Some(Duration::from_millis(120)), None).unwrap_err();
         assert!(err.contains("timed out") || err.contains("closed stdout"), "{err}");
@@ -379,14 +641,162 @@ return:
         );
         let srv = McpReagentConfig {
             command: vec!["sh".into(), "-c".into(), "sleep 33.9 & wait".into()],
-            cwd: None,
-            env: BTreeMap::new(),
             tools,
+            ..Default::default()
         };
         let err = call_tool(&srv, "hang", &json!({}), Some(Duration::from_millis(200)), None).unwrap_err();
         assert!(err.contains("timed out") || err.contains("closed stdout"), "{err}");
         std::thread::sleep(Duration::from_millis(150));
         let left = Command::new("pgrep").args(["-f", "sleep 33.9"]).output().unwrap();
         assert!(left.stdout.is_empty(), "grandchild sleep should be killed with the MCP server's process group");
+    }
+
+    #[test]
+    fn remote_http_mcp_uses_token_command_refreshes_on_401_and_handles_sse() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(7) {
+                let mut s = stream.unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut headers = Vec::new();
+                let mut content_len = 0usize;
+                let mut auth_header = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                    if let Some(v) = trimmed.strip_prefix("Authorization:").or_else(|| trimmed.strip_prefix("authorization:")) {
+                        auth_header = v.trim().to_string();
+                    }
+                    headers.push(trimmed.to_string());
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
+
+                // First request arrives with stale token -> return 401 to force refresh.
+                if n == 0 {
+                    assert_eq!(auth_header, "Bearer tok-1");
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    s.write_all(resp.as_bytes()).unwrap();
+                    continue;
+                }
+                assert_eq!(auth_header, "Bearer tok-2");
+                let method = msg["method"].as_str().unwrap_or("");
+                let (ct, payload) = match method {
+                    "initialize" => (
+                        "application/json",
+                        json!({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-03-26","capabilities":{}}})
+                            .to_string(),
+                    ),
+                    "notifications/initialized" => ("application/json", String::new()),
+                    "tools/call" => {
+                        let a = msg["params"]["arguments"]["a"].as_i64().unwrap_or(0);
+                        let b = msg["params"]["arguments"]["b"].as_i64().unwrap_or(0);
+                        let rpc = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "content": [{"type": "text", "text": json!({"sum": a + b}).to_string()}],
+                                "structuredContent": {"sum": a + b},
+                                "isError": false
+                            }
+                        });
+                        ("text/event-stream", format!("event: message\ndata: {rpc}\n\n"))
+                    }
+                    _ => ("application/json", json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"unknown"}}).to_string()),
+                };
+                let status = if method == "notifications/initialized" {
+                    "202 Accepted"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let dir = crate::store::test_support::TempDir::new("summonr-mcp-tok");
+        let counter = dir.join("tok-count");
+        let tok_script = dir.join("tok.sh");
+        std::fs::write(
+            &tok_script,
+            format!(
+                "#!/bin/sh\nn=0\nif [ -f '{c}' ]; then n=$(cat '{c}'); fi\nn=$((n + 1))\necho \"$n\" > '{c}'\nprintf 'tok-%s\\n' \"$n\"\n",
+                c = counter.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut tools = BTreeMap::new();
+        tools.insert(
+            "add".into(),
+            McpToolConfig {
+                effect: "read".into(),
+                description: Some("Add remotely".into()),
+            },
+        );
+        let mut mcp_reagents = BTreeMap::new();
+        mcp_reagents.insert(
+            "remote_calc".into(),
+            McpReagentConfig {
+                url: Some(format!("http://{addr}/mcp")),
+                token_command: vec![tok_script.to_string_lossy().into_owned()],
+                token_ttl_secs: Some(60),
+                tools,
+                ..Default::default()
+            },
+        );
+        let cfg = Config { mcp_reagents, ..Default::default() };
+        let grants = vec![Grant {
+            reagent: "remote_calc".into(),
+            action: "add".into(),
+            on: BTreeMap::new(),
+            into: BTreeMap::new(),
+        }];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            deadline: None,
+            on_item: None,
+            grants: &grants,
+            selected: &selected,
+            expected_digest: None,
+            config: Some(&cfg),
+            summon_id: None,
+        };
+
+        // Call 1: gets tok-1 -> 401 -> refreshes to tok-2 -> succeeds via SSE.
+        let out1 = reagent::call(None, "remote_calc", "add", &json!({"a": 4, "b": 6}), &auth).unwrap();
+        assert_eq!(out1, json!({"sum": 10}));
+
+        // Call 2: reuses cached tok-2 (counter stays at 2).
+        let out2 = reagent::call(None, "remote_calc", "add", &json!({"a": 7, "b": 8}), &auth).unwrap();
+        assert_eq!(out2, json!({"sum": 15}));
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
+
+        server.join().unwrap();
     }
 }

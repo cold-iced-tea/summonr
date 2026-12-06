@@ -1,4 +1,5 @@
 pub(crate) mod cmd_reagent;
+pub(crate) mod colab_reagent;
 pub(crate) mod file_reagent;
 pub(crate) mod gh_reagent;
 pub(crate) mod git_reagent;

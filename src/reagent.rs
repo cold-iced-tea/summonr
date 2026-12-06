@@ -558,6 +558,7 @@ static REAGENTS: &[&dyn Reagent] = &[
     &crate::http_reagent::Http,
     &crate::lot_reagent::Lot,
     &crate::sight_reagent::Sight,
+    &crate::colab_reagent::Colab,
 ];
 fn reagent(name: &str) -> Option<&'static dyn Reagent> {
     REAGENTS.iter().copied().find(|r| r.name() == name)
@@ -1080,7 +1081,16 @@ pub fn call(
     let timeout = auth
         .deadline
         .map(|d| d.saturating_duration_since(std::time::Instant::now()));
-    crate::mcp_reagent::call_tool(mcp_cfg, tool, args, timeout, auth.config).map_err(stopped_or_failed)
+    let mut out = crate::mcp_reagent::call_tool(mcp_cfg, tool, args, timeout, auth.config)
+        .map_err(stopped_or_failed)?;
+    if auth
+        .config
+        .and_then(|c| c.colab.as_ref())
+        .is_some_and(|c| c.mcp == reagent)
+    {
+        crate::colab_reagent::scrub_connection_info(&mut out);
+    }
+    Ok(out)
 }
 
 /// Run every check a live `call` of `operation` would make before its

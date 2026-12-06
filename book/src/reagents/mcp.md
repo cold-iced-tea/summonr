@@ -1,6 +1,22 @@
 # MCP reagents
 
-Owner-configured external stdio MCP (Model Context Protocol) servers declared under `mcp_reagents:` in `config.yaml`. For each tool call, Summonr spawns the configured binary directly (never via a shell) in its own process group, performs the JSON-RPC 2.0 handshake, invokes the single tool with a wall-clock timeout and 4 MiB line cap, and kills the process group on drop or timeout.
+Owner-configured external MCP (Model Context Protocol) servers declared under `mcp_reagents:` in `config.yaml`, supporting two transports:
+
+- **Local stdio (`command:`):** For each tool call, Summonr spawns the configured binary directly (never via a shell) in its own process group, performs the JSON-RPC 2.0 handshake, invokes the single tool with a wall-clock timeout and 4 MiB line cap, and kills the process group on drop or timeout.
+- **Remote Streamable HTTP (`url:`):** Sends JSON-RPC 2.0 `POST` requests (`initialize`, `notifications/initialized`, `tools/call`) to an `https://` endpoint (or loopback `http://127.0.0.1` / `http://localhost` for local tests) with redirects disabled and a 4 MiB response cap, parsing both `application/json` and `text/event-stream` replies. Optional `token_command:` runs an owner-configured command (for example `["gcloud", "auth", "print-access-token"]`) inside the core to obtain a short-lived `Authorization: Bearer` token cached up to `token_ttl_secs` (default 300 s, max 3600 s) and refreshed on HTTP `401`. Credentials are never stored in `config.yaml`, never exposed to models, and never written to records or cassettes.
+
+```yaml
+mcp_reagents:
+  colab_mcp:
+    url: https://colaboratory.googleapis.com/mcp
+    token_command: [gcloud, auth, print-access-token]
+    token_env: [CLOUDSDK_CONFIG]
+    token_ttl_secs: 300
+    tools:
+      list_runtime_specs: {effect: read}
+      create_session: {effect: write}
+      delete_runtime: {effect: write}
+```
 
 ## Operations
 

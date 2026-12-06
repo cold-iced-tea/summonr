@@ -1,0 +1,237 @@
+ritual: colab-job
+description: Run a self-contained GPU job on Google Colab via Colab MCP, keeping runtime proxy tokens internal and always deleting any created runtime.
+inputs:
+  job: {type: string, enum: [tatqa-v3]}
+  accelerator: {type: string, enum: [L4, T4], default: "L4"}
+  fallback_accelerator: {type: string, enum: ["", L4, T4], default: ""}
+  request_id: {type: string, default: "colab-job-req-1"}
+  max_attempts: {type: integer, default: 5}
+  backoff_ms: {type: integer, default: 5000}
+  max_reattaches: {type: integer, default: 20}
+reagents:
+  colab_mcp:
+    select:
+      - list_runtime_specs
+      - create_session
+      - delete_runtime
+  colab:
+    select:
+      - list_runtimes
+      - acquire_runtime
+      - upload
+      - download
+      - execute_wait
+  cmd: {select: [read]}
+  data: {select: [assert, select, coalesce, count, map, get, parse_json, contains, compare]}
+requires:
+  - {reagent: colab_mcp, action: list_runtime_specs}
+  - {reagent: colab_mcp, action: create_session}
+  - {reagent: colab_mcp, action: delete_runtime}
+  - {reagent: colab, action: list_runtimes}
+  - {reagent: colab, action: acquire_runtime}
+  - {reagent: colab, action: upload}
+  - {reagent: colab, action: download}
+  - {reagent: colab, action: execute_wait}
+  - {reagent: cmd, action: read, on: {command: colab-bundle}}
+mana: {requests: 0, tool_calls: 60, time: 90m, cleanup_time: 2m}
+steps:
+  - id: specs
+    operation: colab_mcp.list_runtime_specs
+    arguments: {}
+  - id: eligible_accs
+    operation: data.map
+    arguments:
+      values: "${steps.specs.output.specs}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/acceleratorType"}
+  - id: acc_ok
+    operation: data.contains
+    arguments:
+      value: "${steps.eligible_accs.output}"
+      needle: "${inputs.accelerator}"
+  - id: assert_acc
+    operation: data.assert
+    arguments:
+      condition: "${steps.acc_ok.output}"
+      message: "requested accelerator ${inputs.accelerator} is not eligible"
+
+  - id: existing
+    operation: colab.list_runtimes
+    arguments: {}
+  - id: existing_count
+    operation: data.count
+    arguments: {value: "${steps.existing.output.runtimes}"}
+
+  - if: steps.existing_count.output == 0
+    then:
+      - id: acq
+        operation: colab.acquire_runtime
+        arguments:
+          accelerator: "${inputs.accelerator}"
+          fallback_accelerator: "${inputs.fallback_accelerator}"
+          request_id: "${inputs.request_id}"
+          max_attempts: "${inputs.max_attempts}"
+          backoff_ms: "${inputs.backoff_ms}"
+    else:
+      - id: reused_name
+        operation: data.get
+        arguments:
+          value: "${steps.existing.output.runtimes}"
+          path: "/0/name"
+      - id: reused_acc
+        operation: data.get
+        arguments:
+          value: "${steps.existing.output.runtimes}"
+          path: "/0/accelerator"
+
+  - id: runtime_name
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.acq.output.runtime}"
+        - "${steps.reused_name.output}"
+        - null
+  - id: accelerator_used
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.acq.output.accelerator}"
+        - "${steps.reused_acc.output}"
+        - null
+
+  - if: steps.runtime_name.output != null
+    then:
+      - id: bundle_cmd
+        operation: cmd.read
+        arguments:
+          command: colab-bundle
+          params:
+            job: "${inputs.job}"
+      - id: assert_bundle
+        operation: data.assert
+        arguments:
+          condition: "${steps.bundle_cmd.output.passed}"
+          message: "bundle builder failed: ${steps.bundle_cmd.output.tail}"
+      - id: bundle
+        operation: data.parse_json
+        arguments:
+          text: "${steps.bundle_cmd.output.stdout}"
+      - id: uploaded
+        operation: colab.upload
+        arguments:
+          runtime: "${steps.runtime_name.output}"
+          local_path: "${steps.bundle.output.bundle_path}"
+          remote_path: "${steps.bundle.output.remote_bundle_path}"
+      - id: sess
+        operation: colab_mcp.create_session
+        arguments:
+          runtime: "${steps.runtime_name.output}"
+      - id: exec
+        operation: colab.execute_wait
+        arguments:
+          runtime: "${steps.runtime_name.output}"
+          session: "${steps.sess.output.name}"
+          code: "${steps.bundle.output.job_code}"
+          execution_id: "${inputs.request_id}-exec"
+          max_reattaches: "${inputs.max_reattaches}"
+      - if: steps.exec.output.state == "done"
+        then:
+          - id: downloads
+            each: item in steps.bundle.output.outputs
+            keep: [dl_path]
+            steps:
+              - id: dl
+                operation: colab.download
+                arguments:
+                  runtime: "${steps.runtime_name.output}"
+                  remote_path: "${item.remote_path}"
+                  local_path: "${item.local_path}"
+                  optional: "${item.optional}"
+              - id: dl_path
+                operation: data.select
+                arguments:
+                  condition: "${steps.dl.output.found}"
+                  then: "${steps.dl.output.local_path}"
+                  else: ""
+      - if: steps.acq.output.runtime != null
+        then:
+          - id: normal_delete
+            operation: colab_mcp.delete_runtime
+            arguments:
+              name: "${steps.acq.output.runtime}"
+
+  - id: after_runtimes
+    operation: colab.list_runtimes
+    arguments: {}
+  - id: runtimes_left
+    operation: data.count
+    arguments: {value: "${steps.after_runtimes.output.runtimes}"}
+
+  - id: exec_state
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.exec.output.state}"
+        - "no_capacity"
+  - id: is_timed_out
+    operation: data.compare
+    arguments:
+      left: "${steps.exec_state.output}"
+      operator: eq
+      right: "timed_out"
+  - id: normalized_state
+    operation: data.select
+    arguments:
+      condition: "${steps.is_timed_out.output}"
+      then: "failed"
+      else: "${steps.exec_state.output}"
+  - id: final_duration
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.exec.output.duration_ms}"
+        - 0
+  - id: dl_list
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.downloads.output}"
+        - []
+  - id: result_files
+    operation: data.map
+    arguments:
+      values: "${steps.dl_list.output}"
+      operation: data.get
+      arguments: {value: "${item}", path: "/outputs/dl_path"}
+
+finally:
+  - if: steps.acq.output.runtime != null and steps.normal_delete.output == null
+    then:
+      - id: cleanup_delete
+        operation: colab_mcp.delete_runtime
+        arguments:
+          name: "${steps.acq.output.runtime}"
+      - id: cleanup_verify
+        operation: colab.list_runtimes
+        arguments: {}
+
+output_schema:
+  type: object
+  required: [state, accelerator_used, runtime, duration, results, runtimes_left]
+  additionalProperties: false
+  properties:
+    state: {type: string, enum: [done, no_capacity, failed]}
+    accelerator_used: {type: [string, "null"]}
+    runtime: {type: [string, "null"]}
+    duration: {type: integer}
+    results:
+      type: array
+      items: {type: string}
+    runtimes_left: {type: integer}
+return:
+  state: "${steps.normalized_state.output}"
+  accelerator_used: "${steps.accelerator_used.output}"
+  runtime: "${steps.runtime_name.output}"
+  duration: "${steps.final_duration.output}"
+  results: "${steps.result_files.output}"
+  runtimes_left: "${steps.runtimes_left.output}"

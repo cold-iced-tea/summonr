@@ -444,9 +444,12 @@ pub struct Config {
     /// Scoped commands the `cmd` reagent may execute, by name.
     #[serde(default)]
     pub commands: std::collections::BTreeMap<String, CommandConfig>,
-    /// External MCP stdio servers configured as reagents, by name.
+    /// External MCP servers (local stdio or remote Streamable HTTP) configured as reagents, by name.
     #[serde(default)]
     pub mcp_reagents: std::collections::BTreeMap<String, McpReagentConfig>,
+    /// Colab reagent configuration (binds file transfers and bounded retry/reattach loops to a remote MCP reagent).
+    #[serde(default)]
+    pub colab: Option<ColabConfig>,
     /// Capability-sandboxed WebAssembly (WASI) reagents pinned by SHA-256, by name.
     #[serde(default)]
     pub wasm_reagents: std::collections::BTreeMap<String, WasmReagentConfig>,
@@ -671,17 +674,43 @@ fn default_clock_skew_secs() -> u64 {
     60
 }
 
-/// An external MCP stdio server configured by the owner as a reagent.
+/// An external MCP server (local stdio or remote Streamable HTTP) configured by the owner as a reagent.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct McpReagentConfig {
+    /// Local stdio MCP server command (mutually exclusive with `url`).
+    #[serde(default)]
     pub command: Vec<String>,
+    /// Remote Streamable HTTP MCP endpoint URL (`https://...`, or loopback `http://` for tests).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Owner-configured command that prints a short-lived bearer token on stdout.
+    /// Run by the core; never stored in config, never visible to models, never logged or recorded.
+    #[serde(default)]
+    pub token_command: Vec<String>,
+    /// Environment variables allowlisted for `token_command` (Summonr's secrets remain refused).
+    #[serde(default)]
+    pub token_env: Vec<String>,
+    /// Cache TTL in seconds for `token_command` output (default: 300, max: 3600).
+    #[serde(default)]
+    pub token_ttl_secs: Option<u64>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub tools: std::collections::BTreeMap<String, McpToolConfig>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ColabConfig {
+    /// Name of the remote MCP reagent in `mcp_reagents` pointing at Colab's MCP endpoint.
+    pub mcp: String,
+    /// Allowed root directory for `colab.upload` local files (absolute directory).
+    pub upload_root: String,
+    /// Allowed root directory for `colab.download` local files (absolute directory).
+    pub download_root: String,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -956,6 +985,92 @@ impl Config {
                     .map_err(|e| format!("{}: providers.{name}: {e}", p.display()))?;
             } else if provider.url.trim().is_empty() {
                 return Err(format!("{}: providers.{name}: `url` is required for kind `{}`", p.display(), provider.kind));
+            }
+        }
+        for (name, mcp) in &cfg.mcp_reagents {
+            let has_cmd = !mcp.command.is_empty();
+            let has_url = mcp.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            if has_cmd == has_url {
+                return Err(format!(
+                    "{}: mcp_reagents.{name}: specify either `command` (stdio) or `url` (remote HTTP), not both",
+                    p.display()
+                ));
+            }
+            if let Some(raw_url) = &mcp.url {
+                let parsed = url::Url::parse(raw_url).map_err(|e| {
+                    format!("{}: mcp_reagents.{name}: invalid `url`: {e}", p.display())
+                })?;
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `url` must not contain credentials (use `token_command`)",
+                        p.display()
+                    ));
+                }
+                let is_loopback = matches!(
+                    parsed.host_str(),
+                    Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+                );
+                if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `url` must use https:// (or loopback http:// for local tests)",
+                        p.display()
+                    ));
+                }
+                if mcp.cwd.is_some() {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `cwd` applies only to stdio `command` servers",
+                        p.display()
+                    ));
+                }
+            } else if !mcp.token_command.is_empty() || !mcp.token_env.is_empty() || mcp.token_ttl_secs.is_some() {
+                return Err(format!(
+                    "{}: mcp_reagents.{name}: `token_command`/`token_env`/`token_ttl_secs` apply only to remote `url` servers",
+                    p.display()
+                ));
+            }
+            if let Some(ttl) = mcp.token_ttl_secs {
+                if ttl == 0 || ttl > 3600 {
+                    return Err(format!(
+                        "{}: mcp_reagents.{name}: `token_ttl_secs` must be between 1 and 3600",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        if let Some(colab) = &cfg.colab {
+            match cfg.mcp_reagents.get(&colab.mcp) {
+                Some(m) if m.url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {
+                    if m.tools.contains_key("get_runtime") {
+                        return Err(format!(
+                            "{}: mcp_reagents.{}.tools must not expose `get_runtime` (colab keeps connectionInfo.token internal)",
+                            p.display(),
+                            colab.mcp
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{}: colab.mcp `{}` must be a remote HTTP MCP reagent (`url:`)",
+                        p.display(),
+                        colab.mcp
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{}: colab.mcp `{}` is not declared under `mcp_reagents`",
+                        p.display(),
+                        colab.mcp
+                    ));
+                }
+            }
+            for (field, val) in [("upload_root", &colab.upload_root), ("download_root", &colab.download_root)] {
+                let path = std::path::Path::new(val);
+                if val.is_empty() || val.contains('\0') || !path.is_absolute() {
+                    return Err(format!(
+                        "{}: colab.{field} must be an absolute path",
+                        p.display()
+                    ));
+                }
             }
         }
         for (name, cmd) in &cfg.commands {
