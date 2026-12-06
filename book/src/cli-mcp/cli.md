@@ -25,15 +25,15 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `experiment` | `sweep` | Run a parameter sweep over models, settings, or cases |
 | `score` | `judge` | Score an experiment's trials against expected outputs or a touchstone |
 | `rank` | `weigh` | Rank variants in an experiment or compare two experiments |
-| `reconcile` | `fence` | List or reconcile fenced external effects: list [SUMMON], apply KEY, clear KEY |
+| `reconcile` | `fence` | Review and resolve interrupted external writes |
 | `rituals` | `grimoire` | List saved rituals; `read NAME` shows one |
 | `allow` | `grant` | Give a ritual standing permission to use selected tools within a scope until revoked |
 | `disallow` | `revoke` | Withdraw matching authority |
 | `list` | `circle` | List active summons |
 | `shell` | `console` | Open the persistent command workbench with live status |
-| `queue` | `job` | Shared result work: create FILE, work NAME, status NAME, item NAME ITEM, retry NAME ITEM |
-| `registry` | `reliquary` | Signed ritual packs: publish, retract, add/remove PEER, list, show, inscribe, export, import |
-| `workflow` | `rite` | Multi-stage rites with gates and assumptions: rehearse, start, advance, list, show, events, falsify, assert |
+| `queue` | `job` | Coordinate shared work and its results |
+| `registry` | `reliquary` | Publish and install signed ritual packs |
+| `workflow` | `rite` | Run multi-stage rites with gates and assumptions |
 | — | `audit` | Inspect or verify the tamper-evident administrative audit log |
 | — | `operator` | Manage RBAC operator keys and roles: new, add, list, revoke |
 | — | `org` | Signed org tree: init, charter, admit, activate, tree, show |
@@ -63,7 +63,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `tools` | `satchel` | List available reagents and their tools |
 | `agent` | `familiar` | Manage signing identities and their grants for rituals, pacts, and provider probes |
 | `peers` | `peer` | Pinned remote cores: add NAME url URL key K, list, remove NAME |
-| `contract` | `pact` | Agent-to-agent contracts: offer PEER FILE, fetch PEER, list, show P, agree/decline P, call P given k=v, accept/reject P CALL, status P CALL, history P, export P FILE, admit NAME key K, limit P k=v, end P |
+| `contract` | `pact` | Manage and call agent-to-agent contracts |
 | `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all |
 | `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |
 | `dataset export FILE` | `exhume FILE` | Export ended runs' model steps as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |

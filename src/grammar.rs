@@ -215,7 +215,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "fence",
         "reconcile",
         true,
-        "List or reconcile fenced external effects: list [SUMMON], apply KEY, clear KEY",
+        "Review and resolve interrupted external writes",
     ),
     (
         "grimoire",
@@ -241,19 +241,19 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "job",
         "queue",
         false,
-        "Shared result work: create FILE, work NAME, status NAME, item NAME ITEM, retry NAME ITEM",
+        "Coordinate shared work and its results",
     ),
     (
         "reliquary",
         "registry",
         false,
-        "Signed ritual packs: publish, retract, add/remove PEER, list, show, inscribe, export, import",
+        "Publish and install signed ritual packs",
     ),
     (
         "rite",
         "workflow",
         false,
-        "Multi-stage rites with gates and assumptions: rehearse, start, advance, list, show, events, falsify, assert",
+        "Run multi-stage rites with gates and assumptions",
     ),
     (
         "audit",
@@ -409,7 +409,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "pact",
         "contract",
         false,
-        "Agent-to-agent contracts: offer PEER FILE, fetch PEER, list, show P, agree/decline P, call P given k=v, accept/reject P CALL, status P CALL, history P, export P FILE, admit NAME key K, limit P k=v, end P",
+        "Manage and call agent-to-agent contracts",
     ),
     (
         "petition",
