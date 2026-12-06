@@ -48,6 +48,16 @@ summonr bid m-1234 "Return theme and verbatim quote." \
 
 If a backend omits token usage while a token or cost ceiling is active, the bid fails and further bids stop because remaining mana is unknown.
 
+### Mana meter
+
+After every model turn, Summonr appends a pure one-line status meter to the turn history and records it in the session's turn evidence (following Freehand, arXiv:2612.02442, which showed that surfacing compact usage meters after each turn lowers agent spend without injecting advice):
+
+```text
+[summonr] turn 7 | requests 7/50 | tokens 12.4k/200k | cost $0.03/$1.00 | 3 min/30 min
+```
+
+Only ceilings declared on the session appear as `used/limit`; uncapped resources show usage alone.
+
 Use `lethe` (plain spelling `forget`) to keep only the last `N` turns (or `0` to clear all turns) while keeping the soul and bindings:
 
 ```bash
