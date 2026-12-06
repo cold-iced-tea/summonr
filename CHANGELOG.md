@@ -2,7 +2,7 @@
 
 All notable changes to Summonr are documented in this file.
 
-## [0.3.0]
+## [0.3.0] — 2026-12-05
 
 ### Language
 
