@@ -1,5 +1,17 @@
 # Summonr
 
+> Hello everyone,
+>
+> I'm the creator of Summonr. I wanted to put a little human shine at the top of the page before I let the magic explain itself. The idea at the heart of this thing has always been to separate the deterministic grunt work, which we already have beautiful machines for, from the magic of inference, reason and probability.
+>
+> I have a strong love for tabletop roleplaying games and fantasy literature, so I made an ontology that gave me handholds while trying to understand this new world. We are, after all, summoning ghosts. The sum of human knowledge has been virtualized into intelligence we can instantiate on demand. It can feel supernatural, departing so far from normal that it seems to transcend natural laws.
+>
+> We live in a historic moment. This is my attempt at providing a true language of spellcraft for all the modern wizards out there. A way to bridge the best of both worlds, to bring together the spiritual and the physical, and with it achieve the impossible.
+>
+> — Kash, [@cold-iced-tea](https://github.com/cold-iced-tea)
+>
+> 🎵 [Buffy Sainte-Marie — God Is Alive, Magic Is Afoot](https://youtu.be/i-GonR4S1to)
+
 **Write exactly what your AI processes do. Summonr makes sure that's all they do.**
 
 That holds for the processes you run through Summonr. If your agent shares your OS user and shell, the wards bind the rituals it runs, not the agent itself ([isolate your agent](book/src/start/agent-isolation.md)).
