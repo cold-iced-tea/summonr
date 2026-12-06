@@ -124,6 +124,8 @@ mod tests {
             "org activate",
             "key show",
             "exhume ./runs.jsonl",
+            "launch check",
+            "possess check lilith",
         ] {
             assert!(is_owner(cmd), "{cmd}");
         }
@@ -134,6 +136,7 @@ mod tests {
             "proposal show pr-1",
             "familiar show claude",
             "org show claude",
+            "launch list",
         ] {
             assert!(!is_owner(cmd), "{cmd}");
         }
