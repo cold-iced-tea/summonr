@@ -388,6 +388,7 @@ mod tests {
                 },
             )]),
             dir: None,
+            possession_env: vec![],
         };
         let db = h.core.db.lock().unwrap();
         let resolved = ResolvedAgents::resolve(&cfg, &h.core.paths, &db, &fake_os()).unwrap();
@@ -559,6 +560,7 @@ mod tests {
                 AgentUserConfig { familiar: "builder".into() },
             )]),
             dir: None,
+            possession_env: vec![],
         };
         assert!(ResolvedAgents::resolve(&bad_group, &h.core.paths, &db, &os)
             .unwrap_err()
@@ -572,6 +574,7 @@ mod tests {
                 AgentUserConfig { familiar: "builder".into() },
             )]),
             dir: None,
+            possession_env: vec![],
         };
         assert!(ResolvedAgents::resolve(&bad_user, &h.core.paths, &db, &os)
             .unwrap_err()
@@ -585,6 +588,7 @@ mod tests {
                 AgentUserConfig { familiar: "builder".into() },
             )]),
             dir: None,
+            possession_env: vec![],
         };
         assert!(ResolvedAgents::resolve(&owner_listed, &h.core.paths, &db, &os)
             .unwrap_err()
@@ -598,6 +602,7 @@ mod tests {
                 AgentUserConfig { familiar: "nonexistent".into() },
             )]),
             dir: None,
+            possession_env: vec![],
         };
         assert!(ResolvedAgents::resolve(&missing_fam, &h.core.paths, &db, &os)
             .unwrap_err()

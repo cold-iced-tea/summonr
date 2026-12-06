@@ -37,6 +37,23 @@ const RUN_EXITS: &[(i32, &str)] = &[
 
 const SPECS: &[Spec] = &[
     Spec {
+        verb: "possess",
+        usage: "launch NAME -- CMD [ARGS...] | launch list [--json] | launch end ID [--json]",
+        flags: &["--json"],
+        examples: &[
+            "summonr launch builder -- claude",
+            "summonr possess builder -- claude",
+            "summonr launch list --json",
+            "summonr launch end po-1234",
+        ],
+        data: &[
+            ("id", "possession id (po-…)"),
+            ("familiar", "familiar name"),
+            ("os_user", "target OS user"),
+        ],
+        exits: &[(4, "not authorized or unmapped familiar")],
+    },
+    Spec {
         verb: "exhume",
         usage: "dataset export FILE [--ritual NAME] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--outcome STATE] [--fingerprints-only] [--replace] [--json] | exhume FILE [ritual NAME] [since YYYY-MM-DD] [until YYYY-MM-DD] [outcome STATE] [fingerprints-only] [replacement]",
         flags: &["--ritual", "--since", "--until", "--outcome", "--fingerprints-only", "--replace", "--json"],

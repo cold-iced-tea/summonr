@@ -20,6 +20,7 @@ fn owner_command(op: &Op) -> bool {
         "petition" => matches!(action, Some("permit" | "deny")),
         "offering" => action == Some("accept"),
         "familiar" => matches!(action, Some("new" | "allow" | "grant")),
+        "possess" => action != Some("list"),
         "org" => matches!(action, Some("activate" | "admit" | "charter")),
         _ => false,
     }

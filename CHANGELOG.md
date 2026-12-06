@@ -7,7 +7,8 @@ All notable changes to Summonr are documented in this file.
 ### Security
 
 - **Linux `agent.sock` (`SO_PEERCRED` familiar boundary):** configure `agents: {group, dir?, users: {<os-user>: {familiar: <name>}}}` in `config.yaml` to expose a second group-accessible socket (`0660` in a `0750` group-owned directory, keeping `core.sock` `0600` owner-only). The core authenticates every connection from the kernel's peer UID, refuses unmapped UIDs before reading any frame, refuses owner-only methods and spoofed `caller`/signed frames with exit `4`, and audits refusals as `agent_socket.refused` under actor `agent:<user>/<familiar>`.
-- Added `summonr mcp --socket PATH` (`socket PATH` in keyword spelling) and `agent.sock` auto-discovery so a shell-capable agent running as a separate OS user connects with familiar-only authority and no private key file.
+- Added `summonr mcp --socket PATH` (`socket PATH` in keyword spelling), `SUMMONR_SOCKET` support, and `agent.sock` auto-discovery so a shell-capable agent running as a separate OS user connects with familiar-only authority and no private key file.
+- **Possession (`summonr launch` / `summonr possess`):** launch any agent CLI as a familiar's mapped OS user via `sudo -n -u USER -- env -i ...` with a cleared environment (`PATH`, `HOME`, `LANG`, `TERM`, `USER`, `SUMMONR_SOCKET`, plus optional `agents.possession_env`), process-group signal forwarding, audited `possessions` records (`possession.start` / `possession.end`), and `launch list` / `launch end ID`. Possession always requires a separate OS user.
 
 ## [0.3.1] — 2026-12-05
 

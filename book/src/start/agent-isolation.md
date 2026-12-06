@@ -64,14 +64,28 @@ If your agent needs a shell (for example Claude Code or Codex editing files in a
 
    Restart the core (`summonr core restart`). Unknown OS users, missing familiars, or listing your own owner UID are rejected at startup.
 
-3. **Connect Claude Code as `summonr-agent` (no `--name` or key file needed—the kernel UID identifies `builder`):**
+3. **Add the non-interactive `sudo` rule and launch the agent with `summonr possess` (or `summonr launch`):**
 
-   ```bash
-   sudo -u summonr-agent claude mcp add --scope user summonr -- \
-     summonr mcp --socket /run/summonr-agents/agent.sock
+   Possession always requires a separate OS user (there is no same-user mode). Add a `NOPASSWD` rule in `/etc/sudoers.d/summonr-possess` (via `sudo visudo -f /etc/sudoers.d/summonr-possess`) so `sudo -n` can run `env -i` as `summonr-agent`:
+
+   ```text
+   <your-username> ALL=(summonr-agent) NOPASSWD: /usr/bin/env  # lets <your-username> run any command as less-privileged user summonr-agent
    ```
 
-   If `--name` is passed, it must match the UID's mapped familiar or the connection is refused. When `core.sock` is not readable, `summonr mcp` also auto-discovers `/run/summonr-agents/agent.sock`.
+   Configure `summonr-agent`'s MCP client once (it honours `SUMMONR_SOCKET` automatically):
+
+   ```bash
+   sudo -u summonr-agent claude mcp add --scope user summonr -- summonr mcp
+   ```
+
+   Then launch Claude Code under `builder`'s identity and limits in one command:
+
+   ```bash
+   summonr possess builder -- claude
+   # plain spelling: summonr launch builder -- claude
+   ```
+
+   `summonr possess` clears the environment (`env -i`), sets `SUMMONR_SOCKET=/run/summonr-agents/agent.sock`, records the possession in `audit_log` (`summonr launch list` / `summonr launch end ID`), and returns the child's exit code. See [Possession](../schools/conjuration/possession.md).
 
 4. **Verify the boundary:**
 

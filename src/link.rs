@@ -135,8 +135,36 @@ pub fn discover_agent_socket(paths: &Paths) -> Option<std::path::PathBuf> {
         .find(|p| p.exists() && std::os::unix::net::UnixStream::connect(p).is_ok())
 }
 
+/// Resolve the effective `agent.sock` path from explicit `--socket`,
+/// `SUMMONR_SOCKET` environment variable, or auto-discovery when `core.sock`
+/// is not reachable.
+pub fn resolve_agent_socket(
+    paths: &Paths,
+    peer: Option<&str>,
+    socket: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if let Some(p) = socket {
+        if peer.is_some() {
+            return Err("`--socket` cannot be combined with `--via`".into());
+        }
+        return Ok(Some(p.to_path_buf()));
+    }
+    if peer.is_none() {
+        if let Some(env_sock) = std::env::var_os("SUMMONR_SOCKET") {
+            let s = env_sock.to_string_lossy();
+            if !s.trim().is_empty() {
+                return Ok(Some(std::path::PathBuf::from(env_sock)));
+            }
+        }
+        if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
+            return Ok(discover_agent_socket(paths));
+        }
+    }
+    Ok(None)
+}
+
 /// Like `factory`, with support for connecting to an owner's `agent.sock` via
-/// `--socket PATH` (or auto-discovery when `core.sock` is not readable).
+/// `--socket PATH`, `SUMMONR_SOCKET`, or auto-discovery when `core.sock` is not readable.
 /// Returns `(factory, Some((os_user, familiar)))` when using `agent.sock`.
 pub fn factory_with_socket(
     paths: &Paths,
@@ -144,18 +172,7 @@ pub fn factory_with_socket(
     peer: Option<&str>,
     socket: Option<&std::path::Path>,
 ) -> Result<(LinkFactory, Option<(String, String)>), String> {
-    let resolved_sock = match socket {
-        Some(p) => {
-            if peer.is_some() {
-                return Err("`--socket` cannot be combined with `--via`".into());
-            }
-            Some(p.to_path_buf())
-        }
-        None if peer.is_none() && std::os::unix::net::UnixStream::connect(paths.socket()).is_err() => {
-            discover_agent_socket(paths)
-        }
-        None => None,
-    };
+    let resolved_sock = resolve_agent_socket(paths, peer, socket)?;
     if let Some(sock_path) = resolved_sock {
         let mut client = Client::connect_socket(&sock_path).map_err(|e| e.message)?;
         let who = client.call("agent_whoami", json!({})).map_err(|e| e.message)?;
@@ -297,5 +314,21 @@ mod tests {
         let mut link = link_for(&p, None, None).unwrap();
         assert!(link.call("identity", json!({})).is_ok(), "the owner's socket is unchanged");
         done(&p, &core);
+    }
+
+    #[test]
+    fn mcp_uses_summonr_socket_env() {
+        let root = std::env::temp_dir().join(new_id("summonr-mcp-env"));
+        let p = Paths {
+            runtime: root.join("run"),
+            state: root.join("state"),
+            config: root.join("config"),
+        };
+        let sock = "/run/summonr-agents/agent.sock";
+        // SAFETY: test-local env var cleaned up immediately after assertion.
+        unsafe { std::env::set_var("SUMMONR_SOCKET", sock) };
+        let got = resolve_agent_socket(&p, None, None).unwrap();
+        unsafe { std::env::remove_var("SUMMONR_SOCKET") };
+        assert_eq!(got, Some(std::path::PathBuf::from(sock)));
     }
 }

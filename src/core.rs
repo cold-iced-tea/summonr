@@ -11,6 +11,7 @@ mod sandbox;
 mod experiments;
 mod job_service;
 mod petitions;
+mod possessions;
 mod proposals;
 mod epitaphs;
 mod familiars;
@@ -3485,6 +3486,9 @@ impl Core {
             "petitions" => Ok(json!(self.petitions(&decode(p)?)?)),
             "petition_decide" => self.petition_decide(p),
             "petition_request" => self.petition_request(p),
+            "possession_start" => self.possession_start(p),
+            "possession_end" => self.possession_end(p),
+            "possession_list" => self.possession_list(p),
             "glean" => self.glean(p),
             "contract" => self.contract(p),
             "tools" => {
@@ -3785,12 +3789,16 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
     Ok(key)
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
-    for (version, migrate) in [(1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
-        (2, record_pact_tool_usage), (3, record_assay_dataset_metadata)] {
+    for (version, migrate) in [
+        (1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
+        (2, record_pact_tool_usage),
+        (3, record_assay_dataset_metadata),
+        (4, create_possessions_table),
+    ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
         if current > SCHEMA_VERSION {
@@ -3846,6 +3854,24 @@ fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
 fn record_assay_dataset_metadata(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "assay_trials", "fingerprint", "TEXT")?;
     add_column(tx, "assay_trials", "drift", "TEXT")
+}
+
+fn create_possessions_table(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS possessions (
+            id TEXT PRIMARY KEY,
+            familiar TEXT NOT NULL,
+            os_user TEXT NOT NULL,
+            argv_json TEXT NOT NULL,
+            unisolated INTEGER NOT NULL DEFAULT 0,
+            pid INTEGER NOT NULL,
+            started_ms INTEGER NOT NULL,
+            ended_ms INTEGER,
+            exit_code INTEGER,
+            signal INTEGER
+        );",
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn record_pact_tool_usage(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
