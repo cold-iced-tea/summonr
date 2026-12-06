@@ -596,6 +596,9 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         "epitaph" if op.positionals.first().map(String::as_str) == Some("verify") => {
             return epitaph_verify_command(&op);
         }
+        "possess" if op.positionals.first().map(String::as_str) == Some("check") => {
+            return cli::possess_check::command(&op, paths);
+        }
         _ => {}
     }
     let mut client = match connect_core(paths) {
