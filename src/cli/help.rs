@@ -351,6 +351,22 @@ const SPECS: &[Spec] = &[
         exits: &[(4, "the familiar cannot sign")],
     },
     Spec {
+        verb: "verify",
+        usage: "verify [FILE | MARK] [--key K] [--tsa-ca F] [--json]",
+        flags: &["--key", "--tsa-ca", "--json"],
+        examples: &[
+            "summonr verify",
+            "summonr verify slice.json --key ed25519:...",
+            "summonr verify --json",
+        ],
+        data: &[
+            ("ok", "true when every receipt and chain link verifies"),
+            ("checked", "number of epitaphs checked"),
+            ("problem", "first integrity problem found, or null"),
+        ],
+        exits: &[(15, "verification failed: chain, signature, or fingerprint mismatch")],
+    },
+    Spec {
         verb: "key",
         usage: "key new FILE | key init-root FILE | key sign-grant ROOT_KEY FAMILIAR PUBKEY [--json]",
         flags: &["--arg", "--json"],
@@ -586,5 +602,21 @@ mod tests {
         assert!(d["data_shape"].is_null());
         assert!(text("grant", Style::Flag).unwrap().iter().any(|l| l.contains("--under DIR")));
         assert!(descriptor("nope").is_none());
+    }
+
+    #[test]
+    fn verify_help_lists_key_and_exit_15() {
+        let d = descriptor("verify").unwrap();
+        assert!(
+            d["flags"].as_array().unwrap().iter().any(|f| f["flag"] == "--key K"),
+            "verify descriptor missing --key: {d}"
+        );
+        assert!(
+            d["exit_codes"].get("15").is_some(),
+            "verify descriptor missing exit 15: {d}"
+        );
+        let lines = text("verify", Style::Flag).unwrap().join("\n");
+        assert!(lines.contains("--key K"), "{lines}");
+        assert!(lines.contains("15"), "{lines}");
     }
 }

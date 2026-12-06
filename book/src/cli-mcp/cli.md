@@ -42,7 +42,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | — | `recast` | Branch from an earlier checkpoint of an ended summon: RUN STEP |
 | `tail` | `follow` | Follow a summon's live events until it ends |
 | — | `key` | Manage keys: new FILE, init-root FILE, sign-grant ... |
-| — | `demo` | Watch an agent hit a grant boundary, exhaust its budget, and ask before committing |
+| — | `demo` | Draft release notes from Git history and review the held write (`--boundaries` runs the prompt injection and budget demo) |
 | `history` | `graveyard` | List ended summons |
 | `receipt` | `epitaph` | A run's signed epitaph: RUN, RUN reveal PART, or export FROM TO FILE |
 | — | `chain` | This core's epitaph chain: show the head, or `chain mark` to print a shareable mark |
