@@ -65,7 +65,7 @@ $ summonr run morning-brief --arg note="Production database root partition is at
   "priority": "urgent",
   "reason": "High risk of production outage due to imminent disk exhaustion and loss of data redundancy following backup failure."
 }
-* ELEGY AT REST (returned) · 00:00 · 1 requests · 117 tokens
+* ELEGY AT REST (returned) · 00:00 · 1 request · 117 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 
 $ summonr run morning-brief --arg note="Remember the thing from Tuesday?" --wait
@@ -73,7 +73,7 @@ $ summonr run morning-brief --arg note="Remember the thing from Tuesday?" --wait
   "priority": "abstain",
   "reason": "The note is too vague and lacks context to determine if it refers to a critical issue or routine work."
 }
-* ELEGY KEPT SILENCE (abstained) · 00:00 · 1 requests · 111 tokens
+* ELEGY KEPT SILENCE (abstained) · 00:00 · 1 request · 111 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 
@@ -83,6 +83,6 @@ No authority decision is needed yet: `morning-brief` still holds zero tool grant
 
 ## Checkpoint
 
-Verify that the clear outage note ends `returned` (`priority: "urgent"`) and the vague note ends `abstained` (`ELEGY KEPT SILENCE`, exit `0`), both using `1 requests`.
+Verify that the clear outage note ends `returned` (`priority: "urgent"`) and the vague note ends `abstained` (`ELEGY KEPT SILENCE`, exit `0`), both using one request.
 
 *(To unit-test ritual branching offline without hitting a model server, see [Chapter 8: Testing](08-testing.md).)* Next, see how hard per-run ceilings stop runaway batches in [Chapter 5: Mana](05-mana.md).

@@ -57,9 +57,10 @@ pub(crate) use reagents::{
 
 use grammar::{Op, Style};
 use rpc::RpcErr;
+use cli::output::count;
 use serde_json::{json, Value};
 use theme::{bold, paint, Ink};
-use util::{fmt_ago, fmt_dur, fmt_offset, now_ms, thousands, Config, Paths};
+use util::{fmt_ago, fmt_dur, fmt_offset, now_ms, Config, Paths};
 
 fn main() {
     // Let a closed pipe end the process quietly, as other CLI tools do.
@@ -90,7 +91,7 @@ fn main() {
                 |_| {},
             ));
         }
-        help(Style::Keyword);
+        help(Style::Keyword, false);
         return;
     }
     let typed_flags = args.iter().any(|a| a.starts_with("--"));
@@ -375,10 +376,10 @@ pub(crate) fn elegy_summary(d: &Value) {
         paint(
             Ink::Dim,
             &format!(
-                "· {} · {} requests · {} tokens{cost_str}",
+                "· {} · {} · {}{cost_str}",
                 fmt_dur(d["ended"].as_i64().unwrap_or(0) - d["started"].as_i64().unwrap_or(0)),
-                d["requests"],
-                thousands(d["tokens"].as_u64().unwrap_or(0))
+                count(d["requests"].as_u64().unwrap_or(0), "request", "requests"),
+                count(d["tokens"].as_u64().unwrap_or(0), "token", "tokens")
             )
         )
     );
@@ -388,6 +389,7 @@ pub(crate) fn elegy_summary(d: &Value) {
     for c in d["cleanup"].as_array().into_iter().flatten() {
         match c.get("finally") {
             Some(f) => row("finally", &finally_line(f)),
+            None if s(c, "result") == "not applicable (mock backend)" => {},
             None => row("release", &format!("{}: {}", s(c, "model"), s(c, "result"))),
         }
     }
@@ -521,7 +523,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                     |_| {},
                 );
             }
-            help(style);
+            help(style, op.all);
             return 0;
         }
         "version" => {
@@ -714,7 +716,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         );
                         print_warnings(&r["warnings"]);
                     }
-                    println!("{} rituals from {}, in dependency order.", all.len(), s(d, "directory"));
+                    println!("{} from {}, in dependency order.", count(all.len() as u64, "ritual", "rituals"), s(d, "directory"));
                 }
                 None => {
                     if d["unchanged"] == true {
@@ -754,23 +756,16 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                         row("grants", "none");
                     }
                     for g in grants {
-                        let mut line = format!("{}.{}", s(&g, "reagent"), s(&g, "action"));
-                        for (k, v) in g["on"].as_object().into_iter().flatten() {
-                            line.push_str(&format!(" on {k}={}", v.as_str().unwrap_or("")));
-                        }
-                        for (k, v) in g["into"].as_object().into_iter().flatten() {
-                            line.push_str(&format!(" into {k}={}", v.as_str().unwrap_or("")));
-                        }
-                        row("grant", &line);
+                        row("grant", &format!("{}.{}{}", s(&g, "reagent"), s(&g, "action"), cli::output::grant_scope(&g)));
                     }
                     match d["baseline"].as_object() {
                         Some(b) => row(
                             "baseline",
                             &format!(
-                                "{} · accuracy {:.0}% over {} cases · recorded {}",
+                                "{} · accuracy {:.0}% over {} · recorded {}",
                                 b["set"].as_str().unwrap_or(""),
                                 b["account"]["accuracy"].as_f64().unwrap_or(0.0) * 100.0,
-                                b["account"]["cases"],
+                                count(b["account"]["cases"].as_u64().unwrap_or(0), "case", "cases"),
                                 fmt_ago(b["created"].as_i64().unwrap_or(0))
                             ),
                         ),
@@ -793,7 +788,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             None => finish(client.call("rituals", json!({})), json_out, |d| {
                 let rows = d.as_array().cloned().unwrap_or_default();
                 if rows.is_empty() {
-                    println!("{}", paint(Ink::Dim, "The grimoire is empty. Inscribe a ritual file: summonr inscribe ./ritual.yaml"));
+                    println!("{}", paint(Ink::Dim, "The grimoire is empty. To inscribe a ritual, run `summonr inscribe ./ritual.yaml`."));
                 }
                 for r in rows {
                     println!(
@@ -836,10 +831,10 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                     println!("Review only — nothing approved yet.");
                     println!("Review suspended grants for {} at {}.", s(d, "ritual"), s(d, "hash"));
                     for grant in pending {
-                        println!("  {}.{} on {} into {}", s(grant, "reagent"), s(grant, "action"), grant["on"], grant["into"]);
+                        println!("  {}.{}{}", s(grant, "reagent"), s(grant, "action"), cli::output::grant_scope(grant));
                     }
                 } else {
-                    println!("Confirmed {confirmed} grant(s) for {} at {}.", s(d, "ritual"), s(d, "hash"));
+                    println!("Confirmed {} for {} at {}.", count(confirmed as u64, "grant", "grants"), s(d, "ritual"), s(d, "hash"));
                 }
                 for diff in d["effect_diff"].as_array().into_iter().flatten() {
                     println!("Changes since {}", s(diff, "from_hash"));
@@ -883,15 +878,32 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             let res = client.call("grant_list", json!({"ritual": op.positionals.get(1)}));
             finish(res, json_out, |d| {
                 let grants = d["grants"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let mut bindings = std::collections::BTreeMap::<_, Vec<_>>::new();
                 for grant in grants {
-                    println!("{}: {}.{} on {} into {} ({}, hash {})",
-                        s(grant, "ritual"), s(grant, "reagent"), s(grant, "action"),
-                        grant["on"], grant["into"],
-                        if grant["suspended"] == true { "suspended for the latest version" } else { "active" },
-                        grant["hash"].as_str().unwrap_or("unknown"),
-                    );
-                    if grant["familiars"].as_array().is_some_and(|names| !names.is_empty()) {
-                        println!("  Familiars allowed to invoke: {}", grant["familiars"]);
+                    bindings.entry((s(grant, "ritual"), s(grant, "hash"))).or_default().push(grant);
+                }
+                let mut previous = None;
+                for ((ritual, hash), rows) in bindings {
+                    if previous != Some(ritual) {
+                        println!("{ritual}");
+                        let names: Vec<_> = rows[0]["familiars"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                        if !names.is_empty() {
+                            println!("  Familiars allowed to invoke: {}", names.join(", "));
+                        }
+                        previous = Some(ritual);
+                    }
+                    let hash = if hash.is_empty() { "unknown" } else { hash.get(..12).unwrap_or(hash) };
+                    let state = if rows[0]["suspended"] == true { "suspended for the latest version" } else { "active" };
+                    println!("  {hash} · {state}");
+                    let tools: Vec<_> = rows.iter().map(|grant| format!("{}.{}", s(grant, "reagent"), s(grant, "action"))).collect();
+                    let width = tools.iter().map(String::len).max().unwrap_or(0);
+                    for (tool, grant) in tools.iter().zip(rows) {
+                        let scope = cli::output::grant_scope(grant);
+                        if scope.is_empty() {
+                            println!("    {tool}");
+                        } else {
+                            println!("    {tool:<width$}{scope}");
+                        }
                     }
                 }
                 if grants.is_empty() {
@@ -944,11 +956,11 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 }
                 for g in items {
                     println!(
-                        "{word} {} {}.{} {}",
+                        "{word} {} {}.{}{}",
                         s(d, "ritual"),
                         s(&g, "reagent"),
                         s(&g, "action"),
-                        paint(Ink::Dim, &format!("on {} into {}", g["on"], g["into"]))
+                        paint(Ink::Dim, &cli::output::grant_scope(&g))
                     );
                 }
             })
@@ -993,7 +1005,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                             bold(Ink::Bone, s(&r, "ritual")),
                             r["version"],
                             paint(ink, word),
-                            paint(Ink::Dim, &format!("{} requests · {} tokens", r["requests"], r["tokens"]))
+                            paint(Ink::Dim, &format!("{} · {}", count(r["requests"].as_u64().unwrap_or(0), "request", "requests"), count(r["tokens"].as_u64().unwrap_or(0), "token", "tokens")))
                         );
                     }
                 },
@@ -1115,6 +1127,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         }
         "elegy" => {
             let res = target(&op, "a summon ID").and_then(|id| {
+                let id = cli::invoke::resolve_run(&mut client, &id)?;
                 if op.brief {
                     return client.call("get", json!({"summon": id, "brief": true}));
                 }
@@ -1190,6 +1203,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         }
         "ledger" => {
             let res = target(&op, "a summon ID").and_then(|id| {
+                let id = cli::invoke::resolve_run(&mut client, &id)?;
                 let d = client.call("get", json!({"summon": id}))?;
                 let ev = client.call(
                     "events",
@@ -1250,7 +1264,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             });
             finish(res, json_out, |d| {
                 let cases = d["cases"].as_array().cloned().unwrap_or_default();
-                println!("# {} unlabeled case(s) gleaned from real runs of {} ({} eligible, {} skipped as duplicates).", cases.len(), s(d, "ritual"), d["eligible_runs"], d["skipped_duplicates"]);
+                println!("# {} gleaned from real runs of {} ({} eligible, {} skipped as duplicates).", count(cases.len() as u64, "unlabeled case", "unlabeled cases"), s(d, "ritual"), d["eligible_runs"], d["skipped_duplicates"]);
                 println!("# `observed` is what the ritual answered. Fill in `expect` with what is correct,");
                 println!("# then append these lines under `cases:` in your assay set. Unlabeled cases cannot be scored.");
                 for c in cases {
@@ -1296,8 +1310,8 @@ pub(crate) fn effects(list: &Value) {
             _ => Ink::Rubric,
         };
         println!(
-            "  {:<38} {} {}",
-            s(e, "step"),
+            "  {} {} {}",
+            cli::output::fit_column(s(e, "step"), 38),
             paint(ink, &format!("{:<17}", s(e, "effect"))),
             paint(
                 Ink::Dim,

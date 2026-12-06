@@ -80,12 +80,25 @@ pub(crate) fn warning(op: &Op) -> Option<String> {
         return None;
     }
     let agent = ancestor(std::process::id(), process)?;
-    Some(format!("this owner command is running inside an agent ({agent}). An agent with a shell as your user can do anything you can; see 'Isolating your agent'."))
+    Some(warning_line(&agent))
+}
+
+fn warning_line(agent: &str) -> String {
+    format!("{agent} is you: https://cold-iced-tea.github.io/summonr/start/agent-isolation.html")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warning_fits_one_terminal_line() {
+        for agent in AGENTS {
+            let line = format!("warning: {}", warning_line(agent));
+            assert!(line.chars().count() <= 100, "{line}");
+            assert!(line.ends_with("start/agent-isolation.html"));
+        }
+    }
 
     #[test]
     fn ancestry_matches_nearest_known_executable_and_tolerates_gaps() {

@@ -32,7 +32,7 @@ $ summonr run koan-02 --model ollama/qwen3:4b --arg note="Production database di
   "priority": "urgent",
   "reason": "A production database nearing full disk capacity poses an immediate risk of system failure and data corruption."
 }
-* ELEGY AT REST (returned) · 00:00 · 1 requests · 91 tokens
+* ELEGY AT REST (returned) · 00:00 · 1 request · 91 tokens
 ```
 
 **Concept:** [Schemas](../language/schemas.md) and [Outcomes and exit codes](../language/outcomes.md).

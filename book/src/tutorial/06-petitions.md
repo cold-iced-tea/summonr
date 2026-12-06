@@ -69,7 +69,7 @@ $ summonr run morning-brief --arg note="Production database root partition is at
   "petition": "p-91a1c279891ee9881eca07be2aa51c11",
   "priority": "urgent"
 }
-* ELEGY AT REST (returned) · 00:00 · 1 requests · 114 tokens
+* ELEGY AT REST (returned) · 00:00 · 1 request · 114 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
 ```
 

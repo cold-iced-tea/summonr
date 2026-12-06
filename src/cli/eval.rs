@@ -1,7 +1,7 @@
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{paint, Ink};
-use crate::util::thousands;
+use super::output::count;
 use crate::{cwd, finish, row, rubric, s, target};
 use serde_json::{json, Value};
 
@@ -19,7 +19,7 @@ pub(crate) fn attune(op: &Op, client: &mut Client) -> i32 {
         let dollars = cost["cost_microusd"].as_u64()
             .map(crate::util::fmt_cost_microusd)
             .unwrap_or_else(|| "unknown cost".into());
-        row("usage", &format!("{} requests · {} tokens · {dollars}", cost["requests"], cost["tokens"]));
+        row("usage", &format!("{} · {} · {dollars}", count(cost["requests"].as_u64().unwrap_or(0), "request", "requests"), count(cost["tokens"].as_u64().unwrap_or(0), "token", "tokens")));
         for cap in report["capabilities"].as_array().into_iter().flatten() {
             println!(
                 "  {}: {} → {} ({})",
@@ -171,8 +171,8 @@ pub(crate) fn drill(op: &Op, client: &mut Client) -> i32 {
         }
         match d["touchstone_errors"].as_u64() {
             Some(n) if n > 0 => println!(
-                "{} passed, {} failed, {n} touchstone error(s)",
-                d["passed"], d["failed"]
+                "{} passed, {} failed, {}",
+                d["passed"], d["failed"], count(n, "touchstone error", "touchstone errors")
             ),
             _ => println!("{} passed, {} failed", d["passed"], d["failed"]),
         }
@@ -274,9 +274,9 @@ pub(crate) fn assay(op: &Op, client: &mut Client) -> i32 {
         row(
             "cost",
             &format!(
-                "{} ms mean per case · {} tokens",
+                "{} ms mean per case · {}",
                 a["mean_ms"],
-                thousands(a["tokens"].as_u64().unwrap_or(0))
+                count(a["tokens"].as_u64().unwrap_or(0), "token", "tokens")
             ),
         );
         for t in d["trials"].as_array().into_iter().flatten() {

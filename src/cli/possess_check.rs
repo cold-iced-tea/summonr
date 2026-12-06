@@ -264,7 +264,7 @@ pub(crate) fn run_checks(
     let sock_dir = paths.agent_socket_dir(agents);
     let config_detail = match filter_familiar {
         Some(name) => format!("agents: configured (group `{group_name}`, `{}` -> `{name}`)", targets[0].0),
-        None => format!("agents: configured (group `{group_name}`, {} user(s))", targets.len()),
+        None => format!("agents: configured (group `{group_name}`, {})", super::output::count(targets.len() as u64, "user", "users")),
     };
     results.push(CheckResult::ok("config", None, config_detail));
 

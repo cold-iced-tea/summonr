@@ -330,6 +330,8 @@ impl Validate for Weigh {}
 #[serde(deny_unknown_fields)]
 pub struct FenceList {
     pub summon: Option<String>,
+    #[serde(default)]
+    pub pending: bool,
 }
 impl Validate for FenceList {}
 #[derive(Deserialize)]

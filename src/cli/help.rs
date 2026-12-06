@@ -98,7 +98,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "rehearse",
-        usage: "run RITUAL --dry-run [--arg k=v ...] [--json]",
+        usage: "rehearse RITUAL [given k=v ...] [returning json] | run RITUAL --dry-run [--arg k=v ...] [--json]",
         flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--json"],
         examples: &["summonr run inbox-triage --dry-run --arg count=10 --json"],
         data: &[
@@ -120,7 +120,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "elegy",
-        usage: "record SUMMON [--brief] [--json]",
+        usage: "record SUMMON|last [--brief] [--json]",
         flags: &["--brief", "--json"],
         examples: &["summonr record s-1234 --brief --json"],
         data: &[
@@ -134,7 +134,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "ledger",
-        usage: "logs SUMMON [--json]",
+        usage: "logs SUMMON|last [--json]",
         flags: &["--json"],
         examples: &["summonr logs s-1234 --json"],
         data: &[("[]", "events: {seq, ts, kind, text, data}")],
@@ -337,10 +337,42 @@ const SPECS: &[Spec] = &[
         exits: &[(3, "no such proposal"), (5, "the opposite decision was already recorded, or the reviewed ritual cannot be saved")],
     },
     Spec {
-        verb: "fence",
-        usage: "reconcile [list | apply ID | clear ID] [--json]",
+        verb: "job",
+        usage: "queue create FILE | work NAME | status NAME | item NAME ITEM | retry NAME ITEM [--json]",
         flags: &["--json"],
-        examples: &["summonr reconcile list --json"],
+        examples: &["summonr queue status inbox-audit"],
+        data: &[],
+        exits: &[],
+    },
+    Spec {
+        verb: "rite",
+        usage: "workflow rehearse FILE | start FILE | advance ID | list | show ID | events ID\n       summonr workflow falsify ID ASSUMPTION | assert ID ASSUMPTION [--json]",
+        flags: &["--json"],
+        examples: &["summonr workflow rehearse phases.yaml"],
+        data: &[],
+        exits: &[],
+    },
+    Spec {
+        verb: "reliquary",
+        usage: "registry publish FILE | retract PACK | add PEER | remove PEER | list [PEER]\n       summonr registry show [PEER] PACK | inscribe [PEER] PACK | export PACK FILE | import FILE [--json]",
+        flags: &["--json"],
+        examples: &["summonr registry list --json"],
+        data: &[],
+        exits: &[],
+    },
+    Spec {
+        verb: "pact",
+        usage: "pact offer PEER FILE | fetch PEER | list | show PACT | agree PACT | decline PACT\n       summonr pact call PACT [given k=v] | accept PACT CALL | reject PACT CALL | status PACT CALL\n       summonr pact history PACT | export PACT FILE | admit NAME key K | unadmit NAME\n       summonr pact limit PACT k=v | end PACT | poll [--json]",
+        flags: &["--arg", "--key", "--reason", "--json"],
+        examples: &["summonr pact list --json"],
+        data: &[],
+        exits: &[],
+    },
+    Spec {
+        verb: "fence",
+        usage: "reconcile [list [SUMMON] [--all | --pending] | apply KEY | clear KEY] [--json]",
+        flags: &["--all", "--pending", "--json"],
+        examples: &["summonr fence list", "summonr reconcile list --pending --json"],
         data: &[("[]", "fences: {summon, step, operation, state}")],
         exits: &[],
     },
@@ -430,7 +462,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "help",
-        usage: "help [COMMAND] [--json]",
+        usage: "help [COMMAND | all | --all] [--json]",
         flags: &["--json"],
         examples: &["summonr help run --json", "summonr run --help"],
         data: &[("command", "with COMMAND: this descriptor"), ("commands", "without: every command")],

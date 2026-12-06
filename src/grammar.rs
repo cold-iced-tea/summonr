@@ -81,8 +81,9 @@ pub struct Op {
     /// Cancel the summon if this waiting client goes away
     /// (`tethered` / `--cancel-on-drop`).
     pub cancel_on_drop: bool,
-    /// `all` outside a reagent scope: every pending petition.
+    /// `all` outside a reagent scope selects the command’s complete list.
     pub all: bool,
+    pub pending_fences: bool,
     pub scopes: Vec<ReagentScope>,
     pub on: BTreeMap<String, String>,
     pub into: BTreeMap<String, String>,
@@ -215,7 +216,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "fence",
         "reconcile",
         true,
-        "List or reconcile fenced external effects: list [SUMMON], apply KEY, clear KEY",
+        "Review and resolve interrupted external writes",
     ),
     (
         "grimoire",
@@ -241,19 +242,19 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "job",
         "queue",
         false,
-        "Shared result work: create FILE, work NAME, status NAME, item NAME ITEM, retry NAME ITEM",
+        "Coordinate shared work and its results",
     ),
     (
         "reliquary",
         "registry",
         false,
-        "Signed ritual packs: publish, retract, add/remove PEER, list, show, inscribe, export, import",
+        "Publish and install signed ritual packs",
     ),
     (
         "rite",
         "workflow",
         false,
-        "Multi-stage rites with gates and assumptions: rehearse, start, advance, list, show, events, falsify, assert",
+        "Run multi-stage rites with gates and assumptions",
     ),
     (
         "audit",
@@ -326,7 +327,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "demo",
         "",
         false,
-        "Draft release notes from Git history and review the held write",
+        "Draft release notes with a model or replay a recorded run offline",
     ),
     ("exhume", "dataset", false, "Export ended runs' model steps to a local JSONL dataset"),
     ("possess", "launch", true, "Run an agent CLI as a familiar's mapped OS user, or list / end / check possessions"),
@@ -409,7 +410,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "pact",
         "contract",
         false,
-        "Agent-to-agent contracts: offer PEER FILE, fetch PEER, list, show P, agree/decline P, call P given k=v, accept/reject P CALL, status P CALL, history P, export P FILE, admit NAME key K, limit P k=v, end P",
+        "Manage and call agent-to-agent contracts",
     ),
     (
         "petition",
@@ -680,7 +681,8 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
         "--select a,b",
         "Select tools in the open scope",
     ),
-    ("all", "--all", "Select every tool in the open scope"),
+    ("all", "--all", "Select every tool in scope or show full fence history"),
+    ("pending", "--pending", "With fence list: show only fences that need attention"),
     ("on k=v", "--on k=v", "Resource scope of a permission"),
     ("on under=DIR", "--under DIR", "File or sight roots anywhere beneath DIR"),
     (
@@ -884,6 +886,7 @@ impl<'a> Cur<'a> {
     fn allows_scoped_clause(&self, tok: &str) -> bool {
         match self.verb {
             "grant" => matches!(tok, "confirm" | "hash"),
+            "fence" => tok == "pending",
             "invoke" | "rehearse" => tok == "strict",
             "petition" => self.subcommand() == Some("permit") && tok == "unbound",
             "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries" | "benchmark"),
@@ -1048,8 +1051,10 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     let verb = match first {
         "--help" | "-h" => "help",
         "--version" | "-V" => "version",
-        other => canonical_verb(other)
-            .ok_or_else(|| cur.err(0, "unknown command", "summonr help"))?,
+        other => canonical_verb(other).ok_or_else(|| {
+            let hint = if other == "describe" { "summonr grimoire read NAME" } else { "summonr help" };
+            cur.err(0, "unknown command", hint)
+        })?,
     };
     cur.verb = verb;
     op.verb = verb.to_string();
@@ -1409,6 +1414,16 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
             return Err(cur.err(index, message, ""));
         }
     }
+    if verb == "fence" && (op.all || op.pending_fences)
+        && (!matches!(op.positionals.first().map(String::as_str), None | Some("list"))
+            || (op.all && op.pending_fences))
+    {
+        return Err(cur.err(
+            cur.a.len().saturating_sub(1),
+            "choose at most one filter, and only with fence list",
+            "fence list [SUMMON] [--all | --pending]",
+        ));
+    }
     if op.record.is_some() && op.replay.is_some() {
         let index = cur.clause_index("recording").max(cur.clause_index("replaying"));
         return Err(cur.err(index, "replaying cannot be combined with recording", ""));
@@ -1472,7 +1487,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only" | "check-all"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only" | "check-all" | "pending"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1925,11 +1940,17 @@ fn parse_clauses(
                     scope.select.push(n);
                 }
             }
+            "pending" => {
+                if op.pending_fences {
+                    return Err(cur.err(pos, "pending is given more than once", ""));
+                }
+                op.pending_fences = true;
+            }
             "all" => {
                 if scope_open {
                     op.scopes.last_mut().unwrap().all = true;
-                } else if matches!(op.verb.as_str(), "petition" | "banish") {
-                    // Every pending petition; every running summon.
+                } else if matches!(op.verb.as_str(), "petition" | "banish" | "help" | "fence") {
+                    // Include every target for these commands.
                     op.all = true;
                 } else {
                     return Err(cur.err(pos, "no reagent scope is open", "from mail all"));
@@ -1994,6 +2015,9 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     }
     if op.all {
         out.push(if kw { "all".into() } else { "--all".into() });
+    }
+    if op.pending_fences {
+        out.push(if kw { "pending".into() } else { "--pending".into() });
     }
     pair(&mut out, "through", "model", &op.model);
     push_assignments(&mut out, if kw { "at" } else { "--set" }, &op.settings);
@@ -2274,6 +2298,9 @@ mod tests {
         ("rite start ./r.yaml reading hunts=./h.json given n=2", "workflow start ./r.yaml --arg-file hunts=./h.json --arg n=2"),
         ("graveyard children s-1 returning json", "history --children s-1 --json"),
         ("grant check bughunt-bench", "allow check bughunt-bench"),
+        ("help all", "help --all"),
+        ("fence list all returning json", "reconcile list --all --json"),
+        ("fence list pending returning json", "reconcile list --pending --json"),
         ("grant list returning json", "allow list --json"),
         ("grant list inbox-rite returning json", "allow list inbox-rite --json"),
         ("grant list from mail selecting read", "allow list --from mail --select read"),

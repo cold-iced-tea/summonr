@@ -118,7 +118,7 @@ $ summonr run morning-brief --arg note="Production DB disk at 96%" --arg extra=f
 {
   "priority": "urgent"
 }
-* ELEGY DRIFTED (drifted) · 00:00 · 1 requests · 108 tokens
+* ELEGY DRIFTED (drifted) · 00:00 · 1 request · 108 tokens
   replay did not use 1 recorded entry: follow_up (1)
   release    gemma/local-worker: not applicable (replay)
 ```

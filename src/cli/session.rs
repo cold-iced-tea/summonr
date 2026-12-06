@@ -58,7 +58,7 @@ pub(crate) fn session_summon(op: &Op, client: &mut Client) -> i32 {
     finish(res, op.json, |d| {
         if let Some(arr) = d.as_array() {
             if arr.is_empty() {
-                println!("no summon sessions.");
+                println!("No summon sessions.");
             } else {
                 for row in arr {
                     println!(
@@ -222,8 +222,8 @@ pub(crate) fn session_lethe(op: &Op, client: &mut Client) -> i32 {
     });
     finish(res, op.json, |d| {
         println!(
-            "forgot {} turn(s) from {} ({} remaining)",
-            d["forgotten"],
+            "forgot {} from {} ({} remaining)",
+            super::output::count(d["forgotten"].as_u64().unwrap_or(0), "turn", "turns"),
             s(d, "session"),
             d["remaining_turns"]
         );
