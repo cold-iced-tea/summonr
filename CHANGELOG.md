@@ -2,7 +2,7 @@
 
 All notable changes to Summonr are documented in this file.
 
-## [0.3.2] — Unreleased
+## [0.3.2] — 2026-12-06
 
 ### Security
 
@@ -27,6 +27,10 @@ All notable changes to Summonr are documented in this file.
 
 - **Mana meter (Freehand, arXiv:2612.02442):** live sessions (`session` / `summon`) append a pure one-line usage/ceiling meter (`[summonr] turn N | requests ... | tokens ... | cost ... | ...`) after every turn and record it in session evidence; MCP run results (`run_ritual`, `check_run`, and projected `ritual_*` tools) include `mana: {requests: {used, limit}, tokens: {used, limit}, cost: {used, limit}, time: {used_ms, limit}}`.
 - `summonr inscribe --check-all` checks saved ritual versions read-only. Core startup logs the failure count and shows it in core status.
+
+### Docs
+
+- **Book and README:** a note from the creator at the top of the README, and an epigraph opening every chapter, school, Asylum trial and tutorial step (Wolfe, Bakker, Le Guin, Tolkien, Cervantes, Rilke, Moorcock and others). The Panel of judges page reports the live measurements honestly, including where a single judge beat the panel.
 
 ### Fixed
 
