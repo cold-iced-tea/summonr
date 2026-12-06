@@ -43,6 +43,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `tail` | `follow` | Follow a summon's live events until it ends |
 | — | `key` | Manage keys: new FILE, init-root FILE, sign-grant ... |
 | — | `demo` | Draft release notes from Git history and review the held write (`--boundaries` runs the prompt injection and budget demo) |
+| `launch` | `possess` | Run an agent CLI as a familiar's mapped OS user (`NAME -- CMD`), or `list` / `end ID` possessions |
 | `history` | `graveyard` | List ended summons |
 | `receipt` | `epitaph` | A run's signed epitaph: RUN, RUN reveal PART, or export FROM TO FILE |
 | — | `chain` | This core's epitaph chain: show the head, or `chain mark` to print a shareable mark |

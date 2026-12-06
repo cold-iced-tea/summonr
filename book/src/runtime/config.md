@@ -31,7 +31,7 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `mcp_auth` | none | Optional OAuth 2.1 Bearer JWT verification for `summonr mcp http` |
 | `mcp_allowed_hosts` | `[]` | Additional allowed `Host` headers for `summonr mcp http` |
 | `rbac` | `{enforce: false, require_independent_reviewer: false}` | Require Ed25519-signed operator requests and block self-approval of petitions |
-| `agents` | none | Linux-only `SO_PEERCRED` agent socket (`agent.sock`, mode `0660`, group-owned): `{group, dir?, users: {OS_USER: {familiar: NAME}}}`. Unknown OS users, missing familiars, or the owner's own UID are startup errors. |
+| `agents` | none | Linux-only `SO_PEERCRED` agent socket (`agent.sock`, mode `0660`, group-owned): `{group, dir?, users: {OS_USER: {familiar: NAME}}, possession_env?: [VAR...]}`. `possession_env` allowlists extra non-sensitive env vars for `summonr launch`/`possess` (Summonr's own sensitive variables are always refused). Unknown OS users, missing familiars, or the owner's own UID are startup errors. |
 
 The Ollama URL resolves in order: `ollama_url`, `SUMMONR_OLLAMA_URL`, `OLLAMA_HOST`, `http://127.0.0.1:11434`.
 
