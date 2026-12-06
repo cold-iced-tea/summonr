@@ -14,8 +14,7 @@ mcp_reagents:
     token_ttl_secs: 300
     tools:
       list_runtime_specs: {effect: read}
-      list_runtimes: {effect: read}
-      create_runtime: {effect: write}
+      create_session: {effect: write}
       delete_runtime: {effect: write}
 ```
 

@@ -772,6 +772,14 @@ pub(super) fn operation_output_type(
         ]),
         "gh.pr_open" => closed_obj([("url", Ty::Str), ("existing", Ty::Bool)]),
         "gh.pr_merge" => closed_obj([("url", Ty::Str), ("number", Ty::Int), ("head", Ty::Str)]),
+        "colab.list_runtimes" => closed_obj([(
+            "runtimes",
+            Ty::List(Box::new(closed_obj([
+                ("name", Ty::Str),
+                ("accelerator", Ty::Str),
+                ("state", Ty::Str),
+            ]))),
+        )]),
         "colab.acquire_runtime" => closed_obj([
             ("state", Ty::Str),
             ("runtime", nullable(Ty::Str)),

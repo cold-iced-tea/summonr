@@ -27,6 +27,13 @@ const MAX_OUTPUT_CHARS: usize = 256 * 1024;
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         reagent: "colab",
+        name: "list_runtimes",
+        effect: "read",
+        determinism: "deterministic over live state",
+        description: "List active Colab runtimes with only name, accelerator, and state (never connectionInfo or proxy tokens)",
+    },
+    ToolSpec {
+        reagent: "colab",
         name: "acquire_runtime",
         effect: "write",
         determinism: "external",
@@ -251,6 +258,66 @@ fn is_retryable_capacity(msg: &str) -> bool {
 
 fn is_deadline_exceeded(msg: &str) -> bool {
     msg.to_ascii_uppercase().contains("DEADLINE_EXCEEDED")
+}
+
+/// Recursively remove `connectionInfo` / `connection_info` from any JSON value
+/// returned by the Colab MCP server so runtime proxy tokens can never reach
+/// step outputs, records, epitaphs, or cassettes.
+pub(crate) fn scrub_connection_info(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.remove("connectionInfo");
+            map.remove("connection_info");
+            for v in map.values_mut() {
+                scrub_connection_info(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                scrub_connection_info(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn list_runtimes(mcp: &McpReagentConfig, auth: &Authority) -> Result<Value, Fail> {
+    let timeout = remaining_timeout(auth)?;
+    let resp = mcp_reagent::call_tool(mcp, "list_runtimes", &json!({}), timeout, auth.config)
+        .map_err(|e| Fail::Failed(format!("colab.list_runtimes failed: {e}")))?;
+    let items = resp
+        .get("runtimes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let runtimes: Vec<Value> = items
+        .into_iter()
+        .map(|rt| {
+            let name = rt
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let accelerator = rt
+                .get("acceleratorType")
+                .or_else(|| rt.get("accelerator_type"))
+                .or_else(|| rt.get("accelerator"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let state = rt
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            json!({
+                "name": name,
+                "accelerator": accelerator,
+                "state": state,
+            })
+        })
+        .collect();
+    Ok(json!({"runtimes": runtimes}))
 }
 
 fn acquire_runtime(mcp: &McpReagentConfig, args: &Value, auth: &Authority) -> Result<Value, Fail> {
@@ -554,6 +621,12 @@ impl Reagent for Colab {
     fn schema(&self, name: &str) -> Option<Value> {
         let non_empty = json!({"type": "string", "minLength": 1, "maxLength": 512});
         Some(match name {
+            "list_runtimes" => json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
             "acquire_runtime" => json!({
                 "type": "object",
                 "properties": {
@@ -613,6 +686,7 @@ impl Reagent for Colab {
         self.authorize(root, name, args, auth)?;
         let (colab, mcp) = colab_cfg(auth)?;
         match name {
+            "list_runtimes" => list_runtimes(mcp, auth),
             "acquire_runtime" => acquire_runtime(mcp, args, auth),
             "upload" => upload(colab, mcp, args, auth),
             "download" => download(colab, mcp, args, auth),

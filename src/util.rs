@@ -1039,7 +1039,15 @@ impl Config {
         }
         if let Some(colab) = &cfg.colab {
             match cfg.mcp_reagents.get(&colab.mcp) {
-                Some(m) if m.url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {}
+                Some(m) if m.url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {
+                    if m.tools.contains_key("get_runtime") {
+                        return Err(format!(
+                            "{}: mcp_reagents.{}.tools must not expose `get_runtime` (colab keeps connectionInfo.token internal)",
+                            p.display(),
+                            colab.mcp
+                        ));
+                    }
+                }
                 Some(_) => {
                     return Err(format!(
                         "{}: colab.mcp `{}` must be a remote HTTP MCP reagent (`url:`)",

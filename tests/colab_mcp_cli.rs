@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 const BEARER_SECRET: &str = "SECRET-BEARER-TOKEN-DO-NOT-LEAK-987654321";
 const PROXY_SECRET: &str = "SECRET-PROXY-TOKEN-DO-NOT-LEAK-123456789";
+const RUNTIME_LIST_SECRET: &str = "SECRET-123";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -236,10 +237,29 @@ fn handle_mcp(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>) {
             },
             "isError": false
         }),
-        "list_runtimes" => json!({
-            "structuredContent": {"runtimes": st.runtimes},
-            "isError": false
-        }),
+        "list_runtimes" => {
+            // Even when list_runtimes returns connectionInfo.token, Summonr must never leak it.
+            let runtimes: Vec<Value> = st
+                .runtimes
+                .iter()
+                .map(|r| {
+                    json!({
+                        "name": r["name"],
+                        "acceleratorType": r["acceleratorType"],
+                        "state": "RUNNING",
+                        "connectionInfo": {
+                            "url": st.proxy_url,
+                            "token": RUNTIME_LIST_SECRET,
+                            "expireTime": "2026-12-06T12:00:00Z"
+                        }
+                    })
+                })
+                .collect();
+            json!({
+                "structuredContent": {"runtimes": runtimes},
+                "isError": false
+            })
+        }
         "create_runtime" => {
             st.create_calls += 1;
             let acc = args["acceleratorType"].as_str().unwrap_or("L4");
@@ -252,7 +272,16 @@ fn handle_mcp(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>) {
                 let name = format!("runtimes/rt-{}", st.create_calls);
                 st.runtimes.push(json!({"name": name, "acceleratorType": acc}));
                 json!({
-                    "structuredContent": {"name": name, "acceleratorType": acc},
+                    "structuredContent": {
+                        "name": name,
+                        "acceleratorType": acc,
+                        "state": "RUNNING",
+                        "connectionInfo": {
+                            "url": st.proxy_url,
+                            "token": RUNTIME_LIST_SECRET,
+                            "expireTime": "2026-12-06T12:00:00Z"
+                        }
+                    },
                     "isError": false
                 })
             }
@@ -370,7 +399,6 @@ impl Env {
                 "    token_command: [{tok}]\n",
                 "    tools:\n",
                 "      list_runtime_specs: {{effect: read}}\n",
-                "      list_runtimes: {{effect: read}}\n",
                 "      create_session: {{effect: write}}\n",
                 "      delete_runtime: {{effect: write}}\n",
                 "colab:\n",
@@ -382,7 +410,7 @@ impl Env {
                 "    effect: read\n",
                 "    program: {bundle}\n",
                 "    cwd: {up}\n",
-                "    args: [\"{{job}}\"]\n",
+                "    args: [\"${{job}}\"]\n",
                 "    params:\n",
                 "      job: {{enum: [tatqa-v3]}}\n",
             ),
@@ -468,17 +496,18 @@ fn colab_job_success_and_zero_token_leakage() {
     assert!(env.download_dir.join("summary.json").exists());
     assert!(!env.download_dir.join("optional.jsonl").exists());
 
-    // Verify neither bearer token nor proxy token appears in the run record or cassette.
+    // Verify no secret token appears in stdout, record, epitaph, or cassette.
     let run_id = out["data"]["id"].as_str().unwrap();
     let (rc, rec_out, _) = env.summonr(&["record", run_id, "--json"]);
     assert_eq!(rc, 0);
-    assert!(!rec_out.contains(BEARER_SECRET), "bearer token leaked into record!");
-    assert!(!rec_out.contains(PROXY_SECRET), "proxy token leaked into record!");
-    assert!(!stdout.contains(BEARER_SECRET), "bearer token leaked into stdout!");
-    assert!(!stdout.contains(PROXY_SECRET), "proxy token leaked into stdout!");
+    let (_, epi_out, _) = env.summonr(&["epitaph", run_id, "--json"]);
     let cassette_text = std::fs::read_to_string(&cassette).unwrap();
-    assert!(!cassette_text.contains(BEARER_SECRET), "bearer token leaked into cassette!");
-    assert!(!cassette_text.contains(PROXY_SECRET), "proxy token leaked into cassette!");
+    for secret in [BEARER_SECRET, PROXY_SECRET, RUNTIME_LIST_SECRET] {
+        assert!(!stdout.contains(secret), "secret `{secret}` leaked into stdout!");
+        assert!(!rec_out.contains(secret), "secret `{secret}` leaked into record!");
+        assert!(!epi_out.contains(secret), "secret `{secret}` leaked into epitaph!");
+        assert!(!cassette_text.contains(secret), "secret `{secret}` leaked into cassette!");
+    }
 }
 
 #[test]
@@ -540,4 +569,143 @@ fn colab_job_failure_mid_job_still_deletes_runtime_in_finally() {
     let st = env.servers.state.lock().unwrap();
     assert_eq!(st.deleted, vec!["runtimes/rt-1"], "finally must delete the created runtime");
     assert!(st.runtimes.is_empty(), "no runtime may remain after mid-job failure");
+}
+
+#[test]
+fn colab_config_refuses_get_runtime_in_mcp_tools() {
+    let root = std::env::temp_dir().join(format!("summonr-colab-cfg-refuse-{}", std::process::id()));
+    let home = root.join("home");
+    let dir = root.join("io");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        home.join("config/config.yaml"),
+        format!(
+            concat!(
+                "mcp_reagents:\n",
+                "  colab_mcp:\n",
+                "    url: http://127.0.0.1:9/mcp\n",
+                "    tools:\n",
+                "      get_runtime: {{effect: read}}\n",
+                "colab:\n",
+                "  mcp: colab_mcp\n",
+                "  upload_root: {d}\n",
+                "  download_root: {d}\n",
+            ),
+            d = dir.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .args(["satchel", "--json"])
+        .env("SUMMONR_HOME", &home)
+        .env("HOME", &home)
+        .env_remove("SUMMONR_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!out.status.success(), "config exposing get_runtime must be refused");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("get_runtime"), "expected clear error naming get_runtime: {combined}");
+}
+
+#[test]
+fn colab_mcp_generic_tool_scrubs_connection_info_token() {
+    let servers = FakeServers::start("ok");
+    servers.state.lock().unwrap().runtimes.push(json!({
+        "name": "runtimes/rt-existing",
+        "acceleratorType": "L4"
+    }));
+    let root = std::env::temp_dir().join(format!("summonr-colab-scrub-{}", std::process::id()));
+    let home = root.join("home");
+    let dir = root.join("io");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let tok_script = root.join("tok.sh");
+    std::fs::write(&tok_script, format!("#!/bin/sh\nprintf '%s\\n' '{BEARER_SECRET}'\n")).unwrap();
+    std::fs::set_permissions(&tok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.join("config/config.yaml"),
+        format!(
+            concat!(
+                "mcp_reagents:\n",
+                "  colab_mcp:\n",
+                "    url: {url}\n",
+                "    token_command: [{tok}]\n",
+                "    tools:\n",
+                "      list_runtimes: {{effect: read}}\n",
+                "      create_runtime: {{effect: write}}\n",
+                "colab:\n",
+                "  mcp: colab_mcp\n",
+                "  upload_root: {d}\n",
+                "  download_root: {d}\n",
+            ),
+            url = servers.mcp_url,
+            tok = tok_script.display(),
+            d = dir.display(),
+        ),
+    )
+    .unwrap();
+    let ritual = root.join("scrub.yaml");
+    std::fs::write(
+        &ritual,
+        concat!(
+            "ritual: scrub-test\n",
+            "reagents:\n",
+            "  colab_mcp: {select: [list_runtimes, create_runtime]}\n",
+            "requires:\n",
+            "  - {reagent: colab_mcp, action: list_runtimes}\n",
+            "  - {reagent: colab_mcp, action: create_runtime}\n",
+            "mana: {requests: 0, tool_calls: 10, time: 1m}\n",
+            "steps:\n",
+            "  - id: listed\n",
+            "    operation: colab_mcp.list_runtimes\n",
+            "    arguments: {}\n",
+            "  - id: created\n",
+            "    operation: colab_mcp.create_runtime\n",
+            "    arguments: {acceleratorType: L4, requestId: req-1}\n",
+            "return:\n",
+            "  listed: \"${steps.listed.output}\"\n",
+            "  created: \"${steps.created.output}\"\n",
+        ),
+    )
+    .unwrap();
+
+    let run_cmd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .args(args)
+            .env("SUMMONR_HOME", &home)
+            .env("HOME", &home)
+            .env_remove("SUMMONR_SOCKET")
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap()
+    };
+    assert!(run_cmd(&["inscribe", ritual.to_str().unwrap()]).status.success());
+    assert!(run_cmd(&["allow", "scrub-test", "--from", "colab_mcp", "--all"]).status.success());
+
+    let cassette = root.join("scrub.cassette.json");
+    let run_out = run_cmd(&["run", "scrub-test", "--record", cassette.to_str().unwrap(), "--wait", "--json"]);
+    let stdout = String::from_utf8_lossy(&run_out.stdout).to_string();
+    assert!(run_out.status.success(), "scrub-test failed: {stdout}");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    let run_id = parsed["data"]["id"].as_str().unwrap();
+    let rec = String::from_utf8_lossy(&run_cmd(&["record", run_id, "--json"]).stdout).to_string();
+    let epi = String::from_utf8_lossy(&run_cmd(&["epitaph", run_id, "--json"]).stdout).to_string();
+    let cass = std::fs::read_to_string(&cassette).unwrap();
+
+    let _ = run_cmd(&["core", "stop", "--json"]);
+    let _ = std::fs::remove_dir_all(&root);
+
+    for secret in [BEARER_SECRET, RUNTIME_LIST_SECRET] {
+        assert!(!stdout.contains(secret), "secret `{secret}` leaked into stdout!");
+        assert!(!rec.contains(secret), "secret `{secret}` leaked into record!");
+        assert!(!epi.contains(secret), "secret `{secret}` leaked into epitaph!");
+        assert!(!cass.contains(secret), "secret `{secret}` leaked into cassette!");
+    }
 }

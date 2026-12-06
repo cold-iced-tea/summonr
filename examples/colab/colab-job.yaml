@@ -12,11 +12,11 @@ reagents:
   colab_mcp:
     select:
       - list_runtime_specs
-      - list_runtimes
       - create_session
       - delete_runtime
   colab:
     select:
+      - list_runtimes
       - acquire_runtime
       - upload
       - download
@@ -25,9 +25,9 @@ reagents:
   data: {select: [assert, select, coalesce, count, map, get, parse_json, contains, compare]}
 requires:
   - {reagent: colab_mcp, action: list_runtime_specs}
-  - {reagent: colab_mcp, action: list_runtimes}
   - {reagent: colab_mcp, action: create_session}
   - {reagent: colab_mcp, action: delete_runtime}
+  - {reagent: colab, action: list_runtimes}
   - {reagent: colab, action: acquire_runtime}
   - {reagent: colab, action: upload}
   - {reagent: colab, action: download}
@@ -56,7 +56,7 @@ steps:
       message: "requested accelerator ${inputs.accelerator} is not eligible"
 
   - id: existing
-    operation: colab_mcp.list_runtimes
+    operation: colab.list_runtimes
     arguments: {}
   - id: existing_count
     operation: data.count
@@ -82,7 +82,7 @@ steps:
         operation: data.get
         arguments:
           value: "${steps.existing.output.runtimes}"
-          path: "/0/acceleratorType"
+          path: "/0/accelerator"
 
   - id: runtime_name
     operation: data.coalesce
@@ -161,7 +161,7 @@ steps:
               name: "${steps.acq.output.runtime}"
 
   - id: after_runtimes
-    operation: colab_mcp.list_runtimes
+    operation: colab.list_runtimes
     arguments: {}
   - id: runtimes_left
     operation: data.count
@@ -212,7 +212,7 @@ finally:
         arguments:
           name: "${steps.acq.output.runtime}"
       - id: cleanup_verify
-        operation: colab_mcp.list_runtimes
+        operation: colab.list_runtimes
         arguments: {}
 
 output_schema:
