@@ -12,6 +12,7 @@ pub struct Gh;
 
 const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "gh", name: "pr_for", effect: "read", determinism: "deterministic over live state", description: "The open pull request for a branch, if any" },
+    ToolSpec { reagent: "gh", name: "pr_checks", effect: "read", determinism: "deterministic over live state", description: "CI checks for a pull request's head commit" },
     ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "The open pull request for a branch, opening one into the trunk if there is none" },
     ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk" },
     ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit" },
@@ -99,6 +100,110 @@ fn merge_target(cfg: &Config, main: &Path, args: &Value, deadline: Option<Instan
     Err(Fail::Failed("no open pull request with a known head and base in this repository".into()))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrWithChecks {
+    number: u64,
+    is_cross_repository: bool,
+    head_ref_oid: String,
+    state: String,
+    #[serde(default)]
+    status_check_rollup: Vec<Value>,
+}
+
+fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn pr_checks(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    const FIELDS: &str = "--json=number,url,state,isCrossRepository,headRefOid,statusCheckRollup";
+    let parse_error = |_| Fail::Failed("gh returned an invalid pull request checks description".into());
+    let pr = if let Some(number) = args["number"].as_u64() {
+        let raw = gh(auth, main, &["pr", "view", &number.to_string(), FIELDS])?;
+        let pr: PrWithChecks = serde_json::from_str(&raw).map_err(parse_error)?;
+        if pr.number != number || pr.is_cross_repository || !is_commit_sha(&pr.head_ref_oid) {
+            return Err(Fail::Failed("no pull request with a known head in this repository".into()));
+        }
+        pr
+    } else {
+        let head = format!("--head={}", args["branch"].as_str().unwrap_or(""));
+        let raw = gh(auth, main, &["pr", "list", &head, "--state=all", FIELDS, "--limit=20"])?;
+        let prs: Vec<PrWithChecks> = serde_json::from_str(&raw).map_err(parse_error)?;
+        let own: Vec<PrWithChecks> = prs
+            .into_iter()
+            .filter(|p| !p.is_cross_repository && is_commit_sha(&p.head_ref_oid))
+            .collect();
+        let open: Vec<&PrWithChecks> = own.iter().filter(|p| p.state == "OPEN").collect();
+        if open.len() > 1 {
+            return Err(Fail::Invalid("multiple open pull requests match the branch. Use its PR number.".into()));
+        }
+        if let Some(pos) = own.iter().position(|p| p.state == "OPEN") {
+            own.into_iter().nth(pos).unwrap()
+        } else if own.len() == 1 {
+            own.into_iter().next().unwrap()
+        } else if own.is_empty() {
+            return Err(Fail::Failed("no pull request with a known head in this repository".into()));
+        } else {
+            return Err(Fail::Invalid("multiple pull requests match the branch. Use its PR number.".into()));
+        }
+    };
+
+    let mut checks = Vec::with_capacity(pr.status_check_rollup.len());
+    let mut all_complete = !pr.status_check_rollup.is_empty();
+    let mut all_passed = !pr.status_check_rollup.is_empty();
+
+    for item in &pr.status_check_rollup {
+        let is_status_ctx = item["__typename"].as_str() == Some("StatusContext")
+            || (item.get("context").is_some() && item.get("name").is_none());
+        let (name, status, conclusion): (String, String, Option<String>) = if is_status_ctx {
+            let name = item["context"].as_str().unwrap_or("").to_string();
+            let state = item["state"].as_str().unwrap_or("");
+            if state.is_empty()
+                || state.eq_ignore_ascii_case("PENDING")
+                || state.eq_ignore_ascii_case("EXPECTED")
+            {
+                (name, "PENDING".to_string(), None)
+            } else {
+                (name, "COMPLETED".to_string(), Some(state.to_string()))
+            }
+        } else {
+            let name = item["name"].as_str().unwrap_or("").to_string();
+            let status = item["status"].as_str().unwrap_or("").to_string();
+            let conclusion = item["conclusion"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            (name, status, conclusion)
+        };
+
+        let is_done = status.eq_ignore_ascii_case("COMPLETED");
+        let is_ok = is_done
+            && conclusion.as_deref().is_some_and(|c| {
+                c.eq_ignore_ascii_case("SUCCESS")
+                    || c.eq_ignore_ascii_case("NEUTRAL")
+                    || c.eq_ignore_ascii_case("SKIPPED")
+            });
+        if !is_done {
+            all_complete = false;
+        }
+        if !is_ok {
+            all_passed = false;
+        }
+        checks.push(json!({
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+        }));
+    }
+
+    Ok(json!({
+        "head": pr.head_ref_oid,
+        "checks": checks,
+        "complete": all_complete,
+        "passed": all_complete && all_passed,
+    }))
+}
+
 pub(crate) fn target_digest(
     cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
 ) -> Result<String, Fail> {
@@ -150,6 +255,9 @@ impl Reagent for Gh {
                 "title": {"type": "string", "maxLength": 256}, "body": {"type": "string", "maxLength": 65536}},
                 "required": ["repo", "branch"], "additionalProperties": false}),
             "pr_for" => json!({"type": "object", "properties": {"repo": repo, "branch": branch}, "required": ["repo", "branch"], "additionalProperties": false}),
+            "pr_checks" => json!({"type": "object", "properties": {
+                "repo": repo, "branch": branch, "number": {"type": "integer", "minimum": 1}
+            }, "required": ["repo"], "additionalProperties": false}),
             "pr_create" => json!({"type": "object", "properties": {"repo": repo, "branch": branch,
                 "title": {"type": "string", "minLength": 1, "maxLength": 256}, "body": {"type": "string", "maxLength": 65536}},
                 "required": ["repo", "branch", "title", "body"], "additionalProperties": false}),
@@ -163,9 +271,11 @@ impl Reagent for Gh {
         let repo_name = args["repo"].as_str().ok_or_else(|| Fail::Invalid("`repo` is required".into()))?;
         repo(auth, repo_name)?;
         match (name, args["branch"].as_str(), args["number"].as_u64()) {
-            ("pr_merge", None, Some(n)) if n > 0 => (),
-            ("pr_merge", Some(branch), None) => valid_ref_name(branch)?,
-            ("pr_merge", _, _) => return Err(Fail::Invalid("gh.pr_merge requires either branch or number".into())),
+            ("pr_merge" | "pr_checks", None, Some(n)) if n > 0 => (),
+            ("pr_merge" | "pr_checks", Some(branch), None) => valid_ref_name(branch)?,
+            ("pr_merge" | "pr_checks", _, _) => {
+                return Err(Fail::Invalid(format!("gh.{name} requires either branch or number")));
+            }
             (_, branch, _) => valid_ref_name(branch.unwrap_or(""))?,
         }
         reagent::require(auth, reagent::need("gh", name, &[("repo", repo_name)], &[]))
@@ -177,6 +287,7 @@ impl Reagent for Gh {
         let branch = args["branch"].as_str().unwrap_or("");
         match name {
             "pr_for" => Ok(json!({"url": open_pr(auth, main, branch)?})),
+            "pr_checks" => pr_checks(auth, main, args),
             // One grant, one write: the open pull request, or a new one.
             "pr_open" => {
                 if let Some(url) = open_pr(auth, main, branch)? {
@@ -288,6 +399,94 @@ mod tests {
         let f = fixture();
         let (cfg, _) = stub(&f, r#"[{"url":"https://github.com/fork/r/pull/3","isCrossRepository":true}]"#, 0);
         assert_eq!(call(&cfg, "pr_for", json!({"repo": "demo", "branch": "feature"})).unwrap()["url"], Value::Null);
+    }
+
+    #[test]
+    fn pr_checks_zero_checks_is_incomplete_and_not_passed() {
+        let f = fixture();
+        let sha = "a".repeat(40);
+        let reply = json!({
+            "number": 21,
+            "url": "https://github.com/o/r/pull/21",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": []
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &reply, 0);
+        let out = call(&cfg, "pr_checks", json!({"repo": "demo", "number": 21})).unwrap();
+        assert_eq!(out["head"], sha);
+        assert_eq!(out["checks"], json!([]));
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["passed"], false);
+    }
+
+    #[test]
+    fn pr_checks_handles_passing_pending_and_failing_checks() {
+        let f = fixture();
+        let sha = "b".repeat(40);
+        let passing = json!({
+            "number": 21,
+            "url": "https://github.com/o/r/pull/21",
+            "state": "MERGED",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "lint", "state": "SUCCESS"}
+            ]
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &passing, 0);
+        let out = call(&cfg, "pr_checks", json!({"repo": "demo", "number": 21})).unwrap();
+        assert_eq!(out["head"], sha);
+        assert_eq!(out["complete"], true);
+        assert_eq!(out["passed"], true);
+        assert_eq!(out["checks"].as_array().unwrap().len(), 2);
+
+        // Pending check -> complete: false, passed: false.
+        let pending = json!([{
+            "number": 22,
+            "url": "https://github.com/o/r/pull/22",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "conclusion": ""}
+            ]
+        }])
+        .to_string();
+        let (cfg, _) = stub(&f, &pending, 0);
+        let out2 = call(&cfg, "pr_checks", json!({"repo": "demo", "branch": "feat/x"})).unwrap();
+        assert_eq!(out2["complete"], false);
+        assert_eq!(out2["passed"], false);
+
+        // Failed check -> complete: true, passed: false.
+        let failed = json!({
+            "number": 23,
+            "url": "https://github.com/o/r/pull/23",
+            "state": "OPEN",
+            "isCrossRepository": false,
+            "headRefOid": sha,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "FAILURE"}
+            ]
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &failed, 0);
+        let out3 = call(&cfg, "pr_checks", json!({"repo": "demo", "number": 23})).unwrap();
+        assert_eq!(out3["complete"], true);
+        assert_eq!(out3["passed"], false);
+    }
+
+    #[test]
+    fn pr_checks_requires_either_branch_or_number() {
+        let f = fixture();
+        let (cfg, _) = stub(&f, "{}", 0);
+        assert!(call(&cfg, "pr_checks", json!({"repo": "demo"})).is_err());
+        assert!(call(&cfg, "pr_checks", json!({"repo": "demo", "branch": "a", "number": 1})).is_err());
     }
 
 }
