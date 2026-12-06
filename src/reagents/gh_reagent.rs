@@ -16,7 +16,20 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "The open pull request for a branch, opening one into the trunk if there is none" },
     ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk" },
     ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit" },
+    ToolSpec { reagent: "gh", name: "issue_list", effect: "read", determinism: "deterministic over live state", description: "List issues in a configured repository" },
+    ToolSpec { reagent: "gh", name: "issue_read", effect: "read", determinism: "deterministic over live state", description: "Read one issue and its comments from a configured repository" },
 ];
+
+const MAX_ISSUE_BODY_CHARS: usize = 65_536;
+const MAX_ISSUE_LIST_LIMIT: u64 = 100;
+
+fn cap_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        s.chars().take(max_chars).collect()
+    } else {
+        s.to_string()
+    }
+}
 
 fn gh(auth: &Authority, cwd: &Path, args: &[&str]) -> Result<String, Fail> {
     gh_command(config(auth)?, cwd, args, auth.deadline)
@@ -204,6 +217,124 @@ fn pr_checks(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail>
     }))
 }
 
+fn label_names(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().or_else(|| l.as_str()).map(String::from))
+        .collect()
+}
+
+fn author_login(v: &Value) -> String {
+    v["login"]
+        .as_str()
+        .or_else(|| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn issue_list(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    let state = args["state"].as_str().unwrap_or("open");
+    if !matches!(state, "open" | "closed" | "all") {
+        return Err(Fail::Invalid(format!(
+            "gh.issue_list: invalid state `{state}`; use open, closed, or all"
+        )));
+    }
+    let limit = args["limit"].as_u64().unwrap_or(30);
+    if limit == 0 || limit > MAX_ISSUE_LIST_LIMIT {
+        return Err(Fail::Invalid(format!(
+            "gh.issue_list: limit must be between 1 and {MAX_ISSUE_LIST_LIMIT}"
+        )));
+    }
+    let state_arg = format!("--state={state}");
+    let limit_arg = format!("--limit={limit}");
+    let mut owned_args: Vec<String> = vec![
+        "issue".into(),
+        "list".into(),
+        state_arg,
+        limit_arg,
+        "--json=number,title,labels,author,updatedAt".into(),
+    ];
+    if let Some(labels) = args["labels"].as_array() {
+        for l in labels {
+            let s = l
+                .as_str()
+                .filter(|s| !s.is_empty() && !s.contains('\0') && !s.contains('\n'))
+                .ok_or_else(|| Fail::Invalid("gh.issue_list: each label must be a non-empty single-line string".into()))?;
+            owned_args.push(format!("--label={s}"));
+        }
+    }
+    let since = args["since"].as_str().filter(|s| !s.is_empty());
+    if let Some(s) = since {
+        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(Fail::Invalid("gh.issue_list: `since` must be an ISO-8601 date or timestamp with no whitespace".into()));
+        }
+        owned_args.push(format!("--search=updated:>={s}"));
+    }
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let raw = gh(auth, main, &arg_refs)?;
+    let list: Vec<Value> = serde_json::from_str(raw.trim())
+        .map_err(|_| Fail::Failed("gh issue list: unexpected output".into()))?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let updated = item["updatedAt"].as_str().unwrap_or("").to_string();
+        if let Some(s) = since {
+            if !updated.is_empty() && updated.as_str() < s {
+                continue;
+            }
+        }
+        out.push(json!({
+            "number": item["number"].as_u64().unwrap_or(0),
+            "title": cap_text(item["title"].as_str().unwrap_or(""), 1024),
+            "labels": label_names(&item["labels"]),
+            "author": author_login(&item["author"]),
+            "updated": updated,
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+fn issue_read(auth: &Authority, main: &Path, args: &Value) -> Result<Value, Fail> {
+    let number = args["number"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Fail::Invalid("gh.issue_read requires a positive issue `number`".into()))?;
+    let num_s = number.to_string();
+    let raw = gh(
+        auth,
+        main,
+        &[
+            "issue",
+            "view",
+            &num_s,
+            "--json=number,title,labels,author,updatedAt,body,comments",
+        ],
+    )?;
+    let item: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| Fail::Failed("gh issue view: unexpected output".into()))?;
+    let comments: Vec<Value> = item["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            json!({
+                "author": author_login(&c["author"]),
+                "body": cap_text(c["body"].as_str().unwrap_or(""), MAX_ISSUE_BODY_CHARS),
+                "created": c["createdAt"].as_str().unwrap_or(""),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "number": item["number"].as_u64().unwrap_or(number),
+        "title": cap_text(item["title"].as_str().unwrap_or(""), 1024),
+        "labels": label_names(&item["labels"]),
+        "author": author_login(&item["author"]),
+        "updated": item["updatedAt"].as_str().unwrap_or(""),
+        "body": cap_text(item["body"].as_str().unwrap_or(""), MAX_ISSUE_BODY_CHARS),
+        "comments": comments,
+    }))
+}
+
 pub(crate) fn target_digest(
     cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
 ) -> Result<String, Fail> {
@@ -264,6 +395,17 @@ impl Reagent for Gh {
             "pr_merge" => json!({"type":"object", "properties":{
                 "repo":repo, "branch":branch, "number":{"type":"integer","minimum":1}
             }, "required":["repo"], "additionalProperties":false}),
+            "issue_list" => json!({"type": "object", "properties": {
+                "repo": repo,
+                "state": {"type": "string", "enum": ["open", "closed", "all"]},
+                "labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100}, "maxItems": 20},
+                "since": {"type": "string", "minLength": 1, "maxLength": 64},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ISSUE_LIST_LIMIT}
+            }, "required": ["repo"], "additionalProperties": false}),
+            "issue_read" => json!({"type": "object", "properties": {
+                "repo": repo,
+                "number": {"type": "integer", "minimum": 1}
+            }, "required": ["repo", "number"], "additionalProperties": false}),
             _ => return None,
         })
     }
@@ -275,6 +417,11 @@ impl Reagent for Gh {
             ("pr_merge" | "pr_checks", Some(branch), None) => valid_ref_name(branch)?,
             ("pr_merge" | "pr_checks", _, _) => {
                 return Err(Fail::Invalid(format!("gh.{name} requires either branch or number")));
+            }
+            ("issue_list", _, _) => (),
+            ("issue_read", _, Some(n)) if n > 0 => (),
+            ("issue_read", _, _) => {
+                return Err(Fail::Invalid("gh.issue_read requires a positive issue `number`".into()));
             }
             (_, branch, _) => valid_ref_name(branch.unwrap_or(""))?,
         }
@@ -325,6 +472,8 @@ impl Reagent for Gh {
                 result?;
                 Ok(json!({"url":target.url,"number":target.number,"head":target.head_ref_oid}))
             }
+            "issue_list" => issue_list(auth, main, args),
+            "issue_read" => issue_read(auth, main, args),
             other => Err(Fail::Failed(format!("reagent `gh` has no tool `{other}`"))),
         }
     }
@@ -487,6 +636,77 @@ mod tests {
         let (cfg, _) = stub(&f, "{}", 0);
         assert!(call(&cfg, "pr_checks", json!({"repo": "demo"})).is_err());
         assert!(call(&cfg, "pr_checks", json!({"repo": "demo", "branch": "a", "number": 1})).is_err());
+    }
+
+    #[test]
+    fn issue_list_passes_filters_and_enforces_limit() {
+        let f = fixture();
+        let reply = json!([
+            {
+                "number": 12,
+                "title": "Fix timeout",
+                "labels": [{"name": "bug"}, {"name": "team"}],
+                "author": {"login": "alice"},
+                "updatedAt": "2026-12-05T10:00:00Z"
+            },
+            {
+                "number": 10,
+                "title": "Old issue",
+                "labels": [],
+                "author": {"login": "bob"},
+                "updatedAt": "2026-11-01T00:00:00Z"
+            }
+        ])
+        .to_string();
+        let (cfg, log) = stub(&f, &reply, 0);
+        let out = call(
+            &cfg,
+            "issue_list",
+            json!({"repo": "demo", "state": "open", "labels": ["bug"], "since": "2026-12-01", "limit": 50}),
+        )
+        .unwrap();
+        let arr = out.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["number"], 12);
+        assert_eq!(arr[0]["title"], "Fix timeout");
+        assert_eq!(arr[0]["labels"], json!(["bug", "team"]));
+        assert_eq!(arr[0]["author"], "alice");
+        assert_eq!(arr[0]["updated"], "2026-12-05T10:00:00Z");
+
+        let logged: Vec<String> = std::fs::read_to_string(log).unwrap().lines().map(String::from).collect();
+        assert!(logged.contains(&"--state=open".to_string()), "{logged:?}");
+        assert!(logged.contains(&"--limit=50".to_string()), "{logged:?}");
+        assert!(logged.contains(&"--label=bug".to_string()), "{logged:?}");
+        assert!(logged.contains(&"--search=updated:>=2026-12-01".to_string()), "{logged:?}");
+
+        assert!(call(&cfg, "issue_list", json!({"repo": "demo", "limit": 101})).is_err());
+        assert!(call(&cfg, "issue_list", json!({"repo": "unknown"})).is_err());
+    }
+
+    #[test]
+    fn issue_read_returns_comments_and_caps_long_bodies() {
+        let f = fixture();
+        let huge = "x".repeat(MAX_ISSUE_BODY_CHARS + 500);
+        let reply = json!({
+            "number": 42,
+            "title": "Big report",
+            "labels": [{"name": "triage"}],
+            "author": {"login": "alice"},
+            "updatedAt": "2026-12-05T12:00:00Z",
+            "body": huge,
+            "comments": [
+                {"author": {"login": "bob"}, "body": "first comment", "createdAt": "2026-12-05T12:05:00Z"}
+            ]
+        })
+        .to_string();
+        let (cfg, _) = stub(&f, &reply, 0);
+        let out = call(&cfg, "issue_read", json!({"repo": "demo", "number": 42})).unwrap();
+        assert_eq!(out["number"], 42);
+        assert_eq!(out["body"].as_str().unwrap().chars().count(), MAX_ISSUE_BODY_CHARS);
+        assert_eq!(out["comments"].as_array().unwrap().len(), 1);
+        assert_eq!(out["comments"][0]["author"], "bob");
+        assert_eq!(out["comments"][0]["body"], "first comment");
+        assert_eq!(out["comments"][0]["created"], "2026-12-05T12:05:00Z");
     }
 
 }
