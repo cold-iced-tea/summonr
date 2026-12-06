@@ -179,7 +179,7 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
         "list" => {
             let list = d.as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                println!("{}", paint(Ink::Dim, "No pacts. Offer one: summonr pact offer PEER terms.yaml"));
+                println!("{}", paint(Ink::Dim, "No pacts. To offer one, run `summonr pact offer PEER terms.yaml`."));
             }
             for x in list {
                 println!("  {} {} with {} — {}{}", bold(Ink::Bone, s(&x, "name")), paint(Ink::Dim, s(&x, "side")), s(&x, "peer"), s(&x, "state"),
@@ -385,7 +385,7 @@ pub(crate) fn rite_command(op: &Op, client: &mut Client) -> i32 {
         "list" => {
             let items = d.as_array().cloned().unwrap_or_default();
             if items.is_empty() {
-                println!("{}", paint(Ink::Dim, "No rites. Start one: summonr rite start FILE"));
+                println!("{}", paint(Ink::Dim, "No rites. To start one, run `summonr rite start FILE`."));
             }
             for x in items {
                 println!(

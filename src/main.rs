@@ -787,7 +787,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             None => finish(client.call("rituals", json!({})), json_out, |d| {
                 let rows = d.as_array().cloned().unwrap_or_default();
                 if rows.is_empty() {
-                    println!("{}", paint(Ink::Dim, "The grimoire is empty. Inscribe a ritual file: summonr inscribe ./ritual.yaml"));
+                    println!("{}", paint(Ink::Dim, "The grimoire is empty. To inscribe a ritual, run `summonr inscribe ./ritual.yaml`."));
                 }
                 for r in rows {
                     println!(

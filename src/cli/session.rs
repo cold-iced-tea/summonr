@@ -58,7 +58,7 @@ pub(crate) fn session_summon(op: &Op, client: &mut Client) -> i32 {
     finish(res, op.json, |d| {
         if let Some(arr) = d.as_array() {
             if arr.is_empty() {
-                println!("no summon sessions.");
+                println!("No summon sessions.");
             } else {
                 for row in arr {
                     println!(

@@ -114,7 +114,7 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
         (Some("list"), 1) => finish(client.call("witness_list", json!({})), op.json, |d| {
             let list = d.as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                println!("{}", paint(Ink::Dim, "This core witnesses no one. Admit a core: summonr witness accept NAME key K"));
+                println!("{}", paint(Ink::Dim, "This core witnesses no one. To admit a core, run `summonr witness accept NAME key K`."));
             }
             for w in list {
                 let held = if w["seq"] == 0 { "not yet witnessed".to_string() } else { format!("witnessed through #{} {}", w["seq"], fmt_ago(w["time"].as_i64().unwrap_or(0))) };
@@ -314,7 +314,7 @@ pub(crate) fn familiar_command(op: &Op, client: &mut Client) -> i32 {
             return finish(client.call("familiar_list", json!({})), op.json, |d| {
                 let list = d.as_array().cloned().unwrap_or_default();
                 if list.is_empty() {
-                    println!("{}", paint(Ink::Dim, "No familiars. Create one: summonr familiar new NAME"));
+                    println!("{}", paint(Ink::Dim, "No familiars. To create one, run `summonr familiar new NAME`."));
                 }
                 for x in list {
                     let state = if x["revoked"].is_null() { "" } else { " (revoked)" };
@@ -765,7 +765,7 @@ pub(crate) fn operator_command(op: &Op, client: &mut Client) -> i32 {
         "list" => {
             let items = d.as_array().cloned().unwrap_or_default();
             if items.is_empty() {
-                println!("{}", paint(Ink::Dim, "No operators registered. Create one: summonr operator new alice author"));
+                println!("{}", paint(Ink::Dim, "No operators registered. To create one, run `summonr operator new alice author`."));
             }
             for o in items {
                 let state = if o["revoked"].is_i64() {

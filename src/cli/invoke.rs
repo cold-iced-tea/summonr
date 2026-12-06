@@ -333,7 +333,7 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
     finish(res, op.json, |d| {
         if let Some(arr) = d.as_array() {
             if arr.is_empty() {
-                println!("no effect fences recorded.");
+                println!("No effect fences recorded.");
             } else {
                 for row in arr {
                     println!(
@@ -389,7 +389,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
         None | Some("list") => finish(client.call("petitions", json!({"status": "pending"})), op.json, |d| {
             let list = d.as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                println!("{}", paint(Ink::Dim, "No petitions await. Nothing is held."));
+                println!("{}", paint(Ink::Dim, "No petitions await review."));
                 return;
             }
             rubric(&format!("{} PETITIONS AWAIT", list.len()));
