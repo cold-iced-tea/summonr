@@ -313,11 +313,15 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
 
 pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
     let sub = op.positionals.first().map(String::as_str);
+    let pending = op.pending_fences || (!op.json && !op.all);
     let res = match sub {
-        None | Some("list") => client.call(
-            "fence_list",
-            json!({"summon": op.positionals.get(1)}),
-        ),
+        None | Some("list") => {
+            let mut args = json!({"summon": op.positionals.get(1)});
+            if pending {
+                args["pending"] = json!(true);
+            }
+            client.call("fence_list", args)
+        }
         Some("apply") => match op.positionals.get(1) {
             Some(k) => client.call("fence_resolve", json!({"fence_key": k, "action": "applied"})),
             None => Err(crate::syntax_at(1, "`fence apply` needs a fence key")),
@@ -333,7 +337,7 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
     finish(res, op.json, |d| {
         if let Some(arr) = d.as_array() {
             if arr.is_empty() {
-                println!("No effect fences recorded.");
+                println!("{}", if pending { "No fences need you." } else { "No effect fences recorded." });
             } else {
                 for row in arr {
                     println!(
@@ -341,9 +345,12 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
                         s(row, "fence_key"),
                         s(row, "step"),
                         s(row, "operation"),
-                        s(row, "state"),
+                        if pending && row["state"] == "dispatched" { "uncertain" } else { s(row, "state") },
                         row["error"].as_str().unwrap_or("")
                     );
+                    if pending {
+                        println!("  To clear after checking the effect, run `summonr fence clear {}`.", s(row, "fence_key"));
+                    }
                 }
             }
         } else {

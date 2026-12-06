@@ -2007,7 +2007,17 @@ impl Core {
     fn fence_list(&self, p: Value) -> Result<Value, RpcErr> {
         let req: requests::FenceList = decode(p)?;
         let db = self.db.lock().unwrap();
-        let rows = if let Some(summon) = req.summon {
+        let rows = if req.pending {
+            let mut query = db.prepare(
+                "SELECT fence_key, summon, step, operation, effect, state, error, updated
+                 FROM effect_fence f WHERE (?1 IS NULL OR f.summon=?1)
+                 AND f.state IN ('failed', 'dispatched')
+                 AND NOT EXISTS (SELECT 1 FROM summons s WHERE s.id=f.summon AND s.status!='ended')
+                 ORDER BY updated DESC, fence_key",
+            ).map_err(storage_error)?;
+            let mapped = query.query_map([req.summon], Self::fence_row).map_err(storage_error)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        } else if let Some(summon) = req.summon {
             Self::fences_for_conn(&db, &summon)?
         } else {
             let mut q = db

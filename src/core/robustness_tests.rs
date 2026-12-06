@@ -2479,3 +2479,30 @@ fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
     assert_eq!(status["saved_ritual_warning"], warning);
     assert!(std::fs::read_to_string(paths.state.join("core.log")).unwrap().contains(warning));
 }
+
+#[test]
+fn pending_fences_find_old_unresolved_writes_and_skip_started_runs() {
+    let (_temp, paths) = paths();
+    let c = Core::open(paths).unwrap();
+    c.insert_summon("s-running", None, "a", 1, "h", None, &json!({}), &Mana::default(), None);
+    c.db.lock().unwrap().execute_batch(
+        "INSERT INTO effect_fence (fence_key,summon,step,operation,effect,args_hash,state,updated) VALUES
+           ('old','s-old','step','file.write_text','write','args','failed',1),
+           ('new','s-new','step','file.write_text','write','args','dispatched',2),
+           ('in-flight','s-running','step','file.write_text','write','args','dispatched',3);
+         WITH RECURSIVE seq(n) AS (SELECT 4 UNION ALL SELECT n+1 FROM seq WHERE n<204)
+         INSERT INTO effect_fence (fence_key,summon,step,operation,effect,args_hash,state,updated)
+           SELECT 'applied-'||n,'s-old','step','file.write_text','write','args','applied',n FROM seq;",
+    ).unwrap();
+    let list = |params| c.dispatch("fence_list", params).unwrap();
+    let history = list(json!({}));
+    assert_eq!(history.as_array().unwrap().len(), 200);
+    assert_eq!(history[0]["state"], "applied");
+    let pending = list(json!({"pending": true}));
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(pending[0]["fence_key"], "new");
+    assert_eq!(pending[1]["fence_key"], "old");
+    let scoped = list(json!({"pending": true, "summon": "s-old"}));
+    assert_eq!(scoped.as_array().unwrap().len(), 1);
+    assert_eq!(scoped[0]["fence_key"], "old");
+}

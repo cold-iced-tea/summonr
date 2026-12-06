@@ -73,6 +73,10 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | — | `help` | Show this help |
 | — | `version` | Print the version |
 
+## Effect fences
+
+`summonr fence list` shows failed or uncertain writes that need attention, newest first. Use `summonr fence list all` or `summonr reconcile list --all` for history. JSON output shows history by default. Use `summonr reconcile list --pending --json` for the filtered list.
+
 ## Standing grants
 
 Use `summonr allow list [RITUAL] --json` or `summonr grant list [RITUAL] returning json` to inspect the stored bindings. Each entry has a ritual, reagent, action, `on` and `into` scopes, and the bound content hash. `suspended` is relative to the latest version, and `familiars` lists the current invocation assignments for that ritual.

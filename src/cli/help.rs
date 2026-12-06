@@ -370,9 +370,9 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "fence",
-        usage: "reconcile [list [SUMMON] | apply KEY | clear KEY] [--json]",
-        flags: &["--json"],
-        examples: &["summonr reconcile list --json"],
+        usage: "reconcile [list [SUMMON] [--all | --pending] | apply KEY | clear KEY] [--json]",
+        flags: &["--all", "--pending", "--json"],
+        examples: &["summonr fence list", "summonr reconcile list --pending --json"],
         data: &[("[]", "fences: {summon, step, operation, state}")],
         exits: &[],
     },
