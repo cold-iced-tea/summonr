@@ -338,6 +338,11 @@ pub(super) fn operation_output_type(
             ("files", Ty::List(Box::new(Ty::Str))),
             ("reason", nullable(Ty::Str)),
         ]),
+        "data.flag_diff_claims" => closed_obj([
+            ("patch", Ty::Str),
+            ("flagged_count", Ty::Int),
+            ("flagged_lines", Ty::List(Box::new(Ty::Str))),
+        ]),
         "data.range" => Ty::List(Box::new(Ty::Int)),
         "data.index_of" => nullable(Ty::Int),
         // An empty or all-null list gives null.

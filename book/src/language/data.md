@@ -4,7 +4,7 @@
 >
 > — Gottfried Wilhelm Leibniz
 
-`data` is Summonr's built-in pure reagent (48 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Outputs are size-capped (1 MiB) and integer arithmetic is overflow-checked.
+`data` is Summonr's built-in pure reagent (49 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Outputs are size-capped (1 MiB) and integer arithmetic is overflow-checked.
 
 ## Arithmetic and numeric
 
@@ -78,5 +78,6 @@
 | `data.decode_result` | pure | Decode a bounded tagged base64 JSON result line (default prefix `SUMMONR-RESULT `) from worker output. |
 | `data.inspect_patch` | pure | Validate unified diff paths and file modes, refusing absolute paths, `..`, `.git`, symlinks (`120000`), and submodules (`160000`). |
 | `data.paths_outside` | pure | Return sorted paths not matching or nested beneath any owned path boundary. |
+| `data.flag_diff_claims` | pure | Flag added diff lines containing unverifiable test, CI, or approval claims (normalizing zero-width and homoglyph obfuscation). |
 
 Next: [Schemas](schemas.md) · [Ritual format](ritual-format.md).
