@@ -10,6 +10,10 @@ All notable changes to Summonr are documented in this file.
 - Added `summonr mcp --socket PATH` (`socket PATH` in keyword spelling), `SUMMONR_SOCKET` support, and `agent.sock` auto-discovery so a shell-capable agent running as a separate OS user connects with familiar-only authority and no private key file.
 - **Possession (`summonr launch` / `summonr possess`):** launch any agent CLI as a familiar's mapped OS user via `sudo -n -u USER -- env -i ...` with a cleared environment (`PATH`, `HOME`, `LANG`, `TERM`, `USER`, `SUMMONR_SOCKET`, plus optional `agents.possession_env`), process-group signal forwarding, audited `possessions` records (`possession.start` / `possession.end`), and `launch list` / `launch end ID`. Possession always requires a separate OS user.
 
+### Fixed
+
+- **The core refused to start on databases with runs from before audit cross-anchoring.** v0.3.1's startup check required a `summon.finished` audit entry for every run, so a database with runs recorded by builds from before anchoring existed failed with `audit_log is missing summon.finished cross-anchor`. Such a run is now counted as `legacy_unanchored_runs` in `summonr audit verify`. Only runs that come before the first anchored run and ended before 2026-12-01 qualify; every later run must still be anchored, so truncating the audit log's tail is still detected.
+
 ## [0.3.1] — 2026-12-05
 
 ### Breaking
