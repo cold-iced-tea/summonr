@@ -668,6 +668,36 @@ impl Core {
                 params![id, now_ms()],
             ).map_err(|e| e.to_string())?;
             epitaphs::write_epitaph(&tx, &core.key, &id).map_err(|e| e.to_string())?;
+            let (ritual_name, familiar): (String, Option<String>) = tx
+                .query_row(
+                    "SELECT ritual, familiar FROM summons WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (String::new(), None));
+            let (ep_seq, ep_hash): (i64, String) = tx
+                .query_row(
+                    "SELECT seq, hash FROM epitaphs WHERE run=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (0, String::new()));
+            let actor = familiar.unwrap_or_else(|| "local:core".to_string());
+            audit::append_audit_tx(
+                &tx,
+                &core.key,
+                &actor,
+                "summon.finished",
+                &id,
+                "interrupted",
+                &json!({
+                    "ritual": ritual_name,
+                    "epitaph_seq": ep_seq,
+                    "epitaph_hash": ep_hash,
+                    "error": "the core stopped while this summon was running; completion cannot be established",
+                }),
+            )
+            .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             drop(db);
             // An interrupted run started for a pact call is delivered as failed.
