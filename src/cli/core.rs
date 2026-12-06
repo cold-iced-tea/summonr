@@ -150,7 +150,7 @@ pub(crate) fn possessed_session(paths: &Paths) -> Result<Option<PossessedSession
             }));
         }
     }
-    if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
+    if !paths.socket().exists() {
         if let Some(sock) = crate::link::discover_agent_socket(paths) {
             if let Ok(mut client) = Client::connect_socket(&sock) {
                 if let Ok(who) = client.call("agent_whoami", json!({})) {

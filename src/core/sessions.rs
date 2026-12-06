@@ -684,13 +684,13 @@ impl Core {
 
 fn fmt_meter_tokens(n: u64) -> String {
     if n >= 1_000_000 {
-        if n % 1_000_000 == 0 {
+        if n.is_multiple_of(1_000_000) {
             format!("{}M", n / 1_000_000)
         } else {
             format!("{:.1}M", n as f64 / 1_000_000.0)
         }
     } else if n >= 1_000 {
-        if n % 1_000 == 0 {
+        if n.is_multiple_of(1_000) {
             format!("{}k", n / 1_000)
         } else {
             format!("{:.1}k", n as f64 / 1_000.0)
