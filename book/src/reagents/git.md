@@ -8,6 +8,10 @@ Child processes clear the host environment and inherit only a minimal non-secret
 git_env: [SSH_AUTH_SOCK]
 ```
 
+Optional per-repository keys under `repos.<name>`:
+- `worktree_root`: an existing absolute directory where `git.worktree_add` creates worktrees (`<worktree_root>/<branch-slug>`) instead of beside the main checkout (preserves setgid group ownership on shared `2770` directories).
+- `disposable`: explicit list of ignored build-output paths (for example `[book/build, target]`) that `git.cleanup_plan` and `git.remove_worktree` treat as safe to delete when removing a merged worktree. Default is empty; any other ignored file keeps the worktree.
+
 ## Operations
 
 | Operation | Effect | Purpose |

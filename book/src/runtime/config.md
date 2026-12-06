@@ -15,9 +15,9 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `max_active_runs` | `16` | Maximum admitted active top-level runs (`busy` when full) |
 | `max_depth` | `3` | Maximum ritual-to-ritual call nesting depth |
 | `style` | `keyword` | `keyword` or `flag`: spelling used in help and suggestions |
-| `repos` | none | Repositories for `git`, `gh`, and `trial`: `NAME: {path, trunk, remote, test, test_env, disposable}` |
+| `repos` | none | Repositories for `git`, `gh`, and `trial`: `NAME: {path, trunk, remote, test, test_env, disposable, worktree_root}` |
 | `mail_root` | none | Mailbox root required by the `mail` reagent |
-| `commands` | none | Named allowlisted programs for the `cmd` reagent |
+| `commands` | none | Named allowlisted programs for the `cmd` reagent (optional `timeout_ms` up to `14400000` / 4h) |
 | `mcp_reagents` | none | External stdio MCP servers configured as reagents |
 | `wasm_reagents` | none | SHA-256-pinned WebAssembly (WASI) reagents |
 | `git`, `gh`, `openssl` | on `PATH` | Explicit executable paths for `git`, `gh`, and RFC 3161 timestamps |
