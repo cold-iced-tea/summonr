@@ -250,7 +250,12 @@ impl Store {
             "SELECT def FROM rituals WHERE name=?1 AND hash=?2 ORDER BY version DESC LIMIT 1",
             params![name, hash], |row| row.get(0),
         ).optional().map_err(error)?;
-        raw.map(|raw| decode(&raw)).transpose()
+        raw.map(|raw| {
+            ritual::decode_stored(&raw).map_err(|e| {
+                RpcErr::new("storage_failed", 11, format!("invalid stored ritual: {e}"))
+            })
+        })
+        .transpose()
     }
 
     /// Upgrade only once. A name with no saved definition has no known
