@@ -37,6 +37,7 @@ Optional per-repository keys under `repos.<name>`:
 | `git.worktree_add` | write | Create a branch at an up-to-date trunk in a new worktree beside the main checkout. |
 | `git.commit` | write | Commit everything in a branch's own worktree, refusing secrets and large files. |
 | `git.hash_paths` | read | SHA-256 content hashes and combined digest of relative paths in a checkout or listed worktree; refuses symlinks, `..`, and `.git`. |
+| `git.diff` | read | Bounded unified diff (256 KiB cap) and changed file list of a branch relative to a base ref (default: trunk). |
 | `git.apply_patch` | idempotent write | Apply a unified patch in a branch worktree with `git apply --index`, refusing trunk, absolute paths, `..`, `.git`, and symlinks. |
 
 ## Grant scope keys

@@ -36,6 +36,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     ToolSpec { reagent: "git", name: "worktree_add", effect: "write", determinism: LIVE, description: "Create a branch at an up-to-date trunk in a new worktree beside the main checkout" },
     ToolSpec { reagent: "git", name: "commit", effect: "write", determinism: LIVE, description: "Commit a branch worktree, or its reviewed staged tree when held" },
     ToolSpec { reagent: "git", name: "hash_paths", effect: READ, determinism: LIVE, description: "SHA-256 content hashes of relative paths in a checkout or listed worktree; refuses symlinks, `..`, and `.git`" },
+    ToolSpec { reagent: "git", name: "diff", effect: READ, determinism: LIVE, description: "Bounded unified diff and changed file list of a branch relative to a base ref (default: trunk)" },
     ToolSpec { reagent: "git", name: "apply_patch", effect: "idempotent write", determinism: LIVE, description: "Apply a unified patch in a branch worktree with `git apply --index`, refusing escapes and `.git`" },
 ];
 
@@ -547,7 +548,7 @@ pub(crate) fn checkout_path(cfg: &Config, r: &RepoConfig, args: &Value, deadline
 fn names_in(name: &str) -> &'static [&'static str] {
     match name {
         "ahead_behind" => &["from", "to"],
-        "merged" | "remote_head" | "merge_ff" | "push" | "delete_branch" | "worktree_for" | "branch_exists" | "worktree_add" | "commit" | "apply_patch" => &["branch"],
+        "merged" | "remote_head" | "merge_ff" | "push" | "delete_branch" | "worktree_for" | "branch_exists" | "worktree_add" | "commit" | "apply_patch" | "diff" => &["branch"],
         "head" => &["ref"],
         _ => &[],
     }
@@ -898,6 +899,11 @@ impl Reagent for Git {
                 "worktree": {"type": "string", "minLength": 1, "maxLength": 4096},
                 "paths": {"type": "array", "maxItems": 1000, "items": {"type": "string", "minLength": 1, "maxLength": 1024}}
             }), &["repo", "paths"]),
+            "diff" => s(json!({
+                "repo": repo,
+                "branch": name_s,
+                "base": name_s
+            }), &["repo", "branch"]),
             "apply_patch" => s(json!({
                 "repo": repo,
                 "branch": name_s,
@@ -918,6 +924,11 @@ impl Reagent for Git {
         repo(auth, repo_name)?;
         for key in names_in(name) {
             valid_ref_name(arg(args, key)?)?;
+        }
+        if name == "diff" {
+            if let Some(base) = args.get("base").and_then(Value::as_str) {
+                valid_ref_name(base)?;
+            }
         }
         reagent::require(auth, reagent::need("git", name, &[("repo", repo_name)], &[]))
     }
@@ -1228,6 +1239,62 @@ impl Reagent for Git {
                     .as_array()
                     .ok_or_else(|| Fail::Invalid("`paths` must be an array of relative paths".into()))?;
                 hash_checkout_paths(&path, paths, auth)
+            }
+            "diff" => {
+                const MAX_DIFF_BYTES: usize = 256 * 1024;
+                let branch = arg(args, "branch")?;
+                let base_ref = args
+                    .get("base")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&r.trunk);
+                valid_ref_name(base_ref)?;
+                let base_spec = format!("{base_ref}^{{commit}}");
+                let head_spec = format!("{branch}^{{commit}}");
+                let base_sha = git(cfg, main, &["rev-parse", "--verify", "--quiet", &base_spec], d)?
+                    .trim()
+                    .to_string();
+                let head_sha = git(cfg, main, &["rev-parse", "--verify", "--quiet", &head_spec], d)?
+                    .trim()
+                    .to_string();
+                let range = format!("{base_sha}...{head_sha}");
+                let files_out = git(cfg, main, &["diff", "--name-only", &range], d)?;
+                let mut files: Vec<String> = files_out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect();
+                files.sort();
+                let prog = cfg.git.as_deref().unwrap_or("git");
+                let (code, out, err) = run_bounded_inner(
+                    prog,
+                    &["diff", "--no-color", "--no-ext-diff", &range],
+                    main,
+                    d,
+                    true,
+                    Some(MAX_DIFF_BYTES + 1),
+                    Some(cfg),
+                    &Launch::default(),
+                    None,
+                )?;
+                if code != 0 {
+                    return Err(Fail::Failed(format!(
+                        "git diff failed (exit {code}): {}",
+                        crate::util::tail_lines(&err, 10)
+                    )));
+                }
+                if out.len() > MAX_DIFF_BYTES {
+                    return Err(Fail::Failed(format!(
+                        "diff between `{base_ref}` and `{branch}` exceeds {} KiB cap",
+                        MAX_DIFF_BYTES / 1024
+                    )));
+                }
+                Ok(json!({
+                    "base_sha": base_sha,
+                    "head_sha": head_sha,
+                    "patch": out,
+                    "files": files,
+                }))
             }
             "apply_patch" => {
                 let branch = arg(args, "branch")?;
@@ -2114,6 +2181,37 @@ mod tests {
         // Trunk branch is refused.
         let trunk_err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "master", "patch": good_patch})).unwrap_err();
         assert!(trunk_err.message().contains("trunk"));
+    }
+
+    #[test]
+    fn diff_returns_base_head_patch_files_and_enforces_size_cap() {
+        let f = fixture();
+        std::fs::write(f.feature().join("hello.txt"), "world\n").unwrap();
+        sh(&f.feature(), &["add", "hello.txt"]);
+        sh(&f.feature(), &["commit", "-m", "add hello"]);
+
+        let out = call(&f, "diff", json!({"repo": "demo", "branch": "feature"})).unwrap();
+        assert_eq!(out["base_sha"].as_str().unwrap().len(), 40);
+        assert_eq!(out["head_sha"].as_str().unwrap().len(), 40);
+        assert_ne!(out["base_sha"], out["head_sha"]);
+        assert!(out["files"].as_array().unwrap().contains(&json!("hello.txt")));
+        assert!(out["patch"].as_str().unwrap().contains("+world"));
+
+        // Explicit base equals branch -> empty diff.
+        let empty = call(&f, "diff", json!({"repo": "demo", "branch": "feature", "base": "feature"})).unwrap();
+        assert_eq!(empty["files"], json!([]));
+        assert_eq!(empty["patch"], "");
+
+        // Invalid base ref is refused.
+        assert!(call(&f, "diff", json!({"repo": "demo", "branch": "feature", "base": "--exec"})).is_err());
+
+        // Oversized diff (> 256 KiB) is refused.
+        let big = "x".repeat(300 * 1024);
+        std::fs::write(f.feature().join("big.txt"), big).unwrap();
+        sh(&f.feature(), &["add", "big.txt"]);
+        sh(&f.feature(), &["commit", "-m", "big"]);
+        let err = call(&f, "diff", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
+        assert!(err.message().contains("256 KiB"), "{}", err.message());
     }
 
 }

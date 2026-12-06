@@ -720,6 +720,12 @@ pub(super) fn operation_output_type(
             ("hashes", Ty::Obj { fields: BTreeMap::new(), closed: false }),
             ("digest", Ty::Str),
         ]),
+        "git.diff" => closed_obj([
+            ("base_sha", Ty::Str),
+            ("head_sha", Ty::Str),
+            ("patch", Ty::Str),
+            ("files", Ty::List(Box::new(Ty::Str))),
+        ]),
         "git.apply_patch" => closed_obj([
             ("applied", Ty::Bool),
             ("already_applied", Ty::Bool),
