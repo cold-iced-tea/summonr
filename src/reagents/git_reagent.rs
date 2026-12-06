@@ -1056,8 +1056,18 @@ impl Reagent for Git {
                 if git_test(cfg, main, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], d)? {
                     return Err(Fail::Invalid(format!("branch `{branch}` already exists")));
                 }
-                let dir = main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let path = main.parent().unwrap_or(main).join(format!("{dir}-{}", branch.replace('/', "-")));
+                let path = if let Some(ref root) = r.worktree_root {
+                    let rp = Path::new(root);
+                    if root.contains('\0') || !rp.is_absolute() || !rp.is_dir() {
+                        return Err(Fail::Invalid(format!(
+                            "worktree_root `{root}` must be an existing absolute directory"
+                        )));
+                    }
+                    rp.join(branch.replace('/', "-"))
+                } else {
+                    let dir = main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    main.parent().unwrap_or(main).join(format!("{dir}-{}", branch.replace('/', "-")))
+                };
                 if path.exists() {
                     return Err(Fail::Invalid(format!("{} already exists", path.display())));
                 }
@@ -1598,6 +1608,63 @@ mod tests {
         assert_eq!(path, f.root.join("main-pacts-one"));
         assert_eq!(sh(&path, &["rev-parse", "--abbrev-ref", "HEAD"]), "pacts/one");
         assert_eq!(out["commit"], sh(&f.main(), &["rev-parse", "master"]).as_str());
+    }
+
+    #[test]
+    fn worktree_add_uses_worktree_root_and_preserves_setgid_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut f = fixture();
+        let wt_root = f.root.join("shared-worktrees");
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::set_permissions(&wt_root, std::fs::Permissions::from_mode(0o2770)).unwrap();
+        let root_gid = std::fs::metadata(&wt_root).unwrap().gid();
+
+        let cfg_home = f.root.join("cfg-home");
+        std::fs::create_dir_all(cfg_home.join("config")).unwrap();
+        let paths = crate::util::Paths {
+            runtime: cfg_home.join("run"),
+            state: cfg_home.join("state"),
+            config: cfg_home.join("config"),
+        };
+        std::fs::write(
+            paths.config.join("config.yaml"),
+            format!("repos:\n  demo:\n    path: {}\n    worktree_root: relative/dir\n", f.main().display()),
+        )
+        .unwrap();
+        assert!(Config::load(&paths).unwrap_err().contains("existing absolute directory"));
+        std::fs::write(
+            paths.config.join("config.yaml"),
+            format!("repos:\n  demo:\n    path: {}\n    worktree_root: /nonexistent/summonr-wt-root\n", f.main().display()),
+        )
+        .unwrap();
+        assert!(Config::load(&paths).unwrap_err().contains("existing absolute directory"));
+        std::fs::write(
+            paths.config.join("config.yaml"),
+            format!("repos:\n  demo:\n    path: {}\n    worktree_root: {}\n", f.main().display(), wt_root.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&paths).unwrap().repos["demo"].worktree_root.as_deref(),
+            Some(wt_root.to_str().unwrap())
+        );
+
+        f.cfg.repos.get_mut("demo").unwrap().worktree_root = Some(wt_root.to_string_lossy().into_owned());
+        let out = call(&f, "worktree_add", json!({"repo": "demo", "branch": "feat/shared"})).unwrap();
+        let path = std::path::PathBuf::from(out["path"].as_str().unwrap());
+        assert_eq!(path, wt_root.join("feat-shared"));
+        assert!(path.is_dir());
+
+        let wt_meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(wt_meta.gid(), root_gid, "worktree dir must keep root's group");
+        assert_ne!(wt_meta.mode() & 0o2000, 0, "worktree dir must keep setgid bit");
+
+        let new_file = path.join("worker-output.txt");
+        std::fs::write(&new_file, "ok").unwrap();
+        assert_eq!(
+            std::fs::metadata(&new_file).unwrap().gid(),
+            root_gid,
+            "new files in setgid worktree must land with root's group"
+        );
     }
 
     #[test]

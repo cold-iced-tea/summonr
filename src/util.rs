@@ -874,6 +874,10 @@ pub struct RepoConfig {
     /// Any other ignored file keeps the worktree.
     #[serde(default)]
     pub disposable: Vec<String>,
+    /// Optional existing absolute directory where `git.worktree_add` creates
+    /// worktrees (`<worktree_root>/<branch-slug>`) instead of beside the main checkout.
+    #[serde(default)]
+    pub worktree_root: Option<String>,
 }
 
 fn default_trunk() -> String {
@@ -965,6 +969,17 @@ impl Config {
                 if ms > MAX_CMD_TIMEOUT_MS {
                     return Err(format!(
                         "{}: commands.{name}: `timeout_ms` ({ms}) exceeds maximum of {MAX_CMD_TIMEOUT_MS} ms (4 hours)",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        for (name, repo) in &cfg.repos {
+            if let Some(ref root) = repo.worktree_root {
+                let rp = std::path::Path::new(root);
+                if root.contains('\0') || !rp.is_absolute() || !std::fs::metadata(rp).is_ok_and(|m| m.is_dir()) {
+                    return Err(format!(
+                        "{}: repos.{name}.worktree_root: `{root}` must be an existing absolute directory",
                         p.display()
                     ));
                 }
