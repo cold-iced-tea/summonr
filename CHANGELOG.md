@@ -4,6 +4,21 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-06
+
+### Owner presence (part 1)
+
+Safety-critical owner acts can require a touch on a FIDO2 security key. **Nothing changes until you enrol a key.** See [Owner presence](book/src/schools/abjuration/presence.md), including its honest limits.
+
+- **`summonr presence enroll | status | remove | reset`**, both spellings. Enrolment takes an `ed25519-sk` key (`ssh-keygen -t ed25519-sk`), proves a fresh touch, and prints the `sudo` command that installs the root-owned `/etc/summonr/presence-policy`.
+- **Gated acts** need `--presence KEY` (keyword `presence KEY`): grants and grant confirmation, petition permits, proposal accepts, fence clears, familiar admission and charters, pact acceptance, org and role changes, witness and peer changes, `audit_prune`, `reliquary_add_peer` and `presence remove`. The CLI shows a one-line summary rendered from the act's canonical manifest, then signs with `ssh-keygen -Y sign`. Acts that only reduce power never need a touch.
+- **Signatures bind the act:** each uses a single-use challenge issued by the core (120 s, invalidated on restart), and the core recomputes the manifest at claim time. Petition manifests carry the exact arguments and digest; grant manifests carry the ritual's current definition hash. Requires the user-presence flag and a strictly increasing key counter.
+- **Fails closed:** after enrolment, a missing, invalid or non-root-owned policy file refuses every gated act. An RPC method that isn't classified in the gate table counts as gated.
+- **Breaking, once enrolled:** `petition permit all` is refused. Permit each petition by its id.
+
+**Honest limits:** presence protects against agents that don't run as your computer user, and proves presence, not informed approval. Signatures re-checked at use, `presence adopt`, signed policy state and witness acknowledgement come in part 2.
+
+
 ## [0.3.3] — 2026-12-06
 
 ### Security
