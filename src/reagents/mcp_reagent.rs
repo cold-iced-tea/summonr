@@ -747,16 +747,13 @@ return:
         let dir = crate::store::test_support::TempDir::new("summonr-mcp-tok");
         let counter = dir.join("tok-count");
         let tok_script = dir.join("tok.sh");
-        std::fs::write(
+        crate::util::write_executable(
             &tok_script,
-            format!(
+            &format!(
                 "#!/bin/sh\nn=0\nif [ -f '{c}' ]; then n=$(cat '{c}'); fi\nn=$((n + 1))\necho \"$n\" > '{c}'\nprintf 'tok-%s\\n' \"$n\"\n",
                 c = counter.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut tools = BTreeMap::new();
         tools.insert(

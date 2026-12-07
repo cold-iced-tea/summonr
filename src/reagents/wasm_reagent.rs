@@ -229,7 +229,6 @@ mod tests {
     use super::*;
     use crate::util::WasmToolConfig;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
 
     fn make_wasm_cfg(
         module_path: &std::path::Path,
@@ -285,12 +284,10 @@ mod tests {
 
         // Stub WASI runner script that echoes the request and verifies OPENAI_API_KEY is absent.
         let runner = dir.join("fake-wasi.sh");
-        std::fs::write(
+        crate::util::write_executable(
             &runner,
             "#!/bin/sh\nif [ -n \"$OPENAI_API_KEY\" ]; then echo 'leaked env' >&2; exit 2; fi\ncat\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let cfg = make_wasm_cfg(&wasm_file, digest, runner.display().to_string());
         let out = call_tool(&cfg, "calc", &json!({"x": 42}), None).unwrap();
@@ -317,8 +314,7 @@ mod tests {
         // Early-exiting runner (closes stdin immediately without reading): must report
         // exit status & stderr cleanly without leaking a zombie or failing on BrokenPipe.
         let early = dir.join("early-exit.sh");
-        std::fs::write(&early, "#!/bin/sh\necho 'boom' >&2\nexit 7\n").unwrap();
-        std::fs::set_permissions(&early, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_executable(&early, "#!/bin/sh\necho 'boom' >&2\nexit 7\n");
         let cfg_early = make_wasm_cfg(&wasm_file, digest, early.display().to_string());
         let err2 = call_tool(&cfg_early, "calc", &json!({"big": "x".repeat(4096)}), None).unwrap_err();
         assert!(err2.contains("boom"), "expected stderr message, got: {err2}");
@@ -335,8 +331,7 @@ mod tests {
 
         // Writes 20,000 bytes to stderr, then a valid answer, and exits 0.
         let noisy = dir.join("noisy.sh");
-        std::fs::write(&noisy, "#!/bin/sh\ncat >/dev/null\nhead -c 20000 /dev/zero | tr '\\0' x >&2\necho '{\"ok\":true}'\n").unwrap();
-        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_executable(&noisy, "#!/bin/sh\ncat >/dev/null\nhead -c 20000 /dev/zero | tr '\\0' x >&2\necho '{\"ok\":true}'\n");
         let mut cfg = make_wasm_cfg(&wasm_file, digest.clone(), noisy.display().to_string());
         cfg.max_output_bytes = Some(1024);
         let err = call_tool(&cfg, "calc", &json!({}), None).unwrap_err();
@@ -345,8 +340,7 @@ mod tests {
         // A runner that never stops writing to stderr is stopped as soon as it
         // passes the cap, not left blocked on a full pipe until the timeout.
         let flood = dir.join("flood.sh");
-        std::fs::write(&flood, "#!/bin/sh\nwhile :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; done\n").unwrap();
-        std::fs::set_permissions(&flood, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_executable(&flood, "#!/bin/sh\nwhile :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; done\n");
         let mut cfg = make_wasm_cfg(&wasm_file, digest.clone(), flood.display().to_string());
         cfg.max_output_bytes = Some(1024);
         let started = Instant::now();
@@ -356,8 +350,7 @@ mod tests {
 
         // The same holds for stdout.
         let big = dir.join("big.sh");
-        std::fs::write(&big, "#!/bin/sh\nwhile :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done\n").unwrap();
-        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_executable(&big, "#!/bin/sh\nwhile :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done\n");
         let mut cfg = make_wasm_cfg(&wasm_file, digest, big.display().to_string());
         cfg.max_output_bytes = Some(1024);
         let err = call_tool(&cfg, "calc", &json!({}), None).unwrap_err();

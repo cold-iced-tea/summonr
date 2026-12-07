@@ -1,8 +1,8 @@
+mod common;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -423,8 +423,7 @@ impl Env {
         let servers = FakeServers::start(mode);
 
         let tok_script = root.join("token.sh");
-        std::fs::write(&tok_script, format!("#!/bin/sh\nprintf '%s\\n' '{BEARER_SECRET}'\n")).unwrap();
-        std::fs::set_permissions(&tok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&tok_script, &format!("#!/bin/sh\nprintf '%s\\n' '{BEARER_SECRET}'\n"));
 
         let bundle_file = upload_dir.join("tatqa-v3-bundle.tar.gz");
         std::fs::write(&bundle_file, b"fake-bundle-bytes").unwrap();
@@ -447,12 +446,10 @@ impl Env {
                 }
             ]
         });
-        std::fs::write(
+        common::write_executable(
             &bundle_script,
-            format!("#!/usr/bin/env python3\nprint({:?})\n", bundle_json.to_string()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bundle_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/usr/bin/env python3\nprint({:?})\n", bundle_json.to_string()),
+        );
 
         let cfg_yaml = format!(
             concat!(
@@ -712,8 +709,7 @@ fn colab_mcp_generic_tool_scrubs_connection_info_token() {
     std::fs::create_dir_all(home.join("config")).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let tok_script = root.join("tok.sh");
-    std::fs::write(&tok_script, format!("#!/bin/sh\nprintf '%s\\n' '{BEARER_SECRET}'\n")).unwrap();
-    std::fs::set_permissions(&tok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&tok_script, &format!("#!/bin/sh\nprintf '%s\\n' '{BEARER_SECRET}'\n"));
     std::fs::write(
         home.join("config/config.yaml"),
         format!(

@@ -3,12 +3,10 @@
 //! the configured command, and a cassette replays without the program.
 use super::*;
 use super::test_home::Home;
-use std::os::unix::fs::PermissionsExt;
 
 fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::util::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path.to_str().unwrap().to_string()
 }
 
