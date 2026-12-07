@@ -510,82 +510,119 @@ fn clause_rows(flags: &[&str]) -> Vec<&'static (&'static str, &'static str, &'st
         .collect()
 }
 
-fn flags_of(verb: &str) -> &'static [&'static str] {
-    spec(verb).map(|s| s.flags).unwrap_or(&["--json"])
+/// Resolved metadata view for one command, rendered either as JSON or as text.
+pub(crate) struct CommandHelp {
+    command: &'static str,
+    aliases: Vec<&'static str>,
+    summary: &'static str,
+    usage: String,
+    rows: Vec<&'static (&'static str, &'static str, &'static str)>,
+    examples: &'static [&'static str],
+    exit_codes: std::collections::BTreeMap<i32, &'static str>,
+    data: &'static [(&'static str, &'static str)],
 }
 
-/// The machine-readable descriptor of one command (canonical verb).
-pub(crate) fn descriptor(verb: &str) -> Option<Value> {
+/// Resolve one command's help metadata (by canonical verb).
+pub(crate) fn resolve(verb: &str) -> Option<CommandHelp> {
     let (keyword, plain, takes_target, summary) = verb_row(verb)?;
     let sp = spec(verb);
-    let rows = clause_rows(flags_of(verb));
-    let mut exits: std::collections::BTreeMap<i32, &str> = COMMON_EXITS.iter().copied().collect();
+    let rows = clause_rows(sp.map(|s| s.flags).unwrap_or(&["--json"]));
+    let mut exit_codes: std::collections::BTreeMap<i32, &'static str> = COMMON_EXITS.iter().copied().collect();
     for (code, why) in sp.map(|s| s.exits).unwrap_or_default() {
-        exits.insert(*code, why);
+        exit_codes.insert(*code, why);
     }
-    let shown = if plain.is_empty() { *keyword } else { *plain };
-    let aliases: Vec<&str> = [*keyword, *plain].into_iter().filter(|a| !a.is_empty() && *a != shown).collect();
-    Some(json!({
-        "command": shown,
-        "aliases": aliases,
-        "summary": summary,
-        "usage": format!("summonr {}", sp.map(|s| s.usage.to_string()).unwrap_or_else(|| format!("{shown}{} [--json]", if *takes_target { " TARGET" } else { "" }))),
-        "flags": rows.iter().map(|(kw, flag, meaning)| json!({"flag": flag, "keyword": kw, "meaning": meaning}))
-            .chain(GLOBAL_FLAGS.iter().map(|(flag, meaning)| json!({"flag": flag, "keyword": null, "meaning": meaning, "global": true})))
-            .collect::<Vec<_>>(),
-        "clauses": rows.iter().map(|(kw, _, _)| kw).collect::<Vec<_>>(),
-        "examples": sp.map(|s| s.examples).unwrap_or_default(),
-        "exit_codes": exits.iter().map(|(c, why)| (c.to_string(), json!(why))).collect::<serde_json::Map<_, _>>(),
-        "data_shape": sp.filter(|s| !s.data.is_empty()).map(|s| {
-            s.data.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>()
-        }),
-        "envelope": {
-            "ok": "transport status: the request was understood and answered. A run that failed still has ok: true",
-            "outcome": "the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on",
-            "data": "the reply, shaped as data_shape",
-            "error": "on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index",
-        },
-    }))
+    let command = if plain.is_empty() { *keyword } else { *plain };
+    let aliases = [*keyword, *plain].into_iter().filter(|a| !a.is_empty() && *a != command).collect();
+    let usage = format!(
+        "summonr {}",
+        sp.map(|s| s.usage.to_string())
+            .unwrap_or_else(|| format!("{command}{} [--json]", if *takes_target { " TARGET" } else { "" }))
+    );
+    Some(CommandHelp {
+        command,
+        aliases,
+        summary,
+        usage,
+        rows,
+        examples: sp.map(|s| s.examples).unwrap_or_default(),
+        exit_codes,
+        data: sp.map(|s| s.data).unwrap_or_default(),
+    })
 }
 
-/// The human help for one command, as lines.
-pub(crate) fn text(verb: &str, style: Style) -> Option<Vec<String>> {
-    let d = descriptor(verb)?;
-    let mut out = vec![format!("summonr {} — {}", d["command"].as_str().unwrap_or(verb), d["summary"].as_str().unwrap_or(""))];
-    if let Some(a) = d["aliases"].as_array().filter(|a| !a.is_empty()) {
-        out.push(format!("  also: {}", a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
+impl CommandHelp {
+    /// Render the machine-readable JSON descriptor.
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "command": self.command,
+            "aliases": self.aliases,
+            "summary": self.summary,
+            "usage": self.usage,
+            "flags": self.rows.iter().map(|(kw, flag, meaning)| json!({"flag": flag, "keyword": kw, "meaning": meaning}))
+                .chain(GLOBAL_FLAGS.iter().map(|(flag, meaning)| json!({"flag": flag, "keyword": null, "meaning": meaning, "global": true})))
+                .collect::<Vec<_>>(),
+            "clauses": self.rows.iter().map(|(kw, _, _)| kw).collect::<Vec<_>>(),
+            "examples": self.examples,
+            "exit_codes": self.exit_codes.iter().map(|(c, why)| (c.to_string(), json!(why))).collect::<serde_json::Map<_, _>>(),
+            "data_shape": (!self.data.is_empty()).then(|| {
+                self.data.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>()
+            }),
+            "envelope": {
+                "ok": "transport status: the request was understood and answered. A run that failed still has ok: true",
+                "outcome": "the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on",
+                "data": "the reply, shaped as data_shape",
+                "error": "on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index",
+            },
+        })
     }
-    out.push(String::new());
-    out.push(format!("usage: {}", d["usage"].as_str().unwrap_or("")));
-    out.push(String::new());
-    out.push("flags:".into());
-    for f in d["flags"].as_array().into_iter().flatten() {
-        let (flag, kw) = (f["flag"].as_str().unwrap_or(""), f["keyword"].as_str());
-        let (lead, other) = match (style, kw) {
-            (Style::Keyword, Some(k)) => (k, flag),
-            (_, Some(k)) => (flag, k),
-            (_, None) => (flag, ""),
-        };
-        out.push(format!("  {lead:<22} {other:<20} {}", f["meaning"].as_str().unwrap_or("")));
-    }
-    if let Some(ex) = d["examples"].as_array().filter(|e| !e.is_empty()) {
+
+    /// Render the human help as lines.
+    pub(crate) fn render_text(&self, style: Style) -> Vec<String> {
+        let mut out = vec![format!("summonr {} — {}", self.command, self.summary)];
+        if !self.aliases.is_empty() {
+            out.push(format!("  also: {}", self.aliases.join(", ")));
+        }
         out.push(String::new());
-        out.push("examples:".into());
-        out.extend(ex.iter().filter_map(Value::as_str).map(|e| format!("  {e}")));
+        out.push(format!("usage: {}", self.usage));
+        out.push(String::new());
+        out.push("flags:".into());
+        for (kw, flag, meaning) in &self.rows {
+            let (lead, other) = match style {
+                Style::Keyword => (*kw, *flag),
+                Style::Flag => (*flag, *kw),
+            };
+            out.push(format!("  {lead:<22} {other:<20} {meaning}"));
+        }
+        for (flag, meaning) in GLOBAL_FLAGS {
+            out.push(format!("  {flag:<22} {:<20} {meaning}", ""));
+        }
+        if !self.examples.is_empty() {
+            out.push(String::new());
+            out.push("examples:".into());
+            out.extend(self.examples.iter().map(|e| format!("  {e}")));
+        }
+        out.push(String::new());
+        out.push("exit codes:".into());
+        for (code, why) in &self.exit_codes {
+            out.push(format!("  {code:>3}  {why}"));
+        }
+        out.push(String::new());
+        out.push("With --json, `ok` is transport status (a failed run is ok: true); the run's verdict is the envelope's top-level `outcome`.".into());
+        out
     }
-    out.push(String::new());
-    out.push("exit codes:".into());
-    for (code, why) in d["exit_codes"].as_object().into_iter().flatten() {
-        out.push(format!("  {code:>3}  {}", why.as_str().unwrap_or("")));
-    }
-    out.push(String::new());
-    out.push("With --json, `ok` is transport status (a failed run is ok: true); the run's verdict is the envelope's top-level `outcome`.".into());
-    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descriptor(verb: &str) -> Option<Value> {
+        resolve(verb).map(|v| v.to_json())
+    }
+
+    fn text(verb: &str, style: Style) -> Option<Vec<String>> {
+        resolve(verb).map(|v| v.render_text(style))
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split(' ').map(String::from).collect()

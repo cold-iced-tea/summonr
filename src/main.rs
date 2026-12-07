@@ -467,9 +467,134 @@ use cli::session::{session_bid, session_bind, session_imbue, session_lethe, sess
 use cli::trust::{audit_command, chain_command, epitaph_command, epitaph_verify_command, familiar_command, key_command, operator_command, peer_command, rbac_command, verify_command, witness_command};
 use cli::work::{demo_command, job_command, pact_command, reliquary_command, rite_command};
 
+fn mcp_command(op: &Op, paths: &Paths) -> i32 {
+    let json_out = op.json;
+    let transport = op.positionals.first().map(String::as_str);
+    if let Err(e) = mcp::transport_clauses(transport, op.name.as_deref(), op.via.as_deref(), op.socket.as_deref()) {
+        return finish(Err(RpcErr::syntax(e)), json_out, |_| {});
+    }
+    match transport {
+        None | Some("stdio") => {
+            let (link, agent_id) = match link::factory_with_socket(
+                paths,
+                op.name.as_deref(),
+                op.via.as_deref(),
+                op.socket.as_deref().map(std::path::Path::new),
+            ) {
+                Ok(l) => l,
+                Err(e) => return finish(Err(RpcErr::new("not_authenticated", 4, e)), json_out, |_| {}),
+            };
+            if let Some((user, fam)) = agent_id {
+                eprintln!("summonr mcp: connected via agent.sock as familiar `{fam}` (OS user `{user}`)");
+            } else {
+                match (&op.name, &op.via) {
+                    (None, _) => eprintln!("summonr mcp: running as the anonymous agent; create a familiar: summonr familiar new NAME"),
+                    (Some(n), None) => eprintln!("summonr mcp: signing as familiar `{n}` to this device's core"),
+                    (Some(n), Some(v)) => eprintln!("summonr mcp: signing as familiar `{n}` to pinned peer `{v}`"),
+                }
+            }
+            mcp::stdio(&link)
+        }
+        Some("http") => mcp::http(paths, op.positionals.get(1).map(String::as_str).unwrap_or("127.0.0.1:7733")),
+        Some(other) => finish(
+            Err(syntax_at(1, format!("unknown mcp transport `{other}`; use `mcp` for stdio or `mcp http ADDRESS:PORT`"))),
+            json_out,
+            |_| {},
+        ),
+    }
+}
+
+fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Client) -> i32 {
+    let json_out = op.json;
+    match op.verb.as_str() {
+        "invoke" => invoke(op, client),
+        "job" => job_command(op, client),
+        "inscribe" => cli::grimoire::inscribe_command(op, client),
+        "grimoire" => cli::grimoire::grimoire_command(op, client),
+        "grant" if op.confirm => cli::grants::grant_confirm_command(op, style, client),
+        "grant" if op.positionals.first().is_some_and(|name| name == "list") && op.scopes.is_empty() => {
+            cli::grants::grant_list_command(op, client)
+        }
+        "grant" if op.positionals.first().map(String::as_str) == Some("check") && op.scopes.is_empty() => {
+            cli::grants::grant_check_command(op, client)
+        }
+        "grant" | "revoke" => cli::grants::grant_or_revoke_command(op, client),
+        "circle" => finish(client.call("list", json!({"scope": "active"})), json_out, |d| {
+            list(d, "The circle is empty. Nothing labours.");
+        }),
+        "identity" => finish(client.call("identity", json!({})), json_out, |d| {
+            rubric("IDENTITY · this core");
+            row("key", s(d, "key"));
+            row("fingerprint", &keys::grouped(s(d, "id")));
+            if theme::tty() {
+                for line in theme::seal(s(d, "id")).into_iter().flatten() {
+                    println!("              {}", paint(Ink::Gold, &line));
+                }
+            }
+            println!("{}", paint(Ink::Dim, "Give the key to another device to pin this core; compare the full fingerprint, not the seal."));
+        }),
+        "graveyard" => cli::runs::graveyard_command(op, client),
+        "banish" if op.all => cli::runs::banish_all_command(op, client),
+        "banish" => cli::runs::banish_command(op, client),
+        "revive" => cli::runs::revive_command(op, client),
+        "recast" => cli::runs::recast_command(op, client),
+        "follow" => follow_command(op, client),
+        "await" => cli::runs::await_command(op, client),
+        "elegy" => cli::runs::elegy_command(op, client),
+        "ledger" => cli::runs::ledger_command(op, client),
+        "assay" => assay(op, client),
+        "attune" => attune(op, client),
+        "drill" => drill(op, client),
+        "summon" => session_summon(op, client),
+        "soul" => session_soul(op, client),
+        "bind" => session_bind(op, client),
+        "imbue" => session_imbue(op, client),
+        "bid" => session_bid(op, client),
+        "lethe" => session_lethe(op, client),
+        "sweep" => experiment_sweep(op, client),
+        "judge" => experiment_judge(op, client),
+        "weigh" => experiment_weigh(op, client),
+        "fence" => fence_command(op, client),
+        "petition" => petition(op, client),
+        "offering" => proposal_command(op, client),
+        "familiar" => familiar_command(op, client),
+        "epitaph" => epitaph_command(op, client),
+        "chain" => chain_command(op, client),
+        "audit" => audit_command(op, client),
+        "exhume" => cli::trust::dataset_command(op, client),
+        "possess" => match cli::possess::command(op, paths, client) {
+            Ok(code) => code,
+            Err(e) => finish(Err(e), json_out, |_| {}),
+        },
+        "operator" => operator_command(op, client),
+        "org" => cli::org::org_command(op, paths, client),
+        "rbac" => rbac_command(op, client),
+        "verify" => verify_command(op, client),
+        "witness" => witness_command(op, client),
+        "presence" => cli::presence::presence_command(op, client),
+        "peer" => peer_command(op, client),
+        "pact" => pact_command(op, client),
+        "reliquary" => reliquary_command(op, client),
+        "rite" => rite_command(op, client),
+        "glean" => cli::runs::glean_command(op, client),
+        "satchel" => finish(client.call("tools", json!({})), json_out, |d| {
+            for t in d.as_array().into_iter().flatten() {
+                println!(
+                    "{} {} {}",
+                    bold(Ink::Bone, &format!("{:<18}", format!("{}.{}", s(t, "reagent"), s(t, "tool")))),
+                    paint(Ink::Ember, &format!("{:<17}", s(t, "effect"))),
+                    paint(Ink::Dim, &format!("{} · {}", s(t, "determinism"), s(t, "description")))
+                );
+            }
+        }),
+        other => finish(Err(RpcErr::invalid(format!("`{other}` is not available in this version"))), json_out, |_| {}),
+    }
+}
+
 fn run(op: Op, paths: &Paths, style: Style) -> i32 {
     let json_out = op.json;
-    // `CMD --help` and `help CMD`: one command's contract.
+
+    // 1. Command-specific help (`CMD --help` and `help CMD`).
     let help_for = if op.help {
         Some(op.verb.clone())
     } else if op.verb == "help" {
@@ -479,21 +604,19 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
     };
     if let Some(name) = help_for {
         let verb = grammar::canonical_verb(&name).unwrap_or("");
-        return match cli::help::descriptor(verb) {
-            Some(d) if json_out => finish(Ok(json!({"command": d})), true, |_| {}),
-            Some(_) => {
-                for line in cli::help::text(verb, style).unwrap_or_default() {
+        return match cli::help::resolve(verb) {
+            Some(view) if json_out => finish(Ok(json!({"command": view.to_json()})), true, |_| {}),
+            Some(view) => {
+                for line in view.render_text(style) {
                     println!("{line}");
                 }
                 0
             }
-            None => finish(
-                Err(RpcErr::not_found(format!("no command `{name}`; `summonr help` lists them"))),
-                json_out,
-                |_| {},
-            ),
+            None => finish(Err(RpcErr::not_found(format!("no command `{name}`; `summonr help` lists them"))), json_out, |_| {}),
         };
     }
+
+    // 2. Session-independent commands (run before any possession check or core connection).
     match op.verb.as_str() {
         "help" => {
             if json_out {
@@ -505,11 +628,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                     .iter()
                     .map(|(k, f, m)| json!({"keyword": k, "flag": f, "meaning": m}))
                     .collect();
-                return finish(
-                    Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commands": verbs, "clauses": clauses})),
-                    true,
-                    |_| {},
-                );
+                return finish(Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commands": verbs, "clauses": clauses})), true, |_| {});
             }
             help(style, op.all);
             return 0;
@@ -522,57 +641,11 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             );
         }
         "validate" => return finish(validate_file(&op, paths), json_out, |v| println!("{v}")),
-        "mcp" => {
-            if let Err(e) = mcp::transport_clauses(
-                op.positionals.first().map(String::as_str),
-                op.name.as_deref(),
-                op.via.as_deref(),
-                op.socket.as_deref(),
-            ) {
-                return finish(Err(RpcErr::syntax(e)), json_out, |_| {});
-            }
-            return match op.positionals.first().map(String::as_str) {
-                None | Some("stdio") => {
-                    let (link, agent_id) = match link::factory_with_socket(
-                        paths,
-                        op.name.as_deref(),
-                        op.via.as_deref(),
-                        op.socket.as_deref().map(std::path::Path::new),
-                    ) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            return finish(Err(RpcErr::new("not_authenticated", 4, e)), json_out, |_| {});
-                        }
-                    };
-                    if let Some((user, fam)) = agent_id {
-                        eprintln!("summonr mcp: connected via agent.sock as familiar `{fam}` (OS user `{user}`)");
-                    } else {
-                        match (&op.name, &op.via) {
-                            (None, _) => eprintln!("summonr mcp: running as the anonymous agent; create a familiar: summonr familiar new NAME"),
-                            (Some(n), None) => eprintln!("summonr mcp: signing as familiar `{n}` to this device's core"),
-                            (Some(n), Some(v)) => eprintln!("summonr mcp: signing as familiar `{n}` to pinned peer `{v}`"),
-                        }
-                    }
-                    mcp::stdio(&link)
-                }
-                Some("http") => mcp::http(
-                    paths,
-                    op.positionals
-                        .get(1)
-                        .map(String::as_str)
-                        .unwrap_or("127.0.0.1:7733"),
-                ),
-                Some(other) => finish(
-                    Err(syntax_at(1, format!(
-                        "unknown mcp transport `{other}`; use `mcp` for stdio or `mcp http ADDRESS:PORT`"
-                    ))),
-                    json_out,
-                    |_| {},
-                ),
-            }
-        }
+        "mcp" => return mcp_command(&op, paths),
         _ => {}
     }
+
+    // 3. Possession boundary check (agent.sock sessions cannot run owner-only commands).
     let possessed = match cli::core::possessed_session(paths) {
         Ok(p) => p,
         Err(e) => return finish(Err(e), json_out, |_| {}),
@@ -581,20 +654,11 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         if op.verb == "core" && op.positionals.first().map(String::as_str) == Some("status") {
             return finish(
                 Ok(json!({
-                    "running": true,
-                    "possessed": true,
-                    "familiar": sess.familiar,
-                    "user": sess.user,
-                    "socket": sess.socket,
+                    "running": true, "possessed": true,
+                    "familiar": sess.familiar, "user": sess.user, "socket": sess.socket,
                 })),
                 json_out,
-                |d| {
-                    println!(
-                        "possessed by `{}`, connected through `agent.sock` ({})",
-                        s(d, "familiar"),
-                        s(d, "socket"),
-                    );
-                },
+                |d| println!("possessed by `{}`, connected through `agent.sock` ({})", s(d, "familiar"), s(d, "socket")),
             );
         }
         if !cli::core::is_familiar_cli_allowed(&op) {
@@ -613,174 +677,57 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             );
         }
     }
+
+    // 4. Owner-only local/offline commands (never reachable from a possessed session).
     if possessed.is_none() {
         match op.verb.as_str() {
-        "inscribe" if op.check_all => {
-            return finish(cli::core::check_saved_rituals(paths), json_out, |report| {
-                let invalid = report["invalid"].as_array().expect("saved ritual failures");
-                for item in invalid {
-                    print!("{} v{}", s(item, "ritual"), item["version"]);
-                    if let Some(path) = item["source_path"].as_str() {
-                        print!(" ({path})");
+            "inscribe" if op.check_all => {
+                return finish(cli::core::check_saved_rituals(paths), json_out, |report| {
+                    let invalid = report["invalid"].as_array().expect("saved ritual failures");
+                    for item in invalid {
+                        print!("{} v{}", s(item, "ritual"), item["version"]);
+                        if let Some(path) = item["source_path"].as_str() {
+                            print!(" ({path})");
+                        }
+                        println!(": {}", s(item, "error"));
                     }
-                    println!(": {}", s(item, "error"));
-                }
-                println!("Checked {} saved ritual versions. {} failed validation.", report["checked"], invalid.len());
-            });
-        }
-        "core" => return core_command(&op, paths),
-        "console" => return finish(workbench::run(paths).map(|_| Value::Null), false, |_| {}),
-        "listen" => {
-            return match op.positionals.first() {
-                Some(addr) if op.positionals.len() == 1 => listen::listen(paths, addr),
-                _ => finish(
-                    Err(syntax_at(0,
-                        "give one address to listen on, such as `listen 0.0.0.0:7744`",
-                    )),
-                    json_out,
-                    |_| {},
-                ),
-            };
-        }
-        "daemon" => return finish(tui::daemon_panel(paths).map(|_| Value::Null), false, |_| {}),
-        "scry" => {
-            return finish(
-                tui::run(paths, op.positionals.first().cloned()).map(|_| Value::Null),
-                false,
-                |_| {},
-            )
-        }
-        "key" => return key_command(&op),
-        "demo" => return demo_command(&op, paths),
-        "epitaph" if op.positionals.first().map(String::as_str) == Some("verify") => {
-            return epitaph_verify_command(&op);
-        }
-        "possess" if op.positionals.first().map(String::as_str) == Some("check") => {
-            return cli::possess_check::command(&op, paths);
-        }
-        "presence"
-            if matches!(
-                op.positionals.first().map(String::as_str),
-                Some("reset" | "write-policy")
-            ) =>
-        {
-            return cli::presence::presence_offline(&op);
-        }
-        _ => {}
+                    println!("Checked {} saved ritual versions. {} failed validation.", report["checked"], invalid.len());
+                });
+            }
+            "core" => return core_command(&op, paths),
+            "console" => return finish(workbench::run(paths).map(|_| Value::Null), false, |_| {}),
+            "listen" => {
+                return match op.positionals.first() {
+                    Some(addr) if op.positionals.len() == 1 => listen::listen(paths, addr),
+                    _ => finish(Err(syntax_at(0, "give one address to listen on, such as `listen 0.0.0.0:7744`")), json_out, |_| {}),
+                };
+            }
+            "daemon" => return finish(tui::daemon_panel(paths).map(|_| Value::Null), false, |_| {}),
+            "scry" => return finish(tui::run(paths, op.positionals.first().cloned()).map(|_| Value::Null), false, |_| {}),
+            "key" => return key_command(&op),
+            "demo" => return demo_command(&op, paths),
+            "epitaph" if op.positionals.first().map(String::as_str) == Some("verify") => return epitaph_verify_command(&op),
+            "possess" if op.positionals.first().map(String::as_str) == Some("check") => return cli::possess_check::command(&op, paths),
+            "presence" if matches!(op.positionals.first().map(String::as_str), Some("reset" | "write-policy")) => {
+                return cli::presence::presence_offline(&op);
+            }
+            _ => {}
         }
     }
-    let mut client = if let Some(ref sess) = possessed {
-        match rpc::Client::connect_socket(&sess.socket) {
+
+    // 5. Connect to the active socket (agent.sock or owner core.sock) and dispatch.
+    let mut client = match possessed {
+        Some(ref sess) => match rpc::Client::connect_socket(&sess.socket) {
             Ok(c) => c,
             Err(e) => return finish(Err(e), json_out, |_| {}),
-        }
-    } else {
-        match connect_core(paths) {
+        },
+        None => match connect_core(paths) {
             Ok(c) => c,
             Err(e) => return finish(Err(e), json_out, |_| {}),
-        }
+        },
     };
     client.set_presence_key(op.presence.as_deref().map(std::path::PathBuf::from));
-    match op.verb.as_str() {
-        "invoke" => invoke(&op, &mut client),
-        "job" => job_command(&op, &mut client),
-        "inscribe" => cli::grimoire::inscribe_command(&op, &mut client),
-        "grimoire" => cli::grimoire::grimoire_command(&op, &mut client),
-        "grant" if op.confirm => cli::grants::grant_confirm_command(&op, style, &mut client),
-        "grant" if op.positionals.first().is_some_and(|name| name == "list") && op.scopes.is_empty() => {
-            cli::grants::grant_list_command(&op, &mut client)
-        }
-        "grant" if op.positionals.first().map(String::as_str) == Some("check") && op.scopes.is_empty() => {
-            cli::grants::grant_check_command(&op, &mut client)
-        }
-        "grant" | "revoke" => cli::grants::grant_or_revoke_command(&op, &mut client),
-        "circle" => finish(
-            client.call("list", json!({"scope": "active"})),
-            json_out,
-            |d| list(d, "The circle is empty. Nothing labours."),
-        ),
-        "identity" => finish(client.call("identity", json!({})), json_out, |d| {
-            rubric("IDENTITY · this core");
-            row("key", s(d, "key"));
-            row("fingerprint", &keys::grouped(s(d, "id")));
-            if theme::tty() {
-                for line in theme::seal(s(d, "id")).into_iter().flatten() {
-                    println!("              {}", paint(Ink::Gold, &line));
-                }
-            }
-            println!(
-                "{}",
-                paint(
-                    Ink::Dim,
-                    "Give the key to another device to pin this core; compare the full fingerprint, not the seal."
-                )
-            );
-        }),
-        "graveyard" => cli::runs::graveyard_command(&op, &mut client),
-        "banish" if op.all => cli::runs::banish_all_command(&op, &mut client),
-        "banish" => cli::runs::banish_command(&op, &mut client),
-        "revive" => cli::runs::revive_command(&op, &mut client),
-        "recast" => cli::runs::recast_command(&op, &mut client),
-        "follow" => follow_command(&op, &mut client),
-        "await" => cli::runs::await_command(&op, &mut client),
-        "elegy" => cli::runs::elegy_command(&op, &mut client),
-        "ledger" => cli::runs::ledger_command(&op, &mut client),
-        "assay" => assay(&op, &mut client),
-        "attune" => attune(&op, &mut client),
-        "drill" => drill(&op, &mut client),
-        "summon" => session_summon(&op, &mut client),
-        "soul" => session_soul(&op, &mut client),
-        "bind" => session_bind(&op, &mut client),
-        "imbue" => session_imbue(&op, &mut client),
-        "bid" => session_bid(&op, &mut client),
-        "lethe" => session_lethe(&op, &mut client),
-        "sweep" => experiment_sweep(&op, &mut client),
-        "judge" => experiment_judge(&op, &mut client),
-        "weigh" => experiment_weigh(&op, &mut client),
-        "fence" => fence_command(&op, &mut client),
-        "petition" => petition(&op, &mut client),
-        "offering" => proposal_command(&op, &mut client),
-        "familiar" => familiar_command(&op, &mut client),
-        "epitaph" => epitaph_command(&op, &mut client),
-        "chain" => chain_command(&op, &mut client),
-        "audit" => audit_command(&op, &mut client),
-        "exhume" => cli::trust::dataset_command(&op, &mut client),
-        "possess" => match cli::possess::command(&op, paths, &mut client) {
-            Ok(code) => code,
-            Err(e) => finish(Err(e), json_out, |_| {}),
-        },
-        "operator" => operator_command(&op, &mut client),
-        "org" => cli::org::org_command(&op, paths, &mut client),
-        "rbac" => rbac_command(&op, &mut client),
-        "verify" => verify_command(&op, &mut client),
-        "witness" => witness_command(&op, &mut client),
-        "presence" => cli::presence::presence_command(&op, &mut client),
-        "peer" => peer_command(&op, &mut client),
-        "pact" => pact_command(&op, &mut client),
-        "reliquary" => reliquary_command(&op, &mut client),
-        "rite" => rite_command(&op, &mut client),
-        "glean" => cli::runs::glean_command(&op, &mut client),
-        "satchel" => finish(client.call("tools", json!({})), json_out, |d| {
-            for t in d.as_array().into_iter().flatten() {
-                println!(
-                    "{} {} {}",
-                    bold(Ink::Bone, &format!("{:<18}", format!("{}.{}", s(t, "reagent"), s(t, "tool")))),
-                    paint(Ink::Ember, &format!("{:<17}", s(t, "effect"))),
-                    paint(
-                        Ink::Dim,
-                        &format!("{} · {}", s(t, "determinism"), s(t, "description"))
-                    )
-                );
-            }
-        }),
-        other => finish(
-            Err(RpcErr::invalid(format!(
-                "`{other}` is not available in this version"
-            ))),
-            json_out,
-            |_| {},
-        ),
-    }
+    dispatch_connected(&op, paths, style, &mut client)
 }
 
 

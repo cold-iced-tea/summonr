@@ -293,3 +293,301 @@ fn completed_run_commands_preserve_envelopes_and_exit_codes() {
         assert_eq!(body["data"]["result"]["answer"], 42, "{args:?}: {body}");
     }
 }
+
+#[test]
+fn help_json_and_human_snapshots_are_byte_identical() {
+    let run_cli = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // JSON descriptors: aliases, exit_codes string key order, null fields (data_shape, global keyword).
+    let expected_run_json = concat!(
+        r#"{"data":{"command":{"aliases":["invoke"],"clauses":["given k=v ...","reading k=PATH ...","through M","at k=v ...","version N","then return [json]","within 5m","returning json","rehearse R","recording PATH","replaying PATH","simulating","brief","tethered"],"command":"run","data_shape":{"error":"why the run did not return, or null","id":"the summon id (s-…)","outcome":"with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted); also at the envelope's top level","result":"the return value, or {partial: …} when the run did not return","ritual":"the ritual's name","status":"`running` or `ended`","usage":"requests, tokens and time used"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr run inbox-triage --arg count=10 --wait --json","summonr run route-form --arg-file form=./form.txt --simulate --wait","summonr run r --dry-run --json","summonr invoke inbox-triage given count=10 then return json","summonr invoke route-form reading form=./form.txt simulating then return"],"exit_codes":{"0":"returned or abstained (or accepted, without --wait)","1":"unexpected error","10":"exhausted","11":"failed, invalid, cancelled, interrupted or unverified","2":"invalid: bad syntax, ritual or input","3":"not found","4":"missing grants; `data.grant_commands` lists the `allow` commands","5":"conflict","7":"--timeout passed; the summon is still running","8":"the core is unavailable"},"flags":[{"flag":"--arg k=v ...","keyword":"given k=v ...","meaning":"Typed ritual inputs"},{"flag":"--arg-file k=PATH ...","keyword":"reading k=PATH ...","meaning":"Ritual inputs whose values are a file's text (at most 1 MiB)"},{"flag":"--model M","keyword":"through M","meaning":"Model override"},{"flag":"--set k=v ...","keyword":"at k=v ...","meaning":"Runtime settings"},{"flag":"--version N","keyword":"version N","meaning":"Pin the preceding target or reagent"},{"flag":"--wait [--json]","keyword":"then return [json]","meaning":"Wait for completion"},{"flag":"--timeout 5m","keyword":"within 5m","meaning":"Bound the wait, not the work"},{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--dry-run","keyword":"rehearse R","meaning":"Preview without executing"},{"flag":"--record PATH","keyword":"recording PATH","meaning":"Record model and tool traffic to a cassette"},{"flag":"--replay PATH","keyword":"replaying PATH","meaning":"Replay a cassette offline instead of calling models and tools"},{"flag":"--simulate","keyword":"simulating","meaning":"Answer writes with what they would do, changing nothing"},{"flag":"--brief","keyword":"brief","meaning":"Show only outcome, result, usage and child runs (always fits one reply)"},{"flag":"--cancel-on-drop","keyword":"tethered","meaning":"With run --wait: cancel the summon if this client is killed or stops waiting"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Execute a saved ritual or a ritual file","usage":"summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        "\n"
+    );
+    assert_eq!(run_cli(&["help", "run", "--json"]), expected_run_json);
+
+    let expected_mcp_json = concat!(
+        r#"{"data":{"command":{"aliases":[],"clauses":["as NAME","via PEER","socket PATH"],"command":"mcp","data_shape":null,"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr mcp --name codex","summonr mcp --socket /run/summonr-agents/agent.sock","summonr mcp --home ./lab"],"exit_codes":{"0":"success","1":"unexpected error","2":"invalid: bad syntax, ritual or input","3":"not found","4":"the familiar cannot sign","5":"conflict","8":"the core is unavailable"},"flags":[{"flag":"--name NAME","keyword":"as NAME","meaning":"Assign a name"},{"flag":"--via PEER","keyword":"via PEER","meaning":"With mcp: reach this pinned peer core instead of this device's"},{"flag":"--socket PATH","keyword":"socket PATH","meaning":"With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`","usage":"summonr mcp [stdio | http ADDR:PORT] [--name FAMILIAR] [--via PEER] [--socket PATH]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        "\n"
+    );
+    assert_eq!(run_cli(&["help", "mcp", "--json"]), expected_mcp_json);
+
+    let expected_help_json = concat!(
+        r#"{"data":{"command":{"aliases":[],"clauses":["returning json"],"command":"help","data_shape":{"command":"with COMMAND: this descriptor","commands":"without: every command"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr help run --json","summonr run --help"],"exit_codes":{"0":"success","1":"unexpected error","2":"invalid: bad syntax, ritual or input","3":"not found","4":"not authorized","5":"conflict","8":"the core is unavailable"},"flags":[{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Show this help","usage":"summonr help [COMMAND | all | --all] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        "\n"
+    );
+    assert_eq!(run_cli(&["help", "help", "--json"]), expected_help_json);
+
+    // Human help snapshots (flag style and keyword style).
+    let expected_mcp_human = "\
+summonr mcp — Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`
+
+usage: summonr mcp [stdio | http ADDR:PORT] [--name FAMILIAR] [--via PEER] [--socket PATH]
+
+flags:
+  as NAME                --name NAME          Assign a name
+  via PEER               --via PEER           With mcp: reach this pinned peer core instead of this device's
+  socket PATH            --socket PATH        With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)
+  --help                                      Show this command's help (with --json, as a descriptor)
+  --home PATH                                 Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line
+
+examples:
+  summonr mcp --name codex
+  summonr mcp --socket /run/summonr-agents/agent.sock
+  summonr mcp --home ./lab
+
+exit codes:
+    0  success
+    1  unexpected error
+    2  invalid: bad syntax, ritual or input
+    3  not found
+    4  the familiar cannot sign
+    5  conflict
+    8  the core is unavailable
+
+With --json, `ok` is transport status (a failed run is ok: true); the run's verdict is the envelope's top-level `outcome`.
+";
+    assert_eq!(run_cli(&["help", "mcp"]), expected_mcp_human);
+
+    let expected_run_flag_human = "\
+summonr run — Execute a saved ritual or a ritual file
+  also: invoke
+
+usage: summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]
+
+flags:
+  --arg k=v ...          given k=v ...        Typed ritual inputs
+  --arg-file k=PATH ...  reading k=PATH ...   Ritual inputs whose values are a file's text (at most 1 MiB)
+  --model M              through M            Model override
+  --set k=v ...          at k=v ...           Runtime settings
+  --version N            version N            Pin the preceding target or reagent
+  --wait [--json]        then return [json]   Wait for completion
+  --timeout 5m           within 5m            Bound the wait, not the work
+  --json                 returning json       Respond at acceptance as a JSON envelope
+  --dry-run              rehearse R           Preview without executing
+  --record PATH          recording PATH       Record model and tool traffic to a cassette
+  --replay PATH          replaying PATH       Replay a cassette offline instead of calling models and tools
+  --simulate             simulating           Answer writes with what they would do, changing nothing
+  --brief                brief                Show only outcome, result, usage and child runs (always fits one reply)
+  --cancel-on-drop       tethered             With run --wait: cancel the summon if this client is killed or stops waiting
+  --help                                      Show this command's help (with --json, as a descriptor)
+  --home PATH                                 Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line
+
+examples:
+  summonr run inbox-triage --arg count=10 --wait --json
+  summonr run route-form --arg-file form=./form.txt --simulate --wait
+  summonr run r --dry-run --json
+  summonr invoke inbox-triage given count=10 then return json
+  summonr invoke route-form reading form=./form.txt simulating then return
+
+exit codes:
+    0  returned or abstained (or accepted, without --wait)
+    1  unexpected error
+    2  invalid: bad syntax, ritual or input
+    3  not found
+    4  missing grants; `data.grant_commands` lists the `allow` commands
+    5  conflict
+    7  --timeout passed; the summon is still running
+    8  the core is unavailable
+   10  exhausted
+   11  failed, invalid, cancelled, interrupted or unverified
+
+With --json, `ok` is transport status (a failed run is ok: true); the run's verdict is the envelope's top-level `outcome`.
+";
+    assert_eq!(run_cli(&["invoke", "--help"]), expected_run_flag_human);
+}
+
+#[test]
+fn run_dispatch_phases_order_and_routing() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    let home = Home::new();
+    let dead_sock = home.0.join("missing-agent.sock");
+
+    // 1. Help early returns happen before possession check (dead SUMMONR_SOCKET is ignored).
+    let help_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &dead_sock)
+        .args(["help", "--json"])
+        .output()
+        .unwrap();
+    assert!(help_out.status.success(), "{help_out:?}");
+    let help_body: Value = serde_json::from_slice(&help_out.stdout).unwrap();
+    assert_eq!(help_body["ok"], true);
+    assert!(help_body["data"]["commands"].is_array());
+
+    // 2. MCP early returns happen before possession check (bad transport & bad clause combos).
+    let mcp_bad_transport = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &dead_sock)
+        .args(["mcp", "bogus", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(mcp_bad_transport.status.code(), Some(2), "{mcp_bad_transport:?}");
+    let body: Value = serde_json::from_slice(&mcp_bad_transport.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_syntax");
+    assert_eq!(body["error"]["arg_index"], json!(1));
+
+    let mcp_bad_clause = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &dead_sock)
+        .args(["mcp", "http", "--name", "alice", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(mcp_bad_clause.status.code(), Some(2), "{mcp_bad_clause:?}");
+    let body: Value = serde_json::from_slice(&mcp_bad_clause.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_syntax");
+
+    // 3 & 4. Possessed `core status` and possessed refusal over agent.sock.
+    let agent_sock = home.0.join("agent.sock");
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let agent_srv = std::thread::spawn(move || {
+        while !stop_flag.load(AtomicOrdering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut size = [0; 4];
+            if stream.read_exact(&mut size).is_err() {
+                continue;
+            }
+            let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+            if stream.read_exact(&mut frame).is_err() {
+                continue;
+            }
+            let req: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(req["method"], "agent_whoami");
+            let reply = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "familiar": "scout",
+                    "user": "summonr-scout",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }))
+            .unwrap();
+            let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+            let _ = stream.write_all(&reply);
+        }
+    });
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &agent_sock)
+        .args(["core", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status_body: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_body["data"]["possessed"], true);
+    assert_eq!(status_body["data"]["familiar"], "scout");
+
+    let refused_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &agent_sock)
+        .args(["core", "stop", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(refused_out.status.code(), Some(4), "{refused_out:?}");
+    let refused_body: Value = serde_json::from_slice(&refused_out.stdout).unwrap();
+    assert_eq!(refused_body["error"]["code"], "not_authorized");
+    assert!(
+        refused_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to the owner"),
+        "{refused_body}"
+    );
+
+    stop.store(true, AtomicOrdering::Relaxed);
+    agent_srv.join().unwrap();
+
+    // 5. Owner connection path routes connected commands over core.sock.
+    let owner_home = Home::new();
+    let owner_rt = owner_home.0.join("run");
+    std::fs::create_dir_all(&owner_rt).unwrap();
+    let owner_listener = UnixListener::bind(owner_rt.join("core.sock")).unwrap();
+    owner_listener.set_nonblocking(true).unwrap();
+    let owner_stop = Arc::new(AtomicBool::new(false));
+    let owner_flag = Arc::clone(&owner_stop);
+    let owner_srv = std::thread::spawn(move || {
+        while !owner_flag.load(AtomicOrdering::Relaxed) {
+            let stream = match owner_listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_nonblocking(false);
+                loop {
+                    let mut size = [0; 4];
+                    if stream.read_exact(&mut size).is_err() {
+                        break;
+                    }
+                    let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+                    if stream.read_exact(&mut frame).is_err() {
+                        break;
+                    }
+                    let req: Value = serde_json::from_slice(&frame).unwrap();
+                    let result = match req["method"].as_str().unwrap_or("") {
+                        "ping" => json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "binary_path": env!("CARGO_BIN_EXE_summonr")
+                        }),
+                        "list" => json!([]),
+                        other => panic!("unexpected owner RPC method `{other}`"),
+                    };
+                    let reply = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": result
+                    }))
+                    .unwrap();
+                    let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+                    let _ = stream.write_all(&reply);
+                }
+            });
+        }
+    });
+
+    let circle_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &owner_home.0)
+        .env("HOME", &owner_home.0)
+        .env_remove("SUMMONR_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["circle", "--json"])
+        .output()
+        .unwrap();
+    owner_stop.store(true, AtomicOrdering::Relaxed);
+    owner_srv.join().unwrap();
+
+    assert!(circle_out.status.success(), "{circle_out:?}");
+    let circle_body: Value = serde_json::from_slice(&circle_out.stdout).unwrap();
+    assert_eq!(circle_body["ok"], true);
+    assert_eq!(circle_body["data"], json!([]));
+}
