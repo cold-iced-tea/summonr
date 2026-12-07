@@ -544,3 +544,66 @@ fn petition_decision_records_approver_in_row_epitaph_and_audit_log() {
         assert_eq!(detail["decided_by"].as_str(), Some(expected), "audit_log.detail for {pid}");
     }
 }
+
+#[test]
+fn permit_all_requires_snapshot_and_refuses_newer_petitions() {
+    let h = Home::new("");
+    let dir = h.root.join("snap-files");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({"language_version": 1, "ritual": "w", "inputs": {"path": {"type": "string"}},
+               "reagents": {"file": {"select": ["write_text"]}},
+               "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+               "mana": {"requests": 0, "time": "1m"},
+               "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                          "arguments": {"root": root, "path": "${inputs.path}", "text": "ok"}}],
+               "return": {"v": "${steps.w.output}"}}),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "w", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}}),
+    )
+    .unwrap();
+
+    // 1. Owner lists pending petitions and sees only p1.
+    h.run(json!({"target": "w", "args": {"path": "one.txt"}}));
+    let listed = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let p1 = listed[0]["id"].as_str().unwrap().to_string();
+
+    // Bare `permit all` without a snapshot must be refused.
+    let bare = h.call("petition_decide", json!({"permit": true, "all": true})).unwrap_err();
+    assert!(bare.message.contains("through"), "expected snapshot hint: {bare:?}");
+
+    // 2. A second petition p2 is filed AFTER the owner listed p1 (PoC p4 race).
+    h.run(json!({"target": "w", "args": {"path": "two.txt"}}));
+    let after_race = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(after_race.as_array().unwrap().len(), 2);
+    let p2 = after_race[1]["id"].as_str().unwrap().to_string();
+
+    // Permitting all with the stale snapshot `through: p1` must be refused,
+    // and p2 (and p1) must stay pending.
+    let raced = h
+        .call("petition_decide", json!({"permit": true, "all": true, "through": p1}))
+        .unwrap_err();
+    assert_eq!(raced.exit, 5, "expected conflict on newer petitions: {raced:?}");
+    let still_pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let still_ids: Vec<&str> = still_pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(still_ids, vec![p1.as_str(), p2.as_str()], "neither petition should have been decided");
+    assert!(!dir.join("two.txt").exists(), "p2 must not have been applied");
+
+    // 3. After re-listing and passing the current snapshot `through: p2`, both apply.
+    let ok = h
+        .call("petition_decide", json!({"permit": true, "all": true, "through": p2}))
+        .unwrap();
+    assert_eq!(ok["decided"].as_array().unwrap().len(), 2);
+    assert!(dir.join("one.txt").exists());
+    assert!(dir.join("two.txt").exists());
+}

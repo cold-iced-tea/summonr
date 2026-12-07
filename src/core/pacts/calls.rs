@@ -436,7 +436,7 @@ impl Core {
             return Ok(());
         }
         let decide = requests::Decide {
-            permit, unbound: e.data["unbound"] == true, all: false, ids: vec![id], ritual: None,
+            permit, unbound: e.data["unbound"] == true, all: false, ids: vec![id], ritual: None, through: None,
         };
         self.petition_decide_as(decide, true).map(|_| ())
     }

@@ -674,6 +674,8 @@ pub struct Decide {
     #[serde(default)]
     pub ids: Vec<String>,
     pub ritual: Option<String>,
+    #[serde(default)]
+    pub through: Option<String>,
 }
 impl Validate for Decide {
     fn validate(&self) -> Result<(), String> {
@@ -683,11 +685,23 @@ impl Validate for Decide {
         if self.ritual.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err("ritual must not be empty".into());
         }
+        if self.through.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("through must not be empty".into());
+        }
         if self.all != self.ids.is_empty() {
             return Err("choose either all or nonempty petition IDs".into());
         }
         if !self.all && self.ritual.is_some() {
             return Err("ritual filtering requires all".into());
+        }
+        if !self.all && self.through.is_some() {
+            return Err("through is only valid with all".into());
+        }
+        if self.permit && self.all && self.through.is_none() {
+            return Err(
+                "permitting all petitions requires a snapshot (`--through ID` / `through ID`) from `summonr petition` so petitions filed after you looked are never approved"
+                    .into(),
+            );
         }
         if self.ids.iter().any(|s| s.trim().is_empty()) {
             return Err("petition IDs must not be empty".into());

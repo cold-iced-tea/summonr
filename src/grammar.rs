@@ -35,6 +35,8 @@ pub struct Op {
     pub check_all: bool,
     pub confirm: bool,
     pub unbound: bool,
+    /// Snapshot petition ID for `petition permit all through ID` (`--through ID`).
+    pub through: Option<String>,
     pub expected_hash: Option<String>,
     pub dry_run: bool,
     pub against: Option<String>,
@@ -1431,6 +1433,7 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
         ("socket", verb == "mcp", "socket is valid only with mcp"),
         ("url", verb == "peer", "url is valid only with peer add"),
         ("live", matches!(verb, "assay" | "witness"), "live is valid only with assay or witness compare"),
+        ("through-id", verb == "petition", "through is valid only with petition permit/deny all"),
     ] {
         if let Some(&index) = cur.clauses.get(clause).filter(|_| !allowed) {
             return Err(cur.err(index, message, ""));
@@ -1520,6 +1523,7 @@ fn parse_clauses(
                 }
                 "help" => "help",
                 "model" => "through",
+                "through" if cur.verb == "petition" => "through-id",
                 "set" => "at",
                 "arg" => "given",
                 "essence" => {
@@ -1578,7 +1582,11 @@ fn parse_clauses(
             cur.next();
             "check-all"
         } else if cur.is_keyword(name, pos) {
-            name
+            if name == "through" && cur.verb == "petition" {
+                "through-id"
+            } else {
+                name
+            }
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
             return Err(cur.err(
                 pos,
@@ -1673,6 +1681,7 @@ fn parse_value_clause(
 ) -> Result<bool, ParseError> {
     let (slot, example, label): (&mut Option<String>, &str, &str) = match clause {
         "through" => (&mut op.model, "through ollama/model", "the model"),
+        "through-id" => (&mut op.through, "through p-123", "the snapshot petition ID"),
         "as" => (&mut op.name, "as inbox-rite", "the name"),
         "to" => (&mut op.task, "to \"task text\"", "the task"),
         "key" => (&mut op.key, "key ed25519:…", "the key"),
@@ -1889,6 +1898,7 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
         out.push(if kw { "pending".into() } else { "--pending".into() });
     }
     pair(&mut out, "through", "model", &op.model);
+    pair(&mut out, "through", "through", &op.through);
     push_assignments(&mut out, if kw { "at" } else { "--set" }, &op.settings);
     push_assignments(&mut out, if kw { "reading" } else { "--arg-file" }, &op.arg_files);
     push_assignments(&mut out, if kw { "given" } else { "--arg" }, &op.args);
@@ -2121,6 +2131,7 @@ mod tests {
         ("elegy s-1 returning json", "record s-1 --json"),
         ("validate ./r.yaml returning json", "compile ./r.yaml --json"),
         ("petition permit all", "approval permit --all"),
+        ("petition permit all through p-123", "approval permit --all --through p-123"),
         ("identity", "whoami"),
         ("epitaph s-1", "receipt s-1"),
         ("witness accept b key ed25519:x", "witness accept b --key ed25519:x"),

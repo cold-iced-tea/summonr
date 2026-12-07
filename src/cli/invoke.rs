@@ -409,7 +409,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
         }),
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
-            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound}));
+            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound, "through": op.through}));
             // A permitted action that failed or could not be verified is not a success.
             let count = |states: &[&str]| res.as_ref().ok().map(|d| d["decided"].as_array().into_iter().flatten().filter(|x| states.contains(&s(x, "status"))).count()).unwrap_or(0);
             let bad = count(&["failed", "unverified"]);
@@ -489,7 +489,17 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
             out.push(format!("             {}", paint(Ink::Dim, &why)));
         }
     }
-    out.push(paint(Ink::Dim, "\n  permit: summonr petition permit ID...   or   summonr petition permit all\n  deny:   summonr petition deny ID...     or   summonr petition deny all"));
+    // The last listed id is the snapshot: `permit all through ID` never
+    // approves a petition filed after the owner looked (PoC p4).
+    let snap = list
+        .last()
+        .and_then(|p| p["id"].as_str())
+        .map(|id| format!(" through {}", super::output::sanitize_terminal(id)))
+        .unwrap_or_default();
+    out.push(paint(
+        Ink::Dim,
+        &format!("\n  permit: summonr petition permit ID...   or   summonr petition permit all{snap}\n  deny:   summonr petition deny ID...     or   summonr petition deny all"),
+    ));
     out
 }
 
