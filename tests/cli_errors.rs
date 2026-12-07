@@ -293,3 +293,113 @@ fn completed_run_commands_preserve_envelopes_and_exit_codes() {
         assert_eq!(body["data"]["result"]["answer"], 42, "{args:?}: {body}");
     }
 }
+
+#[test]
+fn help_json_and_human_snapshots_are_byte_identical() {
+    let run_cli = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // JSON descriptors: aliases, exit_codes string key order, null fields (data_shape, global keyword).
+    let expected_run_json = concat!(
+        r#"{"data":{"command":{"aliases":["invoke"],"clauses":["given k=v ...","reading k=PATH ...","through M","at k=v ...","version N","then return [json]","within 5m","returning json","rehearse R","recording PATH","replaying PATH","simulating","brief","tethered"],"command":"run","data_shape":{"error":"why the run did not return, or null","id":"the summon id (s-…)","outcome":"with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted); also at the envelope's top level","result":"the return value, or {partial: …} when the run did not return","ritual":"the ritual's name","status":"`running` or `ended`","usage":"requests, tokens and time used"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr run inbox-triage --arg count=10 --wait --json","summonr run route-form --arg-file form=./form.txt --simulate --wait","summonr run r --dry-run --json","summonr invoke inbox-triage given count=10 then return json","summonr invoke route-form reading form=./form.txt simulating then return"],"exit_codes":{"0":"returned or abstained (or accepted, without --wait)","1":"unexpected error","10":"exhausted","11":"failed, invalid, cancelled, interrupted or unverified","2":"invalid: bad syntax, ritual or input","3":"not found","4":"missing grants; `data.grant_commands` lists the `allow` commands","5":"conflict","7":"--timeout passed; the summon is still running","8":"the core is unavailable"},"flags":[{"flag":"--arg k=v ...","keyword":"given k=v ...","meaning":"Typed ritual inputs"},{"flag":"--arg-file k=PATH ...","keyword":"reading k=PATH ...","meaning":"Ritual inputs whose values are a file's text (at most 1 MiB)"},{"flag":"--model M","keyword":"through M","meaning":"Model override"},{"flag":"--set k=v ...","keyword":"at k=v ...","meaning":"Runtime settings"},{"flag":"--version N","keyword":"version N","meaning":"Pin the preceding target or reagent"},{"flag":"--wait [--json]","keyword":"then return [json]","meaning":"Wait for completion"},{"flag":"--timeout 5m","keyword":"within 5m","meaning":"Bound the wait, not the work"},{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--dry-run","keyword":"rehearse R","meaning":"Preview without executing"},{"flag":"--record PATH","keyword":"recording PATH","meaning":"Record model and tool traffic to a cassette"},{"flag":"--replay PATH","keyword":"replaying PATH","meaning":"Replay a cassette offline instead of calling models and tools"},{"flag":"--simulate","keyword":"simulating","meaning":"Answer writes with what they would do, changing nothing"},{"flag":"--brief","keyword":"brief","meaning":"Show only outcome, result, usage and child runs (always fits one reply)"},{"flag":"--cancel-on-drop","keyword":"tethered","meaning":"With run --wait: cancel the summon if this client is killed or stops waiting"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Execute a saved ritual or a ritual file","usage":"summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        "\n"
+    );
+    assert_eq!(run_cli(&["help", "run", "--json"]), expected_run_json);
+
+    let expected_mcp_json = concat!(
+        r#"{"data":{"command":{"aliases":[],"clauses":["as NAME","via PEER","socket PATH"],"command":"mcp","data_shape":null,"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr mcp --name codex","summonr mcp --socket /run/summonr-agents/agent.sock","summonr mcp --home ./lab"],"exit_codes":{"0":"success","1":"unexpected error","2":"invalid: bad syntax, ritual or input","3":"not found","4":"the familiar cannot sign","5":"conflict","8":"the core is unavailable"},"flags":[{"flag":"--name NAME","keyword":"as NAME","meaning":"Assign a name"},{"flag":"--via PEER","keyword":"via PEER","meaning":"With mcp: reach this pinned peer core instead of this device's"},{"flag":"--socket PATH","keyword":"socket PATH","meaning":"With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`","usage":"summonr mcp [stdio | http ADDR:PORT] [--name FAMILIAR] [--via PEER] [--socket PATH]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        "\n"
+    );
+    assert_eq!(run_cli(&["help", "mcp", "--json"]), expected_mcp_json);
+
+    let expected_help_json = concat!(
+        r#"{"data":{"command":{"aliases":[],"clauses":["returning json"],"command":"help","data_shape":{"command":"with COMMAND: this descriptor","commands":"without: every command"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr help run --json","summonr run --help"],"exit_codes":{"0":"success","1":"unexpected error","2":"invalid: bad syntax, ritual or input","3":"not found","4":"not authorized","5":"conflict","8":"the core is unavailable"},"flags":[{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Show this help","usage":"summonr help [COMMAND | all | --all] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        "\n"
+    );
+    assert_eq!(run_cli(&["help", "help", "--json"]), expected_help_json);
+
+    // Human help snapshots (flag style and keyword style).
+    let expected_mcp_human = "\
+summonr mcp — Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`
+
+usage: summonr mcp [stdio | http ADDR:PORT] [--name FAMILIAR] [--via PEER] [--socket PATH]
+
+flags:
+  as NAME                --name NAME          Assign a name
+  via PEER               --via PEER           With mcp: reach this pinned peer core instead of this device's
+  socket PATH            --socket PATH        With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)
+  --help                                      Show this command's help (with --json, as a descriptor)
+  --home PATH                                 Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line
+
+examples:
+  summonr mcp --name codex
+  summonr mcp --socket /run/summonr-agents/agent.sock
+  summonr mcp --home ./lab
+
+exit codes:
+    0  success
+    1  unexpected error
+    2  invalid: bad syntax, ritual or input
+    3  not found
+    4  the familiar cannot sign
+    5  conflict
+    8  the core is unavailable
+
+With --json, `ok` is transport status (a failed run is ok: true); the run's verdict is the envelope's top-level `outcome`.
+";
+    assert_eq!(run_cli(&["help", "mcp"]), expected_mcp_human);
+
+    let expected_run_flag_human = "\
+summonr run — Execute a saved ritual or a ritual file
+  also: invoke
+
+usage: summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]
+
+flags:
+  --arg k=v ...          given k=v ...        Typed ritual inputs
+  --arg-file k=PATH ...  reading k=PATH ...   Ritual inputs whose values are a file's text (at most 1 MiB)
+  --model M              through M            Model override
+  --set k=v ...          at k=v ...           Runtime settings
+  --version N            version N            Pin the preceding target or reagent
+  --wait [--json]        then return [json]   Wait for completion
+  --timeout 5m           within 5m            Bound the wait, not the work
+  --json                 returning json       Respond at acceptance as a JSON envelope
+  --dry-run              rehearse R           Preview without executing
+  --record PATH          recording PATH       Record model and tool traffic to a cassette
+  --replay PATH          replaying PATH       Replay a cassette offline instead of calling models and tools
+  --simulate             simulating           Answer writes with what they would do, changing nothing
+  --brief                brief                Show only outcome, result, usage and child runs (always fits one reply)
+  --cancel-on-drop       tethered             With run --wait: cancel the summon if this client is killed or stops waiting
+  --help                                      Show this command's help (with --json, as a descriptor)
+  --home PATH                                 Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line
+
+examples:
+  summonr run inbox-triage --arg count=10 --wait --json
+  summonr run route-form --arg-file form=./form.txt --simulate --wait
+  summonr run r --dry-run --json
+  summonr invoke inbox-triage given count=10 then return json
+  summonr invoke route-form reading form=./form.txt simulating then return
+
+exit codes:
+    0  returned or abstained (or accepted, without --wait)
+    1  unexpected error
+   10  exhausted
+   11  failed, invalid, cancelled, interrupted or unverified
+    2  invalid: bad syntax, ritual or input
+    3  not found
+    4  missing grants; `data.grant_commands` lists the `allow` commands
+    5  conflict
+    7  --timeout passed; the summon is still running
+    8  the core is unavailable
+
+With --json, `ok` is transport status (a failed run is ok: true); the run's verdict is the envelope's top-level `outcome`.
+";
+    assert_eq!(run_cli(&["invoke", "--help"]), expected_run_flag_human);
+}

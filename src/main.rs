@@ -479,10 +479,10 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
     };
     if let Some(name) = help_for {
         let verb = grammar::canonical_verb(&name).unwrap_or("");
-        return match cli::help::descriptor(verb) {
-            Some(d) if json_out => finish(Ok(json!({"command": d})), true, |_| {}),
-            Some(_) => {
-                for line in cli::help::text(verb, style).unwrap_or_default() {
+        return match cli::help::resolve(verb) {
+            Some(view) if json_out => finish(Ok(json!({"command": view.to_json()})), true, |_| {}),
+            Some(view) => {
+                for line in view.render_text(style) {
                     println!("{line}");
                 }
                 0
