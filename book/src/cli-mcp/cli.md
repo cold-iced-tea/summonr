@@ -52,6 +52,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `receipt` | `epitaph` | A run's signed epitaph: RUN, RUN reveal PART, or export FROM TO FILE |
 | — | `chain` | This core's epitaph chain: show the head, or `chain mark` to print a shareable mark |
 | — | `witness` | Witnessing: PEER to submit this chain, accept NAME key K, list, drop NAME, tsa URL |
+| — | `presence` | Manage hardware-key owner presence: enroll, status, remove, reset |
 | — | `verify` | Check this chain, a chain mark, or an exported or revealed file |
 | `serve-signed` | `listen` | Accept signed requests from other devices: listen ADDRESS:PORT |
 | `whoami` | `identity` | Show this core's public key and fingerprint |
