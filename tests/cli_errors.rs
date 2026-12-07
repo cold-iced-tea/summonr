@@ -403,3 +403,191 @@ With --json, `ok` is transport status (a failed run is ok: true); the run's verd
 ";
     assert_eq!(run_cli(&["invoke", "--help"]), expected_run_flag_human);
 }
+
+#[test]
+fn run_dispatch_phases_order_and_routing() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    let home = Home::new();
+    let dead_sock = home.0.join("missing-agent.sock");
+
+    // 1. Help early returns happen before possession check (dead SUMMONR_SOCKET is ignored).
+    let help_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &dead_sock)
+        .args(["help", "--json"])
+        .output()
+        .unwrap();
+    assert!(help_out.status.success(), "{help_out:?}");
+    let help_body: Value = serde_json::from_slice(&help_out.stdout).unwrap();
+    assert_eq!(help_body["ok"], true);
+    assert!(help_body["data"]["commands"].is_array());
+
+    // 2. MCP early returns happen before possession check (bad transport & bad clause combos).
+    let mcp_bad_transport = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &dead_sock)
+        .args(["mcp", "bogus", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(mcp_bad_transport.status.code(), Some(2), "{mcp_bad_transport:?}");
+    let body: Value = serde_json::from_slice(&mcp_bad_transport.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_syntax");
+    assert_eq!(body["error"]["arg_index"], json!(1));
+
+    let mcp_bad_clause = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &dead_sock)
+        .args(["mcp", "http", "--name", "alice", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(mcp_bad_clause.status.code(), Some(2), "{mcp_bad_clause:?}");
+    let body: Value = serde_json::from_slice(&mcp_bad_clause.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_syntax");
+
+    // 3 & 4. Possessed `core status` and possessed refusal over agent.sock.
+    let agent_sock = home.0.join("agent.sock");
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let agent_srv = std::thread::spawn(move || {
+        while !stop_flag.load(AtomicOrdering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut size = [0; 4];
+            if stream.read_exact(&mut size).is_err() {
+                continue;
+            }
+            let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+            if stream.read_exact(&mut frame).is_err() {
+                continue;
+            }
+            let req: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(req["method"], "agent_whoami");
+            let reply = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "familiar": "scout",
+                    "user": "summonr-scout",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }))
+            .unwrap();
+            let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+            let _ = stream.write_all(&reply);
+        }
+    });
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &agent_sock)
+        .args(["core", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status_body: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_body["data"]["possessed"], true);
+    assert_eq!(status_body["data"]["familiar"], "scout");
+
+    let refused_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("SUMMONR_SOCKET", &agent_sock)
+        .args(["core", "stop", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(refused_out.status.code(), Some(4), "{refused_out:?}");
+    let refused_body: Value = serde_json::from_slice(&refused_out.stdout).unwrap();
+    assert_eq!(refused_body["error"]["code"], "not_authorized");
+    assert!(
+        refused_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to the owner"),
+        "{refused_body}"
+    );
+
+    stop.store(true, AtomicOrdering::Relaxed);
+    agent_srv.join().unwrap();
+
+    // 5. Owner connection path routes connected commands over core.sock.
+    let owner_home = Home::new();
+    let owner_rt = owner_home.0.join("run");
+    std::fs::create_dir_all(&owner_rt).unwrap();
+    let owner_listener = UnixListener::bind(owner_rt.join("core.sock")).unwrap();
+    owner_listener.set_nonblocking(true).unwrap();
+    let owner_stop = Arc::new(AtomicBool::new(false));
+    let owner_flag = Arc::clone(&owner_stop);
+    let owner_srv = std::thread::spawn(move || {
+        while !owner_flag.load(AtomicOrdering::Relaxed) {
+            let stream = match owner_listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_nonblocking(false);
+                loop {
+                    let mut size = [0; 4];
+                    if stream.read_exact(&mut size).is_err() {
+                        break;
+                    }
+                    let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+                    if stream.read_exact(&mut frame).is_err() {
+                        break;
+                    }
+                    let req: Value = serde_json::from_slice(&frame).unwrap();
+                    let result = match req["method"].as_str().unwrap_or("") {
+                        "ping" => json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "binary_path": env!("CARGO_BIN_EXE_summonr")
+                        }),
+                        "list" => json!([]),
+                        other => panic!("unexpected owner RPC method `{other}`"),
+                    };
+                    let reply = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": result
+                    }))
+                    .unwrap();
+                    let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+                    let _ = stream.write_all(&reply);
+                }
+            });
+        }
+    });
+
+    let circle_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &owner_home.0)
+        .env("HOME", &owner_home.0)
+        .env_remove("SUMMONR_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["circle", "--json"])
+        .output()
+        .unwrap();
+    owner_stop.store(true, AtomicOrdering::Relaxed);
+    owner_srv.join().unwrap();
+
+    assert!(circle_out.status.success(), "{circle_out:?}");
+    let circle_body: Value = serde_json::from_slice(&circle_out.stdout).unwrap();
+    assert_eq!(circle_body["ok"], true);
+    assert_eq!(circle_body["data"], json!([]));
+}
