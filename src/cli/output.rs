@@ -78,8 +78,8 @@ fn shell_word(value: &str) -> String {
 }
 
 pub(crate) fn fit_column(value: &str, width: usize) -> String {
-    use ratatui::text::Span;
-    let display_width = |text: &str| Span::raw(text).width();
+    use unicode_width::UnicodeWidthStr;
+    let display_width = UnicodeWidthStr::width;
     let actual = display_width(value);
     if actual <= width {
         return format!("{value}{}", " ".repeat(width - actual));
@@ -133,5 +133,20 @@ mod tests {
         assert!(!clean.contains('\u{009B}'));
         assert!(!clean.contains('\u{202E}'));
         assert!(clean.contains("ok\tcol\nnext"));
+    }
+
+    #[test]
+    fn fit_column_handles_ascii_wide_and_combining_chars() {
+        assert_eq!(fit_column("abc", 5), "abc  ");
+        assert_eq!(fit_column("abcdef", 5), "abcd…");
+        assert_eq!(fit_column("abcdef", 0), "");
+        // Wide CJK characters have display width 2 each.
+        assert_eq!(fit_column("日本", 5), "日本 ");
+        assert_eq!(fit_column("日本語", 5), "日本…");
+        assert_eq!(fit_column("日本語", 4), "日… ");
+        // Combining acute accent adds 0 display width (`e\u{0301}` is width 1).
+        assert_eq!(fit_column("cafe\u{0301}", 5), "cafe\u{0301} ");
+        assert_eq!(fit_column("cafe\u{0301}s", 5), "cafe\u{0301}s");
+        assert_eq!(fit_column("cafe\u{0301}shop", 5), "cafe\u{0301}…");
     }
 }

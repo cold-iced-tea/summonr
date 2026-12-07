@@ -441,6 +441,7 @@ impl Client {
 
     /// Open a dedicated streaming subscription for live emitted events.
     /// Dropping the returned receiver closes the subscription.
+    #[cfg(test)]
     pub fn subscribe(
         paths: &Paths,
         summon: Option<&str>,

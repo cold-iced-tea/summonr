@@ -265,7 +265,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
                 "{}",
                 paint(
                     Ink::Dim,
-                    &format!("  watch: summonr scry    wait: summonr await {id} then return")
+                    &format!("  follow: summonr follow {id}    wait: summonr await {id} then return")
                 )
             );
         });
