@@ -171,14 +171,15 @@ pub(crate) fn possessed_session(paths: &Paths) -> Result<Option<PossessedSession
 /// Whether a plain CLI command maps to the familiar-allowed `agent.sock`
 /// surface (the core still enforces the exact same `SIGNED_METHODS` boundary).
 pub(crate) fn is_familiar_cli_allowed(op: &Op) -> bool {
+    // `op.verb` is always the keyword spelling (`elegy`, not `record`).
     let sub = op.positionals.first().map(String::as_str);
     match op.verb.as_str() {
-        "invoke" | "record" | "await" | "stop" | "attune" => true,
+        "invoke" | "elegy" | "await" | "banish" | "attune" => true,
         "grimoire" => matches!(sub, None | Some("list" | "read")),
         "petition" => matches!(sub, None | Some("list")),
         "fence" => matches!(sub, None | Some("list")),
         "pact" => matches!(sub, None | Some("list" | "show" | "call" | "status")),
-        "proposal" => matches!(sub, Some("submit")),
+        "offering" => matches!(sub, Some("submit")),
         _ => false,
     }
 }
@@ -439,6 +440,35 @@ pub(crate) fn help(style: Style, all: bool) {
 mod tests {
     use super::*;
     use crate::util::new_id;
+
+    fn familiar_allowed(line: &str) -> bool {
+        let args = line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        is_familiar_cli_allowed(&grammar::parse(&args).expect(line))
+    }
+
+    #[test]
+    fn familiar_allowlist_accepts_both_spellings() {
+        for (keyword, flag) in [
+            ("invoke triage", "run triage"),
+            ("elegy s-1", "record s-1"),
+            ("await s-1", "wait s-1"),
+            ("banish s-1", "stop s-1"),
+            ("attune loom/qwen", "probe loom/qwen"),
+            ("grimoire read triage", "rituals read triage"),
+            ("petition list", "approval list"),
+            ("offering submit ./r.yaml", "proposal submit ./r.yaml"),
+        ] {
+            assert!(familiar_allowed(keyword), "{keyword}");
+            assert!(familiar_allowed(flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn familiar_allowlist_refuses_owner_acts() {
+        for line in ["offering accept pr-1", "proposal list", "petition permit p-1", "inscribe ./r.yaml"] {
+            assert!(!familiar_allowed(line), "{line}");
+        }
+    }
 
     #[test]
     fn help_groups_cover_every_command_once() {
