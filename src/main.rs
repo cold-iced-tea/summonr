@@ -421,14 +421,14 @@ pub(crate) fn format_result(result: &Value) -> String {
 }
 
 pub(crate) fn list(rows: &Value, empty: &str) {
-    let rows = rows.as_array().cloned().unwrap_or_default();
+    let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
     if rows.is_empty() {
         println!("{}", paint(Ink::Dim, empty));
         return;
     }
     for v in rows {
-        let (word, ink) = theme::state_word(s(&v, "status"), v["outcome"].as_str());
-        let literal = v["outcome"].as_str().unwrap_or(s(&v, "status"));
+        let (word, ink) = theme::state_word(s(v, "status"), v["outcome"].as_str());
+        let literal = v["outcome"].as_str().unwrap_or(s(v, "status"));
         let progress = match v["total"].as_i64().unwrap_or(0) {
             0 => String::new(),
             t => format!(" {}/{t}", v["done"]),
@@ -439,12 +439,12 @@ pub(crate) fn list(rows: &Value, empty: &str) {
         };
         println!(
             "{} {:<10} {:<26} {} {}",
-            paint(Ink::Gold, &theme::sigil(s(&v, "id"))),
-            s(&v, "id"),
+            paint(Ink::Gold, &theme::sigil(s(v, "id"))),
+            s(v, "id"),
             format!(
                 "{}{} v{}",
                 if v["parent"].is_null() { "" } else { "↳ " },
-                s(&v, "ritual"),
+                s(v, "ritual"),
                 v["version"]
             ),
             paint(ink, &format!("{word:<13}")),
