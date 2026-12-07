@@ -1507,3 +1507,53 @@ pub(crate) fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
+
+/// Write an executable script via a short-lived child process so the test
+/// process itself never opens a write file descriptor to the target inode.
+///
+/// On Linux, a multithreaded test process calling `std::fs::write` races with
+/// concurrent `fork()` calls in other test threads: a forked child inherits the
+/// open write fd until `execve()`, causing `execve()` of the freshly written
+/// script to fail with `ETXTBSY` ("Text file busy"). Doing the open/write/close
+/// and `chmod` inside a waited child process guarantees `i_writecount == 0`
+/// before this function returns.
+#[cfg(test)]
+pub(crate) fn write_executable(path: &std::path::Path, content: &str) {
+    write_executable_mode(path, content, "0755");
+}
+
+#[cfg(test)]
+pub(crate) fn write_executable_mode(path: &std::path::Path, content: &str, mode: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/sh")
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-c",
+            "rm -f \"$1\" && cat > \"$1\" && chmod \"$2\" \"$1\"",
+            "_",
+            &path.to_string_lossy(),
+            mode,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn writer for {}: {e}", path.display()));
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(content.as_bytes())
+            .unwrap_or_else(|e| panic!("failed writing {}: {e}", path.display()));
+    }
+    let out = child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("failed waiting for writer for {}: {e}", path.display()));
+    assert!(
+        out.status.success(),
+        "writer for {} failed ({}): {}",
+        path.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

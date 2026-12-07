@@ -1,5 +1,5 @@
+mod common;
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,28 +55,20 @@ impl Env {
         run_git(&main_repo, &["init", "-b", "master"]);
         run_git(&main_repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
         std::fs::write(main_repo.join("app.txt"), "old\n").unwrap();
-        std::fs::write(
-            main_repo.join("check.sh"),
+        common::write_executable(
+            &main_repo.join("check.sh"),
             "#!/bin/sh\ngrep -qx good app.txt\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            main_repo.join("check.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        );
         run_git(&main_repo, &["add", "app.txt", "check.sh"]);
         run_git(&main_repo, &["commit", "-m", "initial"]);
         run_git(&main_repo, &["push", "-u", "origin", "master"]);
 
         // Stub sudo runner: validates `-n -u <user> --` and runs the command directly.
         let stub_sudo = root.join("stub-sudo");
-        std::fs::write(
+        common::write_executable(
             &stub_sudo,
             "#!/bin/sh\nset -eu\n[ \"$1\" = \"-n\" ] && [ \"$2\" = \"-u\" ] && [ \"$4\" = \"--\" ]\nshift 4\nexec \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let cfg_dir = home.join("config");
         std::fs::create_dir_all(&cfg_dir).unwrap();
@@ -411,12 +403,10 @@ fn worker_check_requires_user_and_reports_missing_sudo_rule() {
 
     // Stub sudo failing as if the sudoers rule is missing.
     let fail_sudo = env.root.join("fail-sudo");
-    std::fs::write(
+    common::write_executable(
         &fail_sudo,
         "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fail_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let missing_sudo = Command::new(&worker_check)
         .args([

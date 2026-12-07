@@ -656,15 +656,16 @@ mod tests {
     use crate::git_fixture::{fixture, Fixture};
     use serde_json::json;
     use std::collections::HashSet;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
 
     /// A stand-in `gh` that logs its arguments and prints `reply`, exiting `code`.
     fn stub(f: &Fixture, reply: &str, code: i32) -> (crate::util::Config, std::path::PathBuf) {
         let log = f.root.join("gh.log");
         let script = f.root.join("gh");
-        std::fs::write(&script, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{}'\nprintf '%s' '{reply}'\nexit {code}\n", log.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_executable(
+            &script,
+            &format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{}'\nprintf '%s' '{reply}'\nexit {code}\n", log.display()),
+        );
         let mut cfg = f.cfg.clone();
         cfg.gh = Some(script.to_string_lossy().into_owned());
         (cfg, log)
@@ -697,7 +698,7 @@ mod tests {
             r#"[{"url":"https://github.com/o/r/pull/8","state":"CLOSED","isCrossRepository":false}]"#,
             r#"[{"url":"https://github.com/o/r/pull/9","state":"OPEN","isCrossRepository":false}]"#,
         ] {
-            std::fs::write(f.root.join("gh"), format!(r#"#!/bin/sh
+            crate::util::write_executable(&f.root.join("gh"), &format!(r#"#!/bin/sh
 case "$2" in
     list)
         [ "$3" = --head=feature ] && [ "$4" = --state=open ] || exit 2
@@ -705,7 +706,7 @@ case "$2" in
     create) touch '{marker}'; printf '%s\n' '{url}' ;;
     *) exit 2 ;;
 esac
-"#, marker = marker.display())).unwrap();
+"#, marker = marker.display()));
             let error = call(&cfg, "pr_open", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
             assert!(error.message().contains("no matching open pull request"), "{error:?}");
             assert!(error.message().contains(url), "{error:?}");
@@ -727,7 +728,7 @@ esac
     fn gh_failure_is_clear() {
         let f = fixture();
         let (cfg, _) = stub(&f, "", 4);
-        std::fs::write(f.root.join("gh"), "#!/bin/sh\necho 'You are not logged in to any GitHub hosts' >&2\nexit 4\n").unwrap();
+        crate::util::write_executable(&f.root.join("gh"), "#!/bin/sh\necho 'You are not logged in to any GitHub hosts' >&2\nexit 4\n");
         let e = call(&cfg, "pr_for", json!({"repo": "demo", "branch": "feature"})).unwrap_err();
         assert!(e.message().contains("not logged in"), "{}", e.message());
     }
@@ -914,9 +915,9 @@ esac
         let state_file = f.root.join("gh-comments.json");
         std::fs::write(&state_file, r#"{"comments":[]}"#).unwrap();
         let script = f.root.join("gh-idemp");
-        std::fs::write(
+        crate::util::write_executable(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  printf '%s %s\\n' \"$1\" \"$2\" >> '{}'\n\
                  if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"view\" ]; then\n\
@@ -934,9 +935,7 @@ esac
                 state_file.display(),
                 state_file.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut cfg = f.cfg.clone();
         cfg.gh = Some(script.to_string_lossy().into_owned());
 
@@ -980,9 +979,9 @@ esac
             "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
         }])
         .to_string();
-        std::fs::write(
+        crate::util::write_executable(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  n=0\n\
                  if [ -f '{c}' ]; then n=$(cat '{c}'); fi\n\
@@ -993,9 +992,7 @@ esac
                 p = pending,
                 g = green,
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut cfg = f.cfg.clone();
         cfg.gh = Some(script.to_string_lossy().into_owned());
 

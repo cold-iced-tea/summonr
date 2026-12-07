@@ -169,9 +169,7 @@
     fn push_rejected_by_hook_is_failed() {
         let f = fixture();
         let hook = f.origin().join("hooks/pre-receive");
-        std::fs::write(&hook, "#!/bin/sh\necho 'protected branch' >&2\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_executable(&hook, "#!/bin/sh\necho 'protected branch' >&2\nexit 1\n");
         call(&f, "merge_ff", json!({"repo": "demo", "branch": "feature"})).unwrap();
         let e = call(&f, "push", json!({"repo": "demo", "branch": "master"})).unwrap_err();
         assert!(matches!(e, Fail::Failed(_)), "{e:?}");
@@ -675,9 +673,7 @@
         let f = fixture();
         let hooks = f.main().join(".git/hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\necho hook says no >&2\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(hooks.join("pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::write_executable(&hooks.join("pre-commit"), "#!/bin/sh\necho hook says no >&2\nexit 1\n");
         std::fs::write(f.feature().join("ok.txt"), "fine").unwrap();
         let e = call(&f, "commit", json!({"repo": "demo", "branch": "feature", "message": "m"})).unwrap_err();
         assert!(e.message().contains("staged") && e.message().contains("nothing was committed"), "{}", e.message());

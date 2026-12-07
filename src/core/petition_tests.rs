@@ -167,13 +167,11 @@ fn held_git_commit_applies_the_reviewed_tree_without_unstaged_changes() {
 #[test]
 fn held_git_commit_does_not_bypass_commit_hooks() {
     use crate::git_fixture::sh;
-    use std::os::unix::fs::PermissionsExt;
     let (h, f, petition) = staged_git_commit();
     let hooks = f.root.join("hooks");
     std::fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::util::write_executable_mode(&hook, "#!/bin/sh\nexit 1\n", "0700");
     sh(&f.main(), &["config", "core.hooksPath", hooks.to_str().unwrap()]);
     let head = sh(&f.feature(), &["rev-parse", "HEAD"]);
     let decided = permit(&h, petition["id"].as_str().unwrap());
@@ -247,20 +245,18 @@ fn held_git_merge_binds_head_sha() {
 }
 
 fn gh_merge_home() -> (Home, crate::git_fixture::Fixture) {
-    use std::os::unix::fs::PermissionsExt;
     let f = crate::git_fixture::fixture();
     let gh = f.root.join("gh-stub");
     std::fs::write(f.main().join("pr-head"), "a".repeat(40)).unwrap();
     std::fs::write(f.main().join("pr-base"), "main").unwrap();
     std::fs::write(f.main().join("pr-base-sha"), "c".repeat(40)).unwrap();
-    std::fs::write(&gh, r#"#!/bin/sh
+    crate::util::write_executable_mode(&gh, r#"#!/bin/sh
 case "$1 $2" in
   'pr view') printf '{"number":7,"state":"OPEN","isCrossRepository":false,"url":"https://github.com/example/repo/pull/7","headRefOid":"%s","baseRefName":"%s","baseRefOid":"%s"}\n' "$(cat pr-head)" "$(cat pr-base)" "$(cat pr-base-sha)" ;;
   'pr merge') printf '%s\n' "$@" > merged ;;
   *) exit 2 ;;
 esac
-"#).unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#, "0700");
     let h = Home::new(&format!("gh: '{}'\nrepos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", gh.display(), f.main().display()));
     (h, f)
 }

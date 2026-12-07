@@ -282,12 +282,10 @@ fn open_pr_creates_then_reports_existing() {
     let f = fixture();
     let gh = f.root.join("gh");
     let state = f.root.join("pr-open");
-    std::fs::write(&gh, format!(
+    crate::util::write_executable(&gh, &format!(
         "#!/bin/sh\nif [ \"$2\" = list ]; then if [ -f '{s}' ]; then printf '[{{\"url\":\"https://github.com/o/r/pull/9\",\"state\":\"OPEN\",\"isCrossRepository\":false}}]'; else printf '[]'; fi; else touch '{s}'; echo https://github.com/o/r/pull/9; fi\n",
         s = state.display()
-    )).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ));
     let h = home(&f, "true", &format!("gh: \"{}\"\n", gh.display()));
     let first = invoke(&h, "open-pr", json!({"repo": "demo", "branch": "feature"}));
     assert_eq!(first["outcome"], "returned", "{first}");

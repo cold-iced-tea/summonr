@@ -1,5 +1,5 @@
+mod common;
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -192,8 +192,7 @@ sys.exit(1)
             log = gh_log.to_string_lossy(),
             state = gh_state.to_string_lossy(),
         );
-        std::fs::write(&gh_script, script).unwrap();
-        std::fs::set_permissions(&gh_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&gh_script, &script);
 
         let cfg_dir = home.join("config");
         std::fs::create_dir_all(&cfg_dir).unwrap();
