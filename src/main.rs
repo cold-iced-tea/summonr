@@ -60,7 +60,7 @@ use rpc::RpcErr;
 use cli::output::count;
 use serde_json::{json, Value};
 use theme::{bold, paint, Ink};
-use util::{fmt_ago, fmt_dur, fmt_offset, now_ms, Config, Paths};
+use util::{fmt_ago, fmt_dur, now_ms, Config, Paths};
 
 fn main() {
     // Let a closed pipe end the process quietly, as other CLI tools do.
@@ -455,16 +455,7 @@ pub(crate) fn list(rows: &Value, empty: &str) {
 
 pub(crate) fn ledger(events: &Value, started: i64) {
     for ev in events.as_array().into_iter().flatten() {
-        let (mark, ink) = theme::event_mark(s(ev, "kind"));
-        println!(
-            "  {} {} {}",
-            paint(
-                Ink::Dim,
-                &fmt_offset(ev["ts"].as_i64().unwrap_or(0) - started)
-            ),
-            paint(ink, mark),
-            cli::output::sanitize_terminal(s(ev, "text"))
-        );
+        cli::output::print_ledger_event(ev, started);
     }
 }
 
