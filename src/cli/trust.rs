@@ -247,8 +247,7 @@ pub(crate) fn trusted_key(op: &Op, client: &mut Client, claimed: &str) -> Result
 pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
     let failed = |why: String, json: bool| -> i32 {
-        let shown = finish(Err::<Value, _>(RpcErr::new("verification_failed", 15, why)), json, |_| {});
-        if shown == 0 { 15 } else { shown }
+        finish(Err::<Value, _>(RpcErr::new("verification_failed", 15, why)), json, |_| {})
     };
     // This core's own chain, optionally checking a mark.
     if p.is_empty() || (p.len() == 1 && p[0].starts_with("summonr-mark:")) {
