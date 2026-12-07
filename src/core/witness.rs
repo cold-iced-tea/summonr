@@ -539,7 +539,7 @@ impl Core {
             }
         }
 
-        Ok(compare_witness_records(&records))
+        Ok(compare_witness_records_with_local(&records, Some(head_seq)))
     }
 }
 
@@ -558,17 +558,50 @@ pub struct WitnessRecord {
     pub valid: bool,
 }
 
-/// Compare a set of witness and local-chain observations for split-view conflicts.
-///
-/// Checks every pair of observations at the same `seq` for differing `hash` or
-/// differing `merkle_root` (when both are present), and notes prefix comparability
-/// when observations are at different sequence numbers.
+/// Compare a set of witness and local-chain observations for split-view and
+/// local-truncation conflicts.
+#[cfg(test)]
 pub fn compare_witness_records(records: &[WitnessRecord]) -> Value {
+    compare_witness_records_with_local(records, None)
+}
+
+/// Compare witness and local-chain observations, explicitly checking whether
+/// the local chain is missing or truncated behind any witnessed sequence.
+pub fn compare_witness_records_with_local(records: &[WitnessRecord], local_head_seq: Option<i64>) -> Value {
     let invalid = records.iter().filter(|r| !r.valid).count();
     let has_local_at = |seq: i64| records.iter().any(|r| r.label == "local" && r.seq == seq);
+    let effective_local_seq = local_head_seq.or_else(|| {
+        records
+            .iter()
+            .filter(|r| r.label == "local")
+            .map(|r| r.seq)
+            .max()
+    });
 
     let mut conflicts = Vec::new();
     let mut prefix_notes = Vec::new();
+
+    if let Some(local_seq) = effective_local_seq {
+        for r in records.iter().filter(|r| r.label != "local" && r.seq > 0) {
+            if !has_local_at(r.seq) {
+                let reason = if local_seq < r.seq {
+                    "local_behind"
+                } else {
+                    "local_missing"
+                };
+                conflicts.push(json!({
+                    "seq": r.seq,
+                    "a": "local",
+                    "b": r.label,
+                    "local_seq": local_seq,
+                    "witnessed_seq": r.seq,
+                    "hash_a": Value::Null,
+                    "hash_b": r.hash,
+                    "reason": reason,
+                }));
+            }
+        }
+    }
 
     for i in 0..records.len() {
         for j in (i + 1)..records.len() {
@@ -600,6 +633,9 @@ pub fn compare_witness_records(records: &[WitnessRecord]) -> Value {
                 }
             } else {
                 let (low, high) = if a.seq < b.seq { (a, b) } else { (b, a) };
+                if low.label == "local" && high.label != "local" && !has_local_at(high.seq) {
+                    continue;
+                }
                 prefix_notes.push(json!({
                     "lower": low.label,
                     "lower_seq": low.seq,
@@ -612,10 +648,15 @@ pub fn compare_witness_records(records: &[WitnessRecord]) -> Value {
     }
 
     let peer_observations = records.iter().filter(|r| r.label != "local").count();
+    let split_view = conflicts.iter().any(|c| c["reason"] == "split_view");
+    let truncated = conflicts
+        .iter()
+        .any(|c| matches!(c["reason"].as_str(), Some("local_behind" | "local_missing")));
     json!({
         "ok": peer_observations > 0 && conflicts.is_empty() && invalid == 0,
         "witnesses": peer_observations,
-        "split_view": !conflicts.is_empty(),
+        "split_view": split_view,
+        "truncated": truncated,
         "invalid": invalid,
         "conflicts": conflicts,
         "prefix_notes": prefix_notes,

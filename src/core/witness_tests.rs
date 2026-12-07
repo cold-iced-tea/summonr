@@ -485,3 +485,73 @@ fn witness_compare_detects_split_view_offline_and_live() {
 
     stop(&[&a1, &a2, &b]);
 }
+
+#[test]
+fn witness_compare_detects_truncation_behind_witnessed_head() {
+    let (a, b) = pair();
+    for i in 1..=6 {
+        run(&b, i);
+    }
+    b.call("witness_to", json!({"peer": "a"})).unwrap();
+
+    // Truncate b's local chain behind the witnessed head (#6 -> #3) and drop
+    // stored countersignatures on the ward side (exact PD-6 / p2 scenario).
+    {
+        let db = b.core.db.lock().unwrap();
+        db.execute("DELETE FROM epitaphs WHERE seq > 3", []).unwrap();
+        db.execute("DELETE FROM witnessings", []).unwrap();
+    }
+
+    let live = b.core.witness_compare(json!({"live": true})).unwrap();
+    assert_eq!(live["ok"], false, "{live}");
+    assert_eq!(live["truncated"], true, "{live}");
+    let conflicts = live["conflicts"].as_array().unwrap();
+    assert!(
+        conflicts.iter().any(|c| {
+            c["reason"] == "local_behind"
+                && c["local_seq"] == 3
+                && c["witnessed_seq"] == 6
+                && c["b"] == "a"
+        }),
+        "{live}"
+    );
+
+    // Even if the entire local chain is wiped (head #0), live compare must still fail.
+    {
+        let db = b.core.db.lock().unwrap();
+        db.execute("DELETE FROM epitaphs", []).unwrap();
+    }
+    let wiped = b.core.witness_compare(json!({"live": true})).unwrap();
+    assert_eq!(wiped["ok"], false, "{wiped}");
+    assert_eq!(wiped["truncated"], true, "{wiped}");
+    let wiped_conflicts = wiped["conflicts"].as_array().unwrap();
+    assert!(
+        wiped_conflicts.iter().any(|c| {
+            c["reason"] == "local_behind"
+                && c["local_seq"] == 0
+                && c["witnessed_seq"] == 6
+        }),
+        "{wiped}"
+    );
+
+    // Verify CLI `--json` exits non-zero (15) with an error envelope (`ok: false`).
+    b.start_server();
+    for _ in 0..200 {
+        if std::os::unix::net::UnixStream::connect(b.core.paths.socket()).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let op = crate::grammar::parse(&[
+        "witness".into(),
+        "compare".into(),
+        "--live".into(),
+        "--json".into(),
+    ])
+    .unwrap();
+    let mut client = crate::rpc::Client::connect(&b.core.paths).unwrap();
+    let exit_code = crate::cli::trust::witness_command(&op, &mut client);
+    assert_eq!(exit_code, 15);
+
+    stop(&[&a, &b]);
+}
