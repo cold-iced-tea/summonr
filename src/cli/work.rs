@@ -656,7 +656,7 @@ steps:
 "#, tasks_json = json!(DEMO_TASKS)))?;
 
     // Exercise the same MCP handler and signed link as `mcp as NAME`
-    // without starting a separate daemon.
+    // without starting a separate core.
     let familiar = core.dispatch("familiar_new", json!({"name": "demo-agent"}))?;
     core.dispatch("familiar_allow", json!({
         "name": "demo-agent", "rituals": ["demo-judge", "demo-write-note", "demo-loop", "demo-commit-work"],

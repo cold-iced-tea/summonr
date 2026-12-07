@@ -196,7 +196,7 @@ impl Client {
         })
     }
 
-    /// Observe without restarting a daemon the user deliberately stopped.
+    /// Observe without restarting a core the user deliberately stopped.
     pub fn connect_existing(paths: &Paths) -> Result<Client, RpcErr> {
         let stream = UnixStream::connect(paths.socket()).map_err(|e| {
             RpcErr::new(
