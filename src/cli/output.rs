@@ -1,5 +1,51 @@
 use serde_json::Value;
 
+/// Neutralize terminal control sequences and Unicode bidi overrides in untrusted
+/// or model-written text before printing to a human terminal.
+///
+/// Keeps `\n` and `\t` verbatim so multi-line or tabular text stays readable;
+/// renders all other C0 controls (including ESC `\x1b` and CR `\r`), DEL/C1
+/// controls (including 8-bit CSI `\u{9B}`), Unicode bidi controls, and `⟦`
+/// itself as `⟦U+XXXX⟧`. Never applied to `--json` envelopes.
+pub(crate) fn sanitize_terminal(text: &str) -> String {
+    sanitize_terminal_inner(text, true)
+}
+
+/// Strict variant used for raw source review (`proposal show`), which also
+/// renders `\t` visibly as `⟦U+0009⟧`.
+pub(crate) fn sanitize_terminal_strict(text: &str) -> String {
+    sanitize_terminal_inner(text, false)
+}
+
+fn sanitize_terminal_inner(text: &str, keep_tab: bool) -> String {
+    let hidden = |c: char| -> bool {
+        if keep_tab && c == '\t' {
+            return false;
+        }
+        matches!(
+            c,
+            '\u{0}'..='\u{9}'
+                | '\u{B}'..='\u{1F}'
+                | '\u{7F}'..='\u{9F}'
+                | '\u{61C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '⟦'
+        )
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            out.push_str(&format!("⟦U+{:04X}⟧", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub(crate) fn grant_scope(grant: &Value) -> String {
     let mut scope = String::new();
     for clause in ["on", "into"] {
@@ -60,5 +106,20 @@ mod tests {
             grant_scope(&json!({"on":{"root":"/tmp/alice's files"}, "into":{"folder":"Done"}})),
             " on root='/tmp/alice'\\''s files' into folder=Done"
         );
+    }
+
+    #[test]
+    fn sanitize_terminal_escapes_controls_and_keeps_newlines_and_tabs() {
+        let raw = "ok\tcol\nnext\x1b[2J\r\u{0007}\u{009B}31m\u{202E}evil⟦";
+        let clean = sanitize_terminal(raw);
+        assert_eq!(
+            clean,
+            "ok\tcol\nnext⟦U+001B⟧[2J⟦U+000D⟧⟦U+0007⟧⟦U+009B⟧31m⟦U+202E⟧evil⟦U+27E6⟧"
+        );
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\u{009B}'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.contains("ok\tcol\nnext"));
     }
 }

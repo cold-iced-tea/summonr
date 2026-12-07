@@ -355,7 +355,7 @@ pub(crate) fn fence_command(op: &Op, client: &mut Client) -> i32 {
                         s(row, "step"),
                         s(row, "operation"),
                         if pending && row["state"] == "dispatched" { "uncertain" } else { s(row, "state") },
-                        row["error"].as_str().unwrap_or("")
+                        super::output::sanitize_terminal(row["error"].as_str().unwrap_or(""))
                     );
                     if pending {
                         println!("  To clear after checking the effect, run `summonr fence clear {}`.", s(row, "fence_key"));
@@ -403,64 +403,9 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             })
         }
         None | Some("list") => finish(client.call("petitions", json!({"status": "pending"})), op.json, |d| {
-            let list = d.as_array().cloned().unwrap_or_default();
-            if list.is_empty() {
-                println!("{}", paint(Ink::Dim, "No petitions await review."));
-                return;
+            for line in petition_list_lines(d) {
+                println!("{line}");
             }
-            rubric(&format!("{} PETITIONS AWAIT", list.len()));
-            if list.len() > 1 {
-                let mut counts = std::collections::BTreeMap::new();
-                for petition in &list {
-                    let group = (s(petition, "ritual"), s(petition, "operation"));
-                    *counts.entry(group).or_insert(0) += 1;
-                }
-                for ((ritual, operation), count) in counts {
-                    println!("  {count:>3} × {ritual} · {operation}");
-                }
-                println!();
-            }
-            for p in &list {
-                let why = p["because"].as_object().and_then(|b| b.values().next()).map(|v| v["reason"].as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-                let ritual = &p["ritual"];
-                let operation = s(p, "operation");
-                let arguments = &p["arguments"];
-                println!("  {}  ·  {}", bold(Ink::Bone, s(p, "id")), fmt_ago(p["created"].as_i64().unwrap_or(0)));
-                match operation {
-                    "authority.grant" => {
-                        println!("    Standing permission for {ritual} until revoked");
-                        println!("    Tool: {}.{}{}", s(arguments, "reagent"),
-                            s(arguments, "action"), super::output::grant_scope(arguments));
-                    }
-                    "rite.gate" | "pact.decide" | "pact.accept" => {
-                        println!("    Forward this decision to {operation} for {ritual}");
-                        println!("    Arguments: {arguments}");
-                    }
-                    _ => {
-                        println!("    One held action by {ritual} in run {}: {operation}", p["summon"]);
-                        println!("    Arguments: {arguments}");
-                        println!("    Permitting authorizes this request only. The core checks the recorded and current grants before acting.");
-                    }
-                }
-                match p["digest"].as_str() {
-                    Some(d) => {
-                        println!("             {}", paint(Ink::Dim, &format!("bound to {d}")));
-                        // Seals are for a person at a terminal, never for parsing.
-                        if theme::tty() {
-                            for row in theme::seal(d).into_iter().flatten() {
-                                println!("             {}", paint(Ink::Gold, &row));
-                            }
-                        }
-                    }
-                    None if p["requires_unbound"] == true => println!("             {}", paint(Ink::Gold, "unbound legacy petition. Permitting requires --unbound.")),
-                    None if p["unbound"] == true => println!("             {}", paint(Ink::Gold, "unbound by the ritual's explicit policy")),
-                    None => {}
-                }
-                if !why.is_empty() {
-                    println!("             {}", paint(Ink::Dim, &why));
-                }
-            }
-            println!("{}", paint(Ink::Dim, "\n  permit: summonr petition permit ID...   or   summonr petition permit all\n  deny:   summonr petition deny ID...     or   summonr petition deny all"));
         }),
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
@@ -471,36 +416,113 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             // A stale petition was refused because its resource changed: a conflict.
             let stale = count(&["stale"]);
             let shown = finish(res, op.json, |d| {
-                let list = d["decided"].as_array().cloned().unwrap_or_default();
-                let waiting = d["waiting"].as_array().map(Vec::as_slice).unwrap_or_default();
-                for id in waiting {
-                    println!("  {id} · Approval recorded. Waiting for the other party.");
-                }
-                if list.is_empty() && waiting.is_empty() {
-                    println!("Nothing was pending.");
-                }
-                for x in list {
-                    let (mark, ink) = match s(&x, "status") {
-                        "applied" => ("✓", Ink::Verdigris),
-                        "denied" => ("⊘", Ink::Dim),
-                        "stale" => ("≠", Ink::Gold),
-                        _ => ("✕", Ink::Rubric),
-                    };
-                    let detail = match x["result"]["evidence"]["class"].as_str() {
-                        Some("observed by the runtime") => format!("observed {} by {}", x["result"]["evidence"]["observed"], s(&x["result"]["evidence"], "by")),
-                        Some(other) => other.to_string(),
-                        None => x["result"]["error"].as_str().unwrap_or("").to_string(),
-                    };
-                    println!("  {} {} {} {} {}", paint(ink, mark), s(&x, "id"), paint(ink, s(&x, "status")), s(&x, "operation"), paint(Ink::Dim, &format!("{} {detail}", x["arguments"])));
-                    if let Some(w) = x["warning"].as_str() {
-                        println!("      {}", paint(Ink::Dim, w));
-                    }
+                for line in petition_decision_lines(d) {
+                    println!("{line}");
                 }
             });
             if shown != 0 { shown } else if bad > 0 { 11 } else if stale > 0 { 5 } else { 0 }
         }
         Some(other) => finish(Err(crate::syntax_at(1, format!("unknown petition operation `{other}`; use `petition`, `petition permit`, or `petition deny`"))), op.json, |_| {}),
     }
+}
+
+fn petition_list_lines(d: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let list = d.as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        out.push(paint(Ink::Dim, "No petitions await review."));
+        return out;
+    }
+    out.push(format!("{} {}", bold(Ink::Rubric, theme::ornament()), bold(Ink::Bone, &format!("{} PETITIONS AWAIT", list.len()))));
+    if list.len() > 1 {
+        let mut counts = std::collections::BTreeMap::new();
+        for petition in &list {
+            let group = (s(petition, "ritual"), s(petition, "operation"));
+            *counts.entry(group).or_insert(0) += 1;
+        }
+        for ((ritual, operation), count) in counts {
+            out.push(format!("  {count:>3} × {ritual} · {operation}"));
+        }
+        out.push(String::new());
+    }
+    for p in &list {
+        let why_raw = p["because"].as_object().and_then(|b| b.values().next()).map(|v| v["reason"].as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+        let why = super::output::sanitize_terminal(&why_raw);
+        let ritual = super::output::sanitize_terminal(&p["ritual"].to_string());
+        let operation = super::output::sanitize_terminal(s(p, "operation"));
+        let arguments = &p["arguments"];
+        let args_safe = super::output::sanitize_terminal(&arguments.to_string());
+        out.push(format!("  {}  ·  {}", bold(Ink::Bone, &super::output::sanitize_terminal(s(p, "id"))), fmt_ago(p["created"].as_i64().unwrap_or(0))));
+        match s(p, "operation") {
+            "authority.grant" => {
+                out.push(format!("    Standing permission for {ritual} until revoked"));
+                out.push(format!("    Tool: {}.{}{}",
+                    super::output::sanitize_terminal(s(arguments, "reagent")),
+                    super::output::sanitize_terminal(s(arguments, "action")),
+                    super::output::sanitize_terminal(&super::output::grant_scope(arguments))));
+            }
+            "rite.gate" | "pact.decide" | "pact.accept" => {
+                out.push(format!("    Forward this decision to {operation} for {ritual}"));
+                out.push(format!("    Arguments: {args_safe}"));
+            }
+            _ => {
+                out.push(format!("    One held action by {ritual} in run {}: {operation}", super::output::sanitize_terminal(&p["summon"].to_string())));
+                out.push(format!("    Arguments: {args_safe}"));
+                out.push("    Permitting authorizes this request only. The core checks the recorded and current grants before acting.".into());
+            }
+        }
+        match p["digest"].as_str() {
+            Some(d) => {
+                out.push(format!("             {}", paint(Ink::Dim, &format!("bound to {}", super::output::sanitize_terminal(d)))));
+                // Seals are for a person at a terminal, never for parsing.
+                if theme::tty() {
+                    for row in theme::seal(d).into_iter().flatten() {
+                        out.push(format!("             {}", paint(Ink::Gold, &row)));
+                    }
+                }
+            }
+            None if p["requires_unbound"] == true => out.push(format!("             {}", paint(Ink::Gold, "unbound legacy petition. Permitting requires --unbound."))),
+            None if p["unbound"] == true => out.push(format!("             {}", paint(Ink::Gold, "unbound by the ritual's explicit policy"))),
+            None => {}
+        }
+        if !why.is_empty() {
+            out.push(format!("             {}", paint(Ink::Dim, &why)));
+        }
+    }
+    out.push(paint(Ink::Dim, "\n  permit: summonr petition permit ID...   or   summonr petition permit all\n  deny:   summonr petition deny ID...     or   summonr petition deny all"));
+    out
+}
+
+fn petition_decision_lines(d: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let list = d["decided"].as_array().cloned().unwrap_or_default();
+    let waiting = d["waiting"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for id in waiting {
+        out.push(format!("  {} · Approval recorded. Waiting for the other party.", super::output::sanitize_terminal(&id.to_string())));
+    }
+    if list.is_empty() && waiting.is_empty() {
+        out.push("Nothing was pending.".into());
+    }
+    for x in list {
+        let (mark, ink) = match s(&x, "status") {
+            "applied" => ("✓", Ink::Verdigris),
+            "denied" => ("⊘", Ink::Dim),
+            "stale" => ("≠", Ink::Gold),
+            _ => ("✕", Ink::Rubric),
+        };
+        let detail_raw = match x["result"]["evidence"]["class"].as_str() {
+            Some("observed by the runtime") => format!("observed {} by {}", x["result"]["evidence"]["observed"], s(&x["result"]["evidence"], "by")),
+            Some(other) => other.to_string(),
+            None => x["result"]["error"].as_str().unwrap_or("").to_string(),
+        };
+        let args_safe = super::output::sanitize_terminal(&x["arguments"].to_string());
+        let detail = super::output::sanitize_terminal(&detail_raw);
+        out.push(format!("  {} {} {} {} {}", paint(ink, mark), super::output::sanitize_terminal(s(&x, "id")), paint(ink, s(&x, "status")), super::output::sanitize_terminal(s(&x, "operation")), paint(Ink::Dim, &format!("{args_safe} {detail}"))));
+        if let Some(w) = x["warning"].as_str() {
+            out.push(format!("      {}", paint(Ink::Dim, &super::output::sanitize_terminal(w))));
+        }
+    }
+    out
 }
 
 
@@ -542,7 +564,7 @@ pub(crate) fn follow_command(op: &Op, client: &mut Client) -> i32 {
                                 &fmt_offset(item["ts"].as_i64().unwrap_or(0) - started.unwrap_or(0))
                             ),
                             paint(ink, mark),
-                            s(item, "text")
+                            super::output::sanitize_terminal(s(item, "text"))
                         );
                     }
                 }
@@ -581,5 +603,62 @@ mod tests {
         assert_eq!(quiet, "0 requests · 0 tokens · 00:01");
         let unknown = progress_line(&root, None, 1000);
         assert!(!unknown.contains("children"), "no tree, no rollup: {unknown}");
+    }
+
+    fn strip_sgr(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn petition_display_escapes_control_sequences() {
+        let list = json!([{
+            "id": "p-esc1",
+            "created": 0,
+            "ritual": "on-call",
+            "summon": "s-1",
+            "operation": "cmd.write",
+            "arguments": {"service": "pay\u{009B}2J\u{202E}evil"},
+            "because": {
+                "decide": {"reason": "looks safe\x1b[2J\x1b[1AArguments: harmless\r\nok\tindented\nline2"}
+            }
+        }]);
+        let rendered = strip_sgr(&petition_list_lines(&list).join("\n"));
+        assert!(!rendered.contains('\x1b'), "raw ESC leaked into petition list:\n{rendered}");
+        assert!(!rendered.contains('\r'), "raw CR leaked into petition list:\n{rendered}");
+        assert!(!rendered.contains('\u{009B}'), "raw CSI leaked into petition list:\n{rendered}");
+        assert!(!rendered.contains('\u{202E}'), "raw RLO bidi leaked into petition list:\n{rendered}");
+        assert!(rendered.contains("⟦U+001B⟧[2J"), "ESC should be rendered visibly:\n{rendered}");
+        assert!(rendered.contains("ok\tindented\nline2"), "tab and newline should be preserved:\n{rendered}");
+
+        let decided = json!({
+            "decided": [{
+                "id": "p-esc1",
+                "status": "failed",
+                "operation": "cmd.write",
+                "arguments": {"service": "pay\u{202E}"},
+                "result": {"error": "boom \x1b[31mred\x1b[0m"},
+                "warning": "warn \x1b[2Jhidden"
+            }],
+            "waiting": []
+        });
+        let dec_rendered = strip_sgr(&petition_decision_lines(&decided).join("\n"));
+        assert!(!dec_rendered.contains('\x1b'), "raw ESC leaked into decision output:\n{dec_rendered}");
+        assert!(!dec_rendered.contains('\u{202E}'), "raw bidi leaked into decision output:\n{dec_rendered}");
+        assert!(dec_rendered.contains("⟦U+001B⟧[31m"), "ESC should be visible:\n{dec_rendered}");
+        assert!(dec_rendered.contains("⟦U+001B⟧[2Jhidden"), "warning ESC should be visible:\n{dec_rendered}");
     }
 }

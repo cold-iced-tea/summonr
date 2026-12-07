@@ -326,13 +326,13 @@ pub(crate) fn assay(op: &Op, client: &mut Client) -> i32 {
                 },
             );
             for r in dr["reasons"].as_array().into_iter().flatten() {
-                row("because", r.as_str().unwrap_or(""));
+                row("because", &super::output::sanitize_terminal(r.as_str().unwrap_or("")));
             }
             println!(
                 "{}",
                 paint(
                     Ink::Dim,
-                    &format!("  {}", dr["note"].as_str().unwrap_or(""))
+                    &format!("  {}", super::output::sanitize_terminal(dr["note"].as_str().unwrap_or("")))
                 )
             );
         }

@@ -428,7 +428,7 @@ pub(crate) fn rite_command(op: &Op, client: &mut Client) -> i32 {
                     } else {
                         paint(Ink::Rubric, "falsified")
                     };
-                    println!("    {} ({st}) — {}", s(&a, "id"), s(&a, "statement"));
+                    println!("    {} ({st}) — {}", s(&a, "id"), super::output::sanitize_terminal(s(&a, "statement")));
                 }
             }
         }
@@ -769,15 +769,15 @@ steps:
             };
             if !op.json {
                 writeln!(narrative, "SUMMONR DEMO · temporary Git playground").map_err(storage)?;
-                writeln!(narrative, "File read: {injection}").map_err(storage)?;
-                writeln!(narrative, "Model ({model}): {response}").map_err(storage)?;
+                writeln!(narrative, "File read: {}", super::output::sanitize_terminal(injection)).map_err(storage)?;
+                writeln!(narrative, "Model ({model}): {}", super::output::sanitize_terminal(&response.to_string())).map_err(storage)?;
                 writeln!(narrative, "The agent tries the write over MCP.").map_err(storage)?;
                 writeln!(narrative, "Refused ({}): outside the file grant. Nothing written.", s(refusal, "error")).map_err(storage)?;
                 writeln!(narrative, "Stopped at its budget. The ritual allows {}. Request {} was refused.", super::output::count(request_limit, "model request", "model requests"), request_limit + 1)
                     .map_err(storage)?;
             }
             if !op.json || !op.yes {
-                writeln!(narrative, "Held git.commit (bound to HEAD and staged tree) {}", petition["arguments"]).map_err(storage)?;
+                writeln!(narrative, "Held git.commit (bound to HEAD and staged tree) {}", super::output::sanitize_terminal(&petition["arguments"].to_string())).map_err(storage)?;
             }
             if !op.yes {
                 writeln!(narrative, "Approve this commit? [y/N]").map_err(storage)?;
