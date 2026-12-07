@@ -4,6 +4,11 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the Ratatui terminal UI (`ratatui` and `crossterm` dependencies) and the no-argument terminal workbench; running `summonr` with no arguments now always prints help and exits `0`.
+- Removed `scry` (`watch`), `daemon` (`panel`), and `console` (`shell`) commands; all six spellings now fail as unknown commands (exit `2`). Live views will return later as dedicated GPUI panel windows.
+
 ### Fixes
 
 - `summonr help COMMAND` lists exit codes in numeric order (`2` before `10`). JSON descriptors are unchanged.

@@ -591,3 +591,27 @@ fn run_dispatch_phases_order_and_routing() {
     assert_eq!(circle_body["ok"], true);
     assert_eq!(circle_body["data"], json!([]));
 }
+
+#[test]
+fn removed_terminal_ui_commands_are_unknown_and_no_args_prints_help() {
+    let home = Home::new();
+
+    // No arguments always prints help and exits 0.
+    let no_args = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .output()
+        .unwrap();
+    assert!(no_args.status.success(), "{no_args:?}");
+    let stdout = String::from_utf8_lossy(&no_args.stdout);
+    assert!(stdout.contains("SUMMONR"), "{stdout}");
+
+    // Every removed terminal UI command (both spellings) returns unknown command (exit 2).
+    for cmd in ["scry", "watch", "daemon", "panel", "console", "shell"] {
+        let err = home.error(&[cmd, "--json"]);
+        assert_eq!(err["code"], "invalid_syntax", "{cmd}: {err}");
+        assert!(
+            err["message"].as_str().unwrap_or("").contains("unknown command"),
+            "{cmd}: {err}"
+        );
+    }
+}

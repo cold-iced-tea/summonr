@@ -1,6 +1,6 @@
 # Org charters
 
-Organization mode turns a single Summonr **core** (daemon) into a multi-principal tree rooted at an offline Ed25519 root key. Every human (**summoner**) and agent (**familiar**) is linked to its parent by a signed **charter**, and its effective scope is the live intersection of its own charter and every ancestor's charter up to the root.
+Organization mode turns a single Summonr **core** into a multi-principal tree rooted at an offline Ed25519 root key. Every human (**summoner**) and agent (**familiar**) is linked to its parent by a signed **charter**, and its effective scope is the live intersection of its own charter and every ancestor's charter up to the root.
 
 Without organization mode, a single-owner core behaves as usual.
 

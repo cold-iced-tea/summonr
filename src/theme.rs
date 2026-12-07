@@ -2,13 +2,11 @@
 //! Colour and ornament are optional; every glyph has an ASCII exit and the
 //! literal state is always shown beside the ritual word.
 
-use ratatui::style::Color;
 use std::io::IsTerminal;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Ink {
     Bone,
-    Rule,
     Dim,
     Rubric,
     Ember,
@@ -20,7 +18,6 @@ pub enum Ink {
 impl Ink {
     fn rgb(self) -> (u8, u8, u8) {
         match self {
-            Ink::Rule => (0x47, 0x50, 0x50),
             Ink::Bone => (0xE8, 0xDE, 0xCB),
             Ink::Dim => (0xAB, 0xAD, 0xA4),
             Ink::Rubric => (0xF0, 0x78, 0x78),
@@ -29,14 +26,6 @@ impl Ink {
             Ink::Verdigris => (0x78, 0xB6, 0xA3),
             Ink::Phosphor => (0xA9, 0xC9, 0x7D),
         }
-    }
-
-    pub fn color(self) -> Color {
-        if plain() {
-            return Color::Reset;
-        }
-        let (r, g, b) = self.rgb();
-        Color::Rgb(r, g, b)
     }
 }
 
@@ -175,17 +164,6 @@ pub fn sun() -> &'static str {
     }
 }
 
-/// A ruled gauge: filled and empty marks for `used` of `max`.
-pub fn gauge(used: u64, max: u64, width: usize) -> (String, String) {
-    let filled = if max == 0 {
-        0
-    } else {
-        ((used.min(max) as f64 / max as f64) * width as f64).round() as usize
-    };
-    let (on, off) = if ascii() { ("#", ".") } else { ("▰", "▱") };
-    (on.repeat(filled), off.repeat(width - filled))
-}
-
 /// One mark per kind of ledger event.
 pub fn event_mark(kind: &str) -> (&'static str, Ink) {
     let a = ascii();
@@ -201,27 +179,6 @@ pub fn event_mark(kind: &str) -> (&'static str, Ink) {
         "release" => (if a { "<" } else { "◁" }, Ink::Dim),
         "banish" => (if a { "x" } else { "⊘" }, Ink::Rubric),
         _ => (if a { "-" } else { "·" }, Ink::Dim),
-    }
-}
-
-/// The instrument supplies its own dark paper; plain mode inherits the terminal.
-pub fn background() -> Color {
-    if plain() {
-        Color::Reset
-    } else {
-        Color::Rgb(20, 24, 27)
-    }
-}
-
-pub fn reduced_motion() -> bool {
-    plain() || std::env::var_os("SUMMONR_REDUCED_MOTION").is_some()
-}
-
-pub fn surface() -> Color {
-    if plain() {
-        Color::Reset
-    } else {
-        Color::Rgb(27, 33, 36)
     }
 }
 

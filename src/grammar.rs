@@ -237,12 +237,6 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
     ("revoke", "disallow", true, "Withdraw matching authority"),
     ("circle", "list", false, "List active summons"),
     (
-        "console",
-        "shell",
-        false,
-        "Open the persistent command workbench with live status",
-    ),
-    (
         "job",
         "queue",
         false,
@@ -283,18 +277,6 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "",
         false,
         "Manage RBAC roles, reagent permissions, and actor bindings",
-    ),
-    (
-        "daemon",
-        "panel",
-        false,
-        "Open the daemon status panel; closing it leaves work running",
-    ),
-    (
-        "scry",
-        "watch",
-        false,
-        "Open the observer; closing it never stops work",
     ),
     ("await", "wait", true, "Block until a summon ends"),
     (
@@ -450,7 +432,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "core",
         "",
         false,
-        "Run the core; `daemon` observes it; `core stop` ends it; `core restart` reloads it",
+        "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it",
     ),
     ("help", "", false, "Show this help"),
     ("version", "", false, "Print the version"),
@@ -493,7 +475,6 @@ const ARITY: &[(&str, Arity)] = &[
     ("grant", Arity::Contextual),
     ("revoke", Arity::Max(1, "revoke takes one ritual name")),
     ("circle", Arity::Max(0, "circle takes no positional arguments")),
-    ("console", Arity::Max(0, "console takes no positional arguments")),
     ("job", Arity::Dispatcher),
     ("reliquary", Arity::Dispatcher),
     ("rite", Arity::Dispatcher),
@@ -501,8 +482,6 @@ const ARITY: &[(&str, Arity)] = &[
     ("operator", Arity::Dispatcher),
     ("org", Arity::Dispatcher),
     ("rbac", Arity::Dispatcher),
-    ("daemon", Arity::Max(0, "daemon takes no positional arguments")),
-    ("scry", Arity::Max(1, "scry takes at most one summon")),
     ("await", Arity::Max(1, "wait takes one summon")),
     ("banish", Arity::Contextual),
     ("revive", Arity::Max(1, "revive takes one summon")),
@@ -1048,8 +1027,7 @@ pub fn parse(args: &[String]) -> Result<Op, ParseError> {
     parse_command(args, false)
 }
 
-/// The executable also enforces restrictions for clauses that the workbench
-/// handles differently.
+/// The executable also enforces per-command clause restrictions.
 pub fn parse_cli(args: &[String]) -> Result<Op, ParseError> {
     parse_command(args, true)
 }
@@ -2086,7 +2064,6 @@ mod tests {
     /// Each pair is the same operation on the ritual surface and the plain
     /// surface. The parser must produce identical operations.
     const PAIRS: &[(&str, &str)] = &[
-        ("console", "shell"),
         ("demo yes", "demo --yes"),
         ("demo repo ./checkout since 2026-12-01", "demo --repo ./checkout --since 2026-12-01"),
         ("demo boundaries", "demo --boundaries"),
@@ -2105,8 +2082,6 @@ mod tests {
         ("job status sorting given offset=100 returning json", "queue status sorting --arg offset=100 --json"),
         ("job item sorting item-1 returning json", "queue item sorting item-1 --json"),
         ("job retry sorting item-1 returning json", "queue retry sorting item-1 --json"),
-        ("daemon", "panel"),
-        ("scry s-1", "watch s-1"),
         (
             "invoke inbox-rite version 3 through ollama/example at temperature=0.2 given count=100 then return json within 5m",
             "run inbox-rite --version 3 --model ollama/example --set temperature=0.2 --arg count=100 --wait --json --timeout 5m",

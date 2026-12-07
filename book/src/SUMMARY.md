@@ -109,7 +109,7 @@
 # Divination, the art of seeing
 
 - [Overview](schools/divination/index.md)
-- [Workbench, observer, and desktop](schools/divination/workbench.md)
+- [Desktop client](schools/divination/desktop.md)
 - [Audit log and evidence](schools/divination/audit-and-evidence.md)
 
 # Necromancy, the art of raising the dead

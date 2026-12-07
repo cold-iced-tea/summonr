@@ -16,7 +16,7 @@
 
 That holds for the processes you run through Summonr. If your agent shares your OS user and shell, the wards bind the rituals it runs, not the agent itself ([isolate your agent](book/src/start/agent-isolation.md)).
 
-Summonr is a language and local daemon for processes that use LLMs. It is **not a library** you import: it runs as a separate background service (the **core**, listening on Unix socket `core.sock`, mode `0600`), and your CLI, scripts, or AI agents talk to it over the command line or MCP (Model Context Protocol). Keeping permission checks, budgets, and approvals outside the program being checked is the point.
+Summonr is a language and background service (the **core**) for processes that use LLMs. It is **not a library** you import: the core listens on Unix socket `core.sock` (mode `0600`), and your CLI, scripts, or AI agents talk to it over the command line or MCP (Model Context Protocol). Keeping permission checks, budgets, and approvals outside the program being checked is the point.
 
 You write a task once as a **ritual** (a versioned YAML or JSON procedure): typed inputs, deterministic built-in steps, bounded model steps, allowed tool scopes, and per-run **mana** (the most a run may spend). Summonr enforces those boundaries in code—never in a prompt—and writes a hash-chained record signed with this core's local Ed25519 key (generated on first start). **Every run is data you keep:** inputs, exact model payloads, replies, and your approval decisions stay in your local SQLite store ready to inspect, replay offline, or sample into test sets.
 
@@ -207,7 +207,7 @@ Read the book online at **https://cold-iced-tea.github.io/summonr/** (or in this
 5. **The eight schools — built today:**
    - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, MCP/Wasm *(an always-on assistant is next)*.
    - **[Abjuration, the study of wards](book/src/schools/abjuration/index.md)** — grants, petitions, mana, fences, RBAC, org charters, agent isolation.
-   - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — workbench, `scry`, desktop, audit log, chain marks, `verify`.
+   - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — desktop, `follow`, audit log, chain marks, `verify`.
    - **[Necromancy, the art of raising the dead](book/src/schools/necromancy/index.md)** — records, receipts, cassettes/replay, `revive`/`recast`, `glean`, `exhume`.
    - **[Alchemy, the craft of testing and refining](book/src/schools/alchemy/index.md)** — `compile`, drills, assays, experiments (`sweep`/`judge`/`weigh`), `attune`.
 6. **The eight schools — next:**

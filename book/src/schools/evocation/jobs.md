@@ -1,6 +1,6 @@
 # Shared jobs
 
-A **shared job** (`summonr job`, plain spelling `summonr queue`) is a durable collection of uniquely identified items processed by multiple worker commands against one pinned ritual. The **core** (daemon) assigns disjoint batches atomically in SQLite transactions and accepts results only from the current, unexpired lease holder.
+A **shared job** (`summonr job`, plain spelling `summonr queue`) is a durable collection of uniquely identified items processed by multiple worker commands against one pinned ritual. The **core** assigns disjoint batches atomically in SQLite transactions and accepts results only from the current, unexpired lease holder.
 
 > **Compute-only boundary:** Shared jobs are for computing results (classifications, extractions, totals). Workers may read and call bounded models, but **cannot perform external writes or create held-write petitions** (including through child rituals). A database lease cannot fence a filesystem or external service.
 

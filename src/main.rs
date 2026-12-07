@@ -47,9 +47,7 @@ mod theme;
 mod tls;
 mod touchstone;
 mod tsa;
-mod tui;
 mod util;
-mod workbench;
 
 pub(crate) use reagents::{
     cmd_reagent, colab_reagent, file_reagent, gh_reagent, git_reagent, http_reagent, lot_reagent, mcp_reagent,
@@ -85,13 +83,6 @@ fn main() {
         note_warning(w, false);
     }
     if args.is_empty() {
-        if theme::tty() {
-            std::process::exit(finish(
-                workbench::run(&paths).map(|_| Value::Null),
-                false,
-                |_| {},
-            ));
-        }
         help(Style::Keyword, false);
         return;
     }
@@ -695,15 +686,12 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 });
             }
             "core" => return core_command(&op, paths),
-            "console" => return finish(workbench::run(paths).map(|_| Value::Null), false, |_| {}),
             "listen" => {
                 return match op.positionals.first() {
                     Some(addr) if op.positionals.len() == 1 => listen::listen(paths, addr),
                     _ => finish(Err(syntax_at(0, "give one address to listen on, such as `listen 0.0.0.0:7744`")), json_out, |_| {}),
                 };
             }
-            "daemon" => return finish(tui::daemon_panel(paths).map(|_| Value::Null), false, |_| {}),
-            "scry" => return finish(tui::run(paths, op.positionals.first().cloned()).map(|_| Value::Null), false, |_| {}),
             "key" => return key_command(&op),
             "demo" => return demo_command(&op, paths),
             "epitaph" if op.positionals.first().map(String::as_str) == Some("verify") => return epitaph_verify_command(&op),

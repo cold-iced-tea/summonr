@@ -6,8 +6,8 @@
 
 Summonr is one binary playing two roles:
 
-- **The core** (`summonr core`): a long-lived local background daemon that owns every **summon** (bounded execution), the SQLite database, grants, petitions, epitaphs, and connections to model backends.
-- **Thin clients** (`run`, `petition`, `scry`, the workbench, `mcp`, and the desktop client): talk to the core over a private local Unix socket (`core.sock`, mode `0600`) using length-prefixed JSON-RPC 2.0 frames.
+- **The core** (`summonr core`): a long-lived local background service that owns every **summon** (bounded execution), the SQLite database, grants, petitions, epitaphs, and connections to model backends.
+- **Thin clients** (`run`, `petition`, `follow`, `mcp`, and the desktop client): talk to the core over a private local Unix socket (`core.sock`, mode `0600`) using length-prefixed JSON-RPC 2.0 frames.
 
 `summonr compile` (keyword spelling: `validate`) is the offline exception: it parses and type-checks a ritual without starting the core.
 
@@ -17,8 +17,8 @@ Summonr is one binary playing two roles:
 >
 > — Michael Moorcock, *Elric of Melniboné*
 
-- **Closing a client never stops work.** Start a long batch, close the terminal, and reconnect later with `summonr`, `summonr scry`, `summonr list` (`circle`), or `summonr wait ID` (`await`).
-- **One source of truth.** The CLI, workbench, observer, desktop client, and MCP agents all read and write through the same core.
+- **Closing a client never stops work.** Start a long batch, close the terminal, and reconnect later with `summonr list` (`circle`), `summonr follow ID` (`tail`), or `summonr wait ID` (`await`).
+- **One source of truth.** The CLI, desktop client, and MCP agents all read and write through the same core.
 - **Stored before observed.** Every event is committed to SQLite before any client sees it. Terminal status and its `summon.finished` audit-log row commit in the same transaction.
 - **Fail-closed crash recovery.** The core acquires an exclusive lock (`core.lock`) before recovery. If the core dies while a summon is running, that summon is marked `interrupted` on the next start—never as `returned`.
 

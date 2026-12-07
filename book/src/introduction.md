@@ -8,7 +8,7 @@
 
 That holds for the processes you run through Summonr. If your agent shares your OS user and shell, the wards bind the rituals it runs, not the agent itself ([isolate your agent](start/agent-isolation.md)).
 
-Summonr is a language and a local daemon (the **core**, listening on Unix socket `core.sock`, mode `0600`) for processes that use large language models. It is **not a library** you embed: your scripts, terminal, and AI agents talk to it over the CLI or MCP (Model Context Protocol), so permission checks, budgets, and approvals run outside the program being checked.
+Summonr is a language and a background service (the **core**, listening on Unix socket `core.sock`, mode `0600`) for processes that use large language models. It is **not a library** you embed: your scripts, terminal, and AI agents talk to it over the CLI or MCP (Model Context Protocol), so permission checks, budgets, and approvals run outside the program being checked.
 
 You write a task down once as a **ritual** (a versioned YAML or JSON procedure): which steps are deterministic code, which steps ask a real model for bounded judgment, what tools and scopes it may touch, and the **mana** (the most a run may spend—per Summonr run, not an agent's own chat loop). Summonr enforces those boundaries in code—never in a model's prompt—and writes a signed, hash-chained record of every run that starts.
 

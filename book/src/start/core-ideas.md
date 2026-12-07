@@ -7,7 +7,7 @@
 ## The philosophy
 
 1. **Processes are written down before they run.** You declare inputs, steps, tools, and ceilings in a versioned file—not ad hoc inside a chat loop.
-2. **Authority lives in code outside the model.** The local **core** (daemon) checks permissions, budgets, and approvals; a prompt can never grant itself a tool.
+2. **Authority lives in code outside the model.** The local **core** checks permissions, budgets, and approvals; a prompt can never grant itself a tool.
 3. **Models judge; code does what has rules.** Parsing, counting, filtering, and arithmetic run in pure deterministic operations; models handle bounded judgment behind a JSON schema.
 4. **Every run leaves evidence and data.** Every run that starts appends a signed receipt (**epitaph**) and stores its inputs, payloads, replies, and your approval decisions locally.
 5. **Trust widens only with evidence and your yes.** Start bounded with zero grants and held writes; widen only after records and assays justify it, and re-confirm whenever a ritual changes.

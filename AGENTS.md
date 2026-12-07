@@ -1,6 +1,6 @@
 # Working on Summonr
 
-Summonr is a Rust CLI and daemon for invoking models as bounded capabilities. Read `README.md` first: it lists what is built and what is not.
+Summonr is a Rust CLI and background service (the core) for invoking models as bounded capabilities. Read `README.md` first: it lists what is built and what is not.
 
 ## Build and test
 
@@ -32,7 +32,6 @@ summonr core stop               # when finished
 - A real model needs Ollama (or an OpenAI-compatible/Anthropic provider configured in `config.yaml`); set `ollama_url` / `OLLAMA_HOST` and use `--model ollama/<name>`.
 - Use the flag spelling and `--json`. Output is one envelope: `{schema_version, ok, data, error, warnings}`. Exit codes: 2 invalid, 3 not found, 4 not authorized, 5 conflict, 7 wait timeout, 8 core unavailable, 10 exhausted, 11 failed, 12 drifted, 13 inconclusive, 14 drill cases failed, 15 verification failed.
 - `summonr help` shows the command groups. `summonr help all` lists every command and clause in both spellings.
-- The workbench (`summonr` with no arguments) and observer (`summonr scry`) needs a terminal; capture it with a detached `tmux` session if you must see it.
 
 ## Using it as a tool
 

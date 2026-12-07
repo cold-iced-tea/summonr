@@ -44,7 +44,6 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **await** (`wait`) | Block until a summon finishes. |
 | **banish** (`stop`) | Signal a running summon to stop while keeping finished checkpoints. |
 | **revive** (`resume`) | Resume an `exhausted`, `cancelled`, or `interrupted` root summon from its last durable checkpoint. |
-| **scry** (`watch`) | Open the live terminal observer UI. |
 
 ## Testing, replay, and drift
 
@@ -80,7 +79,7 @@ The book organizes advanced capabilities into eight schools, each paired with it
 | **Conjuration** | the art of calling helpers (familiars, MCP, sessions, pacts, peers, reliquaries, external MCP/Wasm tools) |
 | **Abjuration** | the study of wards (grants, petitions, mana, fences, path/egress/sandbox rules, authority, RBAC, org charters, limits) |
 | **Evocation** | the art of calling forth (shared jobs, rites, `listen`, and planned triggers) |
-| **Divination** | the art of seeing (`scry`, workbench, observer, desktop, `audit`, `chain`, `witness`, `verify`) |
+| **Divination** | the art of seeing (desktop, `follow`, `audit`, `chain`, `witness`, `verify`) |
 | **Necromancy** | the art of raising the dead (records, logs, history, epitaphs, cassettes/replay, `revive`, `recast`, `glean`, exports) |
 | **Alchemy** | the craft of testing and refining (`compile`, `rehearse`, drills, assays, experiments `sweep`/`judge`/`weigh`, `attune`, `trial`) |
 | **Enchantment** | the craft of imbuing (example banks, prompt tuning against assays, distillation/LoRA — mostly not built yet) |
@@ -98,7 +97,7 @@ The book organizes advanced capabilities into eight schools, each paired with it
 
 ## Outcome words
 
-Scripts should match the lowercase outcome key in JSON. The CLI and observer also show an archaic rubric beside it.
+Scripts should match the lowercase outcome key in JSON. The CLI also shows an archaic rubric beside it.
 
 | Outcome | Rubric | Meaning | Exit code |
 | --- | --- | --- | --- |

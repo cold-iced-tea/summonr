@@ -5,7 +5,7 @@ use crate::util::{Config, Paths};
 use crate::{core, finish, ritual, rubric, s, target};
 use serde_json::{json, Value};
 
-/// Offline compilation: never starts a daemon or contacts a backend.
+/// Offline compilation: never starts the core or contacts a backend.
 pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let file = target(op, "ritual file")?;
     let path = std::path::Path::new(&file);
@@ -377,7 +377,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Testing and experiments", &["assay", "drill", "glean", "sweep", "judge", "weigh", "attune", "demo"]),
     ("Agents, peers and pacts", &["familiar", "possess", "mcp", "peer", "pact", "listen", "witness", "presence", "identity", "key"]),
     ("Organisation", &["org", "operator", "rbac"]),
-    ("The core", &["core", "daemon", "scry", "console", "help", "version"]),
+    ("The core", &["core", "help", "version"]),
 ];
 
 pub(crate) fn help(style: Style, all: bool) {
