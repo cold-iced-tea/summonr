@@ -4,6 +4,24 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.3] — 2026-12-06
+
+### Security
+
+- **`witness compare --live` reports a cut-short local chain.** Before, it said "witnesses agree" after the local epitaph chain was truncated behind a head a witness had countersigned. It now reports `truncated: true`, with `local_behind` or `local_missing` and both sequence numbers. `--json` returns a `chain_truncated` error, exit 15.
+- **Model-written text can't hide what you approve.** Terminal control sequences (ESC/CSI, carriage returns, bidi overrides) in model-written text are shown visibly as `⟦U+XXXX⟧` on the petition, fence, assay, run and session screens. `--json` is unchanged.
+- **`permit all` applies only the petitions you were shown.** `summonr petition permit all` now needs the snapshot the listing prints: `permit all through ID` / `approval permit --all --through ID`. If newer petitions arrived, it's refused with a conflict (exit 5) and nothing is decided. **Breaking:** a bare `permit all` is refused with a hint. `deny all` is unchanged.
+
+### Internal
+
+- Fixed the intermittent "Text file busy" test failures at the cause: a fork race on freshly written test scripts.
+- Small CLI cleanups with no behaviour change: a shared ledger-event renderer, borrowed reply rows, simpler warning assembly and a single possession-greeting decoder.
+
+### Also in this release
+
+The changes listed below, previously under Unreleased, ship in 0.3.3.
+
+
 - `record last`, `logs last`, and `epitaph last` select the latest ended top-level run.
 - Human fence listings show failed and uncertain writes that need attention. Use `--all` for history or `--pending --json` to opt into filtering in scripts.
 - Formatted grant scopes as assignments and grouped the human grant list by ritual and content hash.
