@@ -328,13 +328,13 @@ sys.exit(2)
     fn assert_no_leaked_temp_dirs(&self) {
         let entries: Vec<_> = std::fs::read_dir(&self.tmp_root)
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
         assert!(
             entries.is_empty(),
             "expected no leaked temp dirs in {}, found: {:?}",
             self.tmp_root.display(),
-            entries.iter().map(|e| e.path()).collect::<Vec<_>>()
+            entries.iter().map(std::fs::DirEntry::path).collect::<Vec<_>>()
         );
     }
 }
@@ -464,8 +464,7 @@ fn drill_simulated_install_leaves_binary_untouched() {
     let drill_path = env.root.join("update-summonr-sim.drill.yaml");
     let install_dir = env.install_dir.to_string_lossy();
     let expected_sudo = format!(
-        "sudo install -m 0755 {}/summonr /usr/local/bin/summonr",
-        install_dir
+        "sudo install -m 0755 {install_dir}/summonr /usr/local/bin/summonr"
     );
     let drill_yaml = format!(
         r#"drill: update-summonr-simulated-install
