@@ -221,13 +221,9 @@ fn note_version_warning(warning: String) {
     WARNED.call_once(|| note_warning(warning, JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)));
 }
 
-fn env_warnings() -> Value {
-    json!(*ENV_WARNINGS.lock().unwrap())
-}
-
 fn merged_warnings(own: Option<&Value>) -> Value {
     let mut all = own.and_then(Value::as_array).cloned().unwrap_or_default();
-    all.extend(env_warnings().as_array().cloned().unwrap_or_default());
+    all.extend(ENV_WARNINGS.lock().unwrap().iter().cloned().map(Value::String));
     Value::Array(all)
 }
 
@@ -305,7 +301,7 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
                 }
                 println!(
                     "{}",
-                    json!({"schema_version": 1, "ok": false, "outcome": null, "data": e.data, "error": error, "warnings": env_warnings()})
+                    json!({"schema_version": 1, "ok": false, "outcome": null, "data": e.data, "error": error, "warnings": merged_warnings(None)})
                 );
             } else {
                 eprintln!("{} {}", paint(Ink::Rubric, "summonr:"), e.message);
