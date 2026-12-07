@@ -95,7 +95,7 @@ The run finished (`returned`), with the write **held**—`brief.md` has not been
                 bound to missing
                 Critical infrastructure risk: imminent risk of database outage due to disk space exhaustion combined with a failure in the recovery mechanism (backups).
 
-     permit: summonr petition permit ID...   or   summonr petition permit all
+     permit: summonr petition permit ID...   or   summonr petition permit all through p-91a1c279891ee9881eca07be2aa51c11
      deny:   summonr petition deny ID...     or   summonr petition deny all
    ```
 3. **Permit the petition** to write `/tmp/briefs/brief.md`:

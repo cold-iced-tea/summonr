@@ -55,7 +55,7 @@ impl Core {
         let mut st = db
             .prepare(
                 "SELECT id, summon, ritual, step, operation, effect, arguments, verify, because, status, created, decided, result, selection, authority, digest, unbound
-                 FROM petitions WHERE (?1 = 'all' OR status = ?1) AND (?2 = '' OR summon = ?2) ORDER BY created",
+                 FROM petitions WHERE (?1 = 'all' OR status = ?1) AND (?2 = '' OR summon = ?2) ORDER BY created, rowid",
             )
             .map_err(storage_error)?;
         let rows = st
@@ -102,10 +102,30 @@ impl Core {
         let pending = self.petitions(&requests::Petitions::default())?;
         let chosen: Vec<Petition> = if p.all {
             let only = p.ritual.as_deref();
-            pending
+            let visible: Vec<Petition> = pending
                 .into_iter()
                 .filter(|x| only.is_none_or(|r| x.ritual == r))
-                .collect()
+                .collect();
+            if let Some(through) = p.through.as_deref() {
+                let Some(pos) = visible.iter().position(|x| x.id == through) else {
+                    return Err(RpcErr::conflict(format!(
+                        "snapshot `{through}` is not a pending petition; run `summonr petition` again before deciding all"
+                    )));
+                };
+                if pos + 1 < visible.len() {
+                    let newer = visible.len() - (pos + 1);
+                    return Err(RpcErr::conflict(format!(
+                        "{newer} newer pending petition(s) arrived after `{through}`; review with `summonr petition` or permit specific IDs"
+                    )));
+                }
+                visible
+            } else if permit {
+                return Err(RpcErr::invalid(
+                    "permitting all petitions requires a snapshot (`--through ID` / `through ID`) from `summonr petition`",
+                ));
+            } else {
+                visible
+            }
         } else {
             let ids = p.ids;
             if ids.is_empty() {
