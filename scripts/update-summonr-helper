@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Scoped helper commands for the `update-summonr` ritual.
+
+Each subcommand performs one bounded step with no shell invocation, no sudo,
+and no core restart. The ritual owns validation, control flow, and outcome
+selection; this helper performs the git/cargo/install primitives.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TEMP_PREFIX = "summonr-update-"
+MARKER_NAME = ".summonr-update-temp"
+
+
+def die(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"update-summonr-helper: {msg}\n")
+    sys.exit(code)
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+
+
+def tail_lines(text: str, limit: int = 30) -> str:
+    lines = text.splitlines()
+    return "\n".join(lines[-limit:])
+
+
+def validate_install_dir(raw: str) -> pathlib.Path:
+    if not raw or not raw.startswith("/") or "\x00" in raw:
+        die(f"install_dir must be an absolute path: {raw!r}")
+    if ".." in pathlib.PurePosixPath(raw).parts:
+        die(f"install_dir may not contain '..': {raw!r}")
+    p = pathlib.Path(raw)
+    if not p.is_dir():
+        die(f"install_dir does not exist or is not a directory: {raw!r}")
+    return p
+
+
+def validate_work_dir(raw: str, expected_tag: str | None = None) -> pathlib.Path:
+    if not raw or not raw.startswith("/") or "\x00" in raw:
+        die(f"work_dir must be an absolute path: {raw!r}")
+    if ".." in pathlib.PurePosixPath(raw).parts:
+        die(f"work_dir may not contain '..': {raw!r}")
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    if os.path.islink(raw):
+        die(f"work_dir may not be a symlink: {raw!r}")
+    real = os.path.realpath(raw)
+    parent, base = os.path.split(real)
+    if parent != tmp_root or not base.startswith(TEMP_PREFIX):
+        die(f"work_dir must be a {TEMP_PREFIX}* directory under {tmp_root}: {raw!r}")
+    p = pathlib.Path(real)
+    if not p.is_dir():
+        die(f"work_dir does not exist: {raw!r}")
+    marker = p / MARKER_NAME
+    if marker.is_symlink() or not marker.is_file():
+        die(f"work_dir is missing marker {MARKER_NAME}: {raw!r}")
+    meta = json.loads(marker.read_text(encoding="utf-8"))
+    if expected_tag is not None and meta.get("tag") != expected_tag:
+        die(
+            f"work_dir tag mismatch: marker has {meta.get('tag')!r}, expected {expected_tag!r}"
+        )
+    return p
+
+
+def read_binary_version(binary: pathlib.Path) -> str:
+    proc = subprocess.run(
+        [str(binary), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        die(
+            f"{binary} --version exited {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}",
+            code=1,
+        )
+    out = proc.stdout.strip()
+    if not out.startswith("summonr "):
+        die(f"unexpected --version output from {binary}: {out!r}", code=1)
+    ver = out[len("summonr ") :].strip()
+    if not VERSION_RE.fullmatch(ver):
+        die(f"unparseable version from {binary}: {out!r}", code=1)
+    return ver
+
+
+def cmd_version(args: argparse.Namespace) -> None:
+    install_dir = validate_install_dir(args.install_dir)
+    target = install_dir / "summonr"
+    if not target.exists() and not target.is_symlink():
+        emit({"exists": False, "version": None})
+        return
+    if target.is_symlink() or not target.is_file():
+        die(f"{target} must be a regular file, not a symlink or directory", code=1)
+    ver = read_binary_version(target)
+    emit({"exists": True, "version": ver})
+
+
+def cmd_fetch_tag(args: argparse.Namespace) -> None:
+    tag = args.tag
+    if not TAG_RE.fullmatch(tag):
+        emit({"ok": False, "commit": None, "reason": "tag must match ^v[0-9]+\\.[0-9]+\\.[0-9]+$"})
+        return
+
+    tag_ref = f"refs/tags/{tag}"
+    deref_ref = f"refs/tags/{tag}^{{}}"
+    ls = subprocess.run(
+        ["git", "ls-remote", "--tags", "origin", tag_ref, deref_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls.returncode != 0:
+        die(f"git ls-remote origin failed: {ls.stderr.strip()}", code=1)
+
+    refs: dict[str, str] = {}
+    for line in ls.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2:
+            sha, refname = parts[0].strip(), parts[1].strip()
+            if SHA_RE.fullmatch(sha):
+                refs[refname] = sha
+
+    if tag_ref not in refs:
+        emit({"ok": False, "commit": None, "reason": f"tag `{tag}` not found on origin"})
+        return
+
+    expected_commit = refs.get(deref_ref, refs[tag_ref])
+
+    # Fetch the exact tag object from origin without touching the working tree.
+    fetch = subprocess.run(
+        ["git", "fetch", "--no-tags", "--quiet", "origin", f"{tag_ref}:{tag_ref}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if fetch.returncode != 0:
+        die(f"git fetch origin {tag_ref} failed: {fetch.stderr.strip()}", code=1)
+
+    rev = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{tag_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    local_commit = rev.stdout.strip()
+    if rev.returncode != 0 or local_commit != expected_commit:
+        emit(
+            {
+                "ok": False,
+                "commit": None,
+                "reason": f"fetched tag `{tag}` resolved to `{local_commit}`, expected `{expected_commit}`",
+            }
+        )
+        return
+
+    emit({"ok": True, "commit": expected_commit, "reason": None})
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    tag = args.tag
+    commit = args.commit
+    if not TAG_RE.fullmatch(tag):
+        die(f"invalid tag: {tag!r}")
+    if not SHA_RE.fullmatch(commit):
+        die(f"invalid commit SHA: {commit!r}")
+
+    repo_dir = os.getcwd()
+    work_dir = pathlib.Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
+    src_dir = work_dir / "src"
+    target_dir = work_dir / "target"
+
+    try:
+        marker = work_dir / MARKER_NAME
+        marker.write_text(json.dumps({"tag": tag, "commit": commit}), encoding="utf-8")
+
+        clone = subprocess.run(
+            ["git", "clone", "--no-checkout", "--quiet", repo_dir, str(src_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if clone.returncode != 0:
+            raise RuntimeError(f"git clone failed: {clone.stderr.strip()}")
+
+        checkout = subprocess.run(
+            ["git", "-C", str(src_dir), "checkout", "--detach", "--quiet", commit],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if checkout.returncode != 0:
+            raise RuntimeError(f"git checkout {commit} failed: {checkout.stderr.strip()}")
+
+        head = subprocess.run(
+            ["git", "-C", str(src_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head.returncode != 0 or head.stdout.strip() != commit:
+            raise RuntimeError(f"clean checkout HEAD mismatch: {head.stdout.strip()!r} != {commit!r}")
+
+        env = os.environ.copy()
+        env["CARGO_TARGET_DIR"] = str(target_dir)
+        build = subprocess.run(
+            ["cargo", "build", "--release", "--locked"],
+            cwd=str(src_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if build.returncode != 0:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            emit(
+                {
+                    "passed": False,
+                    "work_dir": None,
+                    "tail": tail_lines(build.stdout + "\n" + build.stderr),
+                }
+            )
+            return
+
+        binary = target_dir / "release" / "summonr"
+        if binary.is_symlink() or not binary.is_file():
+            raise RuntimeError(f"expected built binary at {binary}")
+
+        emit({"passed": True, "work_dir": str(work_dir), "tail": ""})
+    except Exception as exc:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        die(str(exc), code=1)
+
+
+def cmd_test(args: argparse.Namespace) -> None:
+    work_dir = validate_work_dir(args.work_dir)
+    src_dir = work_dir / "src"
+    target_dir = work_dir / "target"
+    if not src_dir.is_dir():
+        shutil.rmtree(work_dir, ignore_errors=True)
+        die(f"missing src directory in {work_dir}", code=1)
+
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    proc = subprocess.run(
+        ["cargo", "test", "--locked"],
+        cwd=str(src_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        emit({"passed": False, "tail": tail_lines(proc.stdout + "\n" + proc.stderr)})
+        return
+
+    emit({"passed": True, "tail": ""})
+
+
+def copy_file_atomic(src: pathlib.Path, dst: pathlib.Path, mode: int | None = None) -> None:
+    if dst.is_symlink():
+        die(f"refusing to overwrite symlink: {dst}", code=1)
+    with open(src, "rb") as rf:
+        data = rf.read()
+    fd = os.open(
+        str(dst),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+        mode if mode is not None else 0o755,
+    )
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+        if mode is not None:
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def fsync_dir(directory: pathlib.Path) -> None:
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def cmd_install(args: argparse.Namespace) -> None:
+    tag = args.tag
+    if not TAG_RE.fullmatch(tag):
+        die(f"invalid tag: {tag!r}")
+    expected_version = tag[1:]
+    work_dir = validate_work_dir(args.work_dir, expected_tag=tag)
+    install_dir = validate_install_dir(args.install_dir)
+
+    built_bin = work_dir / "target" / "release" / "summonr"
+    if built_bin.is_symlink() or not built_bin.is_file():
+        shutil.rmtree(work_dir, ignore_errors=True)
+        die(f"built binary missing: {built_bin}", code=1)
+
+    target_bin = install_dir / "summonr"
+    prev_bin = install_dir / "summonr.prev"
+    prev_tmp = install_dir / "summonr.prev.tmp"
+    new_bin = install_dir / "summonr.new"
+
+    try:
+        for p in (target_bin, prev_bin, prev_tmp, new_bin):
+            if p.is_symlink():
+                die(f"refusing to touch symlink: {p}", code=1)
+
+        copy_file_atomic(built_bin, new_bin, mode=0o755)
+        staged_version = read_binary_version(new_bin)
+        if staged_version != expected_version:
+            die(
+                f"staged {new_bin} reported version {staged_version!r}, expected {expected_version!r}",
+                code=1,
+            )
+
+        backed_up: str | None = None
+        if target_bin.is_file():
+            existing_mode = target_bin.stat().st_mode & 0o777
+            copy_file_atomic(target_bin, prev_tmp, mode=existing_mode)
+            os.replace(prev_tmp, prev_bin)
+            backed_up = str(prev_bin)
+
+        os.replace(new_bin, target_bin)
+        fsync_dir(install_dir)
+
+        installed_version = read_binary_version(target_bin)
+        if installed_version != expected_version:
+            die(
+                f"installed {target_bin} reported version {installed_version!r}, expected {expected_version!r}",
+                code=1,
+            )
+
+        emit(
+            {
+                "installed": True,
+                "version": installed_version,
+                "path": str(target_bin),
+                "backup": backed_up,
+            }
+        )
+    finally:
+        if prev_tmp.exists() and not prev_tmp.is_symlink():
+            prev_tmp.unlink(missing_ok=True)
+        if new_bin.exists() and not new_bin.is_symlink():
+            new_bin.unlink(missing_ok=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    raw = args.work_dir
+    if not raw or not os.path.exists(raw):
+        emit({"cleaned": False})
+        return
+    work_dir = validate_work_dir(raw)
+    shutil.rmtree(work_dir)
+    emit({"cleaned": True})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="update-summonr-helper")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_ver = sub.add_parser("version")
+    p_ver.add_argument("--install-dir", required=True)
+    p_ver.set_defaults(func=cmd_version)
+
+    p_fetch = sub.add_parser("fetch-tag")
+    p_fetch.add_argument("--tag", required=True)
+    p_fetch.set_defaults(func=cmd_fetch_tag)
+
+    p_build = sub.add_parser("build")
+    p_build.add_argument("--tag", required=True)
+    p_build.add_argument("--commit", required=True)
+    p_build.set_defaults(func=cmd_build)
+
+    p_test = sub.add_parser("test")
+    p_test.add_argument("--work-dir", required=True)
+    p_test.set_defaults(func=cmd_test)
+
+    p_install = sub.add_parser("install")
+    p_install.add_argument("--tag", required=True)
+    p_install.add_argument("--work-dir", required=True)
+    p_install.add_argument("--install-dir", required=True)
+    p_install.set_defaults(func=cmd_install)
+
+    p_cleanup = sub.add_parser("cleanup")
+    p_cleanup.add_argument("--work-dir", required=True)
+    p_cleanup.set_defaults(func=cmd_cleanup)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,280 @@
+ritual: update-summonr
+description: Update the installed Summonr binary to a verified release tag from a clean temporary checkout. Never restarts the core or uses sudo.
+inputs:
+  tag: {type: string}
+  install_dir: {type: string}
+reagents:
+  cmd: {select: [read, write]}
+  data: {select: [assert, split, count, get, join, fold, replace, select, coalesce]}
+requires:
+  - {reagent: cmd, action: read, on: {command: update-summonr-version}}
+  - {reagent: cmd, action: read, on: {command: update-summonr-fetch-tag}}
+  - {reagent: cmd, action: read, on: {command: update-summonr-build}}
+  - {reagent: cmd, action: read, on: {command: update-summonr-test}}
+  - {reagent: cmd, action: read, on: {command: update-summonr-cleanup}}
+  - {reagent: cmd, action: write, on: {command: update-summonr-install}}
+mana: {requests: 0, tool_calls: 80, items: 50, time: 30m}
+steps:
+  - id: valid_install_dir
+    assert: starts_with(inputs.install_dir, "/") and not contains(inputs.install_dir, "..") and not ends_with(inputs.install_dir, "/")
+    message: "install_dir must be an absolute directory path without `..` or trailing `/` (got `${inputs.install_dir}`)"
+
+  # 1. Validate tag strictly matches ^v[0-9]+\.[0-9]+\.[0-9]+$ in pure data.
+  - id: dot_parts
+    operation: data.split
+    arguments: {text: "${inputs.tag}", separator: "."}
+  - id: dot_count
+    operation: data.count
+    arguments: {value: "${steps.dot_parts.output}"}
+  - if: starts_with(inputs.tag, "v") and steps.dot_count.output == 3
+    then:
+      - id: p0
+        operation: data.get
+        arguments: {value: "${steps.dot_parts.output}", path: "/0"}
+      - id: p1
+        operation: data.get
+        arguments: {value: "${steps.dot_parts.output}", path: "/1"}
+      - id: p2
+        operation: data.get
+        arguments: {value: "${steps.dot_parts.output}", path: "/2"}
+      - id: v_parts
+        operation: data.split
+        arguments: {text: "${steps.p0.output}", separator: "v"}
+      - id: v_count
+        operation: data.count
+        arguments: {value: "${steps.v_parts.output}"}
+      - id: major
+        operation: data.get
+        arguments: {value: "${steps.v_parts.output}", path: "/1", default: ""}
+      - id: major_len
+        operation: data.count
+        arguments: {value: "${steps.major.output}"}
+      - id: p1_len
+        operation: data.count
+        arguments: {value: "${steps.p1.output}"}
+      - id: p2_len
+        operation: data.count
+        arguments: {value: "${steps.p2.output}"}
+      - id: digits_only
+        operation: data.join
+        arguments:
+          values: ["${steps.major.output}", "${steps.p1.output}", "${steps.p2.output}"]
+          separator: ""
+      - id: non_digits
+        operation: data.fold
+        arguments:
+          values: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+          initial: "${steps.digits_only.output}"
+          operation: data.replace
+          arguments: {text: "${acc}", from: "${item}", to: ""}
+      - id: non_digits_len
+        operation: data.count
+        arguments: {value: "${steps.non_digits.output}"}
+      - if: steps.v_count.output == 2 and steps.major_len.output > 0 and steps.p1_len.output > 0 and steps.p2_len.output > 0 and steps.non_digits_len.output == 0
+        then:
+          - id: syntax_ok_inner
+            operation: data.select
+            arguments: {condition: true, then: true, else: false}
+          - id: expected_version_inner
+            operation: data.join
+            arguments:
+              values: ["${steps.major.output}", "${steps.p1.output}", "${steps.p2.output}"]
+              separator: "."
+  - id: tag_syntax_ok
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.syntax_ok_inner.output}"
+        - false
+  - id: expected_version
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.expected_version_inner.output}"
+        - ""
+
+  # 2-5. Fetch/verify tag, build, test, and install (never touching the working repo).
+  - if: not steps.tag_syntax_ok.output
+    then:
+      - id: s_bad_syntax
+        operation: data.select
+        arguments: {condition: true, then: "bad_tag", else: "bad_tag"}
+    else:
+      - id: old_ver
+        operation: cmd.read
+        arguments:
+          command: update-summonr-version
+          params:
+            install_dir: "${inputs.install_dir}"
+      - id: old_version_read
+        operation: data.get
+        arguments:
+          value: "${steps.old_ver.output}"
+          path: /json/version
+          default: null
+      - id: fetch_tag
+        operation: cmd.read
+        arguments:
+          command: update-summonr-fetch-tag
+          params:
+            tag: "${inputs.tag}"
+      - id: tag_exists
+        operation: data.get
+        arguments:
+          value: "${steps.fetch_tag.output}"
+          path: /json/ok
+          default: false
+      - if: not steps.tag_exists.output
+        then:
+          - id: s_missing_tag
+            operation: data.select
+            arguments: {condition: true, then: "bad_tag", else: "bad_tag"}
+        else:
+          - id: tag_commit
+            operation: data.get
+            arguments:
+              value: "${steps.fetch_tag.output}"
+              path: /json/commit
+          - id: build
+            operation: cmd.read
+            arguments:
+              command: update-summonr-build
+              params:
+                tag: "${inputs.tag}"
+                commit: "${steps.tag_commit.output}"
+          - id: build_ok
+            operation: data.get
+            arguments:
+              value: "${steps.build.output}"
+              path: /json/passed
+              default: false
+          - if: not steps.build_ok.output
+            then:
+              - id: s_build_failed
+                operation: data.select
+                arguments: {condition: true, then: "build_failed", else: "build_failed"}
+            else:
+              - id: work_dir
+                operation: data.get
+                arguments:
+                  value: "${steps.build.output}"
+                  path: /json/work_dir
+              - id: test
+                operation: cmd.read
+                arguments:
+                  command: update-summonr-test
+                  params:
+                    work_dir: "${steps.work_dir.output}"
+              - id: test_ok
+                operation: data.get
+                arguments:
+                  value: "${steps.test.output}"
+                  path: /json/passed
+                  default: false
+              - if: not steps.test_ok.output
+                then:
+                  - id: s_tests_failed
+                    operation: data.select
+                    arguments: {condition: true, then: "tests_failed", else: "tests_failed"}
+                else:
+                  - id: install
+                    operation: cmd.write
+                    arguments:
+                      command: update-summonr-install
+                      params:
+                        tag: "${inputs.tag}"
+                        work_dir: "${steps.work_dir.output}"
+                        install_dir: "${inputs.install_dir}"
+                    verify:
+                      observe: cmd.read
+                      arguments:
+                        command: update-summonr-version
+                        params:
+                          install_dir: "${inputs.install_dir}"
+                      expect:
+                        passed: true
+                        json:
+                          exists: true
+                          version: "${steps.expected_version.output}"
+                  - id: install_simulated
+                    operation: data.get
+                    arguments:
+                      value: "${steps.install.output}"
+                      path: /simulated
+                      default: false
+                  - if: steps.install_simulated.output
+                    then:
+                      - id: cleanup_sim
+                        operation: cmd.read
+                        arguments:
+                          command: update-summonr-cleanup
+                          params:
+                            work_dir: "${steps.work_dir.output}"
+                  - id: installed_ver_raw
+                    operation: data.get
+                    arguments:
+                      value: "${steps.install.output}"
+                      path: /json/version
+                      default: null
+                  - id: new_version_installed
+                    operation: data.coalesce
+                    arguments:
+                      values:
+                        - "${steps.installed_ver_raw.output}"
+                        - "${steps.expected_version.output}"
+                  - id: s_installed
+                    operation: data.select
+                    arguments: {condition: true, then: "installed", else: "installed"}
+                  - id: next_installed
+                    operation: data.get
+                    arguments:
+                      value:
+                        - "summonr core restart"
+                        - "sudo install -m 0755 ${inputs.install_dir}/summonr /usr/local/bin/summonr"
+                      path: ""
+
+  # 6. Assemble result.
+  - id: final_state
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.s_bad_syntax.output}"
+        - "${steps.s_missing_tag.output}"
+        - "${steps.s_build_failed.output}"
+        - "${steps.s_tests_failed.output}"
+        - "${steps.s_installed.output}"
+  - id: final_old_version
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.old_version_read.output}"
+        - null
+  - id: final_new_version
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.new_version_installed.output}"
+        - null
+  - id: final_next
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${steps.next_installed.output}"
+        - []
+
+output_schema:
+  type: object
+  required: [state, old_version, new_version, next]
+  additionalProperties: false
+  properties:
+    state: {type: string, enum: [installed, build_failed, tests_failed, bad_tag]}
+    old_version: {type: [string, "null"]}
+    new_version: {type: [string, "null"]}
+    next:
+      type: array
+      items: {type: string}
+return:
+  state: "${steps.final_state.output}"
+  old_version: "${steps.final_old_version.output}"
+  new_version: "${steps.final_new_version.output}"
+  next: "${steps.final_next.output}"
