@@ -114,7 +114,7 @@ pub(crate) fn grant_check_command(op: &Op, client: &mut rpc::Client) -> i32 {
             let res = client.call("grant_check", json!({"ritual": ritual}));
             finish(res, json_out, |d| {
                 for r in d["rituals"].as_array().into_iter().flatten() {
-                    let missing = r["missing"].as_array().cloned().unwrap_or_default();
+                    let missing = r["missing"].as_array().map(Vec::as_slice).unwrap_or_default();
                     let state = match (missing.is_empty(), r["called_by"].as_str()) {
                         (true, _) => paint(Ink::Verdigris, "granted"),
                         (false, Some(by)) => paint(Ink::Dim, &format!("runs under {by}'s grants; needs these only if invoked directly")),
@@ -149,7 +149,7 @@ pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 
                 } else {
                     ("revoked", "Revoked")
                 };
-                let items = d[key].as_array().cloned().unwrap_or_default();
+                let items = d[key].as_array().map(Vec::as_slice).unwrap_or_default();
                 if items.is_empty() {
                     println!("Nothing matched.");
                 }
@@ -157,9 +157,9 @@ pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 
                     println!(
                         "{word} {} {}.{}{}",
                         s(d, "ritual"),
-                        s(&g, "reagent"),
-                        s(&g, "action"),
-                        paint(Ink::Dim, &cli::output::grant_scope(&g))
+                        s(g, "reagent"),
+                        s(g, "action"),
+                        paint(Ink::Dim, &cli::output::grant_scope(g))
                     );
                 }
             })

@@ -107,6 +107,16 @@ pub(crate) struct PossessedSession {
     pub familiar: String,
 }
 
+impl PossessedSession {
+    fn from_greeting(socket: std::path::PathBuf, greeting: &Value) -> Option<Self> {
+        Some(Self {
+            socket,
+            familiar: greeting["familiar"].as_str()?.to_owned(),
+            user: greeting["user"].as_str().unwrap_or("").to_owned(),
+        })
+    }
+}
+
 /// Detect whether the plain CLI is running inside a possessed session.
 ///
 /// Never auto-starts a core. If `SUMMONR_SOCKET` is set, the session is
@@ -138,29 +148,18 @@ pub(crate) fn possessed_session(paths: &Paths) -> Result<Option<PossessedSession
                 )
             })?;
             crate::rpc::report_core_version(&who);
-            let familiar = who["familiar"]
-                .as_str()
-                .ok_or_else(|| RpcErr::new("not_authorized", 4, "agent.sock did not return a familiar identity"))?
-                .to_string();
-            let user = who["user"].as_str().unwrap_or("").to_string();
-            return Ok(Some(PossessedSession {
-                socket: sock,
-                user,
-                familiar,
-            }));
+            return PossessedSession::from_greeting(sock, &who).map(Some).ok_or_else(|| {
+                RpcErr::new("not_authorized", 4, "agent.sock did not return a familiar identity")
+            });
         }
     }
     if !paths.socket().exists() {
         if let Some(sock) = crate::link::discover_agent_socket(paths) {
             if let Ok(mut client) = Client::connect_socket(&sock) {
                 if let Ok(who) = client.call("agent_whoami", json!({})) {
-                    if let Some(familiar) = who["familiar"].as_str() {
+                    if let Some(session) = PossessedSession::from_greeting(sock, &who) {
                         crate::rpc::report_core_version(&who);
-                        return Ok(Some(PossessedSession {
-                            socket: sock,
-                            user: who["user"].as_str().unwrap_or("").to_string(),
-                            familiar: familiar.to_string(),
-                        }));
+                        return Ok(Some(session));
                     }
                 }
             }

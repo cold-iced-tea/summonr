@@ -77,12 +77,12 @@ pub(crate) fn grimoire_command(op: &Op, client: &mut rpc::Client) -> i32 {
                 finish(res, json_out, |d| {
                     rubric(&format!("{} · version {}", s(d, "ritual"), d["version"]));
                     row("hash", s(d, "hash"));
-                    let grants = d["grants"].as_array().cloned().unwrap_or_default();
+                    let grants = d["grants"].as_array().map(Vec::as_slice).unwrap_or_default();
                     if grants.is_empty() {
                         row("grants", "none");
                     }
                     for g in grants {
-                        row("grant", &format!("{}.{}{}", s(&g, "reagent"), s(&g, "action"), cli::output::grant_scope(&g)));
+                        row("grant", &format!("{}.{}{}", s(g, "reagent"), s(g, "action"), cli::output::grant_scope(g)));
                     }
                     match d["baseline"].as_object() {
                         Some(b) => row(
@@ -112,14 +112,14 @@ pub(crate) fn grimoire_command(op: &Op, client: &mut rpc::Client) -> i32 {
                 |_| {},
             ),
             None => finish(client.call("rituals", json!({})), json_out, |d| {
-                let rows = d.as_array().cloned().unwrap_or_default();
+                let rows = d.as_array().map(Vec::as_slice).unwrap_or_default();
                 if rows.is_empty() {
                     println!("{}", paint(Ink::Dim, "The grimoire is empty. To inscribe a ritual, run `summonr inscribe ./ritual.yaml`."));
                 }
                 for r in rows {
                     println!(
                         "{} {} {}",
-                        bold(Ink::Bone, &format!("{:<22}", s(&r, "ritual"))),
+                        bold(Ink::Bone, &format!("{:<22}", s(r, "ritual"))),
                         paint(Ink::Gold, &format!("v{}", r["version"])),
                         paint(
                             Ink::Dim,
@@ -135,8 +135,8 @@ pub(crate) fn grimoire_command(op: &Op, client: &mut rpc::Client) -> i32 {
                             )
                         )
                     );
-                    if !s(&r, "description").is_empty() {
-                        println!("  {}", paint(Ink::Dim, s(&r, "description")));
+                    if !s(r, "description").is_empty() {
+                        println!("  {}", paint(Ink::Dim, s(r, "description")));
                     }
                 }
             }),
