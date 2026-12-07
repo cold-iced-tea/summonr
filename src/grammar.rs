@@ -42,6 +42,8 @@ pub struct Op {
     pub against: Option<String>,
     /// A public key (`ed25519:…`) for `familiar add` or `peer add`.
     pub key: Option<String>,
+    /// Hardware-backed OpenSSH key path for owner presence (`presence PATH` / `--presence PATH`).
+    pub presence: Option<String>,
     /// A peer core's URL for `peer add`.
     pub url: Option<String>,
     /// A CA certificate file for checking RFC 3161 timestamps with `verify`.
@@ -353,6 +355,12 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Witnessing: PEER to submit this chain, accept NAME key K, list, drop NAME, tsa URL",
     ),
     (
+        "presence",
+        "",
+        false,
+        "Manage hardware-key owner presence: enroll, status, remove, reset",
+    ),
+    (
         "verify",
         "",
         true,
@@ -508,6 +516,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("epitaph", Arity::Contextual),
     ("chain", Arity::Max(1, "chain takes no arguments or `mark`")),
     ("witness", Arity::Dispatcher),
+    ("presence", Arity::Dispatcher),
     ("verify", Arity::Max(2, "verify takes at most a file and a chain mark")),
     ("listen", Arity::Max(1, "listen takes one address")),
     ("identity", Arity::Max(0, "identity takes no positional arguments")),
@@ -636,6 +645,7 @@ fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
             | "recording"
             | "replaying"
             | "key"
+            | "presence"
             | "url"
             | "via"
             | "socket"
@@ -835,6 +845,7 @@ const KEYWORDS: &[&str] = &[
     "brief",
     "tethered",
     "key",
+    "presence",
     "url",
     "via",
     "socket",
@@ -1262,6 +1273,7 @@ fn validate_command_constraints(
         json: op.json,
         confirm: true,
         expected_hash: op.expected_hash.clone(),
+        presence: op.presence.clone(),
         ..Op::default()
     })) {
         return Err(cur.err(
@@ -1427,8 +1439,8 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
         ("replaying", verb == "invoke", "replaying is valid only with invoke"),
         ("simulating", verb == "invoke", "simulating is valid only with invoke"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
-        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org"),
-            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, or org"),
+        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org" | "presence"),
+            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, org, or presence"),
         ("via", verb == "mcp", "via is valid only with mcp"),
         ("socket", verb == "mcp", "socket is valid only with mcp"),
         ("url", verb == "peer", "url is valid only with peer add"),
@@ -1558,6 +1570,7 @@ fn parse_clauses(
                 "brief" => "brief",
                 "cancel-on-drop" => "tethered",
                 "key" => "key",
+                "presence" => "presence",
                 "url" => "url",
                 "via" => "via",
                 "socket" => "socket",
@@ -1685,6 +1698,7 @@ fn parse_value_clause(
         "as" => (&mut op.name, "as inbox-rite", "the name"),
         "to" => (&mut op.task, "to \"task text\"", "the task"),
         "key" => (&mut op.key, "key ed25519:…", "the key"),
+        "presence" => (&mut op.presence, "presence ~/.ssh/id_ed25519_sk", "the presence key"),
         "tsa-ca" => (&mut op.tsa_ca, "tsa-ca ./ca.pem", "the timestamp CA file"),
         "via" => (&mut op.via, "via lab", "the peer"),
         "socket" => (&mut op.socket, "socket /run/summonr-agents/agent.sock", "the agent socket path"),
@@ -1942,6 +1956,7 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "attuning", "attune", &op.attune);
     pair(&mut out, "because", "reason", &op.reason);
     pair(&mut out, "key", "key", &op.key);
+    pair(&mut out, "presence", "presence", &op.presence);
     pair(&mut out, "parent", "parent", &op.parent);
     pair(&mut out, "scope", "scope", &op.scope);
     pair(&mut out, "template", "template", &op.template);
@@ -2135,6 +2150,11 @@ mod tests {
         ("identity", "whoami"),
         ("epitaph s-1", "receipt s-1"),
         ("witness accept b key ed25519:x", "witness accept b --key ed25519:x"),
+        ("presence enroll key ./id_ed25519_sk.pub", "presence enroll --key ./id_ed25519_sk.pub"),
+        ("presence status", "presence status"),
+        ("presence remove sk-ed25519:abc presence ./id_ed25519_sk", "presence remove sk-ed25519:abc --presence ./id_ed25519_sk"),
+        ("presence reset", "presence reset"),
+        ("grant inbox-rite confirm hash reviewed presence ./id_ed25519_sk", "allow inbox-rite --confirm --hash reviewed --presence ./id_ed25519_sk"),
         ("verify ./c.json tsa-ca ./ca.pem", "verify ./c.json --tsa-ca ./ca.pem"),
         ("listen 0.0.0.0:7744", "serve-signed 0.0.0.0:7744"),
         ("mcp as codex via lab", "mcp --name codex --via lab"),

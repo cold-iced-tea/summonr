@@ -22,6 +22,11 @@ fn owner_command(op: &Op) -> bool {
         "familiar" => matches!(action, Some("new" | "allow" | "grant")),
         "possess" => action != Some("list"),
         "org" => matches!(action, Some("activate" | "admit" | "charter")),
+        "presence" => matches!(action, Some("enroll" | "remove" | "reset" | "write-policy")),
+        "witness" => matches!(action, Some("accept" | "drop")),
+        "peer" => matches!(action, Some("add" | "remove")),
+        "fence" => action == Some("clear"),
+        "pact" => matches!(action, Some("agree" | "accept" | "admit")),
         _ => false,
     }
 }
