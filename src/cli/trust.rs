@@ -137,31 +137,64 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
                 json!({"peers": peers, "live": op.live})
             };
             let res = client.call("witness_compare", args);
-            let ok = res.as_ref().map(|d| d["ok"] == true).unwrap_or(false);
-            let no_witnesses = res
-                .as_ref()
-                .map(|d| d["witnesses"].as_u64() == Some(0))
-                .unwrap_or(false);
-            let code = finish(res, op.json, |d| {
-                if d["witnesses"].as_u64() == Some(0) {
-                    println!("{} no witnesses to compare", paint(Ink::Gold, "?"));
-                } else if d["ok"] == true {
-                    println!("{} witnesses agree (no split views detected)", paint(Ink::Verdigris, "✓"));
-                } else {
-                    println!("{} witness comparison failed (split_view={}, invalid={})", paint(Ink::Rubric, "✕"), d["split_view"], d["invalid"]);
-                    for c in d["conflicts"].as_array().into_iter().flatten() {
-                        println!("  #{} {} ({}) vs {} ({})", c["seq"], c["a"], c["hash_a"], c["b"], c["hash_b"]);
+            match res {
+                Err(e) => finish(Err(e), op.json, |_| {}),
+                Ok(d) => {
+                    let no_witnesses = d["witnesses"].as_u64() == Some(0);
+                    let ok = d["ok"] == true;
+                    if no_witnesses {
+                        if op.json {
+                            let err = RpcErr::new("no_witnesses", 13, "no witnesses to compare").with(d);
+                            let code = finish(Err(err), true, |_| {});
+                            if code != 0 { code } else { 13 }
+                        } else {
+                            println!("{} no witnesses to compare", paint(Ink::Gold, "?"));
+                            13
+                        }
+                    } else if ok {
+                        finish(Ok(d), op.json, |_| {
+                            println!("{} witnesses agree (no split views detected)", paint(Ink::Verdigris, "✓"));
+                        })
+                    } else if op.json {
+                        let (err_code, msg) = witness_compare_error(&d);
+                        let err = RpcErr::new(err_code, 15, msg).with(d);
+                        let code = finish(Err(err), true, |_| {});
+                        if code != 0 { code } else { 15 }
+                    } else {
+                        println!(
+                            "{} witness comparison failed (split_view={}, truncated={}, invalid={})",
+                            paint(Ink::Rubric, "✕"),
+                            d["split_view"],
+                            d["truncated"],
+                            d["invalid"],
+                        );
+                        for c in d["conflicts"].as_array().into_iter().flatten() {
+                            match c["reason"].as_str() {
+                                Some("local_behind") => println!(
+                                    "  local chain behind witness {} (local #{}, witnessed #{})",
+                                    s(c, "b"),
+                                    c["local_seq"],
+                                    c["witnessed_seq"],
+                                ),
+                                Some("local_missing") => println!(
+                                    "  local chain missing epitaph #{} witnessed by {} (local head #{})",
+                                    c["witnessed_seq"],
+                                    s(c, "b"),
+                                    c["local_seq"],
+                                ),
+                                _ => println!(
+                                    "  #{} {} ({}) vs {} ({})",
+                                    c["seq"],
+                                    c["a"],
+                                    c["hash_a"],
+                                    c["b"],
+                                    c["hash_b"],
+                                ),
+                            }
+                        }
+                        15
                     }
                 }
-            });
-            if code != 0 {
-                code
-            } else if no_witnesses {
-                13
-            } else if ok {
-                0
-            } else {
-                15
             }
         }
         (Some(peer), 1) => finish(client.call("witness_to", json!({"peer": peer})), op.json, |d| {
@@ -173,6 +206,27 @@ pub(crate) fn witness_command(op: &Op, client: &mut Client) -> i32 {
             |_| {},
         ),
     }
+}
+
+fn witness_compare_error(d: &Value) -> (&'static str, String) {
+    if let Some(c) = d["conflicts"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|c| matches!(c["reason"].as_str(), Some("local_behind" | "local_missing"))))
+    {
+        let peer = s(c, "b");
+        let local_seq = c["local_seq"].as_i64().unwrap_or(0);
+        let witnessed_seq = c["witnessed_seq"].as_i64().unwrap_or(0);
+        let msg = if c["reason"] == "local_behind" {
+            format!("local chain head #{local_seq} is behind witness `{peer}` (#{witnessed_seq})")
+        } else {
+            format!("local chain is missing epitaph #{witnessed_seq} witnessed by `{peer}` (local head #{local_seq})")
+        };
+        return ("chain_truncated", msg);
+    }
+    if d["split_view"] == true {
+        return ("split_view", "witness split view detected".into());
+    }
+    ("witness_invalid", "witness signature verification failed".into())
 }
 
 /// The key a file must verify against: `key K`, or this core's own key or a
