@@ -6,7 +6,7 @@ use crate::util::{Config, Paths};
 use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,127 +177,102 @@ fn parse_version_str(stdout: &str) -> Option<String> {
     Some(line.strip_prefix("summonr ").unwrap_or(line).trim().to_string())
 }
 
-pub(crate) fn run_checks(
+struct CheckedConfig {
+    group_name: String,
+    sock_dir: PathBuf,
+    targets: Vec<(String, String)>,
+}
+
+struct MachineState {
+    owner: String,
+    group_name: String,
+    group_info: Option<GroupInfo>,
+    familiars_res: Result<Vec<(String, bool)>, String>,
+    poss_path: String,
+    owner_ver: String,
+}
+
+fn check_config(
     paths: &Paths,
+    owner: &str,
     filter_familiar: Option<&str>,
     probe: &dyn CheckProbe,
-) -> Vec<CheckResult> {
-    let mut results = Vec::new();
-    let owner = probe.owner_name();
-    let owner_uid = probe.owner_uid();
+    results: &mut Vec<CheckResult>,
+) -> Option<CheckedConfig> {
+    let fail = |detail: String, results: &mut Vec<CheckResult>| -> Option<CheckedConfig> {
+        results.push(CheckResult::fail(
+            "config",
+            None,
+            detail,
+            config_yaml_fix(paths, owner, filter_familiar),
+        ));
+        for id in ["group", "owner_in_group", "socket_dir", "tmpfiles", "core"] {
+            results.push(CheckResult::skip(id, None, "depends on: config"));
+        }
+        None
+    };
 
-    // 1. config
     let cfg = match probe.load_config(paths) {
         Ok(c) => c,
-        Err(e) => {
-            results.push(CheckResult::fail(
-                "config",
-                None,
-                format!("config.yaml failed to parse: {e}"),
-                config_yaml_fix(paths, &owner, filter_familiar),
-            ));
-            for id in ["group", "owner_in_group", "socket_dir", "tmpfiles", "core"] {
-                results.push(CheckResult::skip(id, None, "depends on: config"));
-            }
-            return results;
-        }
+        Err(e) => return fail(format!("config.yaml failed to parse: {e}"), results),
     };
-
     let Some(agents) = cfg.agents.as_ref() else {
-        results.push(CheckResult::fail(
-            "config",
-            None,
-            "no `agents:` section in config.yaml",
-            config_yaml_fix(paths, &owner, filter_familiar),
-        ));
-        for id in ["group", "owner_in_group", "socket_dir", "tmpfiles", "core"] {
-            results.push(CheckResult::skip(id, None, "depends on: config"));
-        }
-        return results;
+        return fail("no `agents:` section in config.yaml".into(), results);
     };
-
     if agents.group.trim().is_empty() {
-        results.push(CheckResult::fail(
-            "config",
-            None,
-            "`agents.group` is empty in config.yaml",
-            config_yaml_fix(paths, &owner, filter_familiar),
-        ));
-        for id in ["group", "owner_in_group", "socket_dir", "tmpfiles", "core"] {
-            results.push(CheckResult::skip(id, None, "depends on: config"));
-        }
-        return results;
+        return fail("`agents.group` is empty in config.yaml".into(), results);
     }
 
-    let targets: Vec<(String, String)> = match filter_familiar {
-        Some(name) => agents
-            .users
-            .iter()
-            .filter(|(_, binding)| binding.familiar == name)
-            .map(|(u, b)| (u.clone(), b.familiar.clone()))
-            .collect(),
-        None => agents
-            .users
-            .iter()
-            .map(|(u, b)| (u.clone(), b.familiar.clone()))
-            .collect(),
-    };
-
+    let targets: Vec<(String, String)> = agents
+        .users
+        .iter()
+        .filter(|(_, b)| filter_familiar.is_none_or(|name| b.familiar == name))
+        .map(|(u, b)| (u.clone(), b.familiar.clone()))
+        .collect();
     if targets.is_empty() {
         let detail = match filter_familiar {
             Some(name) => format!("familiar `{name}` is not mapped under `agents.users` in config.yaml"),
             None => "`agents.users` has no mapped OS users in config.yaml".into(),
         };
-        results.push(CheckResult::fail(
-            "config",
-            None,
-            detail,
-            config_yaml_fix(paths, &owner, filter_familiar),
-        ));
-        for id in ["group", "owner_in_group", "socket_dir", "tmpfiles", "core"] {
-            results.push(CheckResult::skip(id, None, "depends on: config"));
-        }
-        return results;
+        return fail(detail, results);
     }
 
-    let group_name = agents.group.as_str();
+    let group_name = agents.group.clone();
     let sock_dir = paths.agent_socket_dir(agents);
     let config_detail = match filter_familiar {
         Some(name) => format!("agents: configured (group `{group_name}`, `{}` -> `{name}`)", targets[0].0),
         None => format!("agents: configured (group `{group_name}`, {})", super::output::count(targets.len() as u64, "user", "users")),
     };
     results.push(CheckResult::ok("config", None, config_detail));
+    Some(CheckedConfig { group_name, sock_dir, targets })
+}
 
-    // 2. group
+fn check_machine(
+    paths: &Paths,
+    owner: String,
+    cfg: &CheckedConfig,
+    probe: &dyn CheckProbe,
+    results: &mut Vec<CheckResult>,
+) -> MachineState {
+    let owner_uid = probe.owner_uid();
+    let group_name = cfg.group_name.as_str();
+    let sock_dir = &cfg.sock_dir;
+
+    // group
     let group_info = probe.lookup_group(group_name);
     if let Some(ref g) = group_info {
-        results.push(CheckResult::ok(
-            "group",
-            None,
-            format!("group `{group_name}` exists (gid {})", g.gid),
-        ));
+        results.push(CheckResult::ok("group", None, format!("group `{group_name}` exists (gid {})", g.gid)));
     } else {
-        results.push(CheckResult::fail(
-            "group",
-            None,
-            format!("group `{group_name}` does not exist"),
-            format!("sudo groupadd {group_name}"),
-        ));
+        results.push(CheckResult::fail("group", None, format!("group `{group_name}` does not exist"), format!("sudo groupadd {group_name}")));
     }
 
-    // 3. owner_in_group
+    // owner_in_group
     if let Some(ref g) = group_info {
-        let session = probe.session_gids();
-        if session.contains(&g.gid) {
-            results.push(CheckResult::ok(
-                "owner_in_group",
-                None,
-                format!("`{owner}` is in `{group_name}` in this session"),
-            ));
+        if probe.session_gids().contains(&g.gid) {
+            results.push(CheckResult::ok("owner_in_group", None, format!("`{owner}` is in `{group_name}` in this session")));
         } else {
             let owner_primary_gid = probe.lookup_user(&owner).map(|u| u.gid);
-            let in_etc_group =
-                owner_primary_gid == Some(g.gid) || g.members.iter().any(|m| m == &owner);
+            let in_etc_group = owner_primary_gid == Some(g.gid) || g.members.iter().any(|m| m == &owner);
             if in_etc_group {
                 results.push(CheckResult::fail(
                     "owner_in_group",
@@ -318,20 +293,10 @@ pub(crate) fn run_checks(
         results.push(CheckResult::skip("owner_in_group", None, "depends on: group"));
     }
 
-    // 4. socket_dir
-    let dir_fix = format!(
-        "sudo install -d -m 0750 -o {owner} -g {group_name} {}",
-        sock_dir.display()
-    );
-    match probe.stat_path(&sock_dir) {
-        None => {
-            results.push(CheckResult::fail(
-                "socket_dir",
-                None,
-                format!("{} does not exist", sock_dir.display()),
-                dir_fix,
-            ));
-        }
+    // socket_dir
+    let dir_fix = format!("sudo install -d -m 0750 -o {owner} -g {group_name} {}", sock_dir.display());
+    match probe.stat_path(sock_dir) {
+        None => results.push(CheckResult::fail("socket_dir", None, format!("{} does not exist", sock_dir.display()), dir_fix)),
         Some(st) => {
             let mut problems = Vec::new();
             if !st.is_dir {
@@ -341,323 +306,242 @@ pub(crate) fn run_checks(
                 problems.push(format!("owner uid is {} (expected {owner_uid})", st.uid));
             }
             match group_info.as_ref() {
-                Some(g) if st.gid != g.gid => {
-                    problems.push(format!("group gid is {} (expected {})", st.gid, g.gid));
-                }
-                None => {
-                    problems.push(format!("group `{group_name}` does not exist"));
-                }
+                Some(g) if st.gid != g.gid => problems.push(format!("group gid is {} (expected {})", st.gid, g.gid)),
+                None => problems.push(format!("group `{group_name}` does not exist")),
                 _ => {}
             }
             if (st.mode & 0o777) != 0o750 {
                 problems.push(format!("mode is {:04o} (expected 0750)", st.mode & 0o777));
             }
             if problems.is_empty() {
-                results.push(CheckResult::ok(
-                    "socket_dir",
-                    None,
-                    format!("{} ({owner}:{group_name}, 0750)", sock_dir.display()),
-                ));
+                results.push(CheckResult::ok("socket_dir", None, format!("{} ({owner}:{group_name}, 0750)", sock_dir.display())));
             } else {
-                results.push(CheckResult::fail(
-                    "socket_dir",
-                    None,
-                    format!("{}: {}", sock_dir.display(), problems.join("; ")),
-                    dir_fix,
-                ));
+                results.push(CheckResult::fail("socket_dir", None, format!("{}: {}", sock_dir.display(), problems.join("; ")), dir_fix));
             }
         }
     }
 
-    // 5. tmpfiles (warning only, never a fail)
+    // tmpfiles (warning only, never a fail)
     if sock_dir.starts_with("/run") {
-        if let Some(conf) = probe.find_tmpfiles_entry(&sock_dir) {
-            results.push(CheckResult::ok(
-                "tmpfiles",
-                None,
-                format!("{} listed in {conf}", sock_dir.display()),
-            ));
+        if let Some(conf) = probe.find_tmpfiles_entry(sock_dir) {
+            results.push(CheckResult::ok("tmpfiles", None, format!("{} listed in {conf}", sock_dir.display())));
         } else {
             results.push(CheckResult::warn(
                 "tmpfiles",
                 None,
-                format!(
-                    "{} is under /run and not in /etc/tmpfiles.d/*.conf (will be cleared on reboot)",
-                    sock_dir.display()
-                ),
-                format!(
-                    "echo \"d {} 0750 {owner} {group_name} -\" | sudo tee /etc/tmpfiles.d/summonr-agents.conf",
-                    sock_dir.display()
-                ),
+                format!("{} is under /run and not in /etc/tmpfiles.d/*.conf (will be cleared on reboot)", sock_dir.display()),
+                format!("echo \"d {} 0750 {owner} {group_name} -\" | sudo tee /etc/tmpfiles.d/summonr-agents.conf", sock_dir.display()),
             ));
         }
     } else {
-        results.push(CheckResult::ok(
-            "tmpfiles",
-            None,
-            format!("{} is not under /run", sock_dir.display()),
-        ));
+        results.push(CheckResult::ok("tmpfiles", None, format!("{} is not under /run", sock_dir.display())));
     }
 
-    // 6. core
+    // core
     let familiars_res = probe.core_familiars(paths);
     let agent_sock = sock_dir.join("agent.sock");
     match (&familiars_res, probe.stat_path(&agent_sock)) {
-        (Err(e), _) => {
-            results.push(CheckResult::fail(
-                "core",
-                None,
-                format!("core is not running ({e})"),
-                "summonr core restart",
-            ));
-        }
-        (Ok(_), None) => {
-            results.push(CheckResult::fail(
-                "core",
-                None,
-                format!("core is running, but {} does not exist", agent_sock.display()),
-                "summonr core restart",
-            ));
-        }
+        (Err(e), _) => results.push(CheckResult::fail("core", None, format!("core is not running ({e})"), "summonr core restart")),
+        (Ok(_), None) => results.push(CheckResult::fail("core", None, format!("core is running, but {} does not exist", agent_sock.display()), "summonr core restart")),
         (Ok(_), Some(st)) => {
             let mut problems = Vec::new();
             if !st.is_socket {
                 problems.push("not a Unix socket".to_string());
             }
             match group_info.as_ref() {
-                Some(g) if st.gid != g.gid => {
-                    problems.push(format!("group gid is {} (expected {})", st.gid, g.gid));
-                }
-                None => {
-                    problems.push(format!("group `{group_name}` does not exist"));
-                }
+                Some(g) if st.gid != g.gid => problems.push(format!("group gid is {} (expected {})", st.gid, g.gid)),
+                None => problems.push(format!("group `{group_name}` does not exist")),
                 _ => {}
             }
             if (st.mode & 0o777) != 0o660 {
                 problems.push(format!("mode is {:04o} (expected 0660)", st.mode & 0o777));
             }
             if problems.is_empty() {
-                results.push(CheckResult::ok(
-                    "core",
-                    None,
-                    format!("core running; {} (group {group_name}, 0660)", agent_sock.display()),
-                ));
+                results.push(CheckResult::ok("core", None, format!("core running; {} (group {group_name}, 0660)", agent_sock.display())));
+            } else {
+                results.push(CheckResult::fail("core", None, format!("{}: {}", agent_sock.display(), problems.join("; ")), "summonr core restart"));
+            }
+        }
+    }
+
+    MachineState {
+        owner,
+        group_name: cfg.group_name.clone(),
+        group_info,
+        familiars_res,
+        poss_path: probe.possession_path(),
+        owner_ver: probe.owner_version(),
+    }
+}
+
+fn check_user(
+    paths: &Paths,
+    machine: &MachineState,
+    user: &str,
+    familiar: &str,
+    probe: &dyn CheckProbe,
+    results: &mut Vec<CheckResult>,
+) {
+    let group_name = machine.group_name.as_str();
+
+    // user
+    let user_info = probe.lookup_user(user);
+    if let Some(ref u) = user_info {
+        results.push(CheckResult::ok("user", Some(user), format!("user `{user}` exists (uid {})", u.uid)));
+    } else {
+        results.push(CheckResult::fail(
+            "user",
+            Some(user),
+            format!("OS user `{user}` does not exist"),
+            format!("sudo useradd -m -s /bin/bash -G {group_name} {user}"),
+        ));
+    }
+
+    // user_in_group
+    match (&user_info, &machine.group_info) {
+        (None, _) => results.push(CheckResult::skip("user_in_group", Some(user), "depends on: user")),
+        (Some(_), None) => results.push(CheckResult::skip("user_in_group", Some(user), "depends on: group")),
+        (Some(u), Some(g)) => {
+            if u.gid == g.gid || g.members.iter().any(|m| m == user) {
+                results.push(CheckResult::ok("user_in_group", Some(user), format!("`{user}` is in `{group_name}`")));
             } else {
                 results.push(CheckResult::fail(
-                    "core",
-                    None,
-                    format!("{}: {}", agent_sock.display(), problems.join("; ")),
-                    "summonr core restart",
+                    "user_in_group",
+                    Some(user),
+                    format!("`{user}` is not a member of `{group_name}`"),
+                    format!("sudo usermod -aG {group_name} {user}"),
                 ));
             }
         }
     }
 
-    // Per-user checks (7..=12)
-    let poss_path = probe.possession_path();
-    let owner_ver = probe.owner_version();
-    let core_key = paths.config.join("core.key");
-    let core_sock = paths.socket();
+    // familiar
+    match &machine.familiars_res {
+        Err(_) => results.push(CheckResult::skip("familiar", Some(user), "depends on: core")),
+        Ok(fams) => match fams.iter().find(|(name, _)| name == familiar) {
+            Some((_, false)) => results.push(CheckResult::ok("familiar", Some(user), format!("familiar `{familiar}` exists and is active"))),
+            Some((_, true)) => results.push(CheckResult::fail("familiar", Some(user), format!("familiar `{familiar}` is revoked"), format!("summonr familiar new {familiar}"))),
+            None => results.push(CheckResult::fail("familiar", Some(user), format!("familiar `{familiar}` does not exist"), format!("summonr familiar new {familiar}"))),
+        },
+    }
 
-    for (user, familiar) in &targets {
-        // 7. user
-        let user_info = probe.lookup_user(user);
-        if let Some(ref u) = user_info {
-            results.push(CheckResult::ok(
-                "user",
-                Some(user),
-                format!("user `{user}` exists (uid {})", u.uid),
-            ));
+    // sudo (prerequisite for binary and boundary)
+    if user_info.is_none() {
+        for id in ["sudo", "binary", "boundary"] {
+            results.push(CheckResult::skip(id, Some(user), "depends on: user"));
+        }
+        return;
+    }
+
+    let sudo_out = probe.run_cmd(&build_sudo_env_argv(user, &["true"]));
+    if sudo_out.success {
+        results.push(CheckResult::ok("sudo", Some(user), format!("sudo -n -u {user} -- /usr/bin/env true succeeded")));
+    } else {
+        let reason = if sudo_out.stderr.trim().is_empty() {
+            "sudo -n refused".to_string()
         } else {
-            results.push(CheckResult::fail(
-                "user",
-                Some(user),
-                format!("OS user `{user}` does not exist"),
-                format!("sudo useradd -m -s /bin/bash -G {group_name} {user}"),
-            ));
+            sudo_out.stderr.trim().to_string()
+        };
+        let fix = format!(
+            "{}\n  add with `sudo visudo -f /etc/sudoers.d/summonr-possess`",
+            sudo_rule_hint(&machine.owner, user, "")
+        );
+        results.push(CheckResult::fail("sudo", Some(user), reason, fix));
+        for id in ["binary", "boundary"] {
+            results.push(CheckResult::skip(id, Some(user), "depends on: sudo"));
         }
+        return;
+    }
 
-        // 8. user_in_group
-        match (&user_info, &group_info) {
-            (None, _) => {
-                results.push(CheckResult::skip("user_in_group", Some(user), "depends on: user"));
-            }
-            (Some(_), None) => {
-                results.push(CheckResult::skip("user_in_group", Some(user), "depends on: group"));
-            }
-            (Some(u), Some(g)) => {
-                let in_group = u.gid == g.gid || g.members.iter().any(|m| m == user);
-                if in_group {
-                    results.push(CheckResult::ok(
-                        "user_in_group",
-                        Some(user),
-                        format!("`{user}` is in `{group_name}`"),
-                    ));
-                } else {
-                    results.push(CheckResult::fail(
-                        "user_in_group",
-                        Some(user),
-                        format!("`{user}` is not a member of `{group_name}`"),
-                        format!("sudo usermod -aG {group_name} {user}"),
-                    ));
-                }
-            }
-        }
-
-        // 9. familiar
-        match &familiars_res {
-            Err(_) => {
-                results.push(CheckResult::skip("familiar", Some(user), "depends on: core"));
-            }
-            Ok(fams) => match fams.iter().find(|(name, _)| name == familiar) {
-                Some((_, false)) => {
-                    results.push(CheckResult::ok(
-                        "familiar",
-                        Some(user),
-                        format!("familiar `{familiar}` exists and is active"),
-                    ));
-                }
-                Some((_, true)) => {
-                    results.push(CheckResult::fail(
-                        "familiar",
-                        Some(user),
-                        format!("familiar `{familiar}` is revoked"),
-                        format!("summonr familiar new {familiar}"),
-                    ));
-                }
-                None => {
-                    results.push(CheckResult::fail(
-                        "familiar",
-                        Some(user),
-                        format!("familiar `{familiar}` does not exist"),
-                        format!("summonr familiar new {familiar}"),
-                    ));
-                }
-            },
-        }
-
-        // 10. sudo
-        if user_info.is_none() {
-            results.push(CheckResult::skip("sudo", Some(user), "depends on: user"));
-            results.push(CheckResult::skip("binary", Some(user), "depends on: user"));
-            results.push(CheckResult::skip("boundary", Some(user), "depends on: user"));
-            continue;
-        }
-
-        let sudo_argv = build_sudo_env_argv(user, &["true"]);
-        let sudo_out = probe.run_cmd(&sudo_argv);
-        if sudo_out.success {
-            results.push(CheckResult::ok(
-                "sudo",
-                Some(user),
-                format!("sudo -n -u {user} -- /usr/bin/env true succeeded"),
-            ));
+    // binary
+    let path_kv = format!("PATH={}", machine.poss_path);
+    let bin_out = probe.run_cmd(&build_sudo_env_argv(user, &["-i", &path_kv, "summonr", "--version"]));
+    let install_fix = "sudo install -m 0755 \"$(command -v summonr)\" /usr/local/bin/summonr";
+    if !bin_out.success {
+        let err = bin_out.stderr.trim();
+        let detail = if err.is_empty() {
+            format!("`summonr` not found on `{user}`'s possession PATH")
         } else {
-            let reason = if sudo_out.stderr.trim().is_empty() {
-                "sudo -n refused".to_string()
-            } else {
-                sudo_out.stderr.trim().to_string()
-            };
-            let fix = format!(
-                "{}\n  add with `sudo visudo -f /etc/sudoers.d/summonr-possess`",
-                sudo_rule_hint(&owner, user, "")
-            );
-            results.push(CheckResult::fail("sudo", Some(user), reason, fix));
-            results.push(CheckResult::skip("binary", Some(user), "depends on: sudo"));
-            results.push(CheckResult::skip("boundary", Some(user), "depends on: sudo"));
-            continue;
-        }
-
-        // 11. binary
-        let path_kv = format!("PATH={poss_path}");
-        let bin_argv = build_sudo_env_argv(user, &["-i", &path_kv, "summonr", "--version"]);
-        let bin_out = probe.run_cmd(&bin_argv);
-        let install_fix = "sudo install -m 0755 \"$(command -v summonr)\" /usr/local/bin/summonr";
-        if !bin_out.success {
-            let err = bin_out.stderr.trim();
-            let detail = if err.is_empty() {
-                format!("`summonr` not found on `{user}`'s possession PATH")
-            } else {
-                format!("`summonr --version` failed for `{user}`: {err}")
-            };
-            results.push(CheckResult::fail("binary", Some(user), detail, install_fix));
-        } else {
-            match parse_version_str(&bin_out.stdout) {
-                Some(ref seen) if seen == &owner_ver => {
-                    results.push(CheckResult::ok(
-                        "binary",
-                        Some(user),
-                        format!("summonr {owner_ver} on possession PATH"),
-                    ));
-                }
-                Some(seen) => {
-                    results.push(CheckResult::fail(
-                        "binary",
-                        Some(user),
-                        format!("version mismatch: `{user}` runs {seen}, owner runs {owner_ver}"),
-                        install_fix,
-                    ));
-                }
-                None => {
-                    results.push(CheckResult::fail(
-                        "binary",
-                        Some(user),
-                        format!("unexpected `summonr --version` output for `{user}`"),
-                        install_fix,
-                    ));
-                }
+            format!("`summonr --version` failed for `{user}`: {err}")
+        };
+        results.push(CheckResult::fail("binary", Some(user), detail, install_fix));
+    } else {
+        match parse_version_str(&bin_out.stdout) {
+            Some(ref seen) if seen == &machine.owner_ver => {
+                results.push(CheckResult::ok("binary", Some(user), format!("summonr {} on possession PATH", machine.owner_ver)));
             }
-        }
-
-        // 12. boundary (security-critical; NEVER downgraded to a warning)
-        let mut exposed: Vec<String> = Vec::new();
-        let mut chmod_dirs: Vec<String> = Vec::new();
-
-        let state_str = paths.state.to_string_lossy().into_owned();
-        if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &state_str])).success {
-            exposed.push(format!("state dir ({state_str}) is readable"));
-            chmod_dirs.push(format!("chmod 0700 {state_str}"));
-        }
-
-        let config_str = paths.config.to_string_lossy().into_owned();
-        if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &config_str])).success {
-            exposed.push(format!("config dir ({config_str}) is readable"));
-            chmod_dirs.push(format!("chmod 0700 {config_str}"));
-        }
-
-        let key_str = core_key.to_string_lossy().into_owned();
-        if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &key_str])).success {
-            exposed.push(format!("core.key ({key_str}) is readable"));
-            let dir_cmd = format!("chmod 0700 {config_str}");
-            if !chmod_dirs.contains(&dir_cmd) {
-                chmod_dirs.push(dir_cmd);
+            Some(seen) => {
+                results.push(CheckResult::fail("binary", Some(user), format!("version mismatch: `{user}` runs {seen}, owner runs {}", machine.owner_ver), install_fix));
             }
-            chmod_dirs.push(format!("chmod 0600 {key_str}"));
-        }
-
-        let sock_str = core_sock.to_string_lossy().into_owned();
-        if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-w", &sock_str])).success {
-            exposed.push(format!("core.sock ({sock_str}) is connectable"));
-            let rt_str = paths.runtime.to_string_lossy().into_owned();
-            chmod_dirs.push(format!("chmod 0700 {rt_str}"));
-        }
-
-        if exposed.is_empty() {
-            results.push(CheckResult::ok(
-                "boundary",
-                Some(user),
-                "cannot read state dir, config dir, core.key, or connect to core.sock",
-            ));
-        } else {
-            results.push(CheckResult::fail(
-                "boundary",
-                Some(user),
-                format!("BOUNDARY BREACH: `{user}` can access: {}", exposed.join("; ")),
-                chmod_dirs.join(" && "),
-            ));
+            None => {
+                results.push(CheckResult::fail("binary", Some(user), format!("unexpected `summonr --version` output for `{user}`"), install_fix));
+            }
         }
     }
 
+    // boundary (security-critical; NEVER downgraded to a warning)
+    let mut exposed: Vec<String> = Vec::new();
+    let mut chmod_dirs: Vec<String> = Vec::new();
+
+    let state_str = paths.state.to_string_lossy().into_owned();
+    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &state_str])).success {
+        exposed.push(format!("state dir ({state_str}) is readable"));
+        chmod_dirs.push(format!("chmod 0700 {state_str}"));
+    }
+
+    let config_str = paths.config.to_string_lossy().into_owned();
+    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &config_str])).success {
+        exposed.push(format!("config dir ({config_str}) is readable"));
+        chmod_dirs.push(format!("chmod 0700 {config_str}"));
+    }
+
+    let key_str = paths.config.join("core.key").to_string_lossy().into_owned();
+    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &key_str])).success {
+        exposed.push(format!("core.key ({key_str}) is readable"));
+        let dir_cmd = format!("chmod 0700 {config_str}");
+        if !chmod_dirs.contains(&dir_cmd) {
+            chmod_dirs.push(dir_cmd);
+        }
+        chmod_dirs.push(format!("chmod 0600 {key_str}"));
+    }
+
+    let sock_str = paths.socket().to_string_lossy().into_owned();
+    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-w", &sock_str])).success {
+        exposed.push(format!("core.sock ({sock_str}) is connectable"));
+        let rt_str = paths.runtime.to_string_lossy().into_owned();
+        chmod_dirs.push(format!("chmod 0700 {rt_str}"));
+    }
+
+    if exposed.is_empty() {
+        results.push(CheckResult::ok(
+            "boundary",
+            Some(user),
+            "cannot read state dir, config dir, core.key, or connect to core.sock",
+        ));
+    } else {
+        results.push(CheckResult::fail(
+            "boundary",
+            Some(user),
+            format!("BOUNDARY BREACH: `{user}` can access: {}", exposed.join("; ")),
+            chmod_dirs.join(" && "),
+        ));
+    }
+}
+
+pub(crate) fn run_checks(
+    paths: &Paths,
+    filter_familiar: Option<&str>,
+    probe: &dyn CheckProbe,
+) -> Vec<CheckResult> {
+    let mut results = Vec::new();
+    let owner = probe.owner_name();
+    let Some(cfg) = check_config(paths, &owner, filter_familiar, probe, &mut results) else {
+        return results;
+    };
+    let machine = check_machine(paths, owner, &cfg, probe, &mut results);
+    for (user, familiar) in &cfg.targets {
+        check_user(paths, &machine, user, familiar, probe, &mut results);
+    }
     results
 }
 
@@ -973,6 +857,7 @@ mod tests {
         tmpfiles: Option<String>,
         familiars: Result<Vec<(String, bool)>, String>,
         cmd_results: BTreeMap<Vec<String>, CmdOutput>,
+        recorded_cmds: std::cell::RefCell<Vec<Vec<String>>>,
         path: String,
         version: String,
     }
@@ -1079,6 +964,7 @@ mod tests {
             tmpfiles: Some("/etc/tmpfiles.d/summonr-agents.conf".into()),
             familiars: Ok(vec![("builder".into(), false)]),
             cmd_results,
+            recorded_cmds: std::cell::RefCell::new(Vec::new()),
             path,
             version: "0.3.1".into(),
         }
@@ -1113,6 +999,7 @@ mod tests {
             self.familiars.clone()
         }
         fn run_cmd(&self, argv: &[String]) -> CmdOutput {
+            self.recorded_cmds.borrow_mut().push(argv.to_vec());
             self.cmd_results
                 .get(argv)
                 .cloned()
@@ -1412,5 +1299,93 @@ mod tests {
         assert_eq!(user_checks.len(), 6);
         assert!(user_checks.iter().all(|r| r.user.as_deref() == Some("summonr-lilith")));
         assert!(results.iter().all(|r| r.status == CheckStatus::Ok));
+    }
+
+    #[test]
+    fn config_failures_share_skip_order_and_run_no_commands() {
+        let cases: Vec<(Result<Config, String>, Option<&str>, &str)> = vec![
+            (Err("bad yaml".into()), None, "failed to parse"),
+            (Ok(Config::default()), None, "no `agents:` section"),
+            (
+                Ok(Config {
+                    agents: Some(AgentsConfig {
+                        group: "   ".into(),
+                        dir: None,
+                        users: BTreeMap::new(),
+                        possession_env: vec![],
+                    }),
+                    ..Default::default()
+                }),
+                None,
+                "`agents.group` is empty",
+            ),
+            (
+                Ok(Config {
+                    agents: Some(AgentsConfig {
+                        group: "summonr-agents".into(),
+                        dir: None,
+                        users: BTreeMap::new(),
+                        possession_env: vec![],
+                    }),
+                    ..Default::default()
+                }),
+                Some("ghost"),
+                "not mapped under `agents.users`",
+            ),
+        ];
+
+        for (cfg, filter, expected_detail) in cases {
+            let mut probe = healthy_probe();
+            probe.config = cfg;
+            let results = run_checks(&sample_paths(), filter, &probe);
+            let ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["config", "group", "owner_in_group", "socket_dir", "tmpfiles", "core"]
+            );
+            assert_eq!(results[0].status, CheckStatus::Fail);
+            assert!(results[0].detail.contains(expected_detail), "{:?}", results[0]);
+            for r in &results[1..] {
+                assert_eq!(r.status, CheckStatus::Skip, "{r:?}");
+                assert_eq!(r.detail, "depends on: config");
+            }
+            assert!(
+                probe.recorded_cmds.borrow().is_empty(),
+                "config failure must not run any sudo/boundary probe: {:?}",
+                probe.recorded_cmds.borrow()
+            );
+        }
+    }
+
+    #[test]
+    fn probe_short_circuits_after_missing_user_and_failed_sudo() {
+        // Missing OS user: no sudo, binary, or boundary command runs at all.
+        let mut missing_user = healthy_probe();
+        missing_user.users.remove("summonr-agent");
+        let results = run_checks(&sample_paths(), None, &missing_user);
+        assert_eq!(find(&results, "sudo").status, CheckStatus::Skip);
+        assert_eq!(find(&results, "binary").status, CheckStatus::Skip);
+        assert_eq!(find(&results, "boundary").status, CheckStatus::Skip);
+        assert!(
+            missing_user.recorded_cmds.borrow().is_empty(),
+            "missing user must not run sudo/binary/boundary probes: {:?}",
+            missing_user.recorded_cmds.borrow()
+        );
+
+        // Failed sudo: only the single `sudo ... true` probe runs; neither binary nor boundary runs.
+        let mut failed_sudo = healthy_probe();
+        let sudo_argv = build_sudo_env_argv("summonr-agent", &["true"]);
+        failed_sudo
+            .cmd_results
+            .insert(sudo_argv.clone(), fail_cmd("sudo: a password is required"));
+        let results2 = run_checks(&sample_paths(), None, &failed_sudo);
+        assert_eq!(find(&results2, "sudo").status, CheckStatus::Fail);
+        assert_eq!(find(&results2, "binary").status, CheckStatus::Skip);
+        assert_eq!(find(&results2, "boundary").status, CheckStatus::Skip);
+        assert_eq!(
+            *failed_sudo.recorded_cmds.borrow(),
+            vec![sudo_argv],
+            "failed sudo must not run binary or boundary probes"
+        );
     }
 }
