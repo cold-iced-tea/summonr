@@ -28,6 +28,7 @@ mod listen;
 mod mcp;
 mod outcome;
 mod pact;
+mod presence;
 mod plan;
 mod pure;
 mod reagent;

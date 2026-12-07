@@ -12,6 +12,7 @@ mod experiments;
 mod job_service;
 mod petitions;
 mod possessions;
+mod presence;
 mod proposals;
 mod epitaphs;
 mod familiars;
@@ -410,6 +411,8 @@ pub struct Core {
     admission: Mutex<()>,
     event_subs: Mutex<Vec<EventSub>>,
     resolved_agents: Option<Arc<agent_socket::ResolvedAgents>>,
+    presence_policy_source: Mutex<crate::presence::PolicySource>,
+    presence_challenges: Mutex<HashMap<String, presence::PendingChallenge>>,
 }
 
 pub use requests::Invoke as Spec;
@@ -706,6 +709,8 @@ impl Core {
             admission: Mutex::new(()),
             event_subs: Mutex::new(Vec::new()),
             resolved_agents,
+            presence_policy_source: Mutex::new(crate::presence::PolicySource::system()),
+            presence_challenges: Mutex::new(HashMap::new()),
         });
         for id in lost {
             // The end event, the ended row and the epitaph commit together, so
@@ -1445,16 +1450,18 @@ impl Core {
         Ok(json!({"summon": root, "requested": true}))
     }
 
-    pub(crate) fn dispatch(self: &Arc<Self>, method: &str, p: Value) -> Result<Value, RpcErr> {
+    pub(crate) fn dispatch(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value, RpcErr> {
         let diagnostic_method = matches!(
             method,
-            "shutdown" | "chain_verify" | "audit_verify" | "audit_list"
+            "shutdown" | "chain_verify" | "audit_verify" | "audit_list" | "presence_status"
         );
         if !diagnostic_method {
             self.storage_health().map_err(|e| {
                 if method == "ping" { e.with(crate::rpc::core_version_info()) } else { e }
             })?;
         }
+        let presence_proof = p.as_object_mut().and_then(|obj| obj.remove("_presence"));
+        self.require_presence(method, &p, presence_proof)?;
         let result = match method {
             "job_create" => self.job_create(p),
             "job_work" => self.job_work(p),
@@ -1688,6 +1695,9 @@ impl Core {
             "possession_start" => self.possession_start(p),
             "possession_end" => self.possession_end(p),
             "possession_list" => self.possession_list(p),
+            "presence_status" => self.presence_status(p),
+            "presence_challenge" => self.presence_challenge(p),
+            "presence_remove" => self.presence_remove(p),
             "glean" => self.glean(p),
             "contract" => self.contract(p),
             "tools" => {
@@ -1779,7 +1789,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
@@ -1790,6 +1800,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (4, create_possessions_table),
         (5, create_core_meta),
         (6, record_ritual_source_paths),
+        (7, create_presence_counters_table),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -1818,6 +1829,16 @@ fn create_core_meta(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
 
 fn record_ritual_source_paths(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "rituals", "source_path", "TEXT")
+}
+
+fn create_presence_counters_table(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS presence_counters (
+            key_id TEXT PRIMARY KEY,
+            last_counter INTEGER NOT NULL
+        );",
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
