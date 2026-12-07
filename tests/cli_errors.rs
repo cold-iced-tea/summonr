@@ -390,14 +390,14 @@ examples:
 exit codes:
     0  returned or abstained (or accepted, without --wait)
     1  unexpected error
-   10  exhausted
-   11  failed, invalid, cancelled, interrupted or unverified
     2  invalid: bad syntax, ritual or input
     3  not found
     4  missing grants; `data.grant_commands` lists the `allow` commands
     5  conflict
     7  --timeout passed; the summon is still running
     8  the core is unavailable
+   10  exhausted
+   11  failed, invalid, cancelled, interrupted or unverified
 
 With --json, `ok` is transport status (a failed run is ok: true); the run's verdict is the envelope's top-level `outcome`.
 ";

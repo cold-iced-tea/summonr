@@ -518,7 +518,7 @@ pub(crate) struct CommandHelp {
     usage: String,
     rows: Vec<&'static (&'static str, &'static str, &'static str)>,
     examples: &'static [&'static str],
-    exit_codes: std::collections::BTreeMap<String, &'static str>,
+    exit_codes: std::collections::BTreeMap<i32, &'static str>,
     data: &'static [(&'static str, &'static str)],
 }
 
@@ -527,10 +527,9 @@ pub(crate) fn resolve(verb: &str) -> Option<CommandHelp> {
     let (keyword, plain, takes_target, summary) = verb_row(verb)?;
     let sp = spec(verb);
     let rows = clause_rows(sp.map(|s| s.flags).unwrap_or(&["--json"]));
-    let mut exit_codes: std::collections::BTreeMap<String, &'static str> =
-        COMMON_EXITS.iter().map(|(c, why)| (c.to_string(), *why)).collect();
+    let mut exit_codes: std::collections::BTreeMap<i32, &'static str> = COMMON_EXITS.iter().copied().collect();
     for (code, why) in sp.map(|s| s.exits).unwrap_or_default() {
-        exit_codes.insert(code.to_string(), why);
+        exit_codes.insert(*code, why);
     }
     let command = if plain.is_empty() { *keyword } else { *plain };
     let aliases = [*keyword, *plain].into_iter().filter(|a| !a.is_empty() && *a != command).collect();
@@ -564,7 +563,7 @@ impl CommandHelp {
                 .collect::<Vec<_>>(),
             "clauses": self.rows.iter().map(|(kw, _, _)| kw).collect::<Vec<_>>(),
             "examples": self.examples,
-            "exit_codes": self.exit_codes.iter().map(|(c, why)| (c.clone(), json!(why))).collect::<serde_json::Map<_, _>>(),
+            "exit_codes": self.exit_codes.iter().map(|(c, why)| (c.to_string(), json!(why))).collect::<serde_json::Map<_, _>>(),
             "data_shape": (!self.data.is_empty()).then(|| {
                 self.data.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>()
             }),
