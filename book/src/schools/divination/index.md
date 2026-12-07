@@ -4,11 +4,11 @@
 >
 > — Miguel de Cervantes, *Don Quixote*
 
-Divination is how you watch live runs, inspect what the core is doing, and verify that nothing in your records was altered after the fact. Closing any observer never stops work in the core.
+Divination is how you watch live runs, inspect what the core is doing, and verify that nothing in your records was altered after the fact. Closing any client never stops work in the core.
 
 ## Built today
 
-- **[Workbench, observer, and desktop](workbench.md):** the Ratatui command workbench (`summonr`), live observer (`summonr scry`), Vigil daemon panel (`summonr daemon`), CLI trackers (`list`/`circle`, `follow`/`tail`, `wait`/`await`), and the GPUI desktop client (Console, Laboratory, Orrery).
+- **[Desktop client](desktop.md):** the GPUI desktop client (Console, Laboratory, Orrery) and CLI trackers (`list`/`circle`, `follow`/`tail`, `wait`/`await`).
 - **[Audit log and evidence](audit-and-evidence.md):** dual Ed25519 hash chains (`audit_log` + `epitaphs`), fail-closed startup verification, `summonr verify`, `summonr audit verify/export/verify-bundle/prune`, `summonr chain mark`, peer `witness`, and RFC 3161 TSA timestamping.
 
 ## Next (not built yet)

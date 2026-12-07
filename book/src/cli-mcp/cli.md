@@ -30,7 +30,6 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `allow` | `grant` | Give a ritual standing permission to use selected tools within a scope until revoked |
 | `disallow` | `revoke` | Withdraw matching authority |
 | `list` | `circle` | List active summons |
-| `shell` | `console` | Open the persistent command workbench with live status |
 | `queue` | `job` | Coordinate shared work and its results |
 | `registry` | `reliquary` | Publish and install signed ritual packs |
 | `workflow` | `rite` | Run multi-stage rites with gates and assumptions |
@@ -38,8 +37,6 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | — | `operator` | Manage RBAC operator keys and roles: new, add, list, revoke |
 | — | `org` | Signed org tree: init, charter, admit, activate, tree, show |
 | — | `rbac` | Manage RBAC roles, reagent permissions, and actor bindings |
-| `panel` | `daemon` | Open the daemon status panel; closing it leaves work running |
-| `watch` | `scry` | Open the observer; closing it never stops work |
 | `wait` | `await` | Block until a summon ends |
 | `stop` | `banish` | Request graceful termination of a summon |
 | `resume` | `revive` | Resume an exhausted, cancelled, or interrupted summon from its last checkpoint |
@@ -70,7 +67,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `dataset export FILE` | `exhume FILE` | Export ended runs' model steps as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |
 | `sample` | `glean` | Sample real runs of a ritual as unlabeled assay cases |
 | — | `mcp` | Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR` |
-| — | `core` | Run the core; `daemon` observes it; `core stop` ends it; `core restart` reloads it |
+| — | `core` | Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it |
 | — | `help` | Show this help |
 | — | `version` | Print the version |
 

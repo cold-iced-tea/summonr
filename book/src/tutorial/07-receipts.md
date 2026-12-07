@@ -7,7 +7,7 @@
 >
 > — Omar Khayyám, *Rubáiyát*, trans. Edward FitzGerald
 
-Every **summon** (run) that starts leaves two kinds of records in the local **core** (daemon), regardless of outcome (`returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, or `drifted`), and every petition decision appends its own sealed entry:
+Every **summon** (run) that starts leaves two kinds of records in the local **core**, regardless of outcome (`returned`, `abstained`, `exhausted`, `failed`, `invalid`, `cancelled`, `unverified`, `interrupted`, or `drifted`), and every petition decision appends its own sealed entry:
 
 - An **elegy** (`summonr record RUN`) and **ledger** (`summonr logs RUN`): full local inputs, model payloads, token usage, petitions, and chronological events.
 - An **epitaph** (`summonr receipt RUN`): a compact, fingerprint-only summary signed with the core's Ed25519 key (`summonr identity`) and linked into a hash chain, verifiable without exposing private prompts or file contents. *(A pre-run missing-grant refusal—exit `4`—or invalid input creates **no** run epitaph and **no** `audit_log` row; `audit_log` records finished summons, governance mutations, and RBAC/org/authentication refusals.)*

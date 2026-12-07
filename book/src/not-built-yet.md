@@ -15,7 +15,8 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | Recurring **mana pool** | **Mana** caps a single run (and its children). A standing cross-run budget pool across repeated invocations is not built yet. |
 | **Cantrips** | Approved bounded fixes a familiar can apply on its own within a tight ceiling are not built yet. |
 | Automated evidence-backed escalation proposals | Removing `hold: true` or tightening `mana` is done manually via edit + `inscribe --replace` + `allow --confirm`. Automated proposals backed by run/assay history are not built yet. |
-| Communion and the owner inbox | Petitions, proposals, and summaries are inspected via CLI, workbench, and desktop. A unified communion inbox for resident familiars is not built yet. |
+| Communion and the owner inbox | Petitions, proposals, and summaries are inspected via CLI and desktop. A unified communion inbox for resident familiars is not built yet. |
+| Live views as panels | The terminal workbench, observer (`scry`) and daemon panel were removed; dedicated GPUI panel windows will replace them. |
 
 ## Open runtime and verification boundaries
 

@@ -106,4 +106,4 @@ mcp_auth:
 | `SUMMONR_KEY_PASSPHRASE` | Passphrase for encrypted Ed25519 key files |
 | `NO_COLOR`, `SUMMONR_PLAIN` | Disable color and ornament (implies ASCII marks) |
 | `SUMMONR_ASCII` | Keep color, use ASCII glyphs |
-| `SUMMONR_REDUCED_MOTION` | Disable TUI and desktop animations |
+| `SUMMONR_REDUCED_MOTION` | Disable desktop animations |
