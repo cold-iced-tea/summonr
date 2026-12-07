@@ -139,3 +139,157 @@ fn autostart_returns_the_migration_recovery_hint() {
     assert!(error.contains("writer version unknown"), "{error}");
     assert!(error.contains("\nnext: install the same binary everywhere"), "{error}");
 }
+
+fn serve_fake_core(
+    runtime: &std::path::Path,
+    wait_reply: Option<Value>,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+
+    std::fs::create_dir_all(runtime).unwrap();
+    let listener = UnixListener::bind(runtime.join("core.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stop_flag.load(AtomicOrdering::Relaxed) {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let reply_for_wait = wait_reply.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_nonblocking(false);
+                loop {
+                    let mut size = [0; 4];
+                    if stream.read_exact(&mut size).is_err() {
+                        break;
+                    }
+                    let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+                    if stream.read_exact(&mut frame).is_err() {
+                        break;
+                    }
+                    let req: Value = serde_json::from_slice(&frame).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "ping" => json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "binary_path": env!("CARGO_BIN_EXE_summonr")
+                        }),
+                        "invoke" | "revive" | "recast" => json!({
+                            "summon": "s-test",
+                            "ritual": "demo",
+                            "version": 1,
+                            "warnings": []
+                        }),
+                        "wait" => match &reply_for_wait {
+                            Some(v) => v.clone(),
+                            None => break, // drop connection before any verdict
+                        },
+                        other => panic!("unexpected RPC method `{other}`: {req}"),
+                    };
+                    let reply = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": result
+                    }))
+                    .unwrap();
+                    let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+                    let _ = stream.write_all(&reply);
+                }
+            });
+        }
+    });
+    stop
+}
+
+fn run_completed_cmd(args: &[&str], wait_reply: Option<Value>) -> (i32, Value) {
+    let home = Home::new();
+    let stop = serve_fake_core(&home.0.join("run"), wait_reply);
+    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .env("HOME", &home.0)
+        .env_remove("SUMMONR_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(args)
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let code = output.status.code().unwrap_or(-1);
+    let body: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("bad json for {args:?} (exit {code}): {e}\n{output:?}"));
+    (code, body)
+}
+
+#[test]
+fn completed_run_commands_preserve_envelopes_and_exit_codes() {
+    let cases: &[(&[&str], bool)] = &[
+        (&["wait", "s-test", "--json"], true),
+        (&["revive", "s-test", "--json"], false),
+        (&["recast", "s-test", "step1", "--json"], false),
+        (&["run", "demo", "--wait", "--json"], true),
+    ];
+
+    for (args, mirrors_outcome) in cases {
+        // 1. Transport error before any verdict -> ok: false, non-zero transport exit (8).
+        let (code, body) = run_completed_cmd(args, None);
+        assert_eq!(code, 8, "transport error exit for {args:?}: {body}");
+        assert_eq!(body["ok"], false, "transport error envelope for {args:?}: {body}");
+        assert!(body["outcome"].is_null(), "{args:?}: {body}");
+        assert_eq!(body["error"]["code"], "backend_unavailable", "{args:?}: {body}");
+
+        // 2. Failed run -> envelope ok: true, exit code 11.
+        let (code, body) = run_completed_cmd(
+            args,
+            Some(json!({
+                "id": "s-test",
+                "ritual": "demo",
+                "version": 1,
+                "status": "ended",
+                "outcome": "failed",
+                "error": "step exploded",
+                "result": null
+            })),
+        );
+        assert_eq!(code, 11, "failed run exit for {args:?}: {body}");
+        assert_eq!(body["ok"], true, "failed run envelope ok for {args:?}: {body}");
+        assert_eq!(
+            body["outcome"],
+            if *mirrors_outcome { json!("failed") } else { Value::Null },
+            "{args:?}: {body}"
+        );
+        assert_eq!(body["data"]["outcome"], "failed", "{args:?}: {body}");
+
+        // 3. Successful run -> envelope ok: true, exit code 0.
+        let (code, body) = run_completed_cmd(
+            args,
+            Some(json!({
+                "id": "s-test",
+                "ritual": "demo",
+                "version": 1,
+                "status": "ended",
+                "outcome": "returned",
+                "error": null,
+                "result": {"answer": 42}
+            })),
+        );
+        assert_eq!(code, 0, "successful run exit for {args:?}: {body}");
+        assert_eq!(body["ok"], true, "successful run envelope ok for {args:?}: {body}");
+        assert_eq!(
+            body["outcome"],
+            if *mirrors_outcome { json!("returned") } else { Value::Null },
+            "{args:?}: {body}"
+        );
+        assert_eq!(body["data"]["result"]["answer"], 42, "{args:?}: {body}");
+    }
+}

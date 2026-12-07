@@ -86,78 +86,55 @@ pub(crate) fn banish_command(op: &Op, client: &mut rpc::Client) -> i32 {
             })
 }
 
+pub(crate) fn finish_completed_run(res: Result<Value, RpcErr>, json_out: bool) -> i32 {
+    let code = res
+        .as_ref()
+        .map(|d| outcome_exit(s(d, "outcome")))
+        .unwrap_or(0);
+    let shown = finish(res, json_out, |d| {
+        print_result(d);
+        elegy_summary(d);
+    });
+    if shown != 0 {
+        shown
+    } else {
+        code
+    }
+}
+
 pub(crate) fn revive_command(op: &Op, client: &mut rpc::Client) -> i32 {
-    let json_out = op.json;
-            let res = target(op, "a summon ID")
-                .and_then(|id| client.call("revive", json!({"summon": id})))
-                .and_then(|accepted| {
-                    let id = s(&accepted, "summon").to_string();
-                    wait_for(client, &id, op)
-                });
-            let code = res
-                .as_ref()
-                .map(|d| outcome_exit(s(d, "outcome")))
-                .unwrap_or(0);
-            let shown = finish(res, json_out, |d| {
-                print_result(d);
-                elegy_summary(d);
-            });
-            if shown != 0 {
-                shown
-            } else {
-                code
-            }
+    let res = target(op, "a summon ID")
+        .and_then(|id| client.call("revive", json!({"summon": id})))
+        .and_then(|accepted| {
+            let id = s(&accepted, "summon").to_string();
+            wait_for(client, &id, op)
+        });
+    finish_completed_run(res, op.json)
 }
 
 pub(crate) fn recast_command(op: &Op, client: &mut rpc::Client) -> i32 {
-    let json_out = op.json;
-            let res = (|| -> Result<Value, RpcErr> {
-                let id = op
-                    .positionals
-                    .first()
-                    .ok_or_else(|| syntax_at(op.positionals.len(), "use: recast RUN STEP [through MODEL]"))?;
-                let step = op
-                    .positionals
-                    .get(1)
-                    .ok_or_else(|| syntax_at(op.positionals.len(), "use: recast RUN STEP [through MODEL]"))?;
-                let accepted = client.call(
-                    "recast",
-                    json!({"summon": id, "from_step": step, "model": op.model}),
-                )?;
-                let new_id = s(&accepted, "summon").to_string();
-                wait_for(client, &new_id, op)
-            })();
-            let code = res
-                .as_ref()
-                .map(|d| outcome_exit(s(d, "outcome")))
-                .unwrap_or(0);
-            let shown = finish(res, json_out, |d| {
-                print_result(d);
-                elegy_summary(d);
-            });
-            if shown != 0 {
-                shown
-            } else {
-                code
-            }
+    let res = (|| -> Result<Value, RpcErr> {
+        let id = op
+            .positionals
+            .first()
+            .ok_or_else(|| syntax_at(op.positionals.len(), "use: recast RUN STEP [through MODEL]"))?;
+        let step = op
+            .positionals
+            .get(1)
+            .ok_or_else(|| syntax_at(op.positionals.len(), "use: recast RUN STEP [through MODEL]"))?;
+        let accepted = client.call(
+            "recast",
+            json!({"summon": id, "from_step": step, "model": op.model}),
+        )?;
+        let new_id = s(&accepted, "summon").to_string();
+        wait_for(client, &new_id, op)
+    })();
+    finish_completed_run(res, op.json)
 }
 
 pub(crate) fn await_command(op: &Op, client: &mut rpc::Client) -> i32 {
-    let json_out = op.json;
-            let res = target(op, "a summon ID").and_then(|id| wait_for(client, &id, op));
-            let code = res
-                .as_ref()
-                .map(|d| outcome_exit(s(d, "outcome")))
-                .unwrap_or(0);
-            let shown = finish(res, json_out, |d| {
-                print_result(d);
-                elegy_summary(d);
-            });
-            if shown != 0 {
-                shown
-            } else {
-                code
-            }
+    let res = target(op, "a summon ID").and_then(|id| wait_for(client, &id, op));
+    finish_completed_run(res, op.json)
 }
 
 pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
