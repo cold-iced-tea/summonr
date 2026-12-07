@@ -94,6 +94,7 @@
 
 - [Overview](schools/abjuration/index.md)
 - [Authority model](schools/abjuration/authority.md)
+- [Owner presence](schools/abjuration/presence.md)
 - [Operators and RBAC](schools/abjuration/rbac.md)
 - [Org charters](schools/abjuration/org-charters.md)
 - [What Summonr does not claim](schools/abjuration/limits.md)

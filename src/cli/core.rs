@@ -375,7 +375,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Records and evidence", &["graveyard", "elegy", "ledger", "epitaph", "chain", "verify", "audit", "exhume"]),
     ("Sessions", &["summon", "soul", "bind", "imbue", "bid", "lethe"]),
     ("Testing and experiments", &["assay", "drill", "glean", "sweep", "judge", "weigh", "attune", "demo"]),
-    ("Agents, peers and pacts", &["familiar", "possess", "mcp", "peer", "pact", "listen", "witness", "identity", "key"]),
+    ("Agents, peers and pacts", &["familiar", "possess", "mcp", "peer", "pact", "listen", "witness", "presence", "identity", "key"]),
     ("Organisation", &["org", "operator", "rbac"]),
     ("The core", &["core", "daemon", "scry", "console", "help", "version"]),
 ];

@@ -671,6 +671,14 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         "possess" if op.positionals.first().map(String::as_str) == Some("check") => {
             return cli::possess_check::command(&op, paths);
         }
+        "presence"
+            if matches!(
+                op.positionals.first().map(String::as_str),
+                Some("reset" | "write-policy")
+            ) =>
+        {
+            return cli::presence::presence_offline(&op);
+        }
         _ => {}
         }
     }
@@ -685,6 +693,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             Err(e) => return finish(Err(e), json_out, |_| {}),
         }
     };
+    client.set_presence_key(op.presence.as_deref().map(std::path::PathBuf::from));
     match op.verb.as_str() {
         "invoke" => invoke(&op, &mut client),
         "job" => job_command(&op, &mut client),
@@ -758,6 +767,7 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         "rbac" => rbac_command(&op, &mut client),
         "verify" => verify_command(&op, &mut client),
         "witness" => witness_command(&op, &mut client),
+        "presence" => cli::presence::presence_command(&op, &mut client),
         "peer" => peer_command(&op, &mut client),
         "pact" => pact_command(&op, &mut client),
         "reliquary" => reliquary_command(&op, &mut client),

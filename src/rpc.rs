@@ -56,6 +56,7 @@ pub struct Client {
     stream: UnixStream,
     next: u64,
     signer: Option<(crate::keys::Keypair, crate::keys::PublicKey)>,
+    presence_key: Option<std::path::PathBuf>,
 }
 
 pub(crate) const VERSION_FIX: &str = "install the same binary everywhere, then `summonr core restart`";
@@ -191,6 +192,7 @@ impl Client {
             stream,
             next: 1,
             signer: None,
+            presence_key: None,
         })
     }
 
@@ -225,6 +227,7 @@ impl Client {
             stream,
             next: 1,
             signer: None,
+            presence_key: None,
         }
         .with_signer_from_env(paths)
     }
@@ -238,7 +241,7 @@ impl Client {
         let addr = self.stream.peer_addr().map_err(|e| unreachable(e.to_string()))?;
         let path = addr.as_pathname().ok_or_else(|| unreachable("the core socket has no path".into()))?;
         let stream = UnixStream::connect(path).map_err(|e| unreachable(e.to_string()))?;
-        let mut held = Client { stream, next: 1, signer: None };
+        let mut held = Client { stream, next: 1, signer: None, presence_key: None };
         let id = summon.to_string();
         std::thread::spawn(move || {
             let _ = held.call("wait", serde_json::json!({"summon": id, "cancel_on_drop": true}));
@@ -254,6 +257,7 @@ impl Client {
                 stream,
                 next: 1,
                 signer: None,
+                presence_key: None,
             })
     }
 
@@ -347,7 +351,48 @@ impl Client {
             .ok_or_else(|| RpcErr::new("backend_unavailable", 8, "the core closed the connection"))
     }
 
+    /// Configure a hardware-backed OpenSSH key path used to sign presence
+    /// challenges when a gated RPC requests owner presence.
+    pub fn set_presence_key(&mut self, key: Option<std::path::PathBuf>) {
+        self.presence_key = key;
+    }
+
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcErr> {
+        match self.call_raw(method, params.clone()) {
+            Ok(v) => Ok(v),
+            Err(e)
+                if e.data["presence_required"] == true
+                    && self.presence_key.is_some()
+                    && method != "presence_challenge" =>
+            {
+                let key_path = self.presence_key.clone().unwrap();
+                let ch = self.call_raw(
+                    "presence_challenge",
+                    json!({"method": method, "params": params}),
+                )?;
+                let summary = ch["summary"].as_str().unwrap_or(method);
+                eprintln!(
+                    "presence required — {} — touch your key...",
+                    crate::cli::presence::sanitize_summary(summary)
+                );
+                let payload = ch["payload"].as_str().ok_or_else(|| {
+                    RpcErr::invalid("presence_challenge reply missing `payload`")
+                })?;
+                let sig = crate::cli::presence::sign_with_ssh_keygen(&key_path, payload)?;
+                let mut signed = params;
+                if let Some(obj) = signed.as_object_mut() {
+                    obj.insert(
+                        "_presence".into(),
+                        json!({"nonce": ch["nonce"], "signature": sig}),
+                    );
+                }
+                self.call_raw(method, signed)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn call_raw(&mut self, method: &str, params: Value) -> Result<Value, RpcErr> {
         if let Some((ref key, core_pub)) = self.signer {
             let nonce = crate::envelope::new_nonce();
             let frame = crate::envelope::seal_request(
