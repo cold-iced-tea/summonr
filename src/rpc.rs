@@ -373,7 +373,7 @@ impl Client {
                 let summary = ch["summary"].as_str().unwrap_or(method);
                 eprintln!(
                     "presence required — {} — touch your key...",
-                    crate::cli::presence::sanitize_summary(summary)
+                    crate::cli::output::sanitize_terminal_strict(summary)
                 );
                 let payload = ch["payload"].as_str().ok_or_else(|| {
                     RpcErr::invalid("presence_challenge reply missing `payload`")

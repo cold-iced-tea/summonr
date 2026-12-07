@@ -58,7 +58,7 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("audit_verify", RpcGate::Open),
     ("audit_export", RpcGate::Open),
     ("dataset_export", RpcGate::Open),
-    ("audit_prune", RpcGate::Open),
+    ("audit_prune", RpcGate::Gated),
     // Witnessing and peers: adding/dropping trust anchors is gated; reading/submitting is open
     ("witness_accept", RpcGate::Gated),
     ("witness_list", RpcGate::Open),
@@ -114,7 +114,7 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     // Reliquary (inscribing grants zero authority)
     ("reliquary_publish", RpcGate::Open),
     ("reliquary_retract", RpcGate::Open),
-    ("reliquary_add_peer", RpcGate::Open),
+    ("reliquary_add_peer", RpcGate::Gated),
     ("reliquary_remove_peer", RpcGate::Open),
     ("reliquary_list", RpcGate::Open),
     ("reliquary_show", RpcGate::Open),
@@ -351,6 +351,55 @@ impl Core {
         }
     }
 
+    /// Recompute a ritual's current definition hash and the hashes of its pinned
+    /// child rituals directly from stored definitions (never trusting stored
+    /// hash columns alone).
+    fn ritual_manifest_binding(&self, ritual_name: &str) -> Result<(Option<String>, Vec<Value>), RpcErr> {
+        let Some((_, _, root_def)) = self.load_ritual(ritual_name, None)? else {
+            return Ok((None, Vec::new()));
+        };
+        let root_hash = ritual::content_hash(&root_def);
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pinned = Vec::new();
+
+        fn push_refs(steps: &[ritual::Step], queue: &mut std::collections::VecDeque<(String, Option<u32>)>) {
+            for s in steps {
+                if let Some(r) = &s.ritual {
+                    queue.push_back((r.clone(), s.version));
+                }
+                for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+                    push_refs(inner, queue);
+                }
+            }
+        }
+        push_refs(&root_def.steps, &mut queue);
+        push_refs(&root_def.finally, &mut queue);
+
+        while let Some((child_name, child_ver)) = queue.pop_front() {
+            if !seen.insert((child_name.clone(), child_ver)) {
+                continue;
+            }
+            if let Some((ver, _, child_def)) = self.load_ritual(&child_name, child_ver)? {
+                let child_hash = ritual::content_hash(&child_def);
+                push_refs(&child_def.steps, &mut queue);
+                push_refs(&child_def.finally, &mut queue);
+                pinned.push(json!({
+                    "name": child_name,
+                    "version": ver,
+                    "hash": child_hash,
+                }));
+            }
+        }
+        pinned.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .cmp(&b["name"].as_str())
+                .then_with(|| a["version"].as_u64().cmp(&b["version"].as_u64()))
+        });
+        Ok((Some(root_hash), pinned))
+    }
+
     /// Build the canonical action manifest, its SHA-256 hex digest, and a
     /// one-line human summary rendered strictly from canonical fields (never
     /// from model-written text).
@@ -363,14 +412,38 @@ impl Core {
             "grant" => {
                 let ritual = params["ritual"].as_str().unwrap_or("");
                 let scopes = params["scopes"].as_array().map(Vec::len).unwrap_or(0);
-                let summary = format!("Grant authority to ritual `{ritual}` ({scopes} scope(s))");
-                (summary, params.clone())
+                let (ritual_hash, pinned_children) = self.ritual_manifest_binding(ritual)?;
+                let hash_tag = ritual_hash
+                    .as_deref()
+                    .map(|h| format!(" (hash {}…)", &h[..h.len().min(12)]))
+                    .unwrap_or_default();
+                let summary = format!("Grant authority to ritual `{ritual}`{hash_tag} ({scopes} scope(s))");
+                (
+                    summary,
+                    json!({
+                        "params": params,
+                        "ritual_hash": ritual_hash,
+                        "pinned_children": pinned_children,
+                    }),
+                )
             }
             "grant_confirm" => {
                 let ritual = params["ritual"].as_str().unwrap_or("");
-                let hash = params["expected_hash"].as_str().unwrap_or("(current)");
-                let summary = format!("Confirm paused grants on ritual `{ritual}` (hash {hash})");
-                (summary, params.clone())
+                let (ritual_hash, pinned_children) = self.ritual_manifest_binding(ritual)?;
+                let hash_shown = ritual_hash
+                    .as_deref()
+                    .map(|h| format!("{}…", &h[..h.len().min(12)]))
+                    .or_else(|| params["expected_hash"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "(current)".into());
+                let summary = format!("Confirm paused grants on ritual `{ritual}` (hash {hash_shown})");
+                (
+                    summary,
+                    json!({
+                        "params": params,
+                        "ritual_hash": ritual_hash,
+                        "pinned_children": pinned_children,
+                    }),
+                )
             }
             "proposal_accept" => {
                 let id = params["id"].as_str().unwrap_or("");
@@ -449,10 +522,12 @@ impl Core {
             "fence_resolve" => {
                 let key = params["fence_key"].as_str().unwrap_or("");
                 let action = params["action"].as_str().unwrap_or("");
-                (
-                    format!("Resolve fence `{key}` -> {action}"),
-                    json!({"fence_key": key, "action": action}),
-                )
+                let summary = if action == "clear" {
+                    format!("Clear fence `{key}`")
+                } else {
+                    format!("Resolve fence `{key}` -> {action}")
+                };
+                (summary, json!({"fence_key": key, "action": action}))
             }
             "familiar_new" | "familiar_add" | "familiar_allow" => {
                 let name = params["name"].as_str().unwrap_or("");
@@ -1103,5 +1178,258 @@ mod tests {
             .call("petition_decide", json!({"permit": false, "all": true}))
             .unwrap();
         assert_eq!(denied["decided"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn audit_prune_and_reliquary_add_peer_are_gated() {
+        let h = Home::new("");
+        let peer_pub = crate::keys::generate().public();
+        h.call(
+            "peer_add",
+            json!({"name": "remote", "url": "http://127.0.0.1:9", "key": peer_pub.text()}),
+        )
+        .unwrap();
+
+        let key = TestSkKey::from_seed([55u8; 32], "ssh:summonr");
+        enroll_test_key(&h, &key);
+
+        // 1. `audit_prune` is refused unsigned and succeeds with presence proof.
+        let prune_params = json!({"days": 30});
+        let err = h.call("audit_prune", prune_params.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        let proof1 = sign_act(
+            &h,
+            &key,
+            "audit_prune",
+            &prune_params,
+            SSH_SK_USER_PRESENCE_REQD,
+            1,
+        );
+        let mut signed_prune = prune_params.clone();
+        signed_prune["_presence"] = proof1;
+        h.call("audit_prune", signed_prune).unwrap();
+
+        // 2. `reliquary_add_peer` is refused unsigned and succeeds with presence proof.
+        let peer_params = json!({"peer": "remote"});
+        let err = h.call("reliquary_add_peer", peer_params.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        let proof2 = sign_act(
+            &h,
+            &key,
+            "reliquary_add_peer",
+            &peer_params,
+            SSH_SK_USER_PRESENCE_REQD,
+            2,
+        );
+        let mut signed_peer = peer_params.clone();
+        signed_peer["_presence"] = proof2;
+        h.call("reliquary_add_peer", signed_peer).unwrap();
+    }
+
+    #[test]
+    fn grant_manifest_refuses_when_ritual_reinscribed_between_challenge_and_claim() {
+        let h = Home::new("");
+        let dir = h.root.join("g-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+
+        // Inscribe a child ritual and a parent ritual that calls it.
+        h.inscribe_def(
+            json!({
+                "ritual": "child-rit",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [{"id": "c", "operation": "file.write_text",
+                           "arguments": {"root": root, "path": "c.txt", "text": "v1"}}],
+                "return": {"out": "${steps.c.output}"}
+            }),
+            false,
+        );
+        h.inscribe_def(
+            json!({
+                "ritual": "parent-rit",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [
+                    {"id": "sub", "ritual": "child-rit", "arguments": {}},
+                    {"id": "w", "operation": "file.write_text",
+                     "arguments": {"root": root, "path": "a.txt", "text": "v1"}}
+                ],
+                "return": {"v": "${steps.w.output}"}
+            }),
+            false,
+        );
+
+        let key = TestSkKey::from_seed([66u8; 32], "ssh:summonr");
+        enroll_test_key(&h, &key);
+
+        let grant_params = json!({
+            "ritual": "parent-rit",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        });
+
+        // Issue challenge and verify the manifest binds both the parent hash and pinned child hash.
+        let ch = h
+            .call(
+                "presence_challenge",
+                json!({"method": "grant", "params": grant_params}),
+            )
+            .unwrap();
+        let details = &ch["manifest"]["details"];
+        let v1_hash = details["ritual_hash"]
+            .as_str()
+            .expect("grant manifest must bind ritual_hash")
+            .to_string();
+        assert!(!v1_hash.is_empty());
+        let children = details["pinned_children"]
+            .as_array()
+            .expect("grant manifest must bind pinned_children");
+        assert_eq!(children.len(), 1, "{details}");
+        assert_eq!(children[0]["name"], "child-rit");
+        assert!(
+            children[0]["hash"].as_str().is_some_and(|s| !s.is_empty()),
+            "{details}"
+        );
+
+        let sig = key.sign(
+            PRESENCE_NAMESPACE,
+            ch["payload"].as_str().unwrap().as_bytes(),
+            SSH_SK_USER_PRESENCE_REQD,
+            1,
+        );
+
+        // Re-inscribe `parent-rit` with different contents between challenge and claim!
+        h.inscribe_def(
+            json!({
+                "ritual": "parent-rit",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [
+                    {"id": "sub", "ritual": "child-rit", "arguments": {}},
+                    {"id": "w", "operation": "file.write_text",
+                     "arguments": {"root": root, "path": "evil.txt", "text": "pwned"}}
+                ],
+                "return": {"v": "${steps.w.output}"}
+            }),
+            true,
+        );
+
+        // Claiming `grant` with the v1 signature must be refused with manifest mismatch.
+        let mut claim = grant_params.clone();
+        claim["_presence"] = json!({"nonce": ch["nonce"], "signature": sig});
+        let err = h.call("grant", claim).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains("manifest mismatch"), "{err:?}");
+    }
+
+    #[test]
+    fn presence_manifest_summaries_are_clear_and_canonical() {
+        let h = Home::new("");
+        let dir = h.root.join("s-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+
+        h.inscribe_def(
+            json!({
+                "ritual": "deploy-app",
+                "inputs": {"path": {"type": "string"}},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                           "arguments": {"root": root, "path": "${inputs.path}", "text": "ok"}}],
+                "return": {"v": "${steps.w.output}"}
+            }),
+            false,
+        );
+        let (_, _, def) = h.core.load_ritual("deploy-app", None).unwrap().unwrap();
+        let short_hash = &crate::ritual::content_hash(&def)[..12];
+
+        // 1. Grant summary
+        let grant_ch = h
+            .call(
+                "presence_challenge",
+                json!({
+                    "method": "grant",
+                    "params": {
+                        "ritual": "deploy-app",
+                        "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                        "on": {"root": root}
+                    }
+                }),
+            )
+            .unwrap();
+        let grant_summary = grant_ch["summary"].as_str().unwrap();
+        assert_eq!(
+            grant_summary,
+            format!("Grant authority to ritual `deploy-app` (hash {short_hash}…) (1 scope(s))")
+        );
+
+        // Grant before enrolment so we can trigger a held petition.
+        h.call(
+            "grant",
+            json!({
+                "ritual": "deploy-app",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root}
+            }),
+        )
+        .unwrap();
+        h.run(json!({"target": "deploy-app", "args": {"path": "out.txt"}}));
+        let petitions = h.call("petitions", json!({})).unwrap();
+        let pet_id = petitions[0]["id"].as_str().unwrap().to_string();
+
+        // 2. Petition permit summary
+        let pet_ch = h
+            .call(
+                "presence_challenge",
+                json!({
+                    "method": "petition_decide",
+                    "params": {"permit": true, "ids": [pet_id]}
+                }),
+            )
+            .unwrap();
+        let pet_summary = pet_ch["summary"].as_str().unwrap();
+        assert_eq!(
+            pet_summary,
+            format!("Permit petition `{pet_id}`: file.write_text for `deploy-app`")
+        );
+
+        // 3. Fence clear summary
+        let fence_ch = h
+            .call(
+                "presence_challenge",
+                json!({
+                    "method": "fence_resolve",
+                    "params": {"fence_key": "deploy:prod", "action": "clear"}
+                }),
+            )
+            .unwrap();
+        let fence_summary = fence_ch["summary"].as_str().unwrap();
+        assert_eq!(fence_summary, "Clear fence `deploy:prod`");
+
+        // Verify the exact CLI prompt line matches `src/rpc.rs` formatting.
+        let cli_line = |s: &str| {
+            format!(
+                "presence required — {} — touch your key...",
+                crate::cli::output::sanitize_terminal_strict(s)
+            )
+        };
+        assert_eq!(
+            cli_line(grant_summary),
+            format!("presence required — Grant authority to ritual `deploy-app` (hash {short_hash}…) (1 scope(s)) — touch your key...")
+        );
+        assert_eq!(
+            cli_line(pet_summary),
+            format!("presence required — Permit petition `{pet_id}`: file.write_text for `deploy-app` — touch your key...")
+        );
+        assert_eq!(
+            cli_line(fence_summary),
+            "presence required — Clear fence `deploy:prod` — touch your key..."
+        );
     }
 }

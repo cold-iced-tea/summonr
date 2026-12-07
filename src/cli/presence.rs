@@ -15,31 +15,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-// TODO: replace with shared `cli::output::sanitize_terminal` once PR #45 merges.
-pub(crate) fn sanitize_summary(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let hidden = matches!(
-            c,
-            '\u{0}'..='\u{8}'
-                | '\u{B}'..='\u{1F}'
-                | '\u{7F}'..='\u{9F}'
-                | '\u{61C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '⟦'
-        );
-        if hidden {
-            out.push_str(&format!("⟦U+{:04X}⟧", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// Sign `payload` with OpenSSH `ssh-keygen -Y sign -n summonr-presence-v1`.
 pub(crate) fn sign_with_ssh_keygen(key_path: &Path, payload: &str) -> Result<String, RpcErr> {
     let mut child = Command::new("ssh-keygen")
@@ -137,7 +112,7 @@ fn status_cmd(op: &Op, client: &mut Client) -> i32 {
         row("core", s(d, "core_id"));
         row("policy", &format!("{} ({})", s(d, "policy_path"), s(d, "policy_state")));
         if let Some(err) = d["policy_error"].as_str() {
-            println!("  {} {}", paint(Ink::Rubric, "error:"), sanitize_summary(err));
+            println!("  {} {}", paint(Ink::Rubric, "error:"), crate::cli::output::sanitize_terminal_strict(err));
         }
         let keys = d["keys"].as_array().cloned().unwrap_or_default();
         if keys.is_empty() {
