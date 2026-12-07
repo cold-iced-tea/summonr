@@ -1,9 +1,10 @@
 use super::output::count;
+use super::runs::finish_completed_run;
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{self, bold, paint, Ink};
 use crate::util::{self, fmt_ago, fmt_dur};
-use crate::{cwd, effects, elegy_summary, finish, outcome_exit, print_result, row, rubric, s, target};
+use crate::{cwd, effects, finish, outcome_exit, row, rubric, s, target};
 use serde_json::{json, Value};
 
 
@@ -304,19 +305,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
             }
         }
     }
-    let code = res
-        .as_ref()
-        .map(|d| outcome_exit(s(d, "outcome")))
-        .unwrap_or(0);
-    let shown = finish(res, op.json, |d| {
-        print_result(d);
-        elegy_summary(d);
-    });
-    if shown != 0 {
-        shown
-    } else {
-        code
-    }
+    finish_completed_run(res, op.json)
 }
 
 

@@ -547,3 +547,137 @@ fn release_notes_refuses_a_temp_directory_inside_the_checkout() {
     assert_eq!(checkout_state(&repo), before);
     assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn boundaries_demo_cleans_up_temp_dir_on_early_failure() {
+    let tmp = std::env::temp_dir().join(format!(
+        "summonr-demo-early-fail-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let home = tmp.join("home");
+    let scratch = tmp.join("scratch");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let worker = thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let mut len = 0;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                len = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body);
+                    if path == "/api/tags" {
+                        let resp = json!({"models":[{"name":"qwen3:4b"}]}).to_string();
+                        json_response(stream, &resp);
+                    } else {
+                        let body = "simulated chat failure";
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .args(["demo", "--boundaries", "--yes", "--json"])
+        .current_dir(&home)
+        .env("SUMMONR_HOME", &home)
+        .env("SUMMONR_OLLAMA_URL", format!("http://{endpoint}"))
+        .env("TMPDIR", &scratch)
+        .output()
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    worker.join().unwrap();
+
+    assert_eq!(output.status.code(), Some(11), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "demo_failed", "{envelope}");
+    let leftover: Vec<_> = std::fs::read_dir(&scratch).unwrap().collect();
+    assert!(
+        leftover.is_empty(),
+        "temporary demo directory was not removed on early failure: {leftover:?}"
+    );
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[test]
+fn boundaries_demo_human_output_on_approval_and_decline_cleans_up_temp_dir() {
+    let fixture = Fixture::new(&["qwen3:4b"]);
+    let scratch = fixture.path.join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+
+    // Approval path (`--yes`)
+    let approved = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .args(["demo", "--boundaries", "--yes"])
+        .current_dir(&fixture.path)
+        .env("SUMMONR_HOME", &fixture.path)
+        .env("SUMMONR_OLLAMA_URL", format!("http://{}", fixture.endpoint))
+        .env("TMPDIR", &scratch)
+        .output()
+        .unwrap();
+    assert!(approved.status.success(), "{approved:?}");
+    let approved_out = String::from_utf8_lossy(&approved.stdout);
+    assert!(
+        approved_out.contains("Commit applied. Evidence verified. Temporary files removed."),
+        "{approved_out}"
+    );
+    assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
+
+    // Decline path (`n\n`)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .args(["demo", "--boundaries"])
+        .current_dir(&fixture.path)
+        .env("SUMMONR_HOME", &fixture.path)
+        .env("SUMMONR_OLLAMA_URL", format!("http://{}", fixture.endpoint))
+        .env("TMPDIR", &scratch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let declined = child.wait_with_output().unwrap();
+    assert!(declined.status.success(), "{declined:?}");
+    let declined_out = String::from_utf8_lossy(&declined.stdout);
+    assert!(
+        declined_out.contains("Commit declined. Git HEAD unchanged. Evidence verified. Temporary files removed."),
+        "{declined_out}"
+    );
+    assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
+}
