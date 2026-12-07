@@ -1,4 +1,16 @@
+use crate::theme::{self, paint, Ink};
+use crate::util::fmt_offset;
 use serde_json::Value;
+
+pub(crate) fn print_ledger_event(event: &Value, started: i64) {
+    let (mark, ink) = theme::event_mark(crate::s(event, "kind"));
+    println!(
+        "  {} {} {}",
+        paint(Ink::Dim, &fmt_offset(event["ts"].as_i64().unwrap_or(0) - started)),
+        paint(ink, mark),
+        sanitize_terminal(crate::s(event, "text"))
+    );
+}
 
 /// Neutralize terminal control sequences and Unicode bidi overrides in untrusted
 /// or model-written text before printing to a human terminal.

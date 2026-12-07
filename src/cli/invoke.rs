@@ -2,7 +2,7 @@ use super::output::count;
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{self, bold, paint, Ink};
-use crate::util::{self, fmt_ago, fmt_dur, fmt_offset};
+use crate::util::{self, fmt_ago, fmt_dur};
 use crate::{cwd, effects, elegy_summary, finish, outcome_exit, print_result, row, rubric, s, target};
 use serde_json::{json, Value};
 
@@ -566,16 +566,7 @@ pub(crate) fn follow_command(op: &Op, client: &mut Client) -> i32 {
                     if op.json {
                         println!("{item}");
                     } else {
-                        let (mark, ink) = theme::event_mark(s(item, "kind"));
-                        println!(
-                            "  {} {} {}",
-                            paint(
-                                Ink::Dim,
-                                &fmt_offset(item["ts"].as_i64().unwrap_or(0) - started.unwrap_or(0))
-                            ),
-                            paint(ink, mark),
-                            super::output::sanitize_terminal(s(item, "text"))
-                        );
+                        super::output::print_ledger_event(item, started.unwrap_or(0));
                     }
                 }
             }
