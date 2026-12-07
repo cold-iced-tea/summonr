@@ -384,13 +384,13 @@ pub(crate) fn elegy_summary(d: &Value) {
         )
     );
     if let Some(e) = d["error"].as_str() {
-        println!("  {}", paint(Ink::Rubric, e));
+        println!("  {}", paint(Ink::Rubric, &cli::output::sanitize_terminal(e)));
     }
     for c in d["cleanup"].as_array().into_iter().flatten() {
         match c.get("finally") {
-            Some(f) => row("finally", &finally_line(f)),
+            Some(f) => row("finally", &cli::output::sanitize_terminal(&finally_line(f))),
             None if s(c, "result") == "not applicable (mock backend)" => {},
-            None => row("release", &format!("{}: {}", s(c, "model"), s(c, "result"))),
+            None => row("release", &cli::output::sanitize_terminal(&format!("{}: {}", s(c, "model"), s(c, "result")))),
         }
     }
 }
@@ -411,7 +411,7 @@ pub(crate) fn finally_line(f: &Value) -> String {
 
 pub(crate) fn print_result(d: &Value) {
     if !d["result"].is_null() {
-        println!("{}", format_result(&d["result"]));
+        println!("{}", cli::output::sanitize_terminal(&format_result(&d["result"])));
     }
 }
 
@@ -463,7 +463,7 @@ pub(crate) fn ledger(events: &Value, started: i64) {
                 &fmt_offset(ev["ts"].as_i64().unwrap_or(0) - started)
             ),
             paint(ink, mark),
-            s(ev, "text")
+            cli::output::sanitize_terminal(s(ev, "text"))
         );
     }
 }

@@ -195,9 +195,9 @@ pub(crate) fn session_bid(op: &Op, client: &mut Client) -> i32 {
     });
     finish(res, op.json, |d| {
         if let Some(text) = d["output"].as_str() {
-            println!("{text}");
+            println!("{}", super::output::sanitize_terminal(text));
         } else {
-            println!("{}", format_result(&d["output"]));
+            println!("{}", super::output::sanitize_terminal(&format_result(&d["output"])));
         }
     })
 }

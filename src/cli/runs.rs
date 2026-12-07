@@ -193,7 +193,7 @@ pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     ),
                 );
                 row("model", d["model"].as_str().unwrap_or("none of its own"));
-                row("inputs", &d["inputs"].to_string());
+                row("inputs", &cli::output::sanitize_terminal(&d["inputs"].to_string()));
                 row("mana", &d["mana"].to_string());
                 if let Some(p) = d["parent"].as_str() {
                     row("lineage", &format!("called by {p}"));
@@ -216,7 +216,7 @@ pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
                             "{} {} {} ({})",
                             s(p, "id"),
                             s(p, "operation"),
-                            p["arguments"],
+                            cli::output::sanitize_terminal(&p["arguments"].to_string()),
                             s(p, "status")
                         ),
                     );

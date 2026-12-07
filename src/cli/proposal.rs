@@ -95,22 +95,7 @@ pub(crate) fn proposal_command(op: &Op, client: &mut Client) -> i32 {
 /// same way, so the shown text maps back to exactly one original. The stored
 /// bytes and the JSON envelope are never altered; this is display only.
 pub(crate) fn escape_for_terminal(text: &str) -> String {
-    fn hidden(c: char) -> bool {
-        matches!(c,
-            '\u{0}'..='\u{9}' | '\u{B}'..='\u{1F}' | '\u{7F}'..='\u{9F}'
-            | '\u{61C}' | '\u{200E}' | '\u{200F}'
-            | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            | '⟦')
-    }
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if hidden(c) {
-            out.push_str(&format!("⟦U+{:04X}⟧", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    super::output::sanitize_terminal_strict(text)
 }
 
 /// A field of the reply, escaped for display.
