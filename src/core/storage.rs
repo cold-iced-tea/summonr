@@ -154,13 +154,7 @@ impl Core {
         let result = (|| -> rusqlite::Result<usize> {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction()?;
-            tx.execute("INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE summon=?1), ?2, 'summon.end', ?3, ?4)",
-                params![id, now_ms(), text, json!({"outcome":fin.outcome,"cleanup":cleanup}).to_string()])?;
-            let n = tx.execute("UPDATE summons SET status='ended', outcome=?2, ended=?3, result=?4, error=?5, cleanup=?6, tool_calls=?7 WHERE id=?1",
-                params![id, fin.outcome.as_str(), now_ms(), fin.result.to_string(), fin.error, cleanup.to_string(), tool_calls])?;
-            // No run ends without its epitaph: both commit together or not at all.
-            epitaphs::write_epitaph(&tx, &self.key, id)?;
-            // Cross-anchor every completed execution record into the hash-chained audit_log.
+            let ended_ms = now_ms();
             let (ritual_name, familiar): (String, Option<String>) = tx
                 .query_row(
                     "SELECT ritual, familiar FROM summons WHERE id=?1",
@@ -168,6 +162,17 @@ impl Core {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap_or_else(|_| (String::new(), None));
+            let actor = familiar.unwrap_or_else(audit::current_actor);
+            // Evaluate pool watermarks BEFORE status='ended' so pool.watermark
+            // events can be appended to this run and sealed into its epitaph.
+            pools::check_watermarks_tx(&tx, &self.key, &self.cfg, id, &actor, ended_ms)?;
+            tx.execute("INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE summon=?1), ?2, 'summon.end', ?3, ?4)",
+                params![id, ended_ms, text, json!({"outcome":fin.outcome,"cleanup":cleanup}).to_string()])?;
+            let n = tx.execute("UPDATE summons SET status='ended', outcome=?2, ended=?3, result=?4, error=?5, cleanup=?6, tool_calls=?7 WHERE id=?1",
+                params![id, fin.outcome.as_str(), ended_ms, fin.result.to_string(), fin.error, cleanup.to_string(), tool_calls])?;
+            // No run ends without its epitaph: both commit together or not at all.
+            epitaphs::write_epitaph(&tx, &self.key, id)?;
+            // Cross-anchor every completed execution record into the hash-chained audit_log.
             let (ep_seq, ep_hash): (i64, String) = tx
                 .query_row(
                     "SELECT seq, hash FROM epitaphs WHERE run=?1",
@@ -175,14 +180,9 @@ impl Core {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap_or_else(|_| (0, String::new()));
-            let (petitions, retries) =
-                pools::summon_transaction_metrics_tx(&tx, id).unwrap_or((0, 0));
-            let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
-            pools::finalize_draw_tx(&tx, id, &ep_hash, shadow_cost_microusd)?;
             let (petitions, retries) = pools::summon_transaction_metrics_tx(&tx, id)?;
             let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
             pools::finalize_draw_tx(&tx, id, &ep_hash, shadow_cost_microusd)?;
-            let actor = familiar.unwrap_or_else(audit::current_actor);
             audit::append_audit_tx(
                 &tx,
                 &self.key,

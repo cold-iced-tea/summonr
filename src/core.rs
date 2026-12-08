@@ -1825,7 +1825,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
@@ -1839,6 +1839,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (7, create_presence_counters_table),
         (8, create_pool_draws_table),
         (9, extend_pools_and_shadow_costs),
+        (10, add_pool_resources_and_watermarks),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -1907,6 +1908,31 @@ fn extend_pools_and_shadow_costs(tx: &rusqlite::Transaction<'_>) -> Result<(), S
             killed_by TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS pool_draws_by_cost_center ON pool_draws(cost_center, at);",
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn add_pool_resources_and_watermarks(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    for (column, decl) in [
+        ("reserved_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("reserved_requests", "INTEGER NOT NULL DEFAULT 0"),
+        ("reserved_time_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        add_column(tx, "pool_draws", column, decl)?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pool_watermarks (
+            pool TEXT NOT NULL,
+            dimension TEXT NOT NULL,
+            threshold INTEGER NOT NULL,
+            at INTEGER NOT NULL,
+            summon TEXT NOT NULL,
+            used INTEGER NOT NULL,
+            budget INTEGER NOT NULL,
+            PRIMARY KEY (pool, dimension, threshold, at)
+        );
+        CREATE INDEX IF NOT EXISTS pool_watermarks_lookup
+            ON pool_watermarks(pool, dimension, threshold, at);",
     )
     .map_err(|e| e.to_string())
 }

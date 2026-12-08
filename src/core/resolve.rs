@@ -421,19 +421,37 @@ impl Core {
             .lock()
             .unwrap()
             .insert(id.clone(), cancel.clone());
-        // Spending pools only ever lower the run's cost ceiling.
+        // Spending pools only ever lower the run's ceilings.
         // Experiment sweeps draw from `exploration` pools; ordinary runs draw from `production` pools.
-        let own_cap = r.def.mana.cost_microusd().ok().flatten();
+        let own_caps = pools::PoolCaps {
+            cost_microusd: r.def.mana.cost_microusd().ok().flatten(),
+            tokens: r.def.mana.tokens,
+            requests: r.def.mana.requests,
+            time_ms: r.def.mana.time_ms().ok().flatten(),
+        };
         let pool_kind = if series.is_some_and(|s| s.starts_with("exp-")) {
             crate::util::PoolKind::Exploration
         } else {
             crate::util::PoolKind::Production
         };
-        let (ceiling, pools) =
-            self.draw_pools_with_kind(&id, &r.def.ritual, &r.hash, &r.caller, own_cap, pool_kind);
+        let (caps, pools) =
+            self.draw_pools_caps(&id, &r.def.ritual, &r.hash, &r.caller, own_caps, pool_kind);
         let mut meter = Meter::new(&r.def.mana);
-        if ceiling.is_some() {
-            meter.max_cost_microusd = ceiling;
+        if let Some(c) = caps.cost_microusd {
+            meter.max_cost_microusd = Some(c);
+        }
+        if let Some(t) = caps.tokens {
+            meter.max_tokens = Some(t);
+        }
+        if let Some(reqs) = caps.requests {
+            meter.max_requests = Some(reqs);
+        }
+        if let Some(ms) = caps.time_ms {
+            meter.deadline = Some(
+                Instant::now()
+                    .checked_add(Duration::from_millis(ms))
+                    .unwrap_or_else(Instant::now),
+            );
         }
         let mut start = json!({
             "hash": r.hash,

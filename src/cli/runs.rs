@@ -289,31 +289,99 @@ pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     } else {
                         format!(" [{}]", tags.join(", "))
                     };
+                    let mut headline_parts = Vec::new();
+                    if p.get("budget_microusd").is_some() {
+                        headline_parts.push(format!(
+                            "{} left of {}",
+                            usd(&p["remaining_microusd"]),
+                            usd(&p["budget_microusd"]),
+                        ));
+                    }
+                    if let Some(tok) = p.get("tokens").and_then(Value::as_object) {
+                        headline_parts.push(format!(
+                            "{} / {} tokens left",
+                            tok["remaining"].as_u64().unwrap_or(0),
+                            tok["budget"].as_u64().unwrap_or(0),
+                        ));
+                    }
+                    if let Some(req) = p.get("requests").and_then(Value::as_object) {
+                        headline_parts.push(format!(
+                            "{} / {} requests left",
+                            req["remaining"].as_u64().unwrap_or(0),
+                            req["budget"].as_u64().unwrap_or(0),
+                        ));
+                    }
+                    if let Some(tm) = p.get("time_ms").and_then(Value::as_object) {
+                        headline_parts.push(format!(
+                            "{}ms / {}ms time left",
+                            tm["remaining"].as_u64().unwrap_or(0),
+                            tm["budget"].as_u64().unwrap_or(0),
+                        ));
+                    }
                     println!(
-                        "  {}  {} left of {} every {}{}",
+                        "  {}  {} every {}{}",
                         bold(Ink::Bone, s(&p, "name")),
-                        usd(&p["remaining_microusd"]),
-                        usd(&p["budget_microusd"]),
+                        headline_parts.join(" · "),
                         s(&p, "every"),
                         tag_str,
                     );
+                    let mut detail_parts = Vec::new();
+                    if p.get("budget_microusd").is_some() {
+                        detail_parts.push(format!(
+                            "spent {} · reserved {}",
+                            usd(&p["spent_microusd"]),
+                            usd(&p["reserved_microusd"]),
+                        ));
+                    }
+                    if let Some(tok) = p.get("tokens").and_then(Value::as_object) {
+                        detail_parts.push(format!(
+                            "tokens spent {} · reserved {}",
+                            tok["spent"].as_u64().unwrap_or(0),
+                            tok["reserved"].as_u64().unwrap_or(0),
+                        ));
+                    }
+                    if let Some(req) = p.get("requests").and_then(Value::as_object) {
+                        detail_parts.push(format!(
+                            "requests spent {} · reserved {}",
+                            req["spent"].as_u64().unwrap_or(0),
+                            req["reserved"].as_u64().unwrap_or(0),
+                        ));
+                    }
+                    if let Some(tm) = p.get("time_ms").and_then(Value::as_object) {
+                        detail_parts.push(format!(
+                            "time spent {}ms · reserved {}ms",
+                            tm["spent"].as_u64().unwrap_or(0),
+                            tm["reserved"].as_u64().unwrap_or(0),
+                        ));
+                    }
                     let shadow = p["shadow_cost_microusd"].as_u64().unwrap_or(0);
-                    let shadow_note = if shadow > 0 {
-                        format!(" · shadow cost {} (reported)", crate::util::fmt_cost_microusd(shadow))
-                    } else {
-                        String::new()
-                    };
-                    println!(
-                        "      {}",
-                        paint(
-                            Ink::Dim,
-                            &format!(
-                                "spent {} · reserved by running work {}{shadow_note}",
-                                usd(&p["spent_microusd"]),
-                                usd(&p["reserved_microusd"]),
-                            ),
-                        ),
-                    );
+                    if shadow > 0 {
+                        detail_parts.push(format!(
+                            "shadow cost {} (reported)",
+                            crate::util::fmt_cost_microusd(shadow)
+                        ));
+                    }
+                    if !detail_parts.is_empty() {
+                        println!("      {}", paint(Ink::Dim, &detail_parts.join(" · ")));
+                    }
+                    if let Some(wms) = p.get("watermarks").and_then(Value::as_array) {
+                        if !wms.is_empty() {
+                            let labels: Vec<String> = wms
+                                .iter()
+                                .map(|w| {
+                                    format!(
+                                        "{} {}%",
+                                        w["dimension"].as_str().unwrap_or(""),
+                                        w["threshold_pct"].as_u64().unwrap_or(0),
+                                    )
+                                })
+                                .collect();
+                            println!(
+                                "      {}",
+                                paint(Ink::Dim, &format!("watermarks crossed: {}", labels.join(", "))),
+                            );
+                        }
+                    }
                 }
             })
         }
