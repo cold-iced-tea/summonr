@@ -33,20 +33,32 @@ impl Core {
         self.compile_as(p, None)
     }
 
-    /// Compile an inline definition. With `visible`, `ritual:` steps resolve
-    /// only against those rituals, and any other name answers as missing.
-    pub(crate) fn compile_as(&self, p: Value, visible: Option<&[String]>) -> Result<Value, RpcErr> {
+    /// Compile an inline definition. With `familiar` (its caller and allowed
+    /// rituals), `ritual:` steps resolve only against those rituals, and any
+    /// other name answers as missing, in the familiar's words.
+    pub(crate) fn compile_as(&self, p: Value, familiar: Option<(&str, &[String])>) -> Result<Value, RpcErr> {
         let p: requests::Compile = decode(p)?;
         let all = self.resolver();
-        let resolver = |n: &str, v: Option<u32>| match visible {
-            Some(names) if !names.iter().any(|a| a == n) => None,
-            _ => all(n, v),
+        let missing = std::cell::RefCell::new(None::<String>);
+        let resolver = |n: &str, v: Option<u32>| {
+            let found = match familiar {
+                Some((_, names)) if !names.iter().any(|a| a == n) => None,
+                _ => all(n, v),
+            };
+            if found.is_none() {
+                missing.borrow_mut().get_or_insert_with(|| n.to_string());
+            }
+            found
         };
         let def: Ritual = match p.definition {
             Value::String(s) => ritual::parse_file(&s).map_err(RpcErr::invalid)?,
             other => serde_json::from_value(other).map_err(|e| RpcErr::invalid(ritual::definition_error(&e)))?,
         };
-        let InlineContract { def, effects, return_types, mut warnings } = self.prepare_inline(def, &resolver)?;
+        let InlineContract { def, effects, return_types, mut warnings } =
+            self.prepare_inline(def, &resolver).map_err(|e| match (familiar, missing.borrow().as_deref()) {
+                (Some((caller, _)), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
+                _ => e,
+            })?;
         warnings.extend(ritual::lint(&def));
         Ok(json!({
             "valid": true,

@@ -3,6 +3,17 @@
 use super::*;
 use crate::keys::{self, PublicKey};
 
+/// What a familiar hears when it names a ritual (or touchstone, `kind`) it
+/// may not use. It is the same whether the ritual is saved but not allowed
+/// or not saved at all, so a familiar cannot learn which rituals exist, but
+/// it says what would make the name usable. The owner gets the precise answer.
+pub(super) fn not_for_familiar(caller: &str, kind: &str, name: &str) -> RpcErr {
+    let familiar = caller.strip_prefix("familiar:").unwrap_or(caller);
+    RpcErr::not_found(format!(
+        "no {kind} `{name}` that familiar `{familiar}` may use: it isn't saved, or `{familiar}` isn't allowed to call it (the owner allows it with `summonr familiar allow {familiar} {name}`)"
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Named {

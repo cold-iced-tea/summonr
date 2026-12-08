@@ -36,7 +36,7 @@ Optional per-repository keys under `repos.<name>`:
 | `git.delete_remote_branch` | write | Delete a remote branch fully merged into the remote trunk. |
 | `git.remove_worktree` | write | Remove a clean, listed worktree. |
 | `git.worktree_add` | write | Create a branch at an up-to-date trunk in a new worktree beside the main checkout. |
-| `git.commit` | write | Commit everything in a branch's own worktree, refusing secrets and large files. |
+| `git.commit` | write | Commit everything in a branch's own worktree, refusing secrets and large files. A held commit commits exactly the staged tree that was reviewed (see below). |
 | `git.hash_paths` | read | SHA-256 content hashes and combined digest of relative paths in a checkout or listed worktree; refuses symlinks, `..`, and `.git`. |
 | `git.diff` | read | Bounded unified diff (256 KiB cap) and changed file list of a branch relative to a base ref (default: trunk). |
 | `git.apply_patch` | idempotent write | Apply a unified patch in a branch worktree with `git apply --index`, refusing trunk, absolute paths, `..`, `.git`, and symlinks. |
@@ -54,4 +54,5 @@ summonr allow land-branch --from git --select status,ahead_behind,merge_ff,push 
 
 - **Bound (`git.push`):** bound to the reviewed branch's commit SHA at hold time and re-checked at permit time.
 - **Bound (`git.merge_ff`):** bound to the exact commit range: the trunk's SHA and the source branch's SHA at hold time. At permit time both are re-checked; if the trunk was rewound, advanced, or the source moved, the petition is `stale` and nothing merges. Petitions filed before this binding recorded only the source SHA; they no longer match and are refused as `stale`, so hold the merge again.
-- **Unbound (`git.commit`, `git.delete_branch`, `git.delete_remote_branch`, `git.remove_worktree`, `git.worktree_add`, `git.apply_patch`):** no target-digest binding adapter; holding these writes requires explicit `unbound: true` on the step.
+- **Bound (`git.commit`):** bound to the branch's head commit and the tree staged in its worktree's index when the petition is filed. There must be staged changes to review. At permit time the head and staged tree are read again under the index lock; if either changed, the write is refused. Permitted, it commits exactly that staged tree on that head (unstaged changes are left alone), and it refuses a worktree with executable `pre-commit`, `prepare-commit-msg`, `commit-msg` or `post-commit` hooks rather than bypass them.
+- **Unbound (`git.delete_branch`, `git.delete_remote_branch`, `git.remove_worktree`, `git.worktree_add`, `git.apply_patch`):** no target-digest binding adapter; holding these writes requires explicit `unbound: true` on the step.

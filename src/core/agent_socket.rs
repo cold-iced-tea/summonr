@@ -482,6 +482,59 @@ mod tests {
     }
 
     #[test]
+    fn familiar_gets_one_actionable_answer_for_unallowed_and_missing_rituals() {
+        let (h, resolved) = setup_home();
+        let expected = |name: &str| {
+            format!(
+                "no ritual `{name}` that familiar `builder` may use: it isn't saved, or `builder` isn't allowed to call it (the owner allows it with `summonr familiar allow builder {name}`)"
+            )
+        };
+        let ask = |method: &str, params: Value| {
+            h.core
+                .handle_agent_request_as_uid(&resolved, 1001, &json!({"method": method, "params": params}))
+                .unwrap_err()
+        };
+        for name in ["secret-ritual", "ghost-ritual"] {
+            for (method, params) in [
+                ("contract", json!({"name": name})),
+                ("invoke", json!({"target": name})),
+                ("rehearse", json!({"target": name})),
+                ("drill_inline", json!({"ritual": name, "cases": {"ritual": name, "cases": []}})),
+            ] {
+                let e = ask(method, params);
+                assert_eq!(e.exit, 3, "{method} {name}: {e:?}");
+                assert_eq!(e.message, expected(name), "{method} {name}");
+            }
+            // A child step naming the ritual, in an inline compile or proposal.
+            let definition = json!({
+                "ritual": "wrapper",
+                "steps": [{"id": "c", "ritual": name}],
+                "return": {"v": "${steps.c.output}"}
+            });
+            let e = ask("compile", json!({"definition": definition}));
+            assert_eq!(e.message, expected(name), "compile {name}");
+            let yaml = format!("ritual: wrapper\nsteps:\n  - id: c\n    ritual: {name}\nreturn:\n  v: ${{steps.c.output}}\n");
+            let e = ask("propose_ritual", json!({"definition": yaml}));
+            assert_eq!(e.message, expected(name), "propose_ritual {name}");
+        }
+        // A drill naming a touchstone answers the same way for the touchstone.
+        for t in ["secret-ritual", "ghost-ritual"] {
+            let e = ask(
+                "drill_inline",
+                json!({"ritual": "allowed-ritual", "cases": {"drill": "t", "ritual": "allowed-ritual", "touchstone": t, "cases": [{"id": "c", "expect": {}}]}}),
+            );
+            assert_eq!(e.message, expected(t).replacen("no ritual", "no touchstone", 1));
+        }
+
+        // The owner keeps the precise answer.
+        let owner = h.call("contract", json!({"name": "ghost-ritual"})).unwrap_err();
+        assert_eq!(owner.message, "no ritual `ghost-ritual` in the grimoire");
+        let owner = h.call("invoke", json!({"target": "ghost-ritual", "cwd": "/"})).unwrap_err();
+        assert!(owner.message.starts_with("no ritual `ghost-ritual` in the grimoire"), "{owner:?}");
+        assert!(h.call("contract", json!({"name": "secret-ritual"})).is_ok());
+    }
+
+    #[test]
     fn unmapped_uid_is_refused_and_audited() {
         let (h, resolved) = setup_home();
         let err = h

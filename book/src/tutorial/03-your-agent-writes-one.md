@@ -41,14 +41,14 @@ claude mcp add --scope user summonr -- summonr mcp --name herald
 
 ## What `herald` actually sees over MCP
 
-When `herald` calls MCP tools (verified on `summonr 0.3.0`), unallowed rituals are invisible (`not_found`), `list_rituals` returns only `morning-brief`, and `propose_ritual` queues a pending proposal. The MCP tool list has **no** `allow`, `petition permit`, or `proposal accept` tools (see [MCP reference](../cli-mcp/mcp.md)):
+When `herald` calls MCP tools (verified on `summonr 0.3.0`), unallowed rituals are invisible (`not_found`, with the same answer as for a ritual that is not saved, naming the `summonr familiar allow` command that would make it usable), `list_rituals` returns only `morning-brief`, and `propose_ritual` queues a pending proposal. The MCP tool list has **no** `allow`, `petition permit`, or `proposal accept` tools (see [MCP reference](../cli-mcp/mcp.md)):
 
 ```json
 // list_rituals
 {"items":[{"description":"...","inputs":["..."],"name":"morning-brief"}]}
 
 // run_ritual on an unallowed ritual (`other-ritual`)
-{"error":"not_found","message":"no ritual `other-ritual` in the grimoire","retryable":false}
+{"error":"not_found","message":"no ritual `other-ritual` that familiar `herald` may use: it isn't saved, or `herald` isn't allowed to call it (the owner allows it with `summonr familiar allow herald other-ritual`)","retryable":false}
 
 // propose_ritual (`count-lines`)
 {"hash":"3d506689d1462f56133abda6d25b26a0c91e85d916ec272be5e6ee50aef7e89e","id":"pr-f8ea9f2704a8ef30bf6a316ba638826c","name":"count-lines","status":"pending"}
