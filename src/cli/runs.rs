@@ -260,3 +260,37 @@ pub(crate) fn glean_command(op: &Op, client: &mut rpc::Client) -> i32 {
                 }
             })
 }
+
+/// `pool [list]`: the owner's spending pools and what is left in each.
+pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
+    match op.positionals.first().map(String::as_str) {
+        None | Some("list") => {}
+        Some(other) => {
+            return finish(
+                Err(syntax_at(1, format!("unknown pool action `{other}`; use: pool [list]"))),
+                op.json,
+                |_| {},
+            )
+        }
+    }
+    finish(client.call("pool_list", json!({})), op.json, |d| {
+        let pools = d.as_array().cloned().unwrap_or_default();
+        if pools.is_empty() {
+            println!("{}", paint(Ink::Dim, "No spending pools. Declare them under `pools:` in config.yaml."));
+        }
+        let usd = |v: &Value| crate::util::fmt_cost_microusd(v.as_u64().unwrap_or(0));
+        for p in pools {
+            println!(
+                "  {}  {} left of {} every {}",
+                bold(Ink::Bone, s(&p, "name")),
+                usd(&p["remaining_microusd"]),
+                usd(&p["budget_microusd"]),
+                s(&p, "every"),
+            );
+            println!(
+                "      {}",
+                paint(Ink::Dim, &format!("spent {} · reserved by running work {}", usd(&p["spent_microusd"]), usd(&p["reserved_microusd"]))),
+            );
+        }
+    })
+}

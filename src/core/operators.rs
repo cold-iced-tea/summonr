@@ -63,6 +63,7 @@ impl OperatorRole {
                 | "fence_list"
                 | "familiar_list"
                 | "peer_list"
+                | "pool_list"
                 | "operator_list"
                 | "org_tree"
                 | "rbac_list"

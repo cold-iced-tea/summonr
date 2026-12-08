@@ -97,6 +97,7 @@
 - [Owner presence](schools/abjuration/presence.md)
 - [Operators and RBAC](schools/abjuration/rbac.md)
 - [Org charters](schools/abjuration/org-charters.md)
+- [Spending pools](schools/abjuration/pools.md)
 - [What Summonr does not claim](schools/abjuration/limits.md)
 
 # Evocation, the art of calling forth

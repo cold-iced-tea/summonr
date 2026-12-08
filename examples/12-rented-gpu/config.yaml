@@ -1,0 +1,51 @@
+# Owner configuration for renting a GPU on Vast.ai under a hard dollar bound.
+# Merge into $SUMMONR_HOME/config/config.yaml. Every value an agent can choose
+# is a parameter below; everything else (the search query, the image, the
+# label, the price ceiling) is fixed here by the owner.
+commands:
+  vast-offers:
+    program: vastai
+    # The owner's search: one GPU, verified, at most $0.50/hour, cheapest first.
+    args: [search, offers, "num_gpus=1 verified=true rentable=true gpu_ram>=24 dph_total<=0.50", -o, dph_total, --limit, "5", --raw]
+    cwd: /tmp
+    effect: read
+
+  vast-rent:
+    program: vastai
+    args: [create, instance, "${offer}", --image, "vllm/vllm-openai:latest", --disk, "40", --ssh, --direct, --label, summonr, --cancel-unavail, --raw]
+    cwd: /tmp
+    effect: write
+    timeout_ms: 120000
+    params:
+      offer: {max_length: 12}
+
+  vast-wait:
+    # Polls `vastai show instance ID --raw` until it is running (see vast-wait.sh).
+    program: /absolute/path/to/examples/12-rented-gpu/vast-wait.sh
+    args: ["${instance}"]
+    cwd: /tmp
+    effect: read
+    timeout_ms: 1200000
+    params:
+      instance: {max_length: 12}
+
+  vast-destroy:
+    program: vastai
+    args: [destroy, instance, "${instance}", -y, --raw]
+    cwd: /tmp
+    effect: write
+    timeout_ms: 120000
+    params:
+      instance: {max_length: 12}
+
+# What a rental may cost: the search caps the rate at $0.50/hour and the
+# ritual's mana.time at 2h, so one rental can never cost more than $1.00.
+costs:
+  "cmd:vast-rent": "$1.00"
+
+# What all rentals together may cost in any 30 days.
+pools:
+  rented-gpu:
+    cost: "$20"
+    every: 30d
+    rituals: [rented-gpu]

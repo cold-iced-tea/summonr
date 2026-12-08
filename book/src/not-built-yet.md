@@ -12,7 +12,7 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | --- | --- |
 | Always-on familiar host & scheduled triggers | Familiars run today when invoked over CLI or MCP. A persistent resident familiar that wakes on cron/event triggers is not built yet. |
 | Persistent familiar memory | Context is passed explicitly per run or snapshotted in a live session (`bind`). Cross-run auditable familiar memory is not built yet. |
-| Recurring **mana pool** | **Mana** caps a single run (and its children). A standing cross-run budget pool across repeated invocations is not built yet. |
+| Recurring pools for tokens and requests | [Spending pools](schools/abjuration/pools.md) bound **cost** across runs. Standing cross-run pools for tokens, requests or time are not built yet. |
 | **Cantrips** | Approved bounded fixes a familiar can apply on its own within a tight ceiling are not built yet. |
 | Automated evidence-backed escalation proposals | Removing `hold: true` or tightening `mana` is done manually via edit + `inscribe --replace` + `allow --confirm`. Automated proposals backed by run/assay history are not built yet. |
 | Communion and the owner inbox | Petitions, proposals, and summaries are inspected via CLI and desktop. A unified communion inbox for resident familiars is not built yet. |

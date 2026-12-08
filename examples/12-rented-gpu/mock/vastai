@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# A stand-in for the vastai CLI, for testing the ritual offline. It logs every
+# call next to itself and never contacts Vast.ai.
+log="$(dirname "$0")/calls.log"
+echo "$*" >> "$log"
+case "$1 $2" in
+  "search offers")   echo '[{"id": 9001, "dph_total": 0.31, "gpu_name": "RTX_3090"}]' ;;
+  "create instance") echo '{"success": true, "new_contract": 4242}' ;;
+  "show instance")   echo "{\"id\": 4242, \"actual_status\": \"$(cat "$(dirname "$0")/status" 2>/dev/null || echo running)\"}" ;;
+  "destroy instance") echo '{"success": true}' ;;
+  *) echo "mock vastai: unexpected: $*" >&2; exit 2 ;;
+esac

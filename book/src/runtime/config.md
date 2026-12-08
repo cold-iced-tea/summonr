@@ -12,6 +12,8 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `anthropic_url` | `https://api.anthropic.com` | Anthropic `/v1/messages` base URL for `anthropic/<model>` |
 | `providers` | none | Named HTTP or `kind: command` model providers for `<provider>/<model>` |
 | `pricing` | none | Per-model USD/Mtok rate card (`<provider>/<model>` or `<provider>/*`: `{input_per_mtok_usd, output_per_mtok_usd}`) used by `mana.cost` |
+| `pools` | none | Spending pools: `{cost, every, familiars?, rituals?}` per name; a standing cost budget over a rolling window that lowers matching runs' cost ceilings. See [Spending pools](../schools/abjuration/pools.md) |
+| `costs` | none | Declared prices for operations that cost money: `reagent.tool` or `cmd:NAME` → a cost like `"$0.40"`. Charged to the run's cost ceiling and pools when the operation is authorized, before it runs or is held. See [Priced operations](../schools/abjuration/pools.md#priced-operations) |
 | `max_active_runs` | `16` | Maximum admitted active top-level runs (`busy` when full) |
 | `max_depth` | `3` | Maximum ritual-to-ritual call nesting depth |
 | `style` | `keyword` | `keyword` or `flag`: spelling used in help and suggestions |
