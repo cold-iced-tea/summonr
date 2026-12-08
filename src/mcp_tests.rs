@@ -957,6 +957,104 @@ return: {out: "${steps.inc.output}"}
     }
 
     #[test]
+    fn compile_ritual_and_drill_show_schema_order() {
+        let (p, mut w, _rx, core) = stalled();
+        drop(w.flush());
+        let link = crate::link::factory(&p, None, None).unwrap();
+
+        let ordered_yaml = r#"
+ritual: ordered-judge
+model: ollama/qwen3:4b
+mana: {requests: 1, tokens: 2000}
+steps:
+  - id: judge
+    model:
+      instructions: "Reason before picking a category."
+      prompt: "judge"
+      schema_order: true
+      schema:
+        reason: string
+        category: [pass, fail]
+        detail:
+          why: string
+          score: integer
+return:
+  category: "${steps.judge.output.category}"
+"#;
+        let compiled = handle(
+            &link,
+            &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"compile_ritual","arguments":{"definition": ordered_yaml}}}),
+        )
+        .unwrap();
+        assert_eq!(compiled["result"]["isError"], false, "{compiled}");
+        let sc = &compiled["result"]["structuredContent"];
+        assert_eq!(
+            sc["schema_orders"]["judge"][""],
+            json!(["reason", "category", "detail"])
+        );
+        assert_eq!(
+            sc["schema_orders"]["judge"]["/properties/detail"],
+            json!(["why", "score"])
+        );
+
+        let r_path = p.config.join("ordered-judge.yaml");
+        std::fs::write(&r_path, ordered_yaml).unwrap();
+        core.dispatch("inscribe", json!({"path": r_path.to_str().unwrap()}))
+            .unwrap();
+
+        let drilled = handle(
+            &link,
+            &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"drill_ritual","arguments":{
+                "ritual": "ordered-judge",
+                "cases": {
+                    "drill": "ordered-check",
+                    "ritual": "ordered-judge",
+                    "cases": [{
+                        "id": "c1",
+                        "model": {"judge": [{"reason": "clear", "category": "pass", "detail": {"why": "ok", "score": 1}}]},
+                        "expect": {"outcome": "returned", "result": {"category": "pass"}}
+                    }]
+                }
+            }}}),
+        )
+        .unwrap();
+        assert_eq!(drilled["result"]["isError"], false, "{drilled}");
+        let dsc = &drilled["result"]["structuredContent"];
+        assert_eq!(dsc["passed"], 1);
+        assert_eq!(
+            dsc["schema_orders"]["judge"][""],
+            json!(["reason", "category", "detail"])
+        );
+        assert_eq!(
+            dsc["schema_orders"]["judge"]["/properties/detail"],
+            json!(["why", "score"])
+        );
+
+        // The drill's summon record also preserves schema_order on its model events.
+        let summon_id = dsc["cases"][0]["summon"].as_str().unwrap();
+        let record = handle(
+            &link,
+            &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_record","arguments":{"run_id": summon_id}}}),
+        )
+        .unwrap();
+        assert_eq!(record["result"]["isError"], false, "{record}");
+        let events = record["result"]["structuredContent"]["events"]
+            .as_array()
+            .unwrap();
+        let model_ev = events
+            .iter()
+            .find(|e| e["kind"] == "model")
+            .expect("model event in drill record");
+        assert_eq!(
+            model_ev["data"]["schema_order"][""],
+            json!(["reason", "category", "detail"])
+        );
+
+        core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
     fn mcp_fails_closed_on_unknown_controls_and_surfaces_idempotency_warnings() {
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());

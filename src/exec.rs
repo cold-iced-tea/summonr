@@ -1703,6 +1703,7 @@ impl Run {
             system: &system,
             user: &user,
             schema: m.schema.as_ref(),
+            schema_order: m.schema_order.as_ref(),
             settings: &settings,
             timeout,
             max_output_tokens,
@@ -1744,12 +1745,12 @@ impl Run {
         } else {
             format!("{}{sid}", self.fence_prefix)
         };
-        self.emit(
-            "model.attempt",
-            attempt,
-            json!({"step":sid,"site":site,"model":model,"payload":payload,"schema":m.schema,"usage":"unknown until response",
-                "mana_enforcement": enforcement, "attunement": attunement, "problems": problems}),
-        );
+        let mut attempt_data = json!({"step":sid,"site":site,"model":model,"payload":payload,"schema":m.schema,"usage":"unknown until response",
+            "mana_enforcement": enforcement, "attunement": attunement, "problems": problems});
+        if let Some(order) = &m.schema_order {
+            attempt_data["schema_order"] = json!(order);
+        }
+        self.emit("model.attempt", attempt, attempt_data);
         self.check_live()?;
         let resp = self
             .io
@@ -1787,27 +1788,31 @@ impl Run {
         } else {
             "checked afterward only"
         };
+        let mut model_data = json!({
+            "step": sid, "site": site, "model": model, "context": "fresh", "manifest": manifest,
+            "payload": resp.payload, "schema": m.schema, "response": resp.content,
+            "model_fingerprint": resp.fingerprint,
+            "done_reason": resp.done_reason,
+            "usage": {
+                "prompt_tokens": resp.prompt_tokens,
+                "output_tokens": resp.output_tokens,
+                "confidence": resp.token_confidence,
+                "cost_microusd": turn_cost,
+                "cost_source": cost_source,
+                "provider_cost_microusd": resp.provider_cost_microusd,
+            },
+            "timing_ms": {"load": resp.load_ms, "prompt": resp.prompt_ms, "eval": resp.eval_ms, "total": resp.total_ms},
+            "structure": structure, "schema_carried": resp.schema_carried, "attunement": attunement,
+            "problems": problems,
+            "mana_enforcement": enforcement,
+        });
+        if let Some(order) = &m.schema_order {
+            model_data["schema_order"] = json!(order);
+        }
         self.emit(
             "model",
             format!("{sid} through {model}: {} tokens in, {} out, {:.1}s", resp.prompt_tokens, resp.output_tokens, resp.total_ms as f64 / 1000.0),
-            json!({
-                "step": sid, "site": site, "model": model, "context": "fresh", "manifest": manifest,
-                "payload": resp.payload, "schema": m.schema, "response": resp.content,
-                "model_fingerprint": resp.fingerprint,
-                "done_reason": resp.done_reason,
-                "usage": {
-                    "prompt_tokens": resp.prompt_tokens,
-                    "output_tokens": resp.output_tokens,
-                    "confidence": resp.token_confidence,
-                    "cost_microusd": turn_cost,
-                    "cost_source": cost_source,
-                    "provider_cost_microusd": resp.provider_cost_microusd,
-                },
-                "timing_ms": {"load": resp.load_ms, "prompt": resp.prompt_ms, "eval": resp.eval_ms, "total": resp.total_ms},
-                "structure": structure, "schema_carried": resp.schema_carried, "attunement": attunement,
-                "problems": problems,
-                "mana_enforcement": enforcement,
-            }),
+            model_data,
         );
         check_model_response(sid, &model, &settings, cap, &resp, max_output_tokens.is_some() || cost_capped)?;
         self.check_live()?;

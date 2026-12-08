@@ -251,6 +251,7 @@ mod tests {
             system: "s",
             user,
             schema: None,
+            schema_order: None,
             settings,
             timeout,
             max_output_tokens: None,

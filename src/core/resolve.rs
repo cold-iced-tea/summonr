@@ -60,7 +60,8 @@ impl Core {
                 _ => e,
             })?;
         warnings.extend(ritual::lint(&def));
-        Ok(json!({
+        let schema_orders = ritual::collect_schema_orders(&def);
+        let mut out = json!({
             "valid": true,
             "language_version": def.language_version,
             "hash": ritual::content_hash(&def),
@@ -69,7 +70,11 @@ impl Core {
             "return_types": return_types,
             "output_schema": def.output_schema,
             "definition": def,
-        }))
+        });
+        if !schema_orders.is_empty() {
+            out["schema_orders"] = json!(schema_orders);
+        }
+        Ok(out)
     }
 
     pub(super) fn prepare_inline(

@@ -713,14 +713,21 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
         ),
         "compile_ritual" => {
             let compiled = client.call("compile", json!({"definition": args["definition"]}))?;
-            Ok(json!({
+            let mut out = json!({
                 "valid": compiled["valid"],
                 "language_version": compiled["language_version"],
                 "hash": compiled["hash"],
                 "effects": compiled["effects"],
                 "return_types": compiled["return_types"],
                 "output_schema": compiled["output_schema"],
-            }))
+            });
+            if compiled["schema_orders"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+            {
+                out["schema_orders"] = compiled["schema_orders"].clone();
+            }
+            Ok(out)
         }
         "propose_ritual" => {
             let proposed = client.call(

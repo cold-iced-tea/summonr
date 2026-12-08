@@ -494,6 +494,341 @@ pub(crate) fn definition_error(error: &impl std::fmt::Display) -> String {
     }
 }
 
+/// Lightweight AST that preserves exact map key insertion order from YAML or JSON.
+enum OrderedValue {
+    Scalar,
+    String(String),
+    Array(Vec<OrderedValue>),
+    Object(Vec<(String, OrderedValue)>),
+}
+
+impl OrderedValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            OrderedValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_array(&self) -> Option<&[OrderedValue]> {
+        match self {
+            OrderedValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+    fn as_object(&self) -> Option<&[(String, OrderedValue)]> {
+        match self {
+            OrderedValue::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+    fn get(&self, key: &str) -> Option<&OrderedValue> {
+        self.as_object()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OrderedValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OrderedValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any YAML or JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Scalar)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Scalar)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Scalar)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Scalar)
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(OrderedValue::String(s.to_string()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<Self::Value, E> {
+                Ok(OrderedValue::String(s))
+            }
+            fn visit_bytes<E>(self, _: &[u8]) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Scalar)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Scalar)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Scalar)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<OrderedValue>()? {
+                    out.push(v);
+                }
+                Ok(OrderedValue::Array(out))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, OrderedValue>()? {
+                    out.push((k, v));
+                }
+                Ok(OrderedValue::Object(out))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+fn steps_have_pending_schema_order(steps: &[Step]) -> bool {
+    steps.iter().any(|s| {
+        s.model
+            .as_ref()
+            .is_some_and(|m| m.schema_order == Some(crate::schema::SchemaOrder::Pending))
+            || s.steps.as_deref().is_some_and(steps_have_pending_schema_order)
+            || s.then.as_deref().is_some_and(steps_have_pending_schema_order)
+            || s.otherwise.as_deref().is_some_and(steps_have_pending_schema_order)
+            || s.fallback.as_deref().is_some_and(steps_have_pending_schema_order)
+    })
+}
+
+fn has_pending_schema_order(def: &Ritual) -> bool {
+    steps_have_pending_schema_order(&def.steps) || steps_have_pending_schema_order(&def.finally)
+}
+
+fn extract_order_from_schema(
+    node: &OrderedValue,
+    defs: &BTreeMap<String, &OrderedValue>,
+    ptr: &str,
+    depth: usize,
+    out: &mut BTreeMap<String, Vec<String>>,
+    compact_paths: &mut BTreeSet<String>,
+) {
+    if depth > 32 {
+        return;
+    }
+    match node {
+        OrderedValue::Array(arr) if arr.len() == 1 => {
+            let is_typed_list = matches!(arr[0], OrderedValue::Object(_) | OrderedValue::Array(_))
+                || arr[0]
+                    .as_str()
+                    .is_some_and(|s| inputs::is_compact_type_token(s.trim()));
+            if is_typed_list {
+                let child_ptr = format!("{ptr}/items");
+                extract_order_from_schema(&arr[0], defs, &child_ptr, depth + 1, out, compact_paths);
+            }
+        }
+        OrderedValue::Object(entries) => {
+            let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+            let is_json_schema = inputs::is_json_schema_keys(&keys);
+            if is_json_schema {
+                if let Some(ref_str) = node.get("$ref").and_then(OrderedValue::as_str) {
+                    if let Some(name) = ref_str.strip_prefix("#/$defs/") {
+                        if let Some(target) = defs.get(name) {
+                            extract_order_from_schema(
+                                target,
+                                defs,
+                                ptr,
+                                depth + 1,
+                                out,
+                                compact_paths,
+                            );
+                        }
+                    }
+                }
+                if let Some(props) = node.get("properties").and_then(OrderedValue::as_object) {
+                    let names: Vec<String> = props.iter().map(|(k, _)| k.clone()).collect();
+                    out.insert(ptr.to_string(), names);
+                    for (pk, pv) in props {
+                        let child_ptr = format!(
+                            "{ptr}/properties/{}",
+                            crate::schema::escape_pointer_segment(pk)
+                        );
+                        extract_order_from_schema(pv, defs, &child_ptr, depth + 1, out, compact_paths);
+                    }
+                }
+                if let Some(items) = node.get("items") {
+                    let child_ptr = format!("{ptr}/items");
+                    extract_order_from_schema(items, defs, &child_ptr, depth + 1, out, compact_paths);
+                }
+            } else {
+                let mut names = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let name = k.strip_suffix('?').unwrap_or(k).to_string();
+                    let child_ptr = format!(
+                        "{ptr}/properties/{}",
+                        crate::schema::escape_pointer_segment(&name)
+                    );
+                    extract_order_from_schema(v, defs, &child_ptr, depth + 1, out, compact_paths);
+                    names.push(name);
+                }
+                out.insert(ptr.to_string(), names);
+                compact_paths.insert(ptr.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reorder_compact_required(
+    schema: &mut Value,
+    order: &BTreeMap<String, Vec<String>>,
+    compact_paths: &BTreeSet<String>,
+) {
+    for ptr in compact_paths {
+        let Some(keys) = order.get(ptr) else {
+            continue;
+        };
+        let target = if ptr.is_empty() {
+            Some(&mut *schema)
+        } else {
+            schema.pointer_mut(ptr)
+        };
+        let Some(obj) = target.and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let Some(req) = obj.get("required").and_then(Value::as_array) else {
+            continue;
+        };
+        let req_set: BTreeSet<&str> = req.iter().filter_map(Value::as_str).collect();
+        let ordered: Vec<Value> = keys
+            .iter()
+            .filter(|k| req_set.contains(k.as_str()))
+            .map(|k| Value::String(k.clone()))
+            .collect();
+        if ordered.len() == req.len() {
+            obj.insert("required".into(), Value::Array(ordered));
+        }
+    }
+}
+
+fn apply_schema_orders_to_steps(
+    steps: &mut [Step],
+    raw_steps: Option<&[OrderedValue]>,
+    top_defs: &BTreeMap<String, &OrderedValue>,
+) {
+    let Some(raw_steps) = raw_steps else {
+        return;
+    };
+    for (step, raw_step) in steps.iter_mut().zip(raw_steps.iter()) {
+        if let Some(m) = &mut step.model {
+            if m.schema_order == Some(crate::schema::SchemaOrder::Pending) {
+                if let Some(raw_schema) = raw_step.get("model").and_then(|rm| rm.get("schema")) {
+                    let mut defs = top_defs.clone();
+                    if let Some(local_defs) =
+                        raw_schema.get("$defs").and_then(OrderedValue::as_object)
+                    {
+                        for (k, v) in local_defs {
+                            defs.insert(k.clone(), v);
+                        }
+                    }
+                    let mut order = BTreeMap::new();
+                    let mut compact_paths = BTreeSet::new();
+                    extract_order_from_schema(
+                        raw_schema,
+                        &defs,
+                        "",
+                        0,
+                        &mut order,
+                        &mut compact_paths,
+                    );
+                    if let Some(schema) = &mut m.schema {
+                        reorder_compact_required(schema, &order, &compact_paths);
+                    }
+                    m.schema_order = Some(crate::schema::SchemaOrder::Map(order));
+                } else {
+                    m.schema_order = Some(crate::schema::SchemaOrder::Map(BTreeMap::new()));
+                }
+            }
+        }
+        apply_schema_orders_to_steps(
+            step.steps.as_deref_mut().unwrap_or(&mut []),
+            raw_step.get("steps").and_then(OrderedValue::as_array),
+            top_defs,
+        );
+        apply_schema_orders_to_steps(
+            step.then.as_deref_mut().unwrap_or(&mut []),
+            raw_step.get("then").and_then(OrderedValue::as_array),
+            top_defs,
+        );
+        apply_schema_orders_to_steps(
+            step.otherwise.as_deref_mut().unwrap_or(&mut []),
+            raw_step.get("else").and_then(OrderedValue::as_array),
+            top_defs,
+        );
+        apply_schema_orders_to_steps(
+            step.fallback.as_deref_mut().unwrap_or(&mut []),
+            raw_step.get("fallback").and_then(OrderedValue::as_array),
+            top_defs,
+        );
+    }
+}
+
+fn apply_pending_schema_orders(def: &mut Ritual, raw: &OrderedValue) {
+    let mut top_defs = BTreeMap::new();
+    for key in ["$defs", "defs"] {
+        if let Some(entries) = raw.get(key).and_then(OrderedValue::as_object) {
+            for (k, v) in entries {
+                top_defs.insert(k.clone(), v);
+            }
+        }
+    }
+    apply_schema_orders_to_steps(
+        &mut def.steps,
+        raw.get("steps").and_then(OrderedValue::as_array),
+        &top_defs,
+    );
+    apply_schema_orders_to_steps(
+        &mut def.finally,
+        raw.get("finally").and_then(OrderedValue::as_array),
+        &top_defs,
+    );
+}
+
+fn collect_step_schema_orders(
+    steps: &[Step],
+    prefix: &str,
+    out: &mut BTreeMap<String, crate::schema::SchemaOrder>,
+) {
+    for (idx, s) in steps.iter().enumerate() {
+        let label = s
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("#{}", idx + 1));
+        let key = if prefix.is_empty() {
+            label
+        } else {
+            format!("{prefix}/{label}")
+        };
+        if let Some(order) = s.model.as_ref().and_then(|m| m.schema_order.clone()) {
+            out.insert(key.clone(), order);
+        }
+        for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback]
+            .into_iter()
+            .flatten()
+        {
+            collect_step_schema_orders(inner, &key, out);
+        }
+    }
+}
+
+/// Collect every model step's explicit `schema_order` in a ritual, keyed by step path.
+pub fn collect_schema_orders(def: &Ritual) -> BTreeMap<String, crate::schema::SchemaOrder> {
+    let mut out = BTreeMap::new();
+    collect_step_schema_orders(&def.steps, "", &mut out);
+    collect_step_schema_orders(&def.finally, "finally", &mut out);
+    out
+}
+
 pub fn parse_file(text: &str) -> Result<Ritual, String> {
     use serde::de::DeserializeSeed;
     let de = serde_yaml::Deserializer::from_str(text);
@@ -501,7 +836,13 @@ pub fn parse_file(text: &str) -> Result<Ritual, String> {
     let mut def: Ritual = serde_yaml::from_str(text).map_err(|e| {
         definition_error(&format_yaml_error(&e))
     })?;
+    let needs_order = has_pending_schema_order(&def);
     normalize(&mut def)?;
+    if needs_order {
+        let raw: OrderedValue =
+            serde_yaml::from_str(text).map_err(|e| format_yaml_error(&e))?;
+        apply_pending_schema_orders(&mut def, &raw);
+    }
     Ok(def)
 }
 
@@ -534,7 +875,19 @@ pub fn parse_definition(path: &Path, text: &str) -> Result<Ritual, String> {
         }
         _ => return parse_file(text).map_err(|e| format!("{}: {e}", path.display())),
     };
+    let needs_order = has_pending_schema_order(&def);
     normalize(&mut def)?;
+    if needs_order {
+        let raw: OrderedValue = serde_json::from_str(text).map_err(|e| {
+            format!(
+                "{}: line {}, column {}: invalid JSON definition: {e}",
+                path.display(),
+                e.line(),
+                e.column()
+            )
+        })?;
+        apply_pending_schema_orders(&mut def, &raw);
+    }
     Ok(def)
 }
 

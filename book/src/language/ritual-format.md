@@ -68,9 +68,11 @@ Asks a model for structured or text judgment in a fresh context:
       additionalProperties: false
       required: [folder]
       properties: {folder: {type: string, enum: [Receipts, Action, abstain]}}
+    schema_order: true          # optional (alias: `inscribed_order`); keep property order as written
     abstain_if: output.folder == "abstain"
 ```
 
+- **`schema_order: true`** (themed alias **`inscribed_order: true`**): opt-in preservation of `schema` property order as written (including nested objects, arrays of objects, and inlined `$defs`/`$ref`). The order is recorded in the canonical ritual definition (so it is bound by the content hash) and preserved on the wire to providers (Ollama `format`, OpenAI-compatible `response_format`, prompt-mode schemas, and `kind: command` prompts). When omitted or `false`, canonicalization sorts keys alphabetically and existing hashes are unchanged.
 - **`abstain_if`**: condition over `output.<field>`. When true, marks the step `abstained` and blocks downstream writes in that execution scope.
 - **Compile-time `requests: 0` rule:** if the ritual's own `mana.requests` is `0`, any reachable `model` step—direct, inside `if`, `each`, `fallback`, `finally`, or a pinned child ritual—is refused at `compile` time.
 

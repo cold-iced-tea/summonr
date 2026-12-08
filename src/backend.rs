@@ -159,6 +159,7 @@ pub struct ChatReq<'a> {
     pub system: &'a str,
     pub user: &'a str,
     pub schema: Option<&'a Value>,
+    pub schema_order: Option<&'a crate::schema::SchemaOrder>,
     pub settings: &'a BTreeMap<String, Value>,
     /// Remaining time across this summon and all ancestors.
     pub timeout: Option<Duration>,
@@ -360,13 +361,24 @@ fn http_with_headers(
     headers: &[(&str, &str)],
     timeout: Option<Duration>,
 ) -> Result<Value, String> {
+    let raw = body.map(std::string::ToString::to_string);
+    http_with_headers_raw(method, url, raw.as_deref(), headers, timeout)
+}
+
+fn http_with_headers_raw(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+    timeout: Option<Duration>,
+) -> Result<Value, String> {
     let Some(cancel) = crate::cancel::current() else {
-        return http_blocking(method, url, body, headers, timeout);
+        return http_blocking_raw(method, url, body, headers, timeout);
     };
     // A plain-HTTP backend (a local Ollama) gets a socket Summonr owns and
     // closes on cancel, so the backend sees the hang-up and stops.
     if url.starts_with("http://") {
-        return match crate::cancellable_http::request(method, url, body, headers, timeout, &cancel) {
+        return match crate::cancellable_http::request_raw(method, url, body, headers, timeout, &cancel) {
             crate::cancellable_http::Outcome::Done(r) => r,
             crate::cancellable_http::Outcome::Cancelled => Err(CANCELLED.into()),
         };
@@ -377,11 +389,11 @@ fn http_with_headers(
     // or the timeout ends it (a server may go on generating until then).
     let (tx, rx) = std::sync::mpsc::channel();
     let (method, url) = (method.to_string(), url.to_string());
-    let body = body.cloned();
+    let body = body.map(str::to_owned);
     let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     std::thread::spawn(move || {
         let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let _ = tx.send(http_blocking(&method, &url, body.as_ref(), &headers, timeout));
+        let _ = tx.send(http_blocking_raw(&method, &url, body.as_deref(), &headers, timeout));
     });
     loop {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -397,10 +409,10 @@ fn http_with_headers(
     }
 }
 
-fn http_blocking(
+fn http_blocking_raw(
     method: &str,
     url: &str,
-    body: Option<&Value>,
+    body: Option<&str>,
     headers: &[(&str, &str)],
     timeout: Option<Duration>,
 ) -> Result<Value, String> {
@@ -409,7 +421,7 @@ fn http_blocking(
         req = req.set(k, v);
     }
     let res = match body {
-        Some(b) => req.send_json(b),
+        Some(b) => req.set("Content-Type", "application/json").send_string(b),
         None => req.call(),
     };
     match res {
@@ -512,6 +524,7 @@ pub(crate) fn validate_model_settings(
         system: "",
         user: "",
         schema,
+        schema_order: None,
         settings,
         timeout: None,
         max_output_tokens: None,
@@ -717,8 +730,9 @@ fn ollama_chat(
     } else {
         ollama_payload(provider, model, &req, ImageMode::Placeholder, schema_mode)?
     };
+    let wire = crate::schema::serialize_body_with_ordered_schema(&body, &["format"], req.schema_order);
     let started = Instant::now();
-    let r = http_with_timeout("POST", &format!("{base}/api/chat"), Some(&body), timeout)
+    let r = http_with_headers_raw("POST", &format!("{base}/api/chat"), Some(&wire), &[], timeout)
         .map_err(|e| scrub_error(e, req.images))?;
     let ns = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) / 1_000_000;
     let reported = r.get("prompt_eval_count").and_then(Value::as_u64).is_some()
@@ -777,6 +791,11 @@ fn openai_chat(
     } else {
         openai_payload(provider, model, &req, ImageMode::Placeholder, schema_mode)?
     };
+    let wire = crate::schema::serialize_body_with_ordered_schema(
+        &body,
+        &["response_format", "json_schema", "schema"],
+        req.schema_order,
+    );
     let started = Instant::now();
     let auth_val = api_key.map(|k| format!("Bearer {k}"));
     let mut headers = Vec::new();
@@ -784,7 +803,7 @@ fn openai_chat(
         headers.push(("Authorization", a.as_str()));
     }
     let url = v1_endpoint(base, "chat/completions");
-    let r = http_with_headers("POST", &url, Some(&body), &headers, timeout)
+    let r = http_with_headers_raw("POST", &url, Some(&wire), &headers, timeout)
         .map_err(|e| scrub_error(e, req.images))?;
     let choice = r["choices"]
         .as_array()
@@ -971,7 +990,7 @@ fn prepare_schema<'a>(
             "provider `{provider}` is attuned `schema: none`; this step needs a schema"
         )),
         Some(SchemaMode::Prompt) => {
-            let schema = serde_json::to_string(schema).map_err(|e| e.to_string())?;
+            let schema = crate::schema::serialize_with_order(schema, req.schema_order);
             Ok((Cow::Owned(format!("{}{SCHEMA_IN_PROMPT}{schema}", req.user)), None))
         }
         Some(SchemaMode::Enforced) | None => Ok((Cow::Borrowed(req.user), Some(schema))),
@@ -1453,7 +1472,7 @@ mod tests {
                     .map(|n| BTreeMap::from([(setting.into(), json!(n))]))
                     .unwrap_or_default();
                 let req = ChatReq {
-                    model: "test", system: "", user: "hello", schema: None,
+                    model: "test", system: "", user: "hello", schema: None, schema_order: None,
                     settings: &settings, timeout: None, max_output_tokens: mana,
                     provider_output_tokens: provider,
                     context_window: None,
@@ -1478,6 +1497,7 @@ mod tests {
             system: "",
             user: "hello",
             schema: None,
+            schema_order: None,
             settings: &BTreeMap::new(),
             timeout: None,
             max_output_tokens: None,
@@ -1503,6 +1523,7 @@ mod tests {
                 system: "",
                 user: "hello",
                 schema: None,
+                schema_order: None,
                 settings: &settings,
                 timeout: Some(Duration::from_millis(10)),
                 max_output_tokens: Some(7),
@@ -1523,7 +1544,7 @@ mod tests {
     fn think_is_forwarded_to_ollama_ignored_when_false_elsewhere_and_refused_when_true() {
         let req_with = |settings: &BTreeMap<String, Value>, f: &dyn Fn(&ChatReq)| {
             f(&ChatReq {
-                model: "m", system: "", user: "hi", schema: None, settings,
+                model: "m", system: "", user: "hi", schema: None, schema_order: None, settings,
                 timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[],
             });
         };
@@ -1552,6 +1573,7 @@ mod tests {
             system: "",
             user: "hello",
             schema: None,
+            schema_order: None,
             settings: &settings,
             timeout: None,
             max_output_tokens: Some(0),
@@ -1616,6 +1638,7 @@ mod tests {
             system: "be concise",
             user: "receipt #1",
             schema: Some(&schema),
+            schema_order: None,
             settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(50),
@@ -1636,6 +1659,7 @@ mod tests {
             system: "be concise",
             user: "receipt #1",
             schema: Some(&schema),
+            schema_order: None,
             settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(64),
@@ -1672,6 +1696,7 @@ mod tests {
             system: "sys",
             user: "usr",
             schema: None,
+            schema_order: None,
             settings: &settings,
             timeout: None,
             max_output_tokens: Some(32),
@@ -1756,6 +1781,7 @@ mod tests {
             system: "sys",
             user: "usr",
             schema: Some(&schema),
+            schema_order: None,
             settings: &settings,
             timeout: None,
             max_output_tokens: Some(50),
@@ -1979,6 +2005,7 @@ mod tests {
                 system: "",
                 user: "hi",
                 schema: None,
+                schema_order: None,
                 settings: &settings,
                 timeout: None,
                 max_output_tokens: None,
@@ -2110,6 +2137,7 @@ mod tests {
                 system: "sys",
                 user: "usr",
                 schema: None,
+                schema_order: None,
                 settings: &settings,
                 timeout: Some(Duration::from_secs(5)),
                 max_output_tokens: Some(50),
@@ -2693,5 +2721,141 @@ return: {answer: "${steps.ask.output}"}
             .unwrap();
         assert_eq!(run2["outcome"], "returned", "{run2}");
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ollama_and_openai_wire_bytes_preserve_kept_schema_property_order() {
+        let def = crate::ritual::parse_file(
+            r#"
+ritual: ordered-wire
+model: ollama/qwen3:4b
+steps:
+  - id: decide
+    model:
+      prompt: "classify"
+      schema_order: true
+      schema:
+        reason: string
+        category: [a, b]
+        detail:
+          why: string
+          confidence: integer
+        entries:
+          - note: string
+            code: integer
+"#,
+        )
+        .unwrap();
+        let step = def.steps[0].model.as_ref().unwrap();
+        let schema = step.schema.as_ref().unwrap();
+        let order = step.schema_order.as_ref().unwrap();
+        let settings = BTreeMap::new();
+
+        // 1. Fake Ollama: inspect raw HTTP request body bytes (not a re-parsed map).
+        let ollama_reply = r#"{"message":{"content":"{\"reason\":\"ok\",\"category\":\"a\",\"detail\":{\"why\":\"x\",\"confidence\":1},\"entries\":[]}"},"done_reason":"stop","prompt_eval_count":5,"eval_count":5}"#;
+        let (ollama_url, ollama_seen) = recording_server("200 OK", Some(ollama_reply));
+        let req = ChatReq {
+            model: "qwen3:4b",
+            system: "sys",
+            user: "classify",
+            schema: Some(schema),
+            schema_order: Some(order),
+            settings: &settings,
+            timeout: Some(Duration::from_secs(5)),
+            max_output_tokens: None,
+            provider_output_tokens: None,
+            context_window: None,
+            images: &[],
+        };
+        chat(&ollama_url, "ollama/qwen3:4b", req).unwrap();
+        let raw_ollama = ollama_seen.lock().unwrap()[0].clone();
+        let format_pos = raw_ollama.find("\"format\":").expect("format field in Ollama body");
+        let fmt_slice = &raw_ollama[format_pos..];
+        assert!(
+            fmt_slice.find("\"reason\":{").unwrap() < fmt_slice.find("\"category\":{").unwrap(),
+            "Ollama wire bytes must emit reason before category: {fmt_slice}"
+        );
+        assert!(
+            fmt_slice.find("\"why\":{").unwrap() < fmt_slice.find("\"confidence\":{").unwrap(),
+            "Ollama wire bytes must emit nested why before confidence: {fmt_slice}"
+        );
+        assert!(
+            fmt_slice.find("\"note\":{").unwrap() < fmt_slice.find("\"code\":{").unwrap(),
+            "Ollama wire bytes must emit array item note before code: {fmt_slice}"
+        );
+
+        // Without schema_order, Ollama receives alphabetical order.
+        let (ollama_url2, ollama_seen2) = recording_server("200 OK", Some(ollama_reply));
+        let req_unordered = ChatReq {
+            model: "qwen3:4b",
+            system: "sys",
+            user: "classify",
+            schema: Some(schema),
+            schema_order: None,
+            settings: &settings,
+            timeout: Some(Duration::from_secs(5)),
+            max_output_tokens: None,
+            provider_output_tokens: None,
+            context_window: None,
+            images: &[],
+        };
+        chat(&ollama_url2, "ollama/qwen3:4b", req_unordered).unwrap();
+        let raw_unordered = ollama_seen2.lock().unwrap()[0].clone();
+        let fmt_unordered = &raw_unordered[raw_unordered.find("\"format\":").unwrap()..];
+        assert!(
+            fmt_unordered.find("\"category\":{").unwrap() < fmt_unordered.find("\"reason\":{").unwrap(),
+            "Without schema_order, Ollama wire bytes stay alphabetical: {fmt_unordered}"
+        );
+
+        // 2. Fake OpenAI-compatible (enforced response_format.json_schema.schema): inspect raw bytes.
+        let oai_reply = r#"{"choices":[{"message":{"content":"{\"reason\":\"ok\",\"category\":\"a\",\"detail\":{\"why\":\"x\",\"confidence\":1},\"entries\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":5}}"#;
+        let (oai_url, oai_seen) = recording_server("200 OK", Some(oai_reply));
+        let req_oai = ChatReq {
+            model: "m",
+            system: "sys",
+            user: "classify",
+            schema: Some(schema),
+            schema_order: Some(order),
+            settings: &settings,
+            timeout: Some(Duration::from_secs(5)),
+            max_output_tokens: Some(64),
+            provider_output_tokens: None,
+            context_window: None,
+            images: &[],
+        };
+        chat(&oai_url, "openai/m", req_oai).unwrap();
+        let raw_oai = oai_seen.lock().unwrap()[0].clone();
+        let rf_pos = raw_oai.find("\"response_format\":").expect("response_format in OpenAI body");
+        let rf_slice = &raw_oai[rf_pos..];
+        assert!(
+            rf_slice.find("\"reason\":{").unwrap() < rf_slice.find("\"category\":{").unwrap(),
+            "OpenAI wire bytes must emit reason before category: {rf_slice}"
+        );
+        assert!(
+            rf_slice.find("\"why\":{").unwrap() < rf_slice.find("\"confidence\":{").unwrap(),
+            "OpenAI wire bytes must emit nested why before confidence: {rf_slice}"
+        );
+
+        // 3. Prompt mode (SchemaMode::Prompt) embeds the ordered schema into the user prompt.
+        let (prompt_url, prompt_seen) = recording_server("200 OK", Some(oai_reply));
+        let req_prompt = ChatReq {
+            model: "m",
+            system: "sys",
+            user: "classify",
+            schema: Some(schema),
+            schema_order: Some(order),
+            settings: &settings,
+            timeout: Some(Duration::from_secs(5)),
+            max_output_tokens: Some(64),
+            provider_output_tokens: None,
+            context_window: None,
+            images: &[],
+        };
+        probe_chat(&prompt_url, "openai/m", req_prompt, true).unwrap();
+        let raw_prompt = prompt_seen.lock().unwrap()[0].clone();
+        assert!(
+            raw_prompt.find("\\\"reason\\\":{").unwrap() < raw_prompt.find("\\\"category\\\":{").unwrap(),
+            "Prompt-mode schema must emit reason before category: {raw_prompt}"
+        );
     }
 }

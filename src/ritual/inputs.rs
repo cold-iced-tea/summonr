@@ -198,6 +198,50 @@ pub(super) fn is_compact_type_token(t: &str) -> bool {
     ) || ((t.starts_with("list<") || t.starts_with("array<")) && t.ends_with('>'))
 }
 
+pub(super) fn is_json_schema_keys(keys: &[&str]) -> bool {
+    const SCHEMA_KEYWORDS: &[&str] = &[
+        "type",
+        "properties",
+        "enum",
+        "items",
+        "additionalProperties",
+        "required",
+        "$schema",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "title",
+        "description",
+        "default",
+        "pattern",
+        "format",
+        "$defs",
+        "$ref",
+    ];
+    const STRUCTURAL_KEYS: &[&str] = &[
+        "properties",
+        "enum",
+        "items",
+        "additionalProperties",
+        "required",
+        "$schema",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "$defs",
+        "$ref",
+    ];
+    let has_structural = keys.iter().any(|k| STRUCTURAL_KEYS.contains(k));
+    has_structural
+        || (keys.contains(&"type") && keys.iter().all(|k| SCHEMA_KEYWORDS.contains(k)))
+}
+
 fn expand_schema_depth(v: Value, depth: usize) -> Result<Value, String> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err(format!("schema nesting exceeds {MAX_SCHEMA_DEPTH} levels"));
@@ -249,49 +293,8 @@ fn expand_schema_depth(v: Value, depth: usize) -> Result<Value, String> {
             }
         }
         Value::Object(mut m) => {
-            const SCHEMA_KEYWORDS: &[&str] = &[
-                "type",
-                "properties",
-                "enum",
-                "items",
-                "additionalProperties",
-                "required",
-                "$schema",
-                "anyOf",
-                "oneOf",
-                "allOf",
-                "minimum",
-                "maximum",
-                "minLength",
-                "maxLength",
-                "minItems",
-                "maxItems",
-                "title",
-                "description",
-                "default",
-                "pattern",
-                "format",
-                "$defs",
-                "$ref",
-            ];
-            let has_structural_schema_key = [
-                "properties",
-                "enum",
-                "items",
-                "additionalProperties",
-                "required",
-                "$schema",
-                "anyOf",
-                "oneOf",
-                "allOf",
-                "$defs",
-                "$ref",
-            ]
-            .iter()
-            .any(|k| m.contains_key(*k));
-            let is_json_schema = has_structural_schema_key
-                || (m.contains_key("type")
-                    && m.keys().all(|k| SCHEMA_KEYWORDS.contains(&k.as_str())));
+            let key_list: Vec<&str> = m.keys().map(String::as_str).collect();
+            let is_json_schema = is_json_schema_keys(&key_list);
             if is_json_schema {
                 if let Some(Value::Object(defs)) = m.remove("$defs") {
                     let mut out = Map::new();
