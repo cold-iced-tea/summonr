@@ -47,6 +47,7 @@ Calls one deterministic or external tool (`reagent.tool`):
 ```
 
 - **`hold`**: allowed only on write operations (`true`, `false`, or a boolean reference). **Compile-time taint check:** `hold` may not depend on model output—an untrusted model reply cannot disable an approval gate.
+- **`petition_ttl`**: optional, only on a step with `hold` (not `hold: false`). How long this step's petitions wait for a decision before they expire, in the same duration format as the global [`petition_ttl`](../runtime/config.md) (`ms`, `s`, `m`, `h`; greater than zero), for example `petition_ttl: "10m"`. It replaces the global value for this step. The global `petition_ttl` is the ceiling: a step value above it is a compile error, so a ritual can only shorten the owner's window, never lengthen it. With no global `petition_ttl`, petitions otherwise never expire and any step value is allowed.
 - **`unbound: true`**: required when holding a write operation that has no target digest binding adapter (such as `git.commit`, `gh.pr_create`, MCP/wasm writes, or `cmd.write` without `digest_command`).
 - **`verify`**: optional read-back check (`observe`, `arguments`, `expect`) run after a real write. A mismatch ends the item or run as `unverified`.
 

@@ -19,6 +19,8 @@ pub struct Operation {
     pub verify: Option<Verify>,
     pub hold: Option<Value>,
     pub unbound: bool,
+    /// The step's own petition expiry in milliseconds, if set.
+    pub petition_ttl: Option<u64>,
     pub retry: u32,
     pub fallback: Vec<Step>,
 }
@@ -236,6 +238,10 @@ impl TryFrom<&RawStep> for Step {
                 verify: s.verify.clone(),
                 hold: s.hold.clone(),
                 unbound: s.unbound,
+                petition_ttl: s.petition_ttl.as_deref()
+                    .map(crate::util::parse_step_petition_ttl)
+                    .transpose()
+                    .map_err(|e| format!("petition_ttl: {e}"))?,
                 retry: s.retry.unwrap_or(0),
                 fallback: match &s.fallback {
                     Some(fb) => compile(fb)?,

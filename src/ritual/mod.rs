@@ -504,6 +504,10 @@ pub struct Step {
     /// Allow an unbound petition only when this operation has no binding adapter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbound: bool,
+    /// How long this step's petitions wait for a decision (e.g. `"10m"`),
+    /// overriding the global `petition_ttl` but never exceeding it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub petition_ttl: Option<String>,
     // model step
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelStep>,
@@ -626,7 +630,7 @@ impl Step {
         if kinds.len() == 1 {
             let k = kinds[0];
             let forbidden = (k != Kind::Operation
-                && (self.verify.is_some() || self.hold.is_some()))
+                && (self.verify.is_some() || self.hold.is_some() || self.petition_ttl.is_some()))
                 || (!matches!(k, Kind::Operation | Kind::Ritual) && self.arguments.is_some())
                 || (k != Kind::Ritual && (self.version.is_some() || self.hash.is_some()))
                 || (k != Kind::Each
