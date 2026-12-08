@@ -241,6 +241,29 @@ const SPECS: &[Spec] = &[
         ],
     },
     Spec {
+        verb: "efface",
+        usage: "unsave RITUAL [--version N] [--json]",
+        flags: &["--version", "--json"],
+        examples: &[
+            "summonr unsave inbox-triage --version 2",
+            "summonr efface inbox-triage",
+            "summonr efface inbox-triage version 2 returning json",
+        ],
+        data: &[
+            ("ritual", "name"),
+            ("removed", "the versions removed: {version, hash}"),
+            ("remaining", "the saved versions left"),
+            ("latest", "the version that now runs by name, or null"),
+            ("grants_removed", "grants withdrawn with the removed content"),
+            ("familiars", "familiars no longer allowed the ritual (when every version goes)"),
+            ("warnings", "queued jobs or rite stages that still name it"),
+        ],
+        exits: &[
+            (3, "no such ritual or version"),
+            (5, "a run is in flight, a saved ritual calls it, or a pact in force pins it"),
+        ],
+    },
+    Spec {
         verb: "summon",
         usage: "session [NAME] [--name NAME] [--model M] [--set k=v ...] [--arg requests=N|tokens=N|time=5m|tool_calls=N|items=N ...] [--json] | session list | session show ID | session close ID",
         flags: &["--name", "--model", "--set", "--arg", "--json"],

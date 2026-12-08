@@ -190,6 +190,7 @@ impl OperatorRole {
                         "grant"
                             | "grant_list"
                             | "revoke"
+                            | "ritual_remove"
                             | "familiar_new"
                             | "familiar_add"
                             | "familiar_register_grant"

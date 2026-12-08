@@ -167,6 +167,12 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Save a ritual file (or live session) as a new versioned ritual",
     ),
     (
+        "efface",
+        "unsave",
+        true,
+        "Remove a saved ritual, or one version of it; its runs stay in history",
+    ),
+    (
         "summon",
         "session",
         true,
@@ -465,6 +471,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("invoke", Arity::Max(1, "run takes one ritual name or file")),
     ("rehearse", Arity::Max(1, "rehearse takes one ritual name or file")),
     ("inscribe", Arity::Max(1, "inscribe takes one ritual file, directory, or name")),
+    ("efface", Arity::Max(1, "efface takes one ritual name; add `version N` to remove one version")),
     ("summon", Arity::Contextual),
     ("soul", Arity::Contextual),
     ("bind", Arity::Contextual),
@@ -603,7 +610,7 @@ fn positional_limit(verb: &str, op: &Op) -> Option<(usize, &'static str)> {
 /// there is an error rather than an optional omitted target.
 fn required_target_kind(verb: &str) -> Option<&'static str> {
     match verb {
-        "invoke" | "rehearse" | "grant" | "revoke" | "assay" | "drill" | "glean" | "sweep" => {
+        "invoke" | "rehearse" | "grant" | "revoke" | "efface" | "assay" | "drill" | "glean" | "sweep" => {
             Some("a ritual name")
         }
         "validate" | "inscribe" => Some("a ritual name or file"),
@@ -2159,6 +2166,8 @@ mod tests {
         ("revoke inbox-rite from mail selecting move", "disallow inbox-rite --from=mail --select=move"),
         ("inscribe check all returning json", "save --check-all --json"),
         ("inscribe ./r.yaml as inbox-rite replacement", "save ./r.yaml --name inbox-rite --replace"),
+        ("efface inbox-rite", "unsave inbox-rite"),
+        ("efface inbox-rite version 2 returning json", "unsave inbox-rite --version 2 --json"),
         ("assay inbox-rite against ./set.yaml baseline", "test inbox-rite --against ./set.yaml --baseline"),
         ("assay inbox-rite against ./set.yaml live", "test inbox-rite --against ./set.yaml --live"),
         ("await s-1 within 30s then return", "wait s-1 --wait --timeout 30s"),
@@ -2497,6 +2506,7 @@ mod tests {
             ("banish s-1 all", "stop s-1 --all", "s-1", "stop --all"),
             ("grimoire read a b", "rituals read a b", "b", "grimoire read takes one ritual name"),
             ("invoke a b", "run a b", "b", "run takes one ritual name or file"),
+            ("efface a b", "unsave a b", "b", "efface takes one ritual name"),
             ("validate a.yaml b.yaml", "compile a.yaml b.yaml", "b.yaml", "compile takes one ritual file"),
             ("grant check r extra", "allow check r extra", "extra", "allow check takes at most one ritual name"),
             ("grant a b from mail all", "allow a b --from mail --all", "b", "allow takes one ritual name"),

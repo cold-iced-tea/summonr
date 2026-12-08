@@ -565,6 +565,23 @@ impl Validate for RitualRead {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RitualRemove {
+    #[serde(deserialize_with = "nonempty")]
+    pub name: String,
+    /// One version; absent effaces every version.
+    pub version: Option<u32>,
+}
+impl Validate for RitualRemove {
+    fn validate(&self) -> Result<(), String> {
+        if self.version == Some(0) {
+            Err("version must be positive".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     #[serde(deserialize_with = "nonempty")]
     pub name: String,

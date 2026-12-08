@@ -1693,6 +1693,7 @@ impl Core {
                 self.rituals()
             }
             "ritual_read" => self.ritual_read(p),
+            "ritual_remove" => self.ritual_remove(p),
             "grant" => self.grant(p),
             "grant_confirm" => self.grant_confirm(p),
             "grant_check" => self.grant_check(p),
@@ -1826,7 +1827,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
@@ -1841,6 +1842,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (8, create_pool_draws_table),
         (9, extend_pools_and_shadow_costs),
         (10, add_pool_resources_and_watermarks),
+        (11, create_ritual_removals_table),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -1934,6 +1936,16 @@ fn add_pool_resources_and_watermarks(tx: &rusqlite::Transaction<'_>) -> Result<(
         );
         CREATE INDEX IF NOT EXISTS pool_watermarks_lookup
             ON pool_watermarks(pool, dimension, threshold, at);",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// One row per effaced ritual version, so its number is never reused.
+fn create_ritual_removals_table(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ritual_removals (
+            name TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL,
+            removed INTEGER NOT NULL, PRIMARY KEY (name, version));",
     )
     .map_err(|e| e.to_string())
 }
@@ -2104,6 +2116,8 @@ mod petition_ttl_tests;
 mod robustness_tests;
 #[cfg(test)]
 mod grants_tests;
+#[cfg(test)]
+mod efface_tests;
 #[cfg(test)]
 mod safe_build_tests;
 #[cfg(test)]

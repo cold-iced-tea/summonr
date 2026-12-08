@@ -370,7 +370,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
 
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Run", &["invoke", "rehearse", "circle", "await", "banish", "revive", "recast", "follow", "job", "rite"]),
-    ("Write rituals", &["validate", "inscribe", "grimoire", "satchel", "reliquary"]),
+    ("Write rituals", &["validate", "inscribe", "efface", "grimoire", "satchel", "reliquary"]),
     ("Permissions and approvals", &["grant", "revoke", "petition", "offering", "fence", "pool"]),
     ("Records and evidence", &["graveyard", "elegy", "ledger", "epitaph", "chain", "verify", "audit", "exhume"]),
     ("Sessions", &["summon", "soul", "bind", "imbue", "bid", "lethe"]),

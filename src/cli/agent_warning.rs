@@ -16,7 +16,7 @@ fn owner_command(op: &Op) -> bool {
     let action = op.positionals.first().map(String::as_str);
     match op.verb.as_str() {
         "grant" => action != Some("check") || op.confirm,
-        "revoke" | "operator" | "rbac" | "key" | "exhume" => true,
+        "revoke" | "efface" | "operator" | "rbac" | "key" | "exhume" => true,
         "petition" => matches!(action, Some("permit" | "deny")),
         "offering" => action == Some("accept"),
         "familiar" => matches!(action, Some("new" | "allow" | "grant")),
@@ -132,6 +132,8 @@ mod tests {
         for cmd in [
             "grant notes --confirm",
             "disallow notes --from file --select write_text",
+            "unsave notes",
+            "efface notes version 2",
             "petition permit p-1",
             "petition deny p-1",
             "proposal accept pr-1",

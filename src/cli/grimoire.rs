@@ -1,4 +1,4 @@
-//! `summonr inscribe` and `summonr grimoire` CLI handlers.
+//! `summonr inscribe`, `summonr efface` and `summonr grimoire` CLI handlers.
 
 use crate::cli;
 use crate::cli::output::count;
@@ -60,6 +60,36 @@ pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     print_warnings(&d["warnings"]);
                 }
             })
+}
+
+/// `summonr efface NAME [version N]` (`unsave`): remove saved versions.
+pub(crate) fn efface_command(op: &Op, client: &mut rpc::Client) -> i32 {
+    let res = target(op, "a ritual name").and_then(|name| {
+        client.call("ritual_remove", json!({"name": name, "version": op.version}))
+    });
+    finish(res, op.json, |d| {
+        let versions: Vec<String> = d["removed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| format!("v{}", r["version"]))
+            .collect();
+        println!("Effaced {} {}.", bold(Ink::Bone, s(d, "ritual")), versions.join(", "));
+        match d["latest"].as_u64() {
+            Some(v) => row("latest", &format!("v{v}")),
+            None => row("latest", "none; no version remains saved"),
+        }
+        let grants = d["grants_removed"].as_array().map_or(0, Vec::len);
+        if grants > 0 {
+            row("grants", &format!("{} withdrawn", count(grants as u64, "grant", "grants")));
+        }
+        let familiars: Vec<&str> = d["familiars"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
+        if !familiars.is_empty() {
+            row("familiars", &format!("no longer allowed: {}", familiars.join(", ")));
+        }
+        println!("{}", paint(Ink::Dim, "Past runs keep their records and epitaphs."));
+        print_warnings(&d["warnings"]);
+    })
 }
 
 pub(crate) fn grimoire_command(op: &Op, client: &mut rpc::Client) -> i32 {
