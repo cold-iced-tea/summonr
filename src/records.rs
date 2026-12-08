@@ -232,6 +232,10 @@ pub struct Petition {
     /// The familiar of the summon that raised this petition, or `None` for owner/pact petitions.
     #[serde(default)]
     pub familiar: Option<String>,
+    /// The owner's correction of a denied held write (`petition emend`):
+    /// `{step, fields, by, at}`. Absent on every other petition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

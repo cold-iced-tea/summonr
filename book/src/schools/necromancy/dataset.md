@@ -4,7 +4,7 @@ Use `summonr dataset export FILE` (or `summonr exhume FILE`) to turn ended runs 
 
 The file has one record per recorded model step. A run that made no model call, because code rules decided it, has one record with `step: null` if it carries a label: a decided petition or an assay verdict. A run with neither a model step nor a label has no record. Retries at the same recorded site use the last attempt. Mock runs are included and carry `"mock": true`.
 
-Labels include decided petitions, assay correctness with the case ID, and drift evidence when available. If the relationship between a petition and the step cannot be established from the run, the record carries all of the run's decided petitions. A record with `step: null` carries all of them.
+Labels include decided petitions, assay correctness with the case ID, and drift evidence when available. A petition the owner denied with `summonr petition emend` carries `correction: {step, fields, by, at}`, the answer the model should have given; a plain denial has no `correction`. If the relationship between a petition and the step cannot be established from the run, the record carries all of the run's decided petitions. A record with `step: null` carries all of them.
 
 ## Record format
 

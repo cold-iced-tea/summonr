@@ -136,19 +136,25 @@ pub(super) fn write_petition_epitaph(
     decided: i64,
     decided_by: &str,
     result: &Value,
+    correction: Option<&Value>,
 ) -> rusqlite::Result<()> {
     let run = format!("petition:{petition_id}");
-    let payload = json!({
+    let mut payload = json!({
         "id": petition_id,
         "summon": summon,
         "status": status,
         "decided": decided,
         "decided_by": decided_by,
         "result": result,
-    })
-    .to_string();
+    });
+    // An emend seals its correction with the denial, so it cannot be
+    // changed, removed, or added to a plain denial without failing verify.
+    if let Some(c) = correction {
+        payload["correction"] = c.clone();
+    }
+    let payload = payload.to_string();
     let fp = fingerprint_part(tx, &run, "decision", payload.as_bytes())?;
-    let body = json!({
+    let mut body = json!({
         "v": 1,
         "kind": "petition",
         "run": run,
@@ -159,6 +165,9 @@ pub(super) fn write_petition_epitaph(
         "decided_by": decided_by,
         "fingerprint": fp,
     });
+    if correction.is_some() {
+        body["corrected"] = json!(true);
+    }
     let (seq, prev): (i64, String) = tx
         .query_row("SELECT seq, hash FROM epitaphs ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
@@ -200,10 +209,11 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
         decided: Option<i64>,
         result_raw: Option<String>,
         decided_by: Option<String>,
+        correction: Option<String>,
     }
     let row: Option<PetitionRow> = db
         .query_row(
-            "SELECT summon, status, decided, result, decided_by FROM petitions WHERE id=?1",
+            "SELECT summon, status, decided, result, decided_by, correction FROM petitions WHERE id=?1",
             params![petition_id],
             |r| {
                 Ok(PetitionRow {
@@ -212,19 +222,20 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
                     decided: r.get(2)?,
                     result_raw: r.get(3)?,
                     decided_by: r.get(4)?,
+                    correction: r.get(5)?,
                 })
             },
         )
         .optional()
         .map_err(sql)?;
-    let Some(PetitionRow { summon, status, decided, result_raw, decided_by }) = row else {
+    let Some(PetitionRow { summon, status, decided, result_raw, decided_by, correction }) = row else {
         return Ok(Recheck::Changed(format!("petition {petition_id} was removed")));
     };
     let result_val: Value = result_raw
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Value::Null);
-    let payload = if body.get("decided_by").is_some() {
+    let mut payload = if body.get("decided_by").is_some() {
         json!({
             "id": petition_id,
             "summon": summon,
@@ -241,8 +252,15 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
             "decided": decided,
             "result": result_val,
         })
+    };
+    // A sealed correction must still be stored, and a stored one must have been sealed.
+    if body["corrected"] == json!(true) || correction.is_some() {
+        payload["correction"] = correction
+            .as_deref()
+            .map(|c| serde_json::from_str(c).unwrap_or_else(|_| json!(c)))
+            .unwrap_or(Value::Null);
     }
-    .to_string();
+    let payload = payload.to_string();
     let salt: Option<String> = db
         .query_row(
             "SELECT salt FROM epitaph_salts WHERE run=?1 AND part='decision'",

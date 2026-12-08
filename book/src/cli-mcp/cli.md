@@ -63,7 +63,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `agent` | `familiar` | Manage signing identities and their grants for rituals, pacts, and provider probes |
 | `peers` | `peer` | Pinned remote cores: add NAME url URL key K, list, remove NAME |
 | `contract` | `pact` | Manage and call agent-to-agent contracts |
-| `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all |
+| `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer |
 | `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |
 | `dataset export FILE` | `exhume FILE` | Export ended runs' model steps and labelled model-free runs as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |
 | `sample` | `glean` | Sample real runs of a ritual as unlabeled assay cases |

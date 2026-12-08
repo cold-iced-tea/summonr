@@ -592,6 +592,27 @@ mod tests {
         }
     }
 
+    /// A familiar cannot correct its own answers: `petition emend` is a
+    /// petition decision, and agent.sock refuses every petition decision.
+    #[test]
+    fn an_emend_over_agent_sock_is_refused_and_audited() {
+        let (h, resolved) = setup_home();
+        let params = json!({"permit": false, "ids": ["p-1"], "correction": {"category": "dining"}});
+        let err = h
+            .core
+            .handle_agent_request_as_uid(&resolved, 1001, &json!({"method": "petition_decide", "params": params}))
+            .unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        let refused: i64 = h.core.db.lock().unwrap()
+            .query_row("SELECT COUNT(*) FROM audit_log WHERE action='agent_socket.refused' AND target='petition_decide'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(refused, 1);
+        let emended: i64 = h.core.db.lock().unwrap()
+            .query_row("SELECT COUNT(*) FROM audit_log WHERE action='petition.emended'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(emended, 0);
+    }
+
     #[test]
     fn spoofed_caller_and_signed_frame_cannot_escalate_authority() {
         let (h, resolved) = setup_home();
