@@ -4,7 +4,26 @@
 >
 > — Lev Grossman, *The Magicians*
 
-Scoped local commands declared by the owner under `commands:` in `config.yaml`. Commands run directly (`exec`, never through a shell) with validated parameter allowlists, leading-dash flag-injection defense, explicit `env` allowlists, optional `stdin: PARAM`, per-command `timeout_ms` (up to `14400000` ms / 4 hours; larger values fail config load), and process-group cleanup.
+Scoped local commands declared by the owner under `commands:` in `config.yaml`. Commands run directly (`exec`, never through a shell) with validated parameter allowlists, leading-dash flag-injection defense, explicit `env` allowlists (with `env_optional` for names that may be unset), optional `stdin: PARAM`, per-command `timeout_ms` (up to `14400000` ms / 4 hours; larger values fail config load), and process-group cleanup.
+
+## Environment
+
+A command with neither `env` nor `env_optional` inherits the core's environment minus Summonr's secrets. Listing either makes the environment an allowlist: the command gets exactly the listed variables.
+
+```yaml
+commands:
+  deploy-status:
+    program: /usr/local/bin/deploy
+    args: ["status"]
+    cwd: /srv/app
+    env: [HOME, PATH]                 # required: the command is refused if one is unset
+    env_optional: [SSH_AUTH_SOCK]     # passed through when set, left out when not
+```
+
+- `env`: required names. If one is not set in the core's environment, the command fails without running.
+- `env_optional`: names passed through only when set; an unset one is left out and the command still runs.
+- A name may appear only once across both lists. Summonr's own credentials (API keys, key passphrase, configured token variables, git config injection) are refused in either list; in `env_optional` that refusal happens when `config.yaml` loads.
+- The core keeps the environment it was started with; after changing a variable, run `summonr core restart`.
 
 ## Operations
 

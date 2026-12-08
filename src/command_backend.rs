@@ -199,7 +199,7 @@ pub(crate) fn chat(name: &str, label: &str, p: &ProviderConfig, cfg: Option<&Con
     let on_stdin = passes_prompt_on_stdin(p);
     let args = render_args(name, label, p, (!on_stdin).then_some(prompt.as_str()))?;
     let env = match &p.env {
-        Some(names) => Some(crate::cmd_reagent::resolve_env(name, names, cfg).map_err(|e| e.message())?),
+        Some(names) => Some(crate::cmd_reagent::resolve_env(name, names, &[], cfg).map_err(|e| e.message())?),
         None => None,
     };
     let mut limit = Duration::from_millis(p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
