@@ -11,6 +11,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Fixes
 
+- An empty `SUMMONR_HOME` environment variable (or empty `--home ""`) now fails immediately with exit `2` naming the variable instead of silently using the current working directory.
 - `summonr help COMMAND` lists exit codes in numeric order (`2` before `10`). JSON descriptors are unchanged.
 - A possessed familiar can use `record`, `stop` and `proposal submit` (or `elegy`, `banish` and `offering submit`). Before, the CLI refused all three, because its allowlist checked the flag spelling while commands are parsed to the keyword spelling. The core's own boundary was unchanged.
 

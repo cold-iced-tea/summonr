@@ -642,3 +642,67 @@ fn history_limit_rejects_zero_and_over_1000() {
     assert_eq!(body["ok"], false, "{body}");
     assert_eq!(body["error"]["code"], "not_found", "{body}");
 }
+
+#[test]
+fn empty_summonr_home_and_empty_home_flag_fail_before_creating_anything() {
+    let dir = Home::new();
+
+    for (val, args) in [
+        ("", &["list", "--json"][..]),
+        ("   ", &["list", "--json"][..]),
+        ("", &["list"][..]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env("SUMMONR_HOME", val)
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{val:?} {args:?}: {output:?}");
+        if args.contains(&"--json") {
+            let body: Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|err| panic!("{err}: {output:?}"));
+            assert_eq!(body["ok"], false, "{body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("SUMMONR_HOME"),
+                "{body}"
+            );
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("SUMMONR_HOME"), "{stderr}");
+        }
+        assert!(!dir.0.join("config").exists(), "config/ must not be created");
+        assert!(!dir.0.join("state").exists(), "state/ must not be created");
+        assert!(!dir.0.join("run").exists(), "run/ must not be created");
+    }
+
+    for args in [
+        &["--home", "", "list", "--json"][..],
+        &["--home=", "list", "--json"][..],
+        &["--home", "   ", "list", "--json"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env_remove("SUMMONR_HOME")
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let body: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|err| panic!("{err}: {output:?}"));
+        assert_eq!(body["ok"], false, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--home"),
+            "{body}"
+        );
+        assert!(!dir.0.join("config").exists(), "config/ must not be created");
+        assert!(!dir.0.join("state").exists(), "state/ must not be created");
+        assert!(!dir.0.join("run").exists(), "run/ must not be created");
+    }
+}
