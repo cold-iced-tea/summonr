@@ -147,6 +147,7 @@ impl Core {
         let tx = db.transaction().map_err(storage_error)?;
         Self::org_authorize_grants(&tx, &audit::current_actor(), "inscribe", &def.ritual, [])?;
         let latest = Store::ritual_in(&tx, &def.ritual, None)?;
+        let next = Store::next_ritual_version(&tx, &def.ritual)?;
         let version = match &latest {
             Some((v, h, _)) if *h == hash => {
                 return Ok(json!({
@@ -154,15 +155,14 @@ impl Core {
                     "unchanged": true, "effects": effects, "warnings": [],
                 }));
             }
-            Some((v, _, _)) if replace => v + 1,
+            Some(_) if replace => next,
             Some((v, _, _)) => {
                 return Err(RpcErr::conflict(format!(
-                    "ritual `{}` already exists at version {v} with different contents; add `replacement` (`--replace`) to save version {}",
+                    "ritual `{}` already exists at version {v} with different contents; add `replacement` (`--replace`) to save version {next}",
                     def.ritual,
-                    v + 1
                 )))
             }
-            None => 1,
+            None => next,
         };
         let pinned_work = Store::older_pinned_work(&tx, &def.ritual, version)?;
         let suspended = Self::pending_bindings(&tx, &def.ritual, &hash)?.len();
@@ -249,4 +249,261 @@ impl Core {
         }))
     }
 
+    /// Efface one saved version of a ritual, or every version. Its grants
+    /// and (with the last version) familiar allowances go too. Run records,
+    /// epitaphs and the audit log are never touched: past runs keep their
+    /// own copy of what ran, so they still read and verify. A tombstone per
+    /// version keeps version numbers from ever being reused.
+    pub(super) fn ritual_remove(&self, p: Value) -> Result<Value, RpcErr> {
+        let p: requests::RitualRemove = decode(p)?;
+        let name = p.name.as_str();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(storage_error)?;
+        let saved: Vec<(u32, String)> = {
+            let mut q = tx
+                .prepare("SELECT version, hash FROM rituals WHERE name=?1 ORDER BY version")
+                .map_err(storage_error)?;
+            let rows = q.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+            rows.collect::<Result<_, _>>().map_err(storage_error)?
+        };
+        if saved.is_empty() {
+            return Err(RpcErr::not_found(format!(
+                "no ritual `{name}` in the grimoire; `summonr grimoire` lists them"
+            )));
+        }
+        let (targets, kept): (Vec<_>, Vec<_>) = saved
+            .iter()
+            .cloned()
+            .partition(|(v, _)| p.version.is_none_or(|want| *v == want));
+        if targets.is_empty() {
+            let have: Vec<String> = saved.iter().map(|(v, _)| v.to_string()).collect();
+            return Err(RpcErr::not_found(format!(
+                "ritual `{name}` has no version {}; saved versions: {}",
+                p.version.unwrap_or_default(),
+                have.join(", ")
+            )));
+        }
+        let versions: BTreeSet<u32> = targets.iter().map(|(v, _)| *v).collect();
+        let label = match p.version {
+            Some(v) => format!("`{name}` v{v}"),
+            None => format!("`{name}`"),
+        };
+        Self::org_authorize_grants(&tx, &audit::current_actor(), "ritual_remove", name, [])?;
+
+        // A run in flight holds its version.
+        let in_flight: Vec<String> = {
+            let mut q = tx
+                .prepare("SELECT id, version FROM summons WHERE ritual=?1 AND status != 'ended' ORDER BY started, id")
+                .map_err(storage_error)?;
+            let rows = q
+                .query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))
+                .map_err(storage_error)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(storage_error)?
+                .into_iter()
+                .filter(|(_, v)| versions.contains(v))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        if !in_flight.is_empty() {
+            return Err(RpcErr::conflict(format!(
+                "{label} has runs in flight: {}; wait for them or stop them (`summonr stop ID`), then try again",
+                in_flight.join(", ")
+            ))
+            .with(json!({"runs": in_flight})));
+        }
+
+        // A saved ritual that calls a removed version as a child would break.
+        let mut callers = Vec::new();
+        {
+            let mut q = tx
+                .prepare("SELECT name, version, def FROM rituals ORDER BY name, version")
+                .map_err(storage_error)?;
+            let mut rows = q.query([]).map_err(storage_error)?;
+            while let Some(row) = rows.next().map_err(storage_error)? {
+                let (caller, version): (String, u32) =
+                    (row.get(0).map_err(storage_error)?, row.get(1).map_err(storage_error)?);
+                if caller == name && versions.contains(&version) {
+                    continue;
+                }
+                let raw: String = row.get(2).map_err(storage_error)?;
+                let def = ritual::decode_stored(&raw).map_err(|e| {
+                    RpcErr::new("storage_failed", 11, format!("invalid stored ritual `{caller}` v{version}: {e}"))
+                })?;
+                let mut refs = Vec::new();
+                child_refs(&def.steps, &mut refs);
+                child_refs(&def.finally, &mut refs);
+                // A saved definition pins its children; an unpinned (legacy)
+                // reference resolves to the latest version.
+                let latest = saved.last().map(|(v, _)| *v);
+                if refs.iter().any(|(child, pinned)| {
+                    child == name && pinned.or(latest).is_some_and(|v| versions.contains(&v))
+                }) {
+                    callers.push((caller, version));
+                }
+            }
+        }
+        if !callers.is_empty() {
+            let named: Vec<String> = callers.iter().map(|(r, v)| format!("{r} v{v}")).collect();
+            let mut first: Vec<&str> = callers.iter().map(|(r, _)| r.as_str()).collect();
+            first.dedup();
+            return Err(RpcErr::conflict(format!(
+                "{label} is called by saved rituals: {}; efface those first (`summonr efface {}`), then try again",
+                named.join(", "),
+                first.join("`, `summonr efface ")
+            ))
+            .with(json!({"callers": callers.iter().map(|(r, v)| json!({"ritual": r, "version": v})).collect::<Vec<_>>()})));
+        }
+
+        // A pact in force on this core as callee pins the ritual by hash.
+        let hashes: BTreeSet<&str> = targets.iter().map(|(_, h)| h.as_str()).collect();
+        let pacts: Vec<String> = {
+            let mut q = tx
+                .prepare(
+                    "SELECT name, json_extract(terms, '$.ritual.hash') FROM pacts
+                     WHERE side='callee' AND state IN ('offered', 'agreed')
+                       AND json_extract(terms, '$.ritual.name')=?1 ORDER BY name",
+                )
+                .map_err(storage_error)?;
+            let rows = q
+                .query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                .map_err(storage_error)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(storage_error)?
+                .into_iter()
+                .filter(|(_, h)| h.as_deref().is_some_and(|h| hashes.contains(h)))
+                .map(|(pact, _)| pact)
+                .collect()
+        };
+        if !pacts.is_empty() {
+            return Err(RpcErr::conflict(format!(
+                "{label} is pinned by pacts in force: {}; end them first (`summonr pact end NAME`), then try again",
+                pacts.join(", ")
+            ))
+            .with(json!({"pacts": pacts})));
+        }
+
+        // Grants bound to content no remaining version has.
+        let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
+        let removed_grants: Vec<(Grant, Option<String>)> = Store::grant_bindings(&tx, name)?
+            .into_iter()
+            .filter(|(_, hash)| match hash.as_deref() {
+                Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
+                None => kept.is_empty(),
+            })
+            .collect();
+        Self::org_authorize_grants(
+            &tx, &audit::current_actor(), "ritual_remove", name, removed_grants.iter().map(|(g, _)| g),
+        )?;
+        for (grant, hash) in &removed_grants {
+            tx.execute(
+                "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2 AND ritual_hash IS ?3",
+                params![name, serde_json::to_string(grant).unwrap_or_default(), hash],
+            )
+            .map_err(storage_error)?;
+        }
+        let grants_removed: Vec<Value> =
+            removed_grants.iter().map(|(grant, hash)| json!({"grant": grant, "hash": hash})).collect();
+
+        // With the last version, familiars may no longer call it by name.
+        let mut familiars = Vec::new();
+        if kept.is_empty() {
+            let rows: Vec<(String, String)> = {
+                let mut q = tx
+                    .prepare(
+                        "SELECT name, allowed FROM familiars
+                         WHERE EXISTS (SELECT 1 FROM json_each(familiars.allowed) WHERE value=?1) ORDER BY name",
+                    )
+                    .map_err(storage_error)?;
+                let rows = q.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+                rows.collect::<Result<_, _>>().map_err(storage_error)?
+            };
+            for (familiar, allowed) in rows {
+                let mut allowed: Vec<String> = serde_json::from_str(&allowed).unwrap_or_default();
+                allowed.retain(|entry| entry != name);
+                tx.execute(
+                    "UPDATE familiars SET allowed=?2 WHERE name=?1",
+                    params![familiar, serde_json::to_string(&allowed).unwrap_or_default()],
+                )
+                .map_err(storage_error)?;
+                familiars.push(familiar);
+            }
+        }
+
+        let now = now_ms();
+        for (version, hash) in &targets {
+            tx.execute(
+                "INSERT INTO ritual_removals (name, version, hash, removed) VALUES (?1, ?2, ?3, ?4)",
+                params![name, version, hash, now],
+            )
+            .map_err(storage_error)?;
+            tx.execute("DELETE FROM rituals WHERE name=?1 AND version=?2", params![name, version])
+                .map_err(storage_error)?;
+        }
+        let warnings: Vec<String> = pinned_work_after_removal(&tx, name, &versions)?;
+        let removed: Vec<Value> = targets.iter().map(|(v, h)| json!({"version": v, "hash": h})).collect();
+        let remaining: Vec<u32> = kept.iter().map(|(v, _)| *v).collect();
+        self.audit_mutation(
+            &tx,
+            "ritual.remove",
+            name,
+            json!({"removed": removed, "remaining": remaining, "grants_removed": grants_removed, "familiars": familiars}),
+        )?;
+        tx.commit().map_err(storage_error)?;
+        Ok(json!({
+            "ritual": name, "removed": removed, "remaining": remaining,
+            "latest": remaining.last(), "grants_removed": grants_removed,
+            "familiars": familiars, "warnings": warnings,
+        }))
+    }
+}
+
+/// Every child ritual a definition names, with its pinned version.
+fn child_refs(steps: &[ritual::Step], out: &mut Vec<(String, Option<u32>)>) {
+    for s in steps {
+        if let Some(r) = &s.ritual {
+            out.push((r.clone(), s.version));
+        }
+        for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+            child_refs(inner, out);
+        }
+    }
+}
+
+/// Queued jobs and rite stages that still name an effaced version: they
+/// stay as records, but their remaining work will fail to resolve.
+fn pinned_work_after_removal(
+    db: &Connection,
+    name: &str,
+    versions: &BTreeSet<u32>,
+) -> Result<Vec<String>, RpcErr> {
+    let mut warnings = Vec::new();
+    let mut q = db
+        .prepare("SELECT name, json_extract(spec, '$.version') FROM jobs WHERE json_extract(spec, '$.target')=?1 ORDER BY name")
+        .map_err(storage_error)?;
+    let jobs = q
+        .query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<u32>>(1)?)))
+        .map_err(storage_error)?;
+    for job in jobs {
+        let (job, version) = job.map_err(storage_error)?;
+        if version.is_none_or(|v| versions.contains(&v)) {
+            warnings.push(format!("job `{job}` names `{name}`; its remaining items will not run"));
+        }
+    }
+    let mut q = db
+        .prepare(
+            "SELECT rites.name, s.stage, s.version FROM rite_stages s JOIN rites ON rites.id=s.rite
+             WHERE s.ritual=?1 AND s.status IN ('pending', 'reopened') ORDER BY rites.name, s.stage",
+        )
+        .map_err(storage_error)?;
+    let stages = q
+        .query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?)))
+        .map_err(storage_error)?;
+    for stage in stages {
+        let (rite, stage, version) = stage.map_err(storage_error)?;
+        if versions.contains(&version) {
+            warnings.push(format!("rite `{rite}` stage `{stage}` pins `{name}` v{version}; it will not run"));
+        }
+    }
+    Ok(warnings)
 }

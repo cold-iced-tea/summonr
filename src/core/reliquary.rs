@@ -584,13 +584,7 @@ impl Core {
                 }
             }
             let db = self.db.lock().unwrap();
-            let next_v: u32 = db
-                .query_row(
-                    "SELECT COALESCE(MAX(version), 0) + 1 FROM rituals WHERE name=?1",
-                    params![pr.name],
-                    |r| r.get(0),
-                )
-                .map_err(sql)?;
+            let next_v = Store::next_ritual_version(&db, &pr.name)?;
             let def_json = serde_json::to_string(&pr.definition).unwrap_or_default();
             self.persisted(db.execute(
                 "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)",

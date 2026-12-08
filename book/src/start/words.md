@@ -12,6 +12,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | --- | --- |
 | **ritual** | A versioned procedure written in YAML or strict JSON: inputs, steps, mana limits, required permissions, and return shape. |
 | **inscribe** (`save`) | Validate a ritual, embed its bindings, pin child ritual versions, and save it under its content hash. |
+| **efface** (`unsave`) | Remove a saved ritual, or one version of it, with its grants. Its past runs stay in history and still verify. |
 | **grimoire** (`rituals`) | The local store of inscribed rituals. |
 | **reagent** | A scoped capability family: built-in `data`, `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, and `trial`, plus owner-configured stdio MCP and WebAssembly tools. |
 | **satchel** (`tools`) | The inventory of available reagents and their tools. |

@@ -18,7 +18,7 @@ Operator RPC access is a fixed allow-list per built-in role (custom roles add le
 | `agent_runner` | Execute granted reagents allowed by role | Read-only | `run`, `stop`, `revive`, `rite start`, `job` | Read-only |
 | `reviewer` | None | Read-only | `petition permit/deny`, `pact agree/decline/accept/reject` | Separation-of-duties approval gate |
 | `auditor` | None | Read-only | None | `audit list/verify/export`, `verify`, `epitaph_prove` |
-| `security_admin` | Manage grants, familiars, peers, RBAC bindings | Read-only | None | `operator`, `rbac`, `allow`/`disallow`, `audit prune` |
+| `security_admin` | Manage grants, familiars, peers, RBAC bindings | Read-only | None | `operator`, `rbac`, `allow`/`disallow`, `unsave`, `audit prune` |
 
 ## Pre-execution reagent guard
 

@@ -16,6 +16,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `run` | `invoke` | Execute a saved ritual or a ritual file |
 | `run RITUAL --dry-run` | `rehearse` | Validate and preview an invocation without executing it |
 | `save` | `inscribe` | Save a ritual file (or live session) as a new versioned ritual |
+| `unsave` | `efface` | Remove a saved ritual, or one version of it; its runs stay in history |
 | `session` | `summon` | Open an interactive summon session (or `list` / `close ID`) |
 | `system` | `soul` | Set or inspect the system prompt of a live summon session |
 | `attach` | `bind` | Attach a file or text binding to a live summon session |
@@ -84,6 +85,22 @@ Use `last` in place of a run ID with `record`, `ledger` (or `logs`), and `epitap
 Use `summonr allow list [RITUAL] --json` or `summonr grant list [RITUAL] returning json` to inspect the stored bindings. Each entry has a ritual, reagent, action, `on` and `into` scopes, and the bound content hash. `suspended` is relative to the latest version, and `familiars` lists the current invocation assignments for that ritual.
 
 `summonr allow RITUAL --confirm` reviews suspended grants. The review exits successfully and prints the approval command for the reviewed hash. With JSON output, `approved: false` indicates that the review made no approval.
+
+## Removing saved rituals
+
+`summonr unsave RITUAL` (`efface RITUAL`) removes every saved version of a ritual; `--version N` (`version N`) removes one. It is an owner act, recorded in the audit log as `ritual.remove`.
+
+```bash
+summonr unsave inbox-triage --version 2
+summonr efface inbox-triage returning json
+```
+
+- **Refused (exit `5`)** while a run of a removed version is in flight, while another saved ritual pins it as a child (the message names each caller; efface those first), or while a pact in force on this core pins its hash.
+- **Goes with it:** grants bound to content no remaining version has; and, once no version remains, familiar allowances for the name.
+- **Kept:** run records, events, epitaphs and the audit log. `history`, `record` and `receipt` still show past runs, and `verify` still passes. `resume` and `recast` of those runs need the definition and fail with exit `3`.
+- **Numbers are never reused.** Removing v3 leaves v2 latest, and the next save is v4. A removed name cannot be claimed by an accepted proposal; the owner can still `save` it.
+- Queued jobs and rite stages that still name the removed version are listed in `warnings`.
+- Removing a ritual only withdraws capability, so it is open to the owner's socket like `disallow` and never needs [owner presence](../schools/abjuration/presence.md). Familiars and agents cannot call it.
 
 ## Global flags
 

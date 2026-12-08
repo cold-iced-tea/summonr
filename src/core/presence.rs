@@ -136,6 +136,9 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("inscribe", RpcGate::Open),
     ("rituals", RpcGate::Open),
     ("ritual_read", RpcGate::Open),
+    // Effacing a saved ritual withdraws capability like `revoke`: its grants
+    // go with it and run history is untouched.
+    ("ritual_remove", RpcGate::Open),
     // Grants: creation/confirmation are gated; check/list/revoke are open
     ("grant", RpcGate::Gated),
     ("grant_confirm", RpcGate::Gated),

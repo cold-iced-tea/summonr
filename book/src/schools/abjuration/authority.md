@@ -26,6 +26,8 @@ summonr allow tidy-note --confirm
 summonr allow tidy-note --confirm --hash <NEW_HASH>
 ```
 
+Removing a saved ritual with `summonr unsave NAME` (`efface`) withdraws its grants with it: all of them when every version goes, or those bound to the removed version's hash when one version goes and no other version shares that content. See [Removing saved rituals](../../cli-mcp/cli.md#removing-saved-rituals).
+
 ## Held writes (petitions) and target digests
 
 Standing grants authorize a ritual to *attempt* a write; marking a write step `hold: true` pauses that write as a **petition** (an approval request waiting for the owner).

@@ -145,6 +145,19 @@ impl Store {
         }).transpose()
     }
 
+    /// The next version number for `name`: one past every version it has
+    /// ever had, saved or effaced, so a number never names two contents.
+    pub(crate) fn next_ritual_version(db: &Connection, name: &str) -> Result<u32, RpcErr> {
+        db.query_row(
+            "SELECT COALESCE(MAX(v), 0) + 1 FROM (
+               SELECT MAX(version) AS v FROM rituals WHERE name=?1
+               UNION ALL SELECT MAX(version) FROM ritual_removals WHERE name=?1)",
+            [name],
+            |r| r.get(0),
+        )
+        .map_err(error)
+    }
+
     pub(crate) fn check_saved_rituals(
         db: &Connection,
         cfg: &crate::util::Config,

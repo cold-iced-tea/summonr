@@ -288,6 +288,7 @@ impl Core {
         if accept {
             let occupied: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM rituals WHERE name=?1)
+                     OR EXISTS (SELECT 1 FROM ritual_removals WHERE name=?1)
                      OR EXISTS (SELECT 1 FROM grants WHERE ritual=?1)
                      OR EXISTS (SELECT 1 FROM familiars, json_each(familiars.allowed) WHERE json_each.value=?1)
                      OR EXISTS (SELECT 1 FROM rbac_role_permissions WHERE resource_type='ritual' AND resource_pattern=?1)",
@@ -296,7 +297,7 @@ impl Core {
             ).map_err(storage_error)?;
             if occupied {
                 return Err(RpcErr::conflict(format!(
-                    "cannot accept proposal for `{name}`: the name already has a saved ritual or name-scoped authority"
+                    "cannot accept proposal for `{name}`: the name already has a saved ritual, an effaced one, or name-scoped authority"
                 )));
             }
             let def = ritual::decode_stored(&canonical).map_err(|e| {
