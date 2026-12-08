@@ -24,6 +24,13 @@ pub struct Realm {
     pub plain: bool,
     pub notice: Option<String>,
     pub demo: bool,
+    pub demo_feed: Vec<FeedItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImpDot {
+    pub cap: u32,
+    pub at_work: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +43,8 @@ pub struct Slot {
     pub active_runs: u32,
     pub petitions: u32,
     pub granted: Vec<String>,
+    pub demo_imps: Vec<ImpDot>,
+    pub demo_spoke_lit: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,6 +144,7 @@ pub fn build_realm(
             plain,
             notice: Some(format!("core unreachable: {err}")),
             demo: false,
+            demo_feed: Vec::new(),
         };
     }
 
@@ -166,6 +176,8 @@ pub fn build_realm(
                 active_runs: 0,
                 petitions: 0,
                 granted: fam.map(|f| f.allowed.clone()).unwrap_or_default(),
+                demo_imps: Vec::new(),
+                demo_spoke_lit: false,
             });
         }
     }
@@ -183,6 +195,8 @@ pub fn build_realm(
             active_runs: 0,
             petitions: 0,
             granted: fam.allowed.clone(),
+            demo_imps: Vec::new(),
+            demo_spoke_lit: false,
         });
     }
 
@@ -279,6 +293,7 @@ pub fn build_realm(
         plain,
         notice,
         demo: false,
+        demo_feed: Vec::new(),
     }
 }
 

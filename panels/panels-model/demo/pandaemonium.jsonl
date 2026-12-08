@@ -1,0 +1,23 @@
+{"at_ms":0,"familiar":"lilith","who":"Lilith","kind":{"type":"imps","cap":4,"at_work":1}}
+{"at_ms":0,"familiar":"seere","who":"Seere","kind":{"type":"imps","cap":4,"at_work":1}}
+{"at_ms":0,"familiar":"marbas","who":"Marbas","kind":{"type":"imps","cap":6,"at_work":2}}
+{"at_ms":0,"familiar":"foras","who":"Foras","kind":{"type":"imps","cap":4,"at_work":1}}
+{"at_ms":0,"familiar":"andromalius","who":"Andromalius","kind":{"type":"imps","cap":2,"at_work":0}}
+{"at_ms":0,"familiar":"murmur","who":"Murmur","kind":{"type":"imps","cap":2,"at_work":1}}
+{"at_ms":0,"familiar":"vassago","who":"Vassago","kind":{"type":"imps","cap":3,"at_work":1}}
+{"at_ms":2000,"familiar":"lilith","who":"Lilith","kind":{"type":"feed","text":"drafted sigil revision · awaits you to bind"}}
+{"at_ms":6000,"familiar":"seere","who":"Seere","kind":{"type":"imps","cap":4,"at_work":2}}
+{"at_ms":6000,"familiar":"seere","who":"Seere","kind":{"type":"feed","text":"routed batch to forge"}}
+{"at_ms":12000,"familiar":"marbas","who":"Marbas","kind":{"type":"imps","cap":6,"at_work":4}}
+{"at_ms":12000,"familiar":"marbas","who":"Marbas","kind":{"type":"feed","text":"ran forge checks on candidate patch"}}
+{"at_ms":18000,"familiar":"foras","who":"Foras","kind":{"type":"imps","cap":4,"at_work":2}}
+{"at_ms":18000,"familiar":"foras","who":"Foras","kind":{"type":"feed","text":"posted review notes · the hall advises"}}
+{"at_ms":24000,"familiar":"andromalius","who":"Andromalius","kind":{"type":"imps","cap":2,"at_work":1}}
+{"at_ms":24000,"familiar":"andromalius","who":"Andromalius","kind":{"type":"spoke","lit":true}}
+{"at_ms":24000,"familiar":"andromalius","who":"Andromalius","kind":{"type":"feed","text":"held land request · lands only on the Magus' word"}}
+{"at_ms":34000,"familiar":"murmur","who":"Murmur","kind":{"type":"feed","text":"indexed ledger snapshot for chain"}}
+{"at_ms":42000,"familiar":"vassago","who":"Vassago","kind":{"type":"imps","cap":3,"at_work":2}}
+{"at_ms":42000,"familiar":"vassago","who":"Vassago","kind":{"type":"feed","text":"reported stray whisper at boundary"}}
+{"at_ms":50000,"familiar":"andromalius","who":"Andromalius","kind":{"type":"spoke","lit":false}}
+{"at_ms":50000,"familiar":"andromalius","who":"Andromalius","kind":{"type":"imps","cap":2,"at_work":0}}
+{"at_ms":59000,"familiar":"marbas","who":"Marbas","kind":{"type":"imps","cap":6,"at_work":2}}
