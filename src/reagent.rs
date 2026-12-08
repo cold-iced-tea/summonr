@@ -842,7 +842,8 @@ pub fn target_digest_with_config(
             message_digest(id, &folder, &path).map(Some)
         }
         "cmd.write" => crate::cmd_reagent::target_digest(cfg, args, deadline),
-        "git.push" | "git.merge_ff" => crate::git_reagent::target_digest(cfg, args, deadline).map(Some),
+        "git.push" => crate::git_reagent::target_digest(cfg, args, deadline).map(Some),
+        "git.merge_ff" => crate::git_reagent::merge_digest(cfg, args, deadline).map(Some),
         "git.commit" => crate::git_reagent::commit_digest(cfg, args, deadline).map(Some),
         "gh.pr_merge" => crate::gh_reagent::target_digest(cfg, args, deadline).map(Some),
         "file.write_text" | "file.append_jsonl" | "file.delete" => {

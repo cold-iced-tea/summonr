@@ -52,5 +52,6 @@ summonr allow land-branch --from git --select status,ahead_behind,merge_ff,push 
 
 ## Held-write binding
 
-- **Bound (`git.push`, `git.merge_ff`):** bound to the reviewed branch/source commit SHA (and trunk state for `merge_ff`) at hold time and re-checked at permit time. *(Note: if the trunk was rewound to an earlier ancestor while approval was pending, `merge_ff` can still fast-forward through additional ancestor commits; see [What is not built yet](../not-built-yet.md).)*
+- **Bound (`git.push`):** bound to the reviewed branch's commit SHA at hold time and re-checked at permit time.
+- **Bound (`git.merge_ff`):** bound to the exact commit range: the trunk's SHA and the source branch's SHA at hold time. At permit time both are re-checked; if the trunk was rewound, advanced, or the source moved, the petition is `stale` and nothing merges. Petitions filed before this binding recorded only the source SHA; they no longer match and are refused as `stale`, so hold the merge again.
 - **Unbound (`git.commit`, `git.delete_branch`, `git.delete_remote_branch`, `git.remove_worktree`, `git.worktree_add`, `git.apply_patch`):** no target-digest binding adapter; holding these writes requires explicit `unbound: true` on the step.

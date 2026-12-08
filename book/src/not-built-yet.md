@@ -27,7 +27,6 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | Optional environment pass-through for `cmd` | Every name in a `cmd` command's `env` allowlist must be set in the core's environment. |
 | Per-operation petition expiration | `petition_ttl` applies globally; a ritual cannot set a per-step petition TTL. |
 | Server-side PR base precondition | Held GitHub merges check the base branch and available base SHA during approval; GitHub enforces head SHA on merge, so the base can still change between approval and merge. See [The `gh` reagent](reagents/gh.md). |
-| Fast-forward commit range binding | A held fast-forward merge binds the final source SHA; if trunk is rewound, the fast-forward can include extra commits. See [The `git` reagent](reagents/git.md). |
 | Atomic audit writes for all operations | Authority mutations commit atomically with their audit rows; config loads, audit exports, evidence pruning, and auth/RBAC refusals still use standalone audit writes. |
 | Tombstones for deleted or pruned run rows | A missing run record is reported as `not_checkable` when its signed epitaph remains; local verification cannot distinguish intentional pruning from deletion. See [Audit log and evidence](schools/divination/audit-and-evidence.md). |
 | Local detection of rollback and tail truncation | Detecting whole-database rollback or tail truncation requires an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). See [What Summonr does not claim](schools/abjuration/limits.md). |
