@@ -51,7 +51,7 @@ fn plain_mode_lists_every_familiar_in_creation_order() {
 }
 
 #[test]
-fn realm_office_without_familiar_is_absent() {
+fn realm_daemon_without_familiar_is_absent() {
     let env = captured_envelopes();
     let rf = parse_realm(&realm_fixture("pandaemonium.yaml")).unwrap();
     let realm = build_realm(&env, Some(Ok(rf)));

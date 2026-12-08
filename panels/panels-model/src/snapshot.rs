@@ -195,17 +195,17 @@ pub fn build_realm(env: &Envelopes, realm: Option<Result<RealmFile, RealmError>>
     let mut mapped_familiars = HashSet::new();
 
     if let Some(rf) = &realm_file {
-        for office in &rf.offices {
-            let Some(fam) = fam_by_name.get(office.familiar.as_str()) else {
+        for daemon in &rf.daemons {
+            let Some(fam) = fam_by_name.get(daemon.familiar.as_str()) else {
                 continue;
             };
-            mapped_familiars.insert(office.familiar.as_str());
+            mapped_familiars.insert(daemon.familiar.as_str());
             slots.push(Slot {
-                name: office.name.clone(),
-                twin: Some(office.twin.clone()),
-                familiar: office.familiar.clone(),
+                name: daemon.name.clone(),
+                twin: Some(daemon.twin.clone()),
+                familiar: daemon.familiar.clone(),
                 revoked: fam.revoked,
-                motif: Some(office.motif.clone()),
+                motif: Some(daemon.motif.clone()),
                 active_runs: 0,
                 petitions: 0,
                 granted: fam.allowed.clone(),

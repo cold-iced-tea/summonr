@@ -43,7 +43,7 @@ To dress familiars with names and 7×3 character-cell seals, place a `realm.yaml
 
 ```yaml
 realm: My Realm
-offices:
+daemons:
   - name: Scribe
     twin: drafts rituals
     familiar: scribe
@@ -54,9 +54,9 @@ adversary:
 ```
 
 - **Presentation only:** `realm.yaml` is read by `summonr-panels` and ignored by the core. It never grants permissions — authority comes strictly from `summonr allow` and `summonr familiar allow`, and only the owner approves petitions.
-- Every `motif` row must be exactly 7 Unicode characters (`chars()`). Unknown keys, duplicate office names, and duplicate familiars are rejected.
+- Every `motif` row must be exactly 7 Unicode characters (`chars()`). Unknown keys, duplicate daemon names, and duplicate familiars are rejected.
 - If `realm.yaml` is malformed, the circle falls back to plain mode and shows the parse error in its status line rather than crashing or guessing.
-- An office whose familiar does not exist is not drawn: the realm file dresses familiars, it never invents them. Any familiar not named in `realm.yaml` appears plainly.
+- A daemon whose familiar does not exist is not drawn: the realm file dresses familiars, it never invents them. Any familiar not named in `realm.yaml` appears plainly.
 
 ## Demo feed (`--demo`)
 

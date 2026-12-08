@@ -1,7 +1,7 @@
-# Pandæmonium: presentation only. This file names and draws the offices;
+# Pandæmonium: presentation only. This file names and draws the daemons;
 # it never grants. Powers come only from `summonr allow`.
 realm: Pandæmonium
-offices:
+daemons:
   - name: Lilith
     twin: draws sigils
     familiar: lilith
