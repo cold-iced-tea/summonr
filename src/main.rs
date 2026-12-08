@@ -78,7 +78,10 @@ fn main() {
         }
         Err(e) => std::process::exit(finish(Err(e), wants_json, |_| {})),
     }
-    let paths = Paths::resolve();
+    let paths = match Paths::resolve() {
+        Ok(paths) => paths,
+        Err(e) => std::process::exit(finish(Err(e), wants_json, |_| {})),
+    };
     if let Some(w) = misplaced_config(&paths) {
         note_warning(w, false);
     }
@@ -146,7 +149,7 @@ fn take_home(args: &mut Vec<String>, cwd: &str) -> Result<(Option<String>, Vec<u
             i += 1;
             continue;
         };
-        if value.is_empty() {
+        if value.trim().is_empty() {
             return Err(missing());
         }
         if found.replace(value).is_some() {

@@ -311,8 +311,14 @@ impl Paths {
     /// `SUMMONR_HOME` keeps everything under one directory (used by tests and
     /// the demo). Otherwise the XDG locations apply. There is no shared /tmp
     /// fallback for the socket.
-    pub fn resolve() -> Paths {
-        if let Ok(home) = std::env::var("SUMMONR_HOME") {
+    pub fn resolve() -> Result<Paths, crate::rpc::RpcErr> {
+        if let Some(home) = std::env::var_os("SUMMONR_HOME") {
+            let text = home.to_string_lossy();
+            if text.trim().is_empty() {
+                return Err(crate::rpc::RpcErr::invalid(
+                    "SUMMONR_HOME is set but empty; pass a directory path or unset SUMMONR_HOME",
+                ));
+            }
             let h = PathBuf::from(home);
             // A Unix socket path is limited to about 100 bytes. A deep home
             // keeps its socket in the user's runtime directory instead, under
@@ -326,11 +332,11 @@ impl Paths {
                     ));
                 }
             }
-            return Paths {
+            return Ok(Paths {
                 runtime,
                 state: h.join("state"),
                 config: h.join("config"),
-            };
+            });
         }
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
         let xdg = |var: &str, fallback: &str| {
@@ -344,11 +350,11 @@ impl Paths {
             Ok(r) => PathBuf::from(r).join("summonr"),
             Err(_) => state.join("run"),
         };
-        Paths {
+        Ok(Paths {
             runtime,
             state,
             config: xdg("XDG_CONFIG_HOME", ".config"),
-        }
+        })
     }
 
     pub fn socket(&self) -> PathBuf {
