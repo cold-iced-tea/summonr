@@ -2729,4 +2729,996 @@ steps:
         let errs = validate(&bogus_map, &none, &crate::reagent::tool, 3).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("unknown property")), "{errs:?}");
     }
+
+    #[test]
+    fn write_target_refuses_raw_model_output_and_allows_input_literal_and_payload() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        // 1. Model-derived path is refused with chain; hold: true does not waive it.
+        let bad = r#"
+ritual: triage
+model: mock/keyword
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "pick a filename and text"
+      schema:
+        type: object
+        properties: {name: {type: string}, body: {type: string}}
+        required: [name, body]
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: /tmp/notes
+      path: "${steps.ask.output.name}"
+      text: "${steps.ask.output.body}"
+"#;
+        let errs = check(bad).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step save path: the write target depends on model output")
+                && e.contains("triage / ask")),
+            "{errs:?}"
+        );
+
+        // 2. Literal or input path with model payload (`text`) compiles.
+        let good = r#"
+ritual: triage
+model: mock/keyword
+inputs:
+  dest: {type: string}
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "write text"
+      schema:
+        type: object
+        properties: {body: {type: string}}
+        required: [body]
+  - id: save_input
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${inputs.dest}", text: "${steps.ask.output.body}"}
+  - id: save_lit
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "fixed.txt", text: "${steps.ask.output.body}"}
+"#;
+        check(good).unwrap();
+    }
+
+    #[test]
+    fn write_target_refuses_model_output_through_each_child_ritual_and_branch() {
+        use crate::ritual::{parse_file, prepare, validate, Resolver};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str, res: Resolver| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), res).unwrap();
+            validate(&def, res, &crate::reagent::tool, 3)
+        };
+
+        // Through `each`:
+        let via_each = r#"
+ritual: r_each
+model: mock/keyword
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: list
+    model:
+      prompt: "list files"
+      schema:
+        type: object
+        properties: {files: {type: array, items: {type: string}}}
+        required: [files]
+  - id: write_all
+    each: item in steps.list.output.files
+    steps:
+      - id: w
+        operation: file.write_text
+        arguments: {root: /tmp/notes, path: "${item}", text: "ok"}
+"#;
+        let errs = check(via_each, &none).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("the write target depends on model output") && e.contains("item item")),
+            "{errs:?}"
+        );
+
+        // Through a branch condition:
+        let via_branch = r#"
+ritual: r_branch
+model: mock/keyword
+reagents:
+  data: {select: [trim]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: decide
+    model:
+      prompt: "yes or no"
+      schema:
+        type: object
+        properties: {flag: {type: boolean}}
+        required: [flag]
+  - if: steps.decide.output.flag == true
+    then:
+      - id: picked
+        operation: data.trim
+        arguments: {text: "a.txt"}
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.picked.output}", text: "ok"}
+"#;
+        let errs = check(via_branch, &none).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("the write target depends on model output") && e.contains("r_branch / decide")),
+            "{errs:?}"
+        );
+
+        // Through a child ritual's input:
+        let mut child = parse_file(r#"
+ritual: writer_child
+inputs:
+  p: {type: string}
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${inputs.p}", text: "ok"}
+"#).unwrap();
+        prepare(&mut child, std::path::Path::new("."), &none).unwrap();
+        let resolve_child = |name: &str, _: Option<u32>| {
+            (name == "writer_child").then(|| (1u32, "h".into(), child.clone()))
+        };
+        let parent = r#"
+ritual: parent_r
+model: mock/keyword
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "path"
+      schema:
+        type: object
+        properties: {p: {type: string}}
+        required: [p]
+  - id: call_child
+    ritual: writer_child
+    arguments: {p: "${steps.ask.output.p}"}
+"#;
+        let errs = check(parent, &resolve_child).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("the write target depends on model output") && e.contains("writer_child input p")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn write_target_allows_data_choose_enum_and_name_segment_but_not_hold() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        // enum field, data.choose, and data.name_segment inside a literal template all compile as targets.
+        let endorsed = r#"
+ritual: endorsed_ok
+model: mock/keyword
+reagents:
+  data: {select: [choose, name_segment]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "classify"
+      schema:
+        type: object
+        properties:
+          bucket: {type: string, enum: [receipts, archive]}
+          raw_key: {type: string}
+          slug: {type: string}
+        required: [bucket, raw_key, slug]
+  - id: picked
+    operation: data.choose
+    arguments:
+      from: {a: "a.md", b: "b.md"}
+      key: "${steps.ask.output.raw_key}"
+  - id: seg
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.slug}"}
+  - id: w_enum
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.ask.output.bucket}/log.md", text: "ok"}
+  - id: w_choose
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.picked.output}", text: "ok"}
+  - id: w_seg
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "drafts/${steps.seg.output}.md", text: "ok"}
+"#;
+        check(endorsed).unwrap();
+
+        // data.choose STILL cannot drive `hold`.
+        let hold_choose = r#"
+ritual: hold_choose_bad
+model: mock/keyword
+reagents:
+  data: {select: [choose]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "hold?"
+      schema:
+        type: object
+        properties: {k: {type: string}}
+        required: [k]
+  - id: picked
+    operation: data.choose
+    arguments: {from: {yes: true, no: false}, key: "${steps.ask.output.k}"}
+  - id: w
+    operation: file.write_text
+    hold: "${steps.picked.output}"
+    arguments: {root: /tmp/notes, path: "fixed.md", text: "ok"}
+"#;
+        let errs = check(hold_choose).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step w hold: depends on model output")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_write_without_targets_refuses_model_args_and_declared_targets_fixes_it() {
+        use crate::ritual::{parse_file, prepare, validate_with_cfg};
+        let none = |_: &str, _: Option<u32>| None;
+        let src = r#"
+ritual: mcp_writer
+model: mock/keyword
+reagents:
+  ext: {select: [post_note]}
+requires:
+  - {reagent: ext, action: post_note}
+steps:
+  - id: ask
+    model:
+      prompt: "write note"
+      schema:
+        type: object
+        properties: {body: {type: string}}
+        required: [body]
+  - id: send
+    operation: ext.post_note
+    arguments: {channel: "general", body: "${steps.ask.output.body}"}
+"#;
+        let mut def = parse_file(src).unwrap();
+        prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+
+        // Undeclared targets -> every argument is a target -> refused.
+        let mut cfg: crate::util::Config = serde_yaml::from_str(
+            "mcp_reagents:\n  ext:\n    command: ['true']\n    tools:\n      post_note: {effect: write}\n",
+        )
+        .unwrap();
+        let errs = validate_with_cfg(&def, &none, &cfg, 3).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step send body: the write target depends on model output")
+                && e.contains("targets: [...]")),
+            "{errs:?}"
+        );
+
+        // Declaring `targets: ["channel"]` marks `body` as payload -> compiles.
+        cfg.mcp_reagents.get_mut("ext").unwrap().tools.get_mut("post_note").unwrap().targets =
+            Some(vec!["channel".into()]);
+        validate_with_cfg(&def, &none, &cfg, 3).unwrap();
+    }
+
+    #[test]
+    fn data_choose_verify_dependencies_cannot_hide_model_from_hold_or_targets() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        // Finding 1: literal key + verify.expect referencing model output + fallback literal false
+        // must NOT hide model dependency from `hold`.
+        let hold_bypass = r#"
+ritual: verify_hold
+model: mock/keyword
+reagents:
+  data: {select: [choose]}
+  file: {select: [stat, write_text]}
+requires:
+  - {reagent: file, action: stat, on: {root: /tmp/notes}}
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "guess"
+      schema:
+        type: object
+        properties: {want: {type: boolean}}
+        required: [want]
+  - id: gate
+    operation: data.choose
+    arguments: {from: [true], key: true}
+    verify:
+      observe: file.stat
+      arguments: {root: /tmp/notes, path: "flag"}
+      expect: {exists: "${steps.ask.output.want}"}
+    fallback:
+      - id: fb
+        operation: data.choose
+        arguments: {from: [false], key: false}
+  - id: save
+    operation: file.write_text
+    hold: "${steps.gate.output}"
+    arguments: {root: /tmp/notes, path: "out.txt", text: "ok"}
+"#;
+        let errs = check(hold_bypass).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step save hold: depends on model output")),
+            "{errs:?}"
+        );
+
+        // Raw verify dependency on data.choose also makes the result raw for write targets.
+        let target_bypass = r#"
+ritual: verify_target
+model: mock/keyword
+reagents:
+  data: {select: [choose]}
+  file: {select: [stat, write_text]}
+requires:
+  - {reagent: file, action: stat, on: {root: /tmp/notes}}
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "guess"
+      schema:
+        type: object
+        properties: {want: {type: boolean}}
+        required: [want]
+  - id: pick
+    operation: data.choose
+    arguments: {from: ["a.txt"], key: "a.txt"}
+    verify:
+      observe: file.stat
+      arguments: {root: /tmp/notes, path: "flag"}
+      expect: {exists: "${steps.ask.output.want}"}
+  - id: save
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.pick.output}", text: "ok"}
+"#;
+        let errs2 = check(target_bypass).unwrap_err();
+        assert!(
+            errs2.iter().any(|e| e.contains("step save path: the write target depends on model output")),
+            "{errs2:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_model_only_keeps_endorsement_with_matching_enforced_enum() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        let template = |fb_schema: &str| format!(r#"
+ritual: fb_enum
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: /tmp/notes}}}}
+steps:
+  - id: ask
+    model:
+      prompt: "pick"
+      schema:
+        type: object
+        properties: {{path: {{type: string, enum: [a.md, b.md]}}}}
+        required: [path]
+    fallback:
+      - id: fb_ask
+        model:
+          prompt: "pick again"
+          schema: {fb_schema}
+  - id: save
+    operation: file.write_text
+    arguments: {{root: /tmp/notes, path: "${{steps.ask.output.path}}", text: "ok"}}
+"#);
+
+        // Unrestricted fallback string -> refused.
+        let errs = check(&template(
+            r#"{type: object, properties: {path: {type: string}}, required: [path]}"#,
+        ))
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step save path: the write target depends on model output")),
+            "{errs:?}"
+        );
+
+        // Different enum in fallback -> refused.
+        let errs2 = check(&template(
+            r#"{type: object, properties: {path: {type: string, enum: [a.md, c.md]}}, required: [path]}"#,
+        ))
+        .unwrap_err();
+        assert!(
+            errs2.iter().any(|e| e.contains("step save path: the write target depends on model output")),
+            "{errs2:?}"
+        );
+
+        // Exact same enforced enum in fallback -> compiles.
+        check(&template(
+            r#"{type: object, properties: {path: {type: string, enum: [a.md, b.md]}}, required: [path]}"#,
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn property_enum_endorses_only_when_schema_requires_object() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        // Finding 3: array schema with a `"0"` property enum must NOT endorse `output.0`.
+        let array_trick = r#"
+ritual: arr_trick
+model: mock/keyword
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "list"
+      schema:
+        type: array
+        items: {type: string}
+        properties:
+          "0": {type: string, enum: [a.md, b.md]}
+  - id: save
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.ask.output.0}", text: "ok"}
+"#;
+        let errs = check(array_trick).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step save path: the write target depends on model output")),
+            "{errs:?}"
+        );
+
+        // Nullable object schema (`type: [object, "null"]`) does not strictly require object -> refused.
+        let nullable_obj = r#"
+ritual: null_obj
+model: mock/keyword
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model:
+      prompt: "pick"
+      schema:
+        type: [object, "null"]
+        properties:
+          p: {type: string, enum: [a.md]}
+  - id: save
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.ask.output.p}", text: "ok"}
+"#;
+        let errs2 = check(nullable_obj).unwrap_err();
+        assert!(
+            errs2.iter().any(|e| e.contains("step save path: the write target depends on model output")),
+            "{errs2:?}"
+        );
+    }
+
+    #[test]
+    fn name_segment_endorses_only_single_path_segment_in_literal_template() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        // 1. Whole command name -> refused.
+        let cmd_bad = r#"
+ritual: seg_cmd
+model: mock/keyword
+reagents:
+  data: {select: [name_segment]}
+  cmd: {select: [write]}
+requires:
+  - {reagent: cmd, action: write}
+steps:
+  - id: ask
+    model: {prompt: "cmd", schema: {type: object, properties: {c: {type: string}}, required: [c]}}
+  - id: seg
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.c}"}
+  - id: run
+    operation: cmd.write
+    arguments: {command: "${steps.seg.output}"}
+"#;
+        assert!(
+            check(cmd_bad).unwrap_err().iter().any(|e| e.contains("data.name_segment")),
+            "cmd.write.command must refuse name_segment"
+        );
+
+        // 2. HTTP URL -> refused.
+        let url_bad = r#"
+ritual: seg_url
+model: mock/keyword
+reagents:
+  data: {select: [name_segment]}
+  http: {select: [post]}
+requires:
+  - {reagent: http, action: post, on: {origin: "https://api.example.com"}}
+steps:
+  - id: ask
+    model: {prompt: "ep", schema: {type: object, properties: {ep: {type: string}}, required: [ep]}}
+  - id: seg
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.ep}"}
+  - id: send
+    operation: http.post
+    arguments: {url: "https://api.example.com/${steps.seg.output}"}
+"#;
+        assert!(
+            check(url_bad).unwrap_err().iter().any(|e| e.contains("data.name_segment")),
+            "http.post.url must refuse name_segment"
+        );
+
+        // 3. Git branch -> refused.
+        let branch_bad = r#"
+ritual: seg_branch
+model: mock/keyword
+reagents:
+  data: {select: [name_segment]}
+  git: {select: [push]}
+requires:
+  - {reagent: git, action: push}
+steps:
+  - id: ask
+    model: {prompt: "b", schema: {type: object, properties: {b: {type: string}}, required: [b]}}
+  - id: seg
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.b}"}
+  - id: p
+    operation: git.push
+    arguments: {repo: demo, branch: "feat/${steps.seg.output}"}
+"#;
+        assert!(
+            check(branch_bad).unwrap_err().iter().any(|e| e.contains("data.name_segment")),
+            "git.push.branch must refuse name_segment"
+        );
+
+        // 4. Multiple segments in one path -> refused.
+        let multi_seg = r#"
+ritual: seg_multi
+model: mock/keyword
+reagents:
+  data: {select: [name_segment]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {a: {type: string}, b: {type: string}}, required: [a, b]}}
+  - id: s1
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.a}"}
+  - id: s2
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.b}"}
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.s1.output}/${steps.s2.output}.md", text: "ok"}
+"#;
+        assert!(
+            check(multi_seg).unwrap_err().iter().any(|e| e.contains("data.name_segment")),
+            "multiple name_segment refs in one path must be refused"
+        );
+
+        // 5. Bare segment with no literal template -> refused.
+        let bare_seg = r#"
+ritual: seg_bare
+model: mock/keyword
+reagents:
+  data: {select: [name_segment]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {a: {type: string}}, required: [a]}}
+  - id: s1
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.a}"}
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.s1.output}", text: "ok"}
+"#;
+        assert!(
+            check(bare_seg).unwrap_err().iter().any(|e| e.contains("data.name_segment")),
+            "bare name_segment without literal template must be refused"
+        );
+
+        // 6. Single segment inside a literal path template -> compiles.
+        let ok_seg = bare_seg.replace(r#"path: "${steps.s1.output}""#, r#"path: "drafts/${steps.s1.output}.md""#);
+        check(&ok_seg).unwrap();
+    }
+
+    #[test]
+    fn git_apply_patch_and_http_auth_headers_are_warded_targets() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        // git.apply_patch with raw model patch -> refused unless open_target: true.
+        let patch_bad = r#"
+ritual: patch_r
+model: mock/keyword
+reagents:
+  git: {select: [apply_patch]}
+requires:
+  - {reagent: git, action: apply_patch}
+steps:
+  - id: ask
+    model: {prompt: "diff", schema: {type: object, properties: {diff: {type: string}}, required: [diff]}}
+  - id: apply
+    operation: git.apply_patch
+    arguments: {repo: demo, branch: feat, patch: "${steps.ask.output.diff}"}
+"#;
+        let errs = check(patch_bad).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step apply patch: the write target depends on model output")),
+            "{errs:?}"
+        );
+        let patch_open = patch_bad.replace("operation: git.apply_patch", "operation: git.apply_patch\n    open_target: true");
+        check(&patch_open).unwrap();
+
+        // http.post with raw model `auth` -> refused.
+        let http_auth = r#"
+ritual: http_auth_r
+model: mock/keyword
+reagents:
+  http: {select: [post]}
+requires:
+  - {reagent: http, action: post, on: {origin: "https://api.example.com"}}
+steps:
+  - id: ask
+    model: {prompt: "x", schema: {type: object, properties: {acct: {type: string}, hdr: {type: string}, payload: {type: string}}, required: [acct, hdr, payload]}}
+  - id: send
+    operation: http.post
+    arguments: {url: "https://api.example.com/items", auth: "${steps.ask.output.acct}", body: "${steps.ask.output.payload}"}
+"#;
+        assert!(
+            check(http_auth).unwrap_err().iter().any(|e| e.contains("step send auth: the write target depends on model output")),
+            "http.post auth must be warded"
+        );
+
+        // http.post with raw model `headers` -> refused.
+        let http_headers = http_auth.replace(
+            r#"auth: "${steps.ask.output.acct}""#,
+            r#"headers: {"X-Target": "${steps.ask.output.hdr}"}"#,
+        );
+        assert!(
+            check(&http_headers).unwrap_err().iter().any(|e| e.contains("step send headers: the write target depends on model output")),
+            "http.post headers must be warded"
+        );
+
+        // http.post with literal url/auth/headers and model body -> compiles.
+        let http_ok = http_auth.replace(r#"auth: "${steps.ask.output.acct}""#, r#"auth: "acct_a""#);
+        check(&http_ok).unwrap();
+    }
+
+    #[test]
+    fn nested_object_enum_endorses_leaf_when_every_level_is_object() {
+        use crate::ritual::{parse_file, prepare, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+            validate(&def, &none, &crate::reagent::tool, 3)
+        };
+
+        let nested_ok = r#"
+ritual: nested_enum
+model: mock/keyword
+reagents:
+  mail: {select: [move]}
+requires:
+  - {reagent: mail, action: move, on: {folder: Inbox}, into: {folder: Receipts}}
+steps:
+  - id: ask
+    model:
+      prompt: "route"
+      schema:
+        type: object
+        properties:
+          destination:
+            type: object
+            properties:
+              folder: {type: string, enum: [Receipts, Archive]}
+              note: {type: string}
+            required: [folder, note]
+        required: [destination]
+  - id: mv
+    operation: mail.move
+    arguments: {message: "m1", folder: "${steps.ask.output.destination.folder}"}
+"#;
+        check(nested_ok).unwrap();
+
+        // Sibling non-enum field `destination.note` is still raw -> refused.
+        let nested_bad = nested_ok.replace("destination.folder", "destination.note");
+        let errs = check(&nested_bad).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step mv folder: the write target depends on model output")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn nested_child_return_reference_is_tracked_for_write_target_and_hold() {
+        use crate::ritual::{parse_file, prepare, validate, Resolver};
+        let none = |_: &str, _: Option<u32>| None;
+
+        // H1: child takes NO model inputs, runs a model step, returns `k: "${steps.ask.output}"`.
+        // Parent references nested `steps.c.output.k.path` (write target) and `steps.c.output.k.flag` (hold).
+        let mut child = parse_file(r#"
+ritual: model_child
+model: mock/keyword
+steps:
+  - id: ask
+    model:
+      prompt: "decide"
+      schema:
+        type: object
+        properties: {path: {type: string}, flag: {type: boolean}}
+        required: [path, flag]
+return:
+  k: "${steps.ask.output}"
+"#).unwrap();
+        prepare(&mut child, std::path::Path::new("."), &none).unwrap();
+        let resolve_child: Resolver = &|name, _| {
+            (name == "model_child").then(|| (1u32, "h".into(), child.clone()))
+        };
+        let check = |src: &str| {
+            let mut def = parse_file(src).unwrap();
+            prepare(&mut def, std::path::Path::new("."), resolve_child).unwrap();
+            validate(&def, resolve_child, &crate::reagent::tool, 3)
+        };
+
+        let target_via_child = r#"
+ritual: parent_target
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: c
+    ritual: model_child
+  - id: save
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${steps.c.output.k.path}", text: "ok"}
+"#;
+        let errs = check(target_via_child).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("step save path: the write target depends on model output")),
+            "{errs:?}"
+        );
+
+        let hold_via_child = r#"
+ritual: parent_hold
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: c
+    ritual: model_child
+  - id: save
+    operation: file.write_text
+    hold: "${steps.c.output.k.flag}"
+    arguments: {root: /tmp/notes, path: "fixed.txt", text: "ok"}
+"#;
+        let errs2 = check(hold_via_child).unwrap_err();
+        assert!(
+            errs2.iter().any(|e| e.contains("step save hold: depends on model output")),
+            "{errs2:?}"
+        );
+    }
+
+    #[test]
+    fn segment_cannot_survive_concatenation_or_whitespace_only_template() {
+        use crate::ritual::{parse_file, prepare, validate, Resolver};
+        let none = |_: &str, _: Option<u32>| None;
+
+        // M2a: whitespace-only literal around segment (" ${seg} ") must be refused.
+        let ws_only = r#"
+ritual: seg_ws
+model: mock/keyword
+reagents:
+  data: {select: [name_segment]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {a: {type: string}}, required: [a]}}
+  - id: s1
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.a}"}
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: " ${steps.s1.output} ", text: "ok"}
+"#;
+        let mut def_ws = parse_file(ws_only).unwrap();
+        prepare(&mut def_ws, std::path::Path::new("."), &none).unwrap();
+        assert!(
+            validate(&def_ws, &none, &crate::reagent::tool, 3)
+                .unwrap_err()
+                .iter()
+                .any(|e| e.contains("the write target depends on model output")),
+            "whitespace-padded segment must be refused"
+        );
+
+        // M2b: combining Segment with another reference (${inputs.dir}/${seg}.md) must be refused.
+        let combined_ref = r#"
+ritual: seg_combo
+model: mock/keyword
+inputs: {dir: {type: string}}
+reagents:
+  data: {select: [name_segment]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {a: {type: string}}, required: [a]}}
+  - id: s1
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.a}"}
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "${inputs.dir}/${steps.s1.output}.md", text: "ok"}
+"#;
+        let mut def_combo = parse_file(combined_ref).unwrap();
+        prepare(&mut def_combo, std::path::Path::new("."), &none).unwrap();
+        assert!(
+            validate(&def_combo, &none, &crate::reagent::tool, 3)
+                .unwrap_err()
+                .iter()
+                .any(|e| e.contains("the write target depends on model output")),
+            "segment combined with another ref must be refused"
+        );
+
+        // M2c: "${s1}/${s2}" passed through a child input becomes Raw and is refused in the child.
+        let mut child = parse_file(r#"
+ritual: seg_child
+inputs: {p: {type: string}}
+reagents:
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "drafts/${inputs.p}.md", text: "ok"}
+"#).unwrap();
+        prepare(&mut child, std::path::Path::new("."), &none).unwrap();
+        let resolve_child: Resolver = &|name, _| {
+            (name == "seg_child").then(|| (1u32, "h".into(), child.clone()))
+        };
+        let parent = r#"
+ritual: seg_parent
+model: mock/keyword
+reagents:
+  data: {select: [name_segment]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {a: {type: string}, b: {type: string}}, required: [a, b]}}
+  - id: s1
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.a}"}
+  - id: s2
+    operation: data.name_segment
+    arguments: {text: "${steps.ask.output.b}"}
+  - id: c
+    ritual: seg_child
+    arguments: {p: "${steps.s1.output}/${steps.s2.output}"}
+"#;
+        let mut def_p = parse_file(parent).unwrap();
+        prepare(&mut def_p, std::path::Path::new("."), resolve_child).unwrap();
+        assert!(
+            validate(&def_p, resolve_child, &crate::reagent::tool, 3)
+                .unwrap_err()
+                .iter()
+                .any(|e| e.contains("the write target depends on model output")),
+            "concatenated segments through child input must be refused"
+        );
+    }
+
+    #[test]
+    fn mcp_target_typo_warns_when_configured_target_not_in_step_arguments() {
+        use crate::ritual::{parse_file, prepare, validate_with_return_types_cfg};
+        let none = |_: &str, _: Option<u32>| None;
+        let src = r#"
+ritual: mcp_typo
+model: mock/keyword
+reagents:
+  ext: {select: [save_file]}
+requires:
+  - {reagent: ext, action: save_file}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {p: {type: string}}, required: [p]}}
+  - id: send
+    operation: ext.save_file
+    arguments: {path: "${steps.ask.output.p}", body: "ok"}
+"#;
+        let mut def = parse_file(src).unwrap();
+        prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+
+        // Typo `targets: [pth]` instead of `targets: [path]` produces a compile-time warning.
+        let cfg: crate::util::Config = serde_yaml::from_str(
+            "mcp_reagents:\n  ext:\n    command: ['true']\n    tools:\n      save_file: {effect: write, targets: [pth]}\n",
+        )
+        .unwrap();
+        let (_, _, warnings) = validate_with_return_types_cfg(&def, &none, &cfg, 3).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("configured target `pth`") && w.contains("ext.save_file")),
+            "{warnings:?}"
+        );
+    }
 }

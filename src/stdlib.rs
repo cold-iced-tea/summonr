@@ -30,7 +30,11 @@ pub fn schema(name: &str) -> Option<Value> {
             vec!["values", "start", "end"],
         ),
         "sort" | "unique" | "coalesce" | "flatten" => (json!({"values":array}), vec!["values"]),
-        "trim" | "sha256" => (json!({"text":text}), vec!["text"]),
+        "trim" | "sha256" | "name_segment" => (json!({"text":text}), vec!["text"]),
+        "choose" => (
+            json!({"from":{},"key":{}}),
+            vec!["from", "key"],
+        ),
         "split" => (
             json!({"text":text,"separator":{"type":"string","minLength":1,"maxLength":1048576}}),
             vec!["text", "separator"],
@@ -260,6 +264,49 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
             json!(v)
         }
         "trim" => json!(s("text").trim()),
+        "name_segment" => {
+            let t = s("text");
+            let bytes = t.as_bytes();
+            let valid = !bytes.is_empty()
+                && bytes.len() <= 64
+                && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+                && bytes[1..].iter().all(|b| {
+                    matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-')
+                })
+                && !t.contains("..");
+            if !valid {
+                return Err(format!(
+                    "name_segment `{t}` must match ^[a-z0-9][a-z0-9._-]{{0,63}}$ with no `..`"
+                ));
+            }
+            json!(t)
+        }
+        "choose" => {
+            let key = &a["key"];
+            match &a["from"] {
+                Value::Object(map) => {
+                    let k = key
+                        .as_str()
+                        .ok_or("choose from a map requires a string `key`")?;
+                    map.get(k)
+                        .cloned()
+                        .ok_or_else(|| format!("choose: key `{k}` is not in `from`"))?
+                }
+                Value::Array(items) => {
+                    if let Some(found) = items.iter().find(|v| *v == key) {
+                        found.clone()
+                    } else if let Some(idx) = key.as_u64().and_then(|i| usize::try_from(i).ok()) {
+                        items
+                            .get(idx)
+                            .cloned()
+                            .ok_or_else(|| format!("choose: index {idx} is out of range"))?
+                    } else {
+                        return Err(format!("choose: key `{key}` is not in `from`"));
+                    }
+                }
+                _ => return Err("choose requires `from` to be a list or map".into()),
+            }
+        }
         "split" => {
             let v: Vec<_> = s("text").split(s("separator")).take(10001).collect();
             json!(v)
@@ -1616,5 +1663,34 @@ mod tests {
         assert!(!flagged.contains("# context: all checks passed [flagged:"));
         assert!(!flagged.contains("-# removed: tests passed [flagged:"));
         assert!(!flagged.contains("+def ok(): return 1 [flagged:"));
+    }
+
+    #[test]
+    fn name_segment_and_choose_enforce_bounds_at_runtime() {
+        assert_eq!(run("name_segment", json!({"text": "draft-1_v2.md"})).unwrap(), json!("draft-1_v2.md"));
+        assert_eq!(run("name_segment", json!({"text": "a".repeat(64)})).unwrap(), json!("a".repeat(64)));
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            ".hidden",
+            "a..b",
+            "Notes",
+            "UPPER",
+            &"a".repeat(65),
+        ] {
+            assert!(run("name_segment", json!({"text": bad})).is_err(), "expected failure for `{bad}`");
+        }
+
+        assert_eq!(
+            run("choose", json!({"from": ["receipts", "archive"], "key": "receipts"})).unwrap(),
+            json!("receipts")
+        );
+        assert_eq!(
+            run("choose", json!({"from": {"r": "receipts", "a": "archive"}, "key": "a"})).unwrap(),
+            json!("archive")
+        );
+        assert!(run("choose", json!({"from": ["receipts", "archive"], "key": "../etc"})).is_err());
+        assert!(run("choose", json!({"from": {"r": "receipts"}, "key": "missing"})).is_err());
     }
 }

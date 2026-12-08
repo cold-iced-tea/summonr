@@ -504,6 +504,7 @@ for line in sys.stdin:
             McpToolConfig {
                 effect: "read".into(),
                 description: Some("Add two numbers".into()),
+                targets: None,
             },
         );
         let mut mcp_reagents = BTreeMap::new();
@@ -617,6 +618,7 @@ return:
             McpToolConfig {
                 effect: "read".into(),
                 description: None,
+                targets: None,
             },
         );
         let srv = McpReagentConfig {
@@ -640,6 +642,7 @@ return:
             McpToolConfig {
                 effect: "read".into(),
                 description: None,
+                targets: None,
             },
         );
         let srv = McpReagentConfig {
@@ -761,6 +764,7 @@ return:
             McpToolConfig {
                 effect: "read".into(),
                 description: Some("Add remotely".into()),
+                targets: None,
             },
         );
         let mut mcp_reagents = BTreeMap::new();

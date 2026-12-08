@@ -54,6 +54,14 @@ summonr petition emend p-15 classify.category=travel   # name the step when the 
 - **Never corrected:** reasoning fields named `because`, `reason` or `basis`. A correction says what the answer is, not why.
 - **Who:** only a pending petition, and only with the same authority as `deny`. Familiars cannot decide petitions, so a model can never correct its own answers. Every refusal decides nothing, for all the named petitions.
 
+## Write-target ward (confused-deputy check)
+
+A standing grant bounds *which root, repo, or origin* a ritual may touch, but inside that scope a model-chosen filename, branch, or URL can still steer a write onto the wrong target. At compile time, Summonr refuses any write whose target argument depends on raw model output (directly or through operations, `each`, child ritual inputs, or model-dependent `if` branches). `hold: true` does not waive the check.
+
+- **Endorsing a choice:** restrict the model's field to a literal `enum` in its output schema, pick from a literal list or map with `data.choose`, or validate a single lowercase filename segment with `data.name_segment` (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`). Endorsed values may fill write targets, but still cannot drive `hold`.
+- **Payload arguments:** content fields (`text`, `body`, `title`, `record`, `message`) are not targets and accept model output freely. `git.apply_patch`'s `patch` argument *is* a target because its file headers choose which files are modified, so a model-written patch requires `open_target: true` (`unwarded_target: true`) plus owner confirmation on `allow`. For HTTP writes (`post`, `put`, `patch`, `delete`), `url`, `auth`, and `headers` are targets and only `body` is payload. For config-declared MCP, Wasm, and `commands:` writes, omitting `targets:` treats every argument as a target by default; set `targets: [...]` (or `targets: []`) in `config.yaml` to identify target arguments. Note that MCP and Wasm tool schemas live outside `config.yaml`, so a typo in `targets:` (e.g. `targets: [pth]` instead of `path`) would silently treat the real target argument as payload; Summonr warns at compile/preview/proposal time if a configured target name is not among a step's arguments, and you should double-check `targets:` names against the tool's schema.
+- **Explicit opt-out:** a step that genuinely requires a model-written target sets `open_target: true` (themed spelling `unwarded_target: true`). It is flagged in `preview` and `proposal show`, and `summonr allow` refuses without `--confirm`.
+
 ## Fences and composition bounds
 
 - **Fences** prevent concurrent conflicting writes on the same resource across overlapping runs.

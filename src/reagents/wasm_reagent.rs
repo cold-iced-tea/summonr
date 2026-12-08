@@ -241,6 +241,7 @@ mod tests {
             WasmToolConfig {
                 effect: "pure".into(),
                 description: "test calc".into(),
+                targets: None,
             },
         );
         WasmReagentConfig {

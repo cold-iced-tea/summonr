@@ -609,6 +609,10 @@ pub struct WasmToolConfig {
     pub effect: String,
     #[serde(default)]
     pub description: String,
+    /// Target argument names for write tools. Omitted (`None`) means every
+    /// argument is a write target (safe default); `[]` means payload-only.
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
 }
 
 fn default_wasm_effect() -> String {
@@ -964,6 +968,10 @@ pub struct McpToolConfig {
     pub effect: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// Target argument names for write tools. Omitted (`None`) means every
+    /// argument is a write target (safe default); `[]` means payload-only.
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
 }
 
 fn default_mcp_effect() -> String {
@@ -1111,6 +1119,10 @@ pub struct CommandConfig {
     /// Parameter constraints keyed by parameter name.
     #[serde(default)]
     pub params: std::collections::BTreeMap<String, CommandParam>,
+    /// Target parameter names for `write` commands. Omitted (`None`) means
+    /// every parameter is a write target; `[]` means payload-only.
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
     /// When true, non-zero exit codes return `passed: false` instead of failing.
     #[serde(default)]
     pub allow_nonzero: bool,
@@ -1349,6 +1361,107 @@ impl Config {
                         "{}: mcp_reagents.{name}: `token_ttl_secs` must be between 1 and 3600",
                         p.display()
                     ));
+                }
+            }
+            for (tname, tool) in &mcp.tools {
+                if let Some(targets) = &tool.targets {
+                    if tool.effect == "read" && !targets.is_empty() {
+                        return Err(format!(
+                            "{}: mcp_reagents.{name}.tools.{tname}.targets: read tools have no write targets",
+                            p.display()
+                        ));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    for t in targets {
+                        if t.trim().is_empty() {
+                            return Err(format!(
+                                "{}: mcp_reagents.{name}.tools.{tname}.targets: target names must not be empty",
+                                p.display()
+                            ));
+                        }
+                        if !seen.insert(t.as_str()) {
+                            return Err(format!(
+                                "{}: mcp_reagents.{name}.tools.{tname}.targets: duplicate target `{t}`",
+                                p.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for (name, wasm) in &cfg.wasm_reagents {
+            for (tname, tool) in &wasm.tools {
+                if let Some(targets) = &tool.targets {
+                    if matches!(tool.effect.as_str(), "read" | "pure") && !targets.is_empty() {
+                        return Err(format!(
+                            "{}: wasm_reagents.{name}.tools.{tname}.targets: {} tools have no write targets",
+                            p.display(),
+                            tool.effect
+                        ));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    for t in targets {
+                        if t.trim().is_empty() {
+                            return Err(format!(
+                                "{}: wasm_reagents.{name}.tools.{tname}.targets: target names must not be empty",
+                                p.display()
+                            ));
+                        }
+                        if !seen.insert(t.as_str()) {
+                            return Err(format!(
+                                "{}: wasm_reagents.{name}.tools.{tname}.targets: duplicate target `{t}`",
+                                p.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for (name, cmd) in &cfg.commands {
+            if let Some(targets) = &cmd.targets {
+                if cmd.effect == "read" && !targets.is_empty() {
+                    return Err(format!(
+                        "{}: commands.{name}.targets: read commands have no write targets",
+                        p.display()
+                    ));
+                }
+                let mut declared: std::collections::BTreeSet<String> =
+                    cmd.params.keys().cloned().collect();
+                if let Some(s) = &cmd.stdin {
+                    declared.insert(s.clone());
+                }
+                for arg in &cmd.args {
+                    let mut rest = arg.as_str();
+                    while let Some(start) = rest.find("${") {
+                        let after = &rest[start + 2..];
+                        if let Some(end) = after.find('}') {
+                            declared.insert(after[..end].to_string());
+                            rest = &after[end + 1..];
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let mut seen = std::collections::HashSet::new();
+                for t in targets {
+                    if t.trim().is_empty() {
+                        return Err(format!(
+                            "{}: commands.{name}.targets: target names must not be empty",
+                            p.display()
+                        ));
+                    }
+                    if !seen.insert(t.as_str()) {
+                        return Err(format!(
+                            "{}: commands.{name}.targets: duplicate target `{t}`",
+                            p.display()
+                        ));
+                    }
+                    if !declared.contains(t) {
+                        return Err(format!(
+                            "{}: commands.{name}.targets: `{t}` is not a declared parameter of command `{name}`",
+                            p.display()
+                        ));
+                    }
                 }
             }
         }
@@ -1840,6 +1953,39 @@ providers:
         assert!(load_yaml("providers:\n  p: {url: 'http://localhost:9', context: {m: 0}}").is_err());
         assert!(load_yaml("providers:\n  p: {url: 'http://localhost:9', context: {'': 4096}}").is_err());
         assert!(load_yaml("providers:\n  p: {kind: command, program: /bin/true, context: {m: 4096}}").is_err());
+    }
+
+    #[test]
+    fn config_rejects_unknown_duplicate_or_read_targets() {
+        // Unknown parameter in commands.<name>.targets -> refused.
+        let err = load_yaml(r#"
+commands:
+  deploy:
+    program: /bin/echo
+    args: ["${service}"]
+    cwd: /tmp
+    effect: write
+    targets: [nonexistent]
+"#).unwrap_err();
+        assert!(err.contains("not a declared parameter"), "{err}");
+
+        // Declared parameter in commands.<name>.targets -> accepted.
+        load_yaml(r#"
+commands:
+  deploy:
+    program: /bin/echo
+    args: ["${service}", "${note}"]
+    cwd: /tmp
+    effect: write
+    targets: [service]
+"#).unwrap();
+
+        // Duplicate target or non-empty target on read command/MCP/Wasm -> refused.
+        assert!(load_yaml("commands:\n  c: {program: /bin/echo, args: ['${a}'], cwd: /tmp, effect: write, targets: [a, a]}\n").is_err());
+        assert!(load_yaml("commands:\n  c: {program: /bin/echo, args: ['${a}'], cwd: /tmp, effect: read, targets: [a]}\n").is_err());
+        assert!(load_yaml("mcp_reagents:\n  m: {command: ['true'], tools: {t: {effect: write, targets: [x, x]}}}\n").is_err());
+        assert!(load_yaml("mcp_reagents:\n  m: {command: ['true'], tools: {t: {effect: read, targets: [x]}}}\n").is_err());
+        assert!(load_yaml("wasm_reagents:\n  w: {module: /tmp/a.wasm, sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', tools: {t: {effect: pure, targets: [x]}}}\n").is_err());
     }
 
     #[test]

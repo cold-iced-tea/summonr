@@ -504,6 +504,10 @@ pub struct Step {
     /// Allow an unbound petition only when this operation has no binding adapter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbound: bool,
+    /// Opt out of the compile-time write-target ward on this operation step.
+    /// Accepted as `open_target: true` (plain) or `unwarded_target: true` (themed).
+    #[serde(default, alias = "unwarded_target", skip_serializing_if = "std::ops::Not::not")]
+    pub open_target: bool,
     /// How long this step's petitions wait for a decision (e.g. `"10m"`),
     /// overriding the global `petition_ttl` but never exceeding it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

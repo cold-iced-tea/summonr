@@ -138,10 +138,11 @@ pub(crate) fn grant_check_command(op: &Op, client: &mut rpc::Client) -> i32 {
 pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
             let res = target(op, "a ritual name").and_then(|name| {
-                client.call(
-                    &op.verb,
-                    json!({"ritual": name, "scopes": op.scopes, "on": op.on, "into": op.into, "expected_hash": op.expected_hash}),
-                )
+                let mut body = json!({"ritual": name, "scopes": op.scopes, "on": op.on, "into": op.into, "expected_hash": op.expected_hash});
+                if op.verb == "grant" && op.confirm {
+                    body["confirm"] = json!(true);
+                }
+                client.call(&op.verb, body)
             });
             finish(res, json_out, |d| {
                 let (key, word) = if op.verb == "grant" {
@@ -160,6 +161,16 @@ pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 
                         s(g, "reagent"),
                         s(g, "action"),
                         paint(Ink::Dim, &cli::output::grant_scope(g))
+                    );
+                }
+                if let Some(open) = d["open_target_steps"].as_array().filter(|a| !a.is_empty()) {
+                    let list: Vec<_> = open.iter().filter_map(Value::as_str).collect();
+                    println!(
+                        "  {}",
+                        paint(
+                            Ink::Gold,
+                            &format!("warning: unwarded write targets (open_target: true) on step(s): {}", list.join(", "))
+                        )
                     );
                 }
             })

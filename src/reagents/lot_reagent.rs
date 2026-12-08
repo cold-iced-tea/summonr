@@ -37,6 +37,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[ToolSpec {
     effect: "read",
     determinism: "random draw, recorded",
     description: "Draw `count` items without replacement using multi-source CSPRNG randomness bound to the run and inputs, optionally enforcing `distinct_by`",
+    targets: &[],
 }];
 
 const DOMAIN: &[u8] = b"summonr-lot-draw-v1";

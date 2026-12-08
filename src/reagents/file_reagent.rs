@@ -17,6 +17,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "Recursively list bounded, sorted regular-file paths beneath a granted root",
+        targets: &[],
     },
     ToolSpec {
         reagent: "file",
@@ -24,6 +25,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "Read bounded UTF-8 text beneath a granted directory; no symlinks",
+        targets: &[],
     },
     ToolSpec {
         reagent: "file",
@@ -31,6 +33,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "Read and parse bounded UTF-8 JSON beneath a granted directory; no symlinks",
+        targets: &[],
     },
     ToolSpec {
         reagent: "file",
@@ -38,6 +41,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "Inspect whether a path beneath a granted directory exists, its kind, size, and SHA-256; no symlinks",
+        targets: &[],
     },
     ToolSpec {
         reagent: "file",
@@ -45,6 +49,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "List one directory, bounded and sorted; no recursive traversal",
+        targets: &[],
     },
     ToolSpec {
         reagent: "file",
@@ -52,6 +57,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "idempotent write",
         determinism: "deterministic",
         description: "Write bounded UTF-8 text to a regular file beneath a granted directory; no symlinks",
+        targets: &["root", "path"],
     },
     ToolSpec {
         reagent: "file",
@@ -59,6 +65,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "deterministic",
         description: "Append one canonical JSON line to a regular file beneath a granted directory; no symlinks",
+        targets: &["root", "path"],
     },
     ToolSpec {
         reagent: "file",
@@ -66,6 +73,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "deterministic",
         description: "Delete one regular file beneath a granted directory; no symlinks",
+        targets: &["root", "path"],
     },
 ];
 pub(crate) fn validate_root(root: &str) -> Result<(), String> {

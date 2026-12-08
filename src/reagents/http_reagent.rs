@@ -13,6 +13,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "GET bounded UTF-8 text from an explicitly granted origin; redirects refused",
+        targets: &[],
     },
     ToolSpec {
         reagent: "http",
@@ -20,6 +21,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "GET and parse bounded UTF-8 JSON from an explicitly granted origin; redirects refused",
+        targets: &[],
     },
     ToolSpec {
         reagent: "http",
@@ -27,6 +29,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "deterministic over live state",
         description: "Authenticated HTTP POST to an explicitly granted origin; redirects refused",
+        targets: &["url", "auth", "headers"],
     },
     ToolSpec {
         reagent: "http",
@@ -34,6 +37,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "idempotent write",
         determinism: "deterministic over live state",
         description: "Authenticated idempotent HTTP PUT to an explicitly granted origin; redirects refused",
+        targets: &["url", "auth", "headers"],
     },
     ToolSpec {
         reagent: "http",
@@ -41,6 +45,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "deterministic over live state",
         description: "Authenticated HTTP PATCH to an explicitly granted origin; redirects refused",
+        targets: &["url", "auth", "headers"],
     },
     ToolSpec {
         reagent: "http",
@@ -48,6 +53,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "idempotent write",
         determinism: "deterministic over live state",
         description: "Authenticated idempotent HTTP DELETE to an explicitly granted origin; redirects refused",
+        targets: &["url", "auth", "headers"],
     },
 ];
 pub fn parse_url(text: &str) -> Result<url::Url, String> {

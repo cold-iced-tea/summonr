@@ -22,6 +22,7 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | Feature | State |
 | --- | --- |
 | Exact total-token ceilings on backends | Prompt tokens are known only after inference. Generation is capped and overruns stop dependent work, but one request can exceed the budget. Unknown usage fails closed. |
+| External reads as write-target taint sources | The compile-time write-target ward blocks raw model output from reaching write targets. Values read from external files, logs, or HTTP responses are not treated as tainted sources in v1 (candidate for a v2 owner-declared trusted-read mark). |
 | Server-side PR base precondition | Held GitHub merges check the base branch and available base SHA during approval; GitHub enforces head SHA on merge, so the base can still change between approval and merge. See [The `gh` reagent](reagents/gh.md). |
 | Tombstones for deleted or pruned run rows | A missing run record is reported as `not_checkable` when its signed epitaph remains; local verification cannot distinguish intentional pruning from deletion. See [Audit log and evidence](schools/divination/audit-and-evidence.md). |
 | Local detection of rollback and tail truncation | Detecting whole-database rollback or tail truncation requires an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). See [What Summonr does not claim](schools/abjuration/limits.md). |

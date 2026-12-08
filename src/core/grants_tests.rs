@@ -679,3 +679,627 @@ fn standing_grant_list_reports_scope_binding_and_familiar_assignments() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|row| row["hash"] == review["hash"] && row["suspended"] == false));
 }
+
+#[test]
+fn open_target_and_unwarded_target_compile_appear_in_preview_and_require_confirm_on_allow() {
+    let home = Home::new("");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+
+    for (name, key) in [("open-r", "open_target"), ("unwarded-r", "unwarded_target")] {
+        let path = home.path(&format!("{name}.yaml"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+ritual: {name}
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: ask
+    model:
+      prompt: "pick filename"
+      schema:
+        type: object
+        properties: {{name: {{type: string}}}}
+        required: [name]
+  - id: save
+    operation: file.write_text
+    {key}: true
+    arguments: {{root: "{root_s}", path: "${{steps.ask.output.name}}", text: "ok"}}
+"#
+            ),
+        )
+        .unwrap();
+        home.call("inscribe", json!({"path": path})).unwrap();
+
+        // Appears in preview (rehearse) with open_target: true and warning.
+        let preview = home.call("rehearse", json!({"target": name})).unwrap();
+        let save_effect = preview["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["step"] == "save")
+            .unwrap();
+        assert_eq!(save_effect["open_target"], true, "{preview}");
+        assert!(
+            preview["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("unwarded write target")),
+            "{preview}"
+        );
+
+        // `allow` (grant) without `confirm: true` refuses.
+        let err = home
+            .call(
+                "grant",
+                json!({
+                    "ritual": name,
+                    "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                    "on": {"root": root_s}
+                }),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("--confirm"), "{err:?}");
+        assert_eq!(err.data["open_target_steps"], json!(["save (file.write_text)"]));
+
+        // `allow` (grant) with `confirm: true` succeeds and reports open_target_steps.
+        let ok = home
+            .call(
+                "grant",
+                json!({
+                    "ritual": name,
+                    "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                    "on": {"root": root_s},
+                    "confirm": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["open_target_steps"], json!(["save (file.write_text)"]));
+    }
+}
+
+#[test]
+fn parent_grant_follows_pinned_child_open_target_and_surfaces_in_rehearse_and_contract() {
+    let home = Home::new("");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+
+    let child_path = home.path("open-child.yaml");
+    std::fs::write(
+        &child_path,
+        format!(
+            r#"
+ritual: open-child
+inputs: {{p: {{type: string}}}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: save
+    operation: file.write_text
+    open_target: true
+    arguments: {{root: "{root_s}", path: "${{inputs.p}}", text: "ok"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": child_path})).unwrap();
+
+    let parent_path = home.path("open-parent.yaml");
+    std::fs::write(
+        &parent_path,
+        format!(
+            r#"
+ritual: open-parent
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: ask
+    model:
+      prompt: "pick"
+      schema: {{type: object, properties: {{p: {{type: string}}}}, required: [p]}}
+  - id: call_child
+    ritual: open-child
+    arguments: {{p: "${{steps.ask.output.p}}"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": parent_path})).unwrap();
+
+    // Both rehearse and contract surface the child's open_target step and warning.
+    for view in [
+        home.call("rehearse", json!({"target": "open-parent"})).unwrap(),
+        home.call("contract", json!({"name": "open-parent"})).unwrap(),
+    ] {
+        assert!(
+            view["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["open_target"] == true && e["step"].as_str().unwrap_or("").contains("open-child")),
+            "{view}"
+        );
+        assert!(
+            view["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("unwarded write target")),
+            "{view}"
+        );
+    }
+
+    // Granting the parent without confirm refuses and names the child's unwarded step.
+    let err = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "open-parent",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root_s}
+            }),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("--confirm") && err.message.contains("open-child"), "{err:?}");
+
+    // Granting the parent with owner confirm succeeds.
+    let ok = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "open-parent",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root_s},
+                "confirm": true
+            }),
+        )
+        .unwrap();
+    assert!(
+        ok["open_target_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("open-child")),
+        "{ok}"
+    );
+}
+
+#[test]
+fn security_admin_operator_cannot_self_confirm_open_target_grant() {
+    let home = Home::new("");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+    let path = home.path("sec-open.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+ritual: sec-open
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: ask
+    model: {{prompt: "p", schema: {{type: object, properties: {{p: {{type: string}}}}, required: [p]}}}}
+  - id: save
+    operation: file.write_text
+    open_target: true
+    arguments: {{root: "{root_s}", path: "${{steps.ask.output.p}}", text: "ok"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": path})).unwrap();
+
+    // A SecurityAdmin operator cannot supply confirm: true for an unwarded target.
+    let err = home
+        .core
+        .dispatch_operator(
+            "sec",
+            super::operators::OperatorRole::SecurityAdmin,
+            "grant",
+            json!({
+                "ritual": "sec-open",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root_s},
+                "confirm": true
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(err.message.contains("owner"), "{err:?}");
+}
+
+#[test]
+fn already_saved_ritual_failing_write_target_names_fix_and_new_version_at_run_time() {
+    let home = Home::new("");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+    let legacy_def = crate::ritual::parse_file(&format!(
+        r#"
+ritual: legacy-unwarded
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: ask
+    model: {{prompt: "p", schema: {{type: object, properties: {{p: {{type: string}}}}, required: [p]}}}}
+  - id: save
+    operation: file.write_text
+    arguments: {{root: "{root_s}", path: "${{steps.ask.output.p}}", text: "ok"}}
+"#
+    ))
+    .unwrap();
+    let canonical = crate::ritual::canonical_json(&legacy_def);
+    let hash = crate::util::sha256_hex(canonical.as_bytes());
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, 1, ?2, ?3, 1)",
+            params!["legacy-unwarded", hash, canonical],
+        )
+        .unwrap();
+
+    let err = home
+        .call("invoke", json!({"target": "legacy-unwarded"}))
+        .unwrap_err();
+    assert_eq!(err.exit, 2, "{err:?}");
+    assert!(err.message.contains("fix:"), "{err:?}");
+    assert!(err.message.contains("new version") && err.message.contains("--replace"), "{err:?}");
+}
+
+#[test]
+fn grant_confirm_requires_local_owner_when_new_version_adds_open_target() {
+    let home = Home::new("");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+    let path = home.path("upgraded.yaml");
+
+    // Version 1: warded write target, granted normally.
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+ritual: upgraded
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: ask
+    model: {{prompt: "p", schema: {{type: object, properties: {{p: {{type: string}}}}, required: [p]}}}}
+  - id: save
+    operation: file.write_text
+    arguments: {{root: "{root_s}", path: "fixed.txt", text: "ok"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": path})).unwrap();
+    home.call(
+        "grant",
+        json!({
+            "ritual": "upgraded",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root_s}
+        }),
+    )
+    .unwrap();
+
+    // Version 2: adds open_target: true.
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+ritual: upgraded
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: ask
+    model: {{prompt: "p", schema: {{type: object, properties: {{p: {{type: string}}}}, required: [p]}}}}
+  - id: save
+    operation: file.write_text
+    open_target: true
+    arguments: {{root: "{root_s}", path: "${{steps.ask.output.p}}", text: "ok"}}
+"#
+        ),
+    )
+    .unwrap();
+    let v2 = home.call("inscribe", json!({"path": path, "replace": true})).unwrap();
+    let v2_hash = v2["hash"].as_str().unwrap();
+
+    // Even when an operator calls grant_confirm, a non-local actor cannot confirm
+    // a version that has open_target steps.
+    let err = {
+        let _guard = super::audit::ActorGuard::enter("operator:admin".into());
+        home.call(
+            "grant_confirm",
+            json!({"ritual": "upgraded", "expected_hash": v2_hash}),
+        )
+    }
+    .unwrap_err();
+    assert_eq!(err.exit, 4, "{err:?}");
+
+    // Local owner review & confirmation both list open_target_steps and succeed.
+    let review = home.call("grant_confirm", json!({"ritual": "upgraded"})).unwrap();
+    assert_eq!(review["open_target_steps"], json!(["save (file.write_text)"]));
+    let confirmed = home
+        .call(
+            "grant_confirm",
+            json!({"ritual": "upgraded", "expected_hash": v2_hash}),
+        )
+        .unwrap();
+    assert_eq!(confirmed["approved"], true);
+    assert_eq!(confirmed["open_target_steps"], json!(["save (file.write_text)"]));
+}
+
+#[test]
+fn open_target_walk_memoizes_shared_child_dag() {
+    let home = Home::new("");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+
+    let leaf = home.path("dag-leaf.yaml");
+    std::fs::write(
+        &leaf,
+        format!(
+            r#"
+ritual: dag-leaf
+inputs: {{p: {{type: string}}}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: save
+    operation: file.write_text
+    open_target: true
+    arguments: {{root: "{root_s}", path: "${{inputs.p}}", text: "ok"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": leaf})).unwrap();
+
+    let parent = home.path("dag-parent.yaml");
+    std::fs::write(
+        &parent,
+        format!(
+            r#"
+ritual: dag-parent
+inputs: {{p: {{type: string}}}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: c1
+    ritual: dag-leaf
+    arguments: {{p: "${{inputs.p}}"}}
+  - id: c2
+    ritual: dag-leaf
+    arguments: {{p: "${{inputs.p}}"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": parent})).unwrap();
+
+    let err = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "dag-parent",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root_s}
+            }),
+        )
+        .unwrap_err();
+    let steps = err.data["open_target_steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{err:?}");
+    assert!(steps[0].as_str().unwrap().contains("c1 > dag-leaf"));
+    assert!(steps[1].as_str().unwrap().contains("c2 > dag-leaf"));
+}
+
+#[test]
+fn open_target_walk_does_not_reuse_depth_truncated_memo_at_shallower_depth() {
+    // Low 2: max_depth = 2.
+    // root(0) -> deep(1) -> shared(2) [leaf at depth 3 is truncated!]
+    // root(0) -> shared(1) -> leaf(2) [leaf IS reachable at depth 2!]
+    let home = Home::new("max_depth: 2\n");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+
+    let leaf = home.path("d-leaf.yaml");
+    std::fs::write(
+        &leaf,
+        format!(
+            r#"
+ritual: d-leaf
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: save
+    operation: file.write_text
+    open_target: true
+    arguments: {{root: "{root_s}", path: "x.txt", text: "ok"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": leaf})).unwrap();
+
+    let shared = home.path("d-shared.yaml");
+    std::fs::write(
+        &shared,
+        format!(
+            r#"
+ritual: d-shared
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: call_leaf
+    ritual: d-leaf
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": shared})).unwrap();
+
+    let deep = home.path("d-deep.yaml");
+    std::fs::write(
+        &deep,
+        format!(
+            r#"
+ritual: d-deep
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: call_shared
+    ritual: d-shared
+"#
+        ),
+    )
+    .unwrap();
+    // Insert d-deep and d-root directly so we can exercise max_depth=2 truncation on branch 1
+    // followed by shallower reach on branch 2.
+    let deep_def = crate::ritual::parse_file(&std::fs::read_to_string(&deep).unwrap()).unwrap();
+    let deep_json = crate::ritual::canonical_json(&deep_def);
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES ('d-deep', 1, ?1, ?2, 1)",
+            params![crate::util::sha256_hex(deep_json.as_bytes()), deep_json],
+        )
+        .unwrap();
+
+    let root_def = crate::ritual::parse_file(&format!(
+        r#"
+ritual: d-root
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: first_deep
+    ritual: d-deep
+    version: 1
+  - id: second_shallow
+    ritual: d-shared
+    version: 1
+"#
+    ))
+    .unwrap();
+    let db = home.core.db.lock().unwrap();
+    let found = super::grants::open_target_steps(&db, &root_def, 2).unwrap();
+    assert!(
+        found.iter().any(|s| s.contains("second_shallow > d-shared") && s.contains("d-leaf")),
+        "shallower branch must still discover d-leaf despite deeper truncation: {found:?}"
+    );
+}
+
+#[test]
+fn unpinned_legacy_child_reaching_open_target_is_refused_at_run_start() {
+    // Low 3: legacy parent has an unpinned child ref (`version: None`).
+    // Child later gains `open_target: true`. Running parent must refuse.
+    let home = Home::new("");
+    let root = home.path("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.as_str();
+
+    let child = home.path("unpinned-child.yaml");
+    std::fs::write(
+        &child,
+        format!(
+            r#"
+ritual: unpinned-child
+inputs: {{p: {{type: string}}}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: save
+    operation: file.write_text
+    open_target: true
+    arguments: {{root: "{root_s}", path: "${{inputs.p}}", text: "ok"}}
+"#
+        ),
+    )
+    .unwrap();
+    home.call("inscribe", json!({"path": child})).unwrap();
+
+    // Insert a legacy parent ritual with NO `version:` pin on `unpinned-child`.
+    let parent_def = crate::ritual::parse_file(&format!(
+        r#"
+ritual: legacy-parent
+model: mock/keyword
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_s}"}}}}
+steps:
+  - id: ask
+    model: {{prompt: "p", schema: {{type: object, properties: {{p: {{type: string}}}}, required: [p]}}}}
+  - id: c
+    ritual: unpinned-child
+    arguments: {{p: "${{steps.ask.output.p}}"}}
+"#
+    ))
+    .unwrap();
+    let parent_json = crate::ritual::canonical_json(&parent_def);
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES ('legacy-parent', 1, ?1, ?2, 1)",
+            params![crate::util::sha256_hex(parent_json.as_bytes()), parent_json],
+        )
+        .unwrap();
+
+    let err = home
+        .call("invoke", json!({"target": "legacy-parent"}))
+        .unwrap_err();
+    assert_eq!(err.exit, 5, "{err:?}");
+    assert!(
+        err.message.contains("unpinned child `unpinned-child`") && err.message.contains("open_target"),
+        "{err:?}"
+    );
+}

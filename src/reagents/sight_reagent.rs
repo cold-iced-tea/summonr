@@ -15,6 +15,7 @@ const TOOLS: &[ToolSpec] = &[ToolSpec {
     effect: "read",
     determinism: "deterministic over live state",
     description: "Read a PNG, JPEG or WebP image beneath a granted directory into a handle; no symlinks",
+    targets: &[],
 }];
 
 /// The key a handle's issue puts in `Authority::selected`. Mail ids contain no

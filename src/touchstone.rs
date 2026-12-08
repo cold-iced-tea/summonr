@@ -64,7 +64,7 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
     fn pure_effect() -> Effect {
-        Effect { step: "s".into(), kind: "operation".into(), what: "data.parse_json".into(), effect: "pure".into(), determinism: "deterministic".into(), unbound: false, notes: vec![] }
+        Effect { step: "s".into(), kind: "operation".into(), what: "data.parse_json".into(), effect: "pure".into(), determinism: "deterministic".into(), unbound: false, open_target: false, notes: vec![] }
     }
     fn candidate() -> Ritual {
         def(json!({"ritual":"c","model":"mock/a","inputs":{"form":{"type":"string"}},"steps":[{"id":"m","model":{"prompt":"p"}}]}))

@@ -45,21 +45,143 @@ impl Validation<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceKind {
+    /// Raw model output (or derived without endorsement). Refused by both `hold`
+    /// and write targets.
+    Raw,
+    /// Single bounded lowercase segment from `data.name_segment`. Allowed only
+    /// once inside a literal path target template (e.g. `drafts/${steps.s.output}.md`),
+    /// never as a whole command, URL, repo, branch, or multiple segments.
+    Segment,
+    /// Model-influenced value chosen from a literal set (`enum` schema or
+    /// `data.choose`). Allowed as any write target, still refused by `hold`.
+    Endorsed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source {
+    id: usize,
+    kind: SourceKind,
+}
+
+impl Source {
+    fn raw(id: usize) -> Self {
+        Self { id, kind: SourceKind::Raw }
+    }
+
+    fn segment(id: usize) -> Self {
+        Self { id, kind: SourceKind::Segment }
+    }
+
+    fn endorsed(id: usize) -> Self {
+        Self { id, kind: SourceKind::Endorsed }
+    }
+
+    fn with_id(self, id: usize) -> Self {
+        Self { id, kind: self.kind }
+    }
+
+    fn rank(self) -> u8 {
+        match self.kind {
+            SourceKind::Raw => 3,
+            SourceKind::Segment => 2,
+            SourceKind::Endorsed => 1,
+        }
+    }
+
+    fn combine(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                if x.rank() >= y.rank() {
+                    Some(x)
+                } else {
+                    Some(y)
+                }
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+}
+
+fn schema_literal_enum(schema: &Value) -> Option<Vec<Value>> {
+    if schema.get("$ref").is_some() {
+        return None;
+    }
+    let arr = schema.get("enum")?.as_array()?;
+    (!arr.is_empty()).then(|| arr.clone())
+}
+
+/// Collect every path inside `schema` that is guaranteed to satisfy a literal
+/// `enum`: either the root itself (`vec![]`), or nested properties where every
+/// enclosing level strictly requires `type: "object"` (never `array`, nullable,
+/// or untyped/ambiguous).
+fn collect_endorsed_schema_paths(
+    schema: &Value,
+    prefix: &mut Vec<String>,
+    out: &mut BTreeMap<Vec<String>, Vec<Value>>,
+) {
+    if schema.get("$ref").is_some() {
+        return;
+    }
+    if let Some(vals) = schema_literal_enum(schema) {
+        out.insert(prefix.clone(), vals);
+        return;
+    }
+    if schema.get("type").and_then(Value::as_str) == Some("object") {
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (k, prop_schema) in props {
+                prefix.push(k.clone());
+                collect_endorsed_schema_paths(prop_schema, prefix, out);
+                prefix.pop();
+            }
+        }
+    }
+}
+
+fn is_segment_path_target(op: &str, arg_name: &str) -> bool {
+    matches!(
+        (op, arg_name),
+        ("file.write_text" | "file.append_jsonl" | "file.delete" | "git.remove_worktree", "path")
+            | ("colab.upload" | "colab.download", "local_path" | "remote_path")
+    )
+}
+
+fn value_has_template_ref(value: &Value) -> bool {
+    match value {
+        Value::String(s) => scan_template(s)
+            .map(|parts| parts.iter().any(|p| matches!(p, TemplatePart::Ref(_))))
+            .unwrap_or(false),
+        Value::Array(items) => items.iter().any(value_has_template_ref),
+        Value::Object(fields) => fields.values().any(value_has_template_ref),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Sources {
-    whole: Option<usize>,
-    // Child rituals can return independent fields next to model-derived ones.
-    fields: BTreeMap<String, usize>,
-    status: Option<usize>,
+    whole: Option<Source>,
+    whole_enum: Option<Vec<Value>>,
+    // Child rituals can return independent fields next to model-derived ones,
+    // and model steps can have nested enum-endorsed fields alongside raw ones.
+    fields: BTreeMap<Vec<String>, Source>,
+    field_enums: BTreeMap<Vec<String>, Vec<Value>>,
+    status: Option<Source>,
 }
 
 impl Sources {
-    fn output(&self) -> Option<usize> {
-        self.whole.or_else(|| self.fields.values().next().copied())
+    fn output(&self) -> Option<Source> {
+        let field = self
+            .fields
+            .values()
+            .copied()
+            .fold(None, |acc, s| Source::combine(acc, Some(s)));
+        Source::combine(self.whole, field)
     }
 
-    fn any(&self) -> Option<usize> {
-        self.output().or(self.status)
+    fn any(&self) -> Option<Source> {
+        Source::combine(self.output(), self.status)
     }
 }
 
@@ -67,8 +189,8 @@ struct Validated {
     effects: Vec<Effect>,
     warnings: Vec<String>,
     return_type: Ty,
-    return_sources: BTreeMap<String, usize>,
-    status_source: Option<usize>,
+    return_sources: BTreeMap<Vec<String>, Source>,
+    status_source: Option<Source>,
 }
 
 struct V<'a, 'cfg> {
@@ -78,24 +200,27 @@ struct V<'a, 'cfg> {
     warnings: Vec<String>,
     effects: Vec<Effect>,
     ids: Vec<BTreeMap<String, (Ty, Sources)>>,
-    vars: Vec<(String, Ty, Option<usize>)>,
-    input_sources: BTreeMap<String, usize>,
-    branch_source: Option<usize>,
+    vars: Vec<(String, Ty, Option<Source>)>,
+    input_sources: BTreeMap<String, Source>,
+    branch_source: Option<Source>,
     depth: u32,
     nesting: u32,
     stack: Vec<String>,
 }
 
 impl V<'_, '_> {
-    fn ref_source(&self, path: &[String]) -> Option<usize> {
+    fn ref_source(&self, path: &[String]) -> Option<Source> {
         match path.first()?.as_str() {
             "inputs" => self.input_sources.get(path.get(1)?).copied(),
             "steps" => {
                 let name = path.get(1)?;
                 let (_, source) = self.ids.iter().rev().find_map(|frame| frame.get(name))?;
                 match path {
-                    [_, _, output, field, ..] if output == "output" => {
-                        source.whole.or_else(|| source.fields.get(field).copied())
+                    [_, _, output, tail @ ..] if output == "output" && !tail.is_empty() => {
+                        (1..=tail.len())
+                            .rev()
+                            .find_map(|n| source.fields.get(&tail[..n]).copied())
+                            .or(source.whole)
                     }
                     [_, _, output] if output == "output" => source.output(),
                     _ => source.any(),
@@ -109,26 +234,89 @@ impl V<'_, '_> {
         }
     }
 
-    fn value_source(&self, value: &Value) -> Option<usize> {
+    fn valid_segment_template_str(&self, s: &str) -> bool {
+        let Ok(parts) = scan_template(s) else {
+            return false;
+        };
+        let mut segment_refs = 0usize;
+        let mut other_refs = 0usize;
+        let mut has_literal = false;
+        for part in &parts {
+            match part {
+                TemplatePart::Lit(lit) if !lit.trim().is_empty() => has_literal = true,
+                TemplatePart::Lit(_) => {}
+                TemplatePart::Ref(path) => match self.ref_source(path).map(|s| s.kind) {
+                    Some(SourceKind::Segment) => segment_refs += 1,
+                    _ => other_refs += 1,
+                },
+            }
+        }
+        segment_refs == 1 && other_refs == 0 && has_literal
+    }
+
+    fn valid_segment_target_value(&self, op: &str, arg_name: &str, val: &Value) -> bool {
+        if !is_segment_path_target(op, arg_name) {
+            return false;
+        }
+        match val {
+            Value::String(s) => self.valid_segment_template_str(s),
+            _ => false,
+        }
+    }
+
+    fn value_contains_segment(&self, value: &Value) -> bool {
         match value {
-            Value::String(s) => scan_template(s).ok()?.iter().find_map(|part| match part {
-                TemplatePart::Ref(path) => self.ref_source(path),
-                _ => None,
+            Value::String(s) => scan_template(s).is_ok_and(|parts| {
+                parts.iter().any(|part| match part {
+                    TemplatePart::Ref(path) => {
+                        self.ref_source(path).is_some_and(|src| src.kind == SourceKind::Segment)
+                    }
+                    _ => false,
+                })
             }),
-            Value::Array(items) => items.iter().find_map(|item| self.value_source(item)),
-            Value::Object(fields) => fields.values().find_map(|value| self.value_source(value)),
+            Value::Array(items) => items.iter().any(|item| self.value_contains_segment(item)),
+            Value::Object(fields) => fields.values().any(|v| self.value_contains_segment(v)),
+            _ => false,
+        }
+    }
+
+    fn value_source(&self, value: &Value) -> Option<Source> {
+        match value {
+            Value::String(s) => {
+                let parts = scan_template(s).ok()?;
+                if let Some(path) = single_template_ref(&parts) {
+                    return self.ref_source(path);
+                }
+                let combined = parts.iter().fold(None, |acc, part| match part {
+                    TemplatePart::Ref(path) => Source::combine(acc, self.ref_source(path)),
+                    _ => acc,
+                })?;
+                if combined.kind == SourceKind::Segment {
+                    Some(Source::raw(combined.id))
+                } else {
+                    Some(combined)
+                }
+            }
+            Value::Array(items) => items
+                .iter()
+                .fold(None, |acc, item| Source::combine(acc, self.value_source(item))),
+            Value::Object(fields) => fields
+                .values()
+                .fold(None, |acc, value| Source::combine(acc, self.value_source(value))),
             _ => None,
         }
     }
 
-    fn expr_source(&self, expr: &Expr) -> Option<usize> {
+    fn expr_source(&self, expr: &Expr) -> Option<Source> {
         match expr {
             Expr::Lit(_) => None,
             Expr::Ref(path) => self.ref_source(path),
             Expr::Not(inner) => self.expr_source(inner),
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Eq(a, b) | Expr::Ne(a, b)
-            | Expr::Order(a, b, _) => self.expr_source(a).or_else(|| self.expr_source(b)),
-            Expr::Call(_, args) => args.iter().find_map(|arg| self.expr_source(arg)),
+            | Expr::Order(a, b, _) => Source::combine(self.expr_source(a), self.expr_source(b)),
+            Expr::Call(_, args) => args
+                .iter()
+                .fold(None, |acc, arg| Source::combine(acc, self.expr_source(arg))),
         }
     }
 
@@ -508,7 +696,7 @@ impl V<'_, '_> {
         }
     }
 
-    fn check_cond(&mut self, src: &str, at: &str, allow_output: Option<&Ty>) -> Option<usize> {
+    fn check_cond(&mut self, src: &str, at: &str, allow_output: Option<&Ty>) -> Option<Source> {
         match parse_expr(src) {
             Ok(e) => {
                 let t = self.expr_type(&e, at, allow_output);
@@ -555,6 +743,11 @@ impl V<'_, '_> {
             if s.unbound && kind != Kind::Operation {
                 self.errors.push(format!("step {at}: `unbound` applies to operation steps"));
             }
+            if s.open_target && kind != Kind::Operation {
+                self.errors.push(format!(
+                    "step {at}: `open_target` / `unwarded_target` applies to operation steps"
+                ));
+            }
             if let Some(id) = &s.id {
                 if self.ids.iter().any(|f| f.contains_key(id)) {
                     self.errors
@@ -574,13 +767,42 @@ impl V<'_, '_> {
             }
             let (mut out_ty, mut sources) = match kind {
                 Kind::Operation => {
-                    let verified = s.verify.iter()
-                        .flat_map(|v| v.arguments.values().chain(v.expect.values()));
-                    let source = s.arguments.iter()
+                    let op = s.operation.as_deref().unwrap_or("");
+                    let verify_source = s.verify.iter()
+                        .flat_map(|v| v.arguments.values().chain(v.expect.values()))
+                        .fold(None, |acc, value| Source::combine(acc, self.value_source(value)));
+                    let arg_source = s.arguments.iter()
                         .flat_map(|args| args.values())
-                        .chain(verified)
-                        .find_map(|value| self.value_source(value));
-                    (self.operation(s, &at), Sources { whole: source, ..Sources::default() })
+                        .fold(None, |acc, value| Source::combine(acc, self.value_source(value)));
+                    let raw_source = Source::combine(arg_source, verify_source);
+                    let out_source = match op {
+                        "data.choose" => {
+                            let from_literal = s.arguments.as_ref()
+                                .and_then(|a| a.get("from"))
+                                .is_some_and(|f| matches!(f, Value::Array(_) | Value::Object(_)) && !value_has_template_ref(f));
+                            let key_or_branch = Source::combine(
+                                s.arguments.as_ref().and_then(|a| a.get("key")).and_then(|v| self.value_source(v)),
+                                self.branch_source,
+                            );
+                            let all_deps = Source::combine(key_or_branch, verify_source);
+                            if from_literal && !verify_source.is_some_and(|s| s.kind == SourceKind::Raw) {
+                                all_deps.map(|src| Source::endorsed(src.id))
+                            } else {
+                                Source::combine(raw_source, self.branch_source).map(|src| Source::raw(src.id))
+                            }
+                        }
+                        "data.name_segment" => {
+                            let all_deps = Source::combine(raw_source, self.branch_source);
+                            if verify_source.is_some_and(|s| s.kind == SourceKind::Raw) {
+                                all_deps.map(|src| Source::raw(src.id))
+                            } else {
+                                all_deps.map(|src| Source::segment(src.id))
+                            }
+                        }
+                        // Any other operation taking model-derived input (even endorsed) produces Raw.
+                        _ => Source::combine(raw_source, self.branch_source).map(|src| Source::raw(src.id)),
+                    };
+                    (self.operation(s, &at), Sources { whole: out_source, ..Sources::default() })
                 }
                 Kind::Model => (self.model(s, &at), Sources::default()),
                 Kind::Ritual => self.ritual(s, &at),
@@ -590,7 +812,28 @@ impl V<'_, '_> {
                 }
                 Kind::If => (self.branch(s, &at), Sources::default()),
             };
-            sources.whole = sources.whole.or(self.branch_source);
+            if kind != Kind::Operation {
+                sources.whole = Source::combine(sources.whole, self.branch_source);
+            }
+            let label = || format!("{} / {at}", self.def.ritual);
+            if kind == Kind::Model {
+                let dep_id = self.context.dependency(label(), sources.whole.map(|s| s.id));
+                let mut endorsed_paths = BTreeMap::new();
+                if let Some(schema) = s.model.as_ref().and_then(|m| m.schema.as_ref()) {
+                    let mut prefix = Vec::new();
+                    collect_endorsed_schema_paths(schema, &mut prefix, &mut endorsed_paths);
+                }
+                if let Some(root_enum) = endorsed_paths.remove(&Vec::new()) {
+                    sources.whole = Some(Source::endorsed(dep_id));
+                    sources.whole_enum = Some(root_enum);
+                } else {
+                    sources.whole = Some(Source::raw(dep_id));
+                    for (path, enum_vals) in endorsed_paths {
+                        sources.fields.insert(path.clone(), Source::endorsed(dep_id));
+                        sources.field_enums.insert(path, enum_vals);
+                    }
+                }
+            }
             if let Some(fb) = &s.fallback {
                 if fb.is_empty() {
                     self.errors.push(format!(
@@ -607,20 +850,63 @@ impl V<'_, '_> {
                     if !last.is_some_and(|(ty, _)| ty == &out_ty) {
                         out_ty = Ty::Any;
                     }
-                    sources.whole = sources.whole
-                        .or_else(|| last.and_then(|(_, origins)| origins.any()));
+                    let fb_sources = last.map(|(_, origins)| origins);
+                    if kind == Kind::Model {
+                        // A model step with fallback keeps endorsement ONLY where the
+                        // fallback produces the exact same enforced enum; otherwise Raw.
+                        let keep_whole = sources.whole_enum.is_some()
+                            && fb_sources.is_some_and(|fb_s| {
+                                fb_s.whole.is_some_and(|w| w.kind == SourceKind::Endorsed)
+                                    && fb_s.whole_enum == sources.whole_enum
+                            });
+                        if !keep_whole {
+                            let fb_dep = fb_sources.and_then(Sources::any);
+                            let id = Source::combine(sources.whole, fb_dep)
+                                .map(|s| s.id)
+                                .unwrap_or_else(|| self.context.dependency(label(), None));
+                            sources.whole = Some(Source::raw(id));
+                            sources.whole_enum = None;
+                        }
+                        let mut kept_fields = BTreeMap::new();
+                        let mut kept_enums = BTreeMap::new();
+                        for (path, enum_vals) in &sources.field_enums {
+                            let same = fb_sources.is_some_and(|fb_s| {
+                                fb_s.fields
+                                    .get(path)
+                                    .is_some_and(|s| s.kind == SourceKind::Endorsed)
+                                    && fb_s.field_enums.get(path) == Some(enum_vals)
+                            });
+                            if same {
+                                if let Some(&src) = sources.fields.get(path) {
+                                    kept_fields.insert(path.clone(), src);
+                                    kept_enums.insert(path.clone(), enum_vals.clone());
+                                }
+                            }
+                        }
+                        sources.fields = kept_fields;
+                        sources.field_enums = kept_enums;
+                    } else {
+                        sources.whole = Source::combine(
+                            sources.whole,
+                            fb_sources.and_then(Sources::any),
+                        );
+                    }
                 }
             }
             if let Some(id) = &s.id {
-                let label = || format!("{} / {at}", self.def.ritual);
-                if kind == Kind::Model || sources.whole.is_some() {
-                    sources.whole = Some(self.context.dependency(label(), sources.whole));
-                }
-                for source in sources.fields.values_mut() {
-                    *source = self.context.dependency(label(), Some(*source));
+                if kind != Kind::Model {
+                    if let Some(whole) = sources.whole {
+                        let dep_id = self.context.dependency(label(), Some(whole.id));
+                        sources.whole = Some(whole.with_id(dep_id));
+                    }
+                    for source in sources.fields.values_mut() {
+                        let dep_id = self.context.dependency(label(), Some(source.id));
+                        *source = source.with_id(dep_id);
+                    }
                 }
                 if let Some(status) = sources.status.as_mut() {
-                    *status = self.context.dependency(label(), Some(*status));
+                    let dep_id = self.context.dependency(label(), Some(status.id));
+                    *status = status.with_id(dep_id);
                 }
                 self.ids.last_mut().unwrap().insert(id.clone(), (out_ty, sources));
             }
@@ -635,7 +921,7 @@ impl V<'_, '_> {
             None,
         );
         let outer_source = self.branch_source;
-        self.branch_source = source.or(outer_source);
+        self.branch_source = Source::combine(source, outer_source);
         if s.then.is_none() {
             self.errors.push(format!("step {at}: `if` needs `then`"));
         }
@@ -926,8 +1212,122 @@ impl V<'_, '_> {
         if effect == crate::reagent::EXEC_EFFECT {
             notes.push("simulation and replay refuse this exec effect".into());
         }
+        if op == "data.choose" {
+            if let Some(from) = s.arguments.as_ref().and_then(|a| a.get("from")) {
+                if !matches!(from, Value::Array(_) | Value::Object(_)) || value_has_template_ref(from) {
+                    self.errors.push(format!(
+                        "step {at} from: `data.choose` requires a literal list or map declared in the ritual (no `${{...}}` references)"
+                    ));
+                }
+            }
+        }
         if s.unbound && matches!(effect, "read" | "pure") {
             self.errors.push(format!("step {at}: `unbound` applies to writes"));
+        }
+        if s.open_target && matches!(effect, "read" | "pure") {
+            self.errors.push(format!(
+                "step {at}: `open_target` / `unwarded_target` applies to writes"
+            ));
+        }
+        if !matches!(effect, "read" | "pure") {
+            if s.open_target {
+                notes.push("unwarded write target (open_target: true): target may depend on model output".into());
+                self.warnings.push(format!(
+                    "step {at}: unwarded write target (`open_target: true` / `unwarded_target: true`); write target may depend on model output"
+                ));
+            } else {
+                if let crate::reagent::ToolTargets::Named(names) = &spec.targets {
+                    let is_external = self
+                        .context
+                        .config
+                        .is_some_and(|c| c.mcp_reagents.contains_key(reagent) || c.wasm_reagents.contains_key(reagent));
+                    if is_external {
+                        for target_name in names {
+                            if let Some(props) = schema_opt.as_ref().and_then(|sc| sc["properties"].as_object()) {
+                                if !props.contains_key(target_name) {
+                                    self.errors.push(format!(
+                                        "step {at}: configured target `{target_name}` for `{op}` is not a property in its input schema"
+                                    ));
+                                }
+                            } else if args.get(target_name.as_str()).is_none() {
+                                self.warnings.push(format!(
+                                    "step {at}: configured target `{target_name}` for `{op}` is not among this step's arguments (check config.yaml `targets:` for typos)"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let cmd_targets: Option<Vec<String>> = if op == "cmd.write" {
+                    args.get("command")
+                        .and_then(Value::as_str)
+                        .and_then(|c| self.context.config?.commands.get(c))
+                        .and_then(|c| c.targets.clone())
+                } else {
+                    None
+                };
+                let mut check_target = |arg_name: &str, val: &Value, config_hint: bool| {
+                    if self.valid_segment_target_value(op, arg_name, val) {
+                        return;
+                    }
+                    if let Some(src) = self.value_source(val) {
+                        if src.kind == SourceKind::Endorsed {
+                            return;
+                        }
+                        let extra = if config_hint {
+                            "\n       (for config-declared tools, set `targets: [...]` in config.yaml so payload arguments are not treated as targets)"
+                        } else {
+                            ""
+                        };
+                        let detail = if src.kind == SourceKind::Segment || self.value_contains_segment(val) {
+                            " — `data.name_segment` may endorse only a single path segment inside a literal path template with no other references, not a whole command, URL, repo, branch, whitespace-padded value, or multiple segments"
+                        } else {
+                            ""
+                        };
+                        self.errors.push(format!(
+                            "step {at} {arg_name}: the write target depends on model output ({}){detail}\n  fix: take it from an input or a literal, choose it with data.choose from a list in the ritual,\n       restrict the model's field to an enum, pass a single name through data.name_segment inside a literal path template,\n       or mark the step `open_target: true` (or `unwarded_target: true`, shown to the owner on grant){extra}",
+                            self.context.chain(src.id)
+                        ));
+                    }
+                };
+                if op == "cmd.write" {
+                    if let Some(v) = args.get("command") {
+                        check_target("command", v, false);
+                    }
+                    if let Some(Value::Object(params_map)) = args.get("params") {
+                        for (k, v) in params_map {
+                            match cmd_targets.as_deref() {
+                                Some(list) => {
+                                    if list.iter().any(|t| t == k) {
+                                        check_target(&format!("params.{k}"), v, false);
+                                    }
+                                }
+                                None => check_target(&format!("params.{k}"), v, true),
+                            }
+                        }
+                    } else if let Some(v) = args.get("params") {
+                        if cmd_targets.as_deref() != Some(&[][..]) {
+                            check_target("params", v, cmd_targets.is_none());
+                        }
+                    }
+                } else {
+                    match &spec.targets {
+                        crate::reagent::ToolTargets::Named(names) => {
+                            for arg_name in names {
+                                if let Some(v) = args.get(arg_name.as_str()) {
+                                    check_target(arg_name, v, false);
+                                }
+                            }
+                        }
+                        crate::reagent::ToolTargets::All => {
+                            if let Some(map) = args.as_object() {
+                                for (arg_name, v) in map {
+                                    check_target(arg_name, v, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let can_bind = crate::reagent::can_bind(self.context.config, op, &args);
         if let Some(h) = &s.hold {
@@ -950,7 +1350,7 @@ impl V<'_, '_> {
                     if let Some(source) = self.value_source(h) {
                         self.errors.push(format!(
                             "step {at} hold: depends on model output ({}); use a literal boolean or a reference independent of model output",
-                            self.context.chain(source)
+                            self.context.chain(source.id)
                         ));
                     }
                     notes.push("held as a petition when its `hold` reference is true".into());
@@ -995,6 +1395,7 @@ impl V<'_, '_> {
             effect: effect.into(),
             determinism: determinism.into(),
             unbound: s.unbound,
+            open_target: s.open_target,
             notes,
         });
         coalesced.unwrap_or_else(|| operation_output_type(op, s.arguments.as_ref(), &arg_types))
@@ -1177,6 +1578,7 @@ impl V<'_, '_> {
         }
         self.effects.push(Effect {
             unbound: false,
+            open_target: false,
             step: at.into(),
             kind: "model".into(),
             what: name.unwrap_or_else(|| "?".into()),
@@ -1218,9 +1620,9 @@ impl V<'_, '_> {
         let mut input_sources = BTreeMap::new();
         for (k, v) in &args {
             if let Some(source) = self.value_source(v) {
-                let source = self.context
-                    .dependency(format!("{at} > {name} input {k}"), Some(source));
-                input_sources.insert(k.clone(), source);
+                let dep_id = self.context
+                    .dependency(format!("{at} > {name} input {k}"), Some(source.id));
+                input_sources.insert(k.clone(), source.with_id(dep_id));
             }
             let actual = self.check_values(v, &format!("step {at}"));
             match child.inputs.get(k) {
@@ -1266,7 +1668,10 @@ impl V<'_, '_> {
         // Transitive contracts.
         let mut stack = self.stack.clone();
         stack.push(name.to_string());
-        let argument_source = input_sources.values().next().copied();
+        let argument_source = input_sources
+            .values()
+            .copied()
+            .fold(None, |acc, s| Source::combine(acc, Some(s)));
         match validate_inner(
             &child,
             self.context,
@@ -1287,7 +1692,9 @@ impl V<'_, '_> {
                 }
                 (validated.return_type, Sources {
                     whole: argument_source,
+                    whole_enum: None,
                     fields: validated.return_sources,
+                    field_enums: BTreeMap::new(),
                     status: validated.status_source,
                 })
             }
@@ -1300,7 +1707,7 @@ impl V<'_, '_> {
         }
     }
 
-    fn each(&mut self, s: &Step, at: &str) -> (Ty, Option<usize>) {
+    fn each(&mut self, s: &Step, at: &str) -> (Ty, Option<Source>) {
         let spec = s.each.as_deref().unwrap_or("");
         let Some((lhs, rhs)) = spec.split_once(" in ") else {
             self.errors.push(format!(
@@ -1386,14 +1793,17 @@ impl V<'_, '_> {
         };
         self.ids.push(BTreeMap::new());
         let item_source = source_dependency.map(|source| {
-            self.context.dependency(format!("{} / {at} item {var}", self.def.ritual), Some(source))
+            let dep_id = self.context.dependency(format!("{} / {at} item {var}", self.def.ritual), Some(source.id));
+            source.with_id(dep_id)
         });
         self.vars.push((var, item_ty, item_source));
         self.steps(body, at);
         self.vars.pop();
         let body_all = self.ids.pop().unwrap_or_default();
-        let loop_source = source_dependency
-            .or_else(|| body_all.values().find_map(|(_, sources)| sources.any()));
+        let loop_source = Source::combine(
+            source_dependency,
+            body_all.values().fold(None, |acc, (_, sources)| Source::combine(acc, sources.any())),
+        );
         let steps_status = body_all
             .keys()
             .map(|k| (k.clone(), Ty::Str))
@@ -1473,7 +1883,7 @@ fn validate_inner(
     depth: u32,
     nesting: u32,
     stack: Vec<String>,
-    input_sources: BTreeMap<String, usize>,
+    input_sources: BTreeMap<String, Source>,
 ) -> Result<Validated, Vec<String>> {
     let mut v = V {
         def,
@@ -1603,7 +2013,7 @@ fn validate_inner(
         let t = v.check_values(val, &format!("return `{k}`"));
         ret_fields.insert(k.clone(), t);
         if let Some(source) = v.value_source(val) {
-            return_sources.insert(k.clone(), source);
+            return_sources.insert(vec![k.clone()], source);
         }
     }
     // Checked after `return`, so neither the return value nor a main step
@@ -1661,7 +2071,9 @@ fn validate_inner(
             warnings: v.warnings,
             return_type: final_ret,
             return_sources,
-            status_source: v.ids[0].values().find_map(|(_, sources)| sources.any()),
+            status_source: v.ids[0]
+                .values()
+                .fold(None, |acc, (_, sources)| Source::combine(acc, sources.any())),
         })
     } else {
         Err(v.errors)

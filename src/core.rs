@@ -1270,6 +1270,14 @@ impl Core {
             .map(|(n, b)| json!({"name": n, "source": b.document, "hash": b.hash, "chars": b.content.as_deref().map(|c| c.chars().count())}))
             .collect();
         let mut warnings = r.warnings;
+        for effect in &r.effects {
+            if effect.open_target {
+                warnings.push(format!(
+                    "step {} ({}): unwarded write target (`open_target: true` / `unwarded_target: true`); write target may depend on model output",
+                    effect.step, effect.what
+                ));
+            }
+        }
         for site in &attunement {
             for problem in site["problems"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 warnings.push(format!(

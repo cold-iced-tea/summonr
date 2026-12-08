@@ -16,15 +16,15 @@ const DEFAULT_CHECKS_TIMEOUT_MS: u64 = 2_700_000;
 const MAX_CHECKS_TIMEOUT_MS: u64 = 7_200_000;
 
 const TOOLS: &[ToolSpec] = &[
-    ToolSpec { reagent: "gh", name: "pr_for", effect: "read", determinism: "deterministic over live state", description: "The open pull request for a branch, if any" },
-    ToolSpec { reagent: "gh", name: "pr_checks", effect: "read", determinism: "deterministic over live state", description: "CI checks for a pull request's head commit" },
-    ToolSpec { reagent: "gh", name: "pr_checks_wait", effect: "read", determinism: "deterministic over live state", description: "Poll CI checks for a pull request until complete, head moves, or timeout" },
-    ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "Return the open pull request for a branch, or create one into the trunk and verify its URL by reading it back" },
-    ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk" },
-    ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit" },
-    ToolSpec { reagent: "gh", name: "issue_list", effect: "read", determinism: "deterministic over live state", description: "List issues in a configured repository" },
-    ToolSpec { reagent: "gh", name: "issue_read", effect: "read", determinism: "deterministic over live state", description: "Read one issue and its comments from a configured repository" },
-    ToolSpec { reagent: "gh", name: "issue_comment", effect: "idempotent write", determinism: "deterministic over live state", description: "Post a comment on an issue once, keyed by content so retries do not double-post" },
+    ToolSpec { reagent: "gh", name: "pr_for", effect: "read", determinism: "deterministic over live state", description: "The open pull request for a branch, if any", targets: &[] },
+    ToolSpec { reagent: "gh", name: "pr_checks", effect: "read", determinism: "deterministic over live state", description: "CI checks for a pull request's head commit", targets: &[] },
+    ToolSpec { reagent: "gh", name: "pr_checks_wait", effect: "read", determinism: "deterministic over live state", description: "Poll CI checks for a pull request until complete, head moves, or timeout", targets: &[] },
+    ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "Return the open pull request for a branch, or create one into the trunk and verify its URL by reading it back", targets: &["repo", "branch"] },
+    ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk", targets: &["repo", "branch"] },
+    ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit", targets: &["repo", "branch", "number"] },
+    ToolSpec { reagent: "gh", name: "issue_list", effect: "read", determinism: "deterministic over live state", description: "List issues in a configured repository", targets: &[] },
+    ToolSpec { reagent: "gh", name: "issue_read", effect: "read", determinism: "deterministic over live state", description: "Read one issue and its comments from a configured repository", targets: &[] },
+    ToolSpec { reagent: "gh", name: "issue_comment", effect: "idempotent write", determinism: "deterministic over live state", description: "Post a comment on an issue once, keyed by content so retries do not double-post", targets: &["repo", "number"] },
 ];
 
 const MAX_ISSUE_BODY_CHARS: usize = 65_536;
