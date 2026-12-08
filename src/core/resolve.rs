@@ -421,18 +421,29 @@ impl Core {
             .lock()
             .unwrap()
             .insert(id.clone(), cancel.clone());
+        // Spending pools only ever lower the run's cost ceiling.
+        let own_cap = r.def.mana.cost_microusd().ok().flatten();
+        let (ceiling, pools) = self.draw_pools(&id, &r.def.ritual, &r.caller, own_cap);
+        let mut meter = Meter::new(&r.def.mana);
+        if ceiling.is_some() {
+            meter.max_cost_microusd = ceiling;
+        }
+        let mut start = json!({
+            "hash": r.hash,
+            "inputs": r.inputs,
+            "model": r.model,
+            "model_override": model_override,
+            "settings_override": r.settings,
+            "warnings": r.warnings,
+        });
+        if !pools.is_empty() {
+            start["pools"] = Value::Array(pools);
+        }
         self.emit(
             &id,
             "summon.start",
             &format!("{} version {} invoked", r.def.ritual, r.version),
-            json!({
-                "hash": r.hash,
-                "inputs": r.inputs,
-                "model": r.model,
-                "model_override": model_override,
-                "settings_override": r.settings,
-                "warnings": r.warnings,
-            }),
+            start,
         );
         for w in &r.warnings {
             self.emit(&id, "drift", w, json!({}));
@@ -459,7 +470,7 @@ impl Core {
             id: id.clone(),
             root_id: id.clone(),
             fence_prefix: String::new(),
-            meters: vec![Arc::new(Meter::new(&r.def.mana))],
+            meters: vec![Arc::new(meter)],
             def: r.def,
             inputs: r.inputs,
             model_override,

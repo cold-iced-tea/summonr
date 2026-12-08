@@ -567,6 +567,7 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
         "witness" => witness_command(op, client),
         "presence" => cli::presence::presence_command(op, client),
         "peer" => peer_command(op, client),
+        "pool" => cli::runs::pool_command(op, client),
         "pact" => pact_command(op, client),
         "reliquary" => reliquary_command(op, client),
         "rite" => rite_command(op, client),

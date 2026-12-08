@@ -12,6 +12,7 @@ mod experiments;
 mod job_service;
 mod petitions;
 mod possessions;
+mod pools;
 mod presence;
 mod proposals;
 mod epitaphs;
@@ -69,6 +70,10 @@ CREATE TABLE IF NOT EXISTS summons (
   requests INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0,
   -- Keep the historical budget column name and the bytes used by old epitaphs.
   inputs TEXT, essence TEXT, result TEXT, error TEXT, cleanup TEXT);
+CREATE TABLE IF NOT EXISTS pool_draws (
+  summon TEXT NOT NULL, pool TEXT NOT NULL, reserved INTEGER NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (summon, pool));
+CREATE INDEX IF NOT EXISTS pool_draws_by_pool ON pool_draws(pool, at);
 CREATE TABLE IF NOT EXISTS events (
   summon TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL,
   text TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (summon, seq));
@@ -1600,6 +1605,7 @@ impl Core {
             "rite_falsify" => self.rite_falsify(p),
             "rite_assert" => self.rite_assert(p),
             "peer_list" => self.peer_list(),
+            "pool_list" => self.pool_list(),
             "peer_remove" => self.peer_remove(p),
             "invoke" => self.invoke(p),
             "attune.probe" => self.attune_probe(p),
@@ -2024,6 +2030,8 @@ fn relaxed<T>(
     out
 }
 
+#[cfg(test)]
+mod pool_tests;
 #[cfg(test)]
 mod robustness_tests;
 #[cfg(test)]

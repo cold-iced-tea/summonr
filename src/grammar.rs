@@ -403,6 +403,12 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Pinned remote cores: add NAME url URL key K, list, remove NAME",
     ),
     (
+        "pool",
+        "pools",
+        false,
+        "Spending pools from config.yaml: budget, spent, reserved and remaining",
+    ),
+    (
         "pact",
         "contract",
         false,
@@ -511,6 +517,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("satchel", Arity::Max(0, "satchel takes no positional arguments")),
     ("familiar", Arity::Dispatcher),
     ("peer", Arity::Dispatcher),
+    ("pool", Arity::Max(1, "pool takes `list` or nothing")),
     ("pact", Arity::Dispatcher),
     ("petition", Arity::Contextual),
     ("offering", Arity::Max(2, "proposal commands act on one ID at a time")),

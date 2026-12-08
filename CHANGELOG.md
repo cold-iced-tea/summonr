@@ -6,6 +6,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Added
 
+- **Spending pools.** `pools:` in `config.yaml` declares standing cost budgets over a rolling window (`cost`, `every`, optional `familiars` and `rituals`). A matching run's cost ceiling becomes the least of its `mana.cost` and each pool's remainder; running runs reserve their ceiling. `summonr pool list` (`pools`) shows budget, spent, reserved and remaining, and `summon.start` records each draw.
 - `summonr history` (`graveyard`) accepts `limit N` / `--limit N` (1 to 1000, default 40) and `before ID` / `--before ID` to page through ended summons ordered by `ended` descending (ties broken by id).
 - `summonr petition --json` includes `"familiar"` on each entry (`"familiar:NAME"` for familiar-signed runs, or `null` for owner and pact petitions).
 - Added the standalone `panels/` workspace (`panels-model` and `summonr-panels`), shipping the first GPUI panel window (`summonr-panels circle [--demo]`) with plain mode, optional `realm.yaml` presentation, bundled SIL OFL fonts, and `SUMMONR_REDUCED_MOTION=1`.

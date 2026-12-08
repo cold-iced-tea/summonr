@@ -68,6 +68,7 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("witness_compare", RpcGate::Open),
     ("peer_add", RpcGate::Gated),
     ("peer_list", RpcGate::Open),
+    ("pool_list", RpcGate::Open),
     ("peer_remove", RpcGate::Gated),
     // Familiars: admission & allow are gated; disallow/revoke/list are open
     ("familiar_new", RpcGate::Gated),

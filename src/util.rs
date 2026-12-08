@@ -471,6 +471,10 @@ pub struct Config {
     /// Owner-configured per-model token pricing (`<provider>/<model>` or `<provider>/*`).
     #[serde(default)]
     pub pricing: std::collections::BTreeMap<String, PricingConfig>,
+    /// Owner-declared spending pools: a standing cost budget over a rolling
+    /// window, drawn by every run of the listed familiars or rituals.
+    #[serde(default)]
+    pub pools: std::collections::BTreeMap<String, PoolConfig>,
     /// Root directory of the fixture mailbox used by the `mail` reagent.
     pub mail_root: Option<String>,
     pub max_depth: Option<u32>,
@@ -613,6 +617,57 @@ pub struct RbacConfig {
     /// When true, the operator who started a summon cannot permit its held petitions.
     #[serde(default)]
     pub require_independent_reviewer: bool,
+}
+
+/// A spending pool under `pools:`. Runs that match draw from it; a run's cost
+/// ceiling becomes the least of its own `mana.cost` and every matching pool's remainder.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolConfig {
+    /// The budget, e.g. `"$50"`.
+    pub cost: String,
+    /// The rolling window, e.g. `30d` or `12h`.
+    pub every: String,
+    /// Runs started by these familiars draw from the pool.
+    #[serde(default)]
+    pub familiars: Vec<String>,
+    /// Runs of these rituals draw from the pool.
+    #[serde(default)]
+    pub rituals: Vec<String>,
+}
+
+impl PoolConfig {
+    pub fn budget_microusd(&self) -> Result<u64, String> {
+        parse_cost_microusd(&self.cost)
+    }
+
+    pub fn window_ms(&self) -> Result<u64, String> {
+        parse_window(&self.every)
+    }
+
+    /// A pool with no selectors applies to every run.
+    pub fn applies(&self, ritual: &str, familiar: Option<&str>) -> bool {
+        (self.familiars.is_empty() && self.rituals.is_empty())
+            || self.rituals.iter().any(|r| r == ritual)
+            || familiar.is_some_and(|f| self.familiars.iter().any(|x| x == f))
+    }
+}
+
+/// A pool window: a duration (`12h`) or whole days (`30d`), never zero.
+pub fn parse_window(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let ms = match t.strip_suffix('d') {
+        Some(days) => days
+            .parse::<u64>()
+            .map_err(|_| format!("window `{s}` must be a whole number of days, e.g. 30d"))?
+            .checked_mul(86_400_000)
+            .ok_or_else(|| format!("window `{s}` is too long"))?,
+        None => parse_duration(t)?,
+    };
+    if ms == 0 {
+        return Err(format!("window `{s}` must be longer than zero"));
+    }
+    Ok(ms)
 }
 
 /// Owner-configured API pricing for a model or `<provider>/*` wildcard.
@@ -1119,6 +1174,18 @@ impl Config {
                         p.display()
                     ));
                 }
+            }
+        }
+        for (name, pool) in &cfg.pools {
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Err(format!("{}: pools.{name}: a pool name uses letters, digits, `-` or `_`", p.display()));
+            }
+            pool.budget_microusd()
+                .map_err(|e| format!("{}: pools.{name}.cost: {e}", p.display()))?;
+            pool.window_ms()
+                .map_err(|e| format!("{}: pools.{name}.every: {e}", p.display()))?;
+            if pool.familiars.iter().chain(&pool.rituals).any(|x| x.trim().is_empty()) {
+                return Err(format!("{}: pools.{name}: empty familiar or ritual name", p.display()));
             }
         }
         for (name, cmd) in &cfg.commands {
