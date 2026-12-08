@@ -1,3 +1,8 @@
+/// The point the camera turns around: between the nucleus and the plain.
+pub const LOOK_Y: f32 = -560.0;
+/// The graveyard: an endless plain below the nucleus.
+pub const PLAIN_Y: f32 = -1250.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
     pub yaw: f32,
@@ -9,8 +14,8 @@ impl Default for Camera {
     fn default() -> Self {
         Self {
             yaw: -0.6,
-            pitch: 0.38,
-            dist: 1500.0,
+            pitch: 0.42,
+            dist: 2600.0,
         }
     }
 }
@@ -18,11 +23,11 @@ impl Default for Camera {
 impl Camera {
     pub fn turn(&mut self, dyaw: f32, dpitch: f32) {
         self.yaw += dyaw;
-        self.pitch = (self.pitch + dpitch).clamp(-0.2, 1.35);
+        self.pitch = (self.pitch + dpitch).clamp(0.12, 1.35);
     }
 
     pub fn zoom(&mut self, d: f32) {
-        self.dist = (self.dist + d).clamp(700.0, 3200.0);
+        self.dist = (self.dist + d).clamp(900.0, 6000.0);
     }
 
     pub fn reset(&mut self) {
@@ -48,12 +53,13 @@ pub(crate) fn rotate_y([x, y, z]: [f32; 3], angle: f32) -> [f32; 3] {
     [x * cos + z * sin, y, -x * sin + z * cos]
 }
 
-pub fn project(cam: &Camera, p: [f32; 3], w: f32, h: f32) -> Projected {
-    let [x, y, depth] = rotate_x(rotate_y(p, cam.yaw), cam.pitch);
+/// Frames by the window's height, so the scene keeps its proportions on any screen.
+pub fn project(cam: &Camera, [px, py, pz]: [f32; 3], w: f32, h: f32) -> Projected {
+    let [x, y, depth] = rotate_x(rotate_y([px, py - LOOK_Y, pz], cam.yaw), cam.pitch);
     // Clip bodies and orbit segments at the near plane before handing them to the painter.
     let distance = cam.dist + depth;
     let scale = if distance > 50.0 {
-        1300.0 / distance
+        1.1 * h / distance
     } else {
         0.0
     };

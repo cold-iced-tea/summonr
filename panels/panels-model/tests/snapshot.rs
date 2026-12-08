@@ -119,7 +119,10 @@ fn owner_runs_and_petitions_belong_to_the_magus() {
 
     assert_eq!(realm.magus.active_runs, 1);
     assert_eq!(realm.active_runs.len(), 2);
-    assert_eq!(realm.active_runs[1].parent.as_deref(), Some("s-owner-active"));
+    assert_eq!(
+        realm.active_runs[1].parent.as_deref(),
+        Some("s-owner-active")
+    );
     assert_eq!(realm.active_runs[1].familiar.as_deref(), Some("lilith"));
     assert_eq!(realm.magus.petitions_total, 2);
     // Captured petitions.json has 1 lilith petition + 1 owner (familiar: null) petition.

@@ -27,8 +27,8 @@ pub fn parse_demo(jsonl: &str) -> Result<Vec<DemoEvent>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let ev: DemoEvent = serde_json::from_str(line)
-            .map_err(|e| format!("line {}: {e}", idx + 1))?;
+        let ev: DemoEvent =
+            serde_json::from_str(line).map_err(|e| format!("line {}: {e}", idx + 1))?;
         if let DemoKind::Imps { cap, at_work } = ev.kind {
             if at_work > cap {
                 return Err(format!(

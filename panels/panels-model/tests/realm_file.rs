@@ -29,10 +29,7 @@ fn parses_pandaemonium_fixture() {
     );
     assert_eq!(realm.offices[0].familiar, "lilith");
     assert_eq!(realm.offices[0].twin, "draws sigils");
-    assert_eq!(
-        realm.offices[0].motif,
-        [" ▲ ▲ ▲ ", " ╰─☾─╯ ", "  ╱ ╲  "]
-    );
+    assert_eq!(realm.offices[0].motif, [" ▲ ▲ ▲ ", " ╰─☾─╯ ", "  ╱ ╲  "]);
     let adv = realm.adversary.expect("adversary");
     assert_eq!(adv.name, "Shaitan");
     assert_eq!(adv.twin, "the adversary");
@@ -63,7 +60,10 @@ offices:
 #[test]
 fn unknown_key_is_an_error() {
     let err = parse_realm(&fixture("unknown-key.yaml")).unwrap_err();
-    assert!(err.to_string().contains("extra_field") || err.to_string().contains("unknown field"), "{err}");
+    assert!(
+        err.to_string().contains("extra_field") || err.to_string().contains("unknown field"),
+        "{err}"
+    );
 }
 
 #[test]

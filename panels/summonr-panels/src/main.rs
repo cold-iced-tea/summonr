@@ -2,7 +2,8 @@ mod paint;
 
 use gpui::{prelude::*, *};
 use paint::{render_scene, PanelFonts};
-use panels_model::nucleus::{hit, layout_nucleus, Body, Ink, NucleusScene};
+use panels_model::nucleus::{hit, layout_nucleus, Body, Frame, Ink, NucleusScene};
+use panels_model::souls::Souls;
 use panels_model::space::Camera;
 use panels_model::{
     build_realm, fetch_envelopes, load_realm, parse_realm, summonr_bin, Realm, RealmError,
@@ -118,6 +119,12 @@ struct Drag {
     distance: f32,
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 struct CircleView {
     realm: Realm,
     demo: bool,
@@ -128,6 +135,7 @@ struct CircleView {
     scene: Rc<NucleusScene>,
     camera: Camera,
     drag: Option<Drag>,
+    souls: Souls,
 }
 
 impl CircleView {
@@ -169,6 +177,8 @@ impl CircleView {
                                 })
                                 .map(Body::Familiar);
                         }
+                        let t = view.started_at.elapsed().as_secs_f32();
+                        view.souls.observe(&view.realm, &snapshot, t);
                         view.realm = snapshot;
                         cx.notify();
                     })
@@ -204,6 +214,7 @@ impl CircleView {
             scene: Rc::new(NucleusScene { items: Vec::new() }),
             camera: Camera::default(),
             drag: None,
+            souls: Souls::default(),
         }
     }
 
@@ -408,13 +419,19 @@ impl Render for CircleView {
         let rail_width = (f32::from(size.width) * 0.4).min(400.0);
         let mut realm = self.realm.clone();
         realm.demo = self.demo;
+        let t = self.started_at.elapsed().as_secs_f32();
+        self.souls.tick(&realm, t);
         self.scene = Rc::new(layout_nucleus(
             &realm,
+            &self.souls,
             &self.camera,
-            (f32::from(size.width) - rail_width - 40.0).max(1.0),
-            f32::from(size.height),
-            self.started_at.elapsed().as_secs_f32(),
-            self.reduced_motion,
+            &Frame {
+                w: (f32::from(size.width) - rail_width - 40.0).max(1.0),
+                h: f32::from(size.height),
+                t,
+                now_ms: now_ms(),
+                reduced_motion: self.reduced_motion,
+            },
         ));
 
         let fonts = cx.global::<PanelFonts>().clone();
@@ -705,15 +722,26 @@ mod tests {
 
             win.update(cx, |view, _, cx| {
                 assert!(view.selected.is_none());
-                let centre = point(px(500.0), px(400.0));
                 view.scene = Rc::new(layout_nucleus(
                     &view.realm,
+                    &view.souls,
                     &view.camera,
-                    1000.0,
-                    800.0,
-                    0.0,
-                    true,
+                    &Frame {
+                        w: 1000.0,
+                        h: 800.0,
+                        t: 0.0,
+                        now_ms: 0,
+                        reduced_motion: true,
+                    },
                 ));
+                let [nx, ny] = view
+                    .scene
+                    .items
+                    .iter()
+                    .find(|item| item.body == Some(Body::Nucleus))
+                    .expect("nucleus drawn")
+                    .centre;
+                let centre = point(px(nx), px(ny));
                 view.drag = Some(Drag {
                     last: centre,
                     distance: 0.0,

@@ -1,6 +1,7 @@
 use crate::art::seal_with_initial;
 use crate::snapshot::{ActiveRun, Realm};
-use crate::space::{project, rotate_x, rotate_y, Camera, Projected};
+use crate::souls::{Souls, FALL_S};
+use crate::space::{project, rotate_x, rotate_y, Camera, Projected, PLAIN_Y};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
@@ -153,6 +154,18 @@ impl Item {
     }
 }
 
+/// One frame's viewport and clocks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub w: f32,
+    pub h: f32,
+    /// Seconds since the panel opened.
+    pub t: f32,
+    /// Wall-clock milliseconds, for the age of ended runs.
+    pub now_ms: i64,
+    pub reduced_motion: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NucleusScene {
     pub items: Vec<Item>,
@@ -173,11 +186,173 @@ fn between(a: Projected, b: Projected, amount: f32) -> [f32; 2] {
 fn orbit(index: usize, angle: f32) -> [f32; 3] {
     let i = index as f32;
     let (sin, cos) = angle.sin_cos();
-    let radius = 430.0 + 120.0 * i;
+    let radius = 560.0 + 150.0 * i;
     rotate_y(
         rotate_x([radius * cos, 0.0, radius * sin], 0.35 + 0.5 * i),
         1.9 * i,
     )
+}
+
+/// Two stable numbers in [0, 1) from a run id, so an ember keeps its place.
+fn seed(id: &str) -> (f32, f32) {
+    let h = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    (
+        (h & 0xffff) as f32 / 65536.0,
+        ((h >> 16) & 0xffff) as f32 / 65536.0,
+    )
+}
+
+/// Where a run's ember rests: on the plain, further from the nucleus the longer
+/// ago it ended. The scale is logarithmic so any age fits and recent history stays near.
+pub fn ember_position(id: &str, hours: f32) -> [f32; 3] {
+    let (angle, jitter) = seed(id);
+    let r = 200.0 + 60.0 * jitter + 170.0 * (1.0 + hours.max(0.0)).log2();
+    let (sin, cos) = (angle * TAU).sin_cos();
+    [r * cos, PLAIN_Y + 6.0, r * sin]
+}
+
+struct EmberView<'a> {
+    id: &'a str,
+    ritual: &'a str,
+    outcome: &'a str,
+    hours: f32,
+    demo: bool,
+}
+
+fn push_ember(
+    items: &mut Vec<Item>,
+    project: &impl Fn([f32; 3]) -> Projected,
+    host: Projected,
+    e: EmberView,
+    t: f32,
+) {
+    let p = project(ember_position(e.id, e.hours));
+    if p.scale == 0.0 {
+        return;
+    }
+    // Threads let go over a day; the ember dims but never vanishes.
+    let aged = (e.hours / 24.0).min(1.0);
+    let revivable = matches!(e.outcome, "exhausted" | "cancelled" | "interrupted");
+    let pulse = if revivable {
+        0.25 + 0.2 * (t * 2.2 + seed(e.id).1 * 6.0).sin()
+    } else {
+        0.0
+    };
+    let mut ember = Item::new(p);
+    let base = ember.alpha;
+    ember.alpha = base * (1.0 - 0.75 * aged + pulse).clamp(0.18, 1.0);
+    ember.demo = e.demo;
+    ember.body(Body::Ember(e.id.into()), 30.0 * p.scale);
+    if aged < 1.0 && host.scale > 0.0 {
+        ember.path(
+            vec![xy(p), xy(host)],
+            Ink::Rule,
+            0.6 * (1.0 - aged),
+            1.0,
+            Some([1.0, 4.0]),
+        );
+    }
+    let ink = match e.outcome {
+        "returned" => Ink::Ink,
+        "failed" => Ink::Rubric,
+        _ => Ink::Mute,
+    };
+    let glyph = if aged > 0.85 { "·" } else { "✦" };
+    ember.text(
+        xy(p),
+        glyph,
+        ink,
+        Font::Mono,
+        (14.0 - 5.0 * aged) * p.scale,
+        true,
+    );
+    items.push(ember);
+    let label_alpha = base * (1.0 - 1.3 * aged);
+    if label_alpha > 0.02 {
+        let mut label = Item::new(p);
+        label.alpha = label_alpha;
+        label.demo = e.demo;
+        label.text(
+            [p.x, p.y + 14.0 * p.scale],
+            e.ritual,
+            Ink::Faint,
+            Font::Mono,
+            10.0 * p.scale,
+            true,
+        );
+        items.push(label);
+    }
+}
+
+fn soul_at(from: [f32; 3], to: [f32; 3], u: f32, t: f32, wobble: f32) -> [f32; 3] {
+    let e = u * u * (3.0 - 2.0 * u);
+    let lerp = |a: f32, b: f32| a + (b - a) * e;
+    [
+        lerp(from[0], to[0]) + (t * 2.3 + wobble).sin() * 28.0 * (1.0 - u),
+        lerp(from[1], to[1]) + (t * 4.1 + wobble).sin() * 10.0,
+        lerp(from[2], to[2]) + (t * 1.9 + wobble).cos() * 28.0 * (1.0 - u),
+    ]
+}
+
+/// A falling soul: a glowing mote with a fading trail, clickable as its run.
+fn push_soul(
+    items: &mut Vec<Item>,
+    project: &impl Fn([f32; 3]) -> Projected,
+    from: [f32; 3],
+    to: [f32; 3],
+    soul: &crate::souls::Soul,
+    t: f32,
+) {
+    let wobble = seed(&soul.id).0 * 6.0;
+    let at = |time: f32| {
+        let u = ((time - soul.released) / FALL_S).clamp(0.0, 1.0);
+        soul_at(from, to, u, time, wobble)
+    };
+    let ink = match soul.outcome.as_str() {
+        "returned" => Ink::ApricotBright,
+        "failed" => Ink::Rubric,
+        _ => Ink::Dim,
+    };
+    for k in 1..=18 {
+        let time = t - k as f32 * 0.07;
+        if time < soul.released {
+            break;
+        }
+        let p = project(at(time));
+        if p.scale == 0.0 {
+            continue;
+        }
+        let mut trail = Item::new(p);
+        trail.alpha = (18 - k) as f32 / 18.0 * 0.35;
+        trail.demo = soul.demo;
+        trail.drawings.push(Drawing::Dot {
+            at: xy(p),
+            radius: (1.0 + (18 - k) as f32 / 6.0) * p.scale,
+            ink,
+        });
+        items.push(trail);
+    }
+    let p = project(at(t));
+    if p.scale == 0.0 {
+        return;
+    }
+    for (radius, alpha, core) in [(14.0, 0.12, false), (8.0, 0.3, false), (3.5, 0.95, true)] {
+        let mut glow = Item::new(p);
+        glow.alpha = alpha;
+        glow.demo = soul.demo;
+        glow.depth -= radius * 0.01;
+        if core {
+            glow.body(Body::Ember(soul.id.clone()), 24.0 * p.scale);
+        }
+        glow.drawings.push(Drawing::Dot {
+            at: xy(p),
+            radius: radius * p.scale,
+            ink,
+        });
+        items.push(glow);
+    }
 }
 
 fn add([x, y, z]: [f32; 3], [dx, dy, dz]: [f32; 3]) -> [f32; 3] {
@@ -276,17 +451,12 @@ fn run_positions(
     positions.into_iter().flatten().collect()
 }
 
-pub fn layout_nucleus(
-    realm: &Realm,
-    cam: &Camera,
-    w: f32,
-    h: f32,
-    t_s: f32,
-    reduced_motion: bool,
-) -> NucleusScene {
+pub fn layout_nucleus(realm: &Realm, souls: &Souls, cam: &Camera, frame: &Frame) -> NucleusScene {
     use self::Ink::*;
     use Font::{Display, Mono, SmallCaps};
-    let t = if reduced_motion { 0.0 } else { t_s };
+    let (w, h) = (frame.w, frame.h);
+    let reduced_motion = frame.reduced_motion;
+    let t = if reduced_motion { 0.0 } else { frame.t };
     let project = |p| project(cam, p, w, h);
     let origin = project([0.0; 3]);
     let mut items = Vec::new();
@@ -373,7 +543,7 @@ pub fn layout_nucleus(
     for (i, slot) in realm.slots.iter().enumerate() {
         if slot.revoked {
             let a = 0.6 + revoked as f32 * 2.1;
-            let position = [380.0 * a.cos(), -300.0, 380.0 * a.sin()];
+            let position = [430.0 * a.cos(), PLAIN_Y + 10.0, 430.0 * a.sin()];
             revoked += 1;
             hosts.insert(slot.familiar.as_str(), position);
             let p = project(position);
@@ -596,7 +766,7 @@ pub fn layout_nucleus(
         items.push(banner);
     }
 
-    let grave = project([0.0, -380.0, 0.0]);
+    let grave = project([0.0, PLAIN_Y, 0.0]);
     let mut label = Item::new(grave);
     label.depth = f32::INFINITY;
     let ended = realm.chain.graveyard;
@@ -614,43 +784,108 @@ pub fn layout_nucleus(
         true,
     );
     items.push(label);
-    for (i, run) in realm.graveyard_runs.iter().enumerate() {
-        let a = i as f32 * 2.39996;
-        let r = 120.0 + (i as f32 + 1.0).sqrt() * 70.0;
-        let p = project([r * a.cos(), -340.0 - i as f32 * 12.0, r * a.sin()]);
-        if p.scale == 0.0 {
-            continue;
-        }
-        let mut ember = Item::new(p);
-        ember.body(Body::Ember(run.id.clone()), 30.0 * p.scale);
-        let host = run
-            .familiar
-            .as_deref()
-            .and_then(|id| hosts.get(id))
-            .copied()
-            .map(project)
-            .unwrap_or(origin);
-        if host.scale > 0.0 {
-            ember.path(vec![xy(p), xy(host)], Rule, 0.45, 1.0, Some([1.0, 4.0]));
-        }
-        let ink = match run.outcome.as_str() {
-            "returned" => Ink,
-            "failed" => Rubric,
-            _ => Mute,
+    // The plain: still, endless, fading into fog toward the horizon.
+    for k in 1..=24 {
+        let r = 110.0 * (k as f32).powf(1.45);
+        let n = (14.0 + r * 0.03).round().min(150.0) as usize;
+        let fog = (-r / 1700.0).exp();
+        let glyph = if fog > 0.7 {
+            ":"
+        } else if fog > 0.4 {
+            "·"
+        } else {
+            "."
         };
-        ember.text(xy(p), "✦", ink, Mono, 14.0 * p.scale, true);
-        ember.text(
-            [p.x, p.y + 14.0 * p.scale],
-            &run.ritual,
-            Faint,
-            Mono,
-            10.0 * p.scale,
-            true,
-        );
-        items.push(ember);
+        let mut ring = Item::new(grave);
+        ring.depth = f32::INFINITY;
+        ring.alpha = 0.6 * fog;
+        for j in 0..n {
+            let a = (j as f32 + (k % 2) as f32 * 0.5) / n as f32 * TAU;
+            let p = project([r * a.cos(), PLAIN_Y, r * a.sin()]);
+            if p.scale == 0.0 || p.scale > 1.4 {
+                continue;
+            }
+            ring.text(
+                xy(p),
+                glyph,
+                Faint,
+                Mono,
+                (13.0 * p.scale).round().max(6.0),
+                true,
+            );
+        }
+        if !ring.drawings.is_empty() {
+            items.push(ring);
+        }
     }
 
-    let p = project([820.0, 300.0, -650.0]);
+    let host_of = |familiar: Option<&str>| {
+        familiar
+            .and_then(|id| hosts.get(id))
+            .copied()
+            .map(&project)
+            .unwrap_or(origin)
+    };
+    let falling: HashSet<&str> = if reduced_motion {
+        HashSet::new()
+    } else {
+        souls.falling.iter().map(|s| s.id.as_str()).collect()
+    };
+    let age_of = |ended: i64| (frame.now_ms - ended).max(0) as f32 / 3.6e6;
+    for run in &realm.graveyard_runs {
+        if falling.contains(run.id.as_str()) {
+            continue;
+        }
+        let host = host_of(run.familiar.as_deref());
+        let view = EmberView {
+            id: &run.id,
+            ritual: &run.ritual,
+            outcome: &run.outcome,
+            hours: age_of(run.ended),
+            demo: false,
+        };
+        push_ember(&mut items, &project, host, view, t);
+    }
+    if realm.demo {
+        for e in &souls.demo_embers {
+            if falling.contains(e.id.as_str()) {
+                continue;
+            }
+            let host = host_of(e.familiar.as_deref());
+            // Demo embers age in seconds so the fade can be watched.
+            let view = EmberView {
+                id: &e.id,
+                ritual: &e.ritual,
+                outcome: &e.outcome,
+                hours: (frame.t - e.landed).max(0.0) * 0.6,
+                demo: true,
+            };
+            push_ember(&mut items, &project, host, view, t);
+        }
+    }
+    if !reduced_motion {
+        for soul in &souls.falling {
+            if soul.demo && !realm.demo {
+                continue;
+            }
+            let host = soul
+                .familiar
+                .as_deref()
+                .and_then(|id| hosts.get(id))
+                .copied()
+                .unwrap_or_default();
+            let from = run_orbit(host, soul.released * 0.9);
+            let hours = realm
+                .graveyard_runs
+                .iter()
+                .find(|r| r.id == soul.id)
+                .map_or(0.0, |r| age_of(r.ended));
+            let to = ember_position(&soul.id, hours);
+            push_soul(&mut items, &project, from, to, soul, frame.t);
+        }
+    }
+
+    let p = project([1150.0, 420.0, -950.0]);
     if p.scale > 0.0 {
         let mut witness = Item::new(p);
         witness.body(Body::Witness, 80.0 * p.scale);

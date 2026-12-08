@@ -1,5 +1,6 @@
-use panels_model::nucleus::{hit, layout_nucleus, Body, Drawing};
-use panels_model::space::{project, Camera};
+use panels_model::nucleus::{hit, layout_nucleus, Body, Drawing, Frame, NucleusScene};
+use panels_model::souls::Souls;
+use panels_model::space::{project, Camera, LOOK_Y};
 use panels_model::{build_realm, parse_realm, Envelopes, Realm};
 use serde_json::json;
 
@@ -24,13 +25,26 @@ fn realm(plain: bool) -> Realm {
     build_realm(&env, (!plain).then(|| parse_realm(file)))
 }
 
+fn frame(t: f32, reduced_motion: bool) -> Frame {
+    Frame {
+        w: 1000.0,
+        h: 800.0,
+        t,
+        now_ms: 0,
+        reduced_motion,
+    }
+}
+
+fn scene_at(realm: &Realm, cam: &Camera, t: f32, reduced_motion: bool) -> NucleusScene {
+    layout_nucleus(realm, &Souls::default(), cam, &frame(t, reduced_motion))
+}
+
 #[test]
-fn project_origin_is_screen_centre() {
-    let p = project(&Camera::default(), [0.0; 3], 1000.0, 800.0);
-    assert_eq!(
-        (p.x, p.y, p.scale, p.depth),
-        (500.0, 400.0, 1300.0 / 1500.0, 0.0)
-    );
+fn look_point_is_screen_centre_and_scale_follows_height() {
+    let p = project(&Camera::default(), [0.0, LOOK_Y, 0.0], 1000.0, 800.0);
+    let cam = Camera::default();
+    assert_eq!((p.x, p.y, p.depth), (500.0, 400.0, 0.0));
+    assert!((p.scale - 1.1 * 800.0 / cam.dist).abs() < 1e-5);
 }
 
 #[test]
@@ -41,8 +55,8 @@ fn nearer_points_scale_larger() {
         dist: 1500.0,
     };
     assert!(
-        project(&cam, [0.0, 0.0, -100.0], 0.0, 0.0).scale
-            > project(&cam, [0.0, 0.0, 100.0], 0.0, 0.0).scale
+        project(&cam, [0.0, 0.0, -100.0], 1000.0, 800.0).scale
+            > project(&cam, [0.0, 0.0, 100.0], 1000.0, 800.0).scale
     );
 }
 
@@ -51,23 +65,27 @@ fn camera_clamps_pitch_and_dist() {
     let mut cam = Camera::default();
     cam.turn(1.0, 10.0);
     cam.zoom(-5000.0);
-    assert_eq!((cam.pitch, cam.dist), (1.35, 700.0));
+    assert_eq!((cam.pitch, cam.dist), (1.35, 900.0));
     cam.turn(-1.0, -10.0);
-    cam.zoom(5000.0);
-    assert_eq!((cam.pitch, cam.dist), (-0.2, 3200.0));
+    cam.zoom(9000.0);
+    assert_eq!(
+        (cam.pitch, cam.dist),
+        (0.12, 6000.0),
+        "never below the plain"
+    );
     cam.reset();
     assert_eq!(cam, Camera::default());
 }
 
 #[test]
 fn items_sorted_far_to_near() {
-    let scene = layout_nucleus(&realm(false), &Camera::default(), 1000.0, 800.0, 0.0, false);
+    let scene = scene_at(&realm(false), &Camera::default(), 0.0, false);
     assert!(scene.items.windows(2).all(|w| w[0].depth >= w[1].depth));
 }
 
 #[test]
 fn only_existing_familiars_have_bodies() {
-    let scene = layout_nucleus(&realm(false), &Camera::default(), 1000.0, 800.0, 0.0, false);
+    let scene = scene_at(&realm(false), &Camera::default(), 0.0, false);
     assert_eq!(
         scene
             .items
@@ -81,27 +99,51 @@ fn only_existing_familiars_have_bodies() {
 
 #[test]
 fn revoked_familiar_has_no_orbit_only_a_graveyard_marker() {
-    let scene = layout_nucleus(&realm(false), &Camera::default(), 1000.0, 800.0, 0.0, false);
+    let scene = scene_at(&realm(false), &Camera::default(), 0.0, false);
     // Lilith keeps her orbit; the revoked builder gets none.
     let orbits = scene
         .items
         .iter()
-        .filter(|i| i.body.is_none() && i.depth == f32::INFINITY && i.drawings.iter().any(|d| matches!(d, Drawing::Path { .. })))
+        .filter(|i| {
+            i.body.is_none()
+                && i.depth == f32::INFINITY
+                && i.drawings.iter().any(|d| matches!(d, Drawing::Path { .. }))
+        })
         .count();
     assert_eq!(orbits, 1);
-    let marker = scene.items.iter().find(|i| i.body == Some(Body::Familiar(1))).unwrap();
+    let marker = scene
+        .items
+        .iter()
+        .find(|i| i.body == Some(Body::Familiar(1)))
+        .unwrap();
     assert!(marker.alpha <= 0.45);
-    let nucleus = scene.items.iter().find(|i| i.body == Some(Body::Nucleus)).unwrap();
-    assert!(marker.centre[1] > nucleus.centre[1], "the marker sits below, at the graveyard");
-    assert!(marker.drawings.iter().any(|d| matches!(d, Drawing::Text { text, .. } if text.ends_with("· revoked"))));
+    let nucleus = scene
+        .items
+        .iter()
+        .find(|i| i.body == Some(Body::Nucleus))
+        .unwrap();
+    assert!(
+        marker.centre[1] > nucleus.centre[1],
+        "the marker sits below, at the graveyard"
+    );
+    assert!(marker
+        .drawings
+        .iter()
+        .any(|d| matches!(d, Drawing::Text { text, .. } if text.ends_with("· revoked"))));
     // Its past run still threads to it.
-    let drill = scene.items.iter().find(|i| i.body == Some(Body::Ember("drill".into()))).unwrap();
-    assert!(drill.drawings.iter().any(|d| matches!(d, Drawing::Path { points, .. } if points.last() == Some(&marker.centre))));
+    let drill = scene
+        .items
+        .iter()
+        .find(|i| i.body == Some(Body::Ember("drill".into())))
+        .unwrap();
+    assert!(drill.drawings.iter().any(
+        |d| matches!(d, Drawing::Path { points, .. } if points.last() == Some(&marker.centre))
+    ));
 }
 
 #[test]
 fn ember_thread_points_to_its_familiar_or_the_nucleus() {
-    let scene = layout_nucleus(&realm(false), &Camera::default(), 1000.0, 800.0, 0.0, false);
+    let scene = scene_at(&realm(false), &Camera::default(), 0.0, false);
     for (id, target) in [("ember", Body::Familiar(0)), ("owner", Body::Nucleus)] {
         let ember = scene
             .items
@@ -120,7 +162,7 @@ fn ember_thread_points_to_its_familiar_or_the_nucleus() {
 
 #[test]
 fn child_run_is_a_moon_of_its_parent() {
-    let scene = layout_nucleus(&realm(false), &Camera::default(), 1000.0, 800.0, 0.0, false);
+    let scene = scene_at(&realm(false), &Camera::default(), 0.0, false);
     let parent = scene
         .items
         .iter()
@@ -138,7 +180,7 @@ fn child_run_is_a_moon_of_its_parent() {
 #[test]
 fn petition_lights_its_spoke_and_puts_question_mark_in_nucleus() {
     use panels_model::nucleus::Ink;
-    let scene = layout_nucleus(&realm(false), &Camera::default(), 1000.0, 800.0, 0.0, false);
+    let scene = scene_at(&realm(false), &Camera::default(), 0.0, false);
     assert!(scene
         .items
         .iter()
@@ -181,14 +223,14 @@ fn reduced_motion_scene_is_stable_across_time() {
     let realm = realm(false);
     let cam = Camera::default();
     assert_eq!(
-        layout_nucleus(&realm, &cam, 1000.0, 800.0, 0.0, true),
-        layout_nucleus(&realm, &cam, 1000.0, 800.0, 60.0, true)
+        scene_at(&realm, &cam, 0.0, true),
+        scene_at(&realm, &cam, 60.0, true)
     );
 }
 
 #[test]
 fn plain_mode_has_no_realm_vocabulary() {
-    let scene = layout_nucleus(&realm(true), &Camera::default(), 1000.0, 800.0, 0.0, false);
+    let scene = scene_at(&realm(true), &Camera::default(), 0.0, false);
     let labels: Vec<_> = scene
         .items
         .iter()
@@ -208,12 +250,12 @@ fn plain_mode_has_no_realm_vocabulary() {
 fn demo_items_only_with_demo_flag() {
     let mut realm = realm(false);
     let cam = Camera::default();
-    assert!(!layout_nucleus(&realm, &cam, 1000.0, 800.0, 0.0, false)
+    assert!(!scene_at(&realm, &cam, 0.0, false)
         .items
         .iter()
         .any(|i| i.demo));
     realm.demo = true;
-    assert!(layout_nucleus(&realm, &cam, 1000.0, 800.0, 0.0, false)
+    assert!(scene_at(&realm, &cam, 0.0, false)
         .items
         .iter()
         .any(|i| i.demo));

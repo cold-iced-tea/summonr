@@ -1,9 +1,10 @@
 pub mod art;
 pub mod demo;
-pub mod realm_file;
 pub mod nucleus;
-pub mod space;
+pub mod realm_file;
 pub mod snapshot;
+pub mod souls;
+pub mod space;
 
 pub use art::{core_torus, seal, seal_with_initial};
 pub use demo::{apply_demo, parse_demo, script_duration_ms, DemoEvent, DemoKind};

@@ -31,9 +31,10 @@ fn sample_realm() -> panels_model::Realm {
         chain: env_fixture("chain.json"),
         status: env_fixture("status.json"),
     };
-    env.familiars["data"].as_array_mut().unwrap().push(
-        serde_json::json!({"name": "andromalius", "created": 1796691850000_i64}),
-    );
+    env.familiars["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name": "andromalius", "created": 1796691850000_i64}));
     let rf = parse_realm(&realm_fixture()).unwrap();
     build_realm(&env, Some(Ok(rf)))
 }

@@ -62,7 +62,5 @@ pub fn core_torus(frame: u32, mark: char) -> String {
         }
     }
     cells[5][15] = mark;
-    cells
-        .map(|r| r.iter().collect::<String>())
-        .join("\n")
+    cells.map(|r| r.iter().collect::<String>()).join("\n")
 }
