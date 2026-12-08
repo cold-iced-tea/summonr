@@ -276,6 +276,27 @@ fn result_detail(result: &Value) -> String {
     String::new()
 }
 
+/// What a recorded decision says beyond its status: the result's detail and,
+/// for an emended denial, the owner's correction (`classify.category="dining"`).
+fn recorded_detail(record: &Value) -> String {
+    let detail = result_detail(&record["result"]);
+    let Some(fields) = record["correction"]["fields"].as_object() else {
+        return detail;
+    };
+    let step = record["correction"]["step"].as_str().unwrap_or("");
+    let set = fields
+        .iter()
+        .map(|(k, v)| format!("{step}.{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let correction = format!("corrected: {set}");
+    if detail.is_empty() {
+        correction
+    } else {
+        format!("{detail} · {correction}")
+    }
+}
+
 /// The phase after a `petition_decide` reply for `id`.
 fn after_reply(id: &str, reply: Result<Value, String>) -> Phase {
     let unknown = |reason: String| Phase::Checking {
@@ -304,7 +325,7 @@ fn after_reply(id: &str, reply: Result<Value, String>) -> Phase {
         Some(d) => match d["status"].as_str() {
             Some(status) if status != "pending" && status != "executing" => Phase::Recorded {
                 status: status.into(),
-                detail: result_detail(&d["result"]),
+                detail: recorded_detail(d),
             },
             _ => unknown("The core's reply gave no final status".into()),
         },
@@ -340,7 +361,7 @@ fn after_check(prev: &Phase, found: Result<Option<Value>, String>) -> Phase {
             "executing" | "" => still(p["status"].as_str().map(String::from), 0),
             status => Phase::Recorded {
                 status: status.into(),
-                detail: result_detail(&p["result"]),
+                detail: recorded_detail(&p),
             },
         },
     }
@@ -1513,6 +1534,25 @@ mod tests {
         assert_eq!(
             after_reply("p-1", Ok(json!({"decided": [], "waiting": ["p-1"]}))),
             Phase::Waiting
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_emended_denial_shows_its_correction() {
+        let correction = json!({"step": "classify", "fields": {"category": "dining"}, "by": "owner", "at": 1});
+        let reply = json!({"decided": [{"id": "p-1", "status": "denied", "result": null, "correction": correction}]});
+        let want = Phase::Recorded {
+            status: "denied".into(),
+            detail: "corrected: classify.category=\"dining\"".into(),
+        };
+        assert_eq!(after_reply("p-1", Ok(reply)), want);
+        let checking = Phase::Checking { reason: "r".into(), last: None, pending_seen: 0 };
+        let record = json!({"id": "p-1", "status": "denied", "result": null, "correction": correction});
+        assert_eq!(after_check(&checking, Ok(Some(record))), want);
+        let plain = json!({"decided": [{"id": "p-1", "status": "denied", "result": null}]});
+        assert_eq!(
+            after_reply("p-1", Ok(plain)),
+            Phase::Recorded { status: "denied".into(), detail: String::new() }
         );
     }
 

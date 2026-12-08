@@ -32,6 +32,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **abstain** | A model step explicitly declining to decide; blocks downstream writes in its scope without failing the run. |
 | **petition** (`approval`) | A write step marked `hold: true` that pauses for the owner's explicit decision before executing. |
 | **permit** / **deny** | Approve or reject a pending petition; permitting re-checks grants and resource digests before running the write. |
+| **emend** (`correct`) | Deny a pending petition and record what the model's answer should have been; sealed with the denial and exported as a label. |
 | **verify** (command) | Check this core's epitaph chain, a chain mark, an exported receipt file, or a pact thread (`summonr verify`). |
 | **read-back check** (`verify:` step key) | A deterministic read-back after a write step that checks whether external state matches what was expected. |
 | **fence** | An external-effect write guard that prevents conflicting concurrent writes across overlapping runs. |

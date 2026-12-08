@@ -744,9 +744,24 @@ pub struct Decide {
     pub ritual: Option<String>,
     #[serde(default)]
     pub through: Option<String>,
+    /// `petition emend`: deny, and record what the answer should have been.
+    /// Field names, optionally `step.field`, mapped to corrected values.
+    #[serde(default)]
+    pub correction: Option<Map<String, Value>>,
 }
 impl Validate for Decide {
     fn validate(&self) -> Result<(), String> {
+        if let Some(fields) = &self.correction {
+            if self.permit {
+                return Err("a correction is a denial; it cannot permit a petition".into());
+            }
+            if self.all || self.through.is_some() {
+                return Err("each correction is about one input: name the petitions to emend, not all".into());
+            }
+            if fields.is_empty() {
+                return Err("name at least one field to correct (FIELD=VALUE); nothing was decided".into());
+            }
+        }
         if self.unbound && !self.permit {
             return Err("unbound is only valid when permitting a petition".into());
         }

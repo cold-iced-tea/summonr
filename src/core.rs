@@ -1827,7 +1827,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
@@ -1843,6 +1843,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (9, extend_pools_and_shadow_costs),
         (10, add_pool_resources_and_watermarks),
         (11, create_ritual_removals_table),
+        (12, record_petition_corrections),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -1948,6 +1949,11 @@ fn create_ritual_removals_table(tx: &rusqlite::Transaction<'_>) -> Result<(), St
             removed INTEGER NOT NULL, PRIMARY KEY (name, version));",
     )
     .map_err(|e| e.to_string())
+}
+
+/// An owner's correction of a denied petition: `{step, fields, by, at}`.
+fn record_petition_corrections(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "petitions", "correction", "TEXT")
 }
 
 fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -2130,6 +2136,8 @@ mod perf_bench;
 mod assay_tests;
 #[cfg(test)]
 mod petition_tests;
+#[cfg(test)]
+mod emend_tests;
 #[cfg(test)]
 mod familiar_tests;
 #[cfg(test)]

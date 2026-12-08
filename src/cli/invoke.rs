@@ -411,7 +411,23 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
             });
             if shown != 0 { shown } else if bad > 0 { 11 } else if stale > 0 { 5 } else { 0 }
         }
-        Some(other) => finish(Err(crate::syntax_at(1, format!("unknown petition operation `{other}`; use `petition`, `petition permit`, or `petition deny`"))), op.json, |_| {}),
+        Some("emend") => {
+            // IDs first, then FIELD=VALUE (or STEP.FIELD=VALUE) corrections.
+            let rest = &op.positionals[1..];
+            let ids: Vec<&String> = rest.iter().take_while(|w| !w.contains('=')).collect();
+            let fields: serde_json::Map<String, Value> = rest[ids.len()..]
+                .iter()
+                .filter_map(|w| w.split_once('='))
+                .map(|(k, v)| (k.to_string(), json!(v)))
+                .collect();
+            let res = client.call("petition_decide", json!({"permit": false, "ids": ids, "correction": fields}));
+            finish(res, op.json, |d| {
+                for line in petition_decision_lines(d) {
+                    println!("{line}");
+                }
+            })
+        }
+        Some(other) => finish(Err(crate::syntax_at(1, format!("unknown petition operation `{other}`; use `petition`, `petition permit`, `petition deny`, or `petition emend`"))), op.json, |_| {}),
     }
 }
 
@@ -477,6 +493,9 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
         if !why.is_empty() {
             out.push(format!("             {}", paint(Ink::Dim, &why)));
         }
+        if let Some(c) = correction_text(&p["correction"]) {
+            out.push(format!("             {}", paint(Ink::Gold, &c)));
+        }
     }
     // The last listed id is the snapshot: `permit all through ID` never
     // approves a petition filed after the owner looked (PoC p4).
@@ -487,7 +506,7 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
         .unwrap_or_default();
     out.push(paint(
         Ink::Dim,
-        &format!("\n  permit: summonr petition permit ID...   or   summonr petition permit all{snap}\n  deny:   summonr petition deny ID...     or   summonr petition deny all"),
+        &format!("\n  permit: summonr petition permit ID...   or   summonr petition permit all{snap}\n  deny:   summonr petition deny ID...     or   summonr petition deny all\n  emend:  summonr petition emend ID... FIELD=VALUE...   (deny, and record the right answer)"),
     ));
     out
 }
@@ -520,8 +539,19 @@ fn petition_decision_lines(d: &Value) -> Vec<String> {
         if let Some(w) = x["warning"].as_str() {
             out.push(format!("      {}", paint(Ink::Dim, &super::output::sanitize_terminal(w))));
         }
+        if let Some(c) = correction_text(&x["correction"]) {
+            out.push(format!("      {}", paint(Ink::Gold, &c)));
+        }
     }
     out
+}
+
+/// An owner's correction in words: `corrected by owner: classify.category="dining"`.
+fn correction_text(c: &Value) -> Option<String> {
+    let fields = c["fields"].as_object()?;
+    let step = s(c, "step");
+    let set = fields.iter().map(|(k, v)| format!("{step}.{k}={v}")).collect::<Vec<_>>().join(" ");
+    Some(super::output::sanitize_terminal(&format!("corrected by {}: {set}", s(c, "by"))))
 }
 
 
@@ -650,5 +680,19 @@ mod tests {
         assert!(!dec_rendered.contains('\u{202E}'), "raw bidi leaked into decision output:\n{dec_rendered}");
         assert!(dec_rendered.contains("⟦U+001B⟧[31m"), "ESC should be visible:\n{dec_rendered}");
         assert!(dec_rendered.contains("⟦U+001B⟧[2Jhidden"), "warning ESC should be visible:\n{dec_rendered}");
+    }
+
+    #[test]
+    fn an_emended_petition_shows_its_correction_and_a_plain_one_does_not() {
+        let correction = json!({"step": "classify", "fields": {"category": "dining\x1b[2J"}, "by": "owner", "at": 1});
+        let decided = json!({"decided": [
+            {"id": "p-1", "status": "denied", "operation": "file.write_text", "arguments": {}, "result": null, "correction": correction},
+            {"id": "p-2", "status": "denied", "operation": "file.write_text", "arguments": {}, "result": null},
+        ], "waiting": []});
+        let lines: Vec<String> = petition_decision_lines(&decided).iter().map(|l| strip_sgr(l)).collect();
+        let shown = lines.iter().filter(|l| l.contains("corrected by owner")).collect::<Vec<_>>();
+        assert_eq!(shown.len(), 1, "{lines:?}");
+        assert!(shown[0].contains("classify.category=\"dining"), "{lines:?}");
+        assert!(!lines.join("\n").contains('\x1b'), "{lines:?}");
     }
 }

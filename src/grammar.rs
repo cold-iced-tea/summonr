@@ -424,7 +424,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "petition",
         "approval",
         false,
-        "Review held actions and requests for standing permission. Permit or deny by ID or all",
+        "Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer",
     ),
     (
         "offering",
@@ -596,7 +596,7 @@ fn positional_limit(verb: &str, op: &Op) -> Option<(usize, &'static str)> {
                 "petition" => match sub {
                     Some("permit" | "deny") if op.all =>
                         Some((1, "petition takes IDs or `all`")),
-                    Some("permit" | "deny") => None,
+                    Some("permit" | "deny" | "emend") => None,
                     Some("request") => Some((2, "petition request takes one ritual name")),
                     _ => Some((1, "petition list takes no extra arguments")),
                 },
@@ -1152,6 +1152,10 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     if executable {
         check_command_clauses(&cur, &op)?;
     }
+    // `petition emend` is spelled `correct` on the plain surface.
+    if verb == "petition" && op.positionals.first().is_some_and(|s| s == "correct") {
+        op.positionals[0] = "emend".into();
+    }
     validate_command_constraints(&cur, &op, verb, dashdash, positional_start, last, args.len())?;
     Ok(op)
 }
@@ -1328,6 +1332,31 @@ fn validate_command_constraints(
             format!("`{k}` is given both on the command line and from a file"),
             "",
         ));
+    }
+    if verb == "petition" && op.positionals.first().is_some_and(|s| s == "emend") {
+        if op.all || op.through.is_some() {
+            return Err(cur.err(
+                cur.clause_index("all"),
+                "each correction is about one input: name the petitions to emend, not all",
+                "petition emend p-1 p-2 category=dining",
+            ));
+        }
+        let ids = op.positionals[1..].iter().take_while(|w| !w.contains('=')).count();
+        let fields = &op.positionals[1 + ids..];
+        if ids == 0 || fields.is_empty() {
+            return Err(cur.err(
+                positional_start + 1 + ids,
+                "petition emend takes petition IDs, then FIELD=VALUE corrections",
+                "petition emend p-1 category=dining",
+            ));
+        }
+        if let Some(word) = fields.iter().find(|w| !w.contains('=') || w.starts_with('=')) {
+            return Err(cur.err(
+                positional_start + 1 + op.positionals[1..].iter().position(|w| w == word).unwrap_or(0),
+                format!("unexpected word `{word}`: after the IDs, give FIELD=VALUE corrections"),
+                "petition emend p-1 category=dining",
+            ));
+        }
     }
     if let Some((max, why)) = positional_limit(verb, op) {
         if let Some(word) = op.positionals.get(max) {
@@ -1912,7 +1941,10 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     if op.verb == "exhume" && !kw {
         out.push("export".into());
     }
-    out.extend(op.positionals.iter().cloned());
+    let correct = !kw && op.verb == "petition" && op.positionals.first().is_some_and(|s| s == "emend");
+    out.extend(op.positionals.iter().enumerate().map(|(i, w)| {
+        if correct && i == 0 { "correct".to_string() } else { w.clone() }
+    }));
     let pair = |out: &mut Vec<String>, k: &str, f: &str, v: &Option<String>| {
         if let Some(v) = v {
             if kw {
@@ -2211,6 +2243,9 @@ mod tests {
         ("pact status order-parts 3", "contract status order-parts 3"),
         ("peer add b url http://h:1 key ed25519:x", "peers add b --url http://h:1 --key ed25519:x"),
         ("petition deny p-1 p-2", "approval deny p-1 p-2"),
+        ("petition emend p-1 category=dining", "approval correct p-1 category=dining"),
+        ("petition emend p-1 p-2 classify.category=dining", "approval correct p-1 p-2 classify.category=dining"),
+        ("petition emend p-1 category=dining returning json", "approval correct p-1 category=dining --json"),
         ("offering", "proposal"),
         ("offering list returning json", "proposal list --json"),
         ("offering show pr-1", "proposal show pr-1"),
@@ -2345,6 +2380,33 @@ mod tests {
             let a = p(kw).unwrap_or_else(|e| panic!("{kw}: {e}"));
             let b = p(fl).unwrap_or_else(|e| panic!("{fl}: {e}"));
             assert_eq!(a, b, "\n  keyword: {kw}\n  flag:    {fl}");
+        }
+    }
+
+    #[test]
+    fn emend_and_correct_are_one_subcommand_in_either_verb_spelling() {
+        let op = p("petition emend p-1 category=dining").unwrap();
+        assert_eq!(op.positionals, ["emend", "p-1", "category=dining"]);
+        for cmd in ["petition correct p-1 category=dining", "approval emend p-1 category=dining"] {
+            assert_eq!(p(cmd).unwrap(), op, "{cmd}");
+        }
+        assert_eq!(render(&op, Style::Flag)[..2], ["approval".to_string(), "correct".to_string()]);
+        assert_eq!(render(&op, Style::Keyword)[..2], ["petition".to_string(), "emend".to_string()]);
+    }
+
+    #[test]
+    fn emend_needs_ids_then_fields_and_never_all() {
+        for (kw, fl, needle) in [
+            ("petition emend p-1", "approval correct p-1", "FIELD=VALUE"),
+            ("petition emend category=dining", "approval correct category=dining", "petition IDs"),
+            ("petition emend", "approval correct", "petition IDs"),
+            ("petition emend p-1 category=dining p-2", "approval correct p-1 category=dining p-2", "p-2"),
+            ("petition emend p-1 category=dining all", "approval correct p-1 category=dining --all", "not all"),
+        ] {
+            for cmd in [kw, fl] {
+                let e = p(cmd).expect_err(cmd);
+                assert!(e.msg.contains(needle), "{cmd}: {e:?}");
+            }
         }
     }
 

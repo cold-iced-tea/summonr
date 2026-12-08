@@ -342,14 +342,14 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "petition",
-        usage: "approval [list | request RITUAL [--arg k=v ...] | permit (ID... | --all) [--unbound] | deny (ID... | --all)] [--json]",
+        usage: "approval [list | request RITUAL [--arg k=v ...] | permit (ID... | --all) [--unbound] | deny (ID... | --all) | correct ID... FIELD=VALUE...] [--json]",
         flags: &["--arg", "--all", "--unbound", "--json"],
-        examples: &["summonr approval --json", "summonr petition request redact-document given intake=/srv/intake out=/srv/redacted", "summonr petition permit p-12"],
+        examples: &["summonr approval --json", "summonr petition request redact-document given intake=/srv/intake out=/srv/redacted", "summonr petition permit p-12", "summonr petition emend p-12 p-13 category=dining", "summonr approval correct p-14 classify.category=travel --json"],
         data: &[("[]", "list: pending petitions with id, ritual, operation, arguments, familiar and status"),
             ("petitions", "request: IDs for missing standing grants"),
-            ("decided", "permit or deny: recorded results for the selected petitions"),
+            ("decided", "permit, deny or correct: recorded results for the selected petitions; correct (emend) also gives each a correction {step, fields, by, at}"),
             ("waiting", "IDs awaiting the other party under a pact")],
-        exits: &[(3, "no such petition"), (5, "stale target or unbound legacy petition without explicit permission")],
+        exits: &[(2, "correct: an unknown or reasoning field, a value the schema refuses, or no single model step to correct"), (3, "no such petition"), (5, "stale target or unbound legacy petition without explicit permission")],
     },
     Spec {
         verb: "offering",

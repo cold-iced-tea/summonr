@@ -308,7 +308,7 @@ fn write_dataset(
     Ok(count)
 }
 
-fn parsed(raw: &str, schema: &Value, step: &Value) -> Option<Value> {
+pub(super) fn parsed(raw: &str, schema: &Value, step: &Value) -> Option<Value> {
     if !schema.is_null()
         || step["structure"]
             .as_str()
@@ -324,7 +324,7 @@ fn parsed(raw: &str, schema: &Value, step: &Value) -> Option<Value> {
     }
 }
 
-fn model_steps(db: &Connection, run: &str) -> Result<(Vec<Value>, Vec<Value>), RpcErr> {
+pub(super) fn model_steps(db: &Connection, run: &str) -> Result<(Vec<Value>, Vec<Value>), RpcErr> {
     let mut stmt = db
         .prepare(
             "SELECT seq, kind, text, data FROM events
@@ -368,20 +368,28 @@ fn model_steps(db: &Connection, run: &str) -> Result<(Vec<Value>, Vec<Value>), R
 fn petitions(db: &Connection, run: &str) -> Result<Vec<(String, Value)>, RpcErr> {
     let mut stmt = db
         .prepare(
-            "SELECT step, operation, status, decided FROM petitions
+            "SELECT step, operation, status, decided, correction FROM petitions
          WHERE summon=?1 AND status IN ('applied','denied','stale') ORDER BY decided,id",
         )
         .map_err(storage_error)?;
-    let rows = stmt.query_map([run], |r| Ok((r.get(0)?, json!({
-        "operation":r.get::<_,String>(1)?, "status":r.get::<_,String>(2)?, "decided":r.get::<_,Option<i64>>(3)?,
-    })))).map_err(storage_error)?;
+    let rows = stmt.query_map([run], |r| {
+        let mut label = json!({
+            "operation":r.get::<_,String>(1)?, "status":r.get::<_,String>(2)?, "decided":r.get::<_,Option<i64>>(3)?,
+        });
+        // An owner's correction (`petition emend`) is the answer the model should have given.
+        let correction = parse_json(r.get::<_, Option<String>>(4)?)?;
+        if !correction.is_null() {
+            label["correction"] = correction;
+        }
+        Ok((r.get(0)?, label))
+    }).map_err(storage_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)
 }
 
 /// A saved, linear ritual has unambiguous named references and no dynamic
 /// branches or child frames. In more complex runs retain the run's decisions
 /// without asserting a relationship a historical record cannot prove.
-fn linear_dependencies(def: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
+pub(super) fn linear_dependencies(def: &str) -> Option<BTreeMap<String, BTreeSet<String>>> {
     fn refs(
         value: &Value,
         known: &BTreeMap<String, BTreeSet<String>>,

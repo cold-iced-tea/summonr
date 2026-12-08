@@ -1,6 +1,10 @@
 //! petitions service.
 use super::*;
 
+/// Output fields that carry the model's reasoning. A correction says what
+/// the answer is, never why, so these are never corrected.
+const REASONING_FIELDS: &[&str] = &["because", "reason", "basis"];
+
 /// How long an approved write (and its digest re-check) may take.
 const APPROVED_WRITE_TIME: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -55,7 +59,7 @@ impl Core {
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
-                "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar
+                "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction
                  FROM petitions p LEFT JOIN summons s ON s.id = p.summon
                  WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
                  ORDER BY p.created, p.rowid",
@@ -67,6 +71,7 @@ impl Core {
                 let digest: Option<String> = r.get(15)?;
                 let explicit: bool = r.get(16)?;
                 let familiar: Option<String> = r.get(17)?;
+                let correction = parse_json(r.get::<_, Option<String>>(18)?)?;
                 let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
                 let relayed = operation == "pact.decide";
                 let digest = digest.or_else(|| {
@@ -87,6 +92,7 @@ impl Core {
                     "authority": parse_json(r.get::<_, Option<String>>(14)?)?,
                     "digest": digest, "unbound": unbound, "requires_unbound": requires_unbound,
                     "familiar": familiar,
+                    "correction": (!correction.is_null()).then_some(correction),
                 })).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))
             })
             .map_err(storage_error)?;
@@ -158,6 +164,16 @@ impl Core {
                 "duplicate petition IDs; nothing was decided",
             ));
         }
+        // An emend is checked in full, for every named petition, before any is decided.
+        let corrections: Vec<Option<Value>> = match &p.correction {
+            Some(fields) => chosen.iter().map(|pet| self.emend_target(pet, fields).map(Some)).collect::<Result<_, _>>()?,
+            None => vec![None; chosen.len()],
+        };
+        let mut corrections: HashMap<String, Value> = chosen
+            .iter()
+            .zip(corrections)
+            .filter_map(|(pet, c)| Some((pet.id.clone(), c?)))
+            .collect();
         if permit && !p.unbound {
             if let Some(pet) = chosen.iter().find(|pet| pet.requires_unbound) {
                 return Err(RpcErr::conflict(format!(
@@ -323,12 +339,18 @@ impl Core {
                     actor
                 }
             };
+            let correction = corrections.remove(&id).map(|mut c| {
+                c["by"] = json!(decided_by);
+                c["at"] = json!(decided_ms);
+                c
+            });
             let write_res: rusqlite::Result<usize> = (|| {
                 let mut db = self.db.lock().unwrap();
                 let tx = db.transaction()?;
                 let n = tx.execute(
-                    "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5 WHERE id=?1 AND status='executing'",
-                    params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str()],
+                    "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6 WHERE id=?1 AND status='executing'",
+                    params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str(),
+                        correction.as_ref().map(Value::to_string)],
                 )?;
                 super::epitaphs::write_petition_epitaph(
                     &tx,
@@ -339,27 +361,36 @@ impl Core {
                     decided_ms,
                     &decided_by,
                     &result,
+                    correction.as_ref(),
                 )?;
+                let mut detail = json!({
+                    "summon": pet.summon,
+                    "ritual": pet.ritual,
+                    "operation": pet.operation,
+                    "permit": permit,
+                    "decided_by": decided_by,
+                });
+                if let Some(c) = &correction {
+                    detail["correction"] = c.clone();
+                }
                 super::audit::append_audit_tx(
                     &tx,
                     &self.key,
                     &decided_by,
-                    "petition.decide",
+                    if correction.is_some() { "petition.emended" } else { "petition.decide" },
                     &id,
                     status.as_str(),
-                    &json!({
-                        "summon": pet.summon,
-                        "ritual": pet.ritual,
-                        "operation": pet.operation,
-                        "permit": permit,
-                        "decided_by": decided_by,
-                    }),
+                    &detail,
                 )?;
                 tx.commit()?;
                 Ok(n)
             })();
             self.persisted(write_res);
-            decided.push(json!({"id": id, "status": status, "decided_by": decided_by, "operation": pet.operation, "arguments": pet.arguments, "result": result, "warning": warning}));
+            let mut entry = json!({"id": id, "status": status, "decided_by": decided_by, "operation": pet.operation, "arguments": pet.arguments, "result": result, "warning": warning});
+            if let Some(c) = correction {
+                entry["correction"] = c;
+            }
+            decided.push(entry);
         }
         self.storage_health()?;
         for d in &decided {
@@ -368,6 +399,132 @@ impl Core {
             }
         }
         Ok(json!({"decided": decided, "waiting": waiting}))
+    }
+
+    /// Check an owner's correction of `pet` and return `{step, fields}`.
+    ///
+    /// The target is the model step the held write depends on, found with the
+    /// same straight-line rule as `dataset export`. Each field must be in that
+    /// step's output schema, and the model's recorded output with the fields
+    /// replaced must still match it. Reasoning fields are never corrected.
+    fn emend_target(&self, pet: &Petition, fields: &Map<String, Value>) -> Result<Value, RpcErr> {
+        let id = pet.id.as_str();
+        let refuse = |why: String| RpcErr::invalid(format!("`{id}`: {why}; nothing was decided"));
+        if matches!(pet.operation.as_str(), "authority.grant" | "pact.decide" | "pact.accept" | "rite.gate") {
+            return Err(refuse(format!("only a held write can be corrected, not `{}`", pet.operation)));
+        }
+        let db = self.db.lock().unwrap();
+        let def: Option<String> = db
+            .query_row(
+                "SELECT r.def FROM summons s JOIN rituals r ON r.name=s.ritual AND r.version=s.version AND r.hash=s.hash WHERE s.id=?1",
+                params![pet.summon],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let def = def.ok_or_else(|| refuse("the run's ritual definition is not recorded".into()))?;
+        let deps = super::dataset::linear_dependencies(&def).ok_or_else(|| {
+            refuse(format!(
+                "ritual `{}` is not a straight-line ritual, so the model step its held write depends on cannot be determined",
+                pet.ritual
+            ))
+        })?;
+        let sources: Vec<&String> = deps.get(&pet.step).map(|s| s.iter().collect()).unwrap_or_default();
+        if sources.is_empty() {
+            return Err(refuse(format!(
+                "the held write `{}` depends on no model step, so there is nothing to correct",
+                pet.step
+            )));
+        }
+        let listed = sources.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+        // `step.field=value` names the step; a bare field uses the only one.
+        let mut named: BTreeSet<&str> = BTreeSet::new();
+        let mut wanted: Vec<(&str, &Value)> = Vec::new();
+        for (key, value) in fields {
+            let field = match key.split_once('.') {
+                Some((step, field)) => {
+                    named.insert(step);
+                    field
+                }
+                None => key.as_str(),
+            };
+            if wanted.iter().any(|(f, _)| *f == field) {
+                return Err(refuse(format!("field `{field}` is corrected more than once")));
+            }
+            wanted.push((field, value));
+        }
+        if named.len() > 1 {
+            let steps = named.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+            return Err(refuse(format!("a correction names one step, not {steps}")));
+        }
+        let step = match named.first() {
+            Some(step) if sources.iter().any(|s| s == step) => step.to_string(),
+            Some(step) => {
+                return Err(refuse(format!(
+                    "the held write `{}` does not depend on model step `{step}`; it depends on {listed}",
+                    pet.step
+                )))
+            }
+            None if sources.len() == 1 => sources[0].clone(),
+            None => {
+                return Err(refuse(format!(
+                    "the held write `{}` depends on several model steps ({listed}); name one as STEP.FIELD=VALUE, e.g. `{}.{}=…`",
+                    pet.step,
+                    sources[0],
+                    wanted.first().map(|(f, _)| *f).unwrap_or("field"),
+                )))
+            }
+        };
+        if let Some((field, _)) = wanted.iter().find(|(f, _)| REASONING_FIELDS.contains(f)) {
+            return Err(refuse(format!(
+                "`{field}` is a reasoning field; a correction says what the answer is, not why"
+            )));
+        }
+        let def: Value = serde_json::from_str(&def).map_err(|e| refuse(e.to_string()))?;
+        let schema = def["steps"]
+            .as_array()
+            .and_then(|steps| steps.iter().find(|s| s["id"] == step.as_str()))
+            .map(|s| s["model"]["schema"].clone())
+            .unwrap_or(Value::Null);
+        let props = schema["properties"]
+            .as_object()
+            .ok_or_else(|| refuse(format!("model step `{step}` declares no output schema with fields")))?;
+        if let Some((field, _)) = wanted.iter().find(|(f, _)| !props.contains_key(*f)) {
+            let known = props.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+            return Err(refuse(format!(
+                "`{field}` is not a field of model step `{step}`'s output schema ({known})"
+            )));
+        }
+        let (recorded, _) = super::dataset::model_steps(&db, &pet.summon)?;
+        drop(db);
+        let output = recorded
+            .iter()
+            .rev()
+            .find(|r| r["step"] == step.as_str() && r["site"].as_str().is_none_or(|site| site == step))
+            .and_then(|r| super::dataset::parsed(r["response"].as_str()?, &schema, r))
+            .ok_or_else(|| refuse(format!("model step `{step}` has no recorded output in run `{}`", pet.summon)))?;
+        // A value is taken as text when the schema accepts text there,
+        // otherwise as JSON (`confidence=3`, `flagged=true`).
+        let mut corrected = output.clone();
+        let mut changed = Map::new();
+        for (field, value) in wanted {
+            let mut candidates = vec![value.clone()];
+            if let Some(Ok(parsed)) = value.as_str().map(serde_json::from_str::<Value>) {
+                candidates.push(parsed);
+            }
+            let fits = |v: &Value| {
+                let mut trial = output.clone();
+                trial[field] = v.clone();
+                crate::schema::check(&schema, &trial, "").is_ok()
+            };
+            let chosen = candidates.iter().find(|v| fits(v)).unwrap_or(&candidates[0]).clone();
+            corrected[field] = chosen.clone();
+            changed.insert(field.to_string(), chosen);
+        }
+        crate::schema::check(&schema, &corrected, "").map_err(|e| {
+            refuse(format!("the corrected output of `{step}` does not match its schema: {e}"))
+        })?;
+        Ok(json!({"step": step, "fields": changed}))
     }
 
     fn apply_held_write(&self, pet: &Petition, deadline: Instant) -> (PetitionState, Value) {
