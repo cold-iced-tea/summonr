@@ -9,6 +9,65 @@ impl Core {
         self.emit_with(summon, kind, text, data, true);
     }
 
+    /// Record an audit entry and a summon event in a single SQLite transaction,
+    /// publishing the event to live subscribers only after the transaction commits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_audit_and_event(
+        &self,
+        summon: &str,
+        actor: &str,
+        action: &str,
+        target: &str,
+        outcome: &str,
+        audit_detail: Value,
+        event_kind: &str,
+        event_text: &str,
+        event_data: Value,
+    ) {
+        let ts = now_ms();
+        let position: Option<(i64, i64)> = {
+            let mut db = self.db.lock().unwrap();
+            let res: rusqlite::Result<Option<i64>> = (|| {
+                let tx = db.transaction()?;
+                audit::append_audit_tx(
+                    &tx,
+                    &self.key,
+                    actor,
+                    action,
+                    target,
+                    outcome,
+                    &audit_detail,
+                )?;
+                let seq = match tx.execute(
+                    "INSERT INTO events (summon, seq, ts, kind, text, data)
+                     VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE summon = ?1), ?2, ?3, ?4, ?5)",
+                    params![summon, ts, event_kind, event_text, event_data.to_string()],
+                ) {
+                    Ok(_) => Some(tx.query_row(
+                        "SELECT seq FROM events WHERE rowid = last_insert_rowid()",
+                        [],
+                        |row| row.get(0),
+                    )?),
+                    Err(error) if epitaphs::is_ended_event_refusal(&error) => None,
+                    Err(error) => return Err(error),
+                };
+                tx.commit()?;
+                Ok(seq)
+            })();
+            match res {
+                Ok(Some(seq)) => Some((seq, ts)),
+                Ok(None) => None,
+                Err(error) => {
+                    self.note_storage_error(format!("audit_log write failed: {error}"));
+                    None
+                }
+            }
+        };
+        if let Some(position) = position {
+            self.publish_event(summon, event_kind, event_text, &event_data, position);
+        }
+    }
+
     /// `durable: false` is for records of recomputable work (pure steps):
     /// the commit skips its fsync. Under WAL the next durable commit syncs
     /// it along with everything before it, in order, so a power loss can

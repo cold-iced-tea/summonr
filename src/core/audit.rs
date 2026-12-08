@@ -243,35 +243,40 @@ impl Core {
             Ok(bytes) => (sha256_hex(&bytes), true),
             Err(_) => (sha256_hex(b""), false),
         };
-        let last_hash: Option<String> = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT detail FROM audit_log WHERE action='config.loaded' ORDER BY seq DESC LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v["config_sha256"].as_str().map(str::to_string));
-        if last_hash.as_deref() != Some(cfg_hash.as_str()) {
-            self.record_audit_as(
-                "core:boot",
-                "config.loaded",
-                "config.yaml",
-                "ok",
-                json!({
-                    "config_sha256": cfg_hash,
-                    "present": present,
-                    "mcp_reagents": self.cfg.mcp_reagents.keys().collect::<Vec<_>>(),
-                    "wasm_reagents": self.cfg.wasm_reagents.iter().map(|(k, v)| (k, &v.sha256)).collect::<BTreeMap<_, _>>(),
-                    "commands": self.cfg.commands.keys().collect::<Vec<_>>(),
-                    "pricing_rules": self.cfg.pricing.len(),
-                }),
-            );
+        let detail = json!({
+            "config_sha256": cfg_hash,
+            "present": present,
+            "mcp_reagents": self.cfg.mcp_reagents.keys().collect::<Vec<_>>(),
+            "wasm_reagents": self.cfg.wasm_reagents.iter().map(|(k, v)| (k, &v.sha256)).collect::<BTreeMap<_, _>>(),
+            "commands": self.cfg.commands.keys().collect::<Vec<_>>(),
+            "pricing_rules": self.cfg.pricing.len(),
+        });
+        let mut db = self.db.lock().unwrap();
+        let res = db.transaction().and_then(|tx| {
+            let last_hash: Option<String> = tx
+                .query_row(
+                    "SELECT detail FROM audit_log WHERE action='config.loaded' ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v["config_sha256"].as_str().map(str::to_string));
+            if last_hash.as_deref() != Some(cfg_hash.as_str()) {
+                append_audit_tx(
+                    &tx,
+                    &self.key,
+                    "core:boot",
+                    "config.loaded",
+                    "config.yaml",
+                    "ok",
+                    &detail,
+                )?;
+            }
+            tx.commit()
+        });
+        if let Err(e) = res {
+            self.note_storage_error(format!("audit_log write failed: {e}"));
         }
     }
 
@@ -730,20 +735,52 @@ impl Core {
             None
         };
 
+        let export_detail = json!({
+            "format": fmt,
+            "bundle_hash": bundle_hash,
+            "audit_entries": audit_count,
+            "epitaphs": epitaph_count,
+        });
         if let Some(ref file) = args.file {
             let content = match &rendered_ndjson {
                 Some(nd) => nd.clone(),
                 None => serde_json::to_string_pretty(&envelope).unwrap_or_default() + "\n",
             };
-            std::fs::write(file, content)
+            let target_path = Path::new(file);
+            let parent = target_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let temp_path = parent.join(new_id(".audit-export"));
+            struct StagedExport(PathBuf);
+            impl Drop for StagedExport {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&temp_path)
+                    .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))?;
+                f.write_all(content.as_bytes())
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&temp_path);
+                        RpcErr::invalid(format!("cannot write {file}: {e}"))
+                    })?;
+            }
+            let staged = StagedExport(temp_path);
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(storage_error)?;
+            self.audit_mutation(&tx, "audit.export", file, export_detail)?;
+            std::fs::rename(&staged.0, target_path)
                 .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))?;
-
-            self.record_audit(
-                "audit.export",
-                file,
-                "ok",
-                json!({"format": fmt, "bundle_hash": bundle_hash, "audit_entries": audit_count, "epitaphs": epitaph_count}),
-            );
+            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+            tx.commit().map_err(storage_error)?;
             Ok(json!({
                 "file": file,
                 "format": fmt,
@@ -753,12 +790,12 @@ impl Core {
                 "epitaph_merkle_root": merkle_root,
             }))
         } else {
-            self.record_audit(
-                "audit.export",
-                "stdout",
-                "ok",
-                json!({"format": fmt, "bundle_hash": bundle_hash, "audit_entries": audit_count, "epitaphs": epitaph_count}),
-            );
+            {
+                let mut db = self.db.lock().unwrap();
+                let tx = db.transaction().map_err(storage_error)?;
+                self.audit_mutation(&tx, "audit.export", "stdout", export_detail)?;
+                tx.commit().map_err(storage_error)?;
+            }
             if let Some(nd) = rendered_ndjson {
                 Ok(json!({
                     "format": "ndjson",
@@ -787,25 +824,22 @@ impl Core {
             .ok_or_else(|| RpcErr::invalid("days overflow"))?;
         let cutoff_ms = now_ms().saturating_sub(window_ms);
 
-        let victims: Vec<String> = {
-            let db = self.db.lock().unwrap();
-            let mut st = db
-                .prepare(
-                    "SELECT s.id FROM summons s
-                     WHERE s.status = 'ended' AND s.ended IS NOT NULL AND s.ended <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM petitions p WHERE p.summon = s.id AND p.status = 'pending'
-                       )
-                     ORDER BY s.ended",
-                )
-                .map_err(storage_error)?;
-            let rows = st
-                .query_map(params![cutoff_ms], |r| r.get::<_, String>(0))
-                .map_err(storage_error)?;
-            rows.collect::<Result<_, _>>().map_err(storage_error)?
-        };
+        const PRUNE_CANDIDATES_SQL: &str = "SELECT s.id FROM summons s
+             WHERE s.status = 'ended' AND s.ended IS NOT NULL AND s.ended <= ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM petitions p WHERE p.summon = s.id AND p.status = 'pending'
+               )
+             ORDER BY s.ended";
 
         if args.dry_run {
+            let victims: Vec<String> = {
+                let db = self.db.lock().unwrap();
+                let mut st = db.prepare(PRUNE_CANDIDATES_SQL).map_err(storage_error)?;
+                let rows = st
+                    .query_map(params![cutoff_ms], |r| r.get::<_, String>(0))
+                    .map_err(storage_error)?;
+                rows.collect::<Result<_, _>>().map_err(storage_error)?
+            };
             return Ok(json!({
                 "dry_run": true,
                 "cutoff_ms": cutoff_ms,
@@ -814,9 +848,16 @@ impl Core {
             }));
         }
 
-        {
+        let victims: Vec<String> = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(storage_error)?;
+            let victims: Vec<String> = {
+                let mut st = tx.prepare(PRUNE_CANDIDATES_SQL).map_err(storage_error)?;
+                let rows = st
+                    .query_map(params![cutoff_ms], |r| r.get::<_, String>(0))
+                    .map_err(storage_error)?;
+                rows.collect::<Result<_, _>>().map_err(storage_error)?
+            };
             for id in &victims {
                 tx.execute("DELETE FROM events WHERE summon=?1", params![id])
                     .map_err(storage_error)?;
@@ -825,15 +866,15 @@ impl Core {
                 tx.execute("DELETE FROM summons WHERE id=?1", params![id])
                     .map_err(storage_error)?;
             }
+            self.audit_mutation(
+                &tx,
+                "elegy.pruned",
+                "summons",
+                json!({"days": args.days, "cutoff_ms": cutoff_ms, "pruned": victims.len()}),
+            )?;
             tx.commit().map_err(storage_error)?;
-        }
-
-        self.record_audit(
-            "elegy.pruned",
-            "summons",
-            "ok",
-            json!({"days": args.days, "cutoff_ms": cutoff_ms, "pruned": victims.len()}),
-        );
+            victims
+        };
         Ok(json!({
             "dry_run": false,
             "cutoff_ms": cutoff_ms,
@@ -1430,5 +1471,439 @@ mod tests {
             "{after}"
         );
         drop(core);
+    }
+
+    #[test]
+    fn inscribe_and_grant_confirm_roll_back_on_audit_or_state_failure() {
+        use super::test_home::Home;
+        let home = Home::new("");
+        let v1 = json!({
+            "ritual": "atomic-ritual",
+            "reagents": {"mail": {"select": ["search"]}},
+            "requires": [{"reagent": "mail", "action": "search", "on": {"folder": "Inbox"}}],
+            "steps": [{"id": "s1", "operation": "mail.search", "arguments": {"folder": "Inbox"}}]
+        });
+        let v2 = json!({
+            "ritual": "atomic-ritual",
+            "reagents": {"mail": {"select": ["search"]}},
+            "requires": [{"reagent": "mail", "action": "search", "on": {"folder": "Inbox"}}],
+            "steps": [{"id": "s2", "operation": "mail.search", "arguments": {"folder": "Inbox"}}]
+        });
+        let path = home.root.join("atomic-ritual.yaml");
+        std::fs::write(&path, v1.to_string()).unwrap();
+
+        let sql = |q: &str| home.core.db.lock().unwrap().execute_batch(q).unwrap();
+        let audit_count = |action: &str| -> i64 {
+            home.core
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action=?1",
+                    params![action],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // 1. inscribe: audit failure rolls back rituals insert
+        sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='ritual.inscribe'
+             BEGIN SELECT RAISE(FAIL, 'test: inscribe audit failed'); END;");
+        let err = home
+            .call("inscribe", json!({"path": path.to_str().unwrap()}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_audit;");
+        assert!(home.core.load_ritual("atomic-ritual", None).unwrap().is_none());
+        assert_eq!(audit_count("ritual.inscribe"), 0);
+
+        // 2. inscribe reverse: rituals insert failure leaves no audit row
+        sql("CREATE TRIGGER fail_rituals BEFORE INSERT ON rituals
+             BEGIN SELECT RAISE(FAIL, 'test: rituals insert failed'); END;");
+        let err = home
+            .call("inscribe", json!({"path": path.to_str().unwrap()}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_rituals;");
+        assert!(home.core.load_ritual("atomic-ritual", None).unwrap().is_none());
+        assert_eq!(audit_count("ritual.inscribe"), 0);
+
+        // Normal inscribe v1 + grant + inscribe v2 (suspends grant)
+        home.call("inscribe", json!({"path": path.to_str().unwrap()}))
+            .unwrap();
+        home.call(
+            "grant",
+            json!({
+                "ritual": "atomic-ritual",
+                "scopes": [{"reagent": "mail", "select": ["search"]}],
+                "on": {"folder": "Inbox"}
+            }),
+        )
+        .unwrap();
+        std::fs::write(&path, v2.to_string()).unwrap();
+        let saved_v2 = home
+            .call("inscribe", json!({"path": path.to_str().unwrap(), "replace": true}))
+            .unwrap();
+        let v2_hash = saved_v2["hash"].as_str().unwrap().to_string();
+
+        // 3. grant_confirm: audit failure rolls back grant confirmation
+        sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='grant.confirm'
+             BEGIN SELECT RAISE(FAIL, 'test: confirm audit failed'); END;");
+        let err = home
+            .call(
+                "grant_confirm",
+                json!({"ritual": "atomic-ritual", "expected_hash": v2_hash}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_audit;");
+        assert!(home.core.grants_for("atomic-ritual", &v2_hash).unwrap().is_empty());
+        assert_eq!(audit_count("grant.confirm"), 0);
+
+        // 4. grant_confirm reverse: grants insert failure leaves no audit row
+        sql("CREATE TRIGGER fail_grants BEFORE INSERT ON grants
+             BEGIN SELECT RAISE(FAIL, 'test: grants insert failed'); END;");
+        let err = home
+            .call(
+                "grant_confirm",
+                json!({"ritual": "atomic-ritual", "expected_hash": v2_hash}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_grants;");
+        assert!(home.core.grants_for("atomic-ritual", &v2_hash).unwrap().is_empty());
+        assert_eq!(audit_count("grant.confirm"), 0);
+
+        // Normal confirm succeeds and verification passes
+        let confirmed = home
+            .call(
+                "grant_confirm",
+                json!({"ritual": "atomic-ritual", "expected_hash": v2_hash}),
+            )
+            .unwrap();
+        assert_eq!(confirmed["approved"], true);
+        assert_eq!(home.core.grants_for("atomic-ritual", &v2_hash).unwrap().len(), 1);
+        assert_eq!(audit_count("grant.confirm"), 1);
+        assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+        assert_eq!(home.call("chain_verify", json!({})).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn familiar_allow_and_disallow_roll_back_on_audit_or_state_failure() {
+        use super::test_home::Home;
+        let home = Home::new("");
+        home.inscribe_def(
+            json!({
+                "ritual": "echo",
+                "steps": [{"id": "a", "operation": "data.trim", "arguments": {"text": " hi "}}],
+                "return": {"v": "${steps.a.output}"}
+            }),
+            false,
+        );
+        home.call("familiar_new", json!({"name": "scout"})).unwrap();
+
+        let sql = |q: &str| home.core.db.lock().unwrap().execute_batch(q).unwrap();
+        let audit_count = |action: &str| -> i64 {
+            home.core
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action=?1",
+                    params![action],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // 1. familiar_allow: audit failure rolls back allowed list
+        sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='familiar.allow'
+             BEGIN SELECT RAISE(FAIL, 'test: familiar allow audit failed'); END;");
+        let err = home
+            .call("familiar_allow", json!({"name": "scout", "rituals": ["echo"]}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_audit;");
+        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), Vec::<String>::new());
+        assert_eq!(audit_count("familiar.allow"), 0);
+
+        // 2. familiar_allow reverse: familiars update failure leaves no audit row
+        sql("CREATE TRIGGER fail_fam BEFORE UPDATE ON familiars
+             BEGIN SELECT RAISE(FAIL, 'test: familiar update failed'); END;");
+        let err = home
+            .call("familiar_allow", json!({"name": "scout", "rituals": ["echo"]}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_fam;");
+        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), Vec::<String>::new());
+        assert_eq!(audit_count("familiar.allow"), 0);
+
+        // Normal allow succeeds
+        home.call("familiar_allow", json!({"name": "scout", "rituals": ["echo"]}))
+            .unwrap();
+        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), vec!["echo".to_string()]);
+        assert_eq!(audit_count("familiar.allow"), 1);
+
+        // 3. familiar_disallow: audit failure rolls back allowed list
+        sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='familiar.disallow'
+             BEGIN SELECT RAISE(FAIL, 'test: familiar disallow audit failed'); END;");
+        let err = home
+            .call("familiar_disallow", json!({"name": "scout", "rituals": ["echo"]}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_audit;");
+        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), vec!["echo".to_string()]);
+        assert_eq!(audit_count("familiar.disallow"), 0);
+
+        // 4. familiar_disallow reverse: familiars update failure leaves no audit row
+        sql("CREATE TRIGGER fail_fam BEFORE UPDATE ON familiars
+             BEGIN SELECT RAISE(FAIL, 'test: familiar update failed'); END;");
+        let err = home
+            .call("familiar_disallow", json!({"name": "scout", "rituals": ["echo"]}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_fam;");
+        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), vec!["echo".to_string()]);
+        assert_eq!(audit_count("familiar.disallow"), 0);
+
+        // Normal disallow succeeds and verify passes
+        home.call("familiar_disallow", json!({"name": "scout", "rituals": ["echo"]}))
+            .unwrap();
+        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), Vec::<String>::new());
+        assert_eq!(audit_count("familiar.disallow"), 1);
+        assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+        assert_eq!(home.call("chain_verify", json!({})).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn petition_deny_and_permit_roll_back_on_audit_or_state_failure() {
+        use super::test_home::Home;
+        let setup_held = || {
+            let (home, mail_root) = Home::triage();
+            home.run(json!({
+                "target": "inbox-triage",
+                "model": "mock/keyword",
+                "args": {"count": 1, "apply": true, "hold": true}
+            }));
+            let pets = home.call("petitions", json!({"status": "pending"})).unwrap();
+            let pid = pets[0]["id"].as_str().unwrap().to_string();
+            (home, mail_root, pid)
+        };
+
+        // --- Part A: Petition DENY rolls back cleanly to `pending` ---
+        let (home, _mail, pid) = setup_held();
+        let sql = |h: &Home, q: &str| h.core.db.lock().unwrap().execute_batch(q).unwrap();
+        let pet_status = |h: &Home, id: &str| -> String {
+            h.core
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT status FROM petitions WHERE id=?1", params![id], |r| r.get(0))
+                .unwrap()
+        };
+        let ep_count = |h: &Home, id: &str| -> i64 {
+            let run = format!("petition:{id}");
+            h.core
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM epitaphs WHERE run=?1", params![run], |r| r.get(0))
+                .unwrap()
+        };
+        let audit_count = |h: &Home, action: &str| -> i64 {
+            h.core
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action=?1",
+                    params![action],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // Audit failure on deny -> petition stays `pending`, no epitaph, no audit row
+        sql(
+            &home,
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='petition.decide'
+             BEGIN SELECT RAISE(FAIL, 'test: petition deny audit failed'); END;",
+        );
+        let err = home
+            .call("petition_decide", json!({"ids": [&pid], "permit": false}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql(&home, "DROP TRIGGER fail_audit;");
+        assert_eq!(pet_status(&home, &pid), "pending");
+        assert_eq!(ep_count(&home, &pid), 0);
+        assert_eq!(audit_count(&home, "petition.decide"), 0);
+
+        // Reverse: petitions update failure on deny -> no epitaph, no audit row
+        sql(
+            &home,
+            "CREATE TRIGGER fail_pet BEFORE UPDATE ON petitions
+             BEGIN SELECT RAISE(FAIL, 'test: petition update failed'); END;",
+        );
+        let err = home
+            .call("petition_decide", json!({"ids": [&pid], "permit": false}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql(&home, "DROP TRIGGER fail_pet;");
+        assert_eq!(pet_status(&home, &pid), "pending");
+        assert_eq!(ep_count(&home, &pid), 0);
+        assert_eq!(audit_count(&home, "petition.decide"), 0);
+
+        // Normal deny succeeds and verify passes
+        home.call("petition_decide", json!({"ids": [&pid], "permit": false}))
+            .unwrap();
+        assert_eq!(pet_status(&home, &pid), "denied");
+        assert_eq!(ep_count(&home, &pid), 1);
+        assert_eq!(audit_count(&home, "petition.decide"), 1);
+        assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+        assert_eq!(home.call("chain_verify", json!({})).unwrap()["ok"], true);
+
+        // --- Part B: Petition PERMIT rolls back status + epitaph on audit failure ---
+        let (home_p, _mail_p, pid_p) = setup_held();
+        sql(
+            &home_p,
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='petition.decide'
+             BEGIN SELECT RAISE(FAIL, 'test: petition permit audit failed'); END;",
+        );
+        let err = home_p
+            .call("petition_decide", json!({"ids": [&pid_p], "permit": true}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql(&home_p, "DROP TRIGGER fail_audit;");
+        assert_ne!(pet_status(&home_p, &pid_p), "applied");
+        assert_eq!(ep_count(&home_p, &pid_p), 0);
+        assert_eq!(audit_count(&home_p, "petition.decide"), 0);
+
+        // Reverse: petitions update to `applied` fails -> no epitaph, no audit row
+        let (home_r, _mail_r, pid_r) = setup_held();
+        sql(
+            &home_r,
+            "CREATE TRIGGER fail_pet BEFORE UPDATE ON petitions WHEN NEW.status='applied'
+             BEGIN SELECT RAISE(FAIL, 'test: petition applied update failed'); END;",
+        );
+        let err = home_r
+            .call("petition_decide", json!({"ids": [&pid_r], "permit": true}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql(&home_r, "DROP TRIGGER fail_pet;");
+        assert_ne!(pet_status(&home_r, &pid_r), "applied");
+        assert_eq!(ep_count(&home_r, &pid_r), 0);
+        assert_eq!(audit_count(&home_r, "petition.decide"), 0);
+
+        // Normal permit succeeds, moves message, and verify passes
+        let (home_ok, mail_ok, pid_ok) = setup_held();
+        home_ok
+            .call("petition_decide", json!({"ids": [&pid_ok], "permit": true}))
+            .unwrap();
+        assert_eq!(pet_status(&home_ok, &pid_ok), "applied");
+        assert!(mail_ok.join("mail/Receipts/001.eml").exists());
+        assert_eq!(ep_count(&home_ok, &pid_ok), 1);
+        assert_eq!(audit_count(&home_ok, "petition.decide"), 1);
+        assert_eq!(home_ok.call("audit_verify", json!({})).unwrap()["ok"], true);
+        assert_eq!(home_ok.call("chain_verify", json!({})).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn audit_prune_and_audit_export_roll_back_on_audit_or_state_failure() {
+        use super::test_home::Home;
+        let home = Home::new("");
+        home.inscribe_def(
+            json!({
+                "ritual": "echo",
+                "steps": [{"id": "a", "operation": "data.trim", "arguments": {"text": " hi "}}],
+                "return": {"v": "${steps.a.output}"}
+            }),
+            false,
+        );
+        let started = home.call("invoke", json!({"target": "echo"})).unwrap();
+        home.call("wait", json!({"summon": started["summon"]})).unwrap();
+
+        let sql = |q: &str| home.core.db.lock().unwrap().execute_batch(q).unwrap();
+        let count = |table: &str| -> i64 {
+            home.core
+                .db
+                .lock()
+                .unwrap()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let audit_count = |action: &str| -> i64 {
+            home.core
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action=?1",
+                    params![action],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        assert_eq!(count("summons"), 1);
+        let events_before = count("events");
+        assert!(events_before > 0);
+
+        // 1. audit_prune: audit failure rolls back deletions
+        sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='elegy.pruned'
+             BEGIN SELECT RAISE(FAIL, 'test: prune audit failed'); END;");
+        let err = home.call("audit_prune", json!({"days": 0})).unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_audit;");
+        assert_eq!(count("summons"), 1);
+        assert_eq!(count("events"), events_before);
+        assert_eq!(audit_count("elegy.pruned"), 0);
+
+        // 2. audit_prune reverse: summons delete failure rolls back events delete and leaves no audit row
+        sql("CREATE TRIGGER fail_prune BEFORE DELETE ON summons
+             BEGIN SELECT RAISE(FAIL, 'test: summons delete failed'); END;");
+        let err = home.call("audit_prune", json!({"days": 0})).unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        sql("DROP TRIGGER fail_prune;");
+        assert_eq!(count("summons"), 1);
+        assert_eq!(count("events"), events_before);
+        assert_eq!(audit_count("elegy.pruned"), 0);
+
+        // 3. audit_export (file): audit failure leaves no target file and no audit row
+        let out_file = home.root.join("evidence.json");
+        sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='audit.export'
+             BEGIN SELECT RAISE(FAIL, 'test: export audit failed'); END;");
+        let err = home
+            .call("audit_export", json!({"file": out_file.to_str().unwrap()}))
+            .unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        assert!(!out_file.exists(), "target file must not be created when audit fails");
+        assert_eq!(audit_count("audit.export"), 0);
+
+        // 4. audit_export (stdout): audit failure returns error and no audit row
+        let err = home.call("audit_export", json!({})).unwrap_err();
+        assert_eq!(err.code, "storage_failed", "{err:?}");
+        assert_eq!(audit_count("audit.export"), 0);
+        sql("DROP TRIGGER fail_audit;");
+
+        // 5. audit_export reverse: rename onto a directory fails and rolls back audit row
+        let bad_target = home.root.join("dir-target");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        let err = home
+            .call("audit_export", json!({"file": bad_target.to_str().unwrap()}))
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input", "{err:?}");
+        assert_eq!(audit_count("audit.export"), 0);
+
+        // Normal audit_export + audit_prune succeed and verify passes
+        home.call("audit_export", json!({"file": out_file.to_str().unwrap()}))
+            .unwrap();
+        assert!(out_file.exists());
+        assert_eq!(audit_count("audit.export"), 1);
+        let pruned = home.call("audit_prune", json!({"days": 0})).unwrap();
+        assert_eq!(pruned["pruned"], 1);
+        assert_eq!(count("summons"), 0);
+        assert_eq!(audit_count("elegy.pruned"), 1);
+        assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+        assert_eq!(home.call("chain_verify", json!({})).unwrap()["ok"], true);
     }
 }

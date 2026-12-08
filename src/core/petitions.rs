@@ -218,17 +218,31 @@ impl Core {
                 }
             }
         }
+        let decided_by = if by_caller {
+            "pact:caller".to_string()
+        } else {
+            let actor = super::audit::current_actor();
+            if actor.starts_with("local:") {
+                "owner".to_string()
+            } else {
+                actor
+            }
+        };
         let mut waiting = Vec::new();
         let mut ready = Vec::new();
         let mut relayed = Vec::new();
+        let mut decided = Vec::new();
         // Atomically record part decisions, re-read the other party's decision
         // inside the same transaction (eliminating the concurrent double-permit
-        // race), and claim ready local petitions as `executing`.
+        // race), finalize non-relayed denies in the same transaction (so a
+        // failed epitaph or audit write rolls the petition back to `pending`),
+        // and claim ready local permits as `executing`.
         {
             let mut db = self.db.lock().unwrap();
             let tx = db
                 .transaction()
                 .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+            let mut denied_in_tx = Vec::new();
             for (pet, part) in chosen.into_iter().zip(parts) {
                 let is_relayed = pet.operation == "pact.decide"
                     || pet.operation == "pact.accept"
@@ -265,6 +279,73 @@ impl Core {
                 }
                 if is_relayed {
                     relayed.push(pet);
+                } else if !permit {
+                    let id = pet.id.as_str().to_string();
+                    let decided_ms = now_ms();
+                    let status = PetitionState::Denied;
+                    let result = json!(null);
+                    let correction = corrections.remove(&id).map(|mut c| {
+                        c["by"] = json!(decided_by);
+                        c["at"] = json!(decided_ms);
+                        c
+                    });
+                    let n = tx
+                        .execute(
+                            "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6 WHERE id=?1 AND status='pending'",
+                            params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str(),
+                                correction.as_ref().map(Value::to_string)],
+                        )
+                        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    if n != 1 {
+                        return Err(RpcErr::conflict(
+                            "petition already claimed; nothing was decided",
+                        ));
+                    }
+                    super::epitaphs::write_petition_epitaph(
+                        &tx,
+                        &self.key,
+                        &id,
+                        &pet.summon,
+                        status.as_str(),
+                        decided_ms,
+                        &decided_by,
+                        &result,
+                        correction.as_ref(),
+                    )
+                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    let mut detail = json!({
+                        "summon": pet.summon,
+                        "ritual": pet.ritual,
+                        "operation": pet.operation,
+                        "permit": false,
+                        "decided_by": decided_by,
+                    });
+                    if let Some(c) = &correction {
+                        detail["correction"] = c.clone();
+                    }
+                    super::audit::append_audit_tx(
+                        &tx,
+                        &self.key,
+                        &decided_by,
+                        if correction.is_some() { "petition.emended" } else { "petition.decide" },
+                        &id,
+                        status.as_str(),
+                        &detail,
+                    )
+                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    let mut entry = json!({
+                        "id": id,
+                        "status": status,
+                        "decided_by": decided_by,
+                        "operation": pet.operation,
+                        "arguments": pet.arguments,
+                        "result": result,
+                        "warning": Value::Null,
+                    });
+                    if let Some(c) = correction {
+                        entry["correction"] = c;
+                    }
+                    denied_in_tx.push(entry);
                 } else {
                     let n = tx
                         .execute(
@@ -282,9 +363,9 @@ impl Core {
             }
             tx.commit()
                 .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+            decided.extend(denied_in_tx);
         }
         let chosen = ready;
-        let mut decided = Vec::new();
         for pet in relayed {
             decided.push(if pet.operation == "pact.accept" {
                 self.decide_delivery(&pet, permit, None)?
@@ -301,9 +382,7 @@ impl Core {
             // An approved write is bounded like any run: a hung program
             // fails it instead of holding this call (and the petition) forever.
             let deadline = std::time::Instant::now() + APPROVED_WRITE_TIME;
-            let (status, result) = if !permit {
-                (PetitionState::Denied, json!(null))
-            } else if pet.operation == "authority.grant" {
+            let (status, result) = if pet.operation == "authority.grant" {
                 // The petition names the ritual that receives the standing grant.
                 // No held tool call is performed by this branch.
                 let reagent = pet.arguments["reagent"].as_str().unwrap_or("");
@@ -329,16 +408,6 @@ impl Core {
                 self.apply_held_write(&pet, deadline)
             };
             let decided_ms = now_ms();
-            let decided_by = if by_caller {
-                "pact:caller".to_string()
-            } else {
-                let actor = super::audit::current_actor();
-                if actor.starts_with("local:") {
-                    "owner".to_string()
-                } else {
-                    actor
-                }
-            };
             let correction = corrections.remove(&id).map(|mut c| {
                 c["by"] = json!(decided_by);
                 c["at"] = json!(decided_ms);
