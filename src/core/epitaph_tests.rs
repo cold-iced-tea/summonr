@@ -521,3 +521,77 @@ fn a_retained_mark_identifies_tail_loss_that_local_verification_cannot() {
     let anchored = h.call("chain_verify", json!({"mark":mark})).unwrap();
     assert_eq!(anchored["ok"], false, "{anchored}");
 }
+
+#[test]
+fn epitaph_and_subscribe_accept_unique_prefix_and_refuse_ambiguity() {
+    let (h, ids) = four_runs();
+    let full = &ids[0];
+    let pref_s = &full[..10];
+    let pref_hex = &full[2..10];
+
+    // epitaph_get, epitaph_reveal, and epitaph_prove accept unique 8+ hex prefixes (with or without `s-`).
+    let got = h.call("epitaph_get", json!({"run": pref_s})).unwrap();
+    assert_eq!(got["run"], *full);
+    let got2 = h.call("epitaph_get", json!({"run": pref_hex})).unwrap();
+    assert_eq!(got2["run"], *full);
+
+    let rev = h.call("epitaph_reveal", json!({"run": pref_hex, "part": "inputs"})).unwrap();
+    assert_eq!(rev["epitaph"]["run"], *full);
+    assert_eq!(rev["reveal"]["run"], *full);
+
+    let proof = h.call("epitaph_prove", json!({"run": pref_s})).unwrap();
+    assert_eq!(proof["run"], *full);
+
+    // serve_subscribe resolves unique prefix and streams backlog events for the full summon ID.
+    let (mut client_end, mut server_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    client_end.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let core_for_sub = h.core.clone();
+    let pref_owned = pref_hex.to_string();
+    let sub_thread = std::thread::spawn(move || {
+        core_for_sub.serve_subscribe(
+            &mut server_end,
+            json!(1),
+            &json!({"summon": pref_owned, "after": 0, "slim": true}),
+        );
+    });
+    let ack = crate::rpc::read_frame(&mut client_end).unwrap().unwrap();
+    assert_eq!(ack["result"]["subscribed"], true, "{ack}");
+    let ev = crate::rpc::read_frame(&mut client_end).unwrap().unwrap();
+    assert_eq!(ev["params"]["summon"], *full, "{ev}");
+    drop(client_end);
+    sub_thread.join().unwrap();
+
+    // Ambiguous prefix is refused on epitaph_get, epitaph_prove, and serve_subscribe.
+    exec(
+        &h,
+        "INSERT INTO epitaphs (seq, run, link, body, sig, hash) VALUES
+           (901, 's-deadbeef000000000000000000000001', '{}', '{}', '', 'h1'),
+           (902, 's-deadbeef000000000000000000000002', '{}', '{}', '', 'h2');
+         INSERT INTO summons (id, ritual, version, hash, model, status, outcome, started, ended, done, total, requests, tokens, inputs, essence) VALUES
+           ('s-deadbeef000000000000000000000001', 'r', 1, 'h', 'mock/keyword', 'ended', 'returned', 1, 2, 1, 1, 0, 0, '{}', '{}'),
+           ('s-deadbeef000000000000000000000002', 'r', 1, 'h', 'mock/keyword', 'ended', 'returned', 1, 2, 1, 1, 0, 0, '{}', '{}');",
+    );
+    let err = h.call("epitaph_get", json!({"run": "deadbeef"})).unwrap_err();
+    assert_eq!(err.code, "invalid_input", "{err:?}");
+    assert!(err.message.contains("s-deadbeef000000000000000000000001"));
+    assert!(err.message.contains("s-deadbeef000000000000000000000002"));
+
+    let err = h.call("epitaph_prove", json!({"run": "s-deadbeef"})).unwrap_err();
+    assert_eq!(err.code, "invalid_input", "{err:?}");
+
+    let (mut client_end, mut server_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    client_end.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let core_for_sub = h.core.clone();
+    let sub_thread = std::thread::spawn(move || {
+        core_for_sub.serve_subscribe(
+            &mut server_end,
+            json!(2),
+            &json!({"summon": "deadbeef", "after": 0, "slim": true}),
+        );
+    });
+    let reply = crate::rpc::read_frame(&mut client_end).unwrap().unwrap();
+    assert_eq!(reply["error"]["data"]["code"], "invalid_input", "{reply}");
+    assert!(reply["error"]["message"].as_str().unwrap_or("").contains("s-deadbeef000000000000000000000001"));
+    drop(client_end);
+    sub_thread.join().unwrap();
+}

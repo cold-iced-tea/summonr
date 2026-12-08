@@ -5,9 +5,19 @@ use crate::{
 };
 use serde_json::{json, Value};
 
-const MAX_BYTES: usize = 1_048_576;
-pub fn schema(name: &str) -> Option<Value> {
-    let text = json!({"type":"string","maxLength":1048576});
+pub const DEFAULT_DATA_BYTES: usize = 1_048_576;
+pub const MIN_DATA_BYTES: usize = 65_536;
+pub const MAX_DATA_BYTES: usize = 16_777_216;
+
+pub fn data_limit_error(what: &str, actual: usize, limit: usize) -> String {
+    format!(
+        "{what} is {actual} bytes of encoded JSON, which exceeds the {limit} byte limit \
+         (return less data — for example, findings without the scanned text — or ask the owner to raise `limits.data_bytes` in config.yaml)"
+    )
+}
+
+pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
+    let text = json!({"type":"string","maxLength":limit});
     let array = json!({"type":"array","maxItems":10000});
     let int = json!({"type":"integer"});
     let (p, r) = match name {
@@ -36,7 +46,7 @@ pub fn schema(name: &str) -> Option<Value> {
             vec!["from", "key"],
         ),
         "split" => (
-            json!({"text":text,"separator":{"type":"string","minLength":1,"maxLength":1048576}}),
+            json!({"text":text,"separator":{"type":"string","minLength":1,"maxLength":limit}}),
             vec!["text", "separator"],
         ),
         "join" => (
@@ -44,7 +54,7 @@ pub fn schema(name: &str) -> Option<Value> {
             vec!["values", "separator"],
         ),
         "replace" => (
-            json!({"text":text,"from":{"type":"string","minLength":1,"maxLength":1048576},"to":text}),
+            json!({"text":text,"from":{"type":"string","minLength":1,"maxLength":limit},"to":text}),
             vec!["text", "from", "to"],
         ),
         "map" | "fold" => {
@@ -124,7 +134,7 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({
                 "text": text,
                 "prefix": {"type": "string", "minLength": 1, "maxLength": 128},
-                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 1048576}
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": limit}
             }),
             vec!["text"],
         ),
@@ -143,9 +153,10 @@ pub fn schema(name: &str) -> Option<Value> {
     };
     Some(json!({"type":"object","properties":p,"required":r,"additionalProperties":false}))
 }
-pub fn bounded(value: Value) -> Result<Value, String> {
-    if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MAX_BYTES {
-        return Err("data value exceeds 1 MiB encoded JSON".into());
+pub fn bounded_with_limit(value: Value, limit: usize) -> Result<Value, String> {
+    let len = serde_json::to_vec(&value).map_err(|e| e.to_string())?.len();
+    if len > limit {
+        return Err(data_limit_error("data value", len, limit));
     }
     if value.as_array().is_some_and(|a| a.len() > 10000) {
         return Err("array exceeds 10000 items".into());
@@ -181,7 +192,7 @@ pub(crate) fn validate_json_pointer(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn call(name: &str, a: &Value) -> Result<Value, String> {
+pub fn call_with_limit(name: &str, a: &Value, limit: usize) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap();
     let values = || a["values"].as_array().unwrap();
     let out = match name {
@@ -322,8 +333,8 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
                         .len()
                         .saturating_mul(v.len().saturating_sub(1)),
                 );
-            if bytes > MAX_BYTES {
-                return Err("joined text exceeds 1 MiB".into());
+            if bytes > limit {
+                return Err(data_limit_error("joined text", bytes, limit));
             }
             json!(v
                 .iter()
@@ -338,8 +349,8 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
                 .len()
                 .saturating_sub(count * s("from").len())
                 .saturating_add(count.saturating_mul(s("to").len()));
-            if bytes > MAX_BYTES {
-                return Err("replacement text exceeds 1 MiB".into());
+            if bytes > limit {
+                return Err(data_limit_error("replacement text", bytes, limit));
             }
             json!(text.replace(s("from"), s("to")))
         }
@@ -564,8 +575,8 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
             let max_bytes = a
                 .get("max_bytes")
                 .and_then(Value::as_u64)
-                .unwrap_or(MAX_BYTES as u64) as usize;
-            decode_tagged_result(s("text"), prefix, max_bytes.min(MAX_BYTES))
+                .unwrap_or(limit as u64) as usize;
+            decode_tagged_result(s("text"), prefix, max_bytes.min(limit))
         }
         "inspect_patch" => {
             let insp = inspect_patch(s("patch"));
@@ -580,10 +591,10 @@ pub fn call(name: &str, a: &Value) -> Result<Value, String> {
             let owned = a["owned"].as_array().unwrap();
             json!(paths_outside_scope(paths, owned))
         }
-        "flag_diff_claims" => flag_diff_claims(s("patch"))?,
+        "flag_diff_claims" => flag_diff_claims(s("patch"), limit)?,
         _ => return Err(format!("unknown primitive data operation {name}")),
     };
-    bounded(out)
+    bounded_with_limit(out, limit)
 }
 struct ItemEnv(Value);
 impl Env for ItemEnv {
@@ -592,10 +603,20 @@ impl Env for ItemEnv {
     }
 }
 
+#[cfg(test)]
 pub fn collection(
     name: &str,
     a: &Value,
     tick: Option<&dyn Fn() -> Result<(), Fail>>,
+) -> Result<Value, Fail> {
+    collection_with_limit(name, a, tick, DEFAULT_DATA_BYTES)
+}
+
+pub fn collection_with_limit(
+    name: &str,
+    a: &Value,
+    tick: Option<&dyn Fn() -> Result<(), Fail>>,
+    limit: usize,
 ) -> Result<Value, Fail> {
     let invalid = Fail::Invalid;
     let operation = if name != "filter" {
@@ -631,7 +652,7 @@ pub fn collection(
             ritual::eval(expr, &env).map_err(invalid)?
         } else {
             let args = ritual::render_value(&a["arguments"], &env).map_err(invalid)?;
-            crate::pure::call(operation.unwrap(), &args).map_err(invalid)?
+            crate::pure::call_with_limit(operation.unwrap(), &args, limit).map_err(invalid)?
         };
         match name {
             "fold" => acc = output,
@@ -649,11 +670,11 @@ pub fn collection(
             },
             _ => unreachable!(),
         }
-        if bytes > MAX_BYTES {
-            return Err(invalid("collection output exceeds 1 MiB".into()));
+        if bytes > limit {
+            return Err(invalid(data_limit_error("collection output", bytes, limit)));
         }
     }
-    bounded(if name == "fold" { acc } else { json!(result) }).map_err(invalid)
+    bounded_with_limit(if name == "fold" { acc } else { json!(result) }, limit).map_err(invalid)
 }
 
 /// The names a filter's `params` declares: plain identifiers only.
@@ -1209,7 +1230,7 @@ fn normalize_for_claim_scan(line: &str) -> String {
     out
 }
 
-fn flag_diff_claims(patch: &str) -> Result<Value, String> {
+fn flag_diff_claims(patch: &str, limit: usize) -> Result<Value, String> {
     let mut out_lines = Vec::new();
     let mut flagged_lines = Vec::new();
     let mut total_bytes: usize = 0;
@@ -1221,8 +1242,8 @@ fn flag_diff_claims(patch: &str) -> Result<Value, String> {
             if CLAIM_PATTERNS.iter().any(|pat| norm.contains(pat)) {
                 let marked = format!("{line}{CLAIM_MARKER}");
                 total_bytes = total_bytes.saturating_add(marked.len() + 1);
-                if total_bytes > MAX_BYTES {
-                    return Err("flagged diff exceeds 1 MiB".into());
+                if total_bytes > limit {
+                    return Err(data_limit_error("flagged diff", total_bytes, limit));
                 }
                 flagged_lines.push(line[1..].to_string());
                 out_lines.push(marked);
@@ -1230,8 +1251,8 @@ fn flag_diff_claims(patch: &str) -> Result<Value, String> {
             }
         }
         total_bytes = total_bytes.saturating_add(line.len() + 1);
-        if total_bytes > MAX_BYTES {
-            return Err("flagged diff exceeds 1 MiB".into());
+        if total_bytes > limit {
+            return Err(data_limit_error("flagged diff", total_bytes, limit));
         }
         out_lines.push(line.to_string());
     }
@@ -1692,5 +1713,46 @@ mod tests {
         );
         assert!(run("choose", json!({"from": ["receipts", "archive"], "key": "../etc"})).is_err());
         assert!(run("choose", json!({"from": {"r": "receipts"}, "key": "missing"})).is_err());
+    }
+
+    #[test]
+    fn custom_data_bytes_limit_applies_to_all_stdlib_caps_and_reports_guidance() {
+        let cap = 65_536;
+        let big = "a".repeat(cap + 100);
+        // bounded_with_limit
+        let err = bounded_with_limit(json!({"x": big}), cap).unwrap_err();
+        assert!(err.contains("65536"), "{err}");
+        assert!(err.contains("return less"), "{err}");
+        assert!(err.contains("limits.data_bytes"), "{err}");
+        // join
+        let half = "b".repeat(cap / 2 + 10);
+        let err = call_with_limit("join", &json!({"values": [half, half], "separator": ""}), cap).unwrap_err();
+        assert!(err.contains("joined text") && err.contains("65536") && err.contains("limits.data_bytes"), "{err}");
+        // replace
+        let err = call_with_limit(
+            "replace",
+            &json!({"text": "x".repeat(1000), "from": "x", "to": "y".repeat(70)}),
+            cap,
+        )
+        .unwrap_err();
+        assert!(err.contains("replacement text") && err.contains("70000") && err.contains("65536") && err.contains("limits.data_bytes"), "{err}");
+        // collection output
+        let chunk = "c".repeat(10_000);
+        let err = collection_with_limit(
+            "map",
+            &json!({"values": [1,2,3,4,5,6,7], "operation": "data.trim", "arguments": {"text": chunk}}),
+            None,
+            cap,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("collection output") && err.message().contains("65536") && err.message().contains("limits.data_bytes"), "{}", err.message());
+        // flag_diff_claims
+        let line = format!("+{} tests passed\n", "d".repeat(200));
+        let patch = line.repeat(300);
+        let err = call_with_limit("flag_diff_claims", &json!({"patch": patch}), cap).unwrap_err();
+        assert!(err.contains("flagged diff") && err.contains("65536") && err.contains("limits.data_bytes"), "{err}");
+        // Raising the ceiling lets the same join succeed.
+        let ok = call_with_limit("join", &json!({"values": ["b".repeat(40_000), "b".repeat(40_000)], "separator": ""}), 131_072).unwrap();
+        assert_eq!(ok.as_str().unwrap().len(), 80_000);
     }
 }

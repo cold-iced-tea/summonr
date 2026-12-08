@@ -55,7 +55,11 @@ impl Core {
             params![now, json!({"error": "petition TTL expired before owner decided; nothing was done"}).to_string()],
         ));
         let status = p.status.as_str();
-        let summon = p.summon.as_deref().unwrap_or("");
+        let resolved_summon = match p.summon.as_deref() {
+            Some(raw) => self.resolve_summon_filter(raw, None)?,
+            None => String::new(),
+        };
+        let summon = resolved_summon.as_str();
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(

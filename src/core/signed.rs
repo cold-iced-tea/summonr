@@ -286,6 +286,15 @@ impl Core {
             "compile" => self.compile_as(params, Some((caller, allowed))),
             "propose_ritual" => self.propose_ritual_as(params, Some((caller, allowed))),
             "fence_list" => {
+                if let Some(raw) = params.get("summon").and_then(Value::as_str).map(str::to_owned) {
+                    match self.resolve_summon_id(&raw, Some(caller)) {
+                        Ok(id) => params["summon"] = json!(id),
+                        Err(e) if e.code == "not_found" => {
+                            params["summon"] = json!(format!("{raw}\u{0}missing"));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 let all = self.dispatch("fence_list", params)?;
                 Ok(self.filter_owned_by_summon(caller, all))
             }
@@ -350,18 +359,22 @@ impl Core {
                 if method == "wait" && params["timeout_ms"].as_u64().is_some_and(|t| t > MAX_SIGNED_WAIT_MS) {
                     return Err(RpcErr::invalid(format!("a signed wait is at most {MAX_SIGNED_WAIT_MS} ms; wait again")));
                 }
-                let id = params["summon"].as_str().unwrap_or("").to_string();
-                if self.owner_of(&id) != Some(Some(caller.to_string())) {
-                    // The same answer as for a summon that does not exist.
-                    return self.summon(&format!("{id}\u{0}missing")).map_err(|mut e| {
-                        e.message = e.message.replace(&format!("{id}\u{0}missing"), &id);
-                        e
-                    });
-                }
+                let raw = params["summon"].as_str().unwrap_or("").to_string();
+                let id = self.resolve_summon_id(&raw, Some(caller))?;
+                params["summon"] = json!(id);
                 self.dispatch(method, params)
             }
             "petitions" => {
                 params["status"] = json!("pending");
+                if let Some(raw) = params.get("summon").and_then(Value::as_str).map(str::to_owned) {
+                    match self.resolve_summon_id(&raw, Some(caller)) {
+                        Ok(id) => params["summon"] = json!(id),
+                        Err(e) if e.code == "not_found" => {
+                            params["summon"] = json!(format!("{raw}\u{0}missing"));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 let all = self.dispatch("petitions", params)?;
                 Ok(self.filter_owned_by_summon(caller, all))
             }

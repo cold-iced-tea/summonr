@@ -1408,6 +1408,12 @@ impl Run {
         } else {
             "op.refused"
         };
+        let f = match f {
+            Fail::Invalid(msg) if op.starts_with("data.") && !msg.starts_with(&format!("step {sid}:")) => {
+                Fail::Invalid(format!("step {sid}: {msg}"))
+            }
+            other => other,
+        };
         self.emit(
             kind,
             format!("{op} {}: {}", brief(args), f.message()),

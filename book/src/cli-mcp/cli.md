@@ -72,9 +72,11 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | — | `help` | Show this help |
 | — | `version` | Print the version |
 
-## Latest run
+## Latest run and run ID prefixes
 
 Use `last` in place of a run ID with `record`, `ledger` (or `logs`), and `epitaph`. It selects the most recent ended top-level run shown by `summonr history`.
+
+Wherever a run ID is taken (`record`, `elegy`, `logs`, `follow`, `epitaph`, `stop`/`banish`, `resume`/`revive`, `recast`, `history --children`/`--before`, `fence`, `petition`), you may pass any unique prefix of at least 8 hex characters, with or without `s-` (for example `s-f2c009d4` or `f2c009d4`). If a prefix matches more than one visible run, Summonr refuses and lists the matching candidates rather than guessing.
 
 ## Effect fences
 
@@ -84,7 +86,7 @@ Use `last` in place of a run ID with `record`, `ledger` (or `logs`), and `epitap
 
 Use `summonr allow list [RITUAL] --json` or `summonr grant list [RITUAL] returning json` to inspect the stored bindings. Each entry has a ritual, reagent, action, `on` and `into` scopes, and the bound content hash. `suspended` is relative to the latest version, and `familiars` lists the current invocation assignments for that ritual.
 
-`summonr allow RITUAL --confirm` reviews suspended grants. The review exits successfully and prints the approval command for the reviewed hash. With JSON output, `approved: false` indicates that the review made no approval.
+`summonr allow RITUAL --confirm` reviews suspended grants, and `--confirm --hash H` confirms them. The outcome line (`Confirmed …` or `Review only — nothing approved yet.`) is always printed last, below any diff. Diffs longer than 40 lines are omitted by default with a note; pass `--diff` (keyword `diff`) to print the full diff. With JSON output, `approved: false` indicates that the review made no approval.
 
 ## Removing saved rituals
 

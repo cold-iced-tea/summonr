@@ -1402,3 +1402,31 @@ return:
         assert_eq!(without_limits["mana"]["cost"], json!({"used": null, "limit": null}));
         assert_eq!(without_limits["mana"]["time"], json!({"used_ms": 250, "limit": null}));
     }
+
+    #[test]
+    fn mcp_get_record_and_check_run_accept_unique_prefix() {
+        let (p, mut w, _rx, core) = stalled();
+        drop(w.flush());
+        let path = p.config.join("inc.yaml");
+        std::fs::write(
+            &path,
+            "ritual: inc\ninputs: {x: integer}\nreagents:\n  data: {select: [arithmetic]}\nmana: {requests: 0, tool_calls: 1}\nsteps:\n  - id: add\n    operation: data.arithmetic\n    arguments: {left: \"${inputs.x}\", right: 1, operator: add}\nreturn: {out: \"${steps.add.output}\"}\n",
+        )
+        .unwrap();
+        core.dispatch("inscribe", json!({"path": path.to_str().unwrap()})).unwrap();
+        core.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
+        core.dispatch("familiar_allow", json!({"name": "alpha", "rituals": ["inc"]})).unwrap();
+
+        let alpha = crate::link::factory(&p, Some("alpha"), None).unwrap();
+        let started = call_tool(&alpha, "run_ritual", &json!({"name": "inc", "inputs": {"x": 41}, "wait_seconds": 10})).unwrap();
+        let full_id = started["run_id"].as_str().unwrap().to_string();
+        assert_eq!(started["result"]["out"], 42);
+
+        let pref_s = &full_id[..10];
+        let pref_hex = &full_id[2..10];
+        let checked = call_tool(&alpha, "check_run", &json!({"run_id": pref_s, "wait_seconds": 0})).unwrap();
+        assert_eq!(checked["run_id"], full_id);
+        let rec = call_tool(&alpha, "get_record", &json!({"run_id": pref_hex})).unwrap();
+        assert_eq!(rec["run"]["id"], full_id);
+        assert!(rec["events"].is_array() && !rec["events"].as_array().unwrap().is_empty());
+    }

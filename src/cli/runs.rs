@@ -149,13 +149,14 @@ pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     return client.call("get", json!({"summon": id, "brief": true}));
                 }
                 let mut d = client.call("get", json!({"summon": id}))?;
+                let resolved = s(&d, "id").to_string();
                 d["events"] = client.call(
                     "events",
-                    json!({"summon": id, "slim": !json_out, "limit": 5000}),
+                    json!({"summon": resolved, "slim": !json_out, "limit": 5000}),
                 )?;
-                d["children"] = client.call("list", json!({"scope": "children", "summon": id}))?;
+                d["children"] = client.call("list", json!({"scope": "children", "summon": resolved}))?;
                 d["petitions"] =
-                    client.call("petitions", json!({"status": "all", "summon": id}))?;
+                    client.call("petitions", json!({"status": "all", "summon": resolved}))?;
                 Ok(d)
             });
             finish(res, json_out, |d| {
@@ -224,11 +225,12 @@ pub(crate) fn ledger_command(op: &Op, client: &mut rpc::Client) -> i32 {
             let res = target(op, "a summon ID").and_then(|id| {
                 let id = cli::invoke::resolve_run(client, &id)?;
                 let d = client.call("get", json!({"summon": id}))?;
+                let resolved = s(&d, "id").to_string();
                 let ev = client.call(
                     "events",
-                    json!({"summon": id, "slim": !json_out, "limit": 5000}),
+                    json!({"summon": resolved, "slim": !json_out, "limit": 5000}),
                 )?;
-                Ok(json!({"summon": id, "started": d["started"], "events": ev}))
+                Ok(json!({"summon": resolved, "started": d["started"], "events": ev}))
             });
             finish(res, json_out, |d| {
                 ledger(&d["events"], d["started"].as_i64().unwrap_or(0));
@@ -313,9 +315,9 @@ pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     }
                     if let Some(tm) = p.get("time_ms").and_then(Value::as_object) {
                         headline_parts.push(format!(
-                            "{}ms / {}ms time left",
-                            tm["remaining"].as_u64().unwrap_or(0),
-                            tm["budget"].as_u64().unwrap_or(0),
+                            "{} / {} time left",
+                            crate::util::fmt_duration_ms(tm["remaining"].as_u64().unwrap_or(0)),
+                            crate::util::fmt_duration_ms(tm["budget"].as_u64().unwrap_or(0)),
                         ));
                     }
                     println!(
@@ -349,9 +351,9 @@ pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     }
                     if let Some(tm) = p.get("time_ms").and_then(Value::as_object) {
                         detail_parts.push(format!(
-                            "time spent {}ms · reserved {}ms",
-                            tm["spent"].as_u64().unwrap_or(0),
-                            tm["reserved"].as_u64().unwrap_or(0),
+                            "time spent {} · reserved {}",
+                            crate::util::fmt_duration_ms(tm["spent"].as_u64().unwrap_or(0)),
+                            crate::util::fmt_duration_ms(tm["reserved"].as_u64().unwrap_or(0)),
                         ));
                     }
                     let shadow = p["shadow_cost_microusd"].as_u64().unwrap_or(0);

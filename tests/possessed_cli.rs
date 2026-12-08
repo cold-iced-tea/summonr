@@ -221,3 +221,31 @@ fn non_possessed_cli_behaviour_is_unchanged() {
     assert_eq!(body["data"]["running"], false);
     assert!(body["data"].get("possessed").is_none());
 }
+
+#[test]
+fn auto_spawned_core_strips_inherited_systemd_env() {
+    let home = TempDir::new("summonr-autospawn-env");
+    let bin = env!("CARGO_BIN_EXE_summonr");
+
+    // Trigger auto-spawn while the calling shell has systemd supervision env vars set.
+    let list = Command::new(bin)
+        .args(["--home", home.0.to_str().unwrap(), "list", "--json"])
+        .env("INVOCATION_ID", "leaked-from-shell")
+        .env("NOTIFY_SOCKET", "/tmp/nonexistent-notify.sock")
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "list failed: {}", String::from_utf8_lossy(&list.stderr));
+
+    // The auto-spawned core must report supervisor: null and allow `core stop`.
+    let st = run_summonr(&home.0, None, &["core", "status", "--json"]);
+    assert!(st.status.success(), "status failed: {}", String::from_utf8_lossy(&st.stderr));
+    let body: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(body["data"]["running"], true);
+    assert!(
+        body["data"]["supervisor"].is_null(),
+        "auto-spawned core inherited systemd supervisor: {body}"
+    );
+
+    let stop = run_summonr(&home.0, None, &["core", "stop", "--json"]);
+    assert!(stop.status.success(), "core stop failed: {}", String::from_utf8_lossy(&stop.stderr));
+}

@@ -8,7 +8,7 @@
 
 1. Check `summonr --version`, `type -a summonr`, and `summonr core status`. Compare the core's running binary path with the paths used by your shell, your service manager, and each MCP client's configuration. For example, alice might have copies in `/home/alice/.cargo/bin/summonr` and `/usr/local/bin/summonr`.
 2. Close the MCP clients that use Summonr and stop any leftover `summonr mcp` processes. A process keeps running its loaded binary after the file is replaced and may try to start a core when it next needs one.
-3. Install the same binary everywhere, then run `summonr core restart`. Reopen the MCP clients and confirm the running version and path with `summonr core status`. If your service manager owns the core, restart it through that manager.
+3. Install the same binary everywhere, then run `summonr core restart`. Reopen the MCP clients and confirm the running version and path with `summonr core status`. If `systemd` supervises the core, `core status` reports the unit and `core stop`/`core restart` refuse with the `systemctl` command to run instead (for example `sudo systemctl restart summonr-core`).
 
 When Linux user lingering is enabled (`Linger=yes`), logging out leaves the user service manager running with its old groups. Reboot to refresh group membership for lingering services, or use `newgrp GROUP` to start a shell with the new group and launch the affected command from that shell.
 

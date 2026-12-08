@@ -2,9 +2,13 @@
 use serde_json::{json, Value};
 
 pub fn schema(name: &str) -> Option<Value> {
+    schema_with_limit(name, crate::stdlib::MAX_DATA_BYTES)
+}
+
+pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
     let (properties, required) = match name {
         "parse_json" => (
-            json!({"text":{"type":"string","maxLength":1048576},"schema":{"type":"object"}}),
+            json!({"text":{"type":"string","maxLength":limit},"schema":{"type":"object"}}),
             vec!["text"],
         ),
         "project" => (
@@ -20,25 +24,31 @@ pub fn schema(name: &str) -> Option<Value> {
             json!({"condition":{"type":"boolean"},"message":{"type":"string","maxLength":1024}}),
             vec!["condition"],
         ),
-        _ => return crate::stdlib::schema(name),
+        _ => return crate::stdlib::schema_with_limit(name, limit),
     };
     Some(
         json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
     )
 }
 
+#[cfg(test)]
 pub fn call(name: &str, args: &Value) -> Result<Value, String> {
-    let schema = schema(name).ok_or_else(|| format!("unknown data operation {name}"))?;
+    call_with_limit(name, args, crate::stdlib::DEFAULT_DATA_BYTES)
+}
+
+pub fn call_with_limit(name: &str, args: &Value, limit: usize) -> Result<Value, String> {
+    let schema =
+        schema_with_limit(name, limit).ok_or_else(|| format!("unknown data operation {name}"))?;
+    crate::stdlib::bounded_with_limit(args.clone(), limit)?;
     crate::schema::check(&schema, args, "arguments")?;
-    crate::stdlib::bounded(args.clone())?;
-    match name {
+    let out = match name {
         "parse_json" => {
             let result: Value = serde_json::from_str(args["text"].as_str().unwrap())
                 .map_err(|e| format!("invalid JSON: {e}"))?;
             if let Some(schema) = args.get("schema") {
                 crate::schema::check(schema, &result, "parsed")?;
             }
-            Ok(result)
+            result
         }
         "project" => {
             let mut out = serde_json::Map::new();
@@ -52,7 +62,7 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                     .ok_or_else(|| format!("missing projected field {key}"))?;
                 out.insert(key.to_owned(), value.clone());
             }
-            Ok(Value::Object(out))
+            Value::Object(out)
         }
         "count" => {
             let n = match &args["value"] {
@@ -61,7 +71,7 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                 Value::String(s) => s.chars().count(),
                 _ => return Err("count needs an array, object, or string".into()),
             };
-            Ok(json!(n))
+            json!(n)
         }
         "sum_integers" => {
             let mut total = 0i64;
@@ -71,15 +81,18 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                     .ok_or("sum_integers accepts signed 64-bit integers")?;
                 total = total.checked_add(n).ok_or("integer sum overflow")?;
             }
-            Ok(json!(total))
+            json!(total)
         }
-        "assert" if args["condition"] == true => Ok(json!({"passed":true})),
-        "assert" => Err(args["message"]
-            .as_str()
-            .unwrap_or("deterministic assertion failed")
-            .to_owned()),
-        _ => crate::stdlib::call(name, args),
-    }
+        "assert" if args["condition"] == true => json!({"passed":true}),
+        "assert" => {
+            return Err(args["message"]
+                .as_str()
+                .unwrap_or("deterministic assertion failed")
+                .to_owned())
+        }
+        _ => return crate::stdlib::call_with_limit(name, args, limit),
+    };
+    crate::stdlib::bounded_with_limit(out, limit)
 }
 
 #[cfg(test)]

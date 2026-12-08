@@ -309,6 +309,81 @@ impl Core {
         self.db.summons(filter, arg, limit, full)
     }
 
+    /// Resolve a full summon ID or unique prefix (at least 8 hex characters, with
+    /// or without `s-`). When `owner` is `Some(caller)`, only runs owned by that
+    /// caller are considered so a prefix lookup never crosses an agent boundary.
+    pub(super) fn resolve_summon_id(
+        &self,
+        raw: &str,
+        owner: Option<&str>,
+    ) -> Result<String, RpcErr> {
+        let not_found = || {
+            RpcErr::not_found(format!(
+                "no summon `{raw}`; `summonr graveyard` lists ended summons"
+            ))
+        };
+        let visible = |id: &str| match owner {
+            None => true,
+            Some(caller) => self.owner_of(id) == Some(Some(caller.to_string())),
+        };
+        let exact: Option<String> = {
+            let db = self.db.lock().unwrap();
+            db.query_row("SELECT id FROM summons WHERE id=?1", params![raw], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(storage_error)?
+        };
+        if let Some(id) = exact {
+            return if visible(&id) {
+                Ok(id)
+            } else {
+                Err(not_found())
+            };
+        }
+        let hex = raw.strip_prefix("s-").unwrap_or(raw);
+        if !(8..=32).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(not_found());
+        }
+        let prefix = format!("s-{}", hex.to_ascii_lowercase());
+        let upper = format!("{prefix}\x7f");
+        let candidates: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            let mut st = db
+                .prepare("SELECT id FROM summons WHERE id >= ?1 AND id < ?2 ORDER BY id")
+                .map_err(storage_error)?;
+            let rows = st
+                .query_map(params![prefix, upper], |r| r.get::<_, String>(0))
+                .map_err(storage_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        };
+        let matches: Vec<String> = candidates.into_iter().filter(|id| visible(id)).collect();
+        match matches.len() {
+            0 => Err(not_found()),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            _ => Err(RpcErr::invalid(format!(
+                "ambiguous summon prefix `{raw}`; matches: {}",
+                matches.join(", ")
+            ))
+            .with(json!({"candidates": matches}))),
+        }
+    }
+
+    /// Resolve a summon filter value: returns the unique ID if matched, refuses
+    /// if ambiguous, and keeps `raw` if no summon matches (so list filters still
+    /// return `[]`).
+    pub(super) fn resolve_summon_filter(
+        &self,
+        raw: &str,
+        owner: Option<&str>,
+    ) -> Result<String, RpcErr> {
+        match self.resolve_summon_id(raw, owner) {
+            Ok(id) => Ok(id),
+            Err(e) if e.code == "not_found" => Ok(raw.to_string()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn summon(&self, id: &str) -> Result<Value, RpcErr> {
         let mut value = self
             .summons("id = ?1", id, 1, true)?
@@ -667,7 +742,10 @@ impl Core {
     }
 
     pub(super) fn fence_list(&self, p: Value) -> Result<Value, RpcErr> {
-        let req: requests::FenceList = decode(p)?;
+        let mut req: requests::FenceList = decode(p)?;
+        if let Some(raw) = req.summon.as_deref() {
+            req.summon = Some(self.resolve_summon_filter(raw, None)?);
+        }
         let db = self.db.lock().unwrap();
         let rows = if req.pending {
             let mut query = db.prepare(

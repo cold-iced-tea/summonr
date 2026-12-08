@@ -643,9 +643,10 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 200);
             let slim = args["slim"].as_bool().unwrap_or(false);
             let mut run = client.call("get", json!({"summon": run_id}))?;
+            let resolved = run["id"].as_str().unwrap_or(&run_id).to_string();
             let events = client.call(
                 "events",
-                json!({"summon": run_id, "after": after, "limit": limit, "slim": slim}),
+                json!({"summon": resolved, "after": after, "limit": limit, "slim": slim}),
             )?;
             let next_after = events
                 .as_array()
@@ -677,7 +678,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
         }
         "stop_run" => client
             .call("cancel", json!({"summon": text("run_id")}))
-            .map(|_| json!({"run_id": text("run_id"), "stopping": true})),
+            .map(|d| json!({"run_id": d["summon"].as_str().unwrap_or(&text("run_id")), "stopping": true})),
         "list_held_actions" => {
             let list = client.call("petitions", json!({"status": "pending"}))?;
             Ok(json!({

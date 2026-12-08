@@ -201,6 +201,31 @@ pub fn fmt_cost_microusd(microusd: u64) -> String {
     }
 }
 
+/// Format milliseconds as a human-readable duration (`10h`, `2h 30m`, `45s`, `500ms`, `0s`).
+pub fn fmt_duration_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "0s".into();
+    }
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    let mut parts = Vec::with_capacity(3);
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if secs > 0 {
+        parts.push(format!("{secs}s"));
+    }
+    parts.join(" ")
+}
+
 /// Parse a duration such as `500ms`, `30s`, `10m`, `2h` into milliseconds.
 pub fn parse_duration(s: &str) -> Result<u64, String> {
     let s = s.trim();
@@ -533,8 +558,19 @@ pub struct Config {
     pub gh_env: Vec<String>,
     /// Lowered limits for images sent to model steps (`max_bytes`, `max_per_step`).
     pub sight: Option<SightConfig>,
+    /// Owner-configured runtime limits (`limits: {data_bytes: N}`).
+    #[serde(default)]
+    pub limits: LimitsConfig,
     /// Linux `SO_PEERCRED`-authenticated agent socket (`agent.sock`) mapping OS users to familiars.
     pub agents: Option<AgentsConfig>,
+}
+
+/// Owner-configured runtime limits (`limits:` in `config.yaml`).
+#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Maximum encoded JSON byte size for `data.*` values (default 1 MiB; 64 KiB..=16 MiB).
+    pub data_bytes: Option<usize>,
 }
 
 /// Configuration for the Linux `SO_PEERCRED`-authenticated agent socket (`agent.sock`).
@@ -1277,6 +1313,15 @@ impl Config {
                 ));
             }
         }
+        if let Some(bytes) = cfg.limits.data_bytes {
+            use crate::stdlib::{MAX_DATA_BYTES, MIN_DATA_BYTES};
+            if !(MIN_DATA_BYTES..=MAX_DATA_BYTES).contains(&bytes) {
+                return Err(format!(
+                    "{}: limits.data_bytes must be between {MIN_DATA_BYTES} (64 KiB) and {MAX_DATA_BYTES} (16 MiB), got {bytes}",
+                    p.display()
+                ));
+            }
+        }
         for (name, provider) in &cfg.providers {
             if provider.attunement.is_some() && !matches!(provider.kind.as_str(), "openai" | "ollama") {
                 return Err(format!(
@@ -1633,6 +1678,14 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Owner-configured `data.*` encoded JSON byte ceiling (default 1 MiB; 64 KiB..=16 MiB).
+    pub fn data_bytes(&self) -> usize {
+        self.limits
+            .data_bytes
+            .unwrap_or(crate::stdlib::DEFAULT_DATA_BYTES)
+            .clamp(crate::stdlib::MIN_DATA_BYTES, crate::stdlib::MAX_DATA_BYTES)
+    }
+
     /// `(max_bytes, max_per_step)` for images sent to a model step.
     pub fn sight_limits(&self) -> (u64, usize) {
         use crate::reagents::sight_reagent::{DEFAULT_MAX_BYTES, DEFAULT_MAX_PER_STEP};
@@ -1823,6 +1876,17 @@ mod tests {
         assert!(parse_duration("10").is_err());
         assert!(parse_duration("5 parsecs").is_err());
         assert!(parse_duration("18446744073709551615h").is_err());
+    }
+
+    #[test]
+    fn formats_durations_for_humans() {
+        assert_eq!(fmt_duration_ms(0), "0s");
+        assert_eq!(fmt_duration_ms(500), "500ms");
+        assert_eq!(fmt_duration_ms(45_000), "45s");
+        assert_eq!(fmt_duration_ms(90_000), "1m 30s");
+        assert_eq!(fmt_duration_ms(9_000_000), "2h 30m");
+        assert_eq!(fmt_duration_ms(36_000_000), "10h");
+        assert_eq!(fmt_duration_ms(3_661_000), "1h 1m 1s");
         assert_eq!(new_id("s").len(), 34);
     }
 
@@ -1873,6 +1937,30 @@ mod tests {
         assert_eq!(cfg.sight_limits(), (4_194_304, 4));
         let cfg = load_yaml("sight: {max_per_step: 2}\n").unwrap();
         assert_eq!(cfg.sight_limits(), (DEFAULT_MAX_BYTES, 2));
+    }
+
+    #[test]
+    fn config_data_bytes_bounds() {
+        use crate::stdlib::{DEFAULT_DATA_BYTES, MAX_DATA_BYTES, MIN_DATA_BYTES};
+        assert_eq!(Config::default().data_bytes(), DEFAULT_DATA_BYTES);
+        assert_eq!(
+            load_yaml("limits: {data_bytes: 65536}\n").unwrap().data_bytes(),
+            MIN_DATA_BYTES
+        );
+        assert_eq!(
+            load_yaml("limits: {data_bytes: 16777216}\n").unwrap().data_bytes(),
+            MAX_DATA_BYTES
+        );
+        assert_eq!(
+            load_yaml("limits: {data_bytes: 4194304}\n").unwrap().data_bytes(),
+            4_194_304
+        );
+        for bad in ["limits: {data_bytes: 65535}\n", "limits: {data_bytes: 16777217}\n", "limits: {data_bytes: 0}\n"] {
+            let err = load_yaml(bad).unwrap_err();
+            assert!(err.contains("limits.data_bytes"), "{bad}: {err}");
+        }
+        // Unknown fields under limits are refused.
+        assert!(load_yaml("limits: {unknown: 1}\n").is_err());
     }
 
     #[test]

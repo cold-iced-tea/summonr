@@ -34,6 +34,8 @@ pub struct Op {
     pub replace: bool,
     pub check_all: bool,
     pub confirm: bool,
+    /// Show the full definition diff on `allow --confirm` even when long (`diff` / `--diff`).
+    pub diff: bool,
     pub unbound: bool,
     /// Snapshot petition ID for `petition permit all through ID` (`--through ID`).
     pub through: Option<String>,
@@ -710,6 +712,7 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
         "Explicitly replace the named target",
     ),
     ("confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
+    ("diff", "--diff", "Show the full definition diff on grant confirmation even when long"),
     ("hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
     ("ritual NAME", "--ritual NAME", "Export runs of this ritual"),
     ("since DATE", "--since DATE", "Start of the Git history or dataset window"),
@@ -905,7 +908,7 @@ impl<'a> Cur<'a> {
 
     fn allows_scoped_clause(&self, tok: &str) -> bool {
         match self.verb {
-            "grant" => matches!(tok, "confirm" | "hash"),
+            "grant" => matches!(tok, "confirm" | "hash" | "diff"),
             "fence" => tok == "pending",
             "graveyard" => matches!(tok, "limit" | "before"),
             "invoke" | "rehearse" => tok == "strict",
@@ -1283,6 +1286,7 @@ fn validate_command_constraints(
         positionals: op.positionals.clone(),
         json: op.json,
         confirm: true,
+        diff: op.diff,
         expected_hash: op.expected_hash.clone(),
         presence: op.presence.clone(),
         scopes: op.scopes.clone(),
@@ -1292,8 +1296,15 @@ fn validate_command_constraints(
     })) {
         return Err(cur.err(
             cur.clause_index("confirm"),
-            "confirm takes the ritual name, optional grant scopes, optional hash, and JSON output",
-            "allow RITUAL --confirm [--hash H]",
+            "confirm takes the ritual name, optional grant scopes, optional hash, diff, and JSON output",
+            "allow RITUAL --confirm [--hash H] [--diff]",
+        ));
+    }
+    if op.diff && (verb != "grant" || !op.confirm) {
+        return Err(cur.err(
+            cur.clause_index("diff"),
+            "diff is valid only with allow --confirm",
+            "allow RITUAL --confirm --diff",
         ));
     }
     if op.expected_hash.is_some()
@@ -1571,7 +1582,7 @@ fn parse_clauses(
         // Normalize flag names onto the keyword they spell.
         let clause = if is_flag {
             match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only" | "check-all" | "pending"
+                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "diff" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only" | "check-all" | "pending"
                     if attached.is_some() =>
                 {
                     return Err(cur.err(
@@ -1828,6 +1839,7 @@ fn parse_flag_clause(
         "check-all" => set_flag(&mut op.check_all, cur, pos, "check all")?,
         "replacement" => set_flag(&mut op.replace, cur, pos, "replacement")?,
         "confirm" => set_flag(&mut op.confirm, cur, pos, "confirm")?,
+        "diff" => set_flag(&mut op.diff, cur, pos, "diff")?,
         "unbound" => set_flag(&mut op.unbound, cur, pos, "unbound")?,
         "fingerprints-only" => set_flag(&mut op.fingerprints_only, cur, pos, "fingerprints-only")?,
         "boundaries" => set_flag(&mut op.boundaries, cur, pos, "boundaries")?,
@@ -2104,6 +2116,9 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     if op.confirm {
         out.push(if kw { "confirm".into() } else { "--confirm".into() });
     }
+    if op.diff {
+        out.push(if kw { "diff".into() } else { "--diff".into() });
+    }
     if op.unbound {
         out.push(if kw { "unbound".into() } else { "--unbound".into() });
     }
@@ -2345,7 +2360,7 @@ mod tests {
 
     #[test]
     fn scoped_clause_words_are_valid_names() {
-        for name in ["confirm", "hash", "strict", "unbound", "yes", "repo", "since", "boundaries", "benchmark"] {
+        for name in ["confirm", "diff", "hash", "strict", "unbound", "yes", "repo", "since", "boundaries", "benchmark"] {
             let commands = [
                 (format!("allow {name} --from file --select read_text --on root=/tmp"), vec![name]),
                 (format!("run {name}"), vec![name]),
@@ -2796,5 +2811,23 @@ mod tests {
         );
         assert!(p("launch check a b").is_err());
         assert!(p("launch check -- true").is_err());
+    }
+
+    #[test]
+    fn grant_confirm_diff_pairs() {
+        let kw = p("grant inbox-triage confirm diff").unwrap();
+        let fl = p("allow inbox-triage --confirm --diff").unwrap();
+        assert_eq!(kw, fl);
+        assert!(kw.confirm);
+        assert!(kw.diff);
+        let kw_h = p("grant inbox-triage confirm hash abc123 diff").unwrap();
+        let fl_h = p("allow inbox-triage --confirm --hash abc123 --diff").unwrap();
+        assert_eq!(kw_h, fl_h);
+        assert_eq!(kw_h.expected_hash.as_deref(), Some("abc123"));
+        assert!(kw_h.diff);
+        // `diff` is rejected without `confirm` or on other verbs.
+        assert!(p("allow inbox-triage --diff").is_err());
+        assert!(p("run inbox-triage --diff").is_err());
+        assert!(p("run inbox-triage diff").is_err());
     }
 }

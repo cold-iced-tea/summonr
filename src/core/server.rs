@@ -12,7 +12,20 @@ impl Core {
             );
             return;
         }
-        let summon = params["summon"].as_str().map(str::to_string);
+        let summon = match params["summon"].as_str() {
+            Some(raw) => match self.resolve_summon_id(raw, None) {
+                Ok(resolved) => Some(resolved),
+                Err(e) if e.code == "not_found" => Some(raw.to_string()),
+                Err(e) => {
+                    let _ = write_frame(
+                        stream,
+                        &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.message, "data": {"code": e.code, "exit": e.exit, "detail": e.data}}}),
+                    );
+                    return;
+                }
+            },
+            None => None,
+        };
         let after = params["after"].as_i64().unwrap_or(0);
         let slim = params["slim"].as_bool().unwrap_or(false);
         let (tx, rx) = std::sync::mpsc::channel();

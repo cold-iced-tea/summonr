@@ -25,7 +25,7 @@ Summonr is one binary playing two roles:
 ## Lifecycle and model lifetime
 
 - The core **starts automatically** on the first command that needs it.
-- `summonr core` runs it in the foreground; `summonr core status`, `summonr core stop`, and `summonr core restart` inspect, stop, or reload it.
+- `summonr core` runs it in the foreground; `summonr core status`, `summonr core stop`, and `summonr core restart` inspect, stop, or reload it. When the core is the main process of a `systemd` service unit (`INVOCATION_ID` is set, the leaf cgroup is a `.service` unit other than `user@`, and its parent is PID 1 or the `systemd --user` manager), `summonr core status` reports the supervisor and unit name, and `summonr core stop` and `summonr core restart` refuse with the `systemctl` command to use instead so the core cannot escape supervision. When `INVOCATION_ID` or `NOTIFY_SOCKET` is set but those conditions do not hold (for example a non-service scope, `user@`, or a child shell inside another service), `core status` reports `unknown` and `core stop`/`core restart` proceed with a warning naming the unit. Auto-spawned cores clear `INVOCATION_ID` and `NOTIFY_SOCKET` so they never inherit a caller's systemd environment.
 - **Admission cap:** the default active top-level run limit is `16` (`max_active_runs` in `config.yaml`); excess invocations receive `busy`.
 - **Model lifetime:** within a batch or an assay series, models stay loaded. When the last active summon ends, the core asks stateful backends (such as Ollama) to unload the model; if other summons are still active, it leaves the model loaded and records `left loaded: N other summon(s) active`. Stateless HTTP endpoints record `not applicable (stateless HTTP backend)`.
 

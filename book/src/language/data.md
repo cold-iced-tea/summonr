@@ -4,7 +4,7 @@
 >
 > — Gottfried Wilhelm Leibniz
 
-`data` is Summonr's built-in pure reagent (49 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Outputs are size-capped (1 MiB) and integer arithmetic is overflow-checked.
+`data` is Summonr's built-in pure reagent (49 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Values are size-capped (default 1 MiB, owner-configurable from 64 KiB to 16 MiB via `limits.data_bytes` in `config.yaml`) and integer arithmetic is overflow-checked.
 
 ## Arithmetic and numeric
 
@@ -68,8 +68,8 @@
 | --- | --- | --- |
 | `data.trim` | pure | Trim leading and trailing Unicode whitespace. |
 | `data.split` | pure | Literal text splitting by `separator` (bounded). |
-| `data.join` | pure | Join a list of strings with `separator` (1 MiB cap). |
-| `data.replace` | pure | Literal text replacement (`from` → `to`, 1 MiB cap). |
+| `data.join` | pure | Join a list of strings with `separator` (capped by `limits.data_bytes`, default 1 MiB). |
+| `data.replace` | pure | Literal text replacement (`from` → `to`, capped by `limits.data_bytes`, default 1 MiB). |
 | `data.contains` | pure | Substring check (on strings) or element containment check (on arrays). |
 | `data.starts_with` | pure | Literal string prefix check. |
 | `data.ends_with` | pure | Literal string suffix check. |

@@ -68,11 +68,48 @@ pub(crate) fn check_saved_rituals(paths: &Paths) -> Result<Value, RpcErr> {
     Ok(json!({"checked": checked, "invalid": invalid}))
 }
 
+/// Check if the running core reports a supervisor.
+/// - `kind == "systemd"`: refuse `core stop` / `core restart` with the `systemctl` command.
+/// - `kind == "unknown"`: allow the action and return a warning naming the unit.
+fn check_supervisor(paths: &Paths, action: &str) -> Result<Option<String>, RpcErr> {
+    let Ok(mut client) = Client::connect_existing(paths) else {
+        return Ok(None);
+    };
+    let Ok(ping) = client.call("ping", json!({})) else {
+        return Ok(None);
+    };
+    let Some(sup) = ping.get("supervisor").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let kind = sup.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+    let unit = sup.get("unit").and_then(Value::as_str).unwrap_or("unknown");
+    if kind == "systemd" {
+        let cmd_key = if action == "restart" { "restart_command" } else { "stop_command" };
+        let fallback = format!(
+            "sudo systemctl {action} {}",
+            unit.strip_suffix(".service").unwrap_or(unit)
+        );
+        let cmd = sup.get(cmd_key).and_then(Value::as_str).unwrap_or(&fallback);
+        return Err(RpcErr::conflict(format!(
+            "this core is supervised by {kind} ({unit}); run `{cmd}` instead of `summonr core {action}`"
+        ))
+        .with(json!({"supervisor": ping["supervisor"]})));
+    }
+    Ok(Some(format!(
+        "supervisor is {kind} (unit `{unit}`); proceeding with `summonr core {action}`"
+    )))
+}
+
 pub(crate) fn stop_running_core(paths: &Paths) -> Result<bool, RpcErr> {
+    Ok(stop_running_core_with_warning(paths)?.0)
+}
+
+pub(crate) fn stop_running_core_with_warning(paths: &Paths) -> Result<(bool, Option<String>), RpcErr> {
     if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
-        return Ok(false);
+        return Ok((false, None));
     }
     Client::check_core_version(paths);
+    let warning = check_supervisor(paths, "stop")?;
     Client::connect_existing(paths)?.call("shutdown", json!({}))?;
     let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < wait_until
@@ -87,7 +124,7 @@ pub(crate) fn stop_running_core(paths: &Paths) -> Result<bool, RpcErr> {
             "core did not stop in time",
         ));
     }
-    Ok(true)
+    Ok((true, warning))
 }
 
 fn load_config(paths: &Paths) -> Result<Config, RpcErr> {
@@ -267,11 +304,15 @@ fn connect_cold_with_timeout(
 
 pub(crate) fn restart_core(paths: &Paths) -> Result<Value, RpcErr> {
     load_config(paths)?;
+    let warning = check_supervisor(paths, "restart")?;
     let was_running = stop_running_core(paths)?;
     let mut ping = connect_cold(paths)?.call("ping", json!({}))?;
     if let Some(obj) = ping.as_object_mut() {
         obj.insert("restarted".into(), json!(true));
         obj.insert("was_running".into(), json!(was_running));
+        if let Some(w) = warning {
+            obj.insert("warnings".into(), json!([w]));
+        }
     }
     Ok(ping)
 }
@@ -289,16 +330,32 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                 8
             }
         },
-        Some("stop") => match stop_running_core(paths) {
-            Ok(false) => finish(Ok(json!({"running":false})), op.json, |_| {
+        Some("stop") => match stop_running_core_with_warning(paths) {
+            Ok((false, _)) => finish(Ok(json!({"running":false})), op.json, |_| {
                 println!("No core is running.");
             }),
-            Ok(true) => finish(Ok(json!({"stopping":true})), op.json, |_| {
-                println!("The core is stopping.");
-            }),
+            Ok((true, warning)) => {
+                let mut payload = json!({"stopping": true});
+                if let Some(w) = &warning {
+                    payload["warnings"] = json!([w]);
+                }
+                finish(Ok(payload), op.json, |_| {
+                    if let Some(w) = &warning {
+                        eprintln!("warning: {w}");
+                    }
+                    println!("The core is stopping.");
+                })
+            }
             Err(e) => finish(Err(e), op.json, |_| {}),
         },
         Some("restart") => finish(restart_core(paths), op.json, |d| {
+            if let Some(ws) = d["warnings"].as_array() {
+                for w in ws {
+                    if let Some(msg) = w.as_str() {
+                        eprintln!("warning: {msg}");
+                    }
+                }
+            }
             if d["was_running"].as_bool().unwrap_or(false) {
                 println!(
                     "The core restarted: pid {}, socket {}.",
@@ -355,6 +412,13 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     if d["config_loaded"] == false { " (none; defaults)" } else { "" }
                 );
                 println!("  ollama  {}", s(d, "ollama_url"));
+                if let Some(sup) = d["supervisor"].as_object() {
+                    println!(
+                        "  supervisor {} ({})",
+                        sup.get("kind").and_then(Value::as_str).unwrap_or("unknown"),
+                        sup.get("unit").and_then(Value::as_str).unwrap_or("unknown"),
+                    );
+                }
                 if let Some(warning) = d["saved_ritual_warning"].as_str() {
                     println!("  {warning}");
                 }
@@ -528,6 +592,7 @@ mod tests {
         };
         // Open the winning core so `core.lock` is held before `core.sock` exists.
         let winning = core::Core::open(paths.clone()).unwrap();
+        winning.clear_supervisor();
         assert!(
             std::os::unix::net::UnixStream::connect(paths.socket()).is_err(),
             "socket is not bound yet while core is initializing"

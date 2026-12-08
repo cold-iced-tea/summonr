@@ -25,9 +25,9 @@ In addition to one dynamic `ritual_<name>` shortcut tool per allowed ritual, Sum
 | `simulate_ritual` | Run a saved ritual with all writes simulated (never performed or held). |
 | `record_ritual` | Run a saved ritual and record model/tool calls into a named core-managed cassette. |
 | `replay_ritual` | Replay a saved ritual offline from a recorded named cassette (all writes simulated). |
-| `check_run` | Get a run's state and result, optionally waiting up to `wait_seconds`. |
-| `get_record` | Get a run's full record and bounded event trace (supports `result_offset` / `result_limit`). |
-| `stop_run` | Ask a running ritual to stop; completed work is kept. |
+| `check_run` | Get a run's state and result, optionally waiting up to `wait_seconds`. Accepts a full `run_id` or a unique prefix of at least 8 hex characters (with or without `s-`) among runs visible to the caller. |
+| `get_record` | Get a run's full record and bounded event trace (supports `result_offset` / `result_limit` and unique 8+ hex `run_id` prefixes). |
+| `stop_run` | Ask a running ritual to stop; completed work is kept (accepts unique 8+ hex `run_id` prefixes). |
 | `list_held_actions` | List held write petitions waiting for owner approval (read-only). |
 | `list_fences` | List external-effect write guards for a run or recent runs (read-only). |
 | `compile_ritual` | Validate and type-check an inline ritual definition offline without saving or reading host files. |
