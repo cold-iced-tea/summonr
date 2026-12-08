@@ -1,12 +1,16 @@
 # Spending pools
 
-**Mana** caps one run. A **spending pool** caps many: a standing cost budget over a rolling window, declared by the owner in `config.yaml`.
+**Mana** caps one run. A **spending pool** caps many: a standing budget for `cost`, `tokens`, `requests`, and/or `time` over a rolling window, declared by the owner in `config.yaml`.
 
 ```yaml
 pools:
   compute:
-    cost: "$50"            # the budget
+    cost: "$50"            # optional monetary budget (declare at least one of cost/tokens/requests/time)
+    tokens: 500000         # optional token budget over the window
+    requests: 200          # optional model-request budget over the window
+    time: 2h               # optional wall-clock time budget over the window
     every: 30d             # a rolling window: whole days (30d) or a duration (12h)
+    warn_at: [50, 80]      # optional percentage watermarks (default [50, 80]; [] disables)
     kind: production       # production (default) or exploration (for experiment sweep)
     expires: "2027-01-01"  # optional UTC expiry date (YYYY-MM-DD); stops new draws after it
     owner: team-ops        # optional residual claimant / owner recorded on each draw
@@ -48,14 +52,24 @@ shadow_costs:
 
 - **Reported, never charged against pools.** Shadow costs are recorded on `summons`, on `pool_draws`, and summed in `summonr pool list`, and they are added to `mean_total_cost_microusd` when `experiment weigh` ranks variants. They are **never deducted from a pool's `remaining_microusd`** or a sweep's `max_cost`, so a pool's remainder always reflects real money.
 
+## Watermarks (`warn_at:`)
+
+Each pool defaults to `warn_at: [50, 80]` (percentages of any declared budget dimension: `cost`, `tokens`, `requests`, or `time`). The first time a pool crosses each threshold within its rolling window, Summonr:
+
+- Appends a structured `pool.watermark` event onto the run that crossed it (sealed into the run's epitaph).
+- Appends a signed `pool.watermark` warning entry to `audit_log`.
+- Shows the crossed watermark in `summonr pool list` (and `watermarks` in `pool list --json`).
+
+**No change in behaviour:** crossing a watermark is purely a signal—going over budget still ends the run as `exhausted`, and nothing switches models automatically. Set `warn_at: []` on a pool to disable watermarks.
+
 ## How a pool binds
 
-- **At dispatch,** a run's cost ceiling becomes the smallest of its own `mana.cost` and the remainder of every pool that matches it. From there the run's meter enforces it like any `mana.cost`: work past the ceiling ends the run as `exhausted` (exit `10`).
+- **At dispatch,** a run's ceiling for each declared dimension (`cost`, `tokens`, `requests`, `time`) becomes the smallest of its own `mana` and the remainder of every pool that matches it. From there the run's meter enforces it like any `mana` cap: work past the ceiling ends the run as `exhausted` (exit `10`).
 - **Remainder** = budget, minus what runs in the window spent, minus what running runs have reserved.
-- **Reservations.** A run reserves its ceiling when it starts. When it ends, the reservation becomes its recorded cost, so two runs starting together can't both spend the last dollar. A ritual without `mana.cost` reserves the pool's whole remainder while it runs, so set `mana.cost` on rituals that share a pool and should run in parallel.
-- **Unpriced models are refused,** exactly as under `mana.cost`: a run with a cost ceiling refuses a model without a `pricing:` entry, before dispatch. An ended run whose cost is unknown counts at its full reservation.
+- **Reservations.** A run reserves its ceiling for each declared dimension when it starts, under one lock, so parallel runs can't overspend `cost`, `tokens`, `requests`, or `time`. When it ends, each reservation becomes its recorded usage. A ritual without a per-run `mana` cap on a dimension reserves the pool's whole remainder while it runs, so set per-run `mana` caps on rituals that share a pool and should run in parallel.
+- **Unpriced models are refused under `cost:` pools,** exactly as under `mana.cost`: a run with a cost ceiling refuses a model without a `pricing:` entry, before dispatch. Pools that bound only `tokens`, `requests`, or `time` do not require `pricing:`.
 - **Children draw through their root.** A child run already charges every ancestor's meter.
-- **Free work still runs.** A dry pool refuses model requests, not deterministic steps that cost nothing.
+- **Free work still runs.** A dry `cost` pool refuses paid model requests and priced operations, not deterministic steps that cost nothing.
 
 Only the owner edits `config.yaml`, so only the owner creates, widens or removes a pool. A pool only ever lowers a ceiling, and a ritual can't opt out of one that matches it.
 
@@ -89,8 +103,7 @@ $ summonr pool list
 
 ## Limits
 
-- **One request can overrun.** Summonr learns a prompt's size only after inference, so the last request admitted under a pool can cost more than the pool had left; every run after it is refused. Cap generation with `max_output_tokens` and keep prompts bounded to keep the overrun small. See [Not built yet](../../not-built-yet.md).
-- **Dollars only.** Pools bound cost. Local models priced at `$0` never drain a pool; bound them with per-run `mana.requests` and `mana.tokens`.
+- **One request can overrun.** Summonr learns a prompt's size only after inference, so the last request admitted under a `cost` or `tokens` pool can use more than the pool had left; every run after it is refused. Cap generation with `max_output_tokens` and keep prompts bounded to keep the overrun small. See [Not built yet](../../not-built-yet.md).
 - **Rolling windows,** not calendar months.
 
 Next: [What Summonr does not claim](limits.md) · Back to [Abjuration](index.md).
