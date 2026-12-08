@@ -13,8 +13,8 @@ fn fixture(name: &str) -> String {
 fn parses_pandaemonium_fixture() {
     let realm = parse_realm(&fixture("pandaemonium.yaml")).expect("valid realm fixture");
     assert_eq!(realm.name, "Pandæmonium");
-    assert_eq!(realm.offices.len(), 7);
-    let names: Vec<&str> = realm.offices.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(realm.daemons.len(), 7);
+    let names: Vec<&str> = realm.daemons.iter().map(|o| o.name.as_str()).collect();
     assert_eq!(
         names,
         [
@@ -27,9 +27,9 @@ fn parses_pandaemonium_fixture() {
             "Vassago"
         ]
     );
-    assert_eq!(realm.offices[0].familiar, "lilith");
-    assert_eq!(realm.offices[0].twin, "draws sigils");
-    assert_eq!(realm.offices[0].motif, [" ▲ ▲ ▲ ", " ╰─☾─╯ ", "  ╱ ╲  "]);
+    assert_eq!(realm.daemons[0].familiar, "lilith");
+    assert_eq!(realm.daemons[0].twin, "draws sigils");
+    assert_eq!(realm.daemons[0].motif, [" ▲ ▲ ▲ ", " ╰─☾─╯ ", "  ╱ ╲  "]);
     let adv = realm.adversary.expect("adversary");
     assert_eq!(adv.name, "Shaitan");
     assert_eq!(adv.twin, "the adversary");
@@ -39,7 +39,7 @@ fn parses_pandaemonium_fixture() {
 fn motif_rows_must_be_seven_chars() {
     let err = parse_realm(&fixture("bad-motif.yaml")).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("Lilith"), "should name office: {msg}");
+    assert!(msg.contains("Lilith"), "should name daemon: {msg}");
     assert!(
         msg.contains("row 2") || msg.contains("row 1"),
         "should name row: {msg}"
@@ -48,7 +48,7 @@ fn motif_rows_must_be_seven_chars() {
     // Multibyte UTF-8 characters (7 chars, >7 bytes) must pass.
     let unicode_ok = r#"
 realm: UnicodeOk
-offices:
+daemons:
   - name: Moon
     twin: watches
     familiar: moon
@@ -67,7 +67,7 @@ fn unknown_key_is_an_error() {
 }
 
 #[test]
-fn duplicate_office_name_is_an_error() {
+fn duplicate_daemon_name_is_an_error() {
     let err = parse_realm(&fixture("duplicate.yaml")).unwrap_err();
     assert!(err.to_string().contains("Lilith"), "{err}");
 }
@@ -76,7 +76,7 @@ fn duplicate_office_name_is_an_error() {
 fn duplicate_familiar_is_an_error() {
     let yaml = r#"
 realm: DupFam
-offices:
+daemons:
   - name: One
     twin: first
     familiar: shared

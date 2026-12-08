@@ -93,7 +93,7 @@ fn only_existing_familiars_have_bodies() {
             .filter(|i| matches!(i.body, Some(Body::Familiar(_))))
             .count(),
         2,
-        "seven offices in the realm file, two familiars that exist"
+        "seven daemons in the realm file, two familiars that exist"
     );
 }
 

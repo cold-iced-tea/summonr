@@ -1,5 +1,5 @@
-realm: DuplicateOffice
-offices:
+realm: DuplicateDaemon
+daemons:
   - name: Lilith
     twin: draws sigils
     familiar: lilith

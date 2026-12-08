@@ -10,14 +10,14 @@ pub struct RealmFile {
     #[serde(rename = "realm")]
     pub name: String,
     #[serde(default)]
-    pub offices: Vec<Office>,
+    pub daemons: Vec<Daemon>,
     #[serde(default)]
     pub adversary: Option<Adversary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Office {
+pub struct Daemon {
     pub name: String,
     pub twin: String,
     pub familiar: String,
@@ -71,38 +71,38 @@ pub fn parse_realm(yaml: &str) -> Result<RealmFile, RealmError> {
 
     let mut seen_names = HashSet::new();
     let mut seen_familiars = HashSet::new();
-    for office in &parsed.offices {
-        if office.name.trim().is_empty() {
-            return Err(RealmError::new("office name must not be empty", None));
+    for daemon in &parsed.daemons {
+        if daemon.name.trim().is_empty() {
+            return Err(RealmError::new("daemon name must not be empty", None));
         }
-        if office.familiar.trim().is_empty() {
+        if daemon.familiar.trim().is_empty() {
             return Err(RealmError::new(
-                format!("office `{}` must name a familiar", office.name),
+                format!("daemon `{}` must name a familiar", daemon.name),
                 None,
             ));
         }
-        if !seen_names.insert(office.name.as_str()) {
+        if !seen_names.insert(daemon.name.as_str()) {
             return Err(RealmError::new(
-                format!("duplicate office name `{}`", office.name),
+                format!("duplicate daemon name `{}`", daemon.name),
                 None,
             ));
         }
-        if !seen_familiars.insert(office.familiar.as_str()) {
+        if !seen_familiars.insert(daemon.familiar.as_str()) {
             return Err(RealmError::new(
                 format!(
-                    "duplicate familiar `{}` across offices (at `{}`)",
-                    office.familiar, office.name
+                    "duplicate familiar `{}` across daemons (at `{}`)",
+                    daemon.familiar, daemon.name
                 ),
                 None,
             ));
         }
-        for (idx, row) in office.motif.iter().enumerate() {
+        for (idx, row) in daemon.motif.iter().enumerate() {
             let count = row.chars().count();
             if count != 7 {
                 return Err(RealmError::new(
                     format!(
-                        "office `{}` motif row {} has {} characters (expected 7)",
-                        office.name,
+                        "daemon `{}` motif row {} has {} characters (expected 7)",
+                        daemon.name,
                         idx + 1,
                         count
                     ),
