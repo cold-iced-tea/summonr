@@ -1,13 +1,14 @@
 mod paint;
 
 use gpui::{prelude::*, *};
-use paint::{hit_test, render_scene, PanelFonts};
+use paint::{render_scene, PanelFonts};
+use panels_model::nucleus::{hit, layout_nucleus, Body, Ink, NucleusScene};
+use panels_model::space::Camera;
 use panels_model::{
-    apply_demo, build_realm, fetch_envelopes, layout_circle, load_realm, parse_demo, parse_realm,
-    summonr_bin, CircleScene, DemoEvent, HitTarget, Realm, RealmError, RealmFile,
+    build_realm, fetch_envelopes, load_realm, parse_realm, summonr_bin, Realm, RealmError,
+    RealmFile,
 };
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,6 @@ use std::time::{Duration, Instant};
 const FONT_IM_FELL: &[u8] = include_bytes!("../assets/fonts/IMFellEnglish-Regular.ttf");
 const FONT_IM_FELL_SC: &[u8] = include_bytes!("../assets/fonts/IMFellEnglishSC-Regular.ttf");
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-const DEMO_SCRIPT: &str = include_str!("../../panels-model/demo/pandaemonium.jsonl");
 
 const USAGE: &str = "usage: summonr-panels circle [--demo]";
 
@@ -113,21 +113,27 @@ fn register_fonts(cx: &App) -> PanelFonts {
     }
 }
 
+struct Drag {
+    last: Point<Pixels>,
+    distance: f32,
+}
+
 struct CircleView {
     realm: Realm,
-    demo_script: Option<Vec<DemoEvent>>,
+    demo: bool,
     reduced_motion: bool,
     started_at: Instant,
-    selected: Option<HitTarget>,
+    selected: Option<Body>,
     focus: FocusHandle,
-    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    last_scene: Rc<Cell<Option<CircleScene>>>,
+    scene: Rc<NucleusScene>,
+    camera: Camera,
+    drag: Option<Drag>,
 }
 
 impl CircleView {
     fn new(
         initial_realm: Realm,
-        demo_script: Option<Vec<DemoEvent>>,
+        demo: bool,
         reduced_motion: bool,
         start_polling: bool,
         window: &mut Window,
@@ -150,6 +156,19 @@ impl CircleView {
                     .await;
                 let keep_going = this
                     .update(cx, |view, cx| {
+                        if let Some(Body::Familiar(index)) = view.selected {
+                            view.selected = view
+                                .realm
+                                .slots
+                                .get(index)
+                                .and_then(|old| {
+                                    snapshot
+                                        .slots
+                                        .iter()
+                                        .position(|slot| slot.familiar == old.familiar)
+                                })
+                                .map(Body::Familiar);
+                        }
                         view.realm = snapshot;
                         cx.notify();
                     })
@@ -177,106 +196,361 @@ impl CircleView {
 
         Self {
             realm: initial_realm,
-            demo_script,
+            demo,
             reduced_motion,
             started_at: Instant::now(),
             selected: None,
             focus,
-            bounds: Rc::new(Cell::new(None)),
-            last_scene: Rc::new(Cell::new(None)),
+            scene: Rc::new(NucleusScene { items: Vec::new() }),
+            camera: Camera::default(),
+            drag: None,
         }
     }
 
-    fn current_realm(&self, t_ms: u64) -> Realm {
-        let mut realm = self.realm.clone();
-        if let Some(script) = &self.demo_script {
-            apply_demo(&mut realm, script, t_ms);
+    fn toggle_demo(&mut self) {
+        if self.demo
+            && self.selected.as_ref().is_some_and(|body| {
+                self.scene
+                    .items
+                    .iter()
+                    .any(|item| item.demo && item.body.as_ref() == Some(body))
+            })
+        {
+            self.selected = None;
         }
-        realm
+        self.demo = !self.demo;
     }
 
-    fn status_line(&self) -> Option<String> {
-        let target = self.selected?;
-        match target {
-            HitTarget::Magus => {
-                let label = if self.realm.plain { "You" } else { "The Magus" };
-                Some(format!("{label} · opens in a later panel"))
+    fn selected_lines(&self) -> Option<Vec<String>> {
+        let owner = if self.realm.plain { "You" } else { "The Magus" };
+        let witness = if self.realm.plain {
+            "Witness"
+        } else {
+            "the Oratory"
+        };
+        let history_label = if self.realm.plain {
+            "Ended runs"
+        } else {
+            "Graveyard"
+        };
+        let realm = &self.realm;
+        Some(match self.selected.as_ref()? {
+            Body::Nucleus => vec![
+                format!("{owner} · the core"),
+                format!(
+                    "{} running · {} petitions",
+                    realm.active_runs.len(),
+                    realm.magus.petitions_total
+                ),
+                format!(
+                    "{history_label} {} · chain #{}",
+                    realm.chain.graveyard, realm.chain.count
+                ),
+            ],
+            Body::Familiar(index) => {
+                let slot = realm.slots.get(*index)?;
+                let mut lines = vec![format!("{} · familiar {}", slot.name, slot.familiar)];
+                if slot.revoked {
+                    lines.push("Revoked".into());
+                }
+                let granted = if slot.granted.is_empty() {
+                    "nothing".into()
+                } else {
+                    slot.granted.join(", ")
+                };
+                let count = realm
+                    .graveyard_runs
+                    .iter()
+                    .filter(|run| run.familiar.as_deref() == Some(&slot.familiar))
+                    .count();
+                lines.push(format!("Granted: {granted}"));
+                lines.push(format!("{history_label}: {count}"));
+                lines.push("Opens its domain window (later panel)".into());
+                lines
             }
-            HitTarget::Slot(idx) => self
-                .realm
-                .slots
-                .get(idx)
-                .map(|slot| format!("{} · opens in a later panel", slot.name)),
-        }
+            Body::Ember(id) => {
+                let run = realm.graveyard_runs.iter().find(|run| &run.id == id)?;
+                vec![
+                    format!("{} · {}", run.ritual, run.outcome),
+                    format!("Run {}", run.id),
+                    format!(
+                        "By {} · {} · {} ms · {} tokens",
+                        run.familiar.as_deref().unwrap_or("you"),
+                        clock_time(run.started),
+                        run.ended.saturating_sub(run.started),
+                        run.tokens
+                    ),
+                    "Opens its run's anatomy (next panel)".into(),
+                ]
+            }
+            Body::Run(id) => {
+                if self.demo
+                    && self
+                        .scene
+                        .items
+                        .iter()
+                        .any(|item| item.demo && item.body == self.selected)
+                {
+                    vec!["DEMO · invented run".into(), id.clone()]
+                } else {
+                    let run = realm.active_runs.iter().find(|run| &run.id == id)?;
+                    let mut lines = vec![
+                        format!("{} · running", run.ritual),
+                        format!("Run {}", run.id),
+                        format!("By {}", run.familiar.as_deref().unwrap_or("you")),
+                    ];
+                    if let Some(parent) = &run.parent {
+                        lines.push(format!("Parent {parent}"));
+                    }
+                    lines
+                }
+            }
+            Body::Witness => vec![
+                format!("{witness} · witness"),
+                "Countersigns this core's chain every 15 min".into(),
+                format!(
+                    "Chain head #{} {}",
+                    realm.chain.count,
+                    realm.chain.head.chars().take(12).collect::<String>()
+                ),
+            ],
+        })
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        match key {
-            "q" => {
-                window.remove_window();
-            }
-            "escape" => {
-                self.selected = None;
-                cx.notify();
-            }
-            "0" | "space" => {
-                self.selected = Some(HitTarget::Magus);
-                cx.notify();
-            }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                let idx = (key.as_bytes()[0] - b'1') as usize;
-                if idx < self.realm.slots.len() {
-                    self.selected = Some(HitTarget::Slot(idx));
-                    cx.notify();
-                }
-            }
-            _ => {}
+        match event.keystroke.key.as_str() {
+            "q" => window.remove_window(),
+            "escape" => self.selected = None,
+            "r" => self.camera.reset(),
+            "d" => self.toggle_demo(),
+            "up" => self.camera.turn(0.0, 0.06),
+            "down" => self.camera.turn(0.0, -0.06),
+            "left" => self.camera.turn(-0.08, 0.0),
+            "right" => self.camera.turn(0.08, 0.0),
+            _ => return,
         }
+        cx.notify();
     }
 
-    fn handle_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(bounds) = self.bounds.get() else {
+    fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.drag else {
             return;
         };
-        let scene = self.last_scene.take();
-        if let Some(scene) = scene {
-            let hit = hit_test(&scene, event.position, bounds.origin);
-            self.last_scene.set(Some(scene));
-            self.selected = hit;
-            cx.notify();
+        let delta = event.position - drag.last;
+        drag.last = event.position;
+        let dx = f32::from(delta.x);
+        let dy = f32::from(delta.y);
+        drag.distance += dx.abs() + dy.abs();
+        if event.modifiers.shift {
+            self.camera.turn(0.0, dy * 0.004);
+        } else {
+            self.camera.turn(dx * 0.006, dy * 0.004);
         }
+        cx.notify();
     }
+
+    fn finish_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(drag) = self.drag.take() {
+            let final_delta = position - drag.last;
+            if drag.distance + f32::from(final_delta.x).abs() + f32::from(final_delta.y).abs() < 4.0
+            {
+                self.selected = hit(&self.scene, f32::from(position.x), f32::from(position.y));
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn clock_time(ms: i64) -> String {
+    let seconds = ms.div_euclid(1000).rem_euclid(86400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn heading(text: &str, size: f32, fonts: &PanelFonts) -> Div {
+    let mut chars = text.chars();
+    let initial = chars.next().map(String::from).unwrap_or_default();
+    div()
+        .flex()
+        .items_baseline()
+        .font_family(fonts.display.clone())
+        .text_size(px(size))
+        .text_color(rgb(Ink::Ink.hex()))
+        .child(
+            div()
+                .text_size(px(size * 1.45))
+                .text_color(rgb(Ink::Apricot.hex()))
+                .child(initial),
+        )
+        .child(chars.as_str().to_owned())
+}
+
+fn rail_button(id: &'static str, text: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(9.0))
+        .py(px(3.0))
+        .border_1()
+        .rounded(px(3.0))
+        .border_color(rgb(Ink::Dim.hex()))
+        .hover(|style| style.border_color(rgb(Ink::Violet.hex())))
+        .cursor_pointer()
+        .child(text)
 }
 
 impl Render for CircleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t_ms = if self.reduced_motion {
-            0
-        } else {
-            self.started_at.elapsed().as_millis() as u64
-        };
-        let realm = self.current_realm(t_ms);
-        let vp = window.viewport_size();
-        let w = f32::from(vp.width).max(640.0);
-        let h = f32::from(vp.height).max(400.0);
-        let scene = layout_circle(&realm, w, h, t_ms, self.reduced_motion);
-        self.last_scene.set(Some(scene.clone()));
+        let size = window.viewport_size();
+        let rail_width = (f32::from(size.width) * 0.4).min(400.0);
+        let mut realm = self.realm.clone();
+        realm.demo = self.demo;
+        self.scene = Rc::new(layout_nucleus(
+            &realm,
+            &self.camera,
+            (f32::from(size.width) - rail_width - 40.0).max(1.0),
+            f32::from(size.height),
+            self.started_at.elapsed().as_secs_f32(),
+            self.reduced_motion,
+        ));
 
-        let status = self.status_line();
-        let fonts = cx.global::<PanelFonts>();
-        let content = render_scene(scene, self.selected, status, fonts, self.bounds.clone());
+        let fonts = cx.global::<PanelFonts>().clone();
+        let mut header = div().absolute().left(px(28.0)).top(px(18.0)).child(heading(
+            &realm.title,
+            34.0,
+            &fonts,
+        ));
+        if let Some(notice) = &realm.notice {
+            header = header.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(Ink::Rubric.hex()))
+                    .child(notice.clone()),
+            );
+        }
+        let scene = div().relative().flex_1().min_w_0().h_full().overflow_hidden()
+            .bg(rgb(Ink::Paper.hex()))
+            .cursor(if self.drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+            .on_mouse_down(MouseButton::Left,cx.listener(|view,event: &MouseDownEvent,window,cx| {
+                view.focus.focus(window,cx);
+                view.drag = Some(Drag { last: event.position, distance: 0.0 });
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left,cx.listener(|view,event: &MouseUpEvent,_,cx| view.finish_drag(event.position,cx)))
+            .on_scroll(cx.listener(|view,event: &ScrollEvent,_,cx| {
+                view.camera.zoom(-f32::from(event.delta.pixel_delta(px(24.0)).y)*1.2);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(render_scene(self.scene.clone(),self.selected.clone(),fonts.clone()))
+            .child(header)
+            .child(div().absolute().left(px(28.0)).bottom(px(14.0)).text_size(px(11.0))
+                .text_color(rgb(Ink::Faint.hex()))
+                .child("Drag to turn · Shift-drag or ↑↓ to tilt · wheel to zoom · R reset · D demo · click a body"));
+
+        let mut waiting = div().line_height(px(20.0));
+        if realm.petitions.is_empty() && !self.demo {
+            waiting = waiting.child(
+                div()
+                    .text_color(rgb(Ink::Faint.hex()))
+                    .child("Nothing awaits you."),
+            );
+        }
+        if self.demo {
+            waiting = waiting.child(
+                div()
+                    .text_color(rgb(Ink::Apricot.hex()))
+                    .child("DEMO · 1 invented petition"),
+            );
+        }
+        for p in &realm.petitions {
+            waiting = waiting.child(div().child(format!("{} · {}", p.who, p.text)));
+        }
+        let mut feed = div().line_height(px(20.0));
+        if self.demo && !realm.slots.is_empty() {
+            feed = feed.child(
+                div()
+                    .text_color(rgb(Ink::Apricot.hex()))
+                    .child("DEMO · 3 invented runs at work"),
+            );
+        }
+        for row in &realm.feed {
+            feed = feed.child(div().child(format!(
+                "{}  {}  {}",
+                clock_time(row.at_ms),
+                row.who,
+                row.text
+            )));
+        }
+        let selected = self
+            .selected_lines()
+            .unwrap_or_else(|| vec!["Click a body to view its details.".into()]);
+        let selected = div()
+            .bg(rgb(Ink::Panel.hex()))
+            .border_l_2()
+            .border_color(rgb(Ink::Violet.hex()))
+            .px(px(10.0))
+            .py(px(8.0))
+            .line_height(px(19.0))
+            .children(selected.into_iter().map(|line| div().child(line)));
+        let rail = div()
+            .id("nucleus-rail")
+            .w(px(rail_width))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(rgb(Ink::Rule.hex()))
+            .px(px(20.0))
+            .py(px(22.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(rail_button("demo", "D · demo").on_click(cx.listener(
+                        |view, _, _, cx| {
+                            view.toggle_demo();
+                            cx.notify();
+                        },
+                    )))
+                    .child(rail_button("reset", "R · reset").on_click(cx.listener(
+                        |view, _, _, cx| {
+                            view.camera.reset();
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(heading("Waiting on you", 22.0, &fonts).mt(px(15.0)))
+            .child(waiting)
+            .child(heading("Moving now", 22.0, &fonts).mt(px(15.0)))
+            .child(feed)
+            .child(heading("Selected", 22.0, &fonts).mt(px(15.0)))
+            .child(selected);
 
         div()
             .id("circle-panel")
             .track_focus(&self.focus)
             .size_full()
+            .flex()
+            .font_family(fonts.mono)
+            .text_size(px(12.0))
+            .bg(rgb(Ink::Paper.hex()))
+            .text_color(rgb(Ink::Ink2.hex()))
             .on_key_down(cx.listener(Self::handle_key))
-            .on_mouse_down(
+            .on_mouse_move(cx.listener(|view, event, _, cx| view.drag_to(event, cx)))
+            .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|v, e, _, cx| v.handle_click(e, cx)),
+                cx.listener(|view, _, _, cx| {
+                    view.drag = None;
+                    cx.notify();
+                }),
             )
-            .child(content)
+            .child(scene)
+            .child(div().w(px(40.0)).flex_shrink_0())
+            .child(rail)
     }
 }
 
@@ -296,6 +570,7 @@ fn initial_placeholder_realm(
         magus: Default::default(),
         chain: Default::default(),
         feed: Vec::new(),
+        petitions: Vec::new(),
         plain,
         notice,
         demo,
@@ -338,18 +613,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    let demo_script = if cli.demo {
-        match parse_demo(DEMO_SCRIPT) {
-            Ok(script) => Some(script),
-            Err(err) => {
-                eprintln!("summonr-panels: invalid bundled demo feed: {err}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
-
     let reduced_motion = reduced_motion_enabled();
     let realm_file = load_configured_realm();
     let initial = initial_placeholder_realm(realm_file, cli.demo);
@@ -365,9 +628,8 @@ fn main() {
         })
         .detach();
         let initial_realm = initial.clone();
-        let demo_for_view = demo_script.clone();
         if let Err(err) = cx.open_window(window_options(&title, cx), |w, cx| {
-            cx.new(|cx| CircleView::new(initial_realm, demo_for_view, reduced_motion, true, w, cx))
+            cx.new(|cx| CircleView::new(initial_realm, cli.demo, reduced_motion, true, w, cx))
         }) {
             eprintln!("summonr-panels: failed to open window: {err}");
             cx.quit();
@@ -395,12 +657,6 @@ mod tests {
         assert!(parse_cli_args(&[]).is_err());
         assert!(parse_cli_args(&["petitions".into()]).is_err());
         assert!(parse_cli_args(&["circle".into(), "--unknown".into()]).is_err());
-    }
-
-    #[::core::prelude::v1::test]
-    fn bundled_demo_script_parses() {
-        let events = parse_demo(DEMO_SCRIPT).expect("bundled demo script");
-        assert!(!events.is_empty());
     }
 
     #[::core::prelude::v1::test]
@@ -433,6 +689,7 @@ mod tests {
                     graveyard: 1,
                 },
                 feed: Vec::new(),
+                petitions: Vec::new(),
                 plain: true,
                 notice: None,
                 demo: false,
@@ -442,21 +699,65 @@ mod tests {
             };
             let win = cx
                 .open_window(window_options("Summonr", cx), |w, cx| {
-                    cx.new(|cx| CircleView::new(realm, None, true, false, w, cx))
+                    cx.new(|cx| CircleView::new(realm, false, true, false, w, cx))
                 })
                 .expect("open headless circle window");
 
-            win.update(cx, |view, _, _| {
+            win.update(cx, |view, _, cx| {
                 assert!(view.selected.is_none());
-                view.selected = Some(HitTarget::Slot(0));
-                assert_eq!(
-                    view.status_line().as_deref(),
-                    Some("alpha · opens in a later panel")
+                let centre = point(px(500.0), px(400.0));
+                view.scene = Rc::new(layout_nucleus(
+                    &view.realm,
+                    &view.camera,
+                    1000.0,
+                    800.0,
+                    0.0,
+                    true,
+                ));
+                view.drag = Some(Drag {
+                    last: centre,
+                    distance: 0.0,
+                });
+                view.finish_drag(centre, cx);
+                assert_eq!(view.selected, Some(Body::Nucleus));
+
+                view.drag = Some(Drag {
+                    last: centre,
+                    distance: 0.0,
+                });
+                let destination = centre + point(px(20.0), px(10.0));
+                view.drag_to(
+                    &MouseMoveEvent {
+                        position: destination,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                    },
+                    cx,
                 );
-                view.selected = Some(HitTarget::Magus);
+                view.finish_drag(destination, cx);
+                assert_eq!(view.camera.yaw, Camera::default().yaw);
+                assert!(view.camera.pitch > Camera::default().pitch);
+                assert_eq!(view.selected, Some(Body::Nucleus));
+                view.toggle_demo();
+                assert!(view.demo);
+                view.toggle_demo();
+                assert!(!view.demo);
+                view.selected = Some(Body::Familiar(0));
                 assert_eq!(
-                    view.status_line().as_deref(),
-                    Some("You · opens in a later panel")
+                    view.selected_lines()
+                        .map(|lines| lines[0].clone())
+                        .as_deref(),
+                    Some("alpha · familiar alpha")
+                );
+                view.selected = Some(Body::Nucleus);
+                assert_eq!(
+                    view.selected_lines()
+                        .map(|lines| lines[0].clone())
+                        .as_deref(),
+                    Some("You · the core")
                 );
             })
             .unwrap();

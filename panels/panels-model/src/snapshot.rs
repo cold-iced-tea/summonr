@@ -24,6 +24,7 @@ pub struct Realm {
     pub magus: MagusState,
     pub chain: ChainState,
     pub feed: Vec<FeedItem>,
+    pub petitions: Vec<FeedItem>,
     pub plain: bool,
     pub notice: Option<String>,
     pub demo: bool,
@@ -164,6 +165,7 @@ pub fn build_realm(env: &Envelopes, realm: Option<Result<RealmFile, RealmError>>
             magus: MagusState::default(),
             chain: ChainState::default(),
             feed: Vec::new(),
+            petitions: Vec::new(),
             plain,
             notice: Some(format!("core unreachable: {err}")),
             demo: false,
@@ -303,6 +305,7 @@ pub fn build_realm(env: &Envelopes, realm: Option<Result<RealmFile, RealmError>>
         });
     }
 
+    let mut petitions = Vec::new();
     for petition in env.petitions["data"].as_array().into_iter().flatten() {
         if petition["status"].as_str().unwrap_or("pending") != "pending" {
             continue;
@@ -315,11 +318,13 @@ pub fn build_realm(env: &Envelopes, realm: Option<Result<RealmFile, RealmError>>
         let op = petition["operation"].as_str().unwrap_or("action");
         let step = petition["step"].as_str().unwrap_or("step");
         let id = petition["id"].as_str().unwrap_or("");
-        feed.push(FeedItem {
+        let row = FeedItem {
             at_ms: petition["created"].as_i64().unwrap_or(0),
             who: who_for(petition["familiar"].as_str(), &slots),
             text: format!("holds {op} at {step} · {id}"),
-        });
+        };
+        feed.push(row.clone());
+        petitions.push(row);
     }
 
     feed.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| b.text.cmp(&a.text)));
@@ -343,6 +348,7 @@ pub fn build_realm(env: &Envelopes, realm: Option<Result<RealmFile, RealmError>>
         magus,
         chain,
         feed,
+        petitions,
         plain,
         notice,
         demo: false,

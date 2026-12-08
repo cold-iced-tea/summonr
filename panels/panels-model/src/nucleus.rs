@@ -336,15 +336,20 @@ pub fn layout_nucleus(
         true,
     );
     let waiting = realm.magus.petitions_total;
-    let message = if waiting == 0 {
-        "Nothing awaits you".to_string()
-    } else {
-        format!("◇ {waiting} waiting on you")
+    let message = match (waiting, realm.demo) {
+        (0, false) => "Nothing awaits you".into(),
+        (0, true) => "◇ 1 demo petition".into(),
+        (count, false) => format!("◇ {count} waiting on you"),
+        (count, true) => format!("◇ {count} waiting on you · 1 demo petition"),
     };
     nucleus.text(
         [origin.x, origin.y + 100.0 * origin.scale],
         message,
-        if waiting > 0 { Apricot } else { Mute },
+        if waiting > 0 || realm.demo {
+            Apricot
+        } else {
+            Mute
+        },
         Mono,
         12.0,
         true,
