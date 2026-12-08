@@ -6,13 +6,16 @@ use super::*;
 
 impl Core {
     /// Spent (by ended runs) and reserved (by running ones) in `pool` since `since`.
-    /// An ended run with no recorded cost, or a pruned one, counts at its reservation.
+    /// An ended run that made no model request and paid no price spent nothing.
+    /// One whose cost is otherwise unknown, or a pruned one, counts at its reservation.
     fn pool_usage(db: &Connection, pool: &str, since: i64) -> rusqlite::Result<(u64, u64)> {
         db.query_row(
             "SELECT
                COALESCE(SUM(CASE WHEN s.id IS NULL THEN d.reserved
                                  WHEN s.ended IS NULL THEN 0
-                                 ELSE COALESCE(s.cost_microusd, d.reserved) END), 0),
+                                 WHEN s.cost_microusd IS NOT NULL THEN s.cost_microusd
+                                 WHEN s.requests = 0 THEN 0
+                                 ELSE d.reserved END), 0),
                COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.ended IS NULL THEN d.reserved ELSE 0 END), 0)
              FROM pool_draws d LEFT JOIN summons s ON s.id = d.summon
              WHERE d.pool = ?1 AND d.at >= ?2",

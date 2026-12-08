@@ -86,6 +86,20 @@ fn priced_operations_draw_from_pools() {
 }
 
 #[test]
+fn a_refused_priced_operation_leaves_the_pool_untouched() {
+    let h = priced_home("pools:\n  ops:\n    cost: \"$0.20\"\n    every: 1d\n    rituals: [poke]\n");
+    pokes(&h, 1, json!({}), false);
+    grant(&h);
+    for _ in 0..2 {
+        let out = h.run(json!({"target": "poke"}));
+        assert_eq!(out["outcome"], "exhausted", "{out}");
+    }
+    let pools = h.call("pool_list", json!({})).unwrap();
+    assert_eq!(pools[0]["spent_microusd"], 0, "{pools}");
+    assert_eq!(pools[0]["remaining_microusd"], 200_000, "{pools}");
+}
+
+#[test]
 fn malformed_costs_fail_config_load() {
     for bad in [
         "costs:\n  \"cmd:missing\": \"$1\"\n",

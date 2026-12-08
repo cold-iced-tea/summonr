@@ -1,0 +1,43 @@
+ritual: rented-gpu
+description: Rent the cheapest GPU on Vast.ai that matches the owner's search, wait until it runs, and always destroy it.
+mana: {requests: 0, tool_calls: 12, time: 2h, cleanup_time: 3m, cost: "$1.00"}
+reagents:
+  cmd: {select: [read, write]}
+  data: {select: [get, compare, assert]}
+requires:
+  - {reagent: cmd, action: read, on: {command: vast-offers}}
+  - {reagent: cmd, action: read, on: {command: vast-wait}}
+  - {reagent: cmd, action: write, on: {command: vast-rent}}
+  - {reagent: cmd, action: write, on: {command: vast-destroy}}
+steps:
+  - id: offers
+    operation: cmd.read
+    arguments: {command: vast-offers, params: {}}
+  - id: offer
+    operation: data.get
+    arguments: {value: "${steps.offers.output.json}", path: "/0/id", default: null}
+  - id: found
+    operation: data.compare
+    arguments: {left: "${steps.offer.output}", right: null, operator: ne}
+  - id: have_offer
+    operation: data.assert
+    arguments: {condition: "${steps.found.output}", message: "no offer matches the owner's search"}
+  # Priced at $1.00 under `costs:`; charged to this run and the rented-gpu pool before it runs.
+  - id: rent
+    operation: cmd.write
+    arguments: {command: vast-rent, params: {offer: "${steps.offer.output}"}}
+  - id: up
+    operation: cmd.read
+    arguments: {command: vast-wait, params: {instance: "${steps.rent.output.json.new_contract}"}}
+  # Your work goes here, as further steps or a child ritual, using
+  # ${steps.rent.output.json.new_contract} and ${steps.up.output.json}.
+finally:
+  # Whatever happened above, a machine that was rented is destroyed.
+  - if: steps.rent.status == "returned" and steps.rent.output.json.new_contract != null
+    then:
+      - id: destroy
+        operation: cmd.write
+        arguments: {command: vast-destroy, params: {instance: "${steps.rent.output.json.new_contract}"}}
+return:
+  instance: "${steps.rent.output.json.new_contract}"
+  status: "${steps.up.output.json.actual_status}"

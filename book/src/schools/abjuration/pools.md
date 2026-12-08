@@ -40,6 +40,8 @@ costs:
 - An unauthorized operation is never charged. A simulated write is free.
 - `cmd:NAME` must name a command under `commands:`; config load refuses anything else.
 
+[Example 12](https://github.com/cold-iced-tea/summonr/tree/master/examples/12-rented-gpu) rents a Vast.ai GPU this way and destroys it in `finally`.
+
 ## Seeing a pool
 
 ```console
