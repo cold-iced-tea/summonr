@@ -142,11 +142,15 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "graveyard",
-        usage: "history [--children RUN [--recursive]] [--json]",
-        flags: &["--children", "--recursive", "--json"],
-        examples: &["summonr history --json", "summonr history --children s-1234 --recursive"],
+        usage: "history [--limit N] [--before ID] [--children RUN [--recursive]] [--json]",
+        flags: &["--limit", "--before", "--children", "--recursive", "--json"],
+        examples: &[
+            "summonr history --json",
+            "summonr history --limit 100 --before s-1234 --json",
+            "summonr history --children s-1234 --recursive",
+        ],
         data: &[("[]", "summons: {id, ritual, status, outcome, started, ended, …}")],
-        exits: &[],
+        exits: &[(3, "no such summon (for --before)")],
     },
     Spec {
         verb: "banish",

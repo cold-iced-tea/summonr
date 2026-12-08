@@ -1620,12 +1620,39 @@ impl Core {
                 let p: requests::List = decode(p)?;
                 let limit = i64::from(p.limit);
                 Ok(Value::Array(match p.scope {
-                    requests::ListScope::Ended => self.summons(
-                        "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC, rowid DESC",
-                        "",
-                        limit,
-                        false,
-                    ),
+                    requests::ListScope::Ended => {
+                        if let Some(before) = p.before.as_deref() {
+                            let cursor: Option<(String, Option<i64>)> = self
+                                .db
+                                .lock()
+                                .unwrap()
+                                .query_row(
+                                    "SELECT status, ended FROM summons WHERE id = ?1",
+                                    params![before],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()
+                                .map_err(storage_error)?;
+                            let (status, ended) = cursor.ok_or_else(|| {
+                                RpcErr::not_found(format!(
+                                    "no summon `{before}`; `summonr graveyard` lists ended summons"
+                                ))
+                            })?;
+                            let Some(before_ended) = ended.filter(|_| status == "ended") else {
+                                return Err(RpcErr::invalid(format!(
+                                    "summon `{before}` has not ended yet"
+                                )));
+                            };
+                            self.db.summons_ended_before(before_ended, before, limit)
+                        } else {
+                            self.summons(
+                                "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC, id DESC",
+                                "",
+                                limit,
+                                false,
+                            )
+                        }
+                    }
                     requests::ListScope::Children if p.recursive => {
                         let root = p.summon.as_deref().expect("validated child scope");
                         self.summons(

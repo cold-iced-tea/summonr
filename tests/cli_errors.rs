@@ -615,3 +615,30 @@ fn removed_terminal_ui_commands_are_unknown_and_no_args_prints_help() {
         );
     }
 }
+
+#[test]
+fn history_limit_rejects_zero_and_over_1000() {
+    let home = Home::new();
+    for bad in ["0", "1001"] {
+        let err = home.error(&["history", "--limit", bad, "--json"]);
+        assert_eq!(err["code"], "invalid_syntax", "--limit {bad}: {err}");
+        let err_kw = home.error(&["history", "limit", bad, "--json"]);
+        assert_eq!(err_kw["code"], "invalid_syntax", "limit {bad}: {err_kw}");
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .current_dir(&home.0)
+        .args(["history", "--before", "s-unknown", "--json"])
+        .output()
+        .unwrap();
+    let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .args(["core", "stop", "--json"])
+        .output();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {output:?}"));
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+}

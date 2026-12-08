@@ -55,6 +55,10 @@ pub struct Op {
     pub children: Option<String>,
     /// With `children`: every descendant as a tree (`recursive` / `--recursive`).
     pub recursive: bool,
+    /// With `graveyard` / `history`: how many ended summons to return (1..=1000).
+    pub limit: Option<u32>,
+    /// With `graveyard` / `history`: only summons that ended before this summon ID.
+    pub before: Option<String>,
     /// A pact a familiar may call under, for `familiar allow`.
     pub pact: Option<String>,
     /// A provider a familiar may probe.
@@ -763,6 +767,16 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
         "With history children: the whole tree of descendants, with requests and tokens",
     ),
     (
+        "limit N",
+        "--limit N",
+        "With history: how many ended summons, 1 to 1000",
+    ),
+    (
+        "before ID",
+        "--before ID",
+        "With history: only summons that ended before this one",
+    ),
+    (
         "baseline",
         "--baseline",
         "Record the account as the baseline",
@@ -879,6 +893,7 @@ impl<'a> Cur<'a> {
         match self.verb {
             "grant" => matches!(tok, "confirm" | "hash"),
             "fence" => tok == "pending",
+            "graveyard" => matches!(tok, "limit" | "before"),
             "invoke" | "rehearse" => tok == "strict",
             "petition" => self.subcommand() == Some("permit") && tok == "unbound",
             "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries" | "benchmark"),
@@ -1285,6 +1300,14 @@ fn validate_command_constraints(
     if op.children.is_some() && op.verb != "graveyard" {
         return Err(cur.err(cur.clause_index("children"), "`children` lists a run's child summons only with history", "history children s-1234"));
     }
+    if op.children.is_some() && (op.limit.is_some() || op.before.is_some()) {
+        let clause = if op.limit.is_some() { "limit" } else { "before" };
+        return Err(cur.err(
+            cur.clause_index(clause),
+            "`limit` and `before` apply only to ended summons, not `children`",
+            "history --limit 40 --before s-1234",
+        ));
+    }
     if let Some(k) = op.arg_files.keys().find(|k| op.args.contains_key(*k)) {
         return Err(cur.err(
             last,
@@ -1636,6 +1659,16 @@ fn parse_clauses(
                     return Err(cur.err(pos, "seq is given more than once", ""));
                 }
             }
+            "limit" => {
+                let v = value(cur, pos, attached, is_flag, "limit 40")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| cur.err(pos, "limit must be an integer from 1 to 1000", "limit 40"))?;
+                if !(1..=1000).contains(&n) {
+                    return Err(cur.err(pos, "limit must be between 1 and 1000", "limit 40"));
+                }
+                set_once(&mut op.limit, n, cur, pos, "the limit")?;
+            }
             "from" | "selecting" | "all" | "version" => {
                 parse_scope_clause(
                     clause,
@@ -1681,6 +1714,7 @@ fn parse_value_clause(
         "via" => (&mut op.via, "via lab", "the peer"),
         "socket" => (&mut op.socket, "socket /run/summonr-agents/agent.sock", "the agent socket path"),
         "children" => (&mut op.children, "children s-1234", "the parent run"),
+        "before" => (&mut op.before, "before s-1234", "the cursor summon"),
         "url" => (&mut op.url, "url http://host:port", "the URL"),
         "pact" => (&mut op.pact, "pact order-parts", "the pact"),
         "attuning" => (&mut op.attune, "attuning PROVIDER", "the attunement provider"),
@@ -1928,6 +1962,11 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "via", "via", &op.via);
     pair(&mut out, "socket", "socket", &op.socket);
     pair(&mut out, "children", "children", &op.children);
+    if let Some(n) = op.limit {
+        out.push(if kw { "limit".into() } else { "--limit".into() });
+        out.push(n.to_string());
+    }
+    pair(&mut out, "before", "before", &op.before);
     pair(&mut out, "tsa-ca", "tsa-ca", &op.tsa_ca);
     pair(&mut out, "url", "url", &op.url);
     pair(&mut out, "pact", "pact", &op.pact);
@@ -2182,6 +2221,8 @@ mod tests {
         ("invoke bench then return tethered", "run bench --wait --cancel-on-drop"),
         ("banish all", "stop --all"),
         ("graveyard children s-1 recursive", "history --children s-1 --recursive"),
+        ("history limit 100 before s-1 returning json", "history --limit 100 --before s-1 --json"),
+        ("graveyard limit 100 before s-1 returning json", "history --limit 100 --before s-1 --json"),
     ];
 
     #[test]
