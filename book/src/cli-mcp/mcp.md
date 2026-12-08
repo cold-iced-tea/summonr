@@ -32,7 +32,7 @@ In addition to one dynamic `ritual_<name>` shortcut tool per allowed ritual, Sum
 | `list_fences` | List external-effect write guards for a run or recent runs (read-only). |
 | `compile_ritual` | Validate and type-check an inline ritual definition offline without saving or reading host files. |
 | `propose_ritual` | Submit an inline ritual definition (`{"definition": "<yaml>"}`) as a pending proposal for owner review. |
-| `drill_ritual` | Run inline scripted drill cases against a saved ritual without real model calls or live writes. |
+| `drill_ritual` | Run inline scripted drill cases without real model calls or live writes, against a saved ritual (`ritual`) or a draft (`definition`, a YAML or JSON string of at most 128 KiB). A draft drill is sealed: only scripted model answers and `data` operations; every other operation is refused. See [Drafts](../schools/alchemy/drills.md#drafts). |
 | `attune_provider` | Probe a model's schema, seed, and output-cap behavior (familiars require `familiar allow NAME attuning PROVIDER`). |
 | `list_pacts` | List pacts the familiar is allowed to call under (named familiars / owner only). |
 | `describe_pact` | Inspect a pact's terms, pinned ritual, acceptance checks, and caller's calls. |

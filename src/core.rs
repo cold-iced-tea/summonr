@@ -1708,6 +1708,7 @@ impl Core {
             "proposal_reject" => self.proposal_decide(p, false),
             "drill" => self.drill(p),
             "drill_inline" => self.drill_inline(p),
+            "drill_draft" => self.drill_draft(p),
             "revive" => self.revive(p),
             "recast" => self.recast(p),
             "session_open" => self.session_open(p),
@@ -2093,6 +2094,8 @@ mod petition_tests;
 mod familiar_tests;
 #[cfg(test)]
 mod signed_tests;
+#[cfg(test)]
+mod draft_drill_tests;
 #[cfg(test)]
 mod epitaph_tests;
 #[cfg(test)]

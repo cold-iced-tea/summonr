@@ -457,6 +457,31 @@ mod tests {
     }
 
     #[test]
+    fn agent_socket_admits_sealed_draft_drills_by_name() {
+        let (h, resolved) = setup_home();
+        assert!(signed::SIGNED_METHODS.contains(&"drill_draft"));
+        let draft = |child: &str| {
+            json!({"ritual": "draft", "steps": [{"id": "c", "ritual": child}],
+                   "return": {"v": "${steps.c.output.v}"}})
+            .to_string()
+        };
+        let cases = json!({"drill": "d", "ritual": "draft",
+            "cases": [{"id": "c1", "inputs": {}, "expect": {"outcome": "returned", "result": {"v": "ok"}}}]});
+        let call = |child: &str| {
+            h.core.handle_agent_request_as_uid(
+                &resolved,
+                1001,
+                &json!({"method": "drill_draft", "params": {"definition": draft(child), "cases": cases}}),
+            )
+        };
+        let ok = call("allowed-ritual").unwrap();
+        assert_eq!(ok["passed"], 1, "{ok}");
+        let denied = call("secret-ritual").unwrap_err();
+        assert!(!denied.message.contains(" secret "), "{denied:?}");
+        assert_eq!(denied.exit, 2, "{denied:?}");
+    }
+
+    #[test]
     fn unmapped_uid_is_refused_and_audited() {
         let (h, resolved) = setup_home();
         let err = h

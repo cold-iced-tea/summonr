@@ -193,6 +193,35 @@ impl Validate for DrillInline {
         Ok(())
     }
 }
+/// The most cases one draft drill may run.
+pub const MAX_DRAFT_DRILL_CASES: usize = 32;
+
+/// A drill of an unsaved definition. Everything it runs is sealed: see
+/// `io::Sealed`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrillDraft {
+    pub definition: String,
+    pub cases: Value,
+}
+impl Validate for DrillDraft {
+    fn validate(&self) -> Result<(), String> {
+        if self.definition.trim().is_empty() || self.definition.len() > MAX_PROPOSAL_DEFINITION_BYTES {
+            return Err(format!(
+                "definition must be nonempty and at most {MAX_PROPOSAL_DEFINITION_BYTES} bytes"
+            ));
+        }
+        let cases_len = match &self.cases {
+            Value::String(s) => s.len(),
+            Value::Object(_) => self.cases.to_string().len(),
+            _ => return Err("cases must be a drill object or YAML/JSON string".into()),
+        };
+        if cases_len > MAX_PROPOSAL_DEFINITION_BYTES {
+            return Err(format!("cases must be at most {MAX_PROPOSAL_DEFINITION_BYTES} bytes"));
+        }
+        Ok(())
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionOpen {

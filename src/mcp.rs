@@ -187,13 +187,19 @@ pub fn tools() -> Value {
         ),
         tool(
             "drill_ritual",
-            "Run inline scripted drill cases against a saved ritual without real model calls or live writes.",
+            "Run inline scripted drill cases without real model calls or live writes, against a saved ritual (`ritual`) or a draft definition (`definition`, YAML or JSON string, as for propose_ritual). A draft drill is sealed: model steps are answered only by the cases' scripts, data operations are computed, and every other operation (reads included) is refused; it has no grants, no touchstone, no cassette and no sandbox.",
             json!({
-                "ritual": {"type": "string", "description": "Saved ritual name"},
+                "ritual": {"type": "string", "description": "Saved ritual name; give this or `definition`"},
                 "version": {"type": "integer", "minimum": 1},
+                "definition": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_PROPOSAL_DEFINITION_BYTES,
+                    "description": "Draft ritual definition as a YAML or JSON string (at most 128 KiB; no file paths or host bindings); give this or `ritual`"
+                },
                 "cases": {"description": "Drill specification (drill, ritual, optional touchstone, cases) as a JSON object or YAML/JSON string"}
             }),
-            &["ritual", "cases"],
+            &["cases"],
         ),
     ])
 }
@@ -532,6 +538,14 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             return Err(RpcErr::invalid("use a saved ritual name, not a file path"));
         }
     }
+    if name == "drill_ritual" && args.get("ritual").is_some() == args.get("definition").is_some() {
+        return Err(RpcErr::invalid(
+            "give exactly one of `ritual` (a saved name) or `definition` (a draft)",
+        ));
+    }
+    if name == "drill_ritual" && args.get("definition").is_some() && args.get("version").is_some() {
+        return Err(RpcErr::invalid("`version` names a saved ritual's version; a draft has none"));
+    }
     if name == "propose_ritual" {
         let def_str = args["definition"]
             .as_str()
@@ -719,6 +733,10 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 "status": proposed["status"],
             }))
         }
+        "drill_ritual" if args.get("definition").is_some() => client.call(
+            "drill_draft",
+            json!({"definition": args["definition"], "cases": args["cases"]}),
+        ),
         "drill_ritual" => {
             let target = text("ritual");
             if !valid_ritual_name(&target) {
