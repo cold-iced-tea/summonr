@@ -404,7 +404,9 @@ impl Run {
                         crate::core::org::OrgMode::Off | crate::core::org::OrgMode::Initialized,
                     ) => "rbac.reagent_denied",
                 };
-                self.core.record_audit_as(
+                let event_text = format!("{sid}: {op} denied by RBAC ({reason})");
+                self.core.record_audit_and_event(
+                    &self.id,
                     actor,
                     audit_action,
                     op,
@@ -416,10 +418,8 @@ impl Run {
                         "effect": effect,
                         "reason": reason,
                     }),
-                );
-                self.emit(
                     "rbac.denied",
-                    format!("{sid}: {op} denied by RBAC ({reason})"),
+                    &event_text,
                     json!({"step": sid, "operation": op, "actor": actor, "reason": reason}),
                 );
                 Err(Fail::Denied(format!(
