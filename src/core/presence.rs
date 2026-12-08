@@ -153,6 +153,7 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("proposal_reject", RpcGate::Open),
     ("drill", RpcGate::Open),
     ("drill_inline", RpcGate::Open),
+    ("drill_draft", RpcGate::Open),
     ("revive", RpcGate::Open),
     ("recast", RpcGate::Open),
     ("session_open", RpcGate::Open),

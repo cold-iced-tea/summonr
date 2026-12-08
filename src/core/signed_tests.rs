@@ -525,6 +525,29 @@ fn a_familiar_drill_cannot_pick_a_version_or_a_hidden_touchstone() {
 }
 
 #[test]
+fn a_familiar_drills_a_draft_that_calls_only_its_allowed_rituals() {
+    let (h, a) = drill_home();
+    let draft = |child: &str| {
+        json!({"ritual": "wrapper",
+               "steps": [{"id": "c", "ritual": child}],
+               "return": {"scope": "${steps.c.output.scope}"}})
+        .to_string()
+    };
+    let cases = json!({"drill": "d", "ritual": "wrapper",
+        "cases": [{"id": "c1", "inputs": {}, "expect": {"outcome": "returned", "result": {"scope": "public"}}}]});
+    let ok = signed(&h, &a, "drill_draft", json!({"definition": draft("guarded"), "cases": cases})).unwrap();
+    assert_eq!(ok["passed"], 1, "{ok}");
+    let owner: Option<String> = h.core.db.lock().unwrap()
+        .query_row("SELECT familiar FROM summons WHERE ritual='wrapper' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(owner.as_deref(), Some("familiar:alpha"));
+    // A ritual the familiar may not run is as absent from a draft as anywhere.
+    let e = signed(&h, &a, "drill_draft", json!({"definition": draft("hidden"), "cases": cases})).unwrap_err();
+    assert!(!format!("{e:?}").contains("owner-secret"), "{e:?}");
+    assert!(e.message.contains("hidden"), "{}", e.message);
+    assert!(h.call("contract", json!({"name": "wrapper"})).is_err(), "a draft drill saves nothing");
+}
+
+#[test]
 fn a_familiar_compile_sees_only_its_allowed_rituals() {
     let (h, a) = drill_home();
     let calling = |name: &str| {

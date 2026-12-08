@@ -12,7 +12,7 @@ Read this page if you are an AI agent (Claude Code, Codex, Gemini, or another as
 
 How you work depends on how the human isolated you:
 
-- **MCP-only (no shell, recommended):** call `compile_ritual` and `propose_ritual` to draft and submit rituals (you cannot inscribe directly); once the human runs `proposal accept` and `familiar allow`, call `preview_ritual`, `run_ritual`, `drill_ritual`, `record_ritual`, `replay_ritual`, `get_record`, and `list_held_actions`.
+- **MCP-only (no shell, recommended):** call `compile_ritual`, `drill_ritual` with `definition` (a sealed drill of the draft) and `propose_ritual` to draft, test and submit rituals (you cannot inscribe directly); once the human runs `proposal accept` and `familiar allow`, call `preview_ritual`, `run_ritual`, `drill_ritual`, `record_ritual`, `replay_ritual`, `get_record`, and `list_held_actions`.
 - **Separate OS user / container shell:** write YAML files, run `summonr compile` offline (or test in your own throwaway `SUMMONR_HOME`), and hand files or exact CLI commands to the human for their `SUMMONR_HOME`.
 - **Stop and hand back to the human:** every authority decision—
   - `summonr proposal accept ...` / `reject` (and `inscribe` when the agent has no owner core access)

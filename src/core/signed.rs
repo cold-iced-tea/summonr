@@ -7,7 +7,7 @@ use crate::envelope::{self, Refusal};
 /// owner's, at the terminal.
 pub(super) const SIGNED_METHODS: &[&str] = &[
     "rituals", "contract", "rehearse", "invoke", "get", "wait", "events", "cancel", "petitions",
-    "fence_list", "compile", "drill_inline", "propose_ritual",
+    "fence_list", "compile", "drill_inline", "drill_draft", "propose_ritual",
     "pact_list", "pact_show", "pact_call", "pact_call_status", "attune.probe",
 ];
 
@@ -300,6 +300,10 @@ impl Core {
                 }
                 self.drill_inline_as(params, Some((caller, allowed)))
             }
+            // A draft is the caller's own text, not a saved ritual it must be
+            // allowed; the rituals the draft calls are checked against
+            // `allowed`, and the drill is sealed (see `drill_draft_as`).
+            "drill_draft" => self.drill_draft_as(params, Some((caller, allowed))),
             "rehearse" | "invoke" => {
                 let target = params["target"].as_str().unwrap_or("").to_string();
                 Self::check_path_target(&target, caller)?;

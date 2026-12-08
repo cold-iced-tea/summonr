@@ -922,6 +922,36 @@ return: {out: "${steps.inc.output}"}
         .unwrap();
         assert_eq!(drill_cassette["result"]["isError"], true);
 
+        // A draft (never inscribed) drills from its definition.
+        let draft_yaml = valid_yaml.replace("echo-num", "draft-num");
+        let draft_cases = json!({"drill": "draft", "ritual": "draft-num",
+            "cases": [{"id": "c1", "inputs": {"n": 4}, "expect": {"outcome": "returned", "result": {"out": 5}}}]});
+        let drill_draft = handle(
+            &link,
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"drill_ritual","arguments":{
+                "definition": draft_yaml, "cases": draft_cases}}}),
+        )
+        .unwrap();
+        assert_eq!(drill_draft["result"]["isError"], false, "{drill_draft}");
+        assert_eq!(drill_draft["result"]["structuredContent"]["passed"], 1, "{drill_draft}");
+        assert_eq!(drill_draft["result"]["structuredContent"]["version"], 0, "{drill_draft}");
+        assert!(core.dispatch("contract", json!({"name": "draft-num"})).is_err(), "a draft drill saves nothing");
+        // Exactly one of `ritual` or `definition`; a draft has no version;
+        // the size limit is propose_ritual's.
+        for (id, args) in [
+            (8, json!({"ritual": "echo-num", "definition": draft_yaml, "cases": draft_cases})),
+            (9, json!({"cases": draft_cases})),
+            (10, json!({"definition": draft_yaml, "version": 1, "cases": draft_cases})),
+            (11, json!({"definition": "x".repeat(MAX_PROPOSAL_DEFINITION_BYTES + 1), "cases": draft_cases})),
+        ] {
+            let refused = handle(
+                &link,
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"drill_ritual","arguments": args}}),
+            )
+            .unwrap();
+            assert_eq!(refused["result"]["isError"], true, "{id}: {refused}");
+        }
+
         core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
     }

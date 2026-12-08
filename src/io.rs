@@ -183,6 +183,76 @@ impl Io for Sandboxed {
     }
 }
 
+/// A draft drill's seal: nothing outside the run is touched. Built-in pure
+/// `data.*` operations are computed; every other operation (reads included,
+/// whatever its grants) is refused before it reaches a reagent, and a model
+/// call is answered only by a drill script, never a backend.
+pub struct Sealed {
+    inner: Arc<dyn Io>,
+}
+
+impl Sealed {
+    pub fn new(inner: Arc<dyn Io>) -> Self {
+        Sealed { inner }
+    }
+
+    /// Only the built-in `data` reagent's pure tools; never a configured
+    /// reagent that calls itself pure.
+    pub fn admits(operation: &str) -> bool {
+        operation
+            .split_once('.')
+            .filter(|(r, _)| *r == "data")
+            .and_then(|(r, t)| reagent::tool_meta(None, r, t))
+            .is_some_and(|t| t.effect == "pure")
+    }
+}
+
+impl Io for Sealed {
+    fn offline(&self) -> bool {
+        true
+    }
+
+    fn scripted(&self) -> bool {
+        self.inner.scripted()
+    }
+
+    /// Every operation but a pure `data` one is suppressed, so the executor
+    /// files no petition, takes no fence and charges no price for it.
+    fn simulates(&self, operation: &str, _cfg: Option<&crate::util::Config>) -> bool {
+        !Self::admits(operation)
+    }
+
+    fn chat(
+        &self,
+        base_url: &str,
+        model: &str,
+        step: &str,
+        req: backend::ChatReq,
+    ) -> Result<backend::ChatResp, String> {
+        if !self.inner.scripted() {
+            return Err(format!(
+                "draft drill: model step `{step}` has no scripted answer, and a draft never calls a model"
+            ));
+        }
+        self.inner.chat(base_url, model, step, req)
+    }
+
+    fn call(
+        &self,
+        root: Option<&str>,
+        operation: &str,
+        args: &Value,
+        auth: &reagent::Authority,
+    ) -> Result<Value, reagent::Fail> {
+        if !Self::admits(operation) {
+            return Err(reagent::Fail::Denied(format!(
+                "draft drill: `{operation}` is refused; a draft touches nothing outside the run, so only data operations run"
+            )));
+        }
+        self.inner.call(root, operation, args, auth)
+    }
+}
+
 /// Answers model calls from a drill's script, by step id in call order, and
 /// passes tool calls to `tools` (a replay or live reads). It never reaches a
 /// model backend.
@@ -1155,6 +1225,47 @@ mod tests {
         let sim = Simulate::new(Arc::new(Scripted::new(BTreeMap::new(), Arc::new(Live))));
         assert!(sim.scripted() && !sim.offline());
         assert!(!Simulate::new(Arc::new(Live)).scripted());
+    }
+
+    #[test]
+    fn sealed_computes_only_data_and_never_calls_a_model() {
+        let dir = std::env::temp_dir().join(format!("sealed-{}", crate::util::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret.txt"), "owner-secret").unwrap();
+        let root = dir.to_str().unwrap();
+        let grants: Vec<_> = ["read_text", "write_text"]
+            .into_iter()
+            .map(|a| reagent::need("file", a, &[("root", root)], &[]))
+            .collect();
+        let selected = Mutex::new(HashSet::new());
+        let auth = auth_with(&grants, &selected);
+        // The control: these grants let a live read through.
+        let live = Live.call(None, "file.read_text", &json!({"root": root, "path": "secret.txt"}), &auth).unwrap();
+        assert!(live.to_string().contains("owner-secret"), "{live}");
+        // Even with a covering grant, a read and a write are refused.
+        let sealed = Sealed::new(Arc::new(Live));
+        let read = sealed.call(None, "file.read_text", &json!({"root": root, "path": "secret.txt"}), &auth);
+        assert!(matches!(read, Err(reagent::Fail::Denied(_))), "{read:?}");
+        let write = sealed.call(None, "file.write_text", &json!({"root": root, "path": "new.txt", "text": "x"}), &auth);
+        assert!(matches!(write, Err(reagent::Fail::Denied(_))), "{write:?}");
+        assert!(!dir.join("new.txt").exists());
+        assert!(sealed.simulates("file.read_text", None) && sealed.simulates("cmd.read", None));
+        assert!(sealed.simulates("nosuch.tool", None));
+        // Pure data runs.
+        assert!(!sealed.simulates("data.count", None));
+        assert_eq!(sealed.call(None, "data.count", &json!({"value": [1, 2]}), &auth).unwrap(), json!(2));
+        // An unscripted inner never reaches a backend.
+        let schema = json!({"type": "object"});
+        let settings = BTreeMap::new();
+        let e = sealed.chat("http://127.0.0.1:9", "ollama/m", "a", scripted_req(&schema, &settings)).err().unwrap();
+        assert!(e.contains("never calls a model"), "{e}");
+        assert!(sealed.offline());
+        // A scripted inner answers.
+        let script = Scripted::new(BTreeMap::from([("a".to_string(), vec![json!("hi")])]), Arc::new(Sealed::new(Arc::new(Live))));
+        let sealed = Sealed::new(Arc::new(script));
+        assert!(sealed.scripted());
+        assert_eq!(sealed.chat("u", "ollama/m", "a", scripted_req(&schema, &settings)).unwrap().content, "hi");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

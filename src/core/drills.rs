@@ -2,7 +2,8 @@
 use super::*;
 use crate::drill;
 use crate::touchstone::Expected;
-use crate::io::{Io, Live, Replay, Sandboxed, Scripted, Simulate};
+use crate::io::{Io, Live, Replay, Sandboxed, Scripted, Sealed, Simulate};
+use crate::requests::MAX_DRAFT_DRILL_CASES;
 use super::sandbox::Sandbox;
 
 impl Core {
@@ -69,6 +70,60 @@ impl Core {
         self.run_drill_file(&p.ritual, version, &file, "inline drill", None, who)
     }
 
+    pub(super) fn drill_draft(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        self.drill_draft_as(p, None)
+    }
+
+    /// A drill of an unsaved definition, from the owner or a familiar. It is
+    /// sealed whoever asks: model steps are answered only by the cases'
+    /// scripts, pure `data` operations are computed, and every other
+    /// operation is refused before it reaches a reagent. A draft has no
+    /// grants, even when it hashes the same as a granted saved ritual, and
+    /// its mana is capped.
+    pub(super) fn drill_draft_as(
+        self: &Arc<Self>,
+        p: Value,
+        who: Option<(&str, &[String])>,
+    ) -> Result<Value, RpcErr> {
+        let p: requests::DrillDraft = decode(p)?;
+        let all = self.resolver();
+        // A familiar's draft may call only the rituals it is allowed.
+        let resolver = |n: &str, v: Option<u32>| match who {
+            Some((_, allowed)) if !allowed.iter().any(|a| a == n) => None,
+            _ => all(n, v),
+        };
+        let def = ritual::parse_file(&p.definition).map_err(RpcErr::invalid)?;
+        let InlineContract { def, .. } = self.prepare_inline(def, &resolver)?;
+        let file = match p.cases {
+            Value::String(s) => drill::parse(&s).map_err(RpcErr::invalid)?,
+            other => drill::parse_value(other).map_err(RpcErr::invalid)?,
+        };
+        if file.cases.len() > MAX_DRAFT_DRILL_CASES {
+            return Err(RpcErr::invalid(format!(
+                "a draft drill runs at most {MAX_DRAFT_DRILL_CASES} cases, not {}",
+                file.cases.len()
+            )));
+        }
+        if let Some(c) = file.cases.iter().find(|c| c.cassette.is_some()) {
+            return Err(RpcErr::invalid(format!(
+                "case `{}` specifies a cassette path; a draft drill cannot read host files",
+                c.id
+            )));
+        }
+        if file.sandbox.is_some() {
+            return Err(RpcErr::invalid(
+                "a draft drill cannot be sandboxed: it never touches files, copies included",
+            ));
+        }
+        if file.touchstone.is_some() {
+            return Err(RpcErr::invalid(
+                "a draft drill cannot name a touchstone: a touchstone runs live; write expect.result instead",
+            ));
+        }
+        let name = def.ritual.clone();
+        self.run_drill_cases(&name, 0, &file, "draft drill", None, who, false, Some(&def))
+    }
+
     fn run_drill_file(
         self: &Arc<Self>,
         name: &str,
@@ -88,7 +143,7 @@ impl Core {
             }
             return self.run_sandboxed(name, version, file, label, dir);
         }
-        self.run_drill_cases(name, version, file, label, dir, who, false)
+        self.run_drill_cases(name, version, file, label, dir, who, false, None)
     }
 
     /// Run a drill's cases in a throwaway core whose only repositories and
@@ -165,7 +220,7 @@ impl Core {
                 case.inputs = m;
             }
         }
-        let mut out = temp.run_drill_cases(name, version, &local, label, dir, None, true)?;
+        let mut out = temp.run_drill_cases(name, version, &local, label, dir, None, true, None)?;
         out["sandbox"] = sb.describe();
         out["note"] = json!("case records lived in the sandbox's core and were deleted with it");
         drop(temp);
@@ -238,6 +293,7 @@ impl Core {
         dir: Option<&Path>,
         who: Option<(&str, &[String])>,
         sandboxed: bool,
+        draft: Option<&Ritual>,
     ) -> Result<Value, RpcErr> {
         if file.ritual != name {
             return Err(RpcErr::invalid(format!(
@@ -274,15 +330,31 @@ impl Core {
                 caller: who.map(|(c, _)| c.to_string()).unwrap_or_default(),
                 ..Default::default()
             };
-            let mut r = self.resolve(&spec).map_err(|mut e| {
+            let in_case = |mut e: RpcErr| {
                 e.message = format!("case `{}`: {}", case.id, e.message);
                 e
-            })?;
+            };
+            let mut r = match draft {
+                Some(def) => {
+                    let spec = Spec { version: None, limits: draft_mana(), ..spec };
+                    let hash = ritual::content_hash(def);
+                    self.resolve_definition(&spec, def.clone(), 0, hash, false).map_err(in_case)?
+                }
+                None => self.resolve(&spec).map_err(in_case)?,
+            };
             // Scripted resolution checks no drift, so nothing refuses or warns.
             r.refuse = None;
             r.warnings.clear();
+            if draft.is_some() {
+                // A draft holds no authority, and needs none: its seal refuses
+                // every operation a grant could cover.
+                r.grants.clear();
+                r.missing.clear();
+                r.paused_grants.clear();
+            }
             Self::check_authority(&r)?;
             let tools: Arc<dyn Io> = match (&case.cassette, dir) {
+                _ if draft.is_some() => Arc::new(Sealed::new(Arc::new(Live))),
                 (Some(c), Some(d)) => Arc::new(Replay::load(&d.join(c)).map_err(|e| {
                     let mut e = cassette_error(e);
                     e.message = format!("case `{}`: {}", case.id, e.message);
@@ -301,7 +373,9 @@ impl Core {
             );
             // In a sandbox, local writes act on the copies; elsewhere every
             // write is simulated.
-            let io: Arc<dyn Io> = if sandboxed {
+            let io: Arc<dyn Io> = if draft.is_some() {
+                Arc::new(Sealed::new(script.clone()))
+            } else if sandboxed {
                 Arc::new(Sandboxed::new(script.clone()))
             } else {
                 Arc::new(Simulate::new(script.clone()))
@@ -336,6 +410,23 @@ impl Core {
             "passed": passed, "failed": cases.len() - passed - touchstone_errors,
             "touchstone_errors": touchstone_errors, "cases": cases,
         }))
+    }
+}
+
+/// The most a draft drill's run may spend, whatever its definition says.
+/// Scripted answers cost no tokens; these bound the work a draft can ask for.
+pub(super) const DRAFT_MAX_REQUESTS: u64 = 64;
+pub(super) const DRAFT_MAX_TOOL_CALLS: u64 = 1_000;
+pub(super) const DRAFT_MAX_ITEMS: u64 = 10_000;
+pub(super) const DRAFT_MAX_TIME: &str = "30s";
+
+fn draft_mana() -> ritual::Mana {
+    ritual::Mana {
+        requests: Some(DRAFT_MAX_REQUESTS),
+        tool_calls: Some(DRAFT_MAX_TOOL_CALLS),
+        items: Some(DRAFT_MAX_ITEMS),
+        time: Some(DRAFT_MAX_TIME.into()),
+        ..Default::default()
     }
 }
 
