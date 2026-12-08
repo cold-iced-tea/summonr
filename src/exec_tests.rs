@@ -1892,6 +1892,7 @@ return:
                     content: format!("ans:{step}"),
                     done_reason: None,
                     prompt_tokens: 1,
+                    cached_prompt_tokens: 0,
                     output_tokens: 1,
                     load_ms: 0,
                     prompt_ms: 0,

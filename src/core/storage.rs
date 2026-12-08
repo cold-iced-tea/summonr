@@ -175,6 +175,13 @@ impl Core {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap_or_else(|_| (0, String::new()));
+            let (petitions, retries) =
+                pools::summon_transaction_metrics_tx(&tx, id).unwrap_or((0, 0));
+            let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
+            pools::finalize_draw_tx(&tx, id, &ep_hash, shadow_cost_microusd)?;
+            let (petitions, retries) = pools::summon_transaction_metrics_tx(&tx, id)?;
+            let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
+            pools::finalize_draw_tx(&tx, id, &ep_hash, shadow_cost_microusd)?;
             let actor = familiar.unwrap_or_else(audit::current_actor);
             audit::append_audit_tx(
                 &tx,

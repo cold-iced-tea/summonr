@@ -232,6 +232,7 @@ pub(crate) fn chat(name: &str, label: &str, p: &ProviderConfig, cfg: Option<&Con
     let total_ms = started.elapsed().as_millis() as u64;
     Ok(ChatResp {
         prompt_tokens: estimate_tokens(&prompt),
+        cached_prompt_tokens: 0,
         output_tokens: estimate_tokens(&content),
         content,
         done_reason: None,

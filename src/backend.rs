@@ -142,6 +142,7 @@ pub struct ChatResp {
     pub content: String,
     pub done_reason: Option<String>,
     pub prompt_tokens: u64,
+    pub cached_prompt_tokens: u64,
     pub output_tokens: u64,
     pub load_ms: u64,
     pub prompt_ms: u64,
@@ -549,6 +550,7 @@ fn ollama_chat(
             .get("prompt_eval_count")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        cached_prompt_tokens: 0,
         output_tokens: r.get("eval_count").and_then(Value::as_u64).unwrap_or(0),
         load_ms: ns("load_duration"),
         prompt_ms: ns("prompt_eval_duration"),
@@ -611,6 +613,9 @@ fn openai_chat(
         .to_string();
     let done_reason = choice["finish_reason"].as_str().map(String::from);
     let prompt_tokens = r["usage"]["prompt_tokens"].as_u64();
+    let cached_prompt_tokens = r["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0);
     let output_tokens = r["usage"]["completion_tokens"].as_u64();
     let reported = prompt_tokens.is_some() && output_tokens.is_some();
     let provider_cost_microusd = parse_provider_cost_microusd(&r["usage"]["cost"]);
@@ -618,6 +623,7 @@ fn openai_chat(
         content,
         done_reason,
         prompt_tokens: prompt_tokens.unwrap_or(0),
+        cached_prompt_tokens,
         output_tokens: output_tokens.unwrap_or(0),
         load_ms: 0,
         prompt_ms: 0,
@@ -669,13 +675,16 @@ fn anthropic_chat(
             s.to_string()
         }
     });
-    let prompt_tokens = r["usage"]["input_tokens"].as_u64();
+    let uncached_input = r["usage"]["input_tokens"].as_u64();
+    let cached_prompt_tokens = r["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let prompt_tokens = uncached_input.map(|u| u.saturating_add(cached_prompt_tokens));
     let output_tokens = r["usage"]["output_tokens"].as_u64();
     let reported = prompt_tokens.is_some() && output_tokens.is_some();
     Ok(ChatResp {
         content,
         done_reason,
         prompt_tokens: prompt_tokens.unwrap_or(0),
+        cached_prompt_tokens,
         output_tokens: output_tokens.unwrap_or(0),
         load_ms: 0,
         prompt_ms: 0,
@@ -1220,6 +1229,7 @@ fn mock_chat(req: ChatReq) -> ChatResp {
     ChatResp {
         done_reason: Some("stop".into()),
         prompt_tokens: estimate(req.system) + estimate(req.user) + 256 * req.images.len() as u64,
+        cached_prompt_tokens: 0,
         output_tokens: estimate(&content),
         content,
         load_ms: 0,

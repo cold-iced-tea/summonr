@@ -517,7 +517,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("satchel", Arity::Max(0, "satchel takes no positional arguments")),
     ("familiar", Arity::Dispatcher),
     ("peer", Arity::Dispatcher),
-    ("pool", Arity::Max(1, "pool takes `list` or nothing")),
+    ("pool", Arity::Max(2, "pool takes `list`, `draws`, or `kill <name>`")),
     ("pact", Arity::Dispatcher),
     ("petition", Arity::Contextual),
     ("offering", Arity::Max(2, "proposal commands act on one ID at a time")),

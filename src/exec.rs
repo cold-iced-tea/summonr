@@ -176,7 +176,14 @@ pub(crate) fn model_turn_cost(
     resp: &backend::ChatResp,
 ) -> Result<(Option<u64>, &'static str), String> {
     match pricing {
-        Some(rate) => Ok((Some(rate.cost_microusd(resp.prompt_tokens, resp.output_tokens)?), "rate_card")),
+        Some(rate) => Ok((
+            Some(rate.cost_microusd_with_cache(
+                resp.prompt_tokens,
+                resp.cached_prompt_tokens,
+                resp.output_tokens,
+            )?),
+            "rate_card",
+        )),
         None => match resp.provider_cost_microusd {
             Some(cost) => Ok((Some(cost), "provider")),
             None => Ok((None, "unpriced")),

@@ -389,6 +389,7 @@ impl Store {
             "requests": r.get::<_, u64>(13)?,
             "tokens": r.get::<_, u64>(14)?,
             "cost_microusd": r.get::<_, Option<u64>>(21)?,
+            "shadow_cost_microusd": r.get::<_, i64>(22)?.max(0) as u64,
             "mana": json_value(r.get(16)?)?,
             "error": r.get::<_, Option<String>>(18)?,
             "familiar": r.get::<_, Option<String>>(20)?
@@ -410,7 +411,7 @@ impl Store {
     ) -> Result<Vec<Value>, RpcErr> {
         let db = self.lock().unwrap();
         // The filter is an internal constant, never socket input.
-        let sql = format!("SELECT id,parent,series,ritual,version,hash,model,status,outcome,started,ended,done,total,requests,tokens,inputs,essence,result,error,cleanup,familiar,cost_microusd FROM summons WHERE {filter} LIMIT ?2");
+        let sql = format!("SELECT id,parent,series,ritual,version,hash,model,status,outcome,started,ended,done,total,requests,tokens,inputs,essence,result,error,cleanup,familiar,cost_microusd,shadow_cost_microusd FROM summons WHERE {filter} LIMIT ?2");
         let mut q = db.prepare(&sql).map_err(error)?;
         let rows = q
             .query_map(params![arg, limit], |r| Self::map_summon_row(r, full))
@@ -427,7 +428,7 @@ impl Store {
         let db = self.lock().unwrap();
         let mut q = db
             .prepare(
-                "SELECT id,parent,series,ritual,version,hash,model,status,outcome,started,ended,done,total,requests,tokens,inputs,essence,result,error,cleanup,familiar,cost_microusd
+                "SELECT id,parent,series,ritual,version,hash,model,status,outcome,started,ended,done,total,requests,tokens,inputs,essence,result,error,cleanup,familiar,cost_microusd,shadow_cost_microusd
                  FROM summons
                  WHERE status = 'ended' AND parent IS NULL
                    AND (ended < ?1 OR (ended = ?1 AND id < ?2))

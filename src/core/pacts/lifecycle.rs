@@ -418,7 +418,7 @@ impl Core {
             self.pact_send(&row.peer, "pact_rehearse", json!({"pact": row.id})).unwrap_or_else(|e| json!({"ritual": t.ritual.name, "error": e.message}))
         };
         let acceptance = self.validate_acceptance(&t).unwrap_or_else(|e| json!({"error": e.message}));
-        let (calls, used_totals): (Vec<Value>, (u64, u64, u64, u64)) = {
+        let (calls, used_totals): (Vec<Value>, (u64, u64, u64, u64, u64)) = {
             let db = self.db.lock().unwrap();
             let mut q = db.prepare("SELECT call, state, run, asked_by, deadline FROM pact_calls WHERE pact=?1 ORDER BY call").map_err(sql)?;
             let rows = q
@@ -431,7 +431,7 @@ impl Core {
         Ok(json!({
             "name": row.name, "id": row.id, "peer": row.peer, "side": row.side, "state": row.state,
             "terms": t, "entries": thread.len(), "forks": forks, "ritual": ritual, "acceptance": acceptance,
-            "used": {"calls": used_totals.0, "requests": used_totals.1, "tokens": used_totals.2, "tool_calls": used_totals.3},
+            "used": {"calls": used_totals.0, "requests": used_totals.1, "tokens": used_totals.2, "tool_calls": used_totals.3, "cost_microusd": used_totals.4},
             "calls": calls, "warnings": warnings,
         }))
     }
