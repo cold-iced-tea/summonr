@@ -1,0 +1,29 @@
+{
+  "data": [
+    {
+      "allowed": [
+        "write-note"
+      ],
+      "created": 1796691850081,
+      "id": "e9f2fc1144377b73babc26e01670d77b6518c5b6b13ac21c5f3e6224ca3bb728",
+      "key": "ed25519:uiyWZdrj4GazenViXxZo9Jsj5Oh7ttIEPXTYNCKrgLs",
+      "kind": "local",
+      "name": "lilith",
+      "revoked": null
+    },
+    {
+      "allowed": [],
+      "created": 1796691850131,
+      "id": "61e50c9bf49e00fdf1d749a909531c9951f9d04592512c9311a1ec1231a24c1c",
+      "key": "ed25519:mTe5K6FmlNenyG85euC_sqFzfpl9tIY_ZbcpPBAwdqg",
+      "kind": "local",
+      "name": "seere",
+      "revoked": null
+    }
+  ],
+  "error": null,
+  "ok": true,
+  "outcome": null,
+  "schema_version": 1,
+  "warnings": []
+}

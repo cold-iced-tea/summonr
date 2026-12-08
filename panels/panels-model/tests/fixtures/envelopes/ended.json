@@ -1,0 +1,59 @@
+{
+  "data": [
+    {
+      "cost_microusd": 0,
+      "done": 0,
+      "ended": 1796691850258,
+      "error": null,
+      "familiar": null,
+      "hash": "6bcc058d6f4dd37f90baaec777ead27af963d399a47182db2365dfd3a84d4f50",
+      "id": "s-500249ec58e089e2cf7e5e667d867f72",
+      "mana": {
+        "requests": 1,
+        "time": "1m",
+        "tokens": 4000
+      },
+      "model": "mock/keyword",
+      "outcome": "returned",
+      "parent": null,
+      "requests": 1,
+      "ritual": "write-note",
+      "series": null,
+      "started": 1796691850256,
+      "status": "ended",
+      "tokens": 11,
+      "total": 0,
+      "version": 1
+    },
+    {
+      "cost_microusd": 0,
+      "done": 0,
+      "ended": 1796691850212,
+      "error": null,
+      "familiar": "familiar:lilith",
+      "hash": "6bcc058d6f4dd37f90baaec777ead27af963d399a47182db2365dfd3a84d4f50",
+      "id": "s-fc0fd9aa5e757bb31991d8a794fcce9d",
+      "mana": {
+        "requests": 1,
+        "time": "1m",
+        "tokens": 4000
+      },
+      "model": "mock/keyword",
+      "outcome": "returned",
+      "parent": null,
+      "requests": 1,
+      "ritual": "write-note",
+      "series": null,
+      "started": 1796691850211,
+      "status": "ended",
+      "tokens": 11,
+      "total": 0,
+      "version": 1
+    }
+  ],
+  "error": null,
+  "ok": true,
+  "outcome": null,
+  "schema_version": 1,
+  "warnings": []
+}
