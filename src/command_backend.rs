@@ -93,7 +93,7 @@ pub(crate) fn prompt_text(req: &ChatReq) -> String {
     text.push_str(req.user);
     if let Some(schema) = req.schema {
         text.push_str("\n\nReply with only one JSON value, and no other text, that matches this JSON schema:\n");
-        text.push_str(&schema.to_string());
+        text.push_str(&crate::schema::serialize_with_order(schema, req.schema_order));
     }
     text
 }
@@ -281,7 +281,7 @@ mod tests {
     fn ask(p: &ProviderConfig, schema: Option<&Value>, user: &str) -> Result<ChatResp, String> {
         let settings = BTreeMap::new();
         let req = ChatReq {
-            model: "default", system: "Be brief.", user, schema, settings: &settings,
+            model: "default", system: "Be brief.", user, schema, schema_order: None, settings: &settings,
             timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[],
         };
         chat("mycli", "default", p, None, req)
@@ -351,7 +351,7 @@ mod tests {
         p.args = vec!["-m=${model}".into(), "${prompt}".into()];
         p.stdin = Some("none".into());
         let settings = BTreeMap::new();
-        let req = |user: &'static str| ChatReq { model: "m", system: "", user, schema: None, settings: &settings, timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[] };
+        let req = |user: &'static str| ChatReq { model: "m", system: "", user, schema: None, schema_order: None, settings: &settings, timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[] };
         assert_eq!(chat("c", "fast", &p, None, req("say hi")).unwrap().content, "-m=fast|say hi");
         assert!(chat("c", "fast", &p, None, req("two\nlines")).err_text().contains("cannot span lines"));
         assert!(chat("c", "fast", &p, None, req("--yolo")).err_text().contains("option"));
@@ -448,5 +448,44 @@ mod tests {
         assert_eq!(a, fingerprint("c", "x", &ok));
         assert_ne!(a["digest"], fingerprint("c", "x", &changed)["digest"]);
         assert_eq!(a["kind"], "command");
+    }
+
+    #[test]
+    fn command_prompt_preserves_schema_property_order() {
+        let def = crate::ritual::parse_file(
+            r#"
+ritual: cmd-ordered
+model: ollama/qwen3:4b
+steps:
+  - id: decide
+    model:
+      prompt: "classify"
+      schema_order: true
+      schema:
+        reason: string
+        category: [a, b]
+"#,
+        )
+        .unwrap();
+        let step = def.steps[0].model.as_ref().unwrap();
+        let settings = BTreeMap::new();
+        let req = ChatReq {
+            model: "default",
+            system: "Be brief.",
+            user: "hello",
+            schema: step.schema.as_ref(),
+            schema_order: step.schema_order.as_ref(),
+            settings: &settings,
+            timeout: None,
+            max_output_tokens: None,
+            provider_output_tokens: None,
+            context_window: None,
+            images: &[],
+        };
+        let prompt = prompt_text(&req);
+        assert!(
+            prompt.find("\"reason\":{").unwrap() < prompt.find("\"category\":{").unwrap(),
+            "command backend prompt must emit reason before category: {prompt}"
+        );
     }
 }

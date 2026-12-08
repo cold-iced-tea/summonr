@@ -44,9 +44,12 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         ritual::validate_with_warnings_cfg(&def, &resolve, &cfg, cfg.max_depth())
             .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)).with(json!({"diagnostics": errors.into_iter().map(|message|json!({"code":"invalid_definition","file":file,"message":message})).collect::<Vec<_>>()})))?;
     warnings.extend(ritual::lint(&def));
-    Ok(
-        json!({"valid":true,"language_version":def.language_version,"hash":ritual::content_hash(&def),"effects":effects,"warnings":warnings,"definition":def}),
-    )
+    let schema_orders = ritual::collect_schema_orders(&def);
+    let mut out = json!({"valid":true,"language_version":def.language_version,"hash":ritual::content_hash(&def),"effects":effects,"warnings":warnings,"definition":def});
+    if !schema_orders.is_empty() {
+        out["schema_orders"] = json!(schema_orders);
+    }
+    Ok(out)
 }
 
 

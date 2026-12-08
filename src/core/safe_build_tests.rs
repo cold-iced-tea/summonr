@@ -373,6 +373,7 @@ fn old_v1_cassette_still_replays() {
         system: "",
         user: "your receipt",
         schema: None,
+        schema_order: None,
         settings: &settings,
         timeout: None,
         max_output_tokens: None,

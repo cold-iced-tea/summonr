@@ -74,10 +74,26 @@ fn target(url: &str) -> Result<Target<'_>, String> {
 /// Send one request and wait for the answer, giving up when `cancel` is
 /// set or `timeout` passes. The socket is shut down before this returns
 /// either way.
+#[cfg(test)]
 pub(crate) fn request(
     method: &str,
     url: &str,
     body: Option<&Value>,
+    headers: &[(&str, &str)],
+    timeout: Option<Duration>,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let raw = body.map(std::string::ToString::to_string);
+    request_raw(method, url, raw.as_deref(), headers, timeout, cancel)
+}
+
+/// Same as [`request`], but sends a pre-serialized JSON string verbatim so
+/// caller-controlled key order (such as ordered JSON Schemas) is preserved on
+/// the wire.
+pub(crate) fn request_raw(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
     headers: &[(&str, &str)],
     timeout: Option<Duration>,
     cancel: &AtomicBool,
@@ -136,7 +152,7 @@ pub(crate) fn request(
         };
     };
     let _ = stream.set_nodelay(true);
-    let payload = body.map(std::string::ToString::to_string).unwrap_or_default();
+    let payload = body.unwrap_or_default();
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
         t.path, t.authority

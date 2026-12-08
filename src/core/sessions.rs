@@ -522,6 +522,7 @@ impl Core {
                 system: &system,
                 user: &user,
                 schema: schema.as_ref(),
+                schema_order: None,
                 settings: &s.settings,
                 timeout,
                 max_output_tokens: remaining_tokens,

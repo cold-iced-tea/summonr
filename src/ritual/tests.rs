@@ -2440,4 +2440,293 @@ return:
             "{errs:?}"
         );
     }
+
+    #[test]
+    fn existing_ritual_hashes_are_pinned_and_unchanged() {
+        use crate::ritual::{content_hash, parse_file, prepare};
+        let none = |_: &str, _: Option<u32>| None;
+
+        // classify-message.yaml (with its bound rules.md prepared)
+        let mut classify = parse_file(include_str!(
+            "../../tests/fixtures/rituals/classify-message.yaml"
+        ))
+        .unwrap();
+        prepare(
+            &mut classify,
+            std::path::Path::new("tests/fixtures/rituals"),
+            &none,
+        )
+        .unwrap();
+        assert_eq!(
+            content_hash(&classify),
+            "da91e8ffc068eba09e6170f382d7bff8917918b90876b2d0041beae99507f51e"
+        );
+
+        // total-receipt.yaml
+        let total = parse_file(include_str!(
+            "../../tests/fixtures/rituals/total-receipt.yaml"
+        ))
+        .unwrap();
+        assert_eq!(
+            content_hash(&total),
+            "800bae56f3c25e7ec7398004f80b5a598d503059f94f15b3bf1bbf1ab9c78866"
+        );
+
+        // triage-ticket.yaml lists `team` before `reason` (non-alphabetical) without schema_order
+        let mut triage = parse_file(include_str!(
+            "../../examples/02-triage-ticket/triage-ticket.yaml"
+        ))
+        .unwrap();
+        prepare(
+            &mut triage,
+            std::path::Path::new("examples/02-triage-ticket"),
+            &none,
+        )
+        .unwrap();
+        assert_eq!(
+            content_hash(&triage),
+            "ca265ad9645425c9ef461515d62a649695df7fafabb241be07e51d852e281951"
+        );
+
+        // label-review.yaml
+        let label = parse_file(include_str!(
+            "../../examples/05-label-reviews/label-review.yaml"
+        ))
+        .unwrap();
+        assert_eq!(
+            content_hash(&label),
+            "63716b9dda49959d383ef05ca19dfe7ba26c49f472ebef17b0fca5022a1d9f8b"
+        );
+
+        // Without opt-in, reordering YAML schema properties still hashes identically.
+        let a = parse_file(
+            r#"
+ritual: unordered
+model: ollama/qwen3:4b
+steps:
+  - id: s
+    model:
+      prompt: "hi"
+      schema:
+        reason: string
+        category: [a, b]
+"#,
+        )
+        .unwrap();
+        let b = parse_file(
+            r#"
+ritual: unordered
+model: ollama/qwen3:4b
+steps:
+  - id: s
+    model:
+      prompt: "hi"
+      schema:
+        category: [a, b]
+        reason: string
+"#,
+        )
+        .unwrap();
+        let c = parse_file(
+            r#"
+ritual: unordered
+model: ollama/qwen3:4b
+steps:
+  - id: s
+    model:
+      prompt: "hi"
+      schema_order: false
+      schema:
+        reason: string
+        category: [a, b]
+"#,
+        )
+        .unwrap();
+        assert_eq!(content_hash(&a), content_hash(&b));
+        assert_eq!(content_hash(&a), content_hash(&c));
+        assert!(a.steps[0].model.as_ref().unwrap().schema_order.is_none());
+    }
+
+    #[test]
+    fn schema_order_binds_order_in_hash_handles_nesting_refs_and_round_trips() {
+        use crate::ritual::{
+            canonical_json, content_hash, decode_stored, parse_definition, parse_file, validate,
+        };
+        use serde_json::json;
+        let none = |_: &str, _: Option<u32>| None;
+        let reason_first = r##"
+ritual: ordered-classify
+model: ollama/qwen3:4b
+defs:
+  Detail:
+    why: string
+    score: integer
+steps:
+  - id: decide
+    model:
+      prompt: "hi"
+      schema_order: true
+      schema:
+        reason: string
+        category: [a, b]
+        detail: {"$ref": "#/$defs/Detail"}
+        entries:
+          - note: string
+            code: integer
+"##;
+        let category_first = r##"
+ritual: ordered-classify
+model: ollama/qwen3:4b
+defs:
+  Detail:
+    why: string
+    score: integer
+steps:
+  - id: decide
+    model:
+      prompt: "hi"
+      schema_order: true
+      schema:
+        category: [a, b]
+        reason: string
+        detail: {"$ref": "#/$defs/Detail"}
+        entries:
+          - note: string
+            code: integer
+"##;
+        let nested_swapped = r##"
+ritual: ordered-classify
+model: ollama/qwen3:4b
+defs:
+  Detail:
+    score: integer
+    why: string
+steps:
+  - id: decide
+    model:
+      prompt: "hi"
+      schema_order: true
+      schema:
+        reason: string
+        category: [a, b]
+        detail: {"$ref": "#/$defs/Detail"}
+        entries:
+          - note: string
+            code: integer
+"##;
+        let themed_alias = reason_first.replace("schema_order: true", "inscribed_order: true");
+
+        let d1 = parse_file(reason_first).unwrap();
+        let d2 = parse_file(category_first).unwrap();
+        let d3 = parse_file(nested_swapped).unwrap();
+        let d_alias = parse_file(&themed_alias).unwrap();
+
+        validate(&d1, &none, &crate::reagent::tool, 3).unwrap();
+        validate(&d2, &none, &crate::reagent::tool, 3).unwrap();
+        validate(&d3, &none, &crate::reagent::tool, 3).unwrap();
+
+        // Order is bound by the hash at both root and nested ($defs/$ref) levels.
+        assert_ne!(content_hash(&d1), content_hash(&d2));
+        assert_ne!(content_hash(&d1), content_hash(&d3));
+        // Themed spelling (`inscribed_order`) normalizes identically to `schema_order`.
+        assert_eq!(content_hash(&d1), content_hash(&d_alias));
+        assert_eq!(canonical_json(&d1), canonical_json(&d_alias));
+
+        let order = d1.steps[0]
+            .model
+            .as_ref()
+            .unwrap()
+            .schema_order
+            .as_ref()
+            .unwrap()
+            .as_map()
+            .unwrap();
+        assert_eq!(order[""], vec!["reason", "category", "detail", "entries"]);
+        assert_eq!(order["/properties/detail"], vec!["why", "score"]);
+        assert_eq!(order["/properties/entries/items"], vec!["note", "code"]);
+
+        // Compact schema `required` array follows the written order when schema_order is set.
+        let req = d1.steps[0].model.as_ref().unwrap().schema.as_ref().unwrap()["required"]
+            .as_array()
+            .unwrap();
+        assert_eq!(req, &[json!("reason"), json!("category"), json!("detail"), json!("entries")]);
+
+        // Stored canonical JSON round-trips through decode_stored with identical hash and order.
+        let stored = canonical_json(&d1);
+        let decoded = decode_stored(&stored).unwrap();
+        assert_eq!(content_hash(&decoded), content_hash(&d1));
+        assert_eq!(
+            decoded.steps[0].model.as_ref().unwrap().schema_order,
+            d1.steps[0].model.as_ref().unwrap().schema_order
+        );
+
+        // Strict JSON definition preserves property order too.
+        let json_text = r#"{
+            "ritual": "json-ordered",
+            "model": "ollama/qwen3:4b",
+            "steps": [{
+                "id": "s",
+                "model": {
+                    "prompt": "hi",
+                    "schema_order": true,
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["reason", "category"],
+                        "properties": {
+                            "reason": {"type": "string"},
+                            "category": {"type": "string", "enum": ["a", "b"]}
+                        }
+                    }
+                }
+            }]
+        }"#;
+        let dj = parse_definition(std::path::Path::new("r.json"), json_text).unwrap();
+        validate(&dj, &none, &crate::reagent::tool, 3).unwrap();
+        let j_order = dj.steps[0]
+            .model
+            .as_ref()
+            .unwrap()
+            .schema_order
+            .as_ref()
+            .unwrap()
+            .as_map()
+            .unwrap();
+        assert_eq!(j_order[""], vec!["reason", "category"]);
+
+        // Validation refuses schema_order without schema or with mismatched keys.
+        let no_schema = parse_file(
+            r#"
+ritual: bad-order
+model: ollama/qwen3:4b
+steps:
+  - id: s
+    model:
+      prompt: "hi"
+      schema_order: true
+"#,
+        )
+        .unwrap();
+        let errs = validate(&no_schema, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("requires `schema`")), "{errs:?}");
+
+        let bogus_map = parse_file(
+            r#"
+ritual: bad-map
+model: ollama/qwen3:4b
+steps:
+  - id: s
+    model:
+      prompt: "hi"
+      schema_order:
+        "": [reason, missing_prop]
+      schema:
+        reason: string
+        category: string
+"#,
+        )
+        .unwrap();
+        let errs = validate(&bogus_map, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("unknown property")), "{errs:?}");
+    }
 }

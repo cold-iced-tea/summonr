@@ -585,6 +585,17 @@ pub struct ModelStep {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
+    /// Keep property order of `schema` as written when sent to model providers,
+    /// and bind that order into the ritual's content hash. Accepts `true` (or
+    /// `inscribed_order: true`) in authored YAML/JSON, and normalizes to a map
+    /// of JSON Pointers to ordered property names.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "inscribed_order",
+        deserialize_with = "crate::schema::deserialize_opt_schema_order"
+    )]
+    pub schema_order: Option<crate::schema::SchemaOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abstain_if: Option<String>,
     /// Image handles shown to the model: references only, never literals.
@@ -682,7 +693,7 @@ pub use inputs::{
     check_schema, expand_schema, resolve_authority_inputs, resolve_inputs, user_only_changes,
 };
 pub use parse::{
-    canonical_json, content_hash, parse_definition, parse_file,
+    canonical_json, collect_schema_orders, content_hash, parse_definition, parse_file,
     prepare, Resolved, Resolver,
 };
 pub use lint::lint;

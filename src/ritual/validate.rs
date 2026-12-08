@@ -1103,10 +1103,21 @@ impl V<'_, '_> {
                     self.errors.push(format!("step {at} schema: {e}"));
                     Ty::Any
                 } else {
+                    if let Some(order) = &m.schema_order {
+                        if let Err(e) = crate::schema::validate_order(schema, order) {
+                            self.errors.push(format!("step {at} schema_order: {e}"));
+                        }
+                    }
                     Ty::from_schema(schema)
                 }
             }
-            None => Ty::Str,
+            None => {
+                if m.schema_order.is_some() {
+                    self.errors
+                        .push(format!("step {at} schema_order: requires `schema`"));
+                }
+                Ty::Str
+            }
         };
         let mut settings = self.def.settings.clone();
         settings.extend(m.settings.clone());

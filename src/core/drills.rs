@@ -366,6 +366,10 @@ impl Core {
             prepared.push((case, r, tools));
         }
 
+        let schema_orders = prepared
+            .first()
+            .map(|(_, r, _)| ritual::collect_schema_orders(&r.def))
+            .unwrap_or_default();
         let series = new_id("series");
         let mut cases = Vec::new();
         for (case, r, tools) in prepared {
@@ -405,12 +409,16 @@ impl Core {
             .iter()
             .filter(|c| !c["touchstone_error"].is_null() && c["reasons"].as_array().is_some_and(Vec::is_empty))
             .count();
-        Ok(json!({
+        let mut out = json!({
             "drill": file.drill, "ritual": name, "version": version, "series": series,
             "touchstone": touchstone.as_ref().map(Pinned::describe),
             "passed": passed, "failed": cases.len() - passed - touchstone_errors,
             "touchstone_errors": touchstone_errors, "cases": cases,
-        }))
+        });
+        if !schema_orders.is_empty() {
+            out["schema_orders"] = json!(schema_orders);
+        }
+        Ok(out)
     }
 }
 

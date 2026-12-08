@@ -1,6 +1,8 @@
 //! A deliberately specified JSON Schema subset, checked before execution.
 //! Unsupported assertions are errors, never silently ignored.
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashSet};
 
 const MAX_REF_DEPTH: usize = 32;
 const MAX_SCHEMA_NODES: usize = 10_000;
@@ -297,6 +299,270 @@ fn bounds(s: &Value, n: f64, lo: &str, hi: &str, at: &str) -> Result<(), String>
     } else {
         Ok(())
     }
+}
+
+/// Explicit property order for a model step's output schema, keyed by JSON
+/// Pointer to each object schema (`""` for the root schema, `"/properties/x"`
+/// for a nested object property `x`, `"/properties/xs/items"` for an array's
+/// item object, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaOrder {
+    /// Author wrote `schema_order: true` / `inscribed_order: true`; replaced
+    /// with `Map(...)` during parsing before normalization and hashing.
+    Pending,
+    /// Resolved property orders keyed by JSON Pointer to each object schema.
+    Map(BTreeMap<String, Vec<String>>),
+}
+
+impl SchemaOrder {
+    pub fn as_map(&self) -> Option<&BTreeMap<String, Vec<String>>> {
+        match self {
+            SchemaOrder::Map(m) => Some(m),
+            SchemaOrder::Pending => None,
+        }
+    }
+}
+
+impl Serialize for SchemaOrder {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            SchemaOrder::Pending => s.serialize_bool(true),
+            SchemaOrder::Map(m) => m.serialize(s),
+        }
+    }
+}
+
+/// Deserialize `Option<SchemaOrder>` from:
+/// - `null` or `false` -> `None`
+/// - `true` -> `Some(SchemaOrder::Pending)`
+/// - map of pointer -> ordered property names -> `Some(SchemaOrder::Map(map))`
+pub fn deserialize_opt_schema_order<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<SchemaOrder>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<SchemaOrder>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a boolean or a map of JSON pointers to property name lists")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, b: bool) -> Result<Self::Value, E> {
+            if b {
+                Ok(Some(SchemaOrder::Pending))
+            } else {
+                Ok(None)
+            }
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let m = BTreeMap::<String, Vec<String>>::deserialize(
+                serde::de::value::MapAccessDeserializer::new(map),
+            )?;
+            Ok(Some(SchemaOrder::Map(m)))
+        }
+    }
+    d.deserialize_any(V)
+}
+
+/// RFC 6901 JSON Pointer segment escaping (`~` -> `~0`, `/` -> `~1`).
+pub fn escape_pointer_segment(seg: &str) -> String {
+    seg.replace('~', "~0").replace('/', "~1")
+}
+
+/// Validate that every entry in `order` refers to an object schema in `schema`
+/// and lists exactly its `properties` keys without duplicates.
+pub fn validate_order(schema: &Value, order: &SchemaOrder) -> Result<(), String> {
+    let map = match order {
+        SchemaOrder::Pending => {
+            return Err(
+                "schema_order: true requires a YAML or JSON text definition (key order is already lost in a pre-parsed JSON object)"
+                    .into(),
+            );
+        }
+        SchemaOrder::Map(m) => m,
+    };
+    for (ptr, keys) in map {
+        let target = if ptr.is_empty() {
+            Some(schema)
+        } else {
+            schema.pointer(ptr)
+        };
+        let Some(props) = target.and_then(|t| t.get("properties")).and_then(Value::as_object)
+        else {
+            return Err(format!(
+                "schema_order path `{ptr}` does not point to an object schema with `properties`"
+            ));
+        };
+        let mut seen = HashSet::new();
+        for k in keys {
+            if !seen.insert(k.as_str()) {
+                return Err(format!("schema_order path `{ptr}` lists duplicate property `{k}`"));
+            }
+            if !props.contains_key(k) {
+                return Err(format!(
+                    "schema_order path `{ptr}` names unknown property `{k}`"
+                ));
+            }
+        }
+        if seen.len() != props.len() {
+            let missing: Vec<&str> = props
+                .keys()
+                .filter(|k| !seen.contains(k.as_str()))
+                .map(String::as_str)
+                .collect();
+            return Err(format!(
+                "schema_order path `{ptr}` is missing properties: {}",
+                missing.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Serialize a JSON Schema to compact JSON, emitting every object's `properties`
+/// keys in the order specified by `order` (when present) and all other object
+/// keys in deterministic alphabetical order.
+pub fn serialize_with_order(schema: &Value, order: Option<&SchemaOrder>) -> String {
+    let Some(map) = order.and_then(SchemaOrder::as_map) else {
+        return schema.to_string();
+    };
+    if map.is_empty() {
+        return schema.to_string();
+    }
+    let mut out = String::new();
+    write_ordered_schema(&mut out, schema, "", map);
+    out
+}
+
+/// Serialize a provider request body (`Value`) to compact JSON, serializing the
+/// nested schema at `schema_path` (e.g. `&["format"]` or
+/// `&["response_format", "json_schema", "schema"]`) using `order`.
+pub fn serialize_body_with_ordered_schema(
+    body: &Value,
+    schema_path: &[&str],
+    order: Option<&SchemaOrder>,
+) -> String {
+    let Some(map) = order.and_then(SchemaOrder::as_map) else {
+        return body.to_string();
+    };
+    if map.is_empty() {
+        return body.to_string();
+    }
+    let mut out = String::new();
+    write_body_at_path(&mut out, body, schema_path, map);
+    out
+}
+
+fn write_body_at_path(
+    out: &mut String,
+    value: &Value,
+    schema_path: &[&str],
+    order: &BTreeMap<String, Vec<String>>,
+) {
+    if schema_path.is_empty() {
+        write_ordered_schema(out, value, "", order);
+        return;
+    }
+    let Some(obj) = value.as_object() else {
+        out.push_str(&value.to_string());
+        return;
+    };
+    out.push('{');
+    for (idx, (k, v)) in obj.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(k).expect("string key serializes"));
+        out.push(':');
+        if k == schema_path[0] {
+            write_body_at_path(out, v, &schema_path[1..], order);
+        } else {
+            out.push_str(&v.to_string());
+        }
+    }
+    out.push('}');
+}
+
+fn write_ordered_schema(
+    out: &mut String,
+    value: &Value,
+    ptr: &str,
+    order: &BTreeMap<String, Vec<String>>,
+) {
+    let Some(obj) = value.as_object() else {
+        out.push_str(&value.to_string());
+        return;
+    };
+    out.push('{');
+    for (idx, (k, v)) in obj.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(k).expect("string key serializes"));
+        out.push(':');
+        match k.as_str() {
+            "properties" => {
+                if let Some(props) = v.as_object() {
+                    write_ordered_properties(out, props, ptr, order);
+                } else {
+                    out.push_str(&v.to_string());
+                }
+            }
+            "items" => {
+                let child_ptr = format!("{ptr}/items");
+                write_ordered_schema(out, v, &child_ptr, order);
+            }
+            _ => out.push_str(&v.to_string()),
+        }
+    }
+    out.push('}');
+}
+
+fn write_ordered_properties(
+    out: &mut String,
+    props: &Map<String, Value>,
+    parent_ptr: &str,
+    order: &BTreeMap<String, Vec<String>>,
+) {
+    out.push('{');
+    let mut emitted = 0usize;
+    let mut seen = HashSet::new();
+    if let Some(keys) = order.get(parent_ptr) {
+        for k in keys {
+            if let Some(v) = props.get(k) {
+                if emitted > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).expect("string key serializes"));
+                out.push(':');
+                let child_ptr = format!("{parent_ptr}/properties/{}", escape_pointer_segment(k));
+                write_ordered_schema(out, v, &child_ptr, order);
+                seen.insert(k.as_str());
+                emitted += 1;
+            }
+        }
+    }
+    for (k, v) in props {
+        if seen.contains(k.as_str()) {
+            continue;
+        }
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(k).expect("string key serializes"));
+        out.push(':');
+        let child_ptr = format!("{parent_ptr}/properties/{}", escape_pointer_segment(k));
+        write_ordered_schema(out, v, &child_ptr, order);
+        emitted += 1;
+    }
+    out.push('}');
 }
 
 #[cfg(test)]

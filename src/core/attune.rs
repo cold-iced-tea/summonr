@@ -329,6 +329,7 @@ impl ProbeRun<'_> {
             system: "",
             user: &probe.user,
             schema: probe.schema.as_ref(),
+            schema_order: None,
             settings: &settings,
             timeout: Some(timeout),
             max_output_tokens,

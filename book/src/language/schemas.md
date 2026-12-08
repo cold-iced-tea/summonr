@@ -42,4 +42,25 @@ Anywhere Summonr accepts a schema (`output_schema`, `model.schema`, `inputs.*.sc
 
 Declare shared subschemas at the top level of a ritual under `defs:` (or `$defs:`) or inside a schema's `$defs:`, and reference them with `{"$ref": "#/$defs/<name>"}`. Recursive or cyclic `$ref` chains are refused at compile time.
 
+## Keeping property order (`schema_order` / `inscribed_order`)
+
+By default, Summonr sorts JSON object keys alphabetically when canonicalizing a ritual so its content hash is independent of formatting. For constrained-decoding backends such as Ollama, however, object fields are emitted in schema property order—so listing `reason` before `category` lets the model explain before deciding.
+
+Set `schema_order: true` (or its themed alias `inscribed_order: true`) on a `model` step to keep the property order as written across the root schema, nested objects, array item objects, and inlined `$defs`/`$ref`:
+
+```yaml
+- id: decide
+  model:
+    instructions: "Explain your reasoning before choosing a category."
+    prompt: "${inputs.text}"
+    schema_order: true
+    schema:
+      reason: string
+      category: [Receipts, Action, abstain]
+```
+
+- **Hash stability:** rituals that omit `schema_order` (or set `schema_order: false`) hash identically to before.
+- **Order bound in hash:** when `schema_order: true` is set, the canonical definition stores a `schema_order` map (keyed by JSON Pointer to each object schema), so two rituals differing only in kept property order produce different content hashes.
+- **Wire preservation & inspection:** Ollama (`format`), OpenAI-compatible (`response_format`), prompt-mode schemas, and `kind: command` prompts receive properties in the kept order, and `compile` / `compile_ritual` and drills report `schema_orders`.
+
 Next: [Outcomes and exit codes](outcomes.md) · [Assays and drift](../schools/alchemy/assays.md).
