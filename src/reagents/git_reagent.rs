@@ -567,6 +567,25 @@ pub(crate) fn target_digest(
     branch_tip(cfg, Path::new(&r.path), arg(args, "branch")?, deadline)
 }
 
+/// A fast-forward's binding: the exact commit range, trunk tip to source tip.
+/// Binding the source alone would let a rewound trunk widen the range.
+fn ff_range(cfg: &Config, main: &Path, trunk: &str, branch: &str, deadline: Option<Instant>) -> Result<(String, String), Fail> {
+    Ok((branch_tip(cfg, main, trunk, deadline)?, branch_tip(cfg, main, branch, deadline)?))
+}
+
+fn ff_range_digest((trunk, source): &(String, String)) -> String {
+    json!({"trunk": trunk, "source": source}).to_string()
+}
+
+pub(crate) fn merge_digest(
+    cfg: Option<&Config>, args: &Value, deadline: Option<Instant>,
+) -> Result<String, Fail> {
+    let cfg = cfg.ok_or_else(|| Fail::Denied("no repositories are configured".into()))?;
+    let name = arg(args, "repo")?;
+    let r = cfg.repos.get(name).ok_or_else(|| Fail::Denied(format!("unknown repository `{name}`")))?;
+    ff_range(cfg, Path::new(&r.path), &r.trunk, arg(args, "branch")?, deadline).map(|range| ff_range_digest(&range))
+}
+
 fn commit_worktree(
     cfg: &Config, r: &RepoConfig, branch: &str, deadline: Option<Instant>,
 ) -> Result<Worktree, Fail> {
@@ -1040,8 +1059,16 @@ fn op_merge_ff(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, auth: &A
                 if !changed.is_empty() {
                     return Err(Fail::Invalid(format!("the main checkout has uncommitted changes: {}", changed.join(", "))));
                 }
-                // Merge exactly the commit that was checked, if one was named.
-                let tip = write_tip(cfg, main, branch, auth)?;
+                // Merge exactly the range that was reviewed, if the write was held.
+                let range = ff_range(cfg, main, &r.trunk, branch, auth.deadline);
+                let (_, tip) = match auth.expected_digest {
+                    Some(want) => reagent::verify_binding(
+                        want, range, |range| Some(ff_range_digest(range)),
+                        format!("{} or `{branch}` changed after its petition was filed", r.trunk),
+                    )?,
+                    None => range?,
+                };
+                // And exactly the commit that was checked, if one was named.
                 if let Some(want) = args["expect"].as_str() {
                     if want != tip {
                         return Err(Fail::Invalid(format!("{branch} moved since it was tested (tested {want}, now {tip})")));

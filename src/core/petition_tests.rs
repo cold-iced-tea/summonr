@@ -238,10 +238,82 @@ fn held_git_merge_binds_head_sha() {
     let previous = sh(&f.feature(), &["rev-parse", "HEAD"]);
     let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
     let petition = file_tool(&h, held_tool("git.merge_ff", json!({"repo":"demo","branch":"feature"})));
-    assert_eq!(petition["digest"], previous);
+    assert_eq!(petition["digest"], json!({"trunk": trunk, "source": previous}).to_string());
     commit(&f.feature(), "changed.txt", "later");
     assert_eq!(permit(&h, petition["id"].as_str().unwrap())["decided"][0]["status"], "stale");
     assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), trunk);
+}
+
+/// A fixture whose feature branch is two commits ahead of the trunk's root:
+/// returns the home, the fixture, and the root, middle and tip commits.
+fn ff_range_home() -> (Home, crate::git_fixture::Fixture, String, String, String) {
+    let f = crate::git_fixture::fixture();
+    use crate::git_fixture::{commit, sh};
+    let root = sh(&f.main(), &["rev-parse", "HEAD"]);
+    let middle = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    commit(&f.feature(), "c.txt", "three");
+    let tip = sh(&f.feature(), &["rev-parse", "HEAD"]);
+    let h = Home::new(&format!("repos:\n  demo: {{path: '{}', trunk: master, remote: origin}}\n", f.main().display()));
+    (h, f, root, middle, tip)
+}
+
+#[test]
+fn held_git_merge_refuses_a_rewound_trunk() {
+    let (h, f, root, middle, _) = ff_range_home();
+    use crate::git_fixture::sh;
+    sh(&f.main(), &["merge", "-q", "--ff-only", &middle]);
+    let petition = file_tool(&h, held_tool("git.merge_ff", json!({"repo":"demo","branch":"feature"})));
+    // Rewound: the fast-forward would now also carry `middle`, unreviewed.
+    sh(&f.main(), &["reset", "-q", "--hard", &root]);
+    let out = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+    assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), root);
+}
+
+#[test]
+fn held_git_merge_refuses_an_advanced_trunk() {
+    let (h, f, root, middle, _) = ff_range_home();
+    use crate::git_fixture::{commit, sh};
+    let petition = file_tool(&h, held_tool("git.merge_ff", json!({"repo":"demo","branch":"feature"})));
+    // Still a fast-forward, but over a different range than was reviewed.
+    sh(&f.main(), &["merge", "-q", "--ff-only", &middle]);
+    let out = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+    assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), middle);
+    // No longer a fast-forward at all.
+    sh(&f.main(), &["reset", "-q", "--hard", &root]);
+    h.run(json!({"target":"held-tool"}));
+    let again = h.call("petitions", json!({"status":"pending"})).unwrap();
+    commit(&f.main(), "d.txt", "elsewhere");
+    let moved = sh(&f.main(), &["rev-parse", "HEAD"]);
+    let out = permit(&h, again[0]["id"].as_str().unwrap());
+    assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+    assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), moved);
+}
+
+#[test]
+fn held_git_merge_applies_the_reviewed_range() {
+    let (h, f, _, _, tip) = ff_range_home();
+    use crate::git_fixture::sh;
+    let petition = file_tool(&h, held_tool("git.merge_ff", json!({"repo":"demo","branch":"feature"})));
+    let out = permit(&h, petition["id"].as_str().unwrap());
+    assert_eq!(out["decided"][0]["status"], "applied", "{out}");
+    assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn held_git_merge_with_a_source_only_binding_fails_closed() {
+    let (h, f, root, _, tip) = ff_range_home();
+    use crate::git_fixture::sh;
+    let petition = file_tool(&h, held_tool("git.merge_ff", json!({"repo":"demo","branch":"feature"})));
+    let id = petition["id"].as_str().unwrap();
+    // A petition filed before range binding recorded only the source SHA.
+    h.core.db.lock().unwrap()
+        .execute("UPDATE petitions SET digest = ?1 WHERE id = ?2", [tip.as_str(), id])
+        .unwrap();
+    let out = permit(&h, id);
+    assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+    assert_eq!(sh(&f.main(), &["rev-parse", "HEAD"]), root);
 }
 
 fn gh_merge_home() -> (Home, crate::git_fixture::Fixture) {
