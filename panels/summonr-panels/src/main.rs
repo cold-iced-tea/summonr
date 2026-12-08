@@ -278,6 +278,7 @@ fn initial_placeholder_realm(realm_file: Option<Result<RealmFile, RealmError>>, 
     Realm {
         title,
         slots: Vec::new(),
+        adversary: None,
         magus: Default::default(),
         chain: Default::default(),
         feed: Vec::new(),
@@ -402,6 +403,7 @@ mod tests {
                     demo_imps: Vec::new(),
                     demo_spoke_lit: false,
                 }],
+                adversary: None,
                 magus: MagusState {
                     active_runs: 0,
                     petitions_total: 1,

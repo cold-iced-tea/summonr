@@ -150,6 +150,18 @@ pub fn render_scene(
                         width,
                         dashed,
                     } => paint_line(win, origin, from, to, width, ink, dashed),
+                    Item::Quad {
+                        rect: (x0, y0, x1, y1),
+                        ink,
+                    } => {
+                        win.paint_quad(fill(
+                            Bounds::new(
+                                origin + point(px(x0), px(y0)),
+                                size(px((x1 - x0).max(0.0)), px((y1 - y0).max(0.0))),
+                            ),
+                            rgb(ink.hex()),
+                        ));
+                    }
                     Item::Hit { rect, target } if selected == Some(target) => {
                         paint_focus_rect(win, origin, rect);
                     }
@@ -178,8 +190,8 @@ pub fn render_scene(
             size,
         } = item
         {
-            let line_h = if font == Font::Mono && (size - 12.0).abs() < 0.1 {
-                12.0
+            let line_h = if font == Font::Mono && size <= 12.0 {
+                size
             } else {
                 size * 1.2
             };

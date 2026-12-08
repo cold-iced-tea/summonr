@@ -1,4 +1,4 @@
-use crate::realm_file::{RealmError, RealmFile};
+use crate::realm_file::{Adversary, RealmError, RealmFile};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -18,6 +18,7 @@ pub struct Envelopes {
 pub struct Realm {
     pub title: String,
     pub slots: Vec<Slot>,
+    pub adversary: Option<Adversary>,
     pub magus: MagusState,
     pub chain: ChainState,
     pub feed: Vec<FeedItem>,
@@ -138,6 +139,7 @@ pub fn build_realm(
         return Realm {
             title,
             slots: Vec::new(),
+            adversary: realm_file.as_ref().and_then(|rf| rf.adversary.clone()),
             magus: MagusState::default(),
             chain: ChainState::default(),
             feed: Vec::new(),
@@ -287,6 +289,7 @@ pub fn build_realm(
     Realm {
         title,
         slots,
+        adversary: realm_file.and_then(|rf| rf.adversary),
         magus,
         chain,
         feed,

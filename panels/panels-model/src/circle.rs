@@ -78,6 +78,10 @@ pub enum Item {
         r: f32,
         ink: Ink,
     },
+    Quad {
+        rect: (f32, f32, f32, f32),
+        ink: Ink,
+    },
     Hit {
         rect: (f32, f32, f32, f32),
         target: HitTarget,
@@ -86,6 +90,92 @@ pub enum Item {
 
 fn approx_text_width(text: &str, size: f32) -> f32 {
     (text.chars().count() as f32 * size * 0.62).max(size)
+}
+
+fn initial_advance(ch: char, init_size: f32) -> f32 {
+    let factor = match ch {
+        'W' | 'M' => 0.80,
+        'I' | 'J' | 'L' | 'F' | 'P' | 'T' => 0.58,
+        _ => 0.64,
+    };
+    init_size * factor
+}
+
+fn rubricated_width(text: &str, body_size: f32, init_size: f32, rubricate: bool) -> f32 {
+    if !rubricate {
+        return approx_text_width(text, body_size);
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return 0.0;
+    };
+    let rest = chars.as_str();
+    let w_first = initial_advance(first, init_size);
+    if rest.is_empty() {
+        w_first
+    } else {
+        w_first + approx_text_width(rest, body_size)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_display_title(
+    items: &mut Vec<Item>,
+    x: f32,
+    y: f32,
+    text: &str,
+    body_size: f32,
+    init_size: f32,
+    init_ink: Ink,
+    body_ink: Ink,
+    rubricate: bool,
+) -> (f32, f32, f32, f32) {
+    if !rubricate {
+        let w = approx_text_width(text, body_size);
+        let h = body_size * 1.2;
+        items.push(Item::Text {
+            x,
+            y,
+            text: text.to_string(),
+            ink: body_ink,
+            font: Font::Display,
+            size: body_size,
+        });
+        return (x, y, x + w, y + h);
+    }
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return (x, y, x, y);
+    };
+    let rest = chars.as_str();
+    let lift = (init_size - body_size) * 0.72;
+    let iy = (y - lift).max(2.0);
+    let adv = initial_advance(first, init_size);
+    items.push(Item::Text {
+        x,
+        y: iy,
+        text: first.to_string(),
+        ink: init_ink,
+        font: Font::Display,
+        size: init_size,
+    });
+    let mut x1 = x + adv.max(init_size * 0.62);
+    let mut y1 = (iy + init_size * 1.2).max(y + body_size * 1.2);
+    if !rest.is_empty() {
+        let rx = x + adv;
+        let rw = approx_text_width(rest, body_size);
+        items.push(Item::Text {
+            x: rx,
+            y,
+            text: rest.to_string(),
+            ink: body_ink,
+            font: Font::Display,
+            size: body_size,
+        });
+        x1 = x1.max(rx + rw);
+        y1 = y1.max(y + body_size * 1.2);
+    }
+    (x, iy.min(y), x1, y1)
 }
 
 fn slot_initial(slot: &Slot) -> char {
@@ -116,6 +206,50 @@ fn slot_status(slot: &Slot, plain: bool) -> (String, Ink) {
     ("at rest".to_string(), Ink::Dim)
 }
 
+fn union_rect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+fn pad_rect(r: (f32, f32, f32, f32), px_pad: f32, py_pad: f32) -> (f32, f32, f32, f32) {
+    (r.0 - px_pad, r.1 - py_pad, r.2 + px_pad, r.3 + py_pad)
+}
+
+/// Ray parameter `t` where ray `origin + t * dir` enters `rect` (or `None` if it
+/// misses or only intersects at `t < 0`).
+fn ray_enter_rect(
+    origin: (f32, f32),
+    dir: (f32, f32),
+    rect: (f32, f32, f32, f32),
+) -> Option<f32> {
+    let mut t_min = f32::NEG_INFINITY;
+    let mut t_max = f32::INFINITY;
+
+    for (o, d, min_b, max_b) in [
+        (origin.0, dir.0, rect.0, rect.2),
+        (origin.1, dir.1, rect.1, rect.3),
+    ] {
+        if d.abs() < 1e-6 {
+            if o < min_b || o > max_b {
+                return None;
+            }
+        } else {
+            let t1 = (min_b - o) / d;
+            let t2 = (max_b - o) / d;
+            t_min = t_min.max(t1.min(t2));
+            t_max = t_max.min(t1.max(t2));
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+
+    if t_max < 0.0 {
+        None
+    } else {
+        Some(t_min.max(0.0))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LabelBox {
     slot_idx: usize,
@@ -137,8 +271,6 @@ fn separate_labels(
         return;
     }
 
-    // Separate right-side and left-side arcs independently along Y so even 24
-    // labels at 960×540 stay cleanly anchored to their side with zero overlap.
     let mut left_indices = Vec::new();
     let mut right_indices = Vec::new();
     for (idx, lb) in labels.iter().enumerate() {
@@ -167,7 +299,6 @@ fn separate_labels(
                 cur.y = min_allowed;
             }
         }
-        // Pull back upward if the bottom overflowed max_y.
         if let Some(&last_idx) = group.last() {
             let overflow = (labels[last_idx].y + labels[last_idx].h) - max_y;
             if overflow > 0.0 {
@@ -184,7 +315,6 @@ fn separate_labels(
         }
     }
 
-    // Resolve any remaining horizontal overlap across the centre seam (top/bottom slots).
     for _ in 0..8 {
         let mut changed = false;
         for i in 0..labels.len() {
@@ -235,51 +365,19 @@ pub fn layout_circle(
         (w * 0.34).min(560.0)
     };
     let circle_w = (w - rail_w).max(240.0);
-    let header_h = if h >= 720.0 { 82.0 } else { 54.0 };
+    let header_h = if h >= 720.0 { 88.0 } else { 56.0 };
     let footer_h = 30.0_f32;
     let body_h = (h - header_h - footer_h).max(160.0);
     let cx = circle_w * 0.5;
     let cy = header_h + body_h * 0.5;
+    let rubricate = !realm.plain;
 
-    // Header: title, optional DEMO mark, optional notice.
-    let title_size = if h >= 720.0 { 34.0 } else { 22.0 };
-    items.push(Item::Text {
-        x: pad_x,
-        y: pad_top,
-        text: realm.title.clone(),
-        ink: Ink::Ink,
-        font: Font::Display,
-        size: title_size,
-    });
-    if realm.demo {
-        let demo_x = pad_x + approx_text_width(&realm.title, title_size) + 16.0;
-        items.push(Item::Text {
-            x: demo_x,
-            y: pad_top + (title_size - 12.0).max(0.0) * 0.5,
-            text: "DEMO".to_string(),
-            ink: Ink::Apricot,
-            font: Font::Mono,
-            size: 12.0,
-        });
-    }
-    if let Some(notice) = &realm.notice {
-        let notice_ink = if notice.starts_with("core unreachable") {
-            Ink::Rubric
-        } else {
-            Ink::Apricot
-        };
-        items.push(Item::Text {
-            x: pad_x,
-            y: pad_top + title_size + 4.0,
-            text: notice.clone(),
-            ink: notice_ink,
-            font: Font::Mono,
-            size: 11.5,
-        });
-    }
-
-    // Core rings (Magus' ring and outer chain ring).
-    let base_r = (circle_w.min(body_h) * 0.14).clamp(44.0, 110.0);
+    // 1. Rings first (drawn beneath backdrops and labels).
+    let base_r = if h >= 700.0 {
+        (circle_w.min(body_h) * 0.165).clamp(96.0, 126.0)
+    } else {
+        (circle_w.min(body_h) * 0.18).clamp(64.0, 86.0)
+    };
     items.push(Item::Ring {
         c: (cx, cy),
         r: base_r,
@@ -292,120 +390,69 @@ pub fn layout_circle(
         ink: Ink::Faint,
     });
 
-    // Core torus and centre labels.
-    let has_active = realm.magus.active_runs > 0
-        || realm
-            .slots
-            .iter()
-            .any(|s| s.active_runs > 0 || s.demo_imps.iter().any(|d| d.at_work > 0));
-    let frame = if reduced_motion || !has_active {
-        0
+    // Header: window title with rubricated initial (52px on 34px in realm mode).
+    let title_size = if h >= 720.0 { 34.0 } else { 22.0 };
+    let title_init_size = if h >= 720.0 { 52.0 } else { 32.0 };
+    let title_y = if rubricate {
+        pad_top + (title_init_size - title_size) * 0.55
     } else {
-        ((t_ms / 150) % 32) as u32
+        pad_top
     };
-    let mark = if realm.magus.petitions_total > 0 {
-        '?'
-    } else {
-        '·'
-    };
-    let centre_title = if realm.plain { "You" } else { "The Magus" };
-    let centre_font = if realm.plain {
-        Font::Mono
-    } else {
-        Font::SmallCaps
-    };
-    let centre_w = approx_text_width(centre_title, 17.0);
-    items.push(Item::Text {
-        x: cx - centre_w * 0.5,
-        y: cy - 86.0,
-        text: centre_title.to_string(),
-        ink: Ink::Ink,
-        font: centre_font,
-        size: 17.0,
-    });
-
-    if !realm.plain {
-        let torus = core_torus(frame, mark);
-        let torus_w = 31.0 * 7.2;
-        for (row_idx, line) in torus.lines().enumerate() {
-            items.push(Item::Text {
-                x: cx - torus_w * 0.5,
-                y: cy - 66.0 + row_idx as f32 * 12.0,
-                text: line.to_string(),
-                ink: if row_idx == 5 && mark == '?' {
-                    Ink::ApricotBright
-                } else {
-                    Ink::Violet
-                },
-                font: Font::Mono,
-                size: 12.0,
-            });
-        }
-    } else {
-        let core_text = if realm.magus.active_runs > 0 {
-            format!("{} active", realm.magus.active_runs)
-        } else {
-            "core ready".to_string()
-        };
-        let cw = approx_text_width(&core_text, 12.0);
-        items.push(Item::Text {
-            x: cx - cw * 0.5,
-            y: cy - 6.0,
-            text: core_text,
-            ink: if realm.magus.active_runs > 0 {
-                Ink::Violet
-            } else {
-                Ink::Dim
-            },
+    let mut header_items = Vec::new();
+    let title_rect = push_display_title(
+        &mut header_items,
+        pad_x,
+        title_y,
+        &realm.title,
+        title_size,
+        title_init_size,
+        Ink::Apricot,
+        Ink::Ink,
+        rubricate,
+    );
+    if realm.demo {
+        header_items.push(Item::Text {
+            x: title_rect.2 + 16.0,
+            y: title_y + (title_size - 12.0).max(0.0) * 0.5,
+            text: "DEMO".to_string(),
+            ink: Ink::Apricot,
             font: Font::Mono,
             size: 12.0,
         });
     }
-
-    let below_core = if realm.magus.petitions_total > 0 {
-        let n = realm.magus.petitions_total;
-        let noun = if n == 1 { "petition" } else { "petitions" };
-        if realm.plain {
-            format!("{n} {noun}")
+    if let Some(notice) = &realm.notice {
+        let notice_ink = if notice.starts_with("core unreachable") {
+            Ink::Rubric
         } else {
-            format!("◇ {n} {noun}")
-        }
-    } else {
-        "nothing waits on you".to_string()
-    };
-    let below_w = approx_text_width(&below_core, 12.0);
-    items.push(Item::Text {
-        x: cx - below_w * 0.5,
-        y: cy + 72.0,
-        text: below_core,
-        ink: if realm.magus.petitions_total > 0 {
             Ink::Apricot
-        } else {
-            Ink::Dim
-        },
-        font: Font::Mono,
-        size: 12.0,
-    });
-
-    items.push(Item::Hit {
-        rect: (cx - 110.0, cy - 90.0, cx + 110.0, cy + 90.0),
-        target: HitTarget::Magus,
-    });
-
-    // Slots around the ellipse, starting at top (-pi/2) going clockwise.
-    let n = realm.slots.len();
-    if n == 0 {
-        let empty = "no familiars yet";
-        let ew = approx_text_width(empty, 13.0);
-        items.push(Item::Text {
-            x: cx - ew * 0.5,
-            y: cy + 108.0,
-            text: empty.to_string(),
-            ink: Ink::Dim,
+        };
+        header_items.push(Item::Text {
+            x: pad_x,
+            y: title_rect.3 + 4.0,
+            text: notice.clone(),
+            ink: notice_ink,
             font: Font::Mono,
-            size: 13.0,
+            size: 11.5,
         });
-    } else {
+    }
+
+    // 2. Precompute slots (seals, separated labels, obstacle rects) so spokes can
+    //    trim cleanly against every seal and label before emitting backdrops + text.
+    let n = realm.slots.len();
+    struct PreparedSlot {
+        anchor: (f32, f32),
+        seal_rect: Option<(f32, f32, f32, f32)>,
+        block_rect: (f32, f32, f32, f32),
+        label: LabelBox,
+        spoke_lit: bool,
+        name_size: f32,
+        name_init_size: f32,
+        show_full_seal: bool,
+        show_details: bool,
+    }
+
+    let mut prepared = Vec::with_capacity(n);
+    if n > 0 {
         let compact = n > 8 || h < 700.0;
         let rx = if compact {
             (circle_w * 0.5 - 64.0).max(80.0)
@@ -428,8 +475,10 @@ pub fn layout_circle(
         } else {
             9.0
         };
+        let name_init_size = name_size * (27.0 / 21.0);
         let show_full_seal = !realm.plain && !compact;
-        let label_offset_y = if show_full_seal { 38.0 } else { 6.0 };
+        let show_details = !compact || n <= 12;
+        let label_offset_y = if show_full_seal { 40.0 } else { 6.0 };
 
         let mut anchors = Vec::with_capacity(n);
         let mut label_boxes = Vec::with_capacity(n);
@@ -440,16 +489,276 @@ pub fn layout_circle(
             let sy = cy + ry * theta.sin();
             anchors.push((sx, sy));
 
-            let spoke_lit = slot.petitions > 0 || slot.demo_spoke_lit;
-            items.push(Item::Line {
-                from: (sx, sy),
-                to: (cx, cy),
-                ink: if spoke_lit { Ink::Apricot } else { Ink::Faint },
-                width: if spoke_lit { 1.5 } else { 1.0 },
-                dashed: !spoke_lit,
+            let lw = rubricated_width(&slot.name, name_size, name_init_size, rubricate);
+            let lh = name_size * 1.2;
+            let lx = (sx - lw * 0.5).clamp(pad_x, (circle_w - pad_x - lw).max(pad_x));
+            let ly = (sy + label_offset_y).clamp(header_h, (h - footer_h - lh).max(header_h));
+            label_boxes.push(LabelBox {
+                slot_idx: i,
+                x: lx,
+                y: ly,
+                w: lw,
+                h: lh,
             });
+        }
 
-            if show_full_seal {
+        separate_labels(
+            &mut label_boxes,
+            pad_x,
+            circle_w - pad_x,
+            header_h,
+            h - footer_h,
+            cx,
+        );
+
+        let plate_w = 13.0 * 7.2;
+        for lb in &label_boxes {
+            let i = lb.slot_idx;
+            let slot = &realm.slots[i];
+            let (sx, sy) = anchors[i];
+            let seal_rect = if show_full_seal {
+                Some((sx - plate_w * 0.5, sy - 35.0, sx + plate_w * 0.5, sy + 35.0))
+            } else {
+                None
+            };
+            let lift = if rubricate {
+                (name_init_size - name_size) * 0.72
+            } else {
+                0.0
+            };
+            let mut text_block = (
+                lb.x,
+                (lb.y - lift).max(2.0),
+                lb.x + lb.w,
+                lb.y + lb.h,
+            );
+            if show_details {
+                let mut detail_y = lb.y + lb.h + 2.0;
+                if let Some(twin) = &slot.twin {
+                    if !realm.plain {
+                        let tw = approx_text_width(twin, 11.0);
+                        text_block = union_rect(
+                            text_block,
+                            (lb.x, detail_y, lb.x + tw, detail_y + 13.2),
+                        );
+                        detail_y += 14.0;
+                    }
+                }
+                let (status_text, _) = slot_status(slot, realm.plain);
+                let sw = approx_text_width(&status_text, 11.0);
+                text_block = union_rect(
+                    text_block,
+                    (lb.x, detail_y, lb.x + sw, detail_y + 13.2),
+                );
+            }
+
+            prepared.push(PreparedSlot {
+                anchor: (sx, sy),
+                seal_rect,
+                block_rect: text_block,
+                label: *lb,
+                spoke_lit: slot.petitions > 0 || slot.demo_spoke_lit,
+                name_size,
+                name_init_size,
+                show_full_seal,
+                show_details,
+            });
+        }
+
+        // Collect every slot's obstacle rects (seal + label block) so spokes stop cleanly
+        // outside them and never cross any seal or label.
+        let mut obstacles: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(n * 2);
+        for ps in &prepared {
+            if let Some(sr) = ps.seal_rect {
+                obstacles.push(pad_rect(sr, 6.0, 6.0));
+            }
+            obstacles.push(pad_rect(ps.block_rect, 6.0, 6.0));
+        }
+
+        // Emit trimmed spokes (still before Paper backdrops and Text).
+        for ps in &prepared {
+            let (sx, sy) = ps.anchor;
+            let dx = sx - cx;
+            let dy = sy - cy;
+            let dist = dx.hypot(dy);
+            if dist > base_r + 4.0 {
+                let dir = (dx / dist, dy / dist);
+                let t_start = base_r + 2.0;
+                let mut t_end = dist;
+                for &obs in &obstacles {
+                    if let Some(t_hit) = ray_enter_rect((cx, cy), dir, obs) {
+                        if t_hit > t_start {
+                            t_end = t_end.min(t_hit);
+                        }
+                    }
+                }
+                if t_end > t_start + 1.0 {
+                    items.push(Item::Line {
+                        from: (cx + dir.0 * t_start, cy + dir.1 * t_start),
+                        to: (cx + dir.0 * t_end, cy + dir.1 * t_end),
+                        ink: if ps.spoke_lit {
+                            Ink::Apricot
+                        } else {
+                            Ink::Faint
+                        },
+                        width: if ps.spoke_lit { 1.5 } else { 1.0 },
+                        dashed: !ps.spoke_lit,
+                    });
+                }
+            }
+        }
+
+        // 3. Emit Paper backdrop quads AFTER the rings and spokes so the outer ring
+        //    never strikes through any slot's seal or label block.
+        for ps in &prepared {
+            if let Some(sr) = ps.seal_rect {
+                items.push(Item::Quad {
+                    rect: pad_rect(sr, 8.0, 4.0),
+                    ink: Ink::Paper,
+                });
+            }
+            items.push(Item::Quad {
+                rect: pad_rect(ps.block_rect, 8.0, 4.0),
+                ink: Ink::Paper,
+            });
+        }
+    }
+
+    // Emit header items.
+    items.extend(header_items);
+
+    // Core torus and centre labels.
+    let total_active: u32 = realm.magus.active_runs
+        + realm.slots.iter().map(|s| s.active_runs).sum::<u32>();
+    let has_active = total_active > 0
+        || realm
+            .slots
+            .iter()
+            .any(|s| s.demo_imps.iter().any(|d| d.at_work > 0));
+    let frame = if reduced_motion || !has_active {
+        0
+    } else {
+        ((t_ms / 150) % 32) as u32
+    };
+    let mark = if realm.magus.petitions_total > 0 {
+        '?'
+    } else {
+        '·'
+    };
+    let centre_title = if realm.plain { "You" } else { "The Magus" };
+    let centre_font = if realm.plain {
+        Font::Mono
+    } else {
+        Font::SmallCaps
+    };
+    let torus_size = if h >= 700.0 { 12.0 } else { 7.5 };
+    let torus_half_h = 5.5 * torus_size;
+    let centre_title_size = if h >= 700.0 { 17.0 } else { 13.0 };
+    let centre_w = approx_text_width(centre_title, centre_title_size);
+    items.push(Item::Text {
+        x: cx - centre_w * 0.5,
+        y: cy - torus_half_h - centre_title_size - 8.0,
+        text: centre_title.to_string(),
+        ink: Ink::Ink,
+        font: centre_font,
+        size: centre_title_size,
+    });
+
+    if !realm.plain {
+        let torus = core_torus(frame, mark);
+        let torus_w = 31.0 * (torus_size * 0.6);
+        for (row_idx, line) in torus.lines().enumerate() {
+            items.push(Item::Text {
+                x: cx - torus_w * 0.5,
+                y: cy - torus_half_h + row_idx as f32 * torus_size,
+                text: line.to_string(),
+                ink: if row_idx == 5 && mark == '?' {
+                    Ink::ApricotBright
+                } else {
+                    Ink::Violet
+                },
+                font: Font::Mono,
+                size: torus_size,
+            });
+        }
+    } else {
+        let core_text = if total_active > 0 {
+            format!("{total_active} at work")
+        } else {
+            "core ready".to_string()
+        };
+        let cw = approx_text_width(&core_text, 12.0);
+        items.push(Item::Text {
+            x: cx - cw * 0.5,
+            y: cy - 6.0,
+            text: core_text,
+            ink: if total_active > 0 {
+                Ink::Violet
+            } else {
+                Ink::Dim
+            },
+            font: Font::Mono,
+            size: 12.0,
+        });
+    }
+
+    let base_magus_line = if realm.magus.petitions_total > 0 {
+        let count = realm.magus.petitions_total;
+        let noun = if count == 1 { "petition" } else { "petitions" };
+        if realm.plain {
+            format!("{count} {noun}")
+        } else {
+            format!("◇ {count} {noun}")
+        }
+    } else {
+        "nothing waits on you".to_string()
+    };
+    let below_core = if total_active > 0 {
+        format!("{base_magus_line} · {total_active} at work")
+    } else {
+        base_magus_line
+    };
+    let below_size = if h >= 700.0 { 12.0 } else { 10.5 };
+    let below_w = approx_text_width(&below_core, below_size);
+    items.push(Item::Text {
+        x: cx - below_w * 0.5,
+        y: cy + torus_half_h + 10.0,
+        text: below_core,
+        ink: if realm.magus.petitions_total > 0 {
+            Ink::Apricot
+        } else if total_active > 0 {
+            Ink::Violet
+        } else {
+            Ink::Dim
+        },
+        font: Font::Mono,
+        size: below_size,
+    });
+
+    items.push(Item::Hit {
+        rect: (cx - base_r, cy - base_r, cx + base_r, cy + base_r),
+        target: HitTarget::Magus,
+    });
+
+    // 4. Emit slot seals, demo imp dots, rubricated office names, status lines, and hit rects.
+    if n == 0 {
+        let empty = "no familiars yet";
+        let ew = approx_text_width(empty, 13.0);
+        items.push(Item::Text {
+            x: cx - ew * 0.5,
+            y: cy + 108.0,
+            text: empty.to_string(),
+            ink: Ink::Dim,
+            font: Font::Mono,
+            size: 13.0,
+        });
+    } else {
+        for ps in &prepared {
+            let i = ps.label.slot_idx;
+            let slot = &realm.slots[i];
+            let (sx, sy) = ps.anchor;
+
+            if ps.show_full_seal {
                 let plate = seal_with_initial(slot.motif.as_ref(), slot_initial(slot));
                 let plate_w = 13.0 * 7.2;
                 let plate_ink = if !slot.seated { Ink::Faint } else { Ink::Dim };
@@ -465,12 +774,11 @@ pub fn layout_circle(
                 }
             }
 
-            // Demo imp dots orbiting the slot (only when realm.demo is true).
             if realm.demo {
                 let total_cap: u32 = slot.demo_imps.iter().map(|d| d.cap).sum();
                 let total_work: u32 = slot.demo_imps.iter().map(|d| d.at_work).sum();
                 if total_cap > 0 {
-                    let orbit_r = if show_full_seal { 56.0 } else { 20.0 };
+                    let orbit_r = if ps.show_full_seal { 56.0 } else { 20.0 };
                     let phase_deg = if reduced_motion {
                         0.0
                     } else {
@@ -494,48 +802,25 @@ pub fn layout_circle(
                 }
             }
 
-            let lw = approx_text_width(&slot.name, name_size);
-            let lh = name_size * 1.2;
-            let lx = (sx - lw * 0.5).clamp(pad_x, (circle_w - pad_x - lw).max(pad_x));
-            let ly = (sy + label_offset_y).clamp(header_h, (h - footer_h - lh).max(header_h));
-            label_boxes.push(LabelBox {
-                slot_idx: i,
-                x: lx,
-                y: ly,
-                w: lw,
-                h: lh,
-            });
-        }
-
-        separate_labels(
-            &mut label_boxes,
-            pad_x,
-            circle_w - pad_x,
-            header_h,
-            h - footer_h,
-            cx,
-        );
-
-        for lb in &label_boxes {
-            let i = lb.slot_idx;
-            let slot = &realm.slots[i];
-            let (sx, sy) = anchors[i];
             let name_ink = if !slot.seated { Ink::Faint } else { Ink::Ink };
-            items.push(Item::Text {
-                x: lb.x,
-                y: lb.y,
-                text: slot.name.clone(),
-                ink: name_ink,
-                font: Font::Display,
-                size: name_size,
-            });
+            push_display_title(
+                &mut items,
+                ps.label.x,
+                ps.label.y,
+                &slot.name,
+                ps.name_size,
+                ps.name_init_size,
+                Ink::Apricot,
+                name_ink,
+                rubricate,
+            );
 
-            if !compact || n <= 12 {
-                let mut detail_y = lb.y + lb.h + 2.0;
+            if ps.show_details {
+                let mut detail_y = ps.label.y + ps.label.h + 2.0;
                 if let Some(twin) = &slot.twin {
                     if !realm.plain {
                         items.push(Item::Text {
-                            x: lb.x,
+                            x: ps.label.x,
                             y: detail_y,
                             text: twin.clone(),
                             ink: if !slot.seated { Ink::Faint } else { Ink::Mute },
@@ -547,7 +832,7 @@ pub fn layout_circle(
                 }
                 let (status_text, status_ink) = slot_status(slot, realm.plain);
                 items.push(Item::Text {
-                    x: lb.x,
+                    x: ps.label.x,
                     y: detail_y,
                     text: status_text,
                     ink: status_ink,
@@ -556,13 +841,12 @@ pub fn layout_circle(
                 });
             }
 
+            let hit_rect = match ps.seal_rect {
+                Some(sr) => union_rect(sr, ps.block_rect),
+                None => ps.block_rect,
+            };
             items.push(Item::Hit {
-                rect: (
-                    lb.x.min(sx - 44.0),
-                    (sy - 36.0).min(lb.y),
-                    (lb.x + lb.w).max(sx + 44.0),
-                    lb.y + lb.h + 28.0,
-                ),
+                rect: pad_rect(hit_rect, 4.0, 4.0),
                 target: HitTarget::Slot(i),
             });
         }
@@ -572,7 +856,10 @@ pub fn layout_circle(
     let head_short: String = realm.chain.head.chars().take(12).collect();
     let ended_word = if realm.plain { "ended" } else { "graveyard" };
     let chain_line = if head_short.is_empty() {
-        format!("chain {} · {ended_word} {}", realm.chain.count, realm.chain.graveyard)
+        format!(
+            "chain {} · {ended_word} {}",
+            realm.chain.count, realm.chain.graveyard
+        )
     } else {
         format!(
             "chain {} ({head_short}) · {ended_word} {}",
@@ -588,17 +875,23 @@ pub fn layout_circle(
         size: 11.5,
     });
 
-    // Right rail: "Waiting on you" and "Moving now".
+    // Right rail: "Waiting on you", "Moving now", and optional adversary section.
     let rail_x = circle_w + 24.0;
-    let mut rail_y = pad_top;
-    items.push(Item::Text {
-        x: rail_x,
-        y: rail_y,
-        text: "Waiting on you".to_string(),
-        ink: Ink::Ink,
-        font: Font::Display,
-        size: if h >= 720.0 { 24.0 } else { 18.0 },
-    });
+    let sec_size = if h >= 720.0 { 24.0 } else { 18.0 };
+    let sec_init_size = if h >= 720.0 { 30.0 } else { 24.0 };
+    let mut rail_y = pad_top + if rubricate { 6.0 } else { 0.0 };
+
+    push_display_title(
+        &mut items,
+        rail_x,
+        rail_y,
+        "Waiting on you",
+        sec_size,
+        sec_init_size,
+        Ink::Apricot,
+        Ink::Ink,
+        rubricate,
+    );
     rail_y += if h >= 720.0 { 34.0 } else { 26.0 };
 
     if realm.magus.petitions_total == 0 {
@@ -638,15 +931,18 @@ pub fn layout_circle(
         }
     }
 
-    rail_y += 18.0;
-    items.push(Item::Text {
-        x: rail_x,
-        y: rail_y,
-        text: "Moving now".to_string(),
-        ink: Ink::Ink,
-        font: Font::Display,
-        size: if h >= 720.0 { 24.0 } else { 18.0 },
-    });
+    rail_y += 22.0;
+    push_display_title(
+        &mut items,
+        rail_x,
+        rail_y,
+        "Moving now",
+        sec_size,
+        sec_init_size,
+        Ink::Apricot,
+        Ink::Ink,
+        rubricate,
+    );
     rail_y += if h >= 720.0 { 34.0 } else { 26.0 };
 
     let mut combined_feed: Vec<&FeedItem> = realm.feed.iter().collect();
@@ -655,6 +951,12 @@ pub fn layout_circle(
     }
     combined_feed.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| b.text.cmp(&a.text)));
     combined_feed.truncate(12);
+
+    let feed_bottom = if realm.adversary.is_some() && !realm.plain {
+        h - 110.0
+    } else {
+        h - 24.0
+    };
 
     if combined_feed.is_empty() {
         items.push(Item::Text {
@@ -665,9 +967,10 @@ pub fn layout_circle(
             font: Font::Mono,
             size: 12.0,
         });
+        rail_y += 22.0;
     } else {
         for entry in combined_feed {
-            if rail_y > h - 24.0 {
+            if rail_y > feed_bottom {
                 break;
             }
             items.push(Item::Text {
@@ -679,6 +982,34 @@ pub fn layout_circle(
                 size: 12.0,
             });
             rail_y += 20.0;
+        }
+    }
+
+    // Adversary section (realm mode only, RUBRIC initial per style guide).
+    if let Some(adv) = &realm.adversary {
+        if !realm.plain && rail_y + 54.0 < h {
+            rail_y += 22.0;
+            let title = format!("{}'s night", adv.name);
+            push_display_title(
+                &mut items,
+                rail_x,
+                rail_y,
+                &title,
+                sec_size,
+                sec_init_size,
+                Ink::Rubric,
+                Ink::Ink,
+                true,
+            );
+            rail_y += if h >= 720.0 { 34.0 } else { 26.0 };
+            items.push(Item::Text {
+                x: rail_x,
+                y: rail_y,
+                text: "No whispers recorded.".to_string(),
+                ink: Ink::Dim,
+                font: Font::Mono,
+                size: 12.0,
+            });
         }
     }
 
