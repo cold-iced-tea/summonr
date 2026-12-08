@@ -11,6 +11,7 @@ All notable changes to Summonr are documented in this file.
 - **Example 12, a rented GPU.** `examples/12-rented-gpu` rents a Vast.ai GPU through owner-fixed commands, under a priced operation and a spending pool, and destroys it in `finally`. `test.sh` runs it offline against a stand-in `vastai`.
 - `summonr history` (`graveyard`) accepts `limit N` / `--limit N` (1 to 1000, default 40) and `before ID` / `--before ID` to page through ended summons ordered by `ended` descending (ties broken by id).
 - `summonr petition --json` includes `"familiar"` on each entry (`"familiar:NAME"` for familiar-signed runs, or `null` for owner and pact petitions).
+- `summonr dataset export` (`exhume`) writes record `schema_version` 2. Each record carries the run's typed `inputs` and returned `output` as recorded, so a dataset no longer needs inputs parsed back out of the prompt. A run with decided petitions or an assay verdict but no model step (code rules decided it) now yields one record with `step`, `request`, `response` and `model` null instead of none. `--fingerprints-only` replaces `inputs` and `output` with SHA-256 digests, like the request and response. Version 1 fields keep their meaning. The human summary now counts records rather than model steps.
 - Added the standalone `panels/` workspace (`panels-model` and `summonr-panels`), shipping the first GPUI panel window (`summonr-panels circle [--demo]`) with plain mode, optional `realm.yaml` presentation, bundled SIL OFL fonts, and `SUMMONR_REDUCED_MOTION=1`.
 
 ### Removed

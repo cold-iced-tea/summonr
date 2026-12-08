@@ -662,7 +662,7 @@ pub(crate) fn dataset_command(op: &Op, client: &mut Client) -> i32 {
             "replace":op.replace, "fingerprints_only":op.fingerprints_only,
         })));
     finish(result, op.json, |d| {
-        println!("Exported {} to {}.", count(d["lines"].as_u64().unwrap_or(0), "model step", "model steps"), s(d, "file"));
+        println!("Exported {} to {}.", count(d["lines"].as_u64().unwrap_or(0), "record", "records"), s(d, "file"));
     })
 }
 

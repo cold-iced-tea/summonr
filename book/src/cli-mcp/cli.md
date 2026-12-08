@@ -64,7 +64,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `contract` | `pact` | Manage and call agent-to-agent contracts |
 | `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all |
 | `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |
-| `dataset export FILE` | `exhume FILE` | Export ended runs' model steps as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |
+| `dataset export FILE` | `exhume FILE` | Export ended runs' model steps and labelled model-free runs as [local JSONL](../schools/necromancy/dataset.md) (`--ritual`, `--since`, `--until`, `--outcome`, `--fingerprints-only`, `--replace`) |
 | `sample` | `glean` | Sample real runs of a ritual as unlabeled assay cases |
 | — | `mcp` | Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR` |
 | — | `core` | Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it |
