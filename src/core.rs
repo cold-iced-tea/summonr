@@ -1822,7 +1822,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
@@ -1834,6 +1834,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (5, create_core_meta),
         (6, record_ritual_source_paths),
         (7, create_presence_counters_table),
+        (8, create_pool_draws_table),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -1870,6 +1871,14 @@ fn create_presence_counters_table(tx: &rusqlite::Transaction<'_>) -> Result<(), 
             key_id TEXT PRIMARY KEY,
             last_counter INTEGER NOT NULL
         );",
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn create_pool_draws_table(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pool_draws (summon TEXT NOT NULL, pool TEXT NOT NULL, reserved INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (summon, pool));
+         CREATE INDEX IF NOT EXISTS pool_draws_by_pool ON pool_draws(pool, at);",
     )
     .map_err(|e| e.to_string())
 }

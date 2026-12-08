@@ -754,6 +754,23 @@ fn core_key_is_stable_across_reopen() {
 }
 
 #[test]
+fn a_state_database_from_before_pools_gains_the_pool_draws_table() {
+    let (_temp, p) = paths();
+    drop(Core::open(p.clone()).unwrap());
+    {
+        let db = rusqlite::Connection::open(p.db()).unwrap();
+        db.execute_batch("DROP TABLE pool_draws; PRAGMA user_version=7;").unwrap();
+    }
+    let c = Core::open(p.clone()).unwrap();
+    assert_eq!(c.dispatch("pool_list", json!({})).unwrap(), json!([]));
+    let db = rusqlite::Connection::open(p.db()).unwrap();
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'pool_draws'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
 fn principals_from_an_earlier_build_become_familiars() {
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
