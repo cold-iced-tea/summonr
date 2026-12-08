@@ -15,6 +15,9 @@ pub(crate) fn attune(op: &Op, client: &mut Client) -> i32 {
         rubric(&format!("ATTUNE · {}", s(report, "model")));
         row("summon", s(report, "summon"));
         row("engine", s(&report["engine"], "digest"));
+        if let Some(ctx) = report["context_window"].as_u64() {
+            row("context window", &count(ctx, "token", "tokens"));
+        }
         let cost = &report["cost"];
         let dollars = cost["cost_microusd"].as_u64()
             .map(crate::util::fmt_cost_microusd)

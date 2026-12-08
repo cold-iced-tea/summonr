@@ -107,6 +107,53 @@ fn placeholder(img: &ImagePart) -> Value {
     json!({"sight": {"sha256": img.sha256, "mime": img.mime, "bytes": img.bytes.len()}})
 }
 
+/// Conservative upper-bound prompt token estimate: 3 characters per token
+/// (rounded up), plus 256 tokens per attached image.
+pub(crate) const CHARS_PER_TOKEN_ESTIMATE: u64 = 3;
+
+/// The least context Ollama is asked for: its own default window.
+pub(crate) const MIN_NUM_CTX: u64 = 4096;
+/// Output room assumed when a step sets no generation cap.
+pub(crate) const UNCAPPED_OUTPUT_ROOM: u64 = 2048;
+
+/// How much context to ask Ollama to allocate for one request: enough for the
+/// estimated prompt and output, rounded up to a power of two (so consecutive
+/// requests mostly fit the context already loaded instead of reloading the
+/// model), and never more than the model's window. Asking for the whole window
+/// would allocate a KV cache for it: hundreds of thousands of tokens for many
+/// current models, far beyond a small GPU.
+pub(crate) fn ollama_num_ctx(needed: u64, window: u64) -> u64 {
+    needed.max(MIN_NUM_CTX).next_power_of_two().min(window)
+}
+pub(crate) const IMAGE_TOKEN_ESTIMATE: u64 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContextWindow {
+    pub tokens: u64,
+    pub source: &'static str,
+}
+
+/// Conservative upper-bound estimate of prompt tokens before sending a request.
+pub(crate) fn estimate_prompt_tokens(
+    system: &str,
+    user: &str,
+    schema: Option<&Value>,
+    schema_mode: Option<SchemaMode>,
+    image_count: usize,
+) -> u64 {
+    let schema_chars = match (schema, schema_mode) {
+        (Some(s), Some(SchemaMode::Prompt)) => {
+            SCHEMA_IN_PROMPT.chars().count()
+                + serde_json::to_string(s).map_or(0, |j| j.chars().count())
+        }
+        _ => 0,
+    };
+    let total_chars = system.chars().count() + user.chars().count() + schema_chars;
+    (total_chars as u64)
+        .div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+        .saturating_add((image_count as u64).saturating_mul(IMAGE_TOKEN_ESTIMATE))
+}
+
 pub struct ChatReq<'a> {
     pub model: &'a str,
     pub system: &'a str,
@@ -121,6 +168,10 @@ pub struct ChatReq<'a> {
     pub max_output_tokens: Option<u64>,
     /// Owner-configured provider limit, independent of token accounting.
     pub provider_output_tokens: Option<u64>,
+    /// Context to ask for, in tokens: sized to this request and capped by the
+    /// model's window (see `ollama_num_ctx`). Forwarded as Ollama
+    /// `options.num_ctx` when the step did not set `num_ctx` explicitly.
+    pub context_window: Option<u64>,
     /// Images attached to the user turn, sent before the text.
     pub images: &'a [ImagePart],
 }
@@ -465,6 +516,7 @@ pub(crate) fn validate_model_settings(
         timeout: None,
         max_output_tokens: None,
         provider_output_tokens: None,
+        context_window: None,
         images: &[],
     };
     let schema_mode = attunement_for(provider, model).and_then(|level| level.schema);
@@ -479,6 +531,158 @@ pub(crate) fn validate_model_settings(
     payload.map(|_| ())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OllamaShowInfo {
+    vision: bool,
+    context_window: Option<u64>,
+}
+
+/// Extract a model's context window from an Ollama `/api/show` payload:
+/// `model_info.*.context_length` and/or loaded `num_ctx` (from `parameters`,
+/// top-level `num_ctx`, or `details.num_ctx`). When both are present, returns
+/// the smaller so a Modelfile `num_ctx` cap is respected.
+pub(crate) fn parse_ollama_context_window(show: &Value) -> Option<u64> {
+    let model_ctx = show
+        .get("model_info")
+        .and_then(Value::as_object)
+        .and_then(|info| {
+            info.iter()
+                .filter(|(k, _)| *k == "context_length" || k.ends_with(".context_length"))
+                .filter_map(|(_, v)| v.as_u64().filter(|&n| n > 0))
+                .min()
+        });
+    let param_num_ctx = show
+        .get("parameters")
+        .and_then(Value::as_str)
+        .and_then(|params| {
+            params.lines().find_map(|line| {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some("num_ctx") {
+                    parts
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|&n| n > 0)
+                } else {
+                    None
+                }
+            })
+        });
+    let field_num_ctx = show
+        .get("num_ctx")
+        .or_else(|| show.get("details").and_then(|d| d.get("num_ctx")))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    let loaded_num_ctx = param_num_ctx.or(field_num_ctx);
+    match (model_ctx, loaded_num_ctx) {
+        (Some(m), Some(n)) => Some(m.min(n)),
+        (Some(m), None) => Some(m),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    }
+}
+
+fn cached_ollama_show_info(base_url: &str, model: &str) -> Option<OllamaShowInfo> {
+    ollama_show_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&(base_url.to_string(), model.to_string())).copied())
+}
+
+fn ollama_show_cache() -> &'static Mutex<HashMap<(String, String), OllamaShowInfo>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), OllamaShowInfo>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ollama_show_info(
+    base_url: &str,
+    model: &str,
+    timeout: Option<Duration>,
+    refresh: bool,
+) -> Result<OllamaShowInfo, String> {
+    let cache = ollama_show_cache();
+    let key = (base_url.to_string(), model.to_string());
+    if !refresh {
+        if let Some(info) = cache.lock().ok().and_then(|c| c.get(&key).copied()) {
+            return Ok(info);
+        }
+    }
+    let r = http_with_timeout(
+        "POST",
+        &format!("{base_url}/api/show"),
+        Some(&json!({"model": model})),
+        timeout,
+    )?;
+    let vision = r["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|x| x.as_str() == Some("vision")));
+    let info = OllamaShowInfo {
+        vision,
+        context_window: parse_ollama_context_window(&r),
+    };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, info);
+    }
+    Ok(info)
+}
+
+/// Query Ollama `/api/show` fresh for `model` and return its learned context window.
+pub(crate) fn probe_ollama_context_window(base_url: &str, model: &str) -> Option<u64> {
+    ollama_show_info(base_url, model, Some(Duration::from_secs(5)), true)
+        .ok()
+        .and_then(|info| info.context_window)
+}
+
+/// Resolve a model's context window from config (`providers.<name>.context` /
+/// `attunement`), or—for Ollama—from the `/api/show` cache (and live `/api/show`
+/// when `allow_live` is true), capped by any explicit step `num_ctx`.
+pub(crate) fn resolve_context_window(
+    cfg: &crate::util::Config,
+    model_id: &str,
+    settings: &BTreeMap<String, Value>,
+    allow_live: bool,
+    timeout: Option<Duration>,
+) -> Option<ContextWindow> {
+    let mut window = cfg
+        .configured_context_window(model_id)
+        .map(|(tokens, source)| ContextWindow { tokens, source });
+    if window.is_none() {
+        if let Ok((backend, model)) = split_model(model_id) {
+            let is_ollama = cfg
+                .providers
+                .get(backend)
+                .map_or(backend == "ollama", |p| p.kind == "ollama");
+            if is_ollama {
+                let base_url = cfg.backend_url_for(model_id);
+                let info = if allow_live {
+                    ollama_show_info(&base_url, model, timeout, false).ok()
+                } else {
+                    cached_ollama_show_info(&base_url, model)
+                };
+                if let Some(tokens) = info.and_then(|i| i.context_window) {
+                    window = Some(ContextWindow {
+                        tokens,
+                        source: "ollama_show",
+                    });
+                }
+            }
+        }
+    }
+    if let Some(step_ctx) = settings
+        .get("num_ctx")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        window = Some(match window {
+            Some(w) if w.tokens <= step_ctx => w,
+            _ => ContextWindow {
+                tokens: step_ctx,
+                source: "step_setting",
+            },
+        });
+    }
+    window
+}
+
 /// Whether `model_id`'s backend can take images. Ollama is asked once per
 /// `(url, model)` and must list the `vision` capability.
 pub fn supports_images(base_url: &str, model_id: &str, timeout: Option<Duration>) -> Result<(), String> {
@@ -490,28 +694,7 @@ pub fn supports_images(base_url: &str, model_id: &str, timeout: Option<Duration>
     if kind != "ollama" {
         return Ok(());
     }
-    static CACHE: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (base_url.to_string(), model.to_string());
-    let known = cache.lock().ok().and_then(|c| c.get(&key).copied());
-    let vision = match known {
-        Some(v) => v,
-        None => {
-            let r = http_with_timeout(
-                "POST",
-                &format!("{base_url}/api/show"),
-                Some(&json!({"model": model})),
-                timeout,
-            )?;
-            let v = r["capabilities"]
-                .as_array()
-                .is_some_and(|c| c.iter().any(|x| x.as_str() == Some("vision")));
-            if let Ok(mut c) = cache.lock() {
-                c.insert(key, v);
-            }
-            v
-        }
-    };
+    let vision = ollama_show_info(base_url, model, timeout, false)?.vision;
     if vision {
         Ok(())
     } else {
@@ -832,6 +1015,11 @@ pub(crate) fn ollama_payload(
     }
     if let Some(capped) = req.wire_generation_cap("ollama")? {
         options.insert("num_predict".into(), json!(capped));
+    }
+    if !options.contains_key("num_ctx") {
+        if let Some(ctx) = req.context_window {
+            options.insert("num_ctx".into(), json!(ctx));
+        }
     }
     let mut messages = Vec::new();
     if !req.system.is_empty() {
@@ -1268,6 +1456,7 @@ mod tests {
                     model: "test", system: "", user: "hello", schema: None,
                     settings: &settings, timeout: None, max_output_tokens: mana,
                     provider_output_tokens: provider,
+                    context_window: None,
                     images: &[],
                 };
                 let cap = req.generation_cap("openai").unwrap().unwrap();
@@ -1293,6 +1482,7 @@ mod tests {
             timeout: None,
             max_output_tokens: None,
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
         assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap()["options"]
@@ -1317,6 +1507,7 @@ mod tests {
                 timeout: Some(Duration::from_millis(10)),
                 max_output_tokens: Some(7),
                 provider_output_tokens: None,
+                context_window: None,
                 images: &[],
             };
             let body = ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap();
@@ -1333,7 +1524,7 @@ mod tests {
         let req_with = |settings: &BTreeMap<String, Value>, f: &dyn Fn(&ChatReq)| {
             f(&ChatReq {
                 model: "m", system: "", user: "hi", schema: None, settings,
-                timeout: None, max_output_tokens: None, provider_output_tokens: None, images: &[],
+                timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[],
             });
         };
         let on = BTreeMap::from([("think".to_string(), json!(true))]);
@@ -1365,6 +1556,7 @@ mod tests {
             timeout: None,
             max_output_tokens: Some(0),
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
         assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None)
@@ -1428,6 +1620,7 @@ mod tests {
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(50),
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
         let oai = chat(&url, "openai/gpt-4o-mini", req).unwrap();
@@ -1447,6 +1640,7 @@ mod tests {
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(64),
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
         let ant = chat(&url, "anthropic/claude-sonnet-4", req_ant).unwrap();
@@ -1482,6 +1676,7 @@ mod tests {
             timeout: None,
             max_output_tokens: Some(32),
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
         let p = payload("vllm/qwen3-8b", &req).unwrap();
@@ -1565,6 +1760,7 @@ mod tests {
             timeout: None,
             max_output_tokens: Some(50),
             provider_output_tokens: None,
+            context_window: None,
             images,
         };
         f(&req)
@@ -1787,6 +1983,7 @@ mod tests {
                 timeout: None,
                 max_output_tokens: None,
                 provider_output_tokens: None,
+                context_window: None,
                 images,
             })
         };
@@ -1917,6 +2114,7 @@ mod tests {
                 timeout: Some(Duration::from_secs(5)),
                 max_output_tokens: Some(50),
                 provider_output_tokens: None,
+                context_window: None,
                 images,
             },
         )
@@ -2167,5 +2365,333 @@ return: {answer: '${steps.second.output}'}
         let (url, _) = recording_server("422 Unprocessable Entity", Some("x".repeat(3000).leak()));
         let err = chat_with_images(&url, "openai/m", &[]).err().unwrap();
         assert!(err.len() > 3000);
+    }
+
+    /// Fake Ollama server serving `/api/show`, `/api/chat`, `/api/tags`, and `/api/version`.
+    fn fake_ollama_server(
+        show_body: &'static str,
+    ) -> (String, std::sync::Arc<Mutex<Vec<Value>>>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chat_bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let show_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let chat_out = chat_bodies.clone();
+        let show_out = show_hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+                let first_line = head.lines().next().unwrap_or("");
+                let body_bytes = header_end.map_or(&[][..], |end| &buf[end..]);
+                let reply = if first_line.starts_with("POST /api/show") {
+                    show_out.fetch_add(1, Ordering::SeqCst);
+                    show_body.to_string()
+                } else if first_line.starts_with("POST /api/chat") {
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes) {
+                        chat_out.lock().unwrap().push(parsed);
+                    }
+                    r#"{"message":{"content":"{\"color\":\"blue\"}"},"done_reason":"stop","prompt_eval_count":10,"eval_count":4}"#.to_string()
+                } else if first_line.starts_with("GET /api/tags") {
+                    r#"{"models":[{"name":"m","digest":"sha256:fake"}]}"#.to_string()
+                } else if first_line.starts_with("GET /api/version") {
+                    r#"{"version":"0.6.0"}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), chat_bodies, show_hits)
+    }
+
+    #[test]
+    fn ollama_context_window_learned_from_show_sent_as_num_ctx_and_refuses_oversize() {
+        let (url, chat_bodies, show_hits) = fake_ollama_server(
+            r#"{"model_info":{"qwen3.context_length":4096},"parameters":"num_ctx 512\n"}"#,
+        );
+        let root = crate::store::test_support::TempDir::new("summonr-ctx-ollama");
+        let paths = crate::util::Paths {
+            config: root.join("config"),
+            state: root.join("state"),
+            runtime: root.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("config.yaml"),
+            format!("providers:\n  ol-ctx: {{kind: ollama, url: '{url}'}}\n"),
+        )
+        .unwrap();
+        let ritual = root.join("ctx.yaml");
+        std::fs::write(
+            &ritual,
+            r#"
+ritual: ctx-ollama
+model: ol-ctx/m
+inputs:
+  text: {type: string}
+mana: {requests: 2, time: 5s}
+steps:
+  - id: ask
+    model:
+      instructions: "reply"
+      prompt: "${inputs.text}"
+      settings: {max_tokens: 100}
+return: {answer: "${steps.ask.output}"}
+"#,
+        )
+        .unwrap();
+        let core = crate::core::Core::open(paths).unwrap();
+        core.dispatch("inscribe", json!({"path": ritual.to_str().unwrap()}))
+            .unwrap();
+
+        // 1. describe_ritual (contract) shows learned context window (min of 4096 and loaded num_ctx 512).
+        let contract = core.dispatch("contract", json!({"name": "ctx-ollama"})).unwrap();
+        assert_eq!(contract["model_sites"][0]["context_window"], 512, "{contract}");
+        assert_eq!(contract["model_sites"][0]["context_window_source"], "ollama_show");
+
+        // 2. preview_ritual (rehearse) shows learned context window.
+        let preview = core
+            .dispatch("rehearse", json!({"target": "ctx-ollama", "args": {"text": "hi"}}))
+            .unwrap();
+        assert_eq!(preview["context_windows"][0]["context_window"], 512, "{preview}");
+        assert_eq!(preview["context_windows"][0]["context_window_source"], "ollama_show");
+        assert!(chat_bodies.lock().unwrap().is_empty());
+
+        // 3. Normal prompt fits: sends explicit `options.num_ctx: 512` to Ollama.
+        let started = core
+            .dispatch("invoke", json!({"target": "ctx-ollama", "args": {"text": "hello world"}}))
+            .unwrap();
+        let run = core
+            .dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 5000}))
+            .unwrap();
+        assert_eq!(run["outcome"], "returned", "{run}");
+        {
+            let chats = chat_bodies.lock().unwrap();
+            assert_eq!(chats.len(), 1);
+            assert_eq!(chats[0]["options"]["num_ctx"], 512, "{}", chats[0]);
+        }
+
+        // 4. Oversize prompt (1500 chars => ~500 tokens + 100 max_tokens = 600 > 512) is refused
+        //    with a typed error and does NOT send a `/api/chat` request.
+        let big = "a".repeat(1500);
+        let started2 = core
+            .dispatch("invoke", json!({"target": "ctx-ollama", "args": {"text": big}}))
+            .unwrap();
+        let run2 = core
+            .dispatch("wait", json!({"summon": started2["summon"], "timeout_ms": 5000}))
+            .unwrap();
+        assert_eq!(run2["outcome"], "failed", "{run2}");
+        assert_eq!(run2["requests"], 0, "must not consume request mana: {run2}");
+        assert!(
+            run2["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("context_window_exceeded"),
+            "{run2}"
+        );
+        assert_eq!(chat_bodies.lock().unwrap().len(), 1, "oversize prompt must not be sent");
+        let events = core
+            .dispatch("events", json!({"summon": started2["summon"]}))
+            .unwrap();
+        let refused = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "model.refused")
+            .expect("model.refused event recorded");
+        assert_eq!(refused["data"]["reason"], "context_window_exceeded", "{refused}");
+        assert_eq!(refused["data"]["context_window"], 512);
+        assert_eq!(refused["data"]["output_allowance"], 100);
+
+        // 5. `attune.probe` observes the context window and includes it in the suggestion YAML.
+        let attune = core
+            .dispatch("attune.probe", json!({"model": "ol-ctx/m"}))
+            .unwrap();
+        assert_eq!(attune["context_window"], 512, "{attune}");
+        let ctx_cap = attune["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "context")
+            .expect("context capability present");
+        assert_eq!(ctx_cap["observed"], "512");
+        assert!(
+            attune["suggestion"].as_str().unwrap_or("").contains("context: 512"),
+            "{attune}"
+        );
+        assert!(show_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn ollama_context_window_uses_model_info_context_length_when_no_num_ctx_parameter() {
+        let (url, chat_bodies, _) = fake_ollama_server(
+            r#"{"model_info":{"llama.context_length":8192}}"#,
+        );
+        let root = crate::store::test_support::TempDir::new("summonr-ctx-ollama-info");
+        let paths = crate::util::Paths {
+            config: root.join("config"),
+            state: root.join("state"),
+            runtime: root.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("config.yaml"),
+            format!("providers:\n  ol-info: {{kind: ollama, url: '{url}'}}\n"),
+        )
+        .unwrap();
+        let ritual = root.join("r.yaml");
+        std::fs::write(
+            &ritual,
+            r#"
+ritual: ctx-ollama-info
+model: ol-info/m
+mana: {requests: 1, time: 5s}
+steps:
+  - id: ask
+    model: {prompt: "hi"}
+return: {answer: "${steps.ask.output}"}
+"#,
+        )
+        .unwrap();
+        let core = crate::core::Core::open(paths).unwrap();
+        let started = core.dispatch("invoke", json!({"target": ritual})).unwrap();
+        let run = core
+            .dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 5000}))
+            .unwrap();
+        assert_eq!(run["outcome"], "returned", "{run}");
+        let chats = chat_bodies.lock().unwrap();
+        assert_eq!(chats.len(), 1);
+        // A short prompt asks for Ollama's default, not the whole 8192 window.
+        assert_eq!(chats[0]["options"]["num_ctx"], 4096, "{}", chats[0]);
+    }
+
+    #[test]
+    fn ollama_num_ctx_sizes_to_the_request_not_the_window() {
+        // A model advertising a 262144-token window is not asked to allocate it.
+        assert_eq!(ollama_num_ctx(300, 262_144), 4096);
+        assert_eq!(ollama_num_ctx(4096, 262_144), 4096);
+        assert_eq!(ollama_num_ctx(4097, 262_144), 8192);
+        assert_eq!(ollama_num_ctx(70_000, 262_144), 131_072);
+        // Never above the window, even when rounding up would pass it.
+        assert_eq!(ollama_num_ctx(5000, 6000), 6000);
+        assert_eq!(ollama_num_ctx(10, 512), 512);
+    }
+
+    #[test]
+    fn non_ollama_provider_configured_context_window_is_shown_and_enforced() {
+        let (url, seen) = recording_server(
+            "200 OK",
+            Some(r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#),
+        );
+        let root = crate::store::test_support::TempDir::new("summonr-ctx-openai");
+        let paths = crate::util::Paths {
+            config: root.join("config"),
+            state: root.join("state"),
+            runtime: root.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(
+            paths.config.join("config.yaml"),
+            format!(
+                "providers:\n  oa-ctx:\n    kind: openai\n    url: '{url}'\n    context:\n      m: 256\n"
+            ),
+        )
+        .unwrap();
+        let ritual = root.join("oa.yaml");
+        std::fs::write(
+            &ritual,
+            r#"
+ritual: ctx-oa
+model: oa-ctx/m
+inputs:
+  text: {type: string}
+mana: {requests: 1, time: 5s}
+steps:
+  - id: ask
+    model:
+      prompt: "${inputs.text}"
+      settings: {max_tokens: 64}
+return: {answer: "${steps.ask.output}"}
+"#,
+        )
+        .unwrap();
+        let core = crate::core::Core::open(paths).unwrap();
+        core.dispatch("inscribe", json!({"path": ritual.to_str().unwrap()}))
+            .unwrap();
+
+        let contract = core.dispatch("contract", json!({"name": "ctx-oa"})).unwrap();
+        assert_eq!(contract["model_sites"][0]["context_window"], 256, "{contract}");
+        assert_eq!(contract["model_sites"][0]["context_window_source"], "provider_config");
+
+        let preview = core
+            .dispatch("rehearse", json!({"target": "ctx-oa", "args": {"text": "hi"}}))
+            .unwrap();
+        assert_eq!(preview["context_windows"][0]["context_window"], 256, "{preview}");
+        assert_eq!(preview["context_windows"][0]["context_window_source"], "provider_config");
+
+        // Oversize prompt (700 chars => 234 tokens + 64 max_tokens = 298 > 256) refused without HTTP request.
+        let started = core
+            .dispatch("invoke", json!({"target": "ctx-oa", "args": {"text": "x".repeat(700)}}))
+            .unwrap();
+        let run = core
+            .dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 5000}))
+            .unwrap();
+        assert_eq!(run["outcome"], "failed", "{run}");
+        assert!(
+            run["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("context_window_exceeded"),
+            "{run}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "must not send HTTP request on oversize prompt");
+
+        // Small prompt fits and succeeds.
+        let started2 = core
+            .dispatch("invoke", json!({"target": "ctx-oa", "args": {"text": "short"}}))
+            .unwrap();
+        let run2 = core
+            .dispatch("wait", json!({"summon": started2["summon"], "timeout_ms": 5000}))
+            .unwrap();
+        assert_eq!(run2["outcome"], "returned", "{run2}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

@@ -49,16 +49,20 @@ providers:
     url: http://127.0.0.1:8080
     api_key_env: LOCAL_LLM_API_KEY
     max_output_tokens: 1024
+    context:              # optional per-model context windows in tokens (or "*" default)
+      qwen3: 32768
     attunement:
       schema: enforced    # enforced | prompt | none
       seed: honored       # honored | ignored
       models:
         qwen3:
           seed: ignored
+          context: 32768
 ```
 
 - **`max_output_tokens`**: caps generated tokens per request across all models on this provider. Summonr applies the smallest of the provider cap, remaining token mana, and the ritual's generation setting.
-- **`attunement`**: declares how an `openai` or `ollama` provider handles `schema` (`enforced`, `prompt`, or `none`) and `seed` (`honored` or `ignored`), with optional per-model overrides under `models:`. Verify declarations with [Attune](../schools/alchemy/attune.md).
+- **`context`**: optional per-model context window sizes in tokens (`{model: tokens}`, or `"*"` as a provider default) for HTTP providers. For Ollama providers, Summonr also learns the window automatically from `/api/show` (`model_info.*.context_length` and any loaded `num_ctx`) and sets `options.num_ctx` explicitly on `/api/chat` requests so Ollama's default window does not silently truncate prompts. The value is sized to the request, not the window: the estimated prompt plus output room (the generation cap, or 2,048 tokens without one), at least 4,096, rounded up to a power of two and capped at the window. Asking for a model's whole advertised window (262,144 tokens for many current models) would allocate a KV cache far larger than most GPUs; rounding keeps consecutive requests on the context already loaded. A step's own `num_ctx` setting always wins. Before sending a model call, Summonr estimates prompt size conservatively (`ceil(chars / 3)` plus `256` tokens per attached image); if `estimated_prompt_tokens + max(output_allowance, 1)` exceeds the known window, the step fails with `context_window_exceeded` and records a `model.refused` event without sending a request.
+- **`attunement`**: declares how an `openai` or `ollama` provider handles `schema` (`enforced`, `prompt`, or `none`), `seed` (`honored` or `ignored`), and optional learned `context` window (in tokens), with optional per-model overrides under `models:`. Verify declarations with [Attune](../schools/alchemy/attune.md).
 
 ## Command providers (`kind: command`)
 

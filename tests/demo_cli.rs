@@ -136,6 +136,7 @@ fn respond(mut stream: TcpStream, models: &Value, count: &AtomicUsize, judgment:
             };
             return model_response(stream, content);
         }
+        "/api/show" => json!({"model_info": {"qwen3.context_length": 32768}}),
         "/api/generate" => json!({"done":true}),
         _ => panic!("unexpected endpoint {endpoint}"),
     }

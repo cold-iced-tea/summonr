@@ -22,7 +22,6 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | Feature | State |
 | --- | --- |
 | Exact total-token ceilings on backends | Prompt tokens are known only after inference. Generation is capped and overruns stop dependent work, but one request can exceed the budget. Unknown usage fails closed. |
-| Automatic context-window sizing | Summonr does not discover a model's context length or subtract the prompt from it. Owners can set `max_output_tokens` in [Configuration and providers](runtime/config.md#http-model-providers). |
 | Server-side PR base precondition | Held GitHub merges check the base branch and available base SHA during approval; GitHub enforces head SHA on merge, so the base can still change between approval and merge. See [The `gh` reagent](reagents/gh.md). |
 | Tombstones for deleted or pruned run rows | A missing run record is reported as `not_checkable` when its signed epitaph remains; local verification cannot distinguish intentional pruning from deletion. See [Audit log and evidence](schools/divination/audit-and-evidence.md). |
 | Local detection of rollback and tail truncation | Detecting whole-database rollback or tail truncation requires an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). See [What Summonr does not claim](schools/abjuration/limits.md). |

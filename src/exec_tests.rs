@@ -483,6 +483,8 @@ return: {kept: "${steps.kept.output}"}
         std::thread::spawn(move || {
             for s in server.incoming().flatten() {
                 let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first_line = String::new();
+                let _ = r.read_line(&mut first_line);
                 let mut len = 0usize;
                 loop {
                     let mut line = String::new();
@@ -495,8 +497,12 @@ return: {kept: "${steps.kept.output}"}
                 }
                 let mut body = vec![0; len];
                 let _ = r.read_exact(&mut body);
-                let _ = tx.send(serde_json::from_slice(&body).unwrap_or(Value::Null));
-                let text = reply.to_string();
+                let text = if first_line.starts_with("POST /api/show") {
+                    "{}".to_string()
+                } else {
+                    let _ = tx.send(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                    reply.to_string()
+                };
                 let mut s = s;
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
             }

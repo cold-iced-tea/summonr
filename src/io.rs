@@ -715,6 +715,7 @@ mod tests {
             timeout: None,
             max_output_tokens: None,
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
         let resp = Live
@@ -750,6 +751,7 @@ mod tests {
             timeout: None,
             max_output_tokens: None,
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         }
     }
@@ -943,6 +945,7 @@ mod tests {
             timeout: None,
             max_output_tokens: None,
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
         let hash = cassette::model_hash_v2("classify", "mock/keyword", &mk("original"));
@@ -1173,6 +1176,7 @@ mod tests {
             timeout: None,
             max_output_tokens: None,
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         }
     }
@@ -1296,6 +1300,7 @@ mod tests {
             timeout: None,
             max_output_tokens: None,
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         };
 

@@ -104,6 +104,7 @@ const SPECS: &[Spec] = &[
         data: &[
             ("effects", "what each step would do"),
             ("generation_caps", "starting generation cap and source per model step and route"),
+            ("context_windows", "known context window and source per model step and route"),
             ("attunement", "provider declaration and warnings per model step and route"),
             ("missing", "grants not yet given"),
             ("warnings", "lint and drift warnings"),

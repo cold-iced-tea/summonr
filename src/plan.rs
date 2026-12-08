@@ -130,6 +130,34 @@ pub(crate) fn preview_generation_caps(
     Ok(caps)
 }
 
+pub(crate) fn preview_context_windows(
+    def: &ritual::Ritual,
+    resolve: ritual::Resolver<'_>,
+    cfg: &crate::util::Config,
+    model_override: Option<&str>,
+    settings_override: &BTreeMap<String, Value>,
+) -> Result<Vec<Value>, String> {
+    let mut windows = Vec::new();
+    visit_model_sites(def, resolve, model_override, |at, def, step, model, _| {
+        let settings = effective_settings(step, def, settings_override);
+        let window = crate::backend::resolve_context_window(
+            cfg,
+            model,
+            &settings,
+            true,
+            Some(std::time::Duration::from_secs(2)),
+        );
+        windows.push(serde_json::json!({
+            "step": at,
+            "model": model,
+            "context_window": window.map(|w| w.tokens),
+            "context_window_source": window.map(|w| w.source),
+        }));
+        Ok(())
+    })?;
+    Ok(windows)
+}
+
 pub(crate) fn preview_attunement(
     def: &ritual::Ritual,
     resolve: ritual::Resolver<'_>,

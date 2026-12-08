@@ -377,6 +377,7 @@ fn old_v1_cassette_still_replays() {
         timeout: None,
         max_output_tokens: None,
         provider_output_tokens: None,
+        context_window: None,
         images: &[],
     };
     let v1_hash = crate::cassette::model_hash("mock/keyword", &req);
