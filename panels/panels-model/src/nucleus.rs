@@ -366,18 +366,45 @@ pub fn layout_nucleus(
     }
     items.push(nucleus);
 
+    // Revoked familiars keep their history but leave the realm: no orbit.
+    // Their past runs thread to a faded marker at the graveyard's rim.
+    let mut revoked = 0usize;
+    let mut ring = 0usize;
     for (i, slot) in realm.slots.iter().enumerate() {
-        let position = orbit(
-            i,
-            i as f32 * 2.4 + if slot.revoked { 0.0 } else { t * 0.05 },
-        );
+        if slot.revoked {
+            let a = 0.6 + revoked as f32 * 2.1;
+            let position = [380.0 * a.cos(), -300.0, 380.0 * a.sin()];
+            revoked += 1;
+            hosts.insert(slot.familiar.as_str(), position);
+            let p = project(position);
+            if p.scale == 0.0 {
+                continue;
+            }
+            let mut marker = Item::new(p);
+            marker.body(Body::Familiar(i), 40.0 * p.scale);
+            marker.alpha *= 0.45;
+            marker.text(xy(p), "◌", Faint, Mono, 16.0 * p.scale, true);
+            marker.text(
+                [p.x, p.y + 18.0 * p.scale],
+                format!("{} · revoked", slot.name),
+                Faint,
+                Mono,
+                10.0 * p.scale,
+                true,
+            );
+            items.push(marker);
+            continue;
+        }
+        let i_ring = ring;
+        ring += 1;
+        let position = orbit(i_ring, i_ring as f32 * 2.4 + t * 0.05);
         hosts.insert(slot.familiar.as_str(), position);
         let p = project(position);
         let mut orbit_item = Item::new(p);
         orbit_item.depth = f32::INFINITY;
         orbit_item.alpha = if slot.revoked { 0.35 } else { 0.8 };
         let points: Vec<_> = (0..=96)
-            .map(|k| project(orbit(i, k as f32 / 96.0 * TAU)))
+            .map(|k| project(orbit(i_ring, k as f32 / 96.0 * TAU)))
             .collect();
         for visible in points
             .split(|p| p.scale == 0.0)

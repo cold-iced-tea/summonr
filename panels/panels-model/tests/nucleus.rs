@@ -6,14 +6,15 @@ use serde_json::json;
 fn realm(plain: bool) -> Realm {
     let empty = json!({"ok": true, "data": []});
     let env = Envelopes {
-        familiars: json!({"ok": true, "data": [{"name": "lilith", "revoked": 1}]}),
+        familiars: json!({"ok": true, "data": [{"name": "lilith", "created": 1}, {"name": "builder", "revoked": 1, "created": 2}]}),
         active: json!({"ok": true, "data": [
             {"id": "parent", "ritual": "work", "familiar": "familiar:lilith"},
             {"id": "child", "ritual": "part", "parent": "parent"}
         ]}),
         ended: json!({"ok": true, "data": [
             {"id": "ember", "ritual": "older", "familiar": "familiar:lilith"},
-            {"id": "owner", "ritual": "older"}
+            {"id": "owner", "ritual": "older"},
+            {"id": "drill", "ritual": "commit-work", "familiar": "familiar:builder"}
         ]}),
         petitions: json!({"ok": true, "data": [{"id": "asked", "familiar": "familiar:lilith"}]}),
         chain: empty.clone(),
@@ -73,22 +74,29 @@ fn only_existing_familiars_have_bodies() {
             .iter()
             .filter(|i| matches!(i.body, Some(Body::Familiar(_))))
             .count(),
-        1
+        2,
+        "seven offices in the realm file, two familiars that exist"
     );
 }
 
 #[test]
-fn revoked_familiar_drawn_dimmed() {
+fn revoked_familiar_has_no_orbit_only_a_graveyard_marker() {
     let scene = layout_nucleus(&realm(false), &Camera::default(), 1000.0, 800.0, 0.0, false);
-    assert!(
-        scene
-            .items
-            .iter()
-            .find(|i| i.body == Some(Body::Familiar(0)))
-            .unwrap()
-            .alpha
-            <= 0.45
-    );
+    // Lilith keeps her orbit; the revoked builder gets none.
+    let orbits = scene
+        .items
+        .iter()
+        .filter(|i| i.body.is_none() && i.depth == f32::INFINITY && i.drawings.iter().any(|d| matches!(d, Drawing::Path { .. })))
+        .count();
+    assert_eq!(orbits, 1);
+    let marker = scene.items.iter().find(|i| i.body == Some(Body::Familiar(1))).unwrap();
+    assert!(marker.alpha <= 0.45);
+    let nucleus = scene.items.iter().find(|i| i.body == Some(Body::Nucleus)).unwrap();
+    assert!(marker.centre[1] > nucleus.centre[1], "the marker sits below, at the graveyard");
+    assert!(marker.drawings.iter().any(|d| matches!(d, Drawing::Text { text, .. } if text.ends_with("· revoked"))));
+    // Its past run still threads to it.
+    let drill = scene.items.iter().find(|i| i.body == Some(Body::Ember("drill".into()))).unwrap();
+    assert!(drill.drawings.iter().any(|d| matches!(d, Drawing::Path { points, .. } if points.last() == Some(&marker.centre))));
 }
 
 #[test]
