@@ -229,6 +229,9 @@ pub struct Petition {
     pub unbound: bool,
     #[serde(default)]
     pub requires_unbound: bool,
+    /// The familiar of the summon that raised this petition, or `None` for owner/pact petitions.
+    #[serde(default)]
+    pub familiar: Option<String>,
 }
 
 #[cfg(test)]

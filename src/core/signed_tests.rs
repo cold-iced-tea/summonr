@@ -127,6 +127,46 @@ fn petitions_are_scoped_to_owner() {
 }
 
 #[test]
+fn petition_list_names_the_summons_familiar() {
+    let (h, _mail) = mock_triage();
+    let a = agent(&h, "alpha", &["inbox-triage"]);
+    let fam_run = signed(
+        &h,
+        &a,
+        "invoke",
+        json!({"target": "inbox-triage", "args": {"count": 1, "apply": true}}),
+    )
+    .unwrap();
+    signed(
+        &h,
+        &a,
+        "wait",
+        json!({"summon": fam_run["summon"], "timeout_ms": 10000}),
+    )
+    .unwrap();
+
+    let owner_run = h.run(json!({"target": "inbox-triage", "args": {"count": 1, "apply": true}}));
+
+    let listed = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let rows = listed.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listed}");
+    let fam_petition = rows
+        .iter()
+        .find(|p| p["summon"] == fam_run["summon"])
+        .expect("familiar run petition");
+    assert_eq!(fam_petition["familiar"], "familiar:alpha", "{fam_petition}");
+    let owner_petition = rows
+        .iter()
+        .find(|p| p["summon"] == owner_run["id"])
+        .expect("owner run petition");
+    assert!(
+        owner_petition.as_object().unwrap().contains_key("familiar"),
+        "familiar key must be present: {owner_petition}"
+    );
+    assert_eq!(owner_petition["familiar"], Value::Null, "{owner_petition}");
+}
+
+#[test]
 fn idempotency_is_per_familiar() {
     let h = home();
     let a = agent(&h, "alpha", &["total-receipt"]);

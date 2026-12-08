@@ -322,7 +322,7 @@ const SPECS: &[Spec] = &[
         usage: "approval [list | request RITUAL [--arg k=v ...] | permit (ID... | --all) [--unbound] | deny (ID... | --all)] [--json]",
         flags: &["--arg", "--all", "--unbound", "--json"],
         examples: &["summonr approval --json", "summonr petition request redact-document given intake=/srv/intake out=/srv/redacted", "summonr petition permit p-12"],
-        data: &[("[]", "list: pending petitions with id, ritual, operation, arguments and status"),
+        data: &[("[]", "list: pending petitions with id, ritual, operation, arguments, familiar and status"),
             ("petitions", "request: IDs for missing standing grants"),
             ("decided", "permit or deny: recorded results for the selected petitions"),
             ("waiting", "IDs awaiting the other party under a pact")],

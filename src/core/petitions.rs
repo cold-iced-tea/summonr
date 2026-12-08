@@ -54,8 +54,10 @@ impl Core {
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
-                "SELECT id, summon, ritual, step, operation, effect, arguments, verify, because, status, created, decided, result, selection, authority, digest, unbound
-                 FROM petitions WHERE (?1 = 'all' OR status = ?1) AND (?2 = '' OR summon = ?2) ORDER BY created, rowid",
+                "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar
+                 FROM petitions p LEFT JOIN summons s ON s.id = p.summon
+                 WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
+                 ORDER BY p.created, p.rowid",
             )
             .map_err(storage_error)?;
         let rows = st
@@ -63,6 +65,7 @@ impl Core {
                 let operation: String = r.get(4)?;
                 let digest: Option<String> = r.get(15)?;
                 let explicit: bool = r.get(16)?;
+                let familiar: Option<String> = r.get(17)?;
                 let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
                 let relayed = operation == "pact.decide";
                 let digest = digest.or_else(|| {
@@ -82,6 +85,7 @@ impl Core {
                     "result": parse_json(r.get::<_, Option<String>>(12)?)?, "selection": parse_json(Some(r.get::<_, String>(13)?))?,
                     "authority": parse_json(r.get::<_, Option<String>>(14)?)?,
                     "digest": digest, "unbound": unbound, "requires_unbound": requires_unbound,
+                    "familiar": familiar,
                 })).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))
             })
             .map_err(storage_error)?;
