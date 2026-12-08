@@ -383,3 +383,136 @@ fn experiment_sweep_respects_max_cost_and_weighs_shadow_costs() {
         "{judged}"
     );
 }
+
+#[test]
+fn watermarks_fire_once_per_window_in_events_audit_log_and_pool_list() {
+    let (_t, c, f) = core_priced(
+        10.0,
+        "pools:\n  reqs:\n    requests: 4\n    every: 1h\n",
+    );
+    // Run 1: 1/4 = 25% -> no watermark yet.
+    let r1 = run(&c, &f);
+    assert_eq!(r1["outcome"], "returned", "{r1}");
+    let ev1 = c.dispatch("events", json!({"summon": r1["id"]})).unwrap();
+    assert!(!ev1.as_array().unwrap().iter().any(|e| e["kind"] == "pool.watermark"));
+
+    // Run 2: 2/4 = 50% -> crosses 50% watermark once.
+    let r2 = run(&c, &f);
+    assert_eq!(r2["outcome"], "returned", "{r2}");
+    let ev2 = c.dispatch("events", json!({"summon": r2["id"]})).unwrap();
+    let wm2: Vec<_> = ev2
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "pool.watermark")
+        .collect();
+    assert_eq!(wm2.len(), 1, "{ev2}");
+    assert_eq!(wm2[0]["data"]["threshold_pct"], 50);
+    assert_eq!(wm2[0]["data"]["dimension"], "requests");
+
+    // Run 3: 3/4 = 75% -> 50% must not re-fire, 80% not yet reached.
+    let r3 = run(&c, &f);
+    assert_eq!(r3["outcome"], "returned", "{r3}");
+    let ev3 = c.dispatch("events", json!({"summon": r3["id"]})).unwrap();
+    assert!(!ev3.as_array().unwrap().iter().any(|e| e["kind"] == "pool.watermark"));
+
+    // Run 4: 4/4 = 100% -> crosses 80% watermark.
+    let r4 = run(&c, &f);
+    assert_eq!(r4["outcome"], "returned", "{r4}");
+    let ev4 = c.dispatch("events", json!({"summon": r4["id"]})).unwrap();
+    let wm4: Vec<_> = ev4
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "pool.watermark")
+        .collect();
+    assert_eq!(wm4.len(), 1, "{ev4}");
+    assert_eq!(wm4[0]["data"]["threshold_pct"], 80);
+
+    // Run 5: pool is dry -> still ends exhausted (watermarks never alter behaviour).
+    let r5 = run(&c, &f);
+    assert_eq!(r5["outcome"], "exhausted", "{r5}");
+
+    // Audit log recorded exactly two pool.watermark warnings (50% and 80%).
+    let audit = c
+        .dispatch("audit_list", json!({"action": "pool.watermark"}))
+        .unwrap();
+    let entries = audit.as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{audit}");
+
+    // pool_list exposes both crossed watermarks.
+    let pools = c.dispatch("pool_list", json!({})).unwrap();
+    let wms = pools[0]["watermarks"].as_array().unwrap();
+    assert_eq!(wms.len(), 2, "{pools}");
+    assert_eq!(wms[0]["threshold_pct"], 50);
+    assert_eq!(wms[1]["threshold_pct"], 80);
+    assert_eq!(pools[0]["requests"]["remaining"], 0);
+}
+
+#[test]
+fn token_request_and_time_pools_enforce_and_reserve_in_parallel() {
+    // 1. Parallel reservation for tokens and requests under one lock:
+    let (_t, c, _f) = core_with(
+        "pools:\n  cap:\n    tokens: 1000\n    requests: 3\n    time: 60s\n    every: 1h\n",
+    );
+    let own = pools::PoolCaps {
+        cost_microusd: None,
+        tokens: Some(600),
+        requests: Some(2),
+        time_ms: Some(40_000),
+    };
+    let (first, _) =
+        c.draw_pools_caps("s-1", "r", "", "", own, crate::util::PoolKind::Production);
+    let (second, _) =
+        c.draw_pools_caps("s-2", "r", "", "", own, crate::util::PoolKind::Production);
+    let (third, _) =
+        c.draw_pools_caps("s-3", "r", "", "", own, crate::util::PoolKind::Production);
+    assert_eq!((first.tokens, second.tokens, third.tokens), (Some(600), Some(400), Some(0)));
+    assert_eq!((first.requests, second.requests, third.requests), (Some(2), Some(1), Some(0)));
+    assert_eq!((first.time_ms, second.time_ms, third.time_ms), (Some(40_000), Some(20_000), Some(0)));
+
+    // 2. End-to-end request-only pool (no `cost:` declared):
+    let (_t2, c2, f2) = core_with("pools:\n  req_only:\n    requests: 2\n    every: 1h\n");
+    assert_eq!(run(&c2, &f2)["outcome"], "returned");
+    assert_eq!(run(&c2, &f2)["outcome"], "returned");
+    let third_run = run(&c2, &f2);
+    assert_eq!(third_run["outcome"], "exhausted", "{third_run}");
+    assert!(
+        third_run["error"].as_str().unwrap_or("").contains("request limit"),
+        "{third_run}"
+    );
+
+    // 3. End-to-end token-only pool:
+    let (_t3, c3, f3) = core_with("pools:\n  tok_only:\n    tokens: 5\n    every: 1h\n");
+    let tok_run = run(&c3, &f3);
+    assert_eq!(tok_run["outcome"], "exhausted", "{tok_run}");
+    assert!(
+        tok_run["error"].as_str().unwrap_or("").contains("token"),
+        "{tok_run}"
+    );
+
+    // 4. End-to-end time-only pool:
+    let (_t4, c4, f4) = core_with("pools:\n  time_only:\n    time: 0ms\n    every: 1h\n");
+    let time_run = run(&c4, &f4);
+    assert_eq!(time_run["outcome"], "exhausted", "{time_run}");
+    assert!(
+        time_run["error"].as_str().unwrap_or("").contains("time limit"),
+        "{time_run}"
+    );
+}
+
+#[test]
+fn pool_config_rejects_empty_budgets_and_bad_warn_at() {
+    for bad in [
+        "pools:\n  p:\n    every: 1d\n",
+        "pools:\n  p:\n    requests: 10\n    every: 1d\n    warn_at: [0]\n",
+        "pools:\n  p:\n    requests: 10\n    every: 1d\n    warn_at: [101]\n",
+        "pools:\n  p:\n    requests: 10\n    every: 1d\n    warn_at: [50, 50]\n",
+    ] {
+        let (_t, p) = paths();
+        std::fs::create_dir_all(&p.config).unwrap();
+        std::fs::write(p.config.join("config.yaml"), bad).unwrap();
+        let err = Config::load(&p).unwrap_err();
+        assert!(err.contains("pools.p"), "{bad}: {err}");
+    }
+}

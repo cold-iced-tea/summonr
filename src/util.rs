@@ -645,15 +645,34 @@ impl PoolKind {
     }
 }
 
-/// A spending pool under `pools:`. Runs that match draw from it; a run's cost
-/// ceiling becomes the least of its own `mana.cost` and every matching pool's remainder.
+fn default_warn_at() -> Vec<u8> {
+    vec![50, 80]
+}
+
+/// A spending pool under `pools:`. Runs that match draw from it; a run's
+/// ceilings for `cost`, `tokens`, `requests`, and `time` become the least of
+/// its own `mana` and every matching pool's remainder.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PoolConfig {
-    /// The budget, e.g. `"$50"`.
-    pub cost: String,
+    /// Optional monetary budget, e.g. `"$50"`.
+    #[serde(default)]
+    pub cost: Option<String>,
+    /// Optional token budget over the window.
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    /// Optional model-request budget over the window.
+    #[serde(default)]
+    pub requests: Option<u64>,
+    /// Optional wall-clock time budget over the window, e.g. `"2h"` or `"30m"`.
+    #[serde(default)]
+    pub time: Option<String>,
     /// The rolling window, e.g. `30d` or `12h`.
     pub every: String,
+    /// Percentage thresholds at which the first crossing in a window records a
+    /// structured warning in `audit_log` and on the crossing run (default `[50, 80]`).
+    #[serde(default = "default_warn_at")]
+    pub warn_at: Vec<u8>,
     /// `production` (default) or `exploration` (for `experiment sweep` only).
     #[serde(default)]
     pub kind: PoolKind,
@@ -675,8 +694,19 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
-    pub fn budget_microusd(&self) -> Result<u64, String> {
-        parse_cost_microusd(&self.cost)
+    pub fn budget_microusd(&self) -> Result<Option<u64>, String> {
+        self.cost.as_deref().map(parse_cost_microusd).transpose()
+    }
+
+    pub fn time_ms(&self) -> Result<Option<u64>, String> {
+        self.time.as_deref().map(parse_duration).transpose()
+    }
+
+    pub fn has_any_budget(&self) -> bool {
+        self.cost.is_some()
+            || self.tokens.is_some()
+            || self.requests.is_some()
+            || self.time.is_some()
     }
 
     pub fn window_ms(&self) -> Result<u64, String> {
@@ -1316,12 +1346,35 @@ impl Config {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                 return Err(format!("{}: pools.{name}: a pool name uses letters, digits, `-` or `_`", p.display()));
             }
+            if !pool.has_any_budget() {
+                return Err(format!(
+                    "{}: pools.{name}: declare at least one of `cost`, `tokens`, `requests`, or `time`",
+                    p.display()
+                ));
+            }
             pool.budget_microusd()
                 .map_err(|e| format!("{}: pools.{name}.cost: {e}", p.display()))?;
+            pool.time_ms()
+                .map_err(|e| format!("{}: pools.{name}.time: {e}", p.display()))?;
             pool.window_ms()
                 .map_err(|e| format!("{}: pools.{name}.every: {e}", p.display()))?;
             pool.expires_ms()
                 .map_err(|e| format!("{}: pools.{name}.expires: {e}", p.display()))?;
+            let mut seen_warn = std::collections::HashSet::new();
+            for &pct in &pool.warn_at {
+                if pct == 0 || pct > 100 {
+                    return Err(format!(
+                        "{}: pools.{name}.warn_at: threshold `{pct}` must be between 1 and 100",
+                        p.display()
+                    ));
+                }
+                if !seen_warn.insert(pct) {
+                    return Err(format!(
+                        "{}: pools.{name}.warn_at: duplicate threshold `{pct}`",
+                        p.display()
+                    ));
+                }
+            }
             if pool.owner.as_deref().is_some_and(|s| s.trim().is_empty()) {
                 return Err(format!("{}: pools.{name}.owner: must not be empty", p.display()));
             }
