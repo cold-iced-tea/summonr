@@ -560,11 +560,14 @@ impl Reagent for Data {
         auth: &Authority,
     ) -> Result<Value, Fail> {
         self.authorize(root, name, args, auth)?;
+        let limit = auth
+            .config
+            .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes);
         if matches!(name, "map" | "filter" | "fold") {
-            crate::stdlib::bounded(args.clone()).map_err(Fail::Invalid)?;
-            crate::stdlib::collection(name, args, auth.on_item)
+            crate::stdlib::bounded_with_limit(args.clone(), limit).map_err(Fail::Invalid)?;
+            crate::stdlib::collection_with_limit(name, args, auth.on_item, limit)
         } else {
-            crate::pure::call(name, args).map_err(Fail::Invalid)
+            crate::pure::call_with_limit(name, args, limit).map_err(Fail::Invalid)
         }
     }
 }
@@ -811,6 +814,24 @@ pub fn validate_arguments(
         crate::schema::check(sub, v, name)?;
     }
     Ok(())
+}
+
+fn validate_data_arguments(tool: &str, arguments: &Value, limit: usize) -> Result<(), String> {
+    let operation = format!("data.{tool}");
+    if matches!(tool, "map" | "filter" | "fold") {
+        crate::stdlib::validate_collection(&operation, arguments)?;
+    }
+    if tool == "parse_json" {
+        if let Some(s) = arguments.get("schema") {
+            crate::schema::validate(s)?;
+        }
+    }
+    let schema = crate::pure::schema_with_limit(tool, limit)
+        .ok_or_else(|| format!("unknown operation {operation}"))?;
+    // Check encoded JSON size before string maxLength so oversized values always
+    // report the actual encoded size, ceiling, and owner-config guidance.
+    crate::stdlib::bounded_with_limit(arguments.clone(), limit)?;
+    crate::schema::check(&schema, arguments, "arguments")
 }
 
 pub struct Authority<'a> {
@@ -1156,7 +1177,14 @@ pub fn call(
     auth: &Authority,
 ) -> Result<Value, Fail> {
     if let Some(implementation) = self::reagent(reagent) {
-        validate_arguments(&format!("{reagent}.{tool}"), args, true).map_err(Fail::Invalid)?;
+        if reagent == "data" {
+            let limit = auth
+                .config
+                .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes);
+            validate_data_arguments(tool, args, limit).map_err(Fail::Invalid)?;
+        } else {
+            validate_arguments(&format!("{reagent}.{tool}"), args, true).map_err(Fail::Invalid)?;
+        }
         return implementation.call(mail_root, tool, args, auth);
     }
     if auth
@@ -1207,7 +1235,14 @@ pub fn authorize(
         .split_once('.')
         .ok_or_else(|| Fail::Failed(format!("bad operation `{operation}`")))?;
     if let Some(implementation) = self::reagent(reagent) {
-        validate_arguments(operation, args, true).map_err(Fail::Invalid)?;
+        if reagent == "data" {
+            let limit = auth
+                .config
+                .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes);
+            validate_data_arguments(tool, args, limit).map_err(Fail::Invalid)?;
+        } else {
+            validate_arguments(operation, args, true).map_err(Fail::Invalid)?;
+        }
         return implementation.authorize(mail_root, tool, args, auth);
     }
     if auth
@@ -1987,5 +2022,36 @@ mod tests {
         assert!(validate_grant_scope("sight", &m("origin", "/a"), &none).is_err());
         assert!(validate_grant_scope("sight", &m("root", "/a"), &m("root", "/b")).is_err());
         assert!(validate_grant_scope("sight", &m("root", "/home/u/pics"), &none).is_ok());
+    }
+
+    #[test]
+    fn authorize_enforces_configured_data_bytes_for_data_ops() {
+        let mut cfg = crate::util::Config::default();
+        cfg.limits.data_bytes = Some(65_536);
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &[],
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: None,
+            config: Some(&cfg),
+            summon_id: None,
+        };
+        let chunk = "a".repeat(40_000);
+        let args = json!({"values": [chunk, chunk], "separator": ""});
+        // authorize must reject oversized data.* arguments before any pool charge happens.
+        let err = authorize(None, "data.join", &args, &auth).unwrap_err();
+        match err {
+            Fail::Invalid(msg) => {
+                assert!(msg.contains("65536") && msg.contains("limits.data_bytes"), "{msg}");
+            }
+            other => panic!("expected Fail::Invalid, got {other:?}"),
+        }
+        // Raising limits.data_bytes allows authorize to succeed.
+        let mut cfg_high = cfg.clone();
+        cfg_high.limits.data_bytes = Some(262_144);
+        let auth_high = Authority { config: Some(&cfg_high), ..auth };
+        authorize(None, "data.join", &args, &auth_high).unwrap();
     }
 }

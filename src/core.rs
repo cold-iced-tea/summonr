@@ -395,6 +395,148 @@ struct EventSub {
     tx: std::sync::mpsc::Sender<Value>,
 }
 
+/// Service supervisor managing this core process (detected at startup).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Supervisor {
+    pub kind: String,
+    pub unit: String,
+    pub user_unit: bool,
+}
+
+impl Supervisor {
+    pub(crate) fn is_systemd(&self) -> bool {
+        self.kind == "systemd"
+    }
+
+    pub(crate) fn short_unit(&self) -> &str {
+        self.unit.strip_suffix(".service").unwrap_or(&self.unit)
+    }
+
+    pub(crate) fn restart_command(&self) -> String {
+        if self.user_unit {
+            format!("systemctl --user restart {}", self.short_unit())
+        } else {
+            format!("sudo systemctl restart {}", self.short_unit())
+        }
+    }
+
+    pub(crate) fn stop_command(&self) -> String {
+        if self.user_unit {
+            format!("systemctl --user stop {}", self.short_unit())
+        } else {
+            format!("sudo systemctl stop {}", self.short_unit())
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        if self.is_systemd() {
+            json!({
+                "kind": self.kind,
+                "unit": self.unit,
+                "user_unit": self.user_unit,
+                "restart_command": self.restart_command(),
+                "stop_command": self.stop_command(),
+            })
+        } else {
+            json!({
+                "kind": self.kind,
+                "unit": self.unit,
+            })
+        }
+    }
+}
+
+/// Inspect the leaf cgroup segment of `/proc/self/cgroup`.
+/// Returns `(leaf, is_service, user_unit)`:
+/// - Only the leaf segment is checked (never ancestor slices or `user@UID.service`).
+/// - `user@<uid>.service` manager cgroups are never treated as a supervised service unit.
+fn parse_cgroup_leaf(cgroup: &str) -> Option<(String, bool, bool)> {
+    for line in cgroup.lines() {
+        let Some(path) = line.splitn(3, ':').nth(2) else {
+            continue;
+        };
+        let trimmed = path.trim_end_matches('/');
+        let Some(leaf) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let is_user_manager = leaf.starts_with("user@") && leaf.ends_with(".service");
+        let is_service = leaf.ends_with(".service") && !is_user_manager;
+        let user_unit = trimmed.contains("/user@");
+        return Some((leaf.to_string(), is_service, user_unit));
+    }
+    None
+}
+
+/// True when `ppid` is the systemd manager that directly started this service
+/// unit: PID 1 for system units, or a `systemd --user` manager process for user
+/// units.
+fn is_unit_main_process(
+    ppid: u32,
+    user_unit: bool,
+    parent_comm: Option<&str>,
+    parent_cgroup: Option<&str>,
+) -> bool {
+    if !user_unit {
+        ppid == 1
+    } else {
+        parent_comm.is_some_and(|c| c.trim() == "systemd")
+            && parent_cgroup.is_some_and(|cg| cg.contains("/user@"))
+    }
+}
+
+fn detect_supervisor_from(
+    invocation_id: Option<&str>,
+    notify_socket: Option<&str>,
+    cgroup: Option<&str>,
+    ppid: u32,
+    parent_comm: Option<&str>,
+    parent_cgroup: Option<&str>,
+) -> Option<Supervisor> {
+    let has_invocation = invocation_id.is_some_and(|s| !s.trim().is_empty());
+    let has_notify = notify_socket.is_some_and(|s| !s.trim().is_empty());
+    if !has_invocation && !has_notify {
+        return None;
+    }
+    match cgroup.and_then(parse_cgroup_leaf) {
+        Some((leaf, true, user_unit))
+            if has_invocation && is_unit_main_process(ppid, user_unit, parent_comm, parent_cgroup) =>
+        {
+            Some(Supervisor {
+                kind: "systemd".into(),
+                unit: leaf,
+                user_unit,
+            })
+        }
+        Some((leaf, _, user_unit)) => Some(Supervisor {
+            kind: "unknown".into(),
+            unit: leaf,
+            user_unit,
+        }),
+        None => Some(Supervisor {
+            kind: "unknown".into(),
+            unit: "unknown".into(),
+            user_unit: false,
+        }),
+    }
+}
+
+fn detect_supervisor() -> Option<Supervisor> {
+    let invocation_id = std::env::var("INVOCATION_ID").ok();
+    let notify_socket = std::env::var("NOTIFY_SOCKET").ok();
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+    let ppid = std::os::unix::process::parent_id();
+    let parent_comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok();
+    let parent_cgroup = std::fs::read_to_string(format!("/proc/{ppid}/cgroup")).ok();
+    detect_supervisor_from(
+        invocation_id.as_deref(),
+        notify_socket.as_deref(),
+        cgroup.as_deref(),
+        ppid,
+        parent_comm.as_deref(),
+        parent_cgroup.as_deref(),
+    )
+}
+
 pub struct Core {
     /// This core's identity. It signs replies now and, later, receipts.
     pub(crate) key: crate::keys::Keypair,
@@ -418,6 +560,7 @@ pub struct Core {
     resolved_agents: Option<Arc<agent_socket::ResolvedAgents>>,
     presence_policy_source: Mutex<crate::presence::PolicySource>,
     presence_challenges: Mutex<HashMap<String, presence::PendingChallenge>>,
+    supervisor: Mutex<Option<Supervisor>>,
 }
 
 pub use requests::Invoke as Spec;
@@ -716,6 +859,7 @@ impl Core {
             resolved_agents,
             presence_policy_source: Mutex::new(crate::presence::PolicySource::system()),
             presence_challenges: Mutex::new(HashMap::new()),
+            supervisor: Mutex::new(detect_supervisor()),
         });
         for id in lost {
             // The end event, the ended row and the epitaph commit together, so
@@ -789,6 +933,11 @@ impl Core {
         Ok(core)
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_supervisor(&self) {
+        *self.supervisor.lock().unwrap() = None;
+    }
+
     pub(super) fn note_storage_error(&self, msg: String) {
         let mut fault = self.storage_error.lock().unwrap();
         if fault.is_none() {
@@ -830,7 +979,7 @@ impl Core {
 
     fn revive(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let req: requests::Summon = decode(p)?;
-        let old_id = req.summon;
+        let old_id = self.resolve_summon_id(&req.summon, None)?;
         let _admission = self.admission.lock().unwrap();
         self.storage_health()?;
         #[allow(clippy::type_complexity)]
@@ -934,7 +1083,7 @@ impl Core {
 
     fn recast(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let req: requests::Recast = decode(p)?;
-        let old_id = req.summon;
+        let old_id = self.resolve_summon_id(&req.summon, None)?;
         let _admission = self.admission.lock().unwrap();
         self.storage_health()?;
         #[allow(clippy::type_complexity)]
@@ -1357,7 +1506,7 @@ impl Core {
 
     fn wait(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::Wait = decode(p)?;
-        let id = p.summon;
+        let id = self.resolve_summon_id(&p.summon, None)?;
         let deadline = p
             .timeout_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -1380,7 +1529,8 @@ impl Core {
 
     fn events(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::Events = decode(p)?;
-        let id = p.summon.as_str();
+        let resolved = self.resolve_summon_filter(&p.summon, None)?;
+        let id = resolved.as_str();
         let after = p.after as i64;
         let limit = p.limit;
         let slim = p.slim;
@@ -1446,7 +1596,8 @@ impl Core {
 
     fn cancel(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::Summon = decode(p)?;
-        let id = p.summon.as_str();
+        let resolved = self.resolve_summon_id(&p.summon, None)?;
+        let id = resolved.as_str();
         let root = self.root_of(id)?;
         let flag = self.active.lock().unwrap().get(&root).cloned();
         let text = "termination requested; running commands and servers are stopped, a plain-HTTP model request's connection is closed, and an HTTPS one is abandoned (that backend may keep generating until it answers)";
@@ -1535,6 +1686,7 @@ impl Core {
                     "config_loaded": config_path.is_file(),
                     "ollama_url": self.cfg.ollama_url(),
                     "saved_ritual_warning": self.saved_ritual_warning,
+                    "supervisor": self.supervisor.lock().unwrap().as_ref().map(Supervisor::to_json),
                 }))
             }
             "identity" => {
@@ -1633,7 +1785,8 @@ impl Core {
             "wait" => self.wait(p),
             "get" => {
                 let p: requests::Summon = decode(p)?;
-                let s = self.summon(&p.summon)?;
+                let id = self.resolve_summon_id(&p.summon, None)?;
+                let s = self.summon(&id)?;
                 if p.brief {
                     self.brief(s)
                 } else {
@@ -1647,7 +1800,9 @@ impl Core {
                 let limit = i64::from(p.limit);
                 Ok(Value::Array(match p.scope {
                     requests::ListScope::Ended => {
-                        if let Some(before) = p.before.as_deref() {
+                        if let Some(raw_before) = p.before.as_deref() {
+                            let before = self.resolve_summon_id(raw_before, None)?;
+                            let before = before.as_str();
                             let cursor: Option<(String, Option<i64>)> = self
                                 .db
                                 .lock()
@@ -1680,21 +1835,25 @@ impl Core {
                         }
                     }
                     requests::ListScope::Children if p.recursive => {
-                        let root = p.summon.as_deref().expect("validated child scope");
+                        let root = self.resolve_summon_filter(
+                            p.summon.as_deref().expect("validated child scope"),
+                            None,
+                        )?;
                         self.summons(
                             "id IN (WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE parent = ?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent = t.id) SELECT id FROM tree) ORDER BY started",
-                            root,
+                            &root,
                             limit,
                             false,
                         )
-                        .map(|rows| depth_first(root, rows))
+                        .map(|rows| depth_first(&root, rows))
                     }
-                    requests::ListScope::Children => self.summons(
-                        "parent = ?1 ORDER BY started",
-                        p.summon.as_deref().expect("validated child scope"),
-                        limit,
-                        false,
-                    ),
+                    requests::ListScope::Children => {
+                        let parent = self.resolve_summon_filter(
+                            p.summon.as_deref().expect("validated child scope"),
+                            None,
+                        )?;
+                        self.summons("parent = ?1 ORDER BY started", &parent, limit, false)
+                    }
                     requests::ListScope::Active => self.summons(
                         "status != 'ended' AND ?1 = '' ORDER BY started",
                         "",
@@ -1763,6 +1922,23 @@ impl Core {
             }
             "shutdown" => {
                 let p: requests::Shutdown = decode(p)?;
+                let mut warning = None;
+                if let Some(sup) = self.supervisor.lock().unwrap().as_ref() {
+                    if sup.is_systemd() {
+                        return Err(RpcErr::conflict(format!(
+                            "this core is supervised by {} ({}); run `{}` to stop it or `{}` to restart it",
+                            sup.kind,
+                            sup.unit,
+                            sup.stop_command(),
+                            sup.restart_command(),
+                        ))
+                        .with(json!({"supervisor": sup.to_json()})));
+                    }
+                    warning = Some(format!(
+                        "supervisor is unknown (unit `{}`); proceeding with shutdown",
+                        sup.unit
+                    ));
+                }
                 let active = self.active.lock().unwrap().len();
                 if active > 0 && !p.force {
                     return Err(RpcErr::conflict(format!(
@@ -1770,7 +1946,11 @@ impl Core {
                     )));
                 }
                 self.stop.store(true, Ordering::SeqCst);
-                Ok(json!({"stopping": true}))
+                let mut out = json!({"stopping": true});
+                if let Some(w) = warning {
+                    out["warning"] = json!(w);
+                }
+                Ok(out)
             }
             other => Err(RpcErr::invalid(format!("unknown method `{other}`"))),
         };
@@ -2173,3 +2353,189 @@ mod pact_tests;
 mod org_tests;
 #[cfg(test)]
 pub(crate) mod repo_tests;
+
+#[cfg(test)]
+mod supervisor_tests {
+    use super::*;
+    use crate::cli::core::{restart_core, stop_running_core, stop_running_core_with_warning};
+
+    #[test]
+    fn detects_systemd_supervisor_and_unit_from_env_and_cgroup() {
+        let user_mgr_cg = Some("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n");
+
+        // Without INVOCATION_ID or NOTIFY_SOCKET, never claims systemd even with a .service cgroup.
+        assert_eq!(
+            detect_supervisor_from(
+                None,
+                None,
+                Some("0::/system.slice/summonr-core.service\n"),
+                1,
+                Some("systemd\n"),
+                None,
+            ),
+            None
+        );
+        // Any Type=simple system service unit (regardless of name) with INVOCATION_ID and ppid == 1.
+        let sys = detect_supervisor_from(
+            Some("abc123"),
+            None,
+            Some("0::/system.slice/my-core.service\n"),
+            1,
+            Some("systemd\n"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sys.kind, "systemd");
+        assert_eq!(sys.unit, "my-core.service");
+        assert!(!sys.user_unit);
+        assert_eq!(sys.restart_command(), "sudo systemctl restart my-core");
+        assert_eq!(sys.stop_command(), "sudo systemctl stop my-core");
+
+        // User service unit whose parent is the systemd --user manager.
+        let usr = detect_supervisor_from(
+            Some("abc123"),
+            None,
+            Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/summonr-core.service\n"),
+            1001,
+            Some("systemd\n"),
+            user_mgr_cg,
+        )
+        .unwrap();
+        assert_eq!(usr.kind, "systemd");
+        assert!(usr.user_unit);
+        assert_eq!(usr.unit, "summonr-core.service");
+        assert_eq!(usr.restart_command(), "systemctl --user restart summonr-core");
+        assert_eq!(usr.stop_command(), "systemctl --user stop summonr-core");
+
+        // A desktop scope under user@1000.service must never match user@1000.service
+        // and reports `unknown`, not `systemd`.
+        let desktop = detect_supervisor_from(
+            Some("leaked-id"),
+            None,
+            Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-kitty-1234.scope\n"),
+            4242,
+            Some("bash\n"),
+            Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-kitty-1234.scope\n"),
+        )
+        .unwrap();
+        assert_eq!(desktop.kind, "unknown");
+        assert_eq!(desktop.unit, "app-kitty-1234.scope");
+
+        // The user@1000.service manager cgroup itself is never treated as a supervised service unit.
+        let mgr = detect_supervisor_from(
+            Some("leaked-id"),
+            None,
+            Some("0::/user.slice/user-1000.slice/user@1000.service\n"),
+            1001,
+            Some("systemd\n"),
+            user_mgr_cg,
+        )
+        .unwrap();
+        assert_eq!(mgr.kind, "unknown");
+        assert_eq!(mgr.unit, "user@1000.service");
+
+        // A child process spawned inside another service (e.g. a shell under sshd.service,
+        // where ppid is not PID 1) is not the unit's main process and reports `unknown`.
+        let ssh = detect_supervisor_from(
+            Some("leaked-id"),
+            None,
+            Some("0::/system.slice/sshd.service\n"),
+            4242,
+            Some("sshd\n"),
+            Some("0::/system.slice/sshd.service\n"),
+        )
+        .unwrap();
+        assert_eq!(ssh.kind, "unknown");
+        assert_eq!(ssh.unit, "sshd.service");
+    }
+
+    #[test]
+    fn unknown_supervisor_allows_stop_with_warning_naming_unit() {
+        let dir = crate::store::test_support::TempDir::new("summonr-sup-unk");
+        let paths = Paths {
+            runtime: dir.join("run"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+        };
+        let core = Core::open(paths.clone()).unwrap();
+        *core.supervisor.lock().unwrap() = Some(Supervisor {
+            kind: "unknown".into(),
+            unit: "app-kitty-1234.scope".into(),
+            user_unit: true,
+        });
+        let serving = core.clone();
+        let handle = std::thread::spawn(move || serving.serve());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let ping = crate::rpc::Client::connect_existing(&paths).unwrap().call("ping", json!({})).unwrap();
+        assert_eq!(ping["supervisor"]["kind"], "unknown");
+        assert_eq!(ping["supervisor"]["unit"], "app-kitty-1234.scope");
+
+        // Stop succeeds and returns a warning naming the unit.
+        let (stopped, warning) = stop_running_core_with_warning(&paths).unwrap();
+        assert!(stopped);
+        let warning = warning.expect("expected warning for unknown supervisor");
+        assert!(warning.contains("unknown") && warning.contains("app-kitty-1234.scope"), "{warning}");
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn supervised_core_refuses_stop_and_restart_and_reports_supervisor_in_ping() {
+        let dir = crate::store::test_support::TempDir::new("summonr-sup");
+        let paths = Paths {
+            runtime: dir.join("run"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+        };
+        let core = Core::open(paths.clone()).unwrap();
+        *core.supervisor.lock().unwrap() = Some(Supervisor {
+            kind: "systemd".into(),
+            unit: "summonr-core.service".into(),
+            user_unit: false,
+        });
+        let serving = core.clone();
+        let handle = std::thread::spawn(move || serving.serve());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // `ping` (used by `core status`) reports the supervisor.
+        let ping = crate::rpc::Client::connect_existing(&paths).unwrap().call("ping", json!({})).unwrap();
+        assert_eq!(ping["supervisor"]["kind"], "systemd");
+        assert_eq!(ping["supervisor"]["unit"], "summonr-core.service");
+        assert_eq!(ping["supervisor"]["restart_command"], "sudo systemctl restart summonr-core");
+        assert_eq!(ping["supervisor"]["stop_command"], "sudo systemctl stop summonr-core");
+
+        // `core restart` refuses and prints the systemctl restart command; core stays running.
+        let err = restart_core(&paths).unwrap_err();
+        assert_eq!(err.code, "state_conflict");
+        assert_eq!(err.exit, 5);
+        assert!(err.message.contains("sudo systemctl restart summonr-core"), "{}", err.message);
+
+        // `core stop` refuses and prints the systemctl stop command; core stays running.
+        let err = stop_running_core(&paths).unwrap_err();
+        assert_eq!(err.code, "state_conflict");
+        assert_eq!(err.exit, 5);
+        assert!(err.message.contains("sudo systemctl stop summonr-core"), "{}", err.message);
+
+        // Direct RPC `shutdown` also refuses.
+        let err = crate::rpc::Client::connect_existing(&paths)
+            .unwrap()
+            .call("shutdown", json!({}))
+            .unwrap_err();
+        assert_eq!(err.code, "state_conflict");
+        assert!(err.message.contains("sudo systemctl restart summonr-core"), "{}", err.message);
+
+        // Core is still alive and answering pings.
+        assert!(crate::rpc::Client::connect_existing(&paths).unwrap().call("ping", json!({})).is_ok());
+
+        // Clear supervisor and stop cleanly so the test thread exits.
+        *core.supervisor.lock().unwrap() = None;
+        assert!(stop_running_core(&paths).unwrap());
+        handle.join().unwrap().unwrap();
+    }
+}

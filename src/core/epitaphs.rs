@@ -429,8 +429,49 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck
 }
 
 impl Core {
+    /// Resolve a full run ID or unique 8+ hex prefix (with or without `s-`)
+    /// against the `epitaphs` table so `epitaph`, `epitaph reveal`, and
+    /// `epitaph prove` work with prefixes even if the `summons` row was pruned.
+    fn resolve_epitaph_run(&self, raw: &str, not_found_msg: &str) -> Result<String, RpcErr> {
+        let db = self.db.lock().unwrap();
+        let exact: Option<String> = db
+            .query_row("SELECT run FROM epitaphs WHERE run=?1", params![raw], |r| r.get(0))
+            .optional()
+            .map_err(sql)?;
+        if let Some(id) = exact {
+            return Ok(id);
+        }
+        let hex = raw.strip_prefix("s-").unwrap_or(raw);
+        if !(8..=32).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RpcErr::not_found(not_found_msg));
+        }
+        let prefix = format!("s-{}", hex.to_ascii_lowercase());
+        let upper = format!("{prefix}\x7f");
+        let mut st = db
+            .prepare("SELECT run FROM epitaphs WHERE run >= ?1 AND run < ?2 ORDER BY run")
+            .map_err(sql)?;
+        let matches: Vec<String> = st
+            .query_map(params![prefix, upper], |r| r.get::<_, String>(0))
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        match matches.len() {
+            0 => Err(RpcErr::not_found(not_found_msg)),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            _ => Err(RpcErr::invalid(format!(
+                "ambiguous summon prefix `{raw}`; matches: {}",
+                matches.join(", ")
+            ))
+            .with(json!({"candidates": matches}))),
+        }
+    }
+
     pub(super) fn epitaph_get(&self, p: Value) -> Result<Value, RpcErr> {
         let Run { run } = parse(p)?;
+        let run = self.resolve_epitaph_run(
+            &run,
+            &format!("no epitaph for `{run}`; runs that ended before epitaphs existed have none"),
+        )?;
         let db = self.db.lock().unwrap();
         let row = rows(&db, "WHERE run=?1", &[&run])?
             .pop()
@@ -446,6 +487,10 @@ impl Core {
 
     pub(super) fn epitaph_reveal(&self, p: Value) -> Result<Value, RpcErr> {
         let Reveal { run, part } = parse(p)?;
+        let run = self.resolve_epitaph_run(
+            &run,
+            &format!("no epitaph for `{run}`; runs that ended before epitaphs existed have none"),
+        )?;
         let epitaph = self.epitaph_get(json!({"run": run}))?;
         let db = self.db.lock().unwrap();
         let salt: String = db
@@ -516,6 +561,7 @@ impl Core {
     /// Generate a short Merkle inclusion proof for `run` against the current chain's Merkle root.
     pub(super) fn epitaph_prove(&self, p: Value) -> Result<Value, RpcErr> {
         let Run { run } = parse(p)?;
+        let run = self.resolve_epitaph_run(&run, &format!("no epitaph for `{run}`"))?;
         let db = self.db.lock().unwrap();
         let all = rows(&db, "", &[])?;
         let idx = all

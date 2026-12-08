@@ -603,3 +603,154 @@ fn named_cassettes_belong_to_their_caller() {
     // The owner's names are the owner's.
     assert!(h.call("invoke", json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[1]}"},"cassette_replay":"mine"})).is_err());
 }
+
+#[test]
+fn data_bytes_ceiling_is_owner_config_only() {
+    // 1. A ritual cannot declare a data_bytes/bytes ceiling in `mana:`.
+    let bad_ritual = "\
+language_version: 1
+ritual: try-raise
+reagents: {data: {select: [join]}}
+mana: {requests: 0, data_bytes: 4194304}
+steps:
+  - id: big_join
+    operation: data.join
+    arguments: {values: ['a', 'b'], separator: ''}
+return: {out: '${steps.big_join.output}'}
+";
+    let h_low = Home::new("limits: {data_bytes: 65536}\n");
+    let err = h_low.call("compile", json!({"definition": bad_ritual})).unwrap_err();
+    assert_eq!(err.code, "invalid_input", "{err:?}");
+
+    // 2. A ritual that exceeds the owner's 64 KiB cap fails `invalid` naming
+    //    the step, actual size, ceiling, and both fixes.
+    let ritual = "\
+language_version: 1
+ritual: big-data
+inputs: {chunk: {type: string}}
+reagents: {data: {select: [join]}}
+mana: {requests: 0}
+steps:
+  - id: big_join
+    operation: data.join
+    arguments: {values: ['${inputs.chunk}', '${inputs.chunk}'], separator: ''}
+return: {out: '${steps.big_join.output}'}
+";
+    let path_low = h_low.core.paths.config.join("big-data.yaml");
+    std::fs::write(&path_low, ritual).unwrap();
+    h_low.call("inscribe", json!({"path": path_low.to_str().unwrap()})).unwrap();
+    let a = agent(&h_low, "alpha", &["big-data"]);
+    // 3. A familiar / MCP caller cannot pass `limits.data_bytes` or `data_bytes` on invoke.
+    for (extra, expected_code) in [
+        (json!({"limits": {"data_bytes": 4194304}}), "invalid_input"),
+        (json!({"data_bytes": 4194304}), "not_authorized"),
+    ] {
+        let mut p = json!({"target": "big-data", "args": {"chunk": "x"}});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let err = signed(&h_low, &a, "invoke", p).unwrap_err();
+        assert_eq!(err.code, expected_code, "{err:?}");
+    }
+    // Run over the 64 KiB cap as familiar.
+    let chunk = "a".repeat(40_000);
+    let started = signed(&h_low, &a, "invoke", json!({"target": "big-data", "args": {"chunk": chunk}})).unwrap();
+    let done = signed(&h_low, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
+    assert_eq!(done["outcome"], "invalid", "{done}");
+    let msg = done["error"].as_str().unwrap_or("");
+    assert!(msg.contains("step big_join"), "{msg}");
+    assert!(msg.contains("80033"), "{msg}");
+    assert!(msg.contains("65536"), "{msg}");
+    assert!(msg.contains("return less"), "{msg}");
+    assert!(msg.contains("limits.data_bytes"), "{msg}");
+
+    // 4. Raising limits.data_bytes in owner config lets the exact same ritual succeed.
+    let h_high = Home::new("limits: {data_bytes: 262144}\n");
+    let path_high = h_high.core.paths.config.join("big-data.yaml");
+    std::fs::write(&path_high, ritual).unwrap();
+    h_high.call("inscribe", json!({"path": path_high.to_str().unwrap()})).unwrap();
+    let started = h_high.call("invoke", json!({"target": "big-data", "args": {"chunk": chunk}})).unwrap();
+    let done = h_high.call("wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
+    assert_eq!(done["outcome"], "returned", "{done}");
+    assert_eq!(done["result"]["out"].as_str().unwrap().len(), 80_000);
+}
+
+#[test]
+fn run_id_prefix_respects_caller_boundary_and_refuses_ambiguity() {
+    let h = home();
+    let a = agent(&h, "alpha", &["total-receipt"]);
+    let b = agent(&h, "beta", &["total-receipt"]);
+    let id_a = receipt(&h, &a, json!({}))["summon"].as_str().unwrap().to_string();
+    let id_b = receipt(&h, &b, json!({}))["summon"].as_str().unwrap().to_string();
+    let owner_started = h.call("invoke", json!({"target":"total-receipt","args":{"text":"{\"amounts_minor\":[1]}"}})).unwrap();
+    let id_owner = owner_started["summon"].as_str().unwrap().to_string();
+    h.call("wait", json!({"summon": id_owner, "timeout_ms": 10000})).unwrap();
+
+    // Unique 8-hex prefix works with and without `s-` for its owner and for the core owner.
+    let pref_with_s = &id_a[..10];
+    let pref_no_s = &id_a[2..10];
+    assert_eq!(signed(&h, &a, "get", json!({"summon": pref_with_s})).unwrap()["id"], id_a);
+    assert_eq!(signed(&h, &a, "get", json!({"summon": pref_no_s})).unwrap()["id"], id_a);
+    assert_eq!(signed(&h, &a, "wait", json!({"summon": pref_no_s, "timeout_ms": 1000})).unwrap()["id"], id_a);
+    assert!(signed(&h, &a, "events", json!({"summon": pref_with_s})).unwrap().is_array());
+    assert_eq!(h.call("get", json!({"summon": pref_with_s})).unwrap()["id"], id_a);
+    assert_eq!(h.call("get", json!({"summon": pref_no_s})).unwrap()["id"], id_a);
+
+    // Fewer than 8 hex characters is refused as not_found.
+    let too_short = &id_a[..9];
+    assert_eq!(h.call("get", json!({"summon": too_short})).unwrap_err().code, "not_found");
+
+    // Threat: an agent caller cannot resolve another caller's or the owner's run by prefix.
+    let missing = signed(&h, &b, "get", json!({"summon": "dead0000"})).unwrap_err();
+    for target_prefix in [pref_with_s, pref_no_s, &id_owner[..10], &id_owner[2..10]] {
+        let e = signed(&h, &b, "get", json!({"summon": target_prefix})).unwrap_err();
+        assert_eq!(e.code, missing.code);
+        assert_eq!(e.exit, missing.exit);
+        assert_eq!(e.message.replace(target_prefix, "X"), missing.message.replace("dead0000", "X"));
+    }
+    // Prefix on fence_list / petitions for another caller returns [] without leaking.
+    assert_eq!(signed(&h, &b, "fence_list", json!({"summon": pref_no_s})).unwrap(), json!([]));
+    assert_eq!(signed(&h, &b, "petitions", json!({"summon": pref_no_s})).unwrap(), json!([]));
+
+    // Threat: ambiguous prefix refuses and lists candidates, never guesses.
+    // Insert two runs for alpha sharing `deadbeef`, and one each for alpha/beta sharing `cafebabe`.
+    {
+        let db = h.core.db.lock().unwrap();
+        for (sid, fam) in [
+            ("s-deadbeef000000000000000000000001", "familiar:alpha"),
+            ("s-deadbeef000000000000000000000002", "familiar:alpha"),
+            ("s-cafebabe000000000000000000000001", "familiar:alpha"),
+            ("s-cafebabe000000000000000000000002", "familiar:beta"),
+        ] {
+            db.execute(
+                "INSERT INTO summons (id, ritual, version, hash, model, status, outcome, started, ended, done, total, requests, tokens, inputs, essence, familiar)
+                 VALUES (?1, 'total-receipt', 1, 'h', 'mock/keyword', 'ended', 'returned', 1, 2, 1, 1, 0, 0, '{}', '{}', ?2)",
+                rusqlite::params![sid, fam],
+            ).unwrap();
+        }
+    }
+    // Alpha sees both `deadbeef` runs -> refused as ambiguous with candidates listed.
+    let amb = signed(&h, &a, "get", json!({"summon": "deadbeef"})).unwrap_err();
+    assert_eq!(amb.code, "invalid_input", "{amb:?}");
+    assert!(amb.message.contains("s-deadbeef000000000000000000000001"), "{}", amb.message);
+    assert!(amb.message.contains("s-deadbeef000000000000000000000002"), "{}", amb.message);
+    // Beta sees NEITHER `deadbeef` run -> gets not_found, NOT ambiguous (no candidate leak!).
+    let hidden = signed(&h, &b, "get", json!({"summon": "deadbeef"})).unwrap_err();
+    assert_eq!(hidden.code, "not_found", "{hidden:?}");
+    assert!(!hidden.message.contains("00000001"), "{}", hidden.message);
+    // Same for fence_list: beta does not get an ambiguity error for alpha's runs.
+    assert_eq!(signed(&h, &b, "fence_list", json!({"summon": "deadbeef"})).unwrap(), json!([]));
+    // `cafebabe`: owner sees both -> ambiguous; alpha sees only its own; beta sees only its own.
+    let owner_amb = h.call("get", json!({"summon": "s-cafebabe"})).unwrap_err();
+    assert_eq!(owner_amb.code, "invalid_input", "{owner_amb:?}");
+    assert!(owner_amb.message.contains("s-cafebabe000000000000000000000001"));
+    assert!(owner_amb.message.contains("s-cafebabe000000000000000000000002"));
+    assert_eq!(
+        signed(&h, &a, "get", json!({"summon": "cafebabe"})).unwrap()["id"],
+        "s-cafebabe000000000000000000000001"
+    );
+    assert_eq!(
+        signed(&h, &b, "get", json!({"summon": "cafebabe"})).unwrap()["id"],
+        "s-cafebabe000000000000000000000002"
+    );
+    // Sanity check: id_b still resolves by its own prefix for beta.
+    assert_eq!(signed(&h, &b, "get", json!({"summon": &id_b[..10]})).unwrap()["id"], id_b);
+}

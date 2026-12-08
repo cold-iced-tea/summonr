@@ -818,6 +818,7 @@ mod result_tests {
         assert!(!stop_running_core(&paths).unwrap());
 
         let core = core::Core::open(paths.clone()).unwrap();
+        core.clear_supervisor();
         let handle = std::thread::spawn(move || core.serve());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline

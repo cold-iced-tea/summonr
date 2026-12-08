@@ -8,65 +8,103 @@ use crate::theme::{bold, paint, Ink};
 use crate::{finish, s, target, Style};
 use serde_json::{json, Value};
 
+const DIFF_LINE_LIMIT: usize = 40;
+
+fn format_grant_confirm(d: &Value, style: Style, show_diff: bool) -> String {
+    let mut lines = Vec::new();
+    let pending = d["pending"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let confirmed = d["confirmed"].as_array().map_or(0, Vec::len);
+    if confirmed == 0 && pending.is_empty() {
+        let state = if d["active"] == true { "its grants are active for" } else { "no grants are active for" };
+        lines.push(format!("No suspended grants for {}; {state} version {}.", s(d, "ritual"), d["version"]));
+        return lines.join("\n");
+    }
+
+    let mut diff_lines = Vec::new();
+    for diff in d["effect_diff"].as_array().into_iter().flatten() {
+        diff_lines.push(format!("Changes since {}", s(diff, "from_hash")));
+        for diagnostic in diff["previous_diagnostics"].as_array().into_iter().flatten() {
+            diff_lines.push(format!("  Previous contract: {}", diagnostic.as_str().unwrap_or("")));
+        }
+        for (key, marker) in [("removed", "-"), ("added", "+")] {
+            for effect in diff[key].as_array().into_iter().flatten() {
+                diff_lines.push(format!("  {marker} {} {} ({})", s(effect, "step"), s(effect, "what"), s(effect, "effect")));
+                for note in effect["notes"].as_array().into_iter().flatten() {
+                    diff_lines.push(format!("      {}", note.as_str().unwrap_or("")));
+                }
+            }
+        }
+        for change in diff["definition_diff"].as_array().into_iter().flatten() {
+            diff_lines.push(format!("  {} {}", s(change, "kind"), s(change, "path")));
+            if s(change, "kind") != "added" {
+                diff_lines.push(format!("    - {}", change["before"]));
+            }
+            if s(change, "kind") != "removed" {
+                diff_lines.push(format!("    + {}", change["after"]));
+            }
+        }
+        if diff["removed"].as_array().is_some_and(Vec::is_empty)
+            && diff["added"].as_array().is_some_and(Vec::is_empty)
+            && diff["definition_diff"].as_array().is_some_and(Vec::is_empty)
+            && diff["previous_diagnostics"].as_array().is_some_and(Vec::is_empty)
+        {
+            diff_lines.push("  No changes.".to_string());
+        }
+    }
+
+    if !diff_lines.is_empty() {
+        if show_diff || diff_lines.len() <= DIFF_LINE_LIMIT {
+            lines.extend(diff_lines);
+        } else if confirmed == 0 {
+            let how = if style == Style::Keyword {
+                format!("`summonr grant {} confirm diff`", s(d, "ritual"))
+            } else {
+                format!("`summonr allow {} --confirm --diff`", s(d, "ritual"))
+            };
+            lines.push(format!(
+                "Definition diff omitted ({} lines; run {how} to show it).",
+                diff_lines.len()
+            ));
+        } else {
+            let flag = if style == Style::Keyword { "`diff`" } else { "`--diff`" };
+            lines.push(format!(
+                "Definition diff omitted ({} lines; pass {flag} before or during confirmation to show it).",
+                diff_lines.len()
+            ));
+        }
+    }
+
+    if confirmed == 0 {
+        lines.push(format!("Review suspended grants for {} at {}.", s(d, "ritual"), s(d, "hash")));
+        for grant in pending {
+            lines.push(format!("  {}.{}{}", s(grant, "reagent"), s(grant, "action"), cli::output::grant_scope(grant)));
+        }
+        if let Some(command) = d["next"].as_str().or_else(|| d["confirm_command"].as_str()) {
+            if style == Style::Keyword {
+                lines.push(format!("Keyword spelling: summonr grant {} confirm hash {}", s(d, "ritual"), s(d, "hash")));
+            }
+            lines.push(format!("To approve exactly this version, run: {command}"));
+        }
+        lines.push("Review only — nothing approved yet.".to_string());
+    } else {
+        lines.push(format!(
+            "Confirmed {} for {} at {}.",
+            count(confirmed as u64, "grant", "grants"),
+            s(d, "ritual"),
+            s(d, "hash")
+        ));
+    }
+    lines.join("\n")
+}
+
 pub(crate) fn grant_confirm_command(op: &Op, style: Style, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
-            let res = target(op, "a ritual name").and_then(|name| {
-                client.call("grant_confirm", json!({"ritual": name, "expected_hash": op.expected_hash}))
-            });
-            finish(res, json_out, |d| {
-                let pending = d["pending"].as_array().map(Vec::as_slice).unwrap_or_default();
-                let confirmed = d["confirmed"].as_array().map_or(0, Vec::len);
-                if confirmed == 0 && pending.is_empty() {
-                    let state = if d["active"] == true { "its grants are active for" } else { "no grants are active for" };
-                    println!("No suspended grants for {}; {state} version {}.", s(d, "ritual"), d["version"]);
-                    return;
-                }
-                if confirmed == 0 {
-                    println!("Review only — nothing approved yet.");
-                    println!("Review suspended grants for {} at {}.", s(d, "ritual"), s(d, "hash"));
-                    for grant in pending {
-                        println!("  {}.{}{}", s(grant, "reagent"), s(grant, "action"), cli::output::grant_scope(grant));
-                    }
-                } else {
-                    println!("Confirmed {} for {} at {}.", count(confirmed as u64, "grant", "grants"), s(d, "ritual"), s(d, "hash"));
-                }
-                for diff in d["effect_diff"].as_array().into_iter().flatten() {
-                    println!("Changes since {}", s(diff, "from_hash"));
-                    for diagnostic in diff["previous_diagnostics"].as_array().into_iter().flatten() {
-                        println!("  Previous contract: {}", diagnostic.as_str().unwrap_or(""));
-                    }
-                    for (key, marker) in [("removed", "-"), ("added", "+")] {
-                        for effect in diff[key].as_array().into_iter().flatten() {
-                            println!("  {marker} {} {} ({})", s(effect, "step"), s(effect, "what"), s(effect, "effect"));
-                            for note in effect["notes"].as_array().into_iter().flatten() {
-                                println!("      {}", note.as_str().unwrap_or(""));
-                            }
-                        }
-                    }
-                    for change in diff["definition_diff"].as_array().into_iter().flatten() {
-                        println!("  {} {}", s(change, "kind"), s(change, "path"));
-                        if s(change, "kind") != "added" {
-                            println!("    - {}", change["before"]);
-                        }
-                        if s(change, "kind") != "removed" {
-                            println!("    + {}", change["after"]);
-                        }
-                    }
-                    if diff["removed"].as_array().is_some_and(Vec::is_empty)
-                        && diff["added"].as_array().is_some_and(Vec::is_empty)
-                        && diff["definition_diff"].as_array().is_some_and(Vec::is_empty)
-                        && diff["previous_diagnostics"].as_array().is_some_and(Vec::is_empty)
-                    {
-                        println!("  No changes.");
-                    }
-                }
-                if let Some(command) = d["next"].as_str().or_else(|| d["confirm_command"].as_str()) {
-                    if style == Style::Keyword {
-                        println!("Keyword spelling: summonr grant {} confirm hash {}", s(d, "ritual"), s(d, "hash"));
-                    }
-                    println!("To approve exactly this version, run: {command}");
-                }
-            })
+    let res = target(op, "a ritual name").and_then(|name| {
+        client.call("grant_confirm", json!({"ritual": name, "expected_hash": op.expected_hash}))
+    });
+    finish(res, json_out, |d| {
+        println!("{}", format_grant_confirm(d, style, op.diff));
+    })
 }
 
 pub(crate) fn grant_list_command(op: &Op, client: &mut rpc::Client) -> i32 {
@@ -174,4 +212,92 @@ pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 
                     );
                 }
             })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_diff(n_changes: usize) -> Value {
+        let changes: Vec<Value> = (0..n_changes)
+            .map(|i| json!({"kind": "changed", "path": format!("steps.{i}.prompt"), "before": "old", "after": "new"}))
+            .collect();
+        json!([{
+            "from_hash": "aaaa1111",
+            "previous_diagnostics": [],
+            "removed": [],
+            "added": [],
+            "definition_diff": changes,
+        }])
+    }
+
+    #[test]
+    fn confirm_puts_outcome_line_last_and_hides_long_diff_unless_requested() {
+        // Short diff: printed above the outcome line.
+        let short = json!({
+            "ritual": "tidy",
+            "hash": "bbbb2222",
+            "version": 2,
+            "pending": [],
+            "confirmed": [{"reagent": "file", "action": "read_text"}],
+            "effect_diff": sample_diff(3),
+        });
+        let out = format_grant_confirm(&short, Style::Flag, false);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with("Changes since aaaa1111"), "{out}");
+        assert_eq!(lines.last().copied(), Some("Confirmed 1 grant for tidy at bbbb2222."), "{out}");
+
+        // Long diff (> 40 lines) after confirmation: omitted by default without suggesting
+        // a non-working re-run of `--confirm --diff`, and outcome is still last.
+        let long = json!({
+            "ritual": "tidy",
+            "hash": "bbbb2222",
+            "version": 2,
+            "pending": [],
+            "confirmed": [{"reagent": "file", "action": "read_text"}],
+            "effect_diff": sample_diff(20),
+        });
+        let compact = format_grant_confirm(&long, Style::Flag, false);
+        let compact_lines: Vec<&str> = compact.lines().collect();
+        assert!(compact.contains("Definition diff omitted"), "{compact}");
+        assert!(compact.contains("`--diff`"), "{compact}");
+        assert!(!compact.contains("run `summonr allow tidy --confirm --diff`"), "{compact}");
+        assert_eq!(compact_lines.last().copied(), Some("Confirmed 1 grant for tidy at bbbb2222."), "{compact}");
+
+        // Long diff in review mode (confirmed == 0): DOES suggest running `--confirm --diff`.
+        let long_review = json!({
+            "ritual": "tidy",
+            "hash": "bbbb2222",
+            "version": 2,
+            "pending": [{"reagent": "file", "action": "read_text", "on": {}, "into": {}}],
+            "confirmed": [],
+            "effect_diff": sample_diff(20),
+            "next": "summonr allow tidy --confirm --hash bbbb2222",
+        });
+        let rev_compact = format_grant_confirm(&long_review, Style::Flag, false);
+        assert!(rev_compact.contains("run `summonr allow tidy --confirm --diff`"), "{rev_compact}");
+        assert_eq!(rev_compact.lines().last(), Some("Review only — nothing approved yet."), "{rev_compact}");
+
+        // With --diff: full diff is shown, and outcome is STILL last.
+        let full = format_grant_confirm(&long, Style::Flag, true);
+        let full_lines: Vec<&str> = full.lines().collect();
+        assert!(full_lines.len() > DIFF_LINE_LIMIT, "{full}");
+        assert!(full_lines[0].starts_with("Changes since aaaa1111"), "{full}");
+        assert_eq!(full_lines.last().copied(), Some("Confirmed 1 grant for tidy at bbbb2222."), "{full}");
+
+        // Review mode (confirmed == 0): outcome line is also last, after the diff.
+        let review = json!({
+            "ritual": "tidy",
+            "hash": "bbbb2222",
+            "version": 2,
+            "pending": [{"reagent": "file", "action": "read_text", "on": {}, "into": {}}],
+            "confirmed": [],
+            "effect_diff": sample_diff(2),
+            "next": "summonr allow tidy --confirm --hash bbbb2222",
+        });
+        let rev_out = format_grant_confirm(&review, Style::Keyword, false);
+        let rev_lines: Vec<&str> = rev_out.lines().collect();
+        assert!(rev_lines[0].starts_with("Changes since aaaa1111"), "{rev_out}");
+        assert_eq!(rev_lines.last().copied(), Some("Review only — nothing approved yet."), "{rev_out}");
+    }
 }

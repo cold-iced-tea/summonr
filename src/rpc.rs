@@ -291,6 +291,11 @@ impl Client {
         })?;
         let log_start = log.metadata().map(|meta| meta.len()).ok();
         let mut command = std::process::Command::new(exe);
+        // An auto-spawned core is detached from any caller's systemd session;
+        // never let it inherit systemd supervision variables from a shell/CI env.
+        command
+            .env_remove("INVOCATION_ID")
+            .env_remove("NOTIFY_SOCKET");
         if mcp {
             command.env(MCP_AUTOSTART, "1");
         } else {
