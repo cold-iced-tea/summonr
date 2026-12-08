@@ -16,7 +16,7 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | **Cantrips** | Approved bounded fixes a familiar can apply on its own within a tight ceiling are not built yet. |
 | Automated evidence-backed escalation proposals | Removing `hold: true` or tightening `mana` is done manually via edit + `inscribe --replace` + `allow --confirm`. Automated proposals backed by run/assay history are not built yet. |
 | Communion and the owner inbox | Petitions, proposals, and summaries are inspected via CLI and desktop. A unified communion inbox for resident familiars is not built yet. |
-| Live views as panels | The terminal workbench, observer (`scry`) and daemon panel were removed; dedicated GPUI panel windows will replace them. |
+| Live views as panels | Panels: the circle exists (`summonr-panels circle`); run anatomy, petitions, daemon domain, chain/witness, Qliphoth, and hall panels are not built yet. |
 
 ## Open runtime and verification boundaries
 

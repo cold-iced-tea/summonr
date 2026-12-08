@@ -109,6 +109,7 @@
 # Divination, the art of seeing
 
 - [Overview](schools/divination/index.md)
+- [Panels (`summonr-panels`)](schools/divination/panels.md)
 - [Desktop client](schools/divination/desktop.md)
 - [Audit log and evidence](schools/divination/audit-and-evidence.md)
 

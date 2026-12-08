@@ -40,11 +40,15 @@ pub(crate) fn graveyard_command(op: &Op, client: &mut rpc::Client) -> i32 {
                 json_out,
                 |d| list(d, "That run has no child summons."),
             ),
-            None => finish(
-                client.call("list", json!({"scope": "ended", "limit": 40})),
-                json_out,
-                |d| list(d, "No summon has ended yet."),
-            ),
+            None => {
+                let mut req = json!({"scope": "ended", "limit": op.limit.unwrap_or(40)});
+                if let Some(before) = &op.before {
+                    req["before"] = json!(before);
+                }
+                finish(client.call("list", req), json_out, |d| {
+                    list(d, "No summon has ended yet.");
+                })
+            }
     }
 }
 

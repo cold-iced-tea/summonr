@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = [
+    "panels-model",
+    "summonr-panels",
+]

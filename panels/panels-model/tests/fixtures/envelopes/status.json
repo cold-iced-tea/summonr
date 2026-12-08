@@ -1,0 +1,22 @@
+{
+  "data": {
+    "active": 0,
+    "binary_path": "/usr/local/bin/summonr",
+    "config_loaded": false,
+    "config_path": "/tmp/fixture-home/config/config.yaml",
+    "ended": 2,
+    "home": "/tmp/fixture-home",
+    "ollama_url": "http://127.0.0.1:11434",
+    "petitions": 2,
+    "pid": 42,
+    "running": true,
+    "saved_ritual_warning": null,
+    "socket": "/tmp/fixture-home/run/core.sock",
+    "version": "0.4.0"
+  },
+  "error": null,
+  "ok": true,
+  "outcome": null,
+  "schema_version": 1,
+  "warnings": []
+}

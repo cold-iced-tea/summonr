@@ -1,0 +1,85 @@
+{
+  "data": [
+    {
+      "arguments": {
+        "path": "lilith.txt",
+        "root": "/tmp/fixture-home/out",
+        "text": "receipt"
+      },
+      "authority": [
+        {
+          "action": "write_text",
+          "into": {},
+          "on": {
+            "root": "/tmp/fixture-home/out"
+          },
+          "reagent": "file"
+        }
+      ],
+      "because": {
+        "classify": {
+          "intent": "receipt"
+        }
+      },
+      "created": 1796691850212,
+      "decided": null,
+      "digest": "missing",
+      "effect": "idempotent write",
+      "familiar": "familiar:lilith",
+      "id": "p-fad56ad933c4953d1c3671fed1af6b57",
+      "operation": "file.write_text",
+      "requires_unbound": false,
+      "result": null,
+      "ritual": "write-note",
+      "selection": [],
+      "status": "pending",
+      "step": "save",
+      "summon": "s-fc0fd9aa5e757bb31991d8a794fcce9d",
+      "unbound": false,
+      "verify": null
+    },
+    {
+      "arguments": {
+        "path": "owner.txt",
+        "root": "/tmp/fixture-home/out",
+        "text": "receipt"
+      },
+      "authority": [
+        {
+          "action": "write_text",
+          "into": {},
+          "on": {
+            "root": "/tmp/fixture-home/out"
+          },
+          "reagent": "file"
+        }
+      ],
+      "because": {
+        "classify": {
+          "intent": "receipt"
+        }
+      },
+      "created": 1796691850257,
+      "decided": null,
+      "digest": "missing",
+      "effect": "idempotent write",
+      "familiar": null,
+      "id": "p-dcbb71449aac7a2483f117f78708cdfe",
+      "operation": "file.write_text",
+      "requires_unbound": false,
+      "result": null,
+      "ritual": "write-note",
+      "selection": [],
+      "status": "pending",
+      "step": "save",
+      "summon": "s-500249ec58e089e2cf7e5e667d867f72",
+      "unbound": false,
+      "verify": null
+    }
+  ],
+  "error": null,
+  "ok": true,
+  "outcome": null,
+  "schema_version": 1,
+  "warnings": []
+}

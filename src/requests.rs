@@ -439,15 +439,31 @@ pub struct List {
     pub summon: Option<String>,
     #[serde(default = "list_limit")]
     pub limit: u32,
+    /// With the ended scope: only summons that ended strictly before this summon ID.
+    #[serde(default)]
+    pub before: Option<String>,
     /// With the children scope: every descendant, depth first, with `depth`.
     #[serde(default)]
     pub recursive: bool,
 }
 impl Validate for List {
     fn validate(&self) -> Result<(), String> {
-        range(self.limit.into(), 10000, "limit")?;
+        let max_limit = if matches!(self.scope, ListScope::Ended) {
+            1000
+        } else {
+            10000
+        };
+        range(self.limit.into(), max_limit, "limit")?;
         if self.recursive && !matches!(self.scope, ListScope::Children) {
             return Err("recursive applies only to the children scope".into());
+        }
+        if let Some(before) = &self.before {
+            if !matches!(self.scope, ListScope::Ended) {
+                return Err("before applies only to the ended scope".into());
+            }
+            if before.trim().is_empty() {
+                return Err("before must be a nonempty summon ID".into());
+            }
         }
         match (&self.scope, &self.summon) {
             (ListScope::Children, Some(id)) if !id.trim().is_empty() => Ok(()),

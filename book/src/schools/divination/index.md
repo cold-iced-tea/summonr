@@ -8,6 +8,7 @@ Divination is how you watch live runs, inspect what the core is doing, and verif
 
 ## Built today
 
+- **[Panels (`summonr-panels`)](panels.md):** standalone GPUI circle window (`summonr-panels circle`), plain mode, optional `realm.yaml` presentation, labelled `--demo` feed, and `SUMMONR_REDUCED_MOTION=1`.
 - **[Desktop client](desktop.md):** the GPUI desktop client (Console, Laboratory, Orrery) and CLI trackers (`list`/`circle`, `follow`/`tail`, `wait`/`await`).
 - **[Audit log and evidence](audit-and-evidence.md):** dual Ed25519 hash chains (`audit_log` + `epitaphs`), fail-closed startup verification, `summonr verify`, `summonr audit verify/export/verify-bundle/prune`, `summonr chain mark`, peer `witness`, and RFC 3161 TSA timestamping.
 

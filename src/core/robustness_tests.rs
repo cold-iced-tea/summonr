@@ -2098,6 +2098,75 @@ fn history_children_recursive_lists_the_whole_tree_depth_first() {
 }
 
 #[test]
+fn history_limit_and_before_page_through_ended_runs() {
+    let h = super::test_home::Home::new("");
+    let rpath = h.root.join("ping.yaml");
+    std::fs::write(
+        &rpath,
+        "ritual: ping\nsteps:\n  - {id: t, operation: data.trim, arguments: {text: ' ok '}}\nreturn: {t: \"${steps.t.output}\"}\n",
+    )
+    .unwrap();
+    h.inscribe(&rpath, false);
+
+    let mut created = Vec::new();
+    for _ in 0..5 {
+        let rec = h.run(json!({"target": "ping"}));
+        created.push(rec["id"].as_str().unwrap().to_string());
+    }
+
+    let all = h.call("list", json!({"scope": "ended", "limit": 10})).unwrap();
+    let all_ids: Vec<String> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(all_ids.len(), 5, "{all}");
+
+    let p1 = h.call("list", json!({"scope": "ended", "limit": 2})).unwrap();
+    let p1_ids: Vec<String> = p1
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(p1_ids, all_ids[0..2], "first page should be newest 2");
+
+    let p2 = h
+        .call("list", json!({"scope": "ended", "limit": 2, "before": p1_ids[1]}))
+        .unwrap();
+    let p2_ids: Vec<String> = p2
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(p2_ids, all_ids[2..4], "second page should be next 2");
+
+    let p3 = h
+        .call("list", json!({"scope": "ended", "limit": 2, "before": p2_ids[1]}))
+        .unwrap();
+    let p3_ids: Vec<String> = p3
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(p3_ids, all_ids[4..5], "third page should be remaining 1");
+
+    let mut combined = Vec::new();
+    combined.extend(p1_ids);
+    combined.extend(p2_ids);
+    combined.extend(p3_ids);
+    assert_eq!(combined, all_ids, "pages must partition ended runs without repeats");
+
+    let missing = h
+        .call("list", json!({"scope": "ended", "limit": 2, "before": "s-unknown"}))
+        .unwrap_err();
+    assert_eq!((missing.code.as_str(), missing.exit), ("not_found", 3));
+}
+
+#[test]
 fn a_sandboxed_drill_runs_a_write_path_for_real_on_disposable_copies() {
     let fx = crate::git_fixture::fixture();
     let root = fx.root.to_string_lossy().into_owned();

@@ -142,11 +142,15 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "graveyard",
-        usage: "history [--children RUN [--recursive]] [--json]",
-        flags: &["--children", "--recursive", "--json"],
-        examples: &["summonr history --json", "summonr history --children s-1234 --recursive"],
+        usage: "history [--limit N] [--before ID] [--children RUN [--recursive]] [--json]",
+        flags: &["--limit", "--before", "--children", "--recursive", "--json"],
+        examples: &[
+            "summonr history --json",
+            "summonr history --limit 100 --before s-1234 --json",
+            "summonr history --children s-1234 --recursive",
+        ],
         data: &[("[]", "summons: {id, ritual, status, outcome, started, ended, …}")],
-        exits: &[],
+        exits: &[(3, "no such summon (for --before)")],
     },
     Spec {
         verb: "banish",
@@ -318,7 +322,7 @@ const SPECS: &[Spec] = &[
         usage: "approval [list | request RITUAL [--arg k=v ...] | permit (ID... | --all) [--unbound] | deny (ID... | --all)] [--json]",
         flags: &["--arg", "--all", "--unbound", "--json"],
         examples: &["summonr approval --json", "summonr petition request redact-document given intake=/srv/intake out=/srv/redacted", "summonr petition permit p-12"],
-        data: &[("[]", "list: pending petitions with id, ritual, operation, arguments and status"),
+        data: &[("[]", "list: pending petitions with id, ritual, operation, arguments, familiar and status"),
             ("petitions", "request: IDs for missing standing grants"),
             ("decided", "permit or deny: recorded results for the selected petitions"),
             ("waiting", "IDs awaiting the other party under a pact")],
