@@ -1069,6 +1069,11 @@ pub struct CommandConfig {
     /// when absent it inherits the core's environment minus those secrets.
     #[serde(default)]
     pub env: Option<Vec<String>>,
+    /// Environment variables passed through only when set in the core's
+    /// environment; an unset one is left out instead of refusing the command.
+    /// Listing any also makes the environment an allowlist, as `env` does.
+    #[serde(default)]
+    pub env_optional: Vec<String>,
     /// A parameter written to the command's standard input instead of an
     /// argument. Unlike an argument it may span lines; it may not also
     /// appear in `args`, and it is required.
@@ -1333,6 +1338,28 @@ impl Config {
             }
         }
         for (name, cmd) in &cfg.commands {
+            let mut seen: std::collections::BTreeSet<&str> =
+                cmd.env.iter().flatten().map(String::as_str).collect();
+            for var in &cmd.env_optional {
+                if var.is_empty() || var.contains(['=', '\0']) {
+                    return Err(format!(
+                        "{}: commands.{name}: invalid `env_optional` name `{var}`; list variable names, not NAME=value",
+                        p.display()
+                    ));
+                }
+                if crate::git_reagent::is_sensitive_env(var, Some(&cfg)) {
+                    return Err(format!(
+                        "{}: commands.{name}: `env_optional` lists `{var}`, a credential Summonr never passes to commands",
+                        p.display()
+                    ));
+                }
+                if !seen.insert(var) {
+                    return Err(format!(
+                        "{}: commands.{name}: `{var}` is listed twice across `env` and `env_optional`",
+                        p.display()
+                    ));
+                }
+            }
             if let Some(ms) = cmd.timeout_ms {
                 if ms == 0 {
                     return Err(format!(
@@ -1574,6 +1601,35 @@ mod tests {
         let r = Config::load(&paths);
         let _ = std::fs::remove_dir_all(&dir);
         r
+    }
+
+    #[test]
+    fn command_env_optional_is_checked_at_load() {
+        let base = "commands:\n  c:\n    program: 'true'\n    cwd: /tmp\n";
+        let cfg = load_yaml(&format!("{base}    env: [A]\n    env_optional: [B]\n")).unwrap();
+        assert_eq!(cfg.commands["c"].env_optional, vec!["B".to_string()]);
+        // Required stays the default: an existing config is unchanged.
+        let cfg = load_yaml(&format!("{base}    env: [A]\n")).unwrap();
+        assert!(cfg.commands["c"].env_optional.is_empty());
+        // (d) sensitive names are refused, whether built in or configured.
+        for name in ["SUMMONR_KEY_PASSPHRASE", "OPENAI_API_KEY", "GIT_CONFIG_KEY_0"] {
+            let e = load_yaml(&format!("{base}    env_optional: [{name}]\n")).unwrap_err();
+            assert!(e.contains("commands.c") && e.contains(name), "{name}: {e}");
+        }
+        let e = load_yaml(&format!(
+            "http_auth:\n  svc: {{origin: 'https://x.example', header: Authorization, token_env: SVC_TOKEN}}\n{base}    env_optional: [SVC_TOKEN]\n"
+        ))
+        .unwrap_err();
+        assert!(e.contains("SVC_TOKEN"), "{e}");
+        for bad in ["'A=B'", "''"] {
+            let e = load_yaml(&format!("{base}    env_optional: [{bad}]\n")).unwrap_err();
+            assert!(e.contains("env_optional"), "{bad}: {e}");
+        }
+        // A name may not be both required and optional, nor repeated.
+        let e = load_yaml(&format!("{base}    env: [A]\n    env_optional: [A]\n")).unwrap_err();
+        assert!(e.contains("`A`"), "{e}");
+        let e = load_yaml(&format!("{base}    env_optional: [B, B]\n")).unwrap_err();
+        assert!(e.contains("`B`"), "{e}");
     }
 
     #[test]

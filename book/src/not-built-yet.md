@@ -24,7 +24,6 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | --- | --- |
 | Exact total-token ceilings on backends | Prompt tokens are known only after inference. Generation is capped and overruns stop dependent work, but one request can exceed the budget. Unknown usage fails closed. |
 | Automatic context-window sizing | Summonr does not discover a model's context length or subtract the prompt from it. Owners can set `max_output_tokens` in [Configuration and providers](runtime/config.md#http-model-providers). |
-| Optional environment pass-through for `cmd` | Every name in a `cmd` command's `env` allowlist must be set in the core's environment. |
 | Per-operation petition expiration | `petition_ttl` applies globally; a ritual cannot set a per-step petition TTL. |
 | Server-side PR base precondition | Held GitHub merges check the base branch and available base SHA during approval; GitHub enforces head SHA on merge, so the base can still change between approval and merge. See [The `gh` reagent](reagents/gh.md). |
 | Atomic audit writes for all operations | Authority mutations commit atomically with their audit rows; config loads, audit exports, evidence pruning, and auth/RBAC refusals still use standalone audit writes. |

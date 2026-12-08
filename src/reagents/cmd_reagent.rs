@@ -120,10 +120,17 @@ impl Prepared<'_> {
     }
 }
 
-/// A command's `env:` list, resolved from the core's environment.
-pub(crate) fn resolve_env(cmd_name: &str, names: &[String], cfg: &Config) -> Result<Vec<(String, String)>, Fail> {
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
+/// A command's `env:` and `env_optional:` lists, resolved from the core's
+/// environment. A required name must be set; an unset optional one is skipped.
+pub(crate) fn resolve_env(
+    cmd_name: &str,
+    names: &[String],
+    optional: &[String],
+    cfg: &Config,
+) -> Result<Vec<(String, String)>, Fail> {
+    let mut out = Vec::with_capacity(names.len() + optional.len());
+    let listed = names.iter().map(|n| (n, false)).chain(optional.iter().map(|n| (n, true)));
+    for (name, is_optional) in listed {
         if name.is_empty() || name.contains(['=', '\0']) {
             return Err(Fail::Invalid(format!(
                 "command `{cmd_name}` has an invalid `env` name `{name}` in config.yaml; list variable names, not NAME=value"
@@ -135,6 +142,9 @@ pub(crate) fn resolve_env(cmd_name: &str, names: &[String], cfg: &Config) -> Res
             )));
         }
         let Some(value) = std::env::var_os(name) else {
+            if is_optional {
+                continue;
+            }
             return Err(Fail::Failed(format!(
                 "command `{cmd_name}` needs `{name}`, which is not set in the core's environment (the core keeps the environment it was started with; set it there and run `summonr core restart`)"
             )));
@@ -297,9 +307,14 @@ fn prepare_command<'a>(
         }
     }
 
-    let env = match &cmd_cfg.env {
-        Some(names) => Some(resolve_env(cmd_name, names, cfg)?),
-        None => None,
+    let env = match (&cmd_cfg.env, cmd_cfg.env_optional.is_empty()) {
+        (None, true) => None,
+        (names, _) => Some(resolve_env(
+            cmd_name,
+            names.as_deref().unwrap_or_default(),
+            &cmd_cfg.env_optional,
+            cfg,
+        )?),
     };
     let stdin = stdin_param.map(|p| validated[p].clone());
     Ok(Prepared {
@@ -519,6 +534,7 @@ mod tests {
                 allow_nonzero: false,
                 digest_command: None,
                 env: None,
+                env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
             },
@@ -534,6 +550,7 @@ mod tests {
                 allow_nonzero: false,
                 digest_command: None,
                 env: None,
+                env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
             },
@@ -554,6 +571,7 @@ mod tests {
                 allow_nonzero: false,
                 digest_command: Some("read-state".into()),
                 env: None,
+                env_optional: Vec::new(),
                 stdin: None,
                 timeout_ms: None,
             },
@@ -623,6 +641,42 @@ mod tests {
         );
         let bad = run_one("program: 'true'\ncwd: CWD\nenv: ['A=B']\n", json!({})).unwrap_err();
         assert!(matches!(bad, Fail::Invalid(_)), "{bad:?}");
+    }
+
+    #[test]
+    fn env_optional_passes_a_set_variable_and_skips_an_unset_one() {
+        std::env::set_var("SUMMONR_CMD_TEST_OPT_SET", "present");
+        std::env::set_var("SUMMONR_CMD_TEST_REQ", "required");
+        // (a) optional unset: the command runs without it.
+        // (b) optional set: passed through alongside the required entry.
+        let out = run_one(
+            "program: sh\nargs: ['-c', 'printf \"%s|%s|%s\" \"$SUMMONR_CMD_TEST_REQ\" \"$SUMMONR_CMD_TEST_OPT_SET\" \"$(printenv SUMMONR_CMD_TEST_OPT_UNSET || echo absent)\"']\ncwd: CWD\nenv: [SUMMONR_CMD_TEST_REQ]\nenv_optional: [SUMMONR_CMD_TEST_OPT_SET, SUMMONR_CMD_TEST_OPT_UNSET]\n",
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(out["stdout"], "required|present|absent");
+        // Optional names alone still make `env` an allowlist.
+        let out = run_one(
+            "program: sh\nargs: ['-c', 'printf \"%s|%s\" \"$SUMMONR_CMD_TEST_OPT_SET\" \"$SUMMONR_CMD_TEST_REQ\"']\ncwd: CWD\nenv_optional: [SUMMONR_CMD_TEST_OPT_SET]\n",
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(out["stdout"], "present|");
+        // (c) a required entry that is unset is still refused.
+        let missing = run_one(
+            "program: 'true'\ncwd: CWD\nenv: [SUMMONR_CMD_TEST_OPT_UNSET_REQ]\nenv_optional: [SUMMONR_CMD_TEST_OPT_SET]\n",
+            json!({}),
+        )
+        .unwrap_err();
+        assert!(matches!(missing, Fail::Failed(_)), "{missing:?}");
+        assert!(missing.message().contains("SUMMONR_CMD_TEST_OPT_UNSET_REQ"), "{}", missing.message());
+        // A sensitive optional name is refused at call time too, set or not.
+        let secret = run_one(
+            "program: 'true'\ncwd: CWD\nenv_optional: [SUMMONR_KEY_PASSPHRASE]\n",
+            json!({}),
+        )
+        .unwrap_err();
+        assert!(matches!(secret, Fail::Invalid(_)), "{secret:?}");
     }
 
     #[test]
