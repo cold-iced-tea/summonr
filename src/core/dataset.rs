@@ -19,6 +19,9 @@ struct Export {
 }
 
 const IO_ERROR: &str = "storage_failed";
+/// Version 2 added `inputs`, `output`, and records with `step: null` for runs
+/// that made no model call but carry labels.
+const SCHEMA_VERSION: u32 = 2;
 
 fn io_error(error: impl std::fmt::Display) -> RpcErr {
     RpcErr::new(IO_ERROR, 11, error.to_string())
@@ -155,12 +158,14 @@ fn write_dataset(
     out: &mut impl Write,
 ) -> Result<usize, RpcErr> {
     let mut runs = db.prepare(
-        "SELECT s.id,s.ritual,s.hash,s.version,s.outcome,s.series,r.def
+        "SELECT s.id,s.ritual,s.hash,s.version,s.outcome,s.series,r.def,s.inputs,s.result
          FROM summons s LEFT JOIN rituals r ON r.name=s.ritual AND r.version=s.version AND r.hash=s.hash
          WHERE s.status='ended' AND s.ended IS NOT NULL AND (?1 IS NULL OR s.ritual=?1)
            AND (?2 IS NULL OR s.ended>=?2) AND (?3 IS NULL OR s.ended<?3)
            AND (?4 IS NULL OR s.outcome=?4)
-           AND EXISTS (SELECT 1 FROM events e WHERE e.summon=s.id AND e.kind IN ('model','model.attempt'))
+           AND (EXISTS (SELECT 1 FROM events e WHERE e.summon=s.id AND e.kind IN ('model','model.attempt'))
+                OR EXISTS (SELECT 1 FROM petitions p WHERE p.summon=s.id AND p.status IN ('applied','denied','stale'))
+                OR s.series IS NOT NULL)
          ORDER BY s.ended,s.id",
     ).map_err(storage_error)?;
     let mut rows = runs
@@ -180,20 +185,46 @@ fn write_dataset(
         let outcome: Option<String> = row.get(4).map_err(storage_error)?;
         let series: Option<String> = row.get(5).map_err(storage_error)?;
         let def: Option<String> = row.get(6).map_err(storage_error)?;
+        let stored = |index| -> Result<Value, RpcErr> {
+            let text: Option<String> = row.get(index).map_err(storage_error)?;
+            text.map_or(Ok(Value::Null), |text| {
+                serde_json::from_str(&text).map_err(io_error)
+            })
+        };
+        let inputs = stored(7)?;
+        let output = stored(8)?;
         let (steps, drift) = model_steps(db, &id)?;
         let petitions = petitions(db, &id)?;
         let deps = def.as_deref().and_then(linear_dependencies);
         let assay = assay_labels(db, &id, series.as_deref())?;
-        for step in steps {
+        let redact = |value: Value| {
+            if args.fingerprints_only {
+                json!({"sha256":canonical_sha256(&value)})
+            } else {
+                value
+            }
+        };
+        // Like the request payload, a run's inputs and value can carry file
+        // and mail contents. A missing value stays null rather than hashed.
+        let redact_stored = |value: &Value| {
+            if value.is_null() {
+                Value::Null
+            } else {
+                redact(value.clone())
+            }
+        };
+        let labels_for = |step_id: Option<&str>| {
             let mut labels = Map::new();
-            let step_id = step["step"].as_str().unwrap_or_default();
-            let site = step["site"].as_str().unwrap_or(step_id);
             let decisions: Vec<_> = petitions
                 .iter()
                 .filter_map(|(held_step, label)| {
-                    deps.as_ref()
-                        .and_then(|known| known.get(held_step))
-                        .is_none_or(|sources| sources.contains(step_id))
+                    step_id
+                        .and_then(|step_id| {
+                            deps.as_ref()
+                                .and_then(|known| known.get(held_step))
+                                .map(|sources| sources.contains(step_id))
+                        })
+                        .unwrap_or(true)
                         .then_some(label)
                 })
                 .collect();
@@ -204,7 +235,36 @@ fn write_dataset(
             if !drift.is_empty() || !assay.drift.is_null() {
                 labels.insert("drift".into(), json!({"run":drift,"assay":assay.drift}));
             }
+            labels
+        };
+        let mut emit = |line: Value| -> Result<(), RpcErr> {
+            serde_json::to_writer(&mut *out, &line).map_err(io_error)?;
+            out.write_all(b"\n").map_err(io_error)?;
+            count += 1;
+            Ok(())
+        };
 
+        if steps.is_empty() {
+            // Code rules decided this run. Keep the owner's verdict on it;
+            // a run with no label teaches nothing and is skipped.
+            if petitions.is_empty() && assay.correctness.is_null() {
+                continue;
+            }
+            emit(json!({
+                "schema_version":SCHEMA_VERSION, "run_id":id, "ritual":ritual, "ritual_hash":hash,
+                "version":version, "step":null, "site":null,
+                "item_index":null, "item_indices":[],
+                "model":null, "model_fingerprint":null, "mock":false,
+                "inputs":redact_stored(&inputs), "request":null, "response":null,
+                "output":redact_stored(&output), "usage":null,
+                "run_outcome":outcome, "labels":labels_for(None),
+            }))?;
+            continue;
+        }
+        for step in steps {
+            let step_id = step["step"].as_str().unwrap_or_default();
+            let site = step["site"].as_str().unwrap_or(step_id);
+            let labels = labels_for(Some(step_id));
             let raw = step.get("response").and_then(Value::as_str);
             let payload = &step["payload"];
             let schema = step
@@ -221,13 +281,6 @@ fn write_dataset(
                 .unwrap_or(&Value::Null);
             let reply = json!({"raw":raw,"parsed":raw.and_then(|raw| parsed(raw, schema, &step))});
             let request = json!({"payload":payload,"schema":schema});
-            let redact = |value: Value| {
-                if args.fingerprints_only {
-                    json!({"sha256":canonical_sha256(&value)})
-                } else {
-                    value
-                }
-            };
             let model = step["model"].as_str().unwrap_or_default();
             let mock = model.starts_with("mock/");
             let fingerprint = step
@@ -241,17 +294,15 @@ fn write_dataset(
                 .take(site.matches('/').count())
                 .filter_map(|part| part.strip_suffix(']')?.rsplit_once('[')?.1.parse().ok())
                 .collect();
-            let line = json!({
-                "schema_version":1, "run_id":id, "ritual":ritual, "ritual_hash":hash,
+            emit(json!({
+                "schema_version":SCHEMA_VERSION, "run_id":id, "ritual":ritual, "ritual_hash":hash,
                 "version":version, "step":step_id, "site":site,
                 "item_index":indices.last(), "item_indices":indices,
                 "model":step["model"], "model_fingerprint":fingerprint, "mock":mock,
-                "request":redact(request), "response":redact(reply), "usage":step["usage"],
+                "inputs":redact_stored(&inputs), "request":redact(request), "response":redact(reply),
+                "output":redact_stored(&output), "usage":step["usage"],
                 "run_outcome":outcome, "labels":labels,
-            });
-            serde_json::to_writer(&mut *out, &line).map_err(io_error)?;
-            out.write_all(b"\n").map_err(io_error)?;
-            count += 1;
+            }))?;
         }
     }
     Ok(count)
@@ -440,8 +491,9 @@ mod tests {
     fn stored_run(db: &Connection, run: &str, ritual: &str, outcome: &str, date: &str) {
         let ended = date_ms(db, Some(date)).unwrap();
         db.execute(
-            "INSERT INTO summons (id,ritual,version,hash,status,outcome,started,ended,series)
-             VALUES (?1,?2,1,'test-hash','running',?3,0,?4,'series-1')",
+            "INSERT INTO summons (id,ritual,version,hash,status,outcome,started,ended,series,inputs,result)
+             VALUES (?1,?2,1,'test-hash','running',?3,0,?4,'series-1',
+                     '{\"text\":\"Sensitive fixture input\"}','{\"answer\":\"done\"}')",
             params![run, ritual, outcome, ended],
         )
         .unwrap();
@@ -541,7 +593,9 @@ mod tests {
         assert_eq!(export(&h, json!({"ritual":"alpha"})).unwrap()["lines"], 4);
         let data = lines(&h);
         let first = &data[0];
-        assert_eq!(first["schema_version"], 1);
+        assert_eq!(first["schema_version"], 2);
+        assert_eq!(first["inputs"], json!({"text":"Sensitive fixture input"}));
+        assert_eq!(first["output"], json!({"answer":"done"}));
         assert_eq!(first["run_id"], "s-first");
         assert_eq!(first["ritual"], "alpha");
         assert_eq!(first["ritual_hash"], "test-hash");
@@ -638,6 +692,14 @@ mod tests {
             exported[0]["response"]["sha256"],
             canonical_sha256(&original[0]["response"])
         );
+        assert_eq!(
+            exported[0]["inputs"]["sha256"],
+            canonical_sha256(&original[0]["inputs"])
+        );
+        assert_eq!(
+            exported[0]["output"]["sha256"],
+            canonical_sha256(&original[0]["output"])
+        );
         assert_eq!(exported[0]["labels"], original[0]["labels"]);
         let db = h.core.db.lock().unwrap();
         let rows: i64 = db
@@ -666,5 +728,115 @@ mod tests {
         }
         let _actor = audit::ActorGuard::enter("operator:owner(admin)".into());
         assert_eq!(export(&h, json!({})).unwrap()["lines"], 8);
+    }
+
+    /// A run decided by code rules: no model event, only its inputs, its
+    /// returned value, and whatever the owner decided about its petitions.
+    fn model_free_run(db: &Connection, run: &str, petition: Option<&str>) {
+        let ended = date_ms(db, Some("2026-01-10")).unwrap();
+        db.execute(
+            "INSERT INTO summons (id,ritual,version,hash,status,outcome,started,ended,inputs,result)
+             VALUES (?1,'gamma',2,'rules-hash','running','returned',0,?2,
+                     '{\"text\":\"Sensitive rules input\"}','{\"folder\":\"Receipts\"}')",
+            params![run, ended],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events (summon,seq,ts,kind,text,data) VALUES (?1,1,0,'step','','{}')",
+            [run],
+        )
+        .unwrap();
+        if let Some(status) = petition {
+            db.execute(
+                "INSERT INTO petitions (id,summon,ritual,step,operation,effect,arguments,selection,because,status,created,decided)
+                 VALUES (?1,?2,'gamma','file','mail.move','write','{}','[]','{}',?3,0,300)",
+                params![format!("p-{run}"), run, status],
+            )
+            .unwrap();
+        }
+        db.execute("UPDATE summons SET status='ended' WHERE id=?1", [run])
+            .unwrap();
+    }
+
+    #[test]
+    fn model_free_run_with_a_decision_exports_one_record_without_a_step() {
+        let h = fixture();
+        {
+            let db = h.core.db.lock().unwrap();
+            model_free_run(&db, "s-rules", Some("applied"));
+            model_free_run(&db, "s-quiet", None);
+            model_free_run(&db, "s-waiting", Some("pending"));
+        }
+        assert_eq!(export(&h, json!({"ritual":"gamma"})).unwrap()["lines"], 1);
+        let data = lines(&h);
+        let record = &data[0];
+        assert_eq!(record["schema_version"], 2);
+        assert_eq!(record["run_id"], "s-rules");
+        assert_eq!(record["ritual_hash"], "rules-hash");
+        assert_eq!(record["version"], 2);
+        for field in [
+            "step",
+            "site",
+            "item_index",
+            "model",
+            "model_fingerprint",
+            "request",
+            "response",
+            "usage",
+        ] {
+            assert!(record[field].is_null(), "{field} should be null: {record}");
+        }
+        assert_eq!(record["item_indices"], json!([]));
+        assert_eq!(record["mock"], false);
+        assert_eq!(record["inputs"], json!({"text":"Sensitive rules input"}));
+        assert_eq!(record["output"], json!({"folder":"Receipts"}));
+        assert_eq!(record["run_outcome"], "returned");
+        assert_eq!(
+            record["labels"]["petitions"],
+            json!([{"operation":"mail.move","status":"applied","decided":300}])
+        );
+
+        let mut opts = json!({"ritual":"gamma","fingerprints_only":true,"replace":true});
+        export(&h, opts.take()).unwrap();
+        let bytes = fs::read_to_string(h.path("out.jsonl")).unwrap();
+        assert!(!bytes.contains("Sensitive rules"));
+        let hashed = lines(&h);
+        assert_eq!(
+            hashed[0]["inputs"]["sha256"],
+            canonical_sha256(&record["inputs"])
+        );
+        assert_eq!(
+            hashed[0]["output"]["sha256"],
+            canonical_sha256(&record["output"])
+        );
+        assert!(hashed[0]["request"].is_null());
+        assert_eq!(hashed[0]["labels"], record["labels"]);
+    }
+
+    #[test]
+    fn model_free_run_with_an_assay_label_is_exported() {
+        let h = fixture();
+        {
+            let db = h.core.db.lock().unwrap();
+            model_free_run(&db, "s-graded", None);
+            db.execute(
+                "UPDATE summons SET series='series-2' WHERE id='s-graded'",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO assay_trials (series,ritual,trials,created) VALUES ('series-2','gamma',?1,0)",
+                [json!([{"case":"c-rules","summon":"s-graded","correct":false}]).to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(export(&h, json!({"ritual":"gamma"})).unwrap()["lines"], 1);
+        let record = &lines(&h)[0];
+        assert!(record["step"].is_null());
+        assert_eq!(record["labels"]["petitions"], json!([]));
+        assert_eq!(
+            record["labels"]["assay"],
+            json!({"case_id":"c-rules","correct":false})
+        );
     }
 }

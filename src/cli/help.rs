@@ -63,7 +63,7 @@ const SPECS: &[Spec] = &[
         usage: "dataset export FILE [--ritual NAME] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--outcome STATE] [--fingerprints-only] [--replace] [--json] | exhume FILE [ritual NAME] [since YYYY-MM-DD] [until YYYY-MM-DD] [outcome STATE] [fingerprints-only] [replacement]",
         flags: &["--ritual", "--since", "--until", "--outcome", "--fingerprints-only", "--replace", "--json"],
         examples: &["summonr dataset export ./runs.jsonl --ritual classify --outcome returned", "summonr exhume ./runs.jsonl fingerprints-only"],
-        data: &[("file", "the output file"), ("lines", "the number of exported model steps")],
+        data: &[("file", "the output file"), ("lines", "the number of exported records: one per model step, or one per labelled run with no model step")],
         exits: &[(4, "owner or admin required"), (5, "output already exists")],
     },
     Spec {

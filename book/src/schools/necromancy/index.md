@@ -21,7 +21,7 @@ Stored locally in `$SUMMONR_HOME/state/summonr.db` and readable via `summonr rec
 - **Records, history, and receipts:** `record`/`elegy`, `logs`/`ledger`, `history`/`graveyard`, `receipt`/`epitaph` (`reveal`, `export`), `resume`/`revive`, and `recast`.
 - **Gleaning:** `summonr glean RITUAL N` (`sample`) turns real past runs into deduplicated unlabeled YAML assay cases ([Experiments and gleaning](../alchemy/experiments.md)).
 
-- **[Dataset export](dataset.md):** `summonr dataset export FILE` (keyword `exhume`) writes one JSONL line per model step: the exact request, the parsed and raw answer, usage, outcome, and your petition decisions and assay verdicts as labels. `--fingerprints-only` keeps digests instead of text.
+- **[Dataset export](dataset.md):** `summonr dataset export FILE` (keyword `exhume`) writes one JSONL line per model step (or one per labelled run that made no model call): the run's inputs, the exact request, the parsed and raw answer, usage, outcome, and your petition decisions and assay verdicts as labels. `--fingerprints-only` keeps digests instead of text.
 
 ## Next (not built yet)
 
