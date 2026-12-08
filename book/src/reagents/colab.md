@@ -26,6 +26,10 @@ colab:
 | `colab.download` | write | Download a file (≤ 50 MiB) from `{proxy}/files/{remote_path}` into `download_root` atomically, keeping the proxy token internal (`{local_path, bytes, sha256, found}`). |
 | `colab.execute_wait` | write | Execute code in a Colab session, reattaching with the same `executionId` on `DEADLINE_EXCEEDED` until done (`{state, output, truncated, duration_ms, attempts}`). |
 
+## Prices
+
+Colab runtimes use compute units. Declare a price for `colab.acquire_runtime` under `costs:` so cost ceilings and spending pools count it; see [Priced operations](../schools/abjuration/pools.md#priced-operations).
+
 ## Grant scope keys
 
 - **Unscoped:** grants carry empty `on` and `into`. Local filesystem boundaries are enforced by `colab.upload_root` and `colab.download_root` in `config.yaml`.

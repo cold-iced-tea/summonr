@@ -2033,6 +2033,8 @@ fn relaxed<T>(
 #[cfg(test)]
 mod pool_tests;
 #[cfg(test)]
+mod priced_op_tests;
+#[cfg(test)]
 mod robustness_tests;
 #[cfg(test)]
 mod grants_tests;

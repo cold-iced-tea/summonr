@@ -475,6 +475,10 @@ pub struct Config {
     /// window, drawn by every run of the listed familiars or rituals.
     #[serde(default)]
     pub pools: std::collections::BTreeMap<String, PoolConfig>,
+    /// Owner-declared prices for operations that cost money, keyed
+    /// `reagent.tool` or `cmd:NAME`; charged against cost ceilings and pools.
+    #[serde(default)]
+    pub costs: std::collections::BTreeMap<String, String>,
     /// Root directory of the fixture mailbox used by the `mail` reagent.
     pub mail_root: Option<String>,
     pub max_depth: Option<u32>,
@@ -1176,6 +1180,24 @@ impl Config {
                 }
             }
         }
+        for (key, cost) in &cfg.costs {
+            parse_cost_microusd(cost).map_err(|e| format!("{}: costs.{key}: {e}", p.display()))?;
+            match key.strip_prefix("cmd:") {
+                Some(name) if !cfg.commands.contains_key(name) => {
+                    return Err(format!("{}: costs.{key}: no command `{name}` under `commands:`", p.display()));
+                }
+                Some(_) => {}
+                None => match key.split_once('.') {
+                    Some((reagent, tool)) if !reagent.is_empty() && !tool.is_empty() => {}
+                    _ => {
+                        return Err(format!(
+                            "{}: costs.{key}: name an operation (`reagent.tool`) or a command (`cmd:NAME`)",
+                            p.display()
+                        ))
+                    }
+                },
+            }
+        }
         for (name, pool) in &cfg.pools {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                 return Err(format!("{}: pools.{name}: a pool name uses letters, digits, `-` or `_`", p.display()));
@@ -1297,6 +1319,21 @@ impl Config {
 
     pub fn max_depth(&self) -> u32 {
         self.max_depth.unwrap_or(3)
+    }
+
+    /// The owner's declared price for one operation: `cmd:NAME` for a configured
+    /// command, else `reagent.tool`. Returns the price's key and micro-dollars.
+    pub fn operation_cost(&self, operation: &str, args: &serde_json::Value) -> Option<(String, u64)> {
+        let command = matches!(operation, "cmd.read" | "cmd.write")
+            .then(|| args["command"].as_str().map(|name| format!("cmd:{name}")))
+            .flatten();
+        command
+            .into_iter()
+            .chain(std::iter::once(operation.to_string()))
+            .find_map(|key| {
+                let price = parse_cost_microusd(self.costs.get(&key)?).ok()?;
+                Some((key, price))
+            })
     }
 
     /// Resolve owner-configured pricing for a model (`exact` -> `<provider>/*` -> `mock/*` $0 default).

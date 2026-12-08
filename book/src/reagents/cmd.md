@@ -25,6 +25,10 @@ summonr allow update-watch --from cmd --select read --on command=uw-pending-repo
 summonr allow update-watch --from cmd --select write --on command=run-update
 ```
 
+## Prices
+
+A command that costs money can carry a declared price under `costs:` as `cmd:NAME`; see [Priced operations](../schools/abjuration/pools.md#priced-operations).
+
 ## Held-write binding
 
 - **Bound (`cmd.write` with `digest_command`):** if the command entry in `config.yaml` declares a read-only `digest_command`, Summonr runs that probe when holding the write and re-runs it right before executing on permit. If the digest changed, the petition is refused as `stale` (exit 5).

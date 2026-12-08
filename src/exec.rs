@@ -155,6 +155,12 @@ impl Meter {
         self.check_time()
     }
 
+    /// Whether a declared price fits under this meter's cost ceiling.
+    pub(crate) fn admits_cost(&self, price: u64) -> bool {
+        self.max_cost_microusd
+            .is_none_or(|max| self.cost_microusd.load(Ordering::SeqCst).saturating_add(price) <= max)
+    }
+
     pub(crate) fn record_inference(&self, tokens: u64, cost: Option<u64>) {
         self.tokens.fetch_add(tokens, Ordering::SeqCst);
         if let Some(cost) = cost {
@@ -952,6 +958,41 @@ impl Run {
         Ok(())
     }
 
+    /// Charges an operation's declared price (`costs:` in config.yaml) to this run
+    /// and every ancestor, refusing it if any cost ceiling would be passed.
+    /// Called once the operation is authorized, before it runs or is held.
+    fn charge_price(&self, sid: &str, op: &str, args: &Value) -> Result<(), Fail> {
+        let Some((key, price)) = self.core.cfg.operation_cost(op, args) else {
+            return Ok(());
+        };
+        if self.io.simulates(op, Some(&self.core.cfg)) {
+            return Ok(());
+        }
+        if let Some(meter) = self.meters.iter().find(|m| !m.admits_cost(price)) {
+            let limit = crate::util::fmt_cost_microusd(meter.max_cost_microusd.unwrap_or(0));
+            let msg = format!(
+                "step {sid}: `{key}` costs {} and would pass the cost limit of {limit}",
+                crate::util::fmt_cost_microusd(price)
+            );
+            self.emit("op.refused", msg.clone(), json!({"step": sid, "operation": op, "price": key, "cost_microusd": price}));
+            return Err(Fail::Exhausted(msg));
+        }
+        for meter in &self.meters {
+            meter.cost_microusd.fetch_add(price, Ordering::SeqCst);
+        }
+        // Persist now, as a model call does: a run may spend without any model call.
+        let m = &self.meters[0];
+        let load = |a: &AtomicU64| a.load(Ordering::SeqCst);
+        let cost = m.cost_known.load(Ordering::SeqCst).then(|| load(&m.cost_microusd));
+        self.core.usage(&self.id, load(&m.requests), load(&m.tokens), cost);
+        self.emit(
+            "op.priced",
+            format!("{sid}: {op} charged {}", crate::util::fmt_cost_microusd(price)),
+            json!({"step": sid, "operation": op, "price": key, "cost_microusd": price}),
+        );
+        Ok(())
+    }
+
     fn operation(&mut self, s: &plan::Operation, step_idx: usize, scope: &mut Scope) -> Result<Value, Fail> {
         let op = s.operation.as_str();
         let sid = s.id.as_deref().unwrap_or(op);
@@ -1068,6 +1109,7 @@ impl Run {
         let fence_key = if is_write && !self.io.simulates(op, Some(&self.core.cfg)) {
             reagent::authorize(self.core.cfg.mail_root.as_deref(), op, &args, &auth)?;
             self.check_live()?;
+            self.charge_price(sid, op, &args)?;
             match self
                 .core
                 .fence_acquire(&self.root_id, &fence_step, op, effect, &args)
@@ -1102,6 +1144,10 @@ impl Run {
                 crate::core::FenceAcquire::Proceed { fence_key } => Some(fence_key),
             }
         } else {
+            if self.core.cfg.operation_cost(op, &args).is_some() {
+                reagent::authorize(self.core.cfg.mail_root.as_deref(), op, &args, &auth)?;
+                self.charge_price(sid, op, &args)?;
+            }
             None
         };
         let pure = effect == "pure";
@@ -1161,6 +1207,7 @@ impl Run {
             },
         )?;
         self.check_live()?;
+        self.charge_price(sid, op, args)?;
         let digest = reagent::target_digest_with_config(
             self.core.cfg.mail_root.as_deref(),
             Some(&self.core.cfg),

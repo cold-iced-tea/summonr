@@ -24,6 +24,22 @@ A pool with neither `familiars` nor `rituals` applies to every run in the home.
 
 Only the owner edits `config.yaml`, so only the owner creates, widens or removes a pool. A pool only ever lowers a ceiling, and a ritual can't opt out of one that matches it.
 
+## Priced operations
+
+Some operations cost money without any model call: renting a GPU, acquiring a Colab runtime. Declare their price under `costs:` so cost ceilings and pools see them:
+
+```yaml
+costs:
+  colab.acquire_runtime: "$0.40"   # any reagent operation, by name
+  cmd:vast-rent: "$2.00"           # one command from `commands:`, read or write
+```
+
+- **When it's charged:** once the operation is authorized, just before it runs, or when it's held as a petition. Holding commits the run to the spend, and the approval may come after the run has ended. A denied petition stays charged.
+- **Refusal:** if the price would pass the run's cost ceiling (its `mana.cost`, an ancestor's, or a pool's remainder), the operation doesn't run and the run ends `exhausted`. Its event says which price and which limit.
+- **A declared price is the owner's ceiling, not a measurement.** For a rental billed by the hour, declare the hourly rate times the longest the machine can live, and destroy it in the ritual's `finally`.
+- An unauthorized operation is never charged. A simulated write is free.
+- `cmd:NAME` must name a command under `commands:`; config load refuses anything else.
+
 ## Seeing a pool
 
 ```console
