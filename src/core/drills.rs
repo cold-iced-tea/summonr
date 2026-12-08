@@ -302,9 +302,10 @@ impl Core {
             )));
         }
         let touchstone = match &file.touchstone {
-            Some(t) if who.is_some_and(|(_, allowed)| !allowed.contains(t)) => {
-                // The same answer as for a ritual that does not exist.
-                return Err(RpcErr::not_found(format!("no touchstone `{t}` in the grimoire")));
+            Some(t) if who.is_some_and(|(_, allowed)| !allowed.contains(t) || matches!(self.load_ritual(t, None), Ok(None))) => {
+                // Not allowed and not saved answer alike.
+                let caller = who.map(|(c, _)| c).unwrap_or_default();
+                return Err(super::familiars::not_for_familiar(caller, "touchstone", t));
             }
             Some(t) => {
                 if let Some(c) = file.cases.iter().find(|c| c.expect.result.is_some()) {

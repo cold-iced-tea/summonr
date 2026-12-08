@@ -112,11 +112,22 @@ impl Core {
             return Err(RpcErr::new("not_authorized", 4, REVIEW_UNAVAILABLE));
         }
 
+        // A familiar's first unusable child name, answered in its words.
+        let missing = std::cell::RefCell::new(None::<String>);
         let resolve = |name: &str, version: Option<u32>| {
-            if familiar.is_some_and(|(_, allowed)| !allowed.iter().any(|entry| entry == name)) {
-                return Ok(None);
+            let found = if familiar.is_some_and(|(_, allowed)| !allowed.iter().any(|entry| entry == name)) {
+                Ok(None)
+            } else {
+                self.load_ritual(name, version)
+            };
+            if matches!(found, Ok(None)) {
+                missing.borrow_mut().get_or_insert_with(|| name.to_string());
             }
-            self.load_ritual(name, version)
+            found
+        };
+        let for_familiar = |e: RpcErr| match (familiar, missing.borrow().as_deref()) {
+            (Some((caller, _)), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
+            _ => e,
         };
         let def = ritual::parse_file(&definition).map_err(RpcErr::invalid)?;
         let InlineContract {
@@ -124,9 +135,11 @@ impl Core {
             effects,
             return_types,
             mut warnings,
-        } = self.prepare_inline(def, &|name, version| resolve(name, version).ok().flatten())?;
+        } = self
+            .prepare_inline(def, &|name, version| resolve(name, version).ok().flatten())
+            .map_err(for_familiar)?;
         warnings.extend(ritual::lint(&def));
-        let children = check_pins(&def, &|name, version| resolve(name, Some(version)))?;
+        let children = check_pins(&def, &|name, version| resolve(name, Some(version))).map_err(for_familiar)?;
         let canonical = ritual::canonical_json(&def);
         let review = json!({
             "language_version": def.language_version,

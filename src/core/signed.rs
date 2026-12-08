@@ -237,7 +237,14 @@ impl Core {
                 return Err(RpcErr::new("not_authorized", 4, reason));
             }
         }
-        let unknown_ritual = |name: &str| RpcErr::not_found(format!("no ritual `{name}` in the grimoire"));
+        // Not allowed and not saved answer alike (see `not_for_familiar`).
+        let usable = |name: &str| -> Result<(), RpcErr> {
+            if allowed.iter().any(|a| a == name) && self.load_ritual(name, None)?.is_some() {
+                Ok(())
+            } else {
+                Err(super::familiars::not_for_familiar(caller, "ritual", name))
+            }
+        };
         match method {
             "rituals" => {
                 let all = self.dispatch("rituals", params)?;
@@ -271,12 +278,12 @@ impl Core {
                         );
                         return Err(RpcErr::new("not_authorized", 4, reason));
                     }
-                } else if !allowed.contains(&name) {
-                    return Err(unknown_ritual(&name));
+                } else {
+                    usable(&name)?;
                 }
                 self.dispatch(method, params)
             }
-            "compile" => self.compile_as(params, Some(allowed)),
+            "compile" => self.compile_as(params, Some((caller, allowed))),
             "propose_ritual" => self.propose_ritual_as(params, Some((caller, allowed))),
             "fence_list" => {
                 let all = self.dispatch("fence_list", params)?;
@@ -295,8 +302,8 @@ impl Core {
                         );
                         return Err(RpcErr::new("not_authorized", 4, reason));
                     }
-                } else if !allowed.contains(&name) {
-                    return Err(unknown_ritual(&name));
+                } else {
+                    usable(&name)?;
                 }
                 self.drill_inline_as(params, Some((caller, allowed)))
             }
@@ -318,8 +325,8 @@ impl Core {
                         );
                         return Err(RpcErr::new("not_authorized", 4, reason));
                     }
-                } else if !allowed.contains(&target) {
-                    return Err(unknown_ritual(&target));
+                } else {
+                    usable(&target)?;
                 }
                 if let Some((field, _)) = params
                     .as_object()

@@ -32,6 +32,8 @@ All notable changes to Summonr are documented in this file.
 
 - An empty `SUMMONR_HOME` environment variable (or empty `--home ""`) now fails immediately with exit `2` naming the variable instead of silently using the current working directory.
 - `summonr help COMMAND` lists exit codes in numeric order (`2` before `10`). JSON descriptors are unchanged.
+- A familiar that names a ritual it may not use (over `agent.sock`, a signed request, or MCP: describe, preview, run, rehearse, drill, compile and propose, and a drill's touchstone) no longer hears "no ritual `X` in the grimoire", which read as "not saved" even when it was. It now hears "no ritual `X` that familiar `F` may use: it isn't saved, or `F` isn't allowed to call it (the owner allows it with `summonr familiar allow F X`)". The answer is identical for a ritual that is saved but not allowed and one that does not exist, so a familiar still cannot learn which rituals exist. The owner's answer is unchanged.
+- The `git` reagent page (and the `unbound:` note in the ritual format) said `git.commit` is unbound; a held commit binds to its branch's head and staged tree, as the code does. The page also no longer claims `git.merge_ff` binds the trunk: it binds the branch commit and re-checks the fast-forward at permit time.
 - A possessed familiar can use `record`, `stop` and `proposal submit` (or `elegy`, `banish` and `offering submit`). Before, the CLI refused all three, because its allowlist checked the flag spelling while commands are parsed to the keyword spelling. The core's own boundary was unchanged.
 
 ## [0.4.0] — 2026-12-06
