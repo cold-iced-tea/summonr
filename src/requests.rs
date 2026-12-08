@@ -300,11 +300,17 @@ pub struct Sweep {
     pub cases: Vec<SweepCase>,
     #[serde(default)]
     pub live: bool,
+    /// Optional aggregate monetary ceiling across all trials in the sweep (e.g. `"$2.50"`).
+    #[serde(default)]
+    pub max_cost: Option<String>,
 }
 impl Validate for Sweep {
     fn validate(&self) -> Result<(), String> {
         if self.version == Some(0) {
             return Err("version must be positive".into());
+        }
+        if let Some(c) = &self.max_cost {
+            crate::util::parse_cost_microusd(c).map_err(|e| format!("max_cost: {e}"))?;
         }
         Ok(())
     }

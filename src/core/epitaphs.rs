@@ -48,14 +48,15 @@ pub(super) fn root_caller(conn: &rusqlite::Connection, run: &str) -> rusqlite::R
 /// records the run's end, after the end is written.
 pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keypair, run: &str) -> rusqlite::Result<()> {
     #[allow(clippy::type_complexity)]
-    let (parent, ritual, version, hash, _caller, started, ended, outcome, pieces): (
-        Option<String>, String, i64, String, Option<String>, i64, Option<i64>, Option<String>, Vec<Option<String>>,
+    let (parent, ritual, version, hash, _caller, started, ended, outcome, requests, tokens, cost_microusd, pieces): (
+        Option<String>, String, i64, String, Option<String>, i64, Option<i64>, Option<String>, i64, i64, Option<i64>, Vec<Option<String>>,
     ) = tx.query_row(
-        "SELECT parent, ritual, version, hash, familiar, started, ended, outcome, inputs, result, error, essence, cleanup FROM summons WHERE id=?1",
+        "SELECT parent, ritual, version, hash, familiar, started, ended, outcome, requests, tokens, cost_microusd, inputs, result, error, essence, cleanup FROM summons WHERE id=?1",
         params![run],
         |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
-                (8..13).map(|i| r.get::<_, Option<String>>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
+                r.get(8)?, r.get(9)?, r.get(10)?,
+                (11..16).map(|i| r.get::<_, Option<String>>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
         },
     )?;
     let mut fingerprints = Map::new();
@@ -90,6 +91,7 @@ pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keyp
         "v": 1, "run": run, "parent": parent,
         "ritual": {"name": ritual, "version": version, "hash": hash},
         "caller": root, "started": started, "ended": ended, "outcome": outcome,
+        "usage": {"requests": requests, "tokens": tokens, "cost_microusd": cost_microusd},
         "fingerprints": fingerprints, "children": children,
     });
     let (seq, prev): (i64, String) = tx
@@ -320,18 +322,19 @@ fn shown(r: &Row) -> Value {
 /// A missing run is reported separately from SQL errors and changed evidence.
 fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck, RpcErr> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(Option<String>, String, i64, String, i64, Option<i64>, Option<String>, Vec<Option<String>>)> = db
+    let row: Option<(Option<String>, String, i64, String, i64, Option<i64>, Option<String>, i64, i64, Option<i64>, Vec<Option<String>>)> = db
         .query_row(
-            "SELECT parent, ritual, version, hash, started, ended, outcome, inputs, result, error, essence, cleanup FROM summons WHERE id=?1",
+            "SELECT parent, ritual, version, hash, started, ended, outcome, requests, tokens, cost_microusd, inputs, result, error, essence, cleanup FROM summons WHERE id=?1",
             params![run],
             |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
-                    (7..12).map(|i| r.get::<_, Option<String>>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
+                    r.get(7)?, r.get(8)?, r.get(9)?,
+                    (10..15).map(|i| r.get::<_, Option<String>>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
             },
         )
         .optional()
         .map_err(sql)?;
-    let Some((parent, ritual, version, hash, started, ended, outcome, pieces)) = row else {
+    let Some((parent, ritual, version, hash, started, ended, outcome, requests, tokens, cost_microusd, pieces)) = row else {
         return Ok(Recheck::Missing);
     };
     let differs = |what: &str| Ok(Recheck::Changed(format!("run {run}: its recorded {what} differs from its epitaph")));
@@ -347,6 +350,14 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck
     }
     if body["outcome"] != json!(outcome) {
         return differs("outcome");
+    }
+    if let Some(usage) = body.get("usage") {
+        if usage["requests"] != json!(requests)
+            || usage["tokens"] != json!(tokens)
+            || usage["cost_microusd"] != json!(cost_microusd)
+        {
+            return differs("usage");
+        }
     }
     if Some(root_caller(db, run).map_err(sql)?.as_str()) != body["caller"].as_str() {
         return differs("caller");

@@ -1154,6 +1154,7 @@ impl Core {
             }
             return Err(e);
         }
+        self.check_pools_admissible(&r.def.ritual, &r.caller, crate::util::PoolKind::Production)?;
         self.storage_health()?;
         let rec_path = if let Some(path) = &spec.record {
             Some(PathBuf::from(path))
@@ -1315,7 +1316,7 @@ impl Core {
         const KEEP: &[&str] = &[
             "id", "parent", "ritual", "version", "hash", "model", "status", "outcome", "started",
             "ended", "done", "total", "requests", "tokens", "inputs", "mana", "result", "error",
-            "warnings", "petitions", "familiar", "cost_microusd",
+            "warnings", "petitions", "familiar", "cost_microusd", "shadow_cost_microusd",
         ];
         let mut out = serde_json::Map::new();
         for k in KEEP {
@@ -1606,6 +1607,8 @@ impl Core {
             "rite_assert" => self.rite_assert(p),
             "peer_list" => self.peer_list(),
             "pool_list" => self.pool_list(),
+            "pool_kill" => self.pool_kill(p),
+            "pool_draws" => self.pool_draws(p),
             "peer_remove" => self.peer_remove(p),
             "invoke" => self.invoke(p),
             "attune.probe" => self.attune_probe(p),
@@ -1822,7 +1825,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 fn migrate_schema(db: &mut Connection) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
@@ -1835,6 +1838,7 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         (6, record_ritual_source_paths),
         (7, create_presence_counters_table),
         (8, create_pool_draws_table),
+        (9, extend_pools_and_shadow_costs),
     ] {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
         let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
@@ -1879,6 +1883,30 @@ fn create_pool_draws_table(tx: &rusqlite::Transaction<'_>) -> Result<(), String>
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS pool_draws (summon TEXT NOT NULL, pool TEXT NOT NULL, reserved INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (summon, pool));
          CREATE INDEX IF NOT EXISTS pool_draws_by_pool ON pool_draws(pool, at);",
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn extend_pools_and_shadow_costs(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    for (column, decl) in [
+        ("cost_center", "TEXT"),
+        ("owner", "TEXT"),
+        ("ritual", "TEXT"),
+        ("ritual_hash", "TEXT"),
+        ("caller", "TEXT"),
+        ("epitaph_hash", "TEXT"),
+        ("shadow_cost_microusd", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        add_column(tx, "pool_draws", column, decl)?;
+    }
+    add_column(tx, "summons", "shadow_cost_microusd", "INTEGER NOT NULL DEFAULT 0")?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pool_kills (
+            pool TEXT PRIMARY KEY,
+            killed_at INTEGER NOT NULL,
+            killed_by TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pool_draws_by_cost_center ON pool_draws(cost_center, at);",
     )
     .map_err(|e| e.to_string())
 }

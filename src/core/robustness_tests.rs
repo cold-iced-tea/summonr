@@ -622,6 +622,7 @@ impl crate::io::Io for CannedChat {
             content: "hello".into(),
             done_reason: None,
             prompt_tokens: 4,
+            cached_prompt_tokens: 0,
             output_tokens: 2,
             load_ms: 0,
             prompt_ms: 0,

@@ -44,9 +44,20 @@ impl Core {
                 .collect()
         };
 
+        let max_cost_microusd = req
+            .max_cost
+            .as_deref()
+            .map(crate::util::parse_cost_microusd)
+            .transpose()
+            .map_err(RpcErr::invalid)?;
+        let caller = audit::current_actor();
+        self.check_pools_admissible(&req.ritual, &caller, crate::util::PoolKind::Exploration)?;
+
         let exp_id = new_id("exp");
         let mut trials = Vec::new();
-        for (mi, model_opt) in models.iter().enumerate() {
+        let mut sweep_spent_microusd: u64 = 0;
+        let mut budget_stopped = false;
+        'outer: for (mi, model_opt) in models.iter().enumerate() {
             for (si, st) in settings_list.iter().enumerate() {
                 let variant = format!(
                     "{}#{}",
@@ -54,6 +65,16 @@ impl Core {
                     si
                 );
                 for (case_id, inputs, expect) in &cases {
+                    let mut limits = Mana::default();
+                    if let Some(cap) = max_cost_microusd {
+                        if sweep_spent_microusd >= cap {
+                            budget_stopped = true;
+                            break 'outer;
+                        }
+                        limits.cost = Some(crate::util::fmt_cost_microusd(
+                            cap.saturating_sub(sweep_spent_microusd),
+                        ));
+                    }
                     let spec = Spec {
                         target: req.ritual.clone(),
                         version: Some(version),
@@ -61,6 +82,7 @@ impl Core {
                         settings: st.clone(),
                         args: inputs.clone(),
                         simulate: !req.live,
+                        limits,
                         ..Default::default()
                     };
                     let r = self.resolve(&spec)?;
@@ -79,6 +101,16 @@ impl Core {
                     let fin = self.complete(run, false);
                     let duration_ms = t0.elapsed().as_millis() as u64;
                     let rec = self.summon(&summon_id)?;
+                    let cost_microusd = rec["cost_microusd"].as_u64().unwrap_or(0);
+                    let (petitions, retries) = self.summon_transaction_metrics(&summon_id)?;
+                    let validation_failures = u64::from(fin.outcome.as_str() != "returned");
+                    let shadow_cost_microusd = self
+                        .cfg
+                        .shadow_costs
+                        .cost_microusd(petitions, retries, validation_failures);
+                    let total_cost_microusd = cost_microusd.saturating_add(shadow_cost_microusd);
+                    // Sweep max_cost caps real monetary spend; shadow costs are reported separately.
+                    sweep_spent_microusd = sweep_spent_microusd.saturating_add(cost_microusd);
                     trials.push(json!({
                         "trial_index": trials.len() + 1,
                         "variant": variant,
@@ -94,13 +126,24 @@ impl Core {
                         "error": fin.error,
                         "requests": rec["requests"],
                         "tokens": rec["tokens"],
+                        "cost_microusd": cost_microusd,
+                        "petitions": petitions,
+                        "retries": retries,
+                        "shadow_cost_microusd": shadow_cost_microusd,
+                        "total_cost_microusd": total_cost_microusd,
                         "duration_ms": duration_ms,
                     }));
                 }
             }
         }
         let trials_val = Value::Array(trials.clone());
-        let spec_val = json!({"ritual": req.ritual, "version": version, "live": req.live});
+        let spec_val = json!({
+            "ritual": req.ritual,
+            "version": version,
+            "live": req.live,
+            "max_cost": req.max_cost,
+            "budget_stopped": budget_stopped,
+        });
         self.db
             .lock()
             .unwrap()
@@ -114,6 +157,8 @@ impl Core {
             "ritual": req.ritual,
             "version": version,
             "trial_count": trials.len(),
+            "budget_stopped": budget_stopped,
+            "spent_cost_microusd": sweep_spent_microusd,
             "trials": trials,
         }))
     }
@@ -158,7 +203,8 @@ impl Core {
             None => None,
         };
         let mut scored = Vec::with_capacity(trials.len());
-        let mut by_variant: BTreeMap<String, Vec<(bool, u64, u64, u64)>> = BTreeMap::new();
+        #[allow(clippy::type_complexity)]
+        let mut by_variant: BTreeMap<String, Vec<(bool, u64, u64, u64, u64, u64, u64, u64)>> = BTreeMap::new();
         for t in &trials {
             let outcome = t["outcome"].as_str().unwrap_or("");
             let variant = t["variant"].as_str().unwrap_or("default").to_string();
@@ -189,13 +235,23 @@ impl Core {
             let reqs = t["requests"].as_u64().unwrap_or(0);
             let toks = t["tokens"].as_u64().unwrap_or(0);
             let dur = t["duration_ms"].as_u64().unwrap_or(0);
+            let cost = t["cost_microusd"].as_u64().unwrap_or(0);
+            let petitions = t["petitions"].as_u64().unwrap_or(0);
+            let retries = t["retries"].as_u64().unwrap_or(0);
+            let validation_failures = u64::from(!passed);
+            let shadow = self
+                .cfg
+                .shadow_costs
+                .cost_microusd(petitions, retries, validation_failures);
             by_variant
                 .entry(variant.clone())
                 .or_default()
-                .push((passed, reqs, toks, dur));
+                .push((passed, reqs, toks, dur, cost, shadow, petitions, retries));
             let mut row = t.clone();
             row["passed"] = json!(passed);
             row["reason"] = json!(reason);
+            row["shadow_cost_microusd"] = json!(shadow);
+            row["total_cost_microusd"] = json!(cost.saturating_add(shadow));
             scored.push(row);
         }
         let mut variants = Vec::new();
@@ -205,6 +261,11 @@ impl Core {
             let total_reqs: u64 = items.iter().map(|x| x.1).sum();
             let total_toks: u64 = items.iter().map(|x| x.2).sum();
             let total_dur: u64 = items.iter().map(|x| x.3).sum();
+            let total_cost: u64 = items.iter().map(|x| x.4).sum();
+            let total_shadow: u64 = items.iter().map(|x| x.5).sum();
+            let total_petitions: u64 = items.iter().map(|x| x.6).sum();
+            let total_retries: u64 = items.iter().map(|x| x.7).sum();
+            let combined_cost = total_cost.saturating_add(total_shadow);
             variants.push(json!({
                 "variant": variant,
                 "passed": passed,
@@ -213,6 +274,12 @@ impl Core {
                 "mean_requests": (total_reqs as f64) / (total.max(1) as f64),
                 "mean_tokens": (total_toks as f64) / (total.max(1) as f64),
                 "mean_duration_ms": (total_dur as f64) / (total.max(1) as f64),
+                "total_cost_microusd": combined_cost,
+                "mean_cost_microusd": (total_cost as f64) / (total.max(1) as f64),
+                "mean_shadow_cost_microusd": (total_shadow as f64) / (total.max(1) as f64),
+                "mean_total_cost_microusd": (combined_cost as f64) / (total.max(1) as f64),
+                "total_petitions": total_petitions,
+                "total_retries": total_retries,
             }));
         }
         let total_passed = scored.iter().filter(|t| t["passed"] == true).count();
@@ -259,12 +326,16 @@ impl Core {
             };
             let ra = rate(&a);
             let rb = rate(&b);
+            let ca = mean_trial(&a, "total_cost_microusd");
+            let cb = mean_trial(&b, "total_cost_microusd");
             let ta = mean_trial(&a, "tokens");
             let tb = mean_trial(&b, "tokens");
             let da = mean_trial(&a, "duration_ms");
             let db = mean_trial(&b, "duration_ms");
             let winner = if (ra - rb).abs() > 1e-9 {
                 if ra > rb { &req.experiment } else { other_id }
+            } else if (ca - cb).abs() > 1e-9 {
+                if ca < cb { &req.experiment } else { other_id }
             } else if (ta - tb).abs() > 1e-9 {
                 if ta < tb { &req.experiment } else { other_id }
             } else if da <= db {
@@ -273,9 +344,10 @@ impl Core {
                 other_id
             };
             return Ok(json!({
-                "a": {"experiment": req.experiment, "pass_rate": ra, "mean_tokens": ta, "mean_duration_ms": da},
-                "b": {"experiment": other_id, "pass_rate": rb, "mean_tokens": tb, "mean_duration_ms": db},
+                "a": {"experiment": req.experiment, "pass_rate": ra, "mean_total_cost_microusd": ca, "mean_tokens": ta, "mean_duration_ms": da},
+                "b": {"experiment": other_id, "pass_rate": rb, "mean_total_cost_microusd": cb, "mean_tokens": tb, "mean_duration_ms": db},
                 "pass_rate_delta": ra - rb,
+                "mean_total_cost_microusd_delta": ca - cb,
                 "mean_tokens_delta": ta - tb,
                 "mean_duration_ms_delta": da - db,
                 "winner": winner,
@@ -287,6 +359,11 @@ impl Core {
             let ry = y["pass_rate"].as_f64().unwrap_or(0.0);
             ry.partial_cmp(&rx)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    let cx = x["mean_total_cost_microusd"].as_f64().unwrap_or(0.0);
+                    let cy = y["mean_total_cost_microusd"].as_f64().unwrap_or(0.0);
+                    cx.partial_cmp(&cy).unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| {
                     let tx = x["mean_tokens"].as_f64().unwrap_or(0.0);
                     let ty = y["mean_tokens"].as_f64().unwrap_or(0.0);
@@ -386,5 +463,62 @@ return: {out: "${steps.sum.output}"}
             .unwrap();
         assert_eq!(cmp["winner"], eid1);
         assert_eq!(cmp["pass_rate_delta"], 1.0);
+    }
+
+    #[test]
+    fn sweep_max_cost_stops_remaining_trials_and_weigh_counts_shadow_costs() {
+        let h = Home::new(
+            "pricing:\n  \"mock/keyword\":\n    input_per_mtok_usd: 10000.0\n    output_per_mtok_usd: 10000.0\nshadow_costs:\n  validation_failure_usd: 0.25\n",
+        );
+        let r_path = h.root.join("ask-exp.yaml");
+        std::fs::write(
+            &r_path,
+            r#"
+ritual: ask-exp
+model: mock/keyword
+inputs: {text: string}
+mana: {requests: 1, tokens: 200}
+steps:
+  - id: ask
+    model:
+      prompt: "Reply: ${inputs.text}"
+      settings: {max_tokens: 16}
+return: {out: "${steps.ask.output}"}
+"#,
+        )
+        .unwrap();
+        h.core
+            .dispatch("inscribe", json!({"path": r_path.to_str().unwrap()}))
+            .unwrap();
+
+        // Each trial costs > $0.01 at $10k/Mtok, so max_cost "$0.01" stops after trial 1.
+        let exp = h
+            .core
+            .dispatch(
+                "experiment_sweep",
+                json!({
+                    "ritual": "ask-exp",
+                    "models": ["mock/keyword"],
+                    "max_cost": "$0.01",
+                    "cases": [
+                        {"id": "c1", "inputs": {"text": "hello"}, "expect": {"out": "wrong"}},
+                        {"id": "c2", "inputs": {"text": "world"}, "expect": {"out": "wrong"}},
+                        {"id": "c3", "inputs": {"text": "again"}, "expect": {"out": "wrong"}},
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(exp["budget_stopped"], true, "{exp}");
+        assert!(exp["trial_count"].as_u64().unwrap() < 3, "{exp}");
+
+        let judged = h
+            .core
+            .dispatch("experiment_judge", json!({"experiment": exp["experiment"]}))
+            .unwrap();
+        assert_eq!(judged["trials"][0]["shadow_cost_microusd"], 250_000, "{judged}");
+        assert!(
+            judged["variants"][0]["mean_total_cost_microusd"].as_f64().unwrap() >= 250_000.0,
+            "{judged}"
+        );
     }
 }

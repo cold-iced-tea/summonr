@@ -261,36 +261,106 @@ pub(crate) fn glean_command(op: &Op, client: &mut rpc::Client) -> i32 {
             })
 }
 
-/// `pool [list]`: the owner's spending pools and what is left in each.
+/// `pool [list | draws | kill <name>]`: inspect or kill owner-declared spending pools.
 pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
     match op.positionals.first().map(String::as_str) {
-        None | Some("list") => {}
-        Some(other) => {
-            return finish(
-                Err(syntax_at(1, format!("unknown pool action `{other}`; use: pool [list]"))),
-                op.json,
-                |_| {},
-            )
+        None | Some("list") => {
+            finish(client.call("pool_list", json!({})), op.json, |d| {
+                let pools = d.as_array().cloned().unwrap_or_default();
+                if pools.is_empty() {
+                    println!("{}", paint(Ink::Dim, "No spending pools. Declare them under `pools:` in config.yaml."));
+                }
+                let usd = |v: &Value| crate::util::fmt_cost_microusd(v.as_u64().unwrap_or(0));
+                for p in pools {
+                    let mut tags = Vec::new();
+                    if p["kind"].as_str() == Some("exploration") {
+                        tags.push("exploration".to_string());
+                    }
+                    if let Some(cc) = p["cost_center"].as_str() {
+                        tags.push(format!("cost_center={cc}"));
+                    }
+                    if p["killed"].as_bool() == Some(true) {
+                        tags.push("KILLED".to_string());
+                    } else if p["expired"].as_bool() == Some(true) {
+                        tags.push("EXPIRED".to_string());
+                    }
+                    let tag_str = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", tags.join(", "))
+                    };
+                    println!(
+                        "  {}  {} left of {} every {}{}",
+                        bold(Ink::Bone, s(&p, "name")),
+                        usd(&p["remaining_microusd"]),
+                        usd(&p["budget_microusd"]),
+                        s(&p, "every"),
+                        tag_str,
+                    );
+                    let shadow = p["shadow_cost_microusd"].as_u64().unwrap_or(0);
+                    let shadow_note = if shadow > 0 {
+                        format!(" · shadow cost {} (reported)", crate::util::fmt_cost_microusd(shadow))
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "      {}",
+                        paint(
+                            Ink::Dim,
+                            &format!(
+                                "spent {} · reserved by running work {}{shadow_note}",
+                                usd(&p["spent_microusd"]),
+                                usd(&p["reserved_microusd"]),
+                            ),
+                        ),
+                    );
+                }
+            })
         }
+        Some("kill") => {
+            let Some(name) = op.positionals.get(1) else {
+                return finish(
+                    Err(syntax_at(1, "pool kill requires a pool name")),
+                    op.json,
+                    |_| {},
+                );
+            };
+            finish(client.call("pool_kill", json!({"pool": name})), op.json, |d| {
+                println!("killed spending pool {}", bold(Ink::Bone, s(d, "pool")));
+            })
+        }
+        Some("draws") => {
+            let pool = op.positionals.get(1).cloned();
+            finish(client.call("pool_draws", json!({"pool": pool})), op.json, |d| {
+                let draws = d.as_array().cloned().unwrap_or_default();
+                if draws.is_empty() {
+                    println!("{}", paint(Ink::Dim, "No pool draws recorded."));
+                    return;
+                }
+                for row in draws {
+                    let cost = row["cost_microusd"]
+                        .as_u64()
+                        .map(crate::util::fmt_cost_microusd)
+                        .unwrap_or_else(|| "pending".into());
+                    let shadow = row["shadow_cost_microusd"].as_u64().unwrap_or(0);
+                    println!(
+                        "  {}  {}  cost {} (shadow {})  cc={}",
+                        bold(Ink::Bone, s(&row, "pool")),
+                        s(&row, "summon"),
+                        cost,
+                        crate::util::fmt_cost_microusd(shadow),
+                        row["cost_center"].as_str().unwrap_or("-"),
+                    );
+                }
+            })
+        }
+        Some(other) => finish(
+            Err(syntax_at(
+                1,
+                format!("unknown pool action `{other}`; use: pool [list | draws | kill <name>]"),
+            )),
+            op.json,
+            |_| {},
+        ),
     }
-    finish(client.call("pool_list", json!({})), op.json, |d| {
-        let pools = d.as_array().cloned().unwrap_or_default();
-        if pools.is_empty() {
-            println!("{}", paint(Ink::Dim, "No spending pools. Declare them under `pools:` in config.yaml."));
-        }
-        let usd = |v: &Value| crate::util::fmt_cost_microusd(v.as_u64().unwrap_or(0));
-        for p in pools {
-            println!(
-                "  {}  {} left of {} every {}",
-                bold(Ink::Bone, s(&p, "name")),
-                usd(&p["remaining_microusd"]),
-                usd(&p["budget_microusd"]),
-                s(&p, "every"),
-            );
-            println!(
-                "      {}",
-                paint(Ink::Dim, &format!("spent {} · reserved by running work {}", usd(&p["spent_microusd"]), usd(&p["reserved_microusd"]))),
-            );
-        }
-    })
 }

@@ -422,8 +422,15 @@ impl Core {
             .unwrap()
             .insert(id.clone(), cancel.clone());
         // Spending pools only ever lower the run's cost ceiling.
+        // Experiment sweeps draw from `exploration` pools; ordinary runs draw from `production` pools.
         let own_cap = r.def.mana.cost_microusd().ok().flatten();
-        let (ceiling, pools) = self.draw_pools(&id, &r.def.ritual, &r.caller, own_cap);
+        let pool_kind = if series.is_some_and(|s| s.starts_with("exp-")) {
+            crate::util::PoolKind::Exploration
+        } else {
+            crate::util::PoolKind::Production
+        };
+        let (ceiling, pools) =
+            self.draw_pools_with_kind(&id, &r.def.ritual, &r.hash, &r.caller, own_cap, pool_kind);
         let mut meter = Meter::new(&r.def.mana);
         if ceiling.is_some() {
             meter.max_cost_microusd = ceiling;

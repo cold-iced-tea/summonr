@@ -471,6 +471,10 @@ pub struct Config {
     /// Owner-configured per-model token pricing (`<provider>/<model>` or `<provider>/*`).
     #[serde(default)]
     pub pricing: std::collections::BTreeMap<String, PricingConfig>,
+    /// Owner-configured shadow-cost rates for transaction costs (reported, never
+    /// charged against a spending pool's monetary budget).
+    #[serde(default)]
+    pub shadow_costs: ShadowCostConfig,
     /// Owner-declared spending pools: a standing cost budget over a rolling
     /// window, drawn by every run of the listed familiars or rituals.
     #[serde(default)]
@@ -623,6 +627,24 @@ pub struct RbacConfig {
     pub require_independent_reviewer: bool,
 }
 
+/// Whether a spending pool funds routine production runs or R&D experiments.
+#[derive(Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolKind {
+    #[default]
+    Production,
+    Exploration,
+}
+
+impl PoolKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PoolKind::Production => "production",
+            PoolKind::Exploration => "exploration",
+        }
+    }
+}
+
 /// A spending pool under `pools:`. Runs that match draw from it; a run's cost
 /// ceiling becomes the least of its own `mana.cost` and every matching pool's remainder.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -632,6 +654,18 @@ pub struct PoolConfig {
     pub cost: String,
     /// The rolling window, e.g. `30d` or `12h`.
     pub every: String,
+    /// `production` (default) or `exploration` (for `experiment sweep` only).
+    #[serde(default)]
+    pub kind: PoolKind,
+    /// Optional UTC expiry date (`YYYY-MM-DD`); no new draws after this date.
+    #[serde(default)]
+    pub expires: Option<String>,
+    /// Optional residual claimant / team owner recorded on each draw.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Optional cadastral cost center recorded on each draw.
+    #[serde(default)]
+    pub cost_center: Option<String>,
     /// Runs started by these familiars draw from the pool.
     #[serde(default)]
     pub familiars: Vec<String>,
@@ -649,11 +683,69 @@ impl PoolConfig {
         parse_window(&self.every)
     }
 
+    pub fn expires_ms(&self) -> Result<Option<i64>, String> {
+        self.expires
+            .as_deref()
+            .map(crate::pact::expires_ms)
+            .transpose()
+    }
+
     /// A pool with no selectors applies to every run.
     pub fn applies(&self, ritual: &str, familiar: Option<&str>) -> bool {
         (self.familiars.is_empty() && self.rituals.is_empty())
             || self.rituals.iter().any(|r| r == ritual)
             || familiar.is_some_and(|f| self.familiars.iter().any(|x| x == f))
+    }
+}
+
+/// Shadow-cost rates for transaction costs: human petition reviews, step retries,
+/// and validation failures. Expressed in USD per event. Reported on runs, draws,
+/// and `experiment weigh`, never charged against a pool's monetary budget.
+#[derive(Deserialize, serde::Serialize, Default, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowCostConfig {
+    /// Shadow cost (USD) per human petition hold/review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub petition_review_usd: Option<f64>,
+    /// Shadow cost (USD) per step retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_usd: Option<f64>,
+    /// Shadow cost (USD) per failed validation / assay trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_failure_usd: Option<f64>,
+}
+
+impl ShadowCostConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, v) in [
+            ("petition_review_usd", self.petition_review_usd),
+            ("retry_usd", self.retry_usd),
+            ("validation_failure_usd", self.validation_failure_usd),
+        ] {
+            if let Some(x) = v {
+                if !x.is_finite() || x < 0.0 {
+                    return Err(format!("shadow_costs.{name} must be finite and non-negative"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn usd_to_microusd(v: Option<f64>) -> u64 {
+        match v {
+            Some(x) if x.is_finite() && x > 0.0 => (x * 1_000_000.0).ceil() as u64,
+            _ => 0,
+        }
+    }
+
+    pub fn cost_microusd(&self, petitions: u64, retries: u64, validation_failures: u64) -> u64 {
+        petitions
+            .saturating_mul(Self::usd_to_microusd(self.petition_review_usd))
+            .saturating_add(retries.saturating_mul(Self::usd_to_microusd(self.retry_usd)))
+            .saturating_add(
+                validation_failures
+                    .saturating_mul(Self::usd_to_microusd(self.validation_failure_usd)),
+            )
     }
 }
 
@@ -686,18 +778,37 @@ pub struct PricingConfig {
 
 impl PricingConfig {
     /// Exact integer microdollar cost (ceiling-rounded) for a single model call.
+    #[allow(dead_code)]
     pub fn cost_microusd(&self, prompt_tokens: u64, output_tokens: u64) -> Result<u64, String> {
+        self.cost_microusd_with_cache(prompt_tokens, 0, output_tokens)
+    }
+
+    /// Exact integer microdollar cost (ceiling-rounded) for a single model call,
+    /// applying `cached_input_per_mtok_usd` to the cached subset of `prompt_tokens`.
+    pub fn cost_microusd_with_cache(
+        &self,
+        prompt_tokens: u64,
+        cached_prompt_tokens: u64,
+        output_tokens: u64,
+    ) -> Result<u64, String> {
+        let cached_rate_usd = self.cached_input_per_mtok_usd.unwrap_or(self.input_per_mtok_usd);
         if !self.input_per_mtok_usd.is_finite()
             || self.input_per_mtok_usd < 0.0
             || !self.output_per_mtok_usd.is_finite()
             || self.output_per_mtok_usd < 0.0
+            || !cached_rate_usd.is_finite()
+            || cached_rate_usd < 0.0
         {
             return Err("pricing rates must be finite and non-negative".into());
         }
+        let cached = cached_prompt_tokens.min(prompt_tokens);
+        let uncached = prompt_tokens - cached;
         let in_rate = (self.input_per_mtok_usd * 1_000_000.0).round() as u128;
+        let cached_rate = (cached_rate_usd * 1_000_000.0).round() as u128;
         let out_rate = (self.output_per_mtok_usd * 1_000_000.0).round() as u128;
-        let total = (prompt_tokens as u128)
+        let total = (uncached as u128)
             .saturating_mul(in_rate)
+            .saturating_add((cached as u128).saturating_mul(cached_rate))
             .saturating_add((output_tokens as u128).saturating_mul(out_rate));
         let micro = total.div_ceil(1_000_000);
         u64::try_from(micro).map_err(|_| "cost overflow".into())
@@ -1198,6 +1309,9 @@ impl Config {
                 },
             }
         }
+        cfg.shadow_costs
+            .validate()
+            .map_err(|e| format!("{}: {e}", p.display()))?;
         for (name, pool) in &cfg.pools {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                 return Err(format!("{}: pools.{name}: a pool name uses letters, digits, `-` or `_`", p.display()));
@@ -1206,6 +1320,14 @@ impl Config {
                 .map_err(|e| format!("{}: pools.{name}.cost: {e}", p.display()))?;
             pool.window_ms()
                 .map_err(|e| format!("{}: pools.{name}.every: {e}", p.display()))?;
+            pool.expires_ms()
+                .map_err(|e| format!("{}: pools.{name}.expires: {e}", p.display()))?;
+            if pool.owner.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("{}: pools.{name}.owner: must not be empty", p.display()));
+            }
+            if pool.cost_center.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("{}: pools.{name}.cost_center: must not be empty", p.display()));
+            }
             if pool.familiars.iter().chain(&pool.rituals).any(|x| x.trim().is_empty()) {
                 return Err(format!("{}: pools.{name}: empty familiar or ritual name", p.display()));
             }
@@ -1403,6 +1525,21 @@ mod pricing_tests {
         assert_eq!(wild.input_per_mtok_usd, 1.0);
         assert_eq!(cfg.price_for("mock/keyword").unwrap().input_per_mtok_usd, 0.0);
         assert!(cfg.price_for("anthropic/claude-sonnet-4").is_none());
+
+        let cached = PricingConfig {
+            input_per_mtok_usd: 1.0,
+            output_per_mtok_usd: 2.0,
+            cached_input_per_mtok_usd: Some(0.1),
+        };
+        assert_eq!(cached.cost_microusd_with_cache(1_000, 800, 500).unwrap(), 1_280);
+        assert_eq!(cached.cost_microusd_with_cache(1_000, 5_000, 0).unwrap(), 100);
+
+        let shadow = ShadowCostConfig {
+            petition_review_usd: Some(0.50),
+            retry_usd: Some(0.05),
+            validation_failure_usd: Some(0.25),
+        };
+        assert_eq!(shadow.cost_microusd(2, 3, 1), 1_400_000);
     }
 }
 

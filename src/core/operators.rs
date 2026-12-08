@@ -64,6 +64,7 @@ impl OperatorRole {
                 | "familiar_list"
                 | "peer_list"
                 | "pool_list"
+                | "pool_draws"
                 | "operator_list"
                 | "org_tree"
                 | "rbac_list"

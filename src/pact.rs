@@ -104,6 +104,18 @@ pub struct Totals {
     pub tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
+}
+
+impl Totals {
+    pub fn cost_microusd(&self) -> Result<Option<u64>, String> {
+        self.cost
+            .as_deref()
+            .map(crate::util::parse_cost_microusd)
+            .transpose()
+            .map_err(|e| format!("ceilings.total.cost: {e}"))
+    }
 }
 
 pub fn parse_terms(yaml: &str) -> Result<Terms, String> {
@@ -194,6 +206,12 @@ pub fn check_shape(t: &Terms) -> Vec<String> {
             Ok(_) => {}
             Err(e) => errors.push(format!("ceilings.per_call.time: {e}")),
         }
+    }
+    if let Err(e) = t.ceilings.per_call.cost_microusd() {
+        errors.push(format!("ceilings.per_call.{e}"));
+    }
+    if let Err(e) = t.ceilings.total.cost_microusd() {
+        errors.push(e);
     }
     if let Err(e) = expires_ms(&t.expires) {
         errors.push(e);
@@ -767,5 +785,17 @@ mod tests {
         assert_eq!(n, 4, "{why}");
         // Keys that do not match the terms are refused outright.
         assert!(verify_thread(&export(&list), &callee().public(), &caller().public()).is_err());
+    }
+
+    #[test]
+    fn totals_cost_ceiling_parses_and_rejects_invalid_strings() {
+        let (mut t, _) = thread();
+        t.ceilings.total.cost = Some("$2.50".into());
+        assert_eq!(t.ceilings.total.cost_microusd().unwrap(), Some(2_500_000));
+        assert!(check_shape(&t).is_empty());
+
+        t.ceilings.total.cost = Some("cheap".into());
+        let errs = check_shape(&t);
+        assert!(errs.iter().any(|e| e.contains("ceilings.total.cost")), "{errs:?}");
     }
 }

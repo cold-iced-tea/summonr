@@ -11,8 +11,9 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `openai_url` | `https://api.openai.com` | OpenAI-compatible `/v1/chat/completions` base URL for `openai/<model>` |
 | `anthropic_url` | `https://api.anthropic.com` | Anthropic `/v1/messages` base URL for `anthropic/<model>` |
 | `providers` | none | Named HTTP or `kind: command` model providers for `<provider>/<model>` |
-| `pricing` | none | Per-model USD/Mtok rate card (`<provider>/<model>` or `<provider>/*`: `{input_per_mtok_usd, output_per_mtok_usd}`) used by `mana.cost` |
-| `pools` | none | Spending pools: `{cost, every, familiars?, rituals?}` per name; a standing cost budget over a rolling window that lowers matching runs' cost ceilings. See [Spending pools](../schools/abjuration/pools.md) |
+| `pricing` | none | Per-model USD/Mtok rate card (`<provider>/<model>` or `<provider>/*`: `{input_per_mtok_usd, output_per_mtok_usd, cached_input_per_mtok_usd?}`) used by `mana.cost` |
+| `shadow_costs` | none | Optional transaction-cost rates (`{petition_review_usd?, retry_usd?, validation_failure_usd?}`). Reported on runs, `pool_draws`, `pool list`, and `experiment weigh`; never deducted from a spending pool's monetary budget. See [Shadow costs](../schools/abjuration/pools.md#shadow-costs-transaction-costs) |
+| `pools` | none | Spending pools: `{cost, every, kind?, expires?, owner?, cost_center?, familiars?, rituals?}` per name; a standing cost budget over a rolling window that lowers matching runs' cost ceilings. `kind` is `production` (default) or `exploration` (for `experiment sweep`). See [Spending pools](../schools/abjuration/pools.md) |
 | `costs` | none | Declared prices for operations that cost money: `reagent.tool` or `cmd:NAME` → a cost like `"$0.40"`. Charged to the run's cost ceiling and pools when the operation is authorized, before it runs or is held. See [Priced operations](../schools/abjuration/pools.md#priced-operations) |
 | `max_active_runs` | `16` | Maximum admitted active top-level runs (`busy` when full) |
 | `max_depth` | `3` | Maximum ritual-to-ritual call nesting depth |

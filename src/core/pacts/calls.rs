@@ -61,14 +61,26 @@ fn local_limits(raw: Option<String>) -> Result<ritual::Mana, String> {
 }
 
 fn limited_totals(total: &pact::Totals) -> bool {
-    total.requests.is_some() || total.tokens.is_some() || total.tool_calls.is_some()
+    total.requests.is_some()
+        || total.tokens.is_some()
+        || total.tool_calls.is_some()
+        || total.cost.is_some()
 }
 
-fn remaining_mana(total: &pact::Totals, (_, requests, tokens, tool_calls): (u64, u64, u64, u64)) -> ritual::Mana {
+fn remaining_mana(
+    total: &pact::Totals,
+    (_, requests, tokens, tool_calls, cost_microusd): (u64, u64, u64, u64, u64),
+) -> ritual::Mana {
+    let cost = total
+        .cost_microusd()
+        .ok()
+        .flatten()
+        .map(|limit| crate::util::fmt_cost_microusd(limit.saturating_sub(cost_microusd)));
     ritual::Mana {
         requests: total.requests.map(|limit| limit.saturating_sub(requests)),
         tokens: total.tokens.map(|limit| limit.saturating_sub(tokens)),
         tool_calls: total.tool_calls.map(|limit| limit.saturating_sub(tool_calls)),
+        cost,
         ..ritual::Mana::default()
     }
 }
@@ -78,6 +90,7 @@ struct PactUsage {
     requests: Option<u64>,
     tokens: Option<u64>,
     tool_calls: Option<u64>,
+    cost_microusd: Option<u64>,
 }
 
 fn read_usage(raw: Option<String>) -> Result<PactUsage, RpcErr> {
@@ -88,22 +101,23 @@ fn read_usage(raw: Option<String>) -> Result<PactUsage, RpcErr> {
 }
 
 /// Usage counted so far under a pact, from recorded calls.
-pub(super) fn used(conn: &rusqlite::Connection, pact: &str) -> Result<(u64, u64, u64, u64), RpcErr> {
+pub(super) fn used(conn: &rusqlite::Connection, pact: &str) -> Result<(u64, u64, u64, u64, u64), RpcErr> {
     let mut q = conn.prepare("SELECT usage FROM pact_calls WHERE pact=?1").map_err(sql)?;
     let rows = q.query_map(params![pact], |r| r.get::<_, Option<String>>(0)).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
-    let (mut calls, mut requests, mut tokens, mut tool_calls) = (0u64, 0u64, 0u64, 0u64);
+    let (mut calls, mut requests, mut tokens, mut tool_calls, mut cost_microusd) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for u in rows {
         calls = calls.saturating_add(1);
         let u = read_usage(u)?;
         requests = requests.saturating_add(u.requests.unwrap_or(0));
         tokens = tokens.saturating_add(u.tokens.unwrap_or(0));
         tool_calls = tool_calls.saturating_add(u.tool_calls.unwrap_or(0));
+        cost_microusd = cost_microusd.saturating_add(u.cost_microusd.unwrap_or(0));
     }
-    Ok((calls, requests, tokens, tool_calls))
+    Ok((calls, requests, tokens, tool_calls, cost_microusd))
 }
 
 /// Why another call would exceed the pact's totals, if it would.
-fn over_totals(t: &Terms, (calls, requests, tokens, tool_calls): (u64, u64, u64, u64)) -> Option<String> {
+fn over_totals(t: &Terms, (calls, requests, tokens, tool_calls, cost_microusd): (u64, u64, u64, u64, u64)) -> Option<String> {
     let total = &t.ceilings.total;
     if total.calls.is_some_and(|c| calls >= c) {
         return Some(format!("the pact's ceiling of {} calls is reached", total.calls.unwrap()));
@@ -116,6 +130,14 @@ fn over_totals(t: &Terms, (calls, requests, tokens, tool_calls): (u64, u64, u64,
     }
     if total.tool_calls.is_some_and(|c| tool_calls >= c) {
         return Some(format!("the pact's ceiling of {} tool calls is reached", total.tool_calls.unwrap()));
+    }
+    if let Ok(Some(limit)) = total.cost_microusd() {
+        if cost_microusd >= limit {
+            return Some(format!(
+                "the pact's ceiling of {} total cost is reached",
+                crate::util::fmt_cost_microusd(limit)
+            ));
+        }
     }
     None
 }
@@ -308,6 +330,7 @@ impl Core {
                     "requests": limits.requests.filter(|_| t.ceilings.total.requests.is_some()),
                     "tokens": limits.tokens.filter(|_| t.ceilings.total.tokens.is_some()),
                     "tool_calls": limits.tool_calls.filter(|_| t.ceilings.total.tool_calls.is_some()),
+                    "cost_microusd": limits.cost_microusd().ok().flatten().filter(|_| t.ceilings.total.cost.is_some()),
                 }).to_string());
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO pact_calls (pact, call, state, asked_by, deadline, usage) VALUES (?1, ?2, 'running', ?3, ?4, ?5)",
@@ -607,14 +630,15 @@ impl Core {
         if delivered > 0 {
             return Ok(());
         }
-        let (outcome, result, error, requests, tokens, tool_calls): (Option<String>, Option<String>, Option<String>, u64, u64, Option<u64>) = self
+        #[allow(clippy::type_complexity)]
+        let (outcome, result, error, requests, tokens, tool_calls, cost_microusd): (Option<String>, Option<String>, Option<String>, u64, u64, Option<u64>, Option<u64>) = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT outcome, result, error, requests, tokens, tool_calls FROM summons WHERE id=?1",
+                "SELECT outcome, result, error, requests, tokens, tool_calls, cost_microusd FROM summons WHERE id=?1",
                 params![run],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .map_err(sql)?;
         let epitaph: Option<(String, String, String)> =
@@ -648,6 +672,7 @@ impl Core {
             "requests": requests.max(reserved.requests.unwrap_or(0)),
             "tokens": tokens.max(reserved.tokens.unwrap_or(0)),
             "tool_calls": tool_calls.or(reserved.tool_calls).unwrap_or(0),
+            "cost_microusd": cost_microusd.unwrap_or(0).max(reserved.cost_microusd.unwrap_or(0)),
         });
         let outcome = match outcome.as_deref() {
             Some("returned" | "abstained") => "returned",
