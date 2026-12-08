@@ -1,0 +1,6 @@
+realm: BadMotif
+offices:
+  - name: Lilith
+    twin: draws sigils
+    familiar: lilith
+    motif: [" ▲ ▲ ▲ ", " ╰─☾─╯", "  ╱ ╲  "]

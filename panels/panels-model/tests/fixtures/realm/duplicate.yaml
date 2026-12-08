@@ -1,0 +1,10 @@
+realm: DuplicateOffice
+offices:
+  - name: Lilith
+    twin: draws sigils
+    familiar: lilith
+    motif: [" ▲ ▲ ▲ ", " ╰─☾─╯ ", "  ╱ ╲  "]
+  - name: Lilith
+    twin: draws sigils again
+    familiar: lilith-two
+    motif: ["   ┃   ", " ◂━╋━▸ ", "   ▾   "]

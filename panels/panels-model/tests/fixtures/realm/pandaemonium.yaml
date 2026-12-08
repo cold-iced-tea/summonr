@@ -1,0 +1,33 @@
+# Pandæmonium: presentation only. This file names and draws the offices;
+# it never grants. Powers come only from `summonr allow`.
+realm: Pandæmonium
+offices:
+  - name: Lilith
+    twin: draws sigils
+    familiar: lilith
+    motif: [" ▲ ▲ ▲ ", " ╰─☾─╯ ", "  ╱ ╲  "]
+  - name: Seere
+    twin: routes work
+    familiar: seere
+    motif: ["   ┃   ", " ◂━╋━▸ ", "   ▾   "]
+  - name: Marbas
+    twin: runs the forge
+    familiar: marbas
+    motif: ["  ╱^╲  ", " ▄███▄ ", "  ▀█▀  "]
+  - name: Foras
+    twin: reviews work
+    familiar: foras
+    motif: ["   ┬   ", " ┌─┴─┐ ", " ▽   ▽ "]
+  - name: Andromalius
+    twin: lands approved work
+    familiar: andromalius
+    motif: [" ┌─◯─┐ ", " │ ↓ │ ", " ╘═══╛ "]
+  - name: Murmur
+    twin: keeps records
+    familiar: murmur
+    motif: [" ═════ ", " ≡≡≡≡≡ ", " ═════ "]
+  - name: Vassago
+    twin: watches
+    familiar: vassago
+    motif: [" ╲ │ ╱ ", " ─(◎)─ ", " ╱ │ ╲ "]
+adversary: { name: Shaitan, twin: the adversary }
