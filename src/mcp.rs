@@ -587,6 +587,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             Ok(json!({
                 "ritual": p["ritual"], "inputs": p["inputs"], "mana": p["mana"], "effects": p["effects"],
                 "generation_caps": p["generation_caps"],
+                "context_windows": p["context_windows"],
                 "attunement": p["attunement"],
                 "missing_permissions": p["authority"]["missing"], "warnings": p["warnings"],
                 "pinned_work": p["pinned_work"], "note": p["note"],

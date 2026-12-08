@@ -187,6 +187,14 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
                     ));
                 }
             }
+            for site in d["context_windows"].as_array().into_iter().flatten() {
+                if let Some(ctx) = site["context_window"].as_u64() {
+                    row("context window", &format!(
+                        "{} through {} · {} ({})",
+                        s(site, "step"), s(site, "model"), count(ctx, "token", "tokens"), s(site, "context_window_source"),
+                    ));
+                }
+            }
             for site in d["attunement"].as_array().into_iter().flatten() {
                 let declaration = &site["attunement"];
                 row("attunement", &format!(

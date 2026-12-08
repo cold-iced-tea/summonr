@@ -352,7 +352,20 @@ impl Core {
             "ritual": name, "version": version, "hash": hash, "description": def.description,
             "language_version": def.language_version, "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "return_types": return_types, "output_schema": def.output_schema, "mana": def.mana,
             "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism":e.determinism, "unbound":e.unbound, "notes": e.notes})).collect::<Vec<_>>(),
-            "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| json!({"step":e.step,"model":e.what})).collect::<Vec<_>>(),
+            "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| {
+                let mut site = json!({"step": e.step, "model": e.what});
+                if let Some(w) = crate::backend::resolve_context_window(
+                    &self.cfg,
+                    &e.what,
+                    &std::collections::BTreeMap::new(),
+                    true,
+                    Some(std::time::Duration::from_secs(2)),
+                ) {
+                    site["context_window"] = json!(w.tokens);
+                    site["context_window_source"] = json!(w.source);
+                }
+                site
+            }).collect::<Vec<_>>(),
             "execution_class": if effects.iter().any(|e| e.kind == "model") {"model_dependent"} else if effects.iter().all(|e| e.effect == "pure") {"pure_deterministic"} else {"deterministic_with_io"},
             "pinned_work": pinned_work,
             "warnings": pinned_work_warnings(&pinned_work).collect::<Vec<_>>(),

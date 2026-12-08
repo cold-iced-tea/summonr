@@ -16,6 +16,7 @@ summonr probe local/qwen --json
 | `output_cap` | When `max_output_tokens` is configured, sends a short request at that exact generation cap to verify the server accepts the parameter. |
 | `schema` | Runs three trials with a required marker key. Matching JSON via the backend's structured-output parameter observes `enforced`; matching JSON only when placed in the prompt observes `prompt`; failing both observes `none`. Trial disagreement is `inconclusive`. |
 | `seed` | Compares two replies with the same seed and one with a different seed. Different replies for the same seed observe `ignored`; matching same-seed replies with a different third reply observe `honored`; three identical replies are `inconclusive`. |
+| `context` | For Ollama providers, reads `/api/show` (`model_info.*.context_length` and any loaded `num_ctx`), reports `context_window` on the probe output, compares against any declared `context`, and includes `context: <tokens>` in the suggested `attunement:` YAML. |
 
 Stronger observed behavior is reported as `exceeds` (`none < prompt < enforced` and `ignored < honored`); weaker behavior is a `mismatch`.
 

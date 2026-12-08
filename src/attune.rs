@@ -113,9 +113,19 @@ pub(crate) fn suite_hash() -> String {
     crate::util::sha256_hex(suite.to_string().as_bytes())
 }
 
+#[cfg(test)]
 pub fn probe(
     declared: Option<&AttunementLevel>,
     declared_cap: Option<u64>,
+    send: &mut dyn FnMut(&ProbeReq) -> Result<String, ProbeErr>,
+) -> AttuneReport {
+    probe_with_context(declared, declared_cap, None, send)
+}
+
+pub fn probe_with_context(
+    declared: Option<&AttunementLevel>,
+    declared_cap: Option<u64>,
+    observed_context: Option<u64>,
     send: &mut dyn FnMut(&ProbeReq) -> Result<String, ProbeErr>,
 ) -> AttuneReport {
     let mut first = true;
@@ -186,6 +196,24 @@ pub fn probe(
     );
 
     capabilities.extend([schema, seed]);
+    let declared_context = declared.and_then(|level| level.context).map(std::num::NonZero::get);
+    if declared_context.is_some() || observed_context.is_some() {
+        let verdict = match (declared_context, observed_context) {
+            (_, None) => Verdict::Inconclusive,
+            (None, Some(_)) => Verdict::Undeclared,
+            (Some(d), Some(o)) => match o.cmp(&d) {
+                Ordering::Less => Verdict::Mismatch,
+                Ordering::Equal => Verdict::Match,
+                Ordering::Greater => Verdict::Exceeds,
+            },
+        };
+        capabilities.push(Capability {
+            name: "context",
+            declared: declared_context.map(|n| n.to_string()),
+            observed: observed_context.map_or_else(|| INCONCLUSIVE.into(), |n| n.to_string()),
+            verdict,
+        });
+    }
     let suggestion = suggestion_yaml(&capabilities, None);
     AttuneReport {
         capabilities,
@@ -198,8 +226,17 @@ pub fn probe(
 fn suggestion_yaml(capabilities: &[Capability], model: Option<&str>) -> String {
     let fields = capabilities
         .iter()
-        .filter(|cap| matches!(cap.name, "schema" | "seed") && cap.observed != INCONCLUSIVE)
-        .map(|cap| (cap.name, cap.observed.as_str()))
+        .filter(|cap| matches!(cap.name, "schema" | "seed" | "context") && cap.observed != INCONCLUSIVE)
+        .map(|cap| {
+            let val = if cap.name == "context" {
+                cap.observed
+                    .parse::<u64>()
+                    .map_or_else(|_| json!(cap.observed), |n| json!(n))
+            } else {
+                json!(cap.observed)
+            };
+            (cap.name, val)
+        })
         .collect::<std::collections::BTreeMap<_, _>>();
     let level = match model {
         Some(model) if !fields.is_empty() => json!({"models": {model: fields}}),
@@ -316,6 +353,7 @@ mod tests {
         AttunementLevel {
             schema: Some(schema),
             seed: Some(seed),
+            context: None,
         }
     }
 

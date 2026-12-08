@@ -990,6 +990,9 @@ pub enum SeedMode {
 pub struct AttunementLevel {
     pub schema: Option<SchemaMode>,
     pub seed: Option<SeedMode>,
+    /// Learned or declared context window in tokens.
+    #[serde(default, deserialize_with = "deserialize_provider_output_cap", skip_serializing_if = "Option::is_none")]
+    pub context: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -1018,6 +1021,10 @@ pub struct ProviderConfig {
     /// Maximum generated tokens per request for an HTTP provider.
     #[serde(default, deserialize_with = "deserialize_provider_output_cap", skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<std::num::NonZeroU64>,
+    /// Per-model context window sizes in tokens for an HTTP provider
+    /// (exact model label, or `"*"` as a provider default).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub context: std::collections::BTreeMap<String, std::num::NonZeroU64>,
     /// Declared capabilities for an OpenAI-compatible or Ollama provider.
     pub attunement: Option<Attunement>,
     /// `kind: command`: the program to run (never through a shell).
@@ -1052,7 +1059,23 @@ impl ProviderConfig {
         Some(AttunementLevel {
             schema: overrides.schema.or(attunement.base.schema),
             seed: overrides.seed.or(attunement.base.seed),
+            context: overrides.context.or(attunement.base.context),
         })
+    }
+
+    /// Configured context window for `model` on this provider: exact `context:` entry,
+    /// then `attunement` (per-model override, then base), then wildcard `context["*"]`.
+    pub fn configured_context_window(&self, model: &str) -> Option<(u64, &'static str)> {
+        if let Some(n) = self.context.get(model) {
+            return Some((n.get(), "provider_config"));
+        }
+        if let Some(n) = self.resolved_attunement(model).and_then(|a| a.context) {
+            return Some((n.get(), "attunement"));
+        }
+        if let Some(n) = self.context.get("*") {
+            return Some((n.get(), "provider_config"));
+        }
+        None
     }
 }
 
@@ -1249,10 +1272,22 @@ impl Config {
                     p.display()
                 ));
             }
+            if provider.context.keys().any(|k| k.trim().is_empty()) {
+                return Err(format!(
+                    "{}: providers.{name}.context: model names must not be empty",
+                    p.display()
+                ));
+            }
             if provider.kind == "command" {
                 if provider.max_output_tokens.is_some() {
                     return Err(format!(
                         "{}: providers.{name}: max_output_tokens requires an HTTP model provider",
+                        p.display()
+                    ));
+                }
+                if !provider.context.is_empty() {
+                    return Err(format!(
+                        "{}: providers.{name}: context requires an HTTP model provider",
                         p.display()
                     ));
                 }
@@ -1546,6 +1581,11 @@ impl Config {
         self.providers.get(provider)?.max_output_tokens.map(std::num::NonZero::get)
     }
 
+    pub(crate) fn configured_context_window(&self, model_id: &str) -> Option<(u64, &'static str)> {
+        let (provider, model) = crate::backend::split_model(model_id).ok()?;
+        self.providers.get(provider)?.configured_context_window(model)
+    }
+
     pub fn max_depth(&self) -> u32 {
         self.max_depth.unwrap_or(3)
     }
@@ -1761,16 +1801,45 @@ providers:
         let provider = &cfg.providers["attunement-levels"];
         assert_eq!(
             provider.resolved_attunement("qwen"),
-            Some(AttunementLevel { schema: Some(SchemaMode::Prompt), seed: Some(SeedMode::Ignored) }),
+            Some(AttunementLevel { schema: Some(SchemaMode::Prompt), seed: Some(SeedMode::Ignored), context: None }),
         );
         assert_eq!(
             provider.resolved_attunement("other"),
-            Some(AttunementLevel { schema: Some(SchemaMode::Prompt), seed: Some(SeedMode::Honored) }),
+            Some(AttunementLevel { schema: Some(SchemaMode::Prompt), seed: Some(SeedMode::Honored), context: None }),
         );
         assert_eq!(
             provider.resolved_attunement("org/other"),
-            Some(AttunementLevel { schema: Some(SchemaMode::None), seed: Some(SeedMode::Honored) }),
+            Some(AttunementLevel { schema: Some(SchemaMode::None), seed: Some(SeedMode::Honored), context: None }),
         );
+    }
+
+    #[test]
+    fn provider_context_window_parses_and_validates() {
+        let cfg = load_yaml(r#"
+providers:
+  anth:
+    kind: anthropic
+    url: 'http://localhost:9'
+    context:
+      claude-sonnet: 200000
+      "*": 100000
+  local:
+    kind: ollama
+    url: 'http://localhost:11434'
+    attunement:
+      context: 8192
+      models:
+        qwen: {context: 32768}
+"#).unwrap();
+        assert_eq!(cfg.configured_context_window("anth/claude-sonnet"), Some((200_000, "provider_config")));
+        assert_eq!(cfg.configured_context_window("anth/other"), Some((100_000, "provider_config")));
+        assert_eq!(cfg.configured_context_window("local/qwen"), Some((32_768, "attunement")));
+        assert_eq!(cfg.configured_context_window("local/other"), Some((8_192, "attunement")));
+
+        // Zero or empty model name or command provider context is rejected.
+        assert!(load_yaml("providers:\n  p: {url: 'http://localhost:9', context: {m: 0}}").is_err());
+        assert!(load_yaml("providers:\n  p: {url: 'http://localhost:9', context: {'': 4096}}").is_err());
+        assert!(load_yaml("providers:\n  p: {kind: command, program: /bin/true, context: {m: 4096}}").is_err());
     }
 
     #[test]

@@ -88,7 +88,17 @@ impl Core {
                 "model `{model}` has no entry in config.yaml `pricing:` and this run has a cost limit"
             )));
         }
-        let declared = config.and_then(|config| config.resolved_attunement(model_name));
+        let mut declared = config.and_then(|config| config.resolved_attunement(model_name));
+        let configured_context = config.and_then(|config| config.configured_context_window(model_name));
+        if let Some((ctx, _)) = configured_context {
+            if let Some(nz) = std::num::NonZeroU64::new(ctx) {
+                let level = declared.get_or_insert_with(Default::default);
+                if level.context.is_none() {
+                    level.context = Some(nz);
+                }
+            }
+        }
+        let is_ollama = config.map_or(provider == "ollama", |c| c.kind == "ollama");
         let model_override = config
             .and_then(|config| config.attunement.as_ref())
             .is_some_and(|attunement| attunement.models.contains_key(model_name));
@@ -153,7 +163,17 @@ impl Core {
             pricing,
             meter,
         };
-        let report = attune::probe(declared.as_ref(), declared_cap, &mut |req| run.send(req));
+        let observed_context = if is_ollama && !cancel.load(Ordering::SeqCst) {
+            backend::probe_ollama_context_window(&base_url, model_name)
+        } else {
+            None
+        };
+        let report = attune::probe_with_context(
+            declared.as_ref(),
+            declared_cap,
+            observed_context,
+            &mut |req| run.send(req),
+        );
         let engine = if report.unreachable || cancel.load(Ordering::SeqCst) {
             json!({"backend": provider, "model": model_name, "digest": "unknown",
                 "attunement": backend::attunement_evidence(declared)})
@@ -183,8 +203,10 @@ impl Core {
         } else {
             report.suggestion
         };
+        let context_window = observed_context.or_else(|| configured_context.map(|(n, _)| n));
         let result = json!({
             "summon": id, "provider": provider, "model": model, "engine": engine,
+            "context_window": context_window,
             "capabilities": report.capabilities, "suggestion": suggestion,
             "cost": run.usage(), "exit_code": exit_code,
         });
@@ -311,6 +333,7 @@ impl ProbeRun<'_> {
             timeout: Some(timeout),
             max_output_tokens,
             provider_output_tokens: self.provider_cap,
+            context_window: None,
             images: &[],
         };
         self.meter.requests.fetch_add(1, Ordering::SeqCst);

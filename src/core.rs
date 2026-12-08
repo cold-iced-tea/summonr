@@ -1247,6 +1247,14 @@ impl Core {
             &r.settings,
         )
         .map_err(RpcErr::invalid)?;
+        let context_windows = crate::plan::preview_context_windows(
+            &r.def,
+            &self.resolver(),
+            &self.cfg,
+            spec.model.as_deref(),
+            &r.settings,
+        )
+        .map_err(RpcErr::invalid)?;
         let attunement = crate::plan::preview_attunement(
             &r.def,
             &self.resolver(),
@@ -1301,6 +1309,7 @@ impl Core {
             "inputs": r.inputs, "model": r.model, "settings": r.settings,
             "bindings": bindings, "mana": r.def.mana, "effects": r.effects,
             "generation_caps": generation_caps,
+            "context_windows": context_windows,
             "attunement": attunement,
             "pricing": pricing_info,
             "authority": {"granted": r.grants, "missing": r.missing},

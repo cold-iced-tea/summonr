@@ -255,6 +255,7 @@ mod tests {
             timeout,
             max_output_tokens: None,
             provider_output_tokens: None,
+            context_window: None,
             images: &[],
         }
     }

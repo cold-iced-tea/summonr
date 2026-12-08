@@ -1644,6 +1644,58 @@ impl Run {
             );
             return Err(Fail::Failed(msg));
         }
+        let cap = backend::model_generation_cap(&self.core.cfg, &model, &settings, max_output_tokens)
+            .ok()
+            .flatten();
+        let context_window = backend::resolve_context_window(
+            &self.core.cfg,
+            &model,
+            &settings,
+            !self.io.offline() && !self.io.scripted(),
+            timeout,
+        );
+        let mut num_ctx = None;
+        if let Some(ctx) = context_window {
+            let schema_mode = level.and_then(|l| l.schema);
+            let estimated_prompt_tokens = backend::estimate_prompt_tokens(
+                &system,
+                &user,
+                m.schema.as_ref(),
+                schema_mode,
+                images.len(),
+            );
+            let output_allowance = cap.map_or(0, |c| c.tokens);
+            let required = estimated_prompt_tokens.saturating_add(output_allowance.max(1));
+            if required > ctx.tokens {
+                let msg = format!(
+                    "step {sid}: context_window_exceeded: estimated prompt (~{estimated_prompt_tokens} tokens at {} chars/token) + output allowance ({output_allowance} tokens) = {required} tokens exceeds `{model}` context window ({} tokens, from {})",
+                    backend::CHARS_PER_TOKEN_ESTIMATE,
+                    ctx.tokens,
+                    ctx.source,
+                );
+                self.emit(
+                    "model.refused",
+                    msg.clone(),
+                    json!({
+                        "step": sid,
+                        "model": model,
+                        "reason": "context_window_exceeded",
+                        "estimated_prompt_tokens": estimated_prompt_tokens,
+                        "output_allowance": output_allowance,
+                        "required_tokens": required,
+                        "context_window": ctx.tokens,
+                        "context_window_source": ctx.source,
+                        "chars_per_token": backend::CHARS_PER_TOKEN_ESTIMATE,
+                    }),
+                );
+                return Err(Fail::Failed(msg));
+            }
+            let output_room = cap.map_or(backend::UNCAPPED_OUTPUT_ROOM, |c| c.tokens);
+            num_ctx = Some(backend::ollama_num_ctx(
+                estimated_prompt_tokens.saturating_add(output_room),
+                ctx.tokens,
+            ));
+        }
         self.admit_request()?;
         self.models_used.lock().unwrap().insert(model.clone());
         let req = ChatReq {
@@ -1655,6 +1707,7 @@ impl Run {
             timeout,
             max_output_tokens,
             provider_output_tokens: self.core.cfg.provider_output_cap(&model),
+            context_window: num_ctx,
             images: &images,
         };
         let current_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
@@ -1669,12 +1722,11 @@ impl Run {
             current_cost,
         );
         let payload = backend::payload(&model, &req).map_err(Fail::Failed)?;
-        let cap = backend::model_generation_cap(&self.core.cfg, &model, &settings, max_output_tokens)
-            .ok()
-            .flatten();
         let enforcement = json!({
             "generation_cap": cap.map(|cap| cap.tokens),
             "generation_cap_source": cap.map(|cap| cap.source),
+            "context_window": context_window.map(|w| w.tokens),
+            "context_window_source": context_window.map(|w| w.source),
             "request_timeout_ms": timeout.map(|t| t.as_millis() as u64),
             "total_tokens": "reported after inference; an overrun rejects the result before dependent work",
         });
