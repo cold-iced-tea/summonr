@@ -63,6 +63,8 @@ pub struct ToolSpec {
     pub effect: &'static str,
     pub determinism: &'static str,
     pub description: &'static str,
+    /// Target argument names for writing/exec tools; empty for read/pure tools.
+    pub targets: &'static [&'static str],
 }
 const DATA_TOOLS: &[ToolSpec] = &[
     ToolSpec {
@@ -71,6 +73,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Checked integer arithmetic",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -78,6 +81,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Explicit typed comparisons",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -85,6 +89,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Read a JSON pointer with an explicit missing-value policy",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -92,6 +97,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Sorted object keys",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -99,6 +105,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Concatenate arrays",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -106,6 +113,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Bounded array slice",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -113,6 +121,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Stable typed ordering",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -120,6 +129,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Distinct JSON values",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -127,6 +137,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Trim Unicode whitespace",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -134,6 +145,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Literal text splitting",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -141,6 +153,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Join strings",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -148,6 +161,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Literal text replacement",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -155,6 +169,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Bounded pure transformation",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -162,6 +177,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Bounded predicate selection",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -169,6 +185,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Bounded pure reduction",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -176,6 +193,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Parse exact JSON and optionally validate it; no repair",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -183,6 +201,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Select named object fields; missing fields fail",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -190,6 +209,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Count array elements, object keys, or Unicode scalar values",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -197,6 +217,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Sum signed integers with checked overflow",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -204,6 +225,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Require an explicit boolean condition",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -211,6 +233,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "True only when every boolean in the array is true",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -218,6 +241,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "True when at least one boolean in the array is true",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -225,6 +249,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Explicit boolean logic (and, or, xor, not)",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -232,6 +257,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Conditional value selection without branching steps",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -239,6 +265,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Minimum of a non-empty homogeneous array",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -246,6 +273,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Maximum of a non-empty homogeneous array",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -253,6 +281,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Clamp a signed integer between min and max",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -260,6 +289,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Checked integer absolute value",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -267,6 +297,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Merge two objects with an explicit conflict policy",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -274,6 +305,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Return an object with one named field added or replaced",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -281,6 +313,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Return an object with named fields removed",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -288,6 +321,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Sorted key/value entries of an object",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -295,6 +329,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Build an object from key/value entries; duplicate keys fail",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -302,6 +337,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "SHA-256 hex digest of UTF-8 text",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -309,6 +345,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Canonical sorted-key JSON string of a value",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -316,6 +353,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Substring or array-element containment check",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -323,6 +361,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Literal string prefix check",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -330,6 +369,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Literal string suffix check",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -337,6 +377,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Unicode lowercase or uppercase conversion",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -344,6 +385,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Split text into bounded lines, optionally numbered",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -351,6 +393,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "First non-null element, or null",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -358,6 +401,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "First object for each combination of the named fields",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -365,6 +409,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Concatenate an array of arrays, one level",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -372,6 +417,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Bounded integer sequence from start up to end by step",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -379,6 +425,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Index of the first equal (or containing) element, or null",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -386,6 +433,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Decode a bounded tagged base64 JSON result line from worker output",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -393,6 +441,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Validate unified diff paths and modes, refusing absolute paths, `..`, `.git`, and symlinks",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -400,6 +449,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Return paths not matching or nested beneath any owned path boundary",
+        targets: &[],
     },
     ToolSpec {
         reagent: "data",
@@ -407,6 +457,23 @@ const DATA_TOOLS: &[ToolSpec] = &[
         effect: "pure",
         determinism: "deterministic",
         description: "Flag added diff lines that contain unverifiable test, CI, or approval claims",
+        targets: &[],
+    },
+    ToolSpec {
+        reagent: "data",
+        name: "choose",
+        effect: "pure",
+        determinism: "deterministic",
+        description: "Choose one member from a literal list or map declared in the ritual",
+        targets: &[],
+    },
+    ToolSpec {
+        reagent: "data",
+        name: "name_segment",
+        effect: "pure",
+        determinism: "deterministic",
+        description: "Validate a single lowercase filename segment matching ^[a-z0-9][a-z0-9._-]{0,63}$ with no `..`",
+        targets: &[],
     },
 ];
 const MAIL_TOOLS: &[ToolSpec] = &[
@@ -416,6 +483,7 @@ const MAIL_TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "List the newest messages in a folder",
+        targets: &[],
     },
     ToolSpec {
         reagent: "mail",
@@ -423,6 +491,7 @@ const MAIL_TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "Read one selected message",
+        targets: &[],
     },
     ToolSpec {
         reagent: "mail",
@@ -430,6 +499,7 @@ const MAIL_TOOLS: &[ToolSpec] = &[
         effect: "idempotent write",
         determinism: "deterministic",
         description: "Move one selected message to a folder",
+        targets: &["message", "folder"],
     },
     ToolSpec {
         reagent: "mail",
@@ -437,6 +507,7 @@ const MAIL_TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "Report which folder a selected message is in now",
+        targets: &[],
     },
 ];
 
@@ -566,10 +637,19 @@ fn reagent(name: &str) -> Option<&'static dyn Reagent> {
 pub fn all_tools() -> impl Iterator<Item = &'static ToolSpec> {
     REAGENTS.iter().flat_map(|r| r.tools())
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolTargets {
+    /// Specific top-level argument names that are write targets.
+    Named(Vec<String>),
+    /// Every argument is a target (safe default for undeclared MCP/Wasm writes).
+    All,
+}
+
+#[derive(Clone, Debug)]
 pub struct ToolMeta {
     pub effect: &'static str,
     pub determinism: &'static str,
+    pub targets: ToolTargets,
 }
 
 impl From<&'static ToolSpec> for ToolMeta {
@@ -577,6 +657,7 @@ impl From<&'static ToolSpec> for ToolMeta {
         Self {
             effect: s.effect,
             determinism: s.determinism,
+            targets: ToolTargets::Named(s.targets.iter().map(|&t| t.to_string()).collect()),
         }
     }
 }
@@ -602,9 +683,18 @@ pub fn tool_meta(
             "read" => "read",
             _ => "write",
         };
+        let targets = if effect == "read" {
+            ToolTargets::Named(Vec::new())
+        } else {
+            match &t.targets {
+                Some(list) => ToolTargets::Named(list.clone()),
+                None => ToolTargets::All,
+            }
+        };
         return Some(ToolMeta {
             effect,
             determinism: "external",
+            targets,
         });
     }
     let wasm = cfg?.wasm_reagents.get(reagent_name)?;
@@ -614,9 +704,18 @@ pub fn tool_meta(
         "read" => ("read", "deterministic over live state"),
         _ => ("write", "external"),
     };
+    let targets = if matches!(effect, "pure" | "read") {
+        ToolTargets::Named(Vec::new())
+    } else {
+        match &t.targets {
+            Some(list) => ToolTargets::Named(list.clone()),
+            None => ToolTargets::All,
+        }
+    };
     Some(ToolMeta {
         effect,
         determinism,
+        targets,
     })
 }
 pub fn tools_of(name: &str) -> Vec<&'static str> {

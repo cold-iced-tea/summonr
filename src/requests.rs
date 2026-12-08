@@ -609,6 +609,8 @@ pub struct Grant {
     pub on: BTreeMap<String, String>,
     #[serde(default)]
     pub into: BTreeMap<String, String>,
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 #[derive(Deserialize)]

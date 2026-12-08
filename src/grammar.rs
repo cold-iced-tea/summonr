@@ -1285,11 +1285,14 @@ fn validate_command_constraints(
         confirm: true,
         expected_hash: op.expected_hash.clone(),
         presence: op.presence.clone(),
+        scopes: op.scopes.clone(),
+        on: op.on.clone(),
+        into: op.into.clone(),
         ..Op::default()
     })) {
         return Err(cur.err(
             cur.clause_index("confirm"),
-            "confirm takes the ritual name, the optional hash, and JSON output",
+            "confirm takes the ritual name, optional grant scopes, optional hash, and JSON output",
             "allow RITUAL --confirm [--hash H]",
         ));
     }
@@ -2188,6 +2191,7 @@ mod tests {
         ),
         ("grant inbox-rite from mail version 2 all", "allow inbox-rite --from mail --version 2 --all"),
         ("grant inbox-rite confirm", "allow inbox-rite --confirm"),
+        ("grant inbox-rite from mail all confirm", "allow inbox-rite --from mail --all --confirm"),
         ("grant inbox-rite confirm hash reviewed", "allow inbox-rite --confirm --hash reviewed"),
         ("grant confirm confirm hash reviewed", "allow confirm --confirm --hash reviewed"),
         ("grant hash from file selecting read_text on root=/tmp hash reviewed",

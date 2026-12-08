@@ -506,7 +506,7 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
         "inscribe" => cli::grimoire::inscribe_command(op, client),
         "efface" => cli::grimoire::efface_command(op, client),
         "grimoire" => cli::grimoire::grimoire_command(op, client),
-        "grant" if op.confirm => cli::grants::grant_confirm_command(op, style, client),
+        "grant" if op.confirm && op.scopes.is_empty() => cli::grants::grant_confirm_command(op, style, client),
         "grant" if op.positionals.first().is_some_and(|name| name == "list") && op.scopes.is_empty() => {
             cli::grants::grant_list_command(op, client)
         }

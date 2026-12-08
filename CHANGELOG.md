@@ -4,6 +4,10 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Write targets cannot come from raw model output.** At compile time, Summonr now refuses any write operation whose target argument (`file` `root`/`path`, `git` `repo`/`branch`/`path` and `git.apply_patch` `patch`, `gh` `repo`/`number`/`branch`, `http` `url`/`auth`/`headers`, `mail` `message`/`folder`, `cmd.write` `command`/target `params`, `colab` target args, `trial.run` `repo`/`worktree`, or every argument of a config-declared MCP/Wasm/command write unless `targets:` is set in `config.yaml`) depends on raw model output—including through `each`, child ritual inputs/returns, or model-dependent `if` branches. `hold: true` does not waive the check. Endorse a model's choice via a schema `enum`, the new pure `data.choose` op (from a literal list or map in the ritual), or the new pure `data.name_segment` op (`^[a-z0-9][a-z0-9._-]{0,63}$`, lowercase-only, no `..`, allowed once inside a literal path template); or opt out explicitly on a step with `open_target: true` (`unwarded_target: true`), which is surfaced in `preview`, `contract`, and `proposal show` and requires owner `--confirm` on `summonr allow` and `grant_confirm`. Endorsed values still cannot drive `hold`.
+
 ### Added
 
 - **Multi-resource spending pools & watermarks.** Pools under `pools:` in `config.yaml` can now declare `tokens:`, `requests:`, and `time:` budgets in addition to (or instead of) `cost:`, with the same mandatory matching and dispatch-time reservation so parallel runs cannot overspend. Pools default to `warn_at: [50, 80]`: the first time a pool crosses each threshold in its rolling window, Summonr appends a `pool.watermark` event on the crossing run (sealed into its epitaph), writes a signed `pool.watermark` warning to `audit_log`, and shows it in `summonr pool list`. Schema migration 10 adds per-resource reservation columns to `pool_draws` and the `pool_watermarks` table.

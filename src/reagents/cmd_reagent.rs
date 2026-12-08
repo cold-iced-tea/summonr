@@ -26,6 +26,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "List the configured command names, effects, and parameter names",
+        targets: &[],
     },
     ToolSpec {
         reagent: "cmd",
@@ -33,6 +34,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "Run a configured read-only command with validated parameters; never uses a shell",
+        targets: &[],
     },
     ToolSpec {
         reagent: "cmd",
@@ -40,6 +42,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "deterministic over live state",
         description: "Run a configured write command with validated parameters; never uses a shell",
+        targets: &["command", "params"],
     },
 ];
 
@@ -532,6 +535,7 @@ mod tests {
                     },
                 )]),
                 allow_nonzero: false,
+                targets: None,
                 digest_command: None,
                 env: None,
                 env_optional: Vec::new(),
@@ -548,6 +552,7 @@ mod tests {
                 effect: "read".into(),
                 params: BTreeMap::new(),
                 allow_nonzero: false,
+                targets: None,
                 digest_command: None,
                 env: None,
                 env_optional: Vec::new(),
@@ -569,6 +574,7 @@ mod tests {
                 effect: "write".into(),
                 params: BTreeMap::new(),
                 allow_nonzero: false,
+                targets: None,
                 digest_command: Some("read-state".into()),
                 env: None,
                 env_optional: Vec::new(),

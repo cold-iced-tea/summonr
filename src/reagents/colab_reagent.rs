@@ -30,6 +30,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "read",
         determinism: "deterministic over live state",
         description: "List active Colab runtimes with only name, accelerator, and state (never connectionInfo or proxy tokens)",
+        targets: &[],
     },
     ToolSpec {
         reagent: "colab",
@@ -37,6 +38,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "external",
         description: "Create a Colab runtime with bounded retries on DEADLINE_EXCEEDED/FAILED_PRECONDITION and optional fallback accelerator",
+        targets: &["accelerator", "fallback_accelerator", "shape"],
     },
     ToolSpec {
         reagent: "colab",
@@ -44,6 +46,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "external",
         description: "Upload a file from the configured upload_root to a Colab runtime, keeping the runtime proxy token internal",
+        targets: &["runtime", "local_path", "remote_path"],
     },
     ToolSpec {
         reagent: "colab",
@@ -51,6 +54,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "external",
         description: "Download a file from a Colab runtime into the configured download_root, keeping the runtime proxy token internal",
+        targets: &["runtime", "local_path", "remote_path"],
     },
     ToolSpec {
         reagent: "colab",
@@ -58,6 +62,7 @@ const TOOLS: &[ToolSpec] = &[
         effect: "write",
         determinism: "external",
         description: "Execute code in a Colab session, reattaching with the same executionId on DEADLINE_EXCEEDED until done",
+        targets: &["runtime", "session"],
     },
 ];
 

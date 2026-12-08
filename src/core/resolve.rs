@@ -15,6 +15,56 @@ impl Core {
         }
     }
 
+    fn unpinned_open_target_child(&self, def: &Ritual) -> Result<Option<String>, RpcErr> {
+        fn walk(
+            db: &Connection,
+            steps: &[ritual::Step],
+            depth: u32,
+            max_depth: u32,
+            visiting: &mut HashSet<(String, Option<u32>)>,
+        ) -> Result<Option<String>, RpcErr> {
+            for s in steps {
+                if let Some(child_name) = &s.ritual {
+                    let key = (child_name.clone(), s.version);
+                    if depth < max_depth && !visiting.contains(&key) {
+                        if let Some((_, _, child_def)) = Store::ritual_in(db, child_name, s.version)? {
+                            if s.version.is_none()
+                                && !grants::open_target_steps(
+                                    db,
+                                    &child_def,
+                                    max_depth.saturating_sub(depth + 1),
+                                )?
+                                .is_empty()
+                            {
+                                return Ok(Some(child_name.clone()));
+                            }
+                            visiting.insert(key.clone());
+                            let hit = walk(db, &child_def.steps, depth + 1, max_depth, visiting)?
+                                .or(walk(db, &child_def.finally, depth + 1, max_depth, visiting)?);
+                            visiting.remove(&key);
+                            if hit.is_some() {
+                                return Ok(hit);
+                            }
+                        }
+                    }
+                }
+                for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+                    if let Some(hit) = walk(db, sub, depth, max_depth, visiting)? {
+                        return Ok(Some(hit));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        let db = self.db.lock().unwrap();
+        let max_depth = self.cfg.max_depth();
+        let mut visiting = HashSet::new();
+        if let Some(hit) = walk(&db, &def.steps, 0, max_depth, &mut visiting)? {
+            return Ok(Some(hit));
+        }
+        walk(&db, &def.finally, 0, max_depth, &mut visiting)
+    }
+
     pub(super) fn load_file(&self, path: &Path) -> Result<Ritual, RpcErr> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
@@ -168,12 +218,29 @@ impl Core {
         let effects =
             ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
                 .map_err(|errs| {
+                    let migration_note = if errs
+                        .iter()
+                        .any(|e| e.contains("the write target depends on model output"))
+                    {
+                        "\nnote: this saved ritual fails the write-target check; edit the definition as shown above and inscribe a new version (`summonr inscribe FILE --replace`), then confirm or issue fresh grants."
+                    } else {
+                        ""
+                    };
                     RpcErr::invalid(format!(
-                        "ritual `{}` is not valid:\n  {}",
+                        "ritual `{}` is not valid:\n  {}{migration_note}",
                         def.ritual,
                         errs.join("\n  ")
                     ))
                 })?;
+        // Refuse legacy unpinned child references (`version: None`) that reach an
+        // `open_target` step, since a later child version could add an unwarded
+        // write without changing the parent's content hash or re-confirming grants.
+        if let Some(unpinned) = self.unpinned_open_target_child(&def)? {
+            return Err(RpcErr::conflict(format!(
+                "ritual `{}` reaches an unwarded write target (`open_target: true`) through unpinned child `{unpinned}`. Re-inscribe `{}` (`summonr inscribe FILE --replace`) to pin the child version and confirm with `summonr allow {} --confirm`.",
+                def.ritual, def.ritual, def.ritual
+            )));
+        }
         let mut def = def;
         fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
             match (a, b) {

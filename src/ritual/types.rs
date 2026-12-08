@@ -12,6 +12,8 @@ pub struct Effect {
     pub determinism: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unbound: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open_target: bool,
     /// How the effect is verified and whether it may be held for approval.
     pub notes: Vec<String>,
 }
@@ -318,7 +320,33 @@ pub(super) fn operation_output_type(
         | "data.replace"
         | "data.sha256"
         | "data.canonical_json"
-        | "data.case" => Ty::Str,
+        | "data.case"
+        | "data.name_segment" => Ty::Str,
+        "data.choose" => match args.and_then(|a| a.get("from")) {
+            Some(Value::Array(items)) if !items.is_empty() => {
+                if items.iter().all(Value::is_string) {
+                    Ty::Str
+                } else if items.iter().all(|v| v.is_i64() || v.is_u64()) {
+                    Ty::Int
+                } else if items.iter().all(Value::is_boolean) {
+                    Ty::Bool
+                } else {
+                    Ty::Any
+                }
+            }
+            Some(Value::Object(map)) if !map.is_empty() => {
+                if map.values().all(Value::is_string) {
+                    Ty::Str
+                } else if map.values().all(|v| v.is_i64() || v.is_u64()) {
+                    Ty::Int
+                } else if map.values().all(Value::is_boolean) {
+                    Ty::Bool
+                } else {
+                    Ty::Any
+                }
+            }
+            _ => Ty::Any,
+        },
         "data.keys" | "data.split" | "data.lines" | "data.paths_outside" | "git.repos" => Ty::List(Box::new(Ty::Str)),
         "data.decode_result" => closed_obj([
             ("found", Ty::Bool),

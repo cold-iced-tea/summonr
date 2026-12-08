@@ -13,6 +13,7 @@ const TOOLS: &[ToolSpec] = &[ToolSpec {
     effect: reagent::EXEC_EFFECT,
     determinism: "deterministic over live state",
     description: "Run the repository's configured test command in its main checkout or a listed worktree",
+    targets: &["repo", "worktree"],
 }];
 
 /// The most a tail may hold, so it fits in a 1024-byte message with room for a prefix.

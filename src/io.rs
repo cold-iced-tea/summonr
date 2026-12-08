@@ -1127,7 +1127,7 @@ mod tests {
                 command: vec!["touch".into(), marker.to_string_lossy().into_owned()],
                 tools: [(
                     "send".to_string(),
-                    crate::util::McpToolConfig { effect: "write".into(), description: None },
+                    crate::util::McpToolConfig { effect: "write".into(), description: None, targets: None },
                 )]
                 .into_iter()
                 .collect(),

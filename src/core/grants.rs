@@ -2,6 +2,86 @@
 
 use super::*;
 
+type ChildKey = (String, Option<u32>);
+type MemoKey = (String, Option<u32>, u32);
+
+struct OpenTargetWalk<'a> {
+    db: &'a Connection,
+    max_depth: u32,
+    visiting: HashSet<ChildKey>,
+    memo: HashMap<MemoKey, (u32, Vec<String>)>,
+}
+
+impl OpenTargetWalk<'_> {
+    fn collect(
+        &mut self,
+        steps: &[ritual::Step],
+        prefix: &str,
+        depth: u32,
+        out: &mut Vec<String>,
+    ) -> Result<(), RpcErr> {
+        for (idx, s) in steps.iter().enumerate() {
+            let step_name = s.id.clone().unwrap_or_else(|| format!("#{}", idx + 1));
+            let at = if prefix.is_empty() {
+                step_name
+            } else {
+                format!("{prefix}{step_name}")
+            };
+            if s.open_target {
+                let label = match &s.operation {
+                    Some(op) => format!("{at} ({op})"),
+                    None => at.clone(),
+                };
+                out.push(label);
+            }
+            if let Some(child_name) = &s.ritual {
+                let key = (child_name.clone(), s.version);
+                let memo_key = (child_name.clone(), s.version, depth);
+                if depth < self.max_depth && !self.visiting.contains(&key) {
+                    let cached = if let Some(entry) = self.memo.get(&memo_key) {
+                        Some(entry.clone())
+                    } else if let Some((ver, _, child_def)) =
+                        Store::ritual_in(self.db, child_name, s.version)?
+                    {
+                        self.visiting.insert(key.clone());
+                        let mut rel = Vec::new();
+                        self.collect(&child_def.steps, "", depth + 1, &mut rel)?;
+                        self.collect(&child_def.finally, "finally/", depth + 1, &mut rel)?;
+                        self.visiting.remove(&key);
+                        self.memo.insert(memo_key, (ver, rel.clone()));
+                        Some((ver, rel))
+                    } else {
+                        None
+                    };
+                    if let Some((ver, rel)) = cached {
+                        let child_prefix = format!("{at} > {child_name} v{ver} / ");
+                        for item in rel {
+                            out.push(format!("{child_prefix}{item}"));
+                        }
+                    }
+                }
+            }
+            for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+                self.collect(sub, prefix, depth, out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn open_target_steps(db: &Connection, def: &ritual::Ritual, max_depth: u32) -> Result<Vec<String>, RpcErr> {
+    let mut walk = OpenTargetWalk {
+        db,
+        max_depth,
+        visiting: HashSet::new(),
+        memo: HashMap::new(),
+    };
+    let mut out = Vec::new();
+    walk.collect(&def.steps, "", 0, &mut out)?;
+    walk.collect(&def.finally, "finally/", 0, &mut out)?;
+    Ok(out)
+}
+
 impl Core {
     pub(super) fn grant_atoms(&self, p: &requests::Grant) -> Result<Vec<Grant>, RpcErr> {
         let scopes = &p.scopes;
@@ -50,17 +130,34 @@ impl Core {
         let p: requests::Grant = decode(p)?;
         let ritual = p.ritual.as_str();
         let atoms = self.grant_atoms(&p)?;
-        let hash = {
+        let (hash, open_steps) = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(storage_error)?;
-            Self::org_authorize_grants(&tx, &audit::current_actor(), "grant", ritual, &atoms)?;
-            let (_, hash, _) = Store::ritual_in(&tx, ritual, None)?
+            let actor = audit::current_actor();
+            Self::org_authorize_grants(&tx, &actor, "grant", ritual, &atoms)?;
+            let (_, hash, def) = Store::ritual_in(&tx, ritual, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;
             Self::check_grant_hash(expected_hash.or(p.expected_hash.as_deref()), &hash)?;
             if !Self::pending_bindings(&tx, ritual, &hash)?.is_empty() {
                 return Err(RpcErr::conflict(format!(
                     "grants suspended after a change. Review with `allow {ritual} --confirm`."
                 )).with(json!({"current_hash": hash})));
+            }
+            let open_steps = open_target_steps(&tx, &def, self.cfg.max_depth())?;
+            if !open_steps.is_empty() {
+                if !p.confirm {
+                    return Err(RpcErr::conflict(format!(
+                        "ritual `{ritual}` has unwarded write targets (`open_target: true` / `unwarded_target: true`) on step(s): {}. Pass `--confirm` (or `confirm`) to grant it.",
+                        open_steps.join(", ")
+                    )).with(json!({"open_target_steps": open_steps, "current_hash": hash})));
+                }
+                if !actor.starts_with("local:") {
+                    return Err(RpcErr::new(
+                        "not_authorized",
+                        4,
+                        "confirming unwarded write targets requires the owner on the local unsigned socket",
+                    ));
+                }
             }
             for g in &atoms {
                 tx.execute(
@@ -73,11 +170,15 @@ impl Core {
                     ],
                 ).map_err(storage_error)?;
             }
-            self.audit_mutation(&tx, "grant.add", ritual, json!({"granted": atoms, "hash": hash}))?;
+            self.audit_mutation(&tx, "grant.add", ritual, json!({"granted": atoms, "hash": hash, "open_target_steps": open_steps}))?;
             tx.commit().map_err(storage_error)?;
-            hash
+            (hash, open_steps)
         };
-        Ok(json!({"ritual": ritual, "granted": atoms, "hash": hash}))
+        let mut resp = json!({"ritual": ritual, "granted": atoms, "hash": hash});
+        if !open_steps.is_empty() {
+            resp["open_target_steps"] = json!(open_steps);
+        }
+        Ok(resp)
     }
 
     pub(super) fn check_grant_hash(expected: Option<&str>, current: &str) -> Result<(), RpcErr> {
@@ -106,7 +207,7 @@ impl Core {
         let actor = audit::current_actor();
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
-        let ((version, hash, current), pending) = {
+        let ((version, hash, current), pending, open_steps) = {
             let db = self.db.lock().unwrap();
             if !actor.starts_with("local:")
                 && matches!(Self::org_mode_in(&db), Ok(org::OrgMode::Off | org::OrgMode::Initialized))
@@ -117,6 +218,14 @@ impl Core {
             let current = Store::ritual_in(&db, name, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
             Self::check_grant_hash(p.expected_hash.as_deref(), &current.1)?;
+            let open_steps = open_target_steps(&db, &current.2, self.cfg.max_depth())?;
+            if !open_steps.is_empty() && !actor.starts_with("local:") {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    "confirming unwarded write targets requires the owner on the local unsigned socket",
+                ));
+            }
             let pending = Self::pending_bindings(&db, name, &current.1)?;
             Self::org_authorize_grants(&db, &actor, "grant_confirm", name, pending.iter().map(|(grant, _)| grant))?;
             if pending.is_empty() {
@@ -124,13 +233,17 @@ impl Core {
                     "SELECT EXISTS(SELECT 1 FROM grants WHERE ritual=?1 AND ritual_hash=?2)",
                     params![name, current.1], |row| row.get(0),
                 ).map_err(storage_error)?;
-                return Ok(json!({
+                let mut resp = json!({
                     "ritual": name, "hash": current.1, "version": current.0,
                     "pending": [], "confirmed": [], "effect_diff": [],
                     "approved": false, "next": null, "active": active,
-                }));
+                });
+                if !open_steps.is_empty() {
+                    resp["open_target_steps"] = json!(open_steps);
+                }
+                return Ok(resp);
             }
-            (current, pending)
+            (current, pending, open_steps)
         };
         let resolver = self.resolver();
         let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
@@ -158,17 +271,29 @@ impl Core {
         let grants: Vec<_> = pending.iter().map(|(grant, _)| grant).collect();
         if p.expected_hash.is_none() {
             let command = format!("summonr allow {name} --confirm --hash {hash}");
-            return Ok(json!({
+            let mut resp = json!({
                 "ritual": name, "hash": hash, "version": version, "pending": grants,
                 "confirmed": [], "effect_diff": diffs, "approved": false,
                 "next": command, "confirm_command": command,
-            }));
+            });
+            if !open_steps.is_empty() {
+                resp["open_target_steps"] = json!(open_steps);
+            }
+            return Ok(resp);
         }
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
-        let (_, latest_hash, _) = Store::ritual_in(&tx, name, None)?
+        let (_, latest_hash, latest_def) = Store::ritual_in(&tx, name, None)?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
         Self::check_grant_hash(Some(&hash), &latest_hash)?;
+        let open_steps = open_target_steps(&tx, &latest_def, self.cfg.max_depth())?;
+        if !open_steps.is_empty() && !actor.starts_with("local:") {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "confirming unwarded write targets requires the owner on the local unsigned socket",
+            ));
+        }
         if Self::pending_bindings(&tx, name, &hash)? != pending {
             return Err(RpcErr::conflict(format!(
                 "the grants changed. Review with `allow {name} --confirm` and retry."
@@ -184,14 +309,19 @@ impl Core {
         let detail = json!({
             "ritual": name, "hash": hash, "confirmed": grants,
             "from_hashes": pending.iter().map(|(_, old)| old).collect::<BTreeSet<_>>(),
+            "open_target_steps": open_steps,
         });
         audit::append_audit_tx(&tx, &self.key, &actor, "grant.confirm", name, "ok", &detail)
             .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
-        Ok(json!({
+        let mut resp = json!({
             "ritual": name, "hash": hash, "version": version, "pending": [],
             "confirmed": grants, "effect_diff": diffs, "approved": true, "next": null,
-        }))
+        });
+        if !open_steps.is_empty() {
+            resp["open_target_steps"] = json!(open_steps);
+        }
+        Ok(resp)
     }
 
     pub(super) fn grant_list(&self, p: Value) -> Result<Value, RpcErr> {
@@ -348,10 +478,19 @@ impl Core {
             .map(|g| g.describe())
             .collect();
         let pinned_work = self.latest_pinned_work(name, version)?;
+        let mut contract_warnings: Vec<String> = pinned_work_warnings(&pinned_work).collect();
+        for e in &effects {
+            if e.open_target {
+                contract_warnings.push(format!(
+                    "step {} ({}): unwarded write target (`open_target: true` / `unwarded_target: true`); write target may depend on model output",
+                    e.step, e.what
+                ));
+            }
+        }
         Ok(json!({
             "ritual": name, "version": version, "hash": hash, "description": def.description,
             "language_version": def.language_version, "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "return_types": return_types, "output_schema": def.output_schema, "mana": def.mana,
-            "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism":e.determinism, "unbound":e.unbound, "notes": e.notes})).collect::<Vec<_>>(),
+            "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism":e.determinism, "unbound":e.unbound, "open_target":e.open_target, "notes": e.notes})).collect::<Vec<_>>(),
             "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| {
                 let mut site = json!({"step": e.step, "model": e.what});
                 if let Some(w) = crate::backend::resolve_context_window(
@@ -368,7 +507,7 @@ impl Core {
             }).collect::<Vec<_>>(),
             "execution_class": if effects.iter().any(|e| e.kind == "model") {"model_dependent"} else if effects.iter().all(|e| e.effect == "pure") {"pure_deterministic"} else {"deterministic_with_io"},
             "pinned_work": pinned_work,
-            "warnings": pinned_work_warnings(&pinned_work).collect::<Vec<_>>(),
+            "warnings": contract_warnings,
             "authority": if missing.is_empty() { json!("granted") } else { json!({"missing": missing, "note": "Only the user can grant authority; ask them."}) },
             "baseline": self.baseline(name, version)?.map(|baseline| {
                 let account = &baseline["account"];
