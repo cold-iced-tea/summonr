@@ -12,8 +12,8 @@ fn env_fixture(name: &str) -> Value {
 }
 
 fn realm_fixture() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/realm/pandaemonium.yaml");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/realm/pandaemonium.yaml");
     std::fs::read_to_string(path).unwrap()
 }
 
@@ -23,7 +23,7 @@ fn demo_script_text() -> String {
 }
 
 fn sample_realm() -> panels_model::Realm {
-    let env = Envelopes {
+    let mut env = Envelopes {
         familiars: env_fixture("familiars.json"),
         active: env_fixture("active.json"),
         ended: env_fixture("ended.json"),
@@ -31,6 +31,9 @@ fn sample_realm() -> panels_model::Realm {
         chain: env_fixture("chain.json"),
         status: env_fixture("status.json"),
     };
+    env.familiars["data"].as_array_mut().unwrap().push(
+        serde_json::json!({"name": "andromalius", "created": 1796691850000_i64}),
+    );
     let rf = parse_realm(&realm_fixture()).unwrap();
     build_realm(&env, Some(Ok(rf)))
 }
@@ -49,7 +52,11 @@ fn demo_sets_flag_and_never_changes_real_counts() {
 
     assert!(realm.demo);
     assert_eq!(
-        realm.slots.iter().map(|s| s.active_runs).collect::<Vec<_>>(),
+        realm
+            .slots
+            .iter()
+            .map(|s| s.active_runs)
+            .collect::<Vec<_>>(),
         real_runs_before
     );
     assert_eq!(
@@ -65,10 +72,7 @@ fn demo_sets_flag_and_never_changes_real_counts() {
         .find(|s| s.familiar == "andromalius")
         .unwrap();
     assert!(andro.demo_spoke_lit);
-    assert_eq!(
-        andro.demo_imps,
-        vec![ImpDot { cap: 2, at_work: 1 }]
-    );
+    assert_eq!(andro.demo_imps, vec![ImpDot { cap: 2, at_work: 1 }]);
     assert!(!realm.demo_feed.is_empty());
     assert_eq!(realm.demo_feed[0].who, "Andromalius");
 }

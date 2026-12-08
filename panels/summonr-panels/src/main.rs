@@ -95,11 +95,19 @@ fn register_fonts(cx: &App) -> PanelFonts {
     PanelFonts {
         display: pick(&["IM FELL English", "IM Fell English"], "serif"),
         small_caps: pick(
-            &["IM FELL English SC", "IM Fell English SC", "IM FELL English"],
+            &[
+                "IM FELL English SC",
+                "IM Fell English SC",
+                "IM FELL English",
+            ],
             "serif",
         ),
         mono: pick(
-            &["JetBrains Mono", "JetBrainsMono Nerd Font", "DejaVu Sans Mono"],
+            &[
+                "JetBrains Mono",
+                "JetBrainsMono Nerd Font",
+                "DejaVu Sans Mono",
+            ],
             "monospace",
         ),
     }
@@ -264,12 +272,18 @@ impl Render for CircleView {
             .track_focus(&self.focus)
             .size_full()
             .on_key_down(cx.listener(Self::handle_key))
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, e, _, cx| v.handle_click(e, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, e, _, cx| v.handle_click(e, cx)),
+            )
             .child(content)
     }
 }
 
-fn initial_placeholder_realm(realm_file: Option<Result<RealmFile, RealmError>>, demo: bool) -> Realm {
+fn initial_placeholder_realm(
+    realm_file: Option<Result<RealmFile, RealmError>>,
+    demo: bool,
+) -> Realm {
     let (plain, title, notice) = match realm_file {
         Some(Ok(rf)) => (false, rf.name, None),
         Some(Err(err)) => (true, "Summonr".to_string(), Some(err.to_string())),
@@ -285,6 +299,8 @@ fn initial_placeholder_realm(realm_file: Option<Result<RealmFile, RealmError>>, 
         plain,
         notice,
         demo,
+        active_runs: Vec::new(),
+        graveyard_runs: Vec::new(),
         demo_feed: Vec::new(),
     }
 }
@@ -368,7 +384,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn cli_args_accept_only_circle_and_optional_demo() {
-        assert_eq!(parse_cli_args(&["circle".into()]), Ok(CliArgs { demo: false }));
+        assert_eq!(
+            parse_cli_args(&["circle".into()]),
+            Ok(CliArgs { demo: false })
+        );
         assert_eq!(
             parse_cli_args(&["circle".into(), "--demo".into()]),
             Ok(CliArgs { demo: true })
@@ -395,7 +414,7 @@ mod tests {
                     name: "alpha".into(),
                     twin: None,
                     familiar: "alpha".into(),
-                    seated: true,
+                    revoked: false,
                     motif: None,
                     active_runs: 1,
                     petitions: 1,
@@ -417,6 +436,8 @@ mod tests {
                 plain: true,
                 notice: None,
                 demo: false,
+                active_runs: Vec::new(),
+                graveyard_runs: Vec::new(),
                 demo_feed: Vec::new(),
             };
             let win = cx

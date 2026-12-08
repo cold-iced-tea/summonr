@@ -187,8 +187,8 @@ fn slot_initial(slot: &Slot) -> char {
 }
 
 fn slot_status(slot: &Slot, plain: bool) -> (String, Ink) {
-    if !slot.seated {
-        return ("not yet raised".to_string(), Ink::Faint);
+    if slot.revoked {
+        return ("revoked".to_string(), Ink::Faint);
     }
     if slot.petitions > 0 {
         let noun = if slot.petitions == 1 {
@@ -216,11 +216,7 @@ fn pad_rect(r: (f32, f32, f32, f32), px_pad: f32, py_pad: f32) -> (f32, f32, f32
 
 /// Ray parameter `t` where ray `origin + t * dir` enters `rect` (or `None` if it
 /// misses or only intersects at `t < 0`).
-fn ray_enter_rect(
-    origin: (f32, f32),
-    dir: (f32, f32),
-    rect: (f32, f32, f32, f32),
-) -> Option<f32> {
+fn ray_enter_rect(origin: (f32, f32), dir: (f32, f32), rect: (f32, f32, f32, f32)) -> Option<f32> {
     let mut t_min = f32::NEG_INFINITY;
     let mut t_max = f32::INFINITY;
 
@@ -469,7 +465,11 @@ pub fn layout_circle(
         } else if n <= 8 {
             15.0
         } else if n <= 12 {
-            if h >= 700.0 { 15.0 } else { 11.5 }
+            if h >= 700.0 {
+                15.0
+            } else {
+                11.5
+            }
         } else if h >= 700.0 {
             13.0
         } else {
@@ -526,30 +526,20 @@ pub fn layout_circle(
             } else {
                 0.0
             };
-            let mut text_block = (
-                lb.x,
-                (lb.y - lift).max(2.0),
-                lb.x + lb.w,
-                lb.y + lb.h,
-            );
+            let mut text_block = (lb.x, (lb.y - lift).max(2.0), lb.x + lb.w, lb.y + lb.h);
             if show_details {
                 let mut detail_y = lb.y + lb.h + 2.0;
                 if let Some(twin) = &slot.twin {
                     if !realm.plain {
                         let tw = approx_text_width(twin, 11.0);
-                        text_block = union_rect(
-                            text_block,
-                            (lb.x, detail_y, lb.x + tw, detail_y + 13.2),
-                        );
+                        text_block =
+                            union_rect(text_block, (lb.x, detail_y, lb.x + tw, detail_y + 13.2));
                         detail_y += 14.0;
                     }
                 }
                 let (status_text, _) = slot_status(slot, realm.plain);
                 let sw = approx_text_width(&status_text, 11.0);
-                text_block = union_rect(
-                    text_block,
-                    (lb.x, detail_y, lb.x + sw, detail_y + 13.2),
-                );
+                text_block = union_rect(text_block, (lb.x, detail_y, lb.x + sw, detail_y + 13.2));
             }
 
             prepared.push(PreparedSlot {
@@ -628,8 +618,8 @@ pub fn layout_circle(
     items.extend(header_items);
 
     // Core torus and centre labels.
-    let total_active: u32 = realm.magus.active_runs
-        + realm.slots.iter().map(|s| s.active_runs).sum::<u32>();
+    let total_active: u32 =
+        realm.magus.active_runs + realm.slots.iter().map(|s| s.active_runs).sum::<u32>();
     let has_active = total_active > 0
         || realm
             .slots
@@ -761,7 +751,7 @@ pub fn layout_circle(
             if ps.show_full_seal {
                 let plate = seal_with_initial(slot.motif.as_ref(), slot_initial(slot));
                 let plate_w = 13.0 * 7.2;
-                let plate_ink = if !slot.seated { Ink::Faint } else { Ink::Dim };
+                let plate_ink = if slot.revoked { Ink::Faint } else { Ink::Dim };
                 for (row_idx, row) in plate.iter().enumerate() {
                     items.push(Item::Text {
                         x: sx - plate_w * 0.5,
@@ -802,7 +792,7 @@ pub fn layout_circle(
                 }
             }
 
-            let name_ink = if !slot.seated { Ink::Faint } else { Ink::Ink };
+            let name_ink = if slot.revoked { Ink::Faint } else { Ink::Ink };
             push_display_title(
                 &mut items,
                 ps.label.x,
@@ -823,7 +813,7 @@ pub fn layout_circle(
                             x: ps.label.x,
                             y: detail_y,
                             text: twin.clone(),
-                            ink: if !slot.seated { Ink::Faint } else { Ink::Mute },
+                            ink: if slot.revoked { Ink::Faint } else { Ink::Mute },
                             font: Font::Mono,
                             size: 11.0,
                         });

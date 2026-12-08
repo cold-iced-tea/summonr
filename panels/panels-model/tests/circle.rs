@@ -15,17 +15,17 @@ fn make_slot(idx: usize, seated: bool, petitions: u32, plain: bool) -> Slot {
     let name = format!("slot-{idx:02}");
     Slot {
         name: name.clone(),
-        twin: if plain { None } else { Some("keeps watch".into()) },
+        twin: if plain {
+            None
+        } else {
+            Some("keeps watch".into())
+        },
         familiar: name,
-        seated,
+        revoked: !seated,
         motif: if plain {
             None
         } else {
-            Some([
-                "   ┃   ".into(),
-                " ◂━╋━▸ ".into(),
-                "   ▾   ".into(),
-            ])
+            Some(["   ┃   ".into(), " ◂━╋━▸ ".into(), "   ▾   ".into()])
         },
         active_runs: 0,
         petitions,
@@ -60,12 +60,18 @@ fn make_realm(count: usize, plain: bool) -> Realm {
         },
         feed: vec![FeedItem {
             at_ms: 1000,
-            who: if plain { "You".into() } else { "The Magus".into() },
+            who: if plain {
+                "You".into()
+            } else {
+                "The Magus".into()
+            },
             text: "write-note ended returned".into(),
         }],
         plain,
         notice: None,
         demo: false,
+        active_runs: Vec::new(),
+        graveyard_runs: Vec::new(),
         demo_feed: Vec::new(),
     }
 }
@@ -171,15 +177,15 @@ fn zero_familiars_shows_empty_message() {
 #[test]
 fn unseated_slot_is_faint_and_says_not_yet_raised() {
     let mut realm = make_realm(1, false);
-    realm.slots[0].seated = false;
+    realm.slots[0].revoked = true;
     let scene = layout_circle(&realm, 1920.0, 1080.0, 0, true);
 
     assert!(
         scene.items.iter().any(|item| matches!(
             item,
-            Item::Text { text, ink: Ink::Faint, .. } if text == "not yet raised"
+            Item::Text { text, ink: Ink::Faint, .. } if text == "revoked"
         )),
-        "expected faint 'not yet raised' status line"
+        "expected faint 'revoked' status line"
     );
     assert!(
         scene.items.iter().any(|item| matches!(
@@ -305,11 +311,7 @@ fn plain_mode_has_no_realm_vocabulary() {
     );
 }
 
-fn segment_intersects_rect(
-    from: (f32, f32),
-    to: (f32, f32),
-    rect: (f32, f32, f32, f32),
-) -> bool {
+fn segment_intersects_rect(from: (f32, f32), to: (f32, f32), rect: (f32, f32, f32, f32)) -> bool {
     let (x0, y0) = from;
     let (x1, y1) = to;
     let dx = x1 - x0;
@@ -436,7 +438,11 @@ fn office_names_have_apricot_initial_except_in_plain_mode() {
     assert!(
         !plain_scene.items.iter().any(|i| matches!(
             i,
-            Item::Text { ink: Ink::Apricot, font: Font::Display, .. }
+            Item::Text {
+                ink: Ink::Apricot,
+                font: Font::Display,
+                ..
+            }
         )),
         "plain mode must not have rubricated Display initials"
     );

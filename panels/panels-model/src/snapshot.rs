@@ -18,6 +18,8 @@ pub struct Envelopes {
 pub struct Realm {
     pub title: String,
     pub slots: Vec<Slot>,
+    pub active_runs: Vec<ActiveRun>,
+    pub graveyard_runs: Vec<EndedRun>,
     pub adversary: Option<Adversary>,
     pub magus: MagusState,
     pub chain: ChainState,
@@ -26,6 +28,26 @@ pub struct Realm {
     pub notice: Option<String>,
     pub demo: bool,
     pub demo_feed: Vec<FeedItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRun {
+    pub id: String,
+    pub ritual: String,
+    pub familiar: Option<String>,
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedRun {
+    pub id: String,
+    pub ritual: String,
+    pub familiar: Option<String>,
+    pub parent: Option<String>,
+    pub outcome: String,
+    pub started: i64,
+    pub ended: i64,
+    pub tokens: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +61,7 @@ pub struct Slot {
     pub name: String,
     pub twin: Option<String>,
     pub familiar: String,
-    pub seated: bool,
+    pub revoked: bool,
     pub motif: Option<[String; 3]>,
     pub active_runs: u32,
     pub petitions: u32,
@@ -125,10 +147,7 @@ fn parse_familiars(v: &Value) -> Vec<FamiliarRow> {
     rows
 }
 
-pub fn build_realm(
-    env: &Envelopes,
-    realm: Option<Result<RealmFile, RealmError>>,
-) -> Realm {
+pub fn build_realm(env: &Envelopes, realm: Option<Result<RealmFile, RealmError>>) -> Realm {
     let (plain, title, realm_file, mut notice) = match realm {
         Some(Ok(rf)) => (false, rf.name.clone(), Some(rf), None),
         Some(Err(err)) => (true, "Summonr".to_string(), None, Some(err.to_string())),
@@ -139,6 +158,8 @@ pub fn build_realm(
         return Realm {
             title,
             slots: Vec::new(),
+            active_runs: Vec::new(),
+            graveyard_runs: Vec::new(),
             adversary: realm_file.as_ref().and_then(|rf| rf.adversary.clone()),
             magus: MagusState::default(),
             chain: ChainState::default(),
@@ -150,7 +171,13 @@ pub fn build_realm(
         };
     }
 
-    for other in [&env.active, &env.ended, &env.petitions, &env.chain, &env.status] {
+    for other in [
+        &env.active,
+        &env.ended,
+        &env.petitions,
+        &env.chain,
+        &env.status,
+    ] {
         if notice.is_none() {
             if let Some(err) = envelope_error(other) {
                 notice = Some(format!("core unreachable: {err}"));
@@ -167,17 +194,19 @@ pub fn build_realm(
 
     if let Some(rf) = &realm_file {
         for office in &rf.offices {
+            let Some(fam) = fam_by_name.get(office.familiar.as_str()) else {
+                continue;
+            };
             mapped_familiars.insert(office.familiar.as_str());
-            let fam = fam_by_name.get(office.familiar.as_str()).copied();
             slots.push(Slot {
                 name: office.name.clone(),
                 twin: Some(office.twin.clone()),
                 familiar: office.familiar.clone(),
-                seated: fam.is_some_and(|f| !f.revoked),
+                revoked: fam.revoked,
                 motif: Some(office.motif.clone()),
                 active_runs: 0,
                 petitions: 0,
-                granted: fam.map(|f| f.allowed.clone()).unwrap_or_default(),
+                granted: fam.allowed.clone(),
                 demo_imps: Vec::new(),
                 demo_spoke_lit: false,
             });
@@ -192,7 +221,7 @@ pub fn build_realm(
             name: fam.name.clone(),
             twin: None,
             familiar: fam.name.clone(),
-            seated: !fam.revoked,
+            revoked: fam.revoked,
             motif: None,
             active_runs: 0,
             petitions: 0,
@@ -221,6 +250,8 @@ pub fn build_realm(
     };
 
     let mut feed = Vec::new();
+    let mut active_runs = Vec::new();
+    let mut graveyard_runs = Vec::new();
 
     for run in env.active["data"].as_array().into_iter().flatten() {
         let fam = familiar_name(run["familiar"].as_str());
@@ -231,6 +262,14 @@ pub fn build_realm(
         }
         let ritual = run["ritual"].as_str().unwrap_or("unknown");
         let id = run["id"].as_str().unwrap_or("");
+        if !id.is_empty() {
+            active_runs.push(ActiveRun {
+                id: id.to_string(),
+                ritual: ritual.to_string(),
+                familiar: fam.map(String::from),
+                parent: run["parent"].as_str().map(String::from),
+            });
+        }
         feed.push(FeedItem {
             at_ms: run["started"].as_i64().unwrap_or(0),
             who: who_for(run["familiar"].as_str(), &slots),
@@ -245,6 +284,18 @@ pub fn build_realm(
             .as_i64()
             .or_else(|| run["started"].as_i64())
             .unwrap_or(0);
+        if let Some(id) = run["id"].as_str().filter(|id| !id.is_empty()) {
+            graveyard_runs.push(EndedRun {
+                id: id.to_string(),
+                ritual: ritual.to_string(),
+                familiar: familiar_name(run["familiar"].as_str()).map(String::from),
+                parent: run["parent"].as_str().map(String::from),
+                outcome: outcome.to_string(),
+                started: run["started"].as_i64().unwrap_or(0),
+                ended: at_ms,
+                tokens: run["tokens"].as_u64().unwrap_or(0),
+            });
+        }
         feed.push(FeedItem {
             at_ms,
             who: who_for(run["familiar"].as_str(), &slots),
@@ -279,16 +330,15 @@ pub fn build_realm(
             .as_u64()
             .or_else(|| env.chain["data"]["seq"].as_u64())
             .unwrap_or(0),
-        head: env.chain["data"]["hash"]
-            .as_str()
-            .unwrap_or("")
-            .to_string(),
+        head: env.chain["data"]["hash"].as_str().unwrap_or("").to_string(),
         graveyard: env.status["data"]["ended"].as_u64().unwrap_or(0),
     };
 
     Realm {
         title,
         slots,
+        active_runs,
+        graveyard_runs,
         adversary: realm_file.and_then(|rf| rf.adversary),
         magus,
         chain,
