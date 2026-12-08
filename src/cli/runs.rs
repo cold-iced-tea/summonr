@@ -46,7 +46,7 @@ pub(crate) fn graveyard_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     req["before"] = json!(before);
                 }
                 finish(client.call("list", req), json_out, |d| {
-                    list(d, "No summon has ended yet.")
+                    list(d, "No summon has ended yet.");
                 })
             }
     }
