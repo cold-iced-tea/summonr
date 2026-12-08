@@ -285,6 +285,7 @@ fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
         None,
         true,
         None,
+        None,
     ).unwrap();
     assert!(c
         .petition_decide(json!({"ids":[id,id],"permit":true}))
@@ -333,6 +334,7 @@ fn concurrent_decisions_claim_once() {
         &[],
         None,
         true,
+        None,
         None,
     ).unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -1322,6 +1324,7 @@ fn operator_fence_reconciliation_and_petition_ttl_expiry() {
         &[],
         None,
         true,
+        None,
         None,
     ).unwrap();
     {

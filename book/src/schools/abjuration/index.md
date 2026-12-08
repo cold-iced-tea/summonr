@@ -17,7 +17,7 @@ Abjuration is Summonr's boundary layer: permissions, budgets, approvals, write g
 
 ## Next (not built yet)
 
-- **Org tree Phases 2–5** (remote TLS signer, approval routing, offline revocation/recharter, IdP/attestation), **M-of-N quorum approvals**, **per-step petition TTL**, **provenance-aware wards**, and **in-process Wasmtime fuel limits** — see [What is not built yet](../../not-built-yet.md).
+- **Org tree Phases 2–5** (remote TLS signer, approval routing, offline revocation/recharter, IdP/attestation), **M-of-N quorum approvals**, **provenance-aware wards**, and **in-process Wasmtime fuel limits** — see [What is not built yet](../../not-built-yet.md).
 
 ## Related work
 

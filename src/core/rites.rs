@@ -346,6 +346,7 @@ impl Core {
                             None,
                             false,
                             None,
+                            None,
                         )?;
                         self.persisted(self.db.lock().unwrap().execute(
                             "UPDATE rite_stages SET gate_status='pending_owner', petition_id=?3, accepted=0 WHERE rite=?1 AND stage=?2",

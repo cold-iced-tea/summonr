@@ -29,7 +29,7 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `sight` | `{max_bytes: 10485760, max_per_step: 8}` | Image limits for `sight` (may only lower the defaults; higher values fail to load) |
 | `egress` | none | HTTP egress policy (`allow_hosts`, `deny_hosts`, `block_private_ips`) |
 | `http_auth` | none | Named HTTP credential bindings (`NAME: {origin, header, prefix, token_env}`) |
-| `petition_ttl` | none | Optional default TTL for pending petitions (for example `"24h"`) |
+| `petition_ttl` | none | Optional default TTL for pending petitions (for example `"24h"`). It is also the ceiling for a held step's own [`petition_ttl`](../language/ritual-format.md#1-operation): a ritual whose step value exceeds it fails to compile |
 | `tls` | none | Optional PEM `{cert, key}` paths for TLS on `summonr listen` and `summonr mcp http` |
 | `mcp_auth` | none | Optional OAuth 2.1 Bearer JWT verification for `summonr mcp http` |
 | `mcp_allowed_hosts` | `[]` | Additional allowed `Host` headers for `summonr mcp http` |

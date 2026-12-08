@@ -967,6 +967,24 @@ impl V<'_, '_> {
                 ));
             }
         }
+        if let Some(raw) = &s.petition_ttl {
+            if matches!(s.hold, None | Some(Value::Bool(false))) {
+                self.errors.push(format!(
+                    "step {at}: `petition_ttl` applies only to a step that can hold (`hold: true` or a boolean reference)"
+                ));
+            }
+            match crate::util::parse_step_petition_ttl(raw) {
+                Err(e) => self.errors.push(format!("step {at} petition_ttl: {e}")),
+                Ok(ttl) => match self.context.config.map(crate::util::Config::petition_ttl_ms).transpose() {
+                    Err(e) => self.errors.push(format!("step {at} petition_ttl: {e}")),
+                    Ok(Some(Some(ceiling))) if ttl > ceiling => self.errors.push(format!(
+                        "step {at} petition_ttl: `{raw}` exceeds the configured global petition_ttl ceiling (`{}`)",
+                        self.context.config.and_then(|c| c.petition_ttl.as_deref()).unwrap_or_default()
+                    )),
+                    Ok(_) => notes.push(format!("its petition expires {raw} after it is filed")),
+                },
+            }
+        }
         if s.unbound {
             notes.push("unbound petition allowed when the target has no binding".into());
         }

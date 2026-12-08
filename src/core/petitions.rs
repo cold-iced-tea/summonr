@@ -21,6 +21,7 @@ impl Core {
         digest: Option<&str>,
         unbound: bool,
         pact: Option<(&super::pacts::PactTag, bool, bool)>,
+        step_ttl: Option<u64>,
     ) -> Result<String, RpcErr> {
         let id = new_id("p");
         let (tag, needs_callee, needs_caller) = match pact {
@@ -28,7 +29,7 @@ impl Core {
             None => (None, true, false),
         };
         let now = now_ms();
-        let default_expires = self.cfg.petition_expires(now).map_err(RpcErr::invalid)?;
+        let default_expires = self.cfg.petition_expires_for(now, step_ttl).map_err(RpcErr::invalid)?;
         let expires = tag.map(|t| t.expires).or(default_expires);
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
@@ -461,6 +462,7 @@ impl Core {
                     &[],
                     None,
                     false,
+                    None,
                     None,
                 )?,
             };

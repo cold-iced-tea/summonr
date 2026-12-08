@@ -1144,13 +1144,40 @@ fn normalize_url(raw: &str) -> String {
     }
 }
 
+/// A step's own `petition_ttl`: a duration greater than zero.
+pub(crate) fn parse_step_petition_ttl(raw: &str) -> Result<u64, String> {
+    match parse_duration(raw)? {
+        0 => Err(format!("duration `{}` must be greater than zero", raw.trim())),
+        ttl => Ok(ttl),
+    }
+}
+
 impl Config {
-    pub(crate) fn petition_expires(&self, now: i64) -> Result<Option<i64>, String> {
+    /// The global `petition_ttl` in milliseconds, which is also the ceiling
+    /// for a step's own `petition_ttl`. `None` means petitions do not expire.
+    pub(crate) fn petition_ttl_ms(&self) -> Result<Option<u64>, String> {
         self.petition_ttl.as_deref().map(|raw| {
-            let ttl = parse_duration(raw).map_err(|e| format!("petition_ttl: {e}"))?;
+            parse_duration(raw).map_err(|e| format!("petition_ttl: {e}"))
+        }).transpose()
+    }
+
+    /// When a petition filed at `now` expires. A step's own TTL (already
+    /// checked against the ceiling at compile time) replaces the global one;
+    /// the global one still bounds it, so a lowered ceiling is never exceeded.
+    pub(crate) fn petition_expires_for(&self, now: i64, step_ttl: Option<u64>) -> Result<Option<i64>, String> {
+        let global = self.petition_ttl_ms()?;
+        let ttl = match (step_ttl, global) {
+            (Some(step), Some(global)) => Some(step.min(global)),
+            (step, global) => step.or(global),
+        };
+        ttl.map(|ttl| {
             i64::try_from(ttl).ok().and_then(|ttl| now.checked_add(ttl))
                 .ok_or_else(|| "petition_ttl exceeds the supported timestamp range".to_owned())
         }).transpose()
+    }
+
+    pub(crate) fn petition_expires(&self, now: i64) -> Result<Option<i64>, String> {
+        self.petition_expires_for(now, None)
     }
 
     pub fn load(paths: &Paths) -> Result<Config, String> {
