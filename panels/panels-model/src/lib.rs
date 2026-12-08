@@ -2,6 +2,8 @@ pub mod art;
 pub mod circle;
 pub mod demo;
 pub mod realm_file;
+pub mod nucleus;
+pub mod space;
 pub mod snapshot;
 
 pub use art::{core_torus, seal, seal_with_initial};
