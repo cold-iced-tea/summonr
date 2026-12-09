@@ -986,7 +986,7 @@ return: {kept: "${steps.kept.output}"}
         let manifest:crate::jobs::Manifest=serde_json::from_value(json!({"job":"guard-test","ritual":"parent","items":[{"id":"1","version":"v1","args":{}}]})).unwrap();
         let claim = {
             let mut db = f.core.db.lock().unwrap();
-            crate::jobs::create(&mut db, &manifest, &json!({}), crate::util::now_ms(), Some("owner")).unwrap();
+            crate::jobs::create(&mut db, &manifest, &json!({}), crate::util::now_ms(), "owner").unwrap();
             crate::jobs::claim(
                 &mut db,
                 "guard-test",

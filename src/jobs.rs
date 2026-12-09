@@ -52,7 +52,7 @@ pub fn create(
     manifest: &Manifest,
     spec: &Value,
     now: i64,
-    creator: Option<&str>,
+    creator: &str,
 ) -> Result<Value, RpcErr> {
     if !name(&manifest.job) || manifest.items.is_empty() || manifest.items.len() > 10000 {
         return Err(RpcErr::invalid(
@@ -316,7 +316,7 @@ mod tests {
                 })
                 .collect(),
         };
-        create(&mut c, &m, &json!({"target":"classify"}), 0, Some("owner")).unwrap();
+        create(&mut c, &m, &json!({"target":"classify"}), 0, "owner").unwrap();
         c
     }
     #[test]
@@ -449,7 +449,7 @@ mod tests {
     fn invalid_manifests_and_limits_do_not_reserve_work() {
         let mut conn = setup();
         let m:Manifest=serde_json::from_value(json!({"job":"bad","ritual":"r","items":[{"id":"same","version":"1","args":{}},{"id":"same","version":"2","args":{}}]})).unwrap();
-        assert!(create(&mut conn, &m, &json!({}), 0, Some("owner")).is_err());
+        assert!(create(&mut conn, &m, &json!({}), 0, "owner").is_err());
         assert!(spec(&conn, "bad").is_err());
         for (count, lease) in [(0, 1000), (101, 1000), (1, 0), (1, 3600001)] {
             assert!(claim(&mut conn, "sorting", "w", count, lease, 0).is_err());

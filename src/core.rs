@@ -573,6 +573,8 @@ pub struct Resolved {
     /// Retained for display and cassettes; authority uses `principal`.
     pub caller: String,
     pub(crate) principal: principal::PrincipalId,
+    /// Original run's recorded principal for `revive`/`recast`, if any.
+    pub(crate) on_behalf: Option<principal::PrincipalId>,
     pub def: Ritual,
     pub version: u32,
     pub hash: String,
@@ -1010,12 +1012,13 @@ impl Core {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         )> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT parent, ritual, version, hash, inputs, status, outcome, essence, familiar FROM summons WHERE id=?1",
+                "SELECT parent, ritual, version, hash, inputs, status, outcome, essence, familiar, principal_id FROM summons WHERE id=?1",
                 params![old_id],
                 |r| {
                     Ok((
@@ -1028,12 +1031,13 @@ impl Core {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar) =
+        let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar, old_principal_id) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be revived"));
@@ -1071,7 +1075,8 @@ impl Core {
             caller: familiar.unwrap_or_default(),
             ..Default::default()
         };
-        let r = self.resolve(&spec)?;
+        let mut r = self.resolve(&spec)?;
+        r.on_behalf = old_principal_id.as_deref().and_then(principal::PrincipalId::parse);
         Self::check_authority(&r)?;
         self.admit()?;
         let (id, run, _cancel) = self.make_run(r, orig_model_override, None, None);
@@ -1115,12 +1120,13 @@ impl Core {
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
         )> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT parent, ritual, version, hash, inputs, status, essence, familiar FROM summons WHERE id=?1",
+                "SELECT parent, ritual, version, hash, inputs, status, essence, familiar, principal_id FROM summons WHERE id=?1",
                 params![old_id],
                 |r| {
                     Ok((
@@ -1132,12 +1138,13 @@ impl Core {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar) =
+        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar, old_principal_id) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be recast"));
@@ -1167,7 +1174,8 @@ impl Core {
             caller: familiar.unwrap_or_default(),
             ..Default::default()
         };
-        let r = self.resolve(&spec)?;
+        let mut r = self.resolve(&spec)?;
+        r.on_behalf = old_principal_id.as_deref().and_then(principal::PrincipalId::parse);
         let step_idx = r
             .def
             .steps
@@ -2218,12 +2226,28 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
         }
     }
 
+    #[cfg(test)]
+    LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = None);
+
     if unparsed > 0 {
-        eprintln!(
+        let msg = format!(
             "summonr core: migration 16 left {unparsed} summon(s) with unparseable legacy familiar values as principal_id=NULL"
         );
+        #[cfg(test)]
+        LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = Some(msg.clone()));
+        eprintln!("{msg}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_MIGRATION_16_LOG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn last_migration_16_log() -> Option<String> {
+    LAST_MIGRATION_16_LOG.with(|c| c.borrow().clone())
 }
 
 fn create_core_meta(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {

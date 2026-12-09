@@ -3026,6 +3026,11 @@ fn migration_backfills_run_principals() {
     }
 
     let c = Core::open(p.clone()).unwrap();
+    let mig_log = last_migration_16_log();
+    assert!(
+        mig_log.as_deref().is_some_and(|m| m.contains("1 summon(s)")),
+        "expected migration 16 log line to report 1 unparseable summon, got: {mig_log:?}"
+    );
     let db = c.db.lock().unwrap();
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -3207,4 +3212,189 @@ fn job_and_rite_record_principal_and_refuse_without_principal() {
         )
         .unwrap();
     assert_eq!(starter.as_deref(), Some("familiar:f"));
+}
+
+#[test]
+fn pact_run_under_rbac_enforce_does_not_inherit_local_owner_roles() {
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "pact-write",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": out_dir.to_str().unwrap(), "path": "p.txt", "text": "nope"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "pact-write",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": out_dir.to_str().unwrap()}
+        }),
+    )
+    .unwrap();
+    h.call(
+        "rbac_actor_bind",
+        json!({"actor_id": "local:owner", "role": "admin"}),
+    )
+    .unwrap();
+
+    let _actor = audit::ActorGuard::enter("local:uid=1000:pid=4242".into());
+    let _principal = PrincipalGuard::enter(PrincipalId::Pact("partner".into()));
+    let spec: Spec = serde_json::from_value(json!({
+        "target": "pact-write",
+        "caller": "pact:partner"
+    }))
+    .unwrap();
+    let r = h.core.resolve(&spec).unwrap();
+    let (_, run, _) = h.core.make_run(r, None, None, None);
+    let fin = h.core.complete(run, false);
+    assert_eq!(
+        fin.outcome,
+        Outcome::Failed,
+        "pact run with peer-cred actor must not inherit local:owner's RBAC roles: {:?}",
+        fin.error
+    );
+    assert!(!out_dir.join("p.txt").exists());
+}
+
+#[test]
+fn familiar_run_under_rbac_enforce_org_off_keeps_bf5dee0_actor_context() {
+    let h = Home::new("rbac:\n  enforce: true\n");
+    h.inscribe_def(
+        json!({
+            "ritual": "fam-rbac",
+            "reagents": {"data": {"select": ["merge"]}},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "s", "operation": "data.merge", "arguments": {"left": {"ok": true}, "right": {}}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+
+    let _actor = audit::ActorGuard::enter("agent:uid=1000:pid=99".into());
+    let _principal = PrincipalGuard::enter(PrincipalId::Familiar("f".into()));
+    let spec: Spec = serde_json::from_value(json!({
+        "target": "fam-rbac",
+        "caller": "familiar:f"
+    }))
+    .unwrap();
+    let r = h.core.resolve(&spec).unwrap();
+    let (_, run, _) = h.core.make_run(r, None, None, None);
+    assert_eq!(
+        run.actor.as_ref().map(|a| a.actor_id.as_str()),
+        Some("agent:uid=1000:pid=99"),
+        "familiar run under rbac.enforce (org off) must keep bf5dee0 cur_actor context"
+    );
+    assert_eq!(run.principal, PrincipalId::Familiar("f".into()));
+}
+
+#[test]
+fn revive_records_reviver_and_on_behalf_and_keeps_original_rbac_context() {
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "bob-write",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": out_dir.to_str().unwrap(), "path": "bob.txt", "text": "from-bob"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "bob-write",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": out_dir.to_str().unwrap()},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    // Only operator:bob has admin; local:owner has no RBAC roles.
+    h.call(
+        "rbac_actor_bind",
+        json!({"actor_id": "operator:bob", "role": "admin"}),
+    )
+    .unwrap();
+
+    let (_, hash, _) = h.core.load_ritual("bob-write", Some(1)).unwrap().unwrap();
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, outcome, started, ended, inputs, essence, familiar, principal_id)
+             VALUES ('s-bob-orig', 'bob-write', 1, ?1, 'ended', 'cancelled', 1, 2, '{}', '{}', 'operator:bob', 'operator:bob')",
+            params![hash],
+        )
+        .unwrap();
+
+    let revived = {
+        let _actor = audit::ActorGuard::enter("local:owner".into());
+        let _principal = PrincipalGuard::enter(PrincipalId::Owner);
+        h.core
+            .dispatch("revive", json!({"summon": "s-bob-orig"}))
+            .unwrap()
+    };
+    let new_sid = revived["summon"].as_str().unwrap().to_string();
+    let waited = h
+        .call("wait", json!({"summon": &new_sid, "timeout_ms": 10_000}))
+        .unwrap();
+    assert_eq!(
+        waited["outcome"], "returned",
+        "revive must preserve operator:bob's RBAC context: {waited}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("bob.txt")).unwrap(),
+        "from-bob"
+    );
+
+    let (principal_id, on_behalf): (Option<String>, Option<String>) = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+            params![&new_sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(principal_id.as_deref(), Some("owner"));
+    assert_eq!(on_behalf.as_deref(), Some("operator:bob"));
+}
+
+#[test]
+fn resolve_refuses_missing_principal_before_loading_missing_ritual() {
+    let h = Home::new("");
+    let spec: Spec = serde_json::from_value(json!({
+        "target": "does-not-exist"
+    }))
+    .unwrap();
+    let Err(err) = h.core.resolve(&spec) else {
+        panic!("expected resolve without principal to fail");
+    };
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert_eq!(err.exit, 4);
 }

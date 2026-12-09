@@ -33,7 +33,7 @@ impl Core {
             &manifest,
             &spec,
             now_ms(),
-            Some(&creator_str),
+            &creator_str,
         )
     }
 

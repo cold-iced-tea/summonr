@@ -322,7 +322,9 @@ pub struct Run {
     pub root_ritual: String,
     /// Canonical principal that started this run.
     pub(crate) principal: crate::core::principal::PrincipalId,
-    /// Original principal when this run continues earlier work (revive/recast).
+    /// Original run's recorded principal when this run continues earlier work
+    /// (`revive`/`recast`), or `None` for fresh runs or runs whose original
+    /// predated principal recording.
     pub(crate) on_behalf: Option<crate::core::principal::PrincipalId>,
     /// Authenticated actor context for pre-execution RBAC reagent checks.
     pub actor: Option<crate::core::rbac::ActorContext>,
