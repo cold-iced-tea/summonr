@@ -914,17 +914,18 @@ impl Core {
                     mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
                 }
                 // Familiar without summon filter: preserve exact old semantics
-                // (the familiar's own fences among the newest 200 overall).
+                // (the familiar's own fences among the newest 200 overall,
+                // judging by the summon's root via `summon_sql_clause_with_id`).
                 principal::SqlVisibility::Principals {
                     familiar_name: Some(_),
                     ..
                 } => {
-                    let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 1);
+                    let (vis_clause, vis_params) = sql_vis.summon_sql_clause_with_id("", "s_id", 1);
                     let sql = format!(
                         "SELECT fence_key, summon, step, operation, effect, state, error, updated
                          FROM (
                              SELECT f.fence_key, f.summon, f.step, f.operation, f.effect, f.state, f.error, f.updated,
-                                    s.principal_id, s.on_behalf, s.familiar
+                                    s.id AS s_id, s.principal_id, s.on_behalf, s.familiar
                              FROM effect_fence f
                              LEFT JOIN summons s ON s.id = f.summon
                              ORDER BY f.updated DESC

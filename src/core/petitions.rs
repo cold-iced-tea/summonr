@@ -88,13 +88,13 @@ impl Core {
             principal::SqlVisibility::All => ("1=1".to_string(), Vec::new()),
             principal::SqlVisibility::None => ("0=1".to_string(), Vec::new()),
             principal::SqlVisibility::Principals {
-                familiar_name: Some(fname),
+                familiar_name: Some(_),
                 ..
             } => {
-                let canon = format!("familiar:{fname}");
+                let (s_clause, s_params) = sql_vis.summon_sql_clause("s.", 3);
                 (
-                    "(p.principal_id = ?3 OR p.on_behalf = ?3 OR s.principal_id = ?3 OR s.on_behalf = ?3 OR s.familiar IN (?3, ?4))".to_string(),
-                    vec![canon, fname.clone()],
+                    format!("(p.principal_id = ?3 OR p.on_behalf = ?3 OR {s_clause})"),
+                    s_params,
                 )
             }
             principal::SqlVisibility::Principals {

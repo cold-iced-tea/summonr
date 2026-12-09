@@ -8711,6 +8711,127 @@ fn familiar_sees_owner_revived_run_and_fence_list_newest_200() {
 }
 
 #[test]
+fn familiar_sees_gen2_owner_revived_child_petitions_and_fences() {
+    // I2 (fix round 2): Owner revives an already owner-revived familiar run (gen-2),
+    // producing a root with principal_id='owner', on_behalf='owner', familiar='familiar:pf'
+    // and a child summon with principal_id='owner', on_behalf='owner', familiar=NULL.
+    // Familiar `pf` must see the child in `get`, AND see the child's petitions and fences
+    // in `petitions` and `fence_list` (matching `owner_of` exactly).
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "fam-gen2",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let f_key = crate::keys::generate();
+    h.call(
+        "familiar_add",
+        json!({"name": "pf", "key": f_key.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "pf", "rituals": ["fam-gen2"]}),
+    )
+    .unwrap();
+    let (ver, hash, _) = h.core.load_ritual("fam-gen2", None).unwrap().unwrap();
+
+    // Gen-2 root (owner revived an owner-revived familiar run):
+    // principal_id = 'owner', on_behalf = 'owner', familiar = 'familiar:pf'.
+    // Child of gen-2 root: principal_id = 'owner', on_behalf = 'owner', familiar = NULL.
+    let gen2_root = "s-gen2-root-000000000000000000001";
+    let gen2_child = "s-gen2-child-00000000000000000001";
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, parent, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id, on_behalf)
+             VALUES (?1, NULL, 'fam-gen2', ?2, ?3, '{}', 'ended', 'returned', 1, 2, '{}', 'familiar:pf', 'owner', 'owner')",
+            params![gen2_root, ver, hash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO summons (id, parent, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id, on_behalf)
+             VALUES (?1, ?2, 'fam-gen2', ?3, ?4, '{}', 'ended', 'returned', 1, 2, '{}', NULL, 'owner', 'owner')",
+            params![gen2_child, gen2_root, ver, hash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, selection, because, status, created, principal_id, on_behalf)
+             VALUES ('p-gen2-root', ?1, 'fam-gen2', 's', 'file.write_text', 'write', '{}', '[]', '{}', 'pending', 1, 'owner', 'owner')",
+            params![gen2_root],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, selection, because, status, created, principal_id, on_behalf)
+             VALUES ('p-gen2-child', ?1, 'fam-gen2', 's', 'file.write_text', 'write', '{}', '[]', '{}', 'pending', 2, 'owner', 'owner')",
+            params![gen2_child],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, updated)
+             VALUES ('fk-gen2-child', ?1, 's', 'file.write_text', 'write', 'h', 'dispatched', 10)",
+            params![gen2_child],
+        )
+        .unwrap();
+    }
+
+    // Sanity: `owner_of` and `get` see the child.
+    assert_eq!(
+        h.core.owner_of(gen2_child),
+        Some(Some("familiar:pf".to_string()))
+    );
+    assert_eq!(
+        signed_op_call(&h, &f_key, "get", json!({"summon": gen2_child})).unwrap()["id"],
+        gen2_child
+    );
+
+    // `petitions` must include BOTH the root petition and the child petition!
+    let pets = signed_op_call(&h, &f_key, "petitions", json!({})).unwrap();
+    let pet_ids: Vec<&str> = pets
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(
+        pet_ids.contains(&"p-gen2-root") && pet_ids.contains(&"p-gen2-child"),
+        "familiar petitions must include gen-2 child petition: {pet_ids:?}"
+    );
+
+    // `fence_list` (both unfiltered and pending) must include the child's fence!
+    let fences = signed_op_call(&h, &f_key, "fence_list", json!({})).unwrap();
+    let fk_ids: Vec<&str> = fences
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["fence_key"].as_str())
+        .collect();
+    assert!(
+        fk_ids.contains(&"fk-gen2-child"),
+        "familiar fence_list must include gen-2 child fence: {fk_ids:?}"
+    );
+    let pending_fences = signed_op_call(&h, &f_key, "fence_list", json!({"pending": true})).unwrap();
+    let pfk_ids: Vec<&str> = pending_fences
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["fence_key"].as_str())
+        .collect();
+    assert!(
+        pfk_ids.contains(&"fk-gen2-child"),
+        "familiar pending fence_list must include gen-2 child fence: {pfk_ids:?}"
+    );
+}
+
+#[test]
 fn hidden_run_returns_not_found_on_revive_recast_and_cancel() {
     // I3: An org-mode operator without visibility of another operator's run gets
     // the exact not_found code and message from revive, recast, and cancel.

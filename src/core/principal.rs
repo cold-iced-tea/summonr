@@ -1811,14 +1811,13 @@ impl Core {
         None
     }
 
-    /// Resolve the `(principal_id, on_behalf, root_familiar)` triple for a summon
-    /// by walking `parent` to the root (bounded at 64 hops). Used so single-owner
-    /// familiars see a run iff its root's `familiar` column is `familiar:F`/`F`,
-    /// or `principal_id` or `on_behalf` is `familiar:F` (I2).
-    fn summon_subjects_in(
-        db: &rusqlite::Connection,
-        summon: &str,
-    ) -> Option<(Option<PrincipalId>, Option<PrincipalId>, Option<PrincipalId>)> {
+    /// Resolve `(pid_present, principal_id, on_behalf, root_familiar)` for a
+    /// summon by walking `parent` to the root (bounded at 64 hops). Used so
+    /// single-owner familiars see a run iff its root's `familiar` column is
+    /// `familiar:F`/`F`, or `principal_id` or `on_behalf` is `familiar:F` (I2),
+    /// while non-familiar viewers fail closed if `principal_id` is present but
+    /// unparseable.
+    fn summon_subjects_in(db: &rusqlite::Connection, summon: &str) -> Option<SummonSubjects> {
         let mut cur = summon.to_string();
         for _ in 0..64 {
             let (parent, pid, ob, fam): (
@@ -1838,11 +1837,12 @@ impl Core {
             match parent.filter(|p| !p.is_empty()) {
                 Some(p) => cur = p,
                 None => {
+                    let pid_present = pid.is_some();
                     let p_id = pid.as_deref().and_then(PrincipalId::parse);
                     let ob_id = ob.as_deref().and_then(PrincipalId::parse);
                     let fam_id = match fam.as_deref() {
                         None | Some("") => {
-                            if pid.is_none() {
+                            if !pid_present {
                                 Some(PrincipalId::Owner)
                             } else {
                                 None
@@ -1856,7 +1856,12 @@ impl Core {
                             },
                         ),
                     };
-                    return Some((p_id, ob_id, fam_id));
+                    return Some(SummonSubjects {
+                        pid_present,
+                        pid: p_id,
+                        ob: ob_id,
+                        fam: fam_id,
+                    });
                 }
             }
         }
@@ -1876,7 +1881,13 @@ impl Core {
             let db = self.db.lock().unwrap();
             Self::summon_subjects_in(&db, summon_id)
         };
-        let Some((pid, ob, fam)) = subjects else {
+        let Some(SummonSubjects {
+            pid_present,
+            pid,
+            ob,
+            fam,
+        }) = subjects
+        else {
             return if petition {
                 self.can_see_all_petitions(who)
             } else {
@@ -1900,7 +1911,10 @@ impl Core {
             }
             return false;
         }
-        match pid.or(fam) {
+        // If `principal_id` is present on the root row, never fall back to
+        // `familiar` when it fails to parse (fail closed).
+        let subject = if pid_present { pid } else { fam };
+        match subject {
             Some(subject) => self
                 .authorize(
                     who,
@@ -1921,6 +1935,13 @@ impl Core {
     }
 }
 
+struct SummonSubjects {
+    pid_present: bool,
+    pid: Option<PrincipalId>,
+    ob: Option<PrincipalId>,
+    fam: Option<PrincipalId>,
+}
+
 pub(crate) enum SqlVisibility {
     All,
     Principals {
@@ -1936,6 +1957,18 @@ impl SqlVisibility {
     /// returning `(sql_fragment, bound_params)` where placeholders start at
     /// `start_idx` (1-based `?N`).
     pub(crate) fn summon_sql_clause(&self, alias: &str, start_idx: usize) -> (String, Vec<String>) {
+        let id_expr = format!("{alias}id");
+        self.summon_sql_clause_with_id(alias, &id_expr, start_idx)
+    }
+
+    /// Same as `summon_sql_clause`, with an explicit expression for the summon's
+    /// id column (e.g. `"s_id"` inside a subquery projection).
+    pub(crate) fn summon_sql_clause_with_id(
+        &self,
+        alias: &str,
+        id_expr: &str,
+        start_idx: usize,
+    ) -> (String, Vec<String>) {
         match self {
             Self::All => ("1=1".to_string(), Vec::new()),
             Self::None => ("0=1".to_string(), Vec::new()),
@@ -1946,8 +1979,18 @@ impl SqlVisibility {
                 let canon = format!("familiar:{fname}");
                 let p1 = start_idx;
                 let p2 = start_idx + 1;
+                // Match `owner_of` exactly: check this row's `principal_id` /
+                // `on_behalf`, or walk `parent` to the root summon (bounded at
+                // 64 hops) and check the root's `familiar` column.
                 let clause = format!(
-                    "({alias}principal_id = ?{p1} OR {alias}on_behalf = ?{p1} OR {alias}familiar IN (?{p1}, ?{p2}))"
+                    "({alias}principal_id = ?{p1} OR {alias}on_behalf = ?{p1} OR EXISTS (\
+                     WITH RECURSIVE anc(id, parent, fam, depth) AS (\
+                     SELECT id, parent, familiar, 0 FROM summons WHERE id = {id_expr} \
+                     UNION ALL \
+                     SELECT s0.id, s0.parent, s0.familiar, anc.depth + 1 \
+                     FROM summons s0 JOIN anc ON s0.id = anc.parent \
+                     WHERE anc.parent IS NOT NULL AND anc.parent != '' AND anc.depth < 64\
+                     ) SELECT 1 FROM anc WHERE (parent IS NULL OR parent = '') AND fam IN (?{p1}, ?{p2})))"
                 );
                 let _ = ids;
                 (clause, vec![canon, fname.clone()])

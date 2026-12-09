@@ -661,7 +661,7 @@ impl Core {
                     let db = self.db.lock().unwrap();
                     let sql_q = format!(
                         "SELECT e.seq, e.run, e.link, e.body, e.sig, e.hash,
-                                CASE WHEN s.id IS NOT NULL THEN ({s_clause}) ELSE NULL END AS summon_vis,
+                                CASE WHEN s.id IS NOT NULL THEN COALESCE(({s_clause}), 0) ELSE NULL END AS summon_vis,
                                 p.principal_id AS pet_pid
                          FROM epitaphs e
                          LEFT JOIN summons s ON s.id = e.run
