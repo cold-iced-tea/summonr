@@ -8,6 +8,7 @@ mod ipc_frame;
 mod laboratory;
 mod nucleus;
 mod orrery;
+mod realm;
 mod review;
 mod review_ui;
 mod sanitize;
