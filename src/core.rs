@@ -2293,6 +2293,9 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
             unparsed += 1;
             continue;
         };
+        if pid.is_none() {
+            unparsed += 1;
+        }
         if pid.is_some() || ob.is_some() {
             tx.execute(
                 "UPDATE summons SET principal_id=?2, on_behalf=?3 WHERE id=?1",

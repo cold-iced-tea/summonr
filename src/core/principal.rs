@@ -14,10 +14,11 @@ use crate::ritual::{has_directory_roots, normalize_grant_path, Floor, Grant, Ste
 use crate::rpc::RpcErr;
 use rusqlite::{params, OptionalExtension};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::rc::Rc;
 
 /// Canonical identity of an actor acting on the core.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -65,9 +66,36 @@ impl fmt::Display for PrincipalId {
     }
 }
 
+type OpCheckCache = HashMap<(PrincipalId, String, bool), Result<Rc<OpCheck>, RpcErr>>;
+
 thread_local! {
     static CURRENT_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
     static CURRENT_COUNTERPARTY_KEY: RefCell<Option<PublicKey>> = const { RefCell::new(None) };
+    /// Per-operation hoisted `OpCheck` cache, active ONLY while an
+    /// `OpCheckCacheGuard` is held inside a single `authorize_op_grants` call
+    /// so `pinned_call_tree`, org chains, and RBAC contexts are not recomputed
+    /// per grant, while every new operation reads fresh state.
+    static OP_CHECK_CACHE: RefCell<Option<OpCheckCache>> = const { RefCell::new(None) };
+}
+
+struct OpCheckCacheGuard {
+    prev: Option<OpCheckCache>,
+}
+
+impl OpCheckCacheGuard {
+    fn enter() -> Self {
+        let prev = OP_CHECK_CACHE.with(|c| c.borrow_mut().replace(HashMap::new()));
+        Self { prev }
+    }
+}
+
+impl Drop for OpCheckCacheGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        OP_CHECK_CACHE.with(|c| {
+            *c.borrow_mut() = prev;
+        });
+    }
 }
 
 /// RAII guard that records the authenticated counterparty's public key for the
@@ -274,6 +302,14 @@ impl Core {
                 )));
             }
         }
+        if let Act::Op {
+            ritual,
+            need,
+            effect,
+        } = act
+        {
+            return self.authorize_op(who, ritual, need, effect);
+        }
         match who {
             PrincipalId::Owner => Self::authorize_owner(act),
             PrincipalId::Agent => Self::authorize_agent(act),
@@ -407,61 +443,6 @@ impl Core {
         };
         let opens_targets = atom.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
         Ok(lowers_floor || opens_targets)
-    }
-
-    /// Org-mode `Op` check mirroring `org_limit_grants` (`org.rs:330-344`):
-    /// a standing grant counts only if the charter chain covers that standing
-    /// grant itself, and the step's `need` must be covered by a surviving grant.
-    fn authorize_org_op(&self, principal: &str, ritual: &str, need: &Grant) -> Result<(), RpcErr> {
-        let norm_need = normalize_grant(need);
-        if ritual == "*" {
-            return self
-                .org_allows(
-                    principal,
-                    OrgPerm::Grant {
-                        ritual,
-                        need: &norm_need,
-                    },
-                )
-                .map_err(deny);
-        }
-        self.org_allows(principal, OrgPerm::Ritual(ritual))
-            .map_err(deny)?;
-        self.org_allows(
-            principal,
-            OrgPerm::Grant {
-                ritual,
-                need: &norm_need,
-            },
-        )
-        .map_err(deny)?;
-        let Some((_, hash, _)) = self.load_ritual(ritual, None).map_err(|e| deny(e.message))? else {
-            return Err(deny(format!("ritual `{ritual}` is not saved")));
-        };
-        let standing = self
-            .grants_for(ritual, &hash)
-            .map_err(|e| deny(e.message))?;
-        let allowed_by_standing = standing.iter().any(|g| {
-            let norm_g = normalize_grant(g);
-            norm_g.covers(&norm_need)
-                && self
-                    .org_allows(
-                        principal,
-                        OrgPerm::Grant {
-                            ritual,
-                            need: &norm_g,
-                        },
-                    )
-                    .is_ok()
-        });
-        if allowed_by_standing {
-            Ok(())
-        } else {
-            Err(deny(format!(
-                "outside your scope: no standing grant on `{ritual}` covered by charter for `{}.{}`",
-                need.reagent, need.action
-            )))
-        }
     }
 
     /// Collect the names of the pinned ritual and every ritual reachable in
@@ -649,20 +630,7 @@ impl Core {
                     )))
                 }
             }
-            Act::Op {
-                ritual,
-                need,
-                effect,
-            } => {
-                if *effect == "pure" {
-                    return Ok(());
-                }
-                if org_active {
-                    self.authorize_org_op(&principal, ritual, need)
-                } else {
-                    Ok(())
-                }
-            }
+            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
             Act::Model { ritual, model } => {
                 if org_active {
                     self.authorize_org_model(&principal, ritual, model)
@@ -779,30 +747,7 @@ impl Core {
                 }
                 Ok(())
             }
-            Act::Op {
-                ritual,
-                need,
-                effect,
-            } => {
-                if *effect == "pure" {
-                    return Ok(());
-                }
-                if org_active {
-                    self.authorize_org_op(&principal, ritual, need)
-                } else {
-                    let action = if *effect == "read" {
-                        PermissionAction::Read
-                    } else {
-                        PermissionAction::Write
-                    };
-                    let op = format!("{}.{}", need.reagent, need.action);
-                    let ctx = self.actor_context_for(&principal);
-                    match self.authorize_reagent(Some(&ctx), &op, action) {
-                        RbacDecision::Allow { .. } => Ok(()),
-                        RbacDecision::Deny { reason } => Err(deny(reason)),
-                    }
-                }
-            }
+            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
             Act::Model { ritual, model } => {
                 if org_active {
                     self.authorize_org_model(&principal, ritual, model)
@@ -1028,44 +973,7 @@ impl Core {
                     )))
                 }
             }
-            Act::Op {
-                ritual,
-                need,
-                effect,
-            } => {
-                let terms = self.live_callee_pact_terms(name, true)?;
-                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
-                let in_tree = !ritual.contains('*')
-                    && call_tree
-                        .iter()
-                        .any(|r| crate::scope::pattern_covers(r, ritual));
-                if !in_tree {
-                    return Err(deny(format!(
-                        "pact `{name}` pins `{}` (call tree does not include `{ritual}`)",
-                        terms.ritual.name
-                    )));
-                }
-                if *effect == "pure" {
-                    return Ok(());
-                }
-                if terms.ceilings.per_call.tool_calls == Some(0)
-                    || terms.ceilings.total.tool_calls == Some(0)
-                {
-                    return Err(deny(format!("pact `{name}` does not allow tool calls")));
-                }
-                let grants = self
-                    .grants_for(&terms.ritual.name, &terms.ritual.hash)
-                    .map_err(|e| deny(e.message))?;
-                let norm = normalize_grant(need);
-                if grants.iter().any(|g| g.covers(&norm)) {
-                    Ok(())
-                } else {
-                    Err(deny(format!(
-                        "pact `{name}` lacks standing grant for `{}.{}`",
-                        need.reagent, need.action
-                    )))
-                }
-            }
+            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
             Act::Model { ritual, .. } => {
                 let terms = self.live_callee_pact_terms(name, true)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
@@ -1096,6 +1004,39 @@ impl Core {
                 "pact `{name}` is not authorized for this act"
             ))),
         }
+    }
+
+    /// Single `Act::Op` decision implementation used by `Core::authorize`.
+    /// When an `OpCheckCacheGuard` is active (inside a single
+    /// `authorize_op_grants` call), reuses the hoisted `OpCheck` for
+    /// `(who, ritual, effect == "pure")` so `pinned_call_tree`, org chains,
+    /// and RBAC contexts are not recomputed per grant.
+    fn authorize_op(
+        &self,
+        who: &PrincipalId,
+        ritual: &str,
+        need: &Grant,
+        effect: &str,
+    ) -> Result<(), RpcErr> {
+        let is_pure = effect == "pure";
+        let cached: Option<Result<Rc<OpCheck>, RpcErr>> = OP_CHECK_CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|map| map.get(&(who.clone(), ritual.to_string(), is_pure)).cloned())
+        });
+        let check = match cached {
+            Some(res) => res?,
+            None => {
+                let computed = self.prepare_op_check(who, ritual, effect).map(Rc::new);
+                OP_CHECK_CACHE.with(|c| {
+                    if let Some(map) = c.borrow_mut().as_mut() {
+                        map.insert((who.clone(), ritual.to_string(), is_pure), computed.clone());
+                    }
+                });
+                computed?
+            }
+        };
+        self.check_op_grant(&check, ritual, need, effect)
     }
 
     fn prepare_op_check(
@@ -1293,32 +1234,29 @@ impl Core {
             (denied, reason)
         };
 
-        let check_p = match self.prepare_op_check(principal, step_ritual, effect) {
-            Ok(c) => c,
-            Err(err) => return Err(record_denial(principal, err.message)),
-        };
-        let check_ob = match on_behalf {
-            Some(behalf) => match self.prepare_op_check(behalf, step_ritual, effect) {
-                Ok(c) => Some((behalf, c)),
-                Err(err) => return Err(record_denial(behalf, err.message)),
-            },
-            None => None,
-        };
+        let _op_cache = OpCheckCacheGuard::enter();
 
         if effect == "pure" {
+            let need = crate::reagent::need(reagent, op_action, &[], &[]);
+            let act = Act::Op {
+                ritual: step_ritual,
+                need: &need,
+                effect,
+            };
+            if let Err((denied, err)) = self.authorize_run_act(principal, on_behalf, &act) {
+                return Err(record_denial(denied, err.message));
+            }
             return Ok(grants.to_vec());
         }
 
         let check_both = |need: &Grant, eff: &str| -> Result<(), (&'p PrincipalId, String)> {
-            if let Err(err) = self.check_op_grant(&check_p, step_ritual, need, eff) {
-                return Err((principal, err.message));
-            }
-            if let Some((behalf, ref c)) = check_ob {
-                if let Err(err) = self.check_op_grant(c, step_ritual, need, eff) {
-                    return Err((behalf, err.message));
-                }
-            }
-            Ok(())
+            let act = Act::Op {
+                ritual: step_ritual,
+                need,
+                effect: eff,
+            };
+            self.authorize_run_act(principal, on_behalf, &act)
+                .map_err(|(denied, err)| (denied, err.message))
         };
 
         let matching: Vec<&Grant> = grants

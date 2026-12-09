@@ -192,23 +192,11 @@ pub(crate) fn model_turn_cost(
 }
 
 impl Core {
-    /// Authorize a runtime act for a run's recorded principal, and also for
-    /// `run.on_behalf` when continuing earlier work (`revive`/`recast`). Both
-    /// checks consult current store rows so revocations take effect at the
-    /// next operation.
-    #[allow(dead_code)]
-    pub(crate) fn authorize_run_act(
-        &self,
-        run: &Run,
-        act: &crate::core::principal::Act<'_>,
-    ) -> Result<(), Fail> {
-        self.authorize_principals(&run.principal, run.on_behalf.as_ref(), act)
-            .map_err(|(_, err)| Fail::Denied(err.message))
-    }
-
-    /// Authorize an act for `principal` and (when `Some`) `on_behalf`,
-    /// returning the first denied principal along with the `RpcErr`.
-    pub(crate) fn authorize_principals<'a>(
+    /// Authorize a runtime act (or held-write apply) for `principal` and, when
+    /// `Some`, `on_behalf` (continuing earlier work via `revive`/`recast`).
+    /// Both checks go through `Core::authorize` against current store rows so
+    /// revocations take effect at the next operation.
+    pub(crate) fn authorize_run_act<'a>(
         &self,
         principal: &'a crate::core::principal::PrincipalId,
         on_behalf: Option<&'a crate::core::principal::PrincipalId>,
@@ -453,7 +441,7 @@ impl Run {
         };
         if let Err((denied, err)) =
             self.core
-                .authorize_principals(&self.principal, self.on_behalf.as_ref(), &act)
+                .authorize_run_act(&self.principal, self.on_behalf.as_ref(), &act)
         {
             let actor = denied.to_string();
             let op = format!("model.{model}");

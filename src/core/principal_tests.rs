@@ -1562,10 +1562,17 @@ fn operator_refused_proposals_outside_org_and_owner_only_grants() {
 }
 
 #[test]
-fn org_op_mirrors_org_limit_grants_standing_grant_coverage() {
-    // Item 2: charter has `on {root: /work/a}`, standing grant has `under: /work`,
-    // need is `/work/a`. Must be refused for both operator and familiar, mirroring
-    // `org_limit_grants` (the charter does not cover the wider standing grant).
+fn org_op_checks_charter_coverage_of_run_grant_like_org_limit_grants() {
+    // Task 5 fix 2 (named change from Task 2): Act::Op in Active org mode now
+    // matches the old `org_limit_grants` decision — it checks charter coverage
+    // of the run's own grant (`need`) for the step ritual without requiring a
+    // DB standing grant or doing a latest-version `load_ritual` lookup.
+    //
+    // Charter has `on {root: /work/a}`, standing grant in DB has `under: /work`:
+    // - A run grant `root: /work/a` IS covered by the charter -> allowed
+    //   (was Err("not_authorized") under Task 2's standing-grant lookup).
+    // - A wider run grant `under: /work` is NOT covered by the charter ->
+    //   refused with `not_authorized` for both operator and familiar.
     let h = Home::new("");
     h.inscribe_def(
         json!({
@@ -1661,19 +1668,36 @@ fn org_op_mirrors_org_limit_grants_standing_grant_coverage() {
     h.call("org_activate", json!({})).unwrap();
 
     let need_a = file_read_grant("/work/a");
-    let act = Act::Op {
+    let act_covered = Act::Op {
         ritual: "r-under",
         need: &need_a,
+        effect: "read",
+    };
+    let need_under = Grant {
+        reagent: "file".into(),
+        action: "read_text".into(),
+        on: BTreeMap::from([("under".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Never,
+        open_targets: false,
+    };
+    let act_wider = Act::Op {
+        ritual: "r-under",
+        need: &need_under,
         effect: "read",
     };
     for who in [
         PrincipalId::Operator("narrow-op".into()),
         PrincipalId::Familiar("narrow-fam".into()),
     ] {
-        let err = h.core.authorize(&who, &act).unwrap_err();
+        assert!(
+            h.core.authorize(&who, &act_covered).is_ok(),
+            "{who} must be allowed when charter root:/work/a covers the run grant root:/work/a (old org_limit_grants semantics)"
+        );
+        let err = h.core.authorize(&who, &act_wider).unwrap_err();
         assert_eq!(
             err.code, "not_authorized",
-            "Item 2: {who} must be refused when charter root:/work/a does not cover standing grant under:/work"
+            "{who} must be refused when charter root:/work/a does not cover the run grant under:/work"
         );
     }
 
@@ -5303,9 +5327,12 @@ fn on_behalf_revocation_stops_revived_run_and_apply() {
 
 #[test]
 fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
-    // C1: pre-16 DB with an operator-rooted child step's held write; after
-    // migration 16, both the child summon and its petition take `operator:alice`
-    // from the root summon (never `owner`). Revoking `alice` makes permit
+    // C1: pre-16 DB with an operator-rooted 3-level chain
+    // (root -> child -> grandchild) where the grandchild holds a write; after
+    // migration 16, root, child, grandchild, and petition all take
+    // `operator:alice` from the root summon (never `owner`). Also verifies
+    // that a child of an unparseable root and an orphaned child stay NULL and
+    // are counted in the migration 16 log line. Revoking `alice` makes permit
     // refuse and mark the petition stale with a reason.
     let dir = crate::store::test_support::TempDir::new("summonr-mig16-c1");
     let base = dir.to_path_buf();
@@ -5320,9 +5347,33 @@ fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
     let root = out_dir.to_str().unwrap().to_string();
     std::fs::write(p.config.join("config.yaml"), "rbac:\n  enforce: true\n").unwrap();
 
-    let (root_sid, child_sid, pet_id) = {
+    let (root_sid, child_sid, grandchild_sid, pet_id) = {
         let core = Core::open(p.clone()).unwrap();
         let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        let grandchild_file = base.join("mig-grandchild.json");
+        std::fs::write(
+            &grandchild_file,
+            serde_json::to_string(&json!({
+                "ritual": "mig-grandchild",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "mig.txt", "text": "from-mig"},
+                    "hold": true
+                }],
+                "return": {"ok": true}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        core.dispatch(
+            "inscribe",
+            json!({"path": grandchild_file.to_str().unwrap(), "replace": false}),
+        )
+        .unwrap();
         let child_file = base.join("mig-child.json");
         std::fs::write(
             &child_file,
@@ -5332,10 +5383,10 @@ fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
                 "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
                 "mana": {"requests": 0, "time": "1m"},
                 "steps": [{
-                    "id": "w",
-                    "operation": "file.write_text",
-                    "arguments": {"root": root, "path": "mig.txt", "text": "from-mig"},
-                    "hold": true
+                    "id": "sub2",
+                    "ritual": "mig-grandchild",
+                    "version": 1,
+                    "arguments": {}
                 }],
                 "return": {"ok": true}
             }))
@@ -5371,7 +5422,7 @@ fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
             json!({"path": parent_file.to_str().unwrap(), "replace": false}),
         )
         .unwrap();
-        for rname in ["mig-parent", "mig-child"] {
+        for rname in ["mig-parent", "mig-child", "mig-grandchild"] {
             core.dispatch(
                 "grant",
                 json!({
@@ -5401,15 +5452,26 @@ fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
         let pets = core.dispatch("petitions", json!({"status": "pending"})).unwrap();
         assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
         let pet_id = pets[0]["id"].as_str().unwrap().to_string();
-        let child_sid = pets[0]["summon"].as_str().unwrap().to_string();
-        assert_ne!(child_sid, root_sid, "petition must belong to child summon");
+        let grandchild_sid = pets[0]["summon"].as_str().unwrap().to_string();
+        assert_ne!(grandchild_sid, root_sid, "petition must belong to grandchild summon");
 
         // Roll schema back to pre-16 (drop migration 16 columns, user_version=15).
         let db = core.db.lock().unwrap();
-        let child_fam: Option<String> = db
-            .query_row("SELECT familiar FROM summons WHERE id=?1", params![child_sid], |r| r.get(0))
+        let child_sid: String = db
+            .query_row("SELECT parent FROM summons WHERE id=?1", params![grandchild_sid], |r| r.get(0))
             .unwrap();
-        assert_eq!(child_fam, None, "child summon must have familiar=NULL pre-16");
+        assert_ne!(child_sid, root_sid, "grandchild's parent must be child, not root");
+        let child_parent: String = db
+            .query_row("SELECT parent FROM summons WHERE id=?1", params![child_sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(child_parent, root_sid, "child's parent must be root");
+
+        for sid in [&child_sid, &grandchild_sid] {
+            let fam: Option<String> = db
+                .query_row("SELECT familiar FROM summons WHERE id=?1", params![sid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fam, None, "descendant summon {sid} must have familiar=NULL pre-16");
+        }
         for (table, col) in [
             ("summons", "principal_id"),
             ("summons", "on_behalf"),
@@ -5422,26 +5484,60 @@ fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
             db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {col};"))
                 .unwrap();
         }
+        // Also insert an unparseable root, its child, and an orphaned child to
+        // verify all 3 stay NULL and are counted in the migration 16 log line.
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, started, familiar, parent)
+             VALUES ('s-bad-root', 'r', 1, 'h', 'ended', 1, 'NOT_A_VALID_FAMILIAR!', NULL)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, started, familiar, parent)
+             VALUES ('s-bad-child', 'r', 1, 'h', 'ended', 1, NULL, 's-bad-root')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, started, familiar, parent)
+             VALUES ('s-orphan-child', 'r', 1, 'h', 'ended', 1, NULL, 's-no-such-parent')",
+            [],
+        )
+        .unwrap();
         db.pragma_update(None, "user_version", 15i64).unwrap();
-        (root_sid, child_sid, pet_id)
+        (root_sid, child_sid, grandchild_sid, pet_id)
     };
 
     // Reopen: migration 16 runs on the pre-16 DB.
     let core = Core::open(p).unwrap();
+    let mig_log = last_migration_16_log();
+    assert!(
+        mig_log.as_deref().is_some_and(|m| m.contains("3 summon(s)")),
+        "expected migration 16 log line to count unparseable root + its child + orphan (3 summon(s)), got: {mig_log:?}"
+    );
     {
         let db = core.db.lock().unwrap();
-        let root_pid: Option<String> = db
-            .query_row("SELECT principal_id FROM summons WHERE id=?1", params![root_sid], |r| r.get(0))
-            .unwrap();
-        let child_pid: Option<String> = db
-            .query_row("SELECT principal_id FROM summons WHERE id=?1", params![child_sid], |r| r.get(0))
-            .unwrap();
+        for (label, sid) in [
+            ("root", &root_sid),
+            ("child", &child_sid),
+            ("grandchild", &grandchild_sid),
+        ] {
+            let pid: Option<String> = db
+                .query_row("SELECT principal_id FROM summons WHERE id=?1", params![sid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pid.as_deref(), Some("operator:alice"), "{label} principal_id mismatch");
+        }
         let pet_pid: Option<String> = db
             .query_row("SELECT principal_id FROM petitions WHERE id=?1", params![pet_id], |r| r.get(0))
             .unwrap();
-        assert_eq!(root_pid.as_deref(), Some("operator:alice"));
-        assert_eq!(child_pid.as_deref(), Some("operator:alice"));
         assert_eq!(pet_pid.as_deref(), Some("operator:alice"));
+
+        for sid in ["s-bad-root", "s-bad-child", "s-orphan-child"] {
+            let pid: Option<String> = db
+                .query_row("SELECT principal_id FROM summons WHERE id=?1", params![sid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pid, None, "{sid} must remain NULL, never owner");
+        }
     }
 
     // Revoke alice, then permit: apply must be refused and petition marked stale.
