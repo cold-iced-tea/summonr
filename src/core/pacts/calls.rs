@@ -893,7 +893,7 @@ impl Core {
         let started = self
             .invoke_spec(spec, Some(def))
             .map_err(|e| e.message)?;
-        let done = self.dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 120_000})).map_err(|e| e.message)?;
+        let done = self.wait(json!({"summon": started["summon"], "timeout_ms": 120_000})).map_err(|e| e.message)?;
         if done["outcome"] != "returned" {
             return Err(format!("it ended {}: {}", done["outcome"], done["error"]));
         }

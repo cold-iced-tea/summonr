@@ -906,7 +906,7 @@ fn reagent_grant_outside_chain_refused() {
                     into: BTreeMap::new(),
                 },
             ],
-            rpc: vec!["invoke".into()],
+            rpc: vec!["invoke".into(), "wait".into()],
         },
         1,
     );
@@ -1682,7 +1682,7 @@ fn active_org_sessions_require_ownership_and_charter_model_authority() {
             ritual: "*".into(), reagent: "model".into(), action: (*action).into(),
             on: BTreeMap::new(), into: BTreeMap::new(),
         }).collect(),
-        rpc: vec!["session_open".into(), "session_bid".into(), "session_inscribe".into()],
+        rpc: vec!["session_open".into(), "session_bid".into(), "session_get".into(), "session_inscribe".into()],
     };
     admit_root_summoner(&h, &root, "reader", &reader, reader_scope(&["call"]), 1);
     h.call("org_activate", json!({})).unwrap();

@@ -1668,12 +1668,12 @@ impl Core {
     }
 
     pub(crate) fn dispatch(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value, RpcErr> {
-        let _who = principal::require_principal()?;
+        let who = principal::require_principal()?;
         #[cfg(test)]
         self.dispatch_principals
             .lock()
             .unwrap()
-            .push((method.to_string(), Some(_who)));
+            .push((method.to_string(), Some(who.clone())));
         let diagnostic_method = matches!(
             method,
             "shutdown" | "chain_verify" | "audit_verify" | "audit_list" | "presence_status"
@@ -1685,6 +1685,23 @@ impl Core {
         }
         let presence_proof = p.as_object_mut().and_then(|obj| obj.remove("_presence"));
         let presence_skipped = self.require_presence(method, &p, presence_proof)?;
+        if let Err(err) = self.authorize(&who, &principal::Act::Rpc { method }) {
+            let org_active = !matches!(
+                self.org_mode(),
+                Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+            );
+            match &who {
+                principal::PrincipalId::Operator(_) => {
+                    let action = if org_active { "org.denied" } else { "rbac.denied" };
+                    self.record_audit(action, method, "denied", json!({"reason": err.message}));
+                }
+                principal::PrincipalId::Familiar(_) if org_active => {
+                    self.record_audit("org.denied", method, "denied", json!({"reason": err.message}));
+                }
+                _ => {}
+            }
+            return Err(err);
+        }
         let result = match method {
             "job_create" => self.job_create(p),
             "job_work" => self.job_work(p),

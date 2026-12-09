@@ -169,34 +169,39 @@ impl Core {
 
     /// Resolve the canonical pact name for a counterparty request so
     /// `PrincipalId::Pact` always carries the pact's name (matching callee runs
-    /// in `calls.rs`). Falls back to the counterparty peer name for peer-wide
-    /// queries (`pact_offers`) or unresolvable requests.
-    fn counterparty_pact_name(&self, peer_name: &str, method: &str, p: &Value) -> String {
-        if let Some(which) = p.get("pact").and_then(Value::as_str) {
-            if let Ok(row) = self.pact_row(which) {
-                return row.name;
-            }
+    /// in `calls.rs`). For pact-scoped methods (`pact_post`, `pact_sync`,
+    /// `pact_rehearse`), an unresolvable `pact` param is refused (`not_found`)
+    /// rather than falling back to the peer label.
+    fn counterparty_pact_name(&self, peer_name: &str, method: &str, p: &Value) -> Result<String, RpcErr> {
+        if matches!(method, "pact_post" | "pact_sync" | "pact_rehearse") {
+            let which = p.get("pact").and_then(Value::as_str).unwrap_or("");
+            let row = self
+                .pact_row(which)
+                .map_err(|_| RpcErr::not_found(format!("no pact `{which}`")))?;
+            return Ok(row.name);
         }
         if method == "pact_offer" {
             if let Some(bytes) = p.get("entry").and_then(|e| e.get("bytes")).and_then(Value::as_str) {
                 if let Ok(entry) = serde_json::from_str::<Entry>(bytes) {
                     if let Some(pact_name) = entry.data.get("pact").and_then(Value::as_str) {
                         if !pact_name.is_empty() {
-                            return pact_name.to_string();
+                            return Ok(pact_name.to_string());
                         }
                     }
                 }
             }
         }
-        peer_name.to_string()
+        Ok(peer_name.to_string())
     }
 
     /// What an admitted counterparty core may ask.
     pub(crate) fn dispatch_counterparty(self: &Arc<Self>, name: &str, key: &crate::keys::PublicKey, method: &str, p: Value) -> Result<Value, RpcErr> {
-        let pact_name = self.counterparty_pact_name(name, method, &p);
-        let _key = super::principal::CounterpartyKeyGuard::enter(*key);
-        let _principal = super::principal::PrincipalGuard::enter(super::principal::PrincipalId::Pact(pact_name));
         self.expire_due(now_ms());
+        let pact_name = self.counterparty_pact_name(name, method, &p)?;
+        let who = super::principal::PrincipalId::Pact(pact_name);
+        let _key = super::principal::CounterpartyKeyGuard::enter(*key);
+        let _principal = super::principal::PrincipalGuard::enter(who.clone());
+        self.authorize(&who, &super::principal::Act::Rpc { method })?;
         match method {
             "pact_post" => {
                 let Post { pact, entry } = parse(p)?;

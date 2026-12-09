@@ -811,6 +811,10 @@ mod tests {
             "steps":[{"id":"ask","model":{"prompt":"Owner version"}}]
         }), false);
         let original = h.call("ritual_read", json!({"name":"reviewed"})).unwrap();
+        h.call(
+            "operator_add",
+            json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+        ).unwrap();
         h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"agent_runner"})).unwrap();
         let call = |method, args| h.core.dispatch_operator(
             "runner", operators::OperatorRole::AgentRunner, method, args,
@@ -885,6 +889,11 @@ mod tests {
     fn session_bid_checks_reagent_and_model_grant() {
         let h = Home::new("");
         h.call("rbac_role_create", json!({"name":"limited"})).unwrap();
+        h.call(
+            "operator_add",
+            json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+        ).unwrap();
+        h.call("rbac_actor_unbind", json!({"actor_id":"operator:runner","role":"agent_runner"})).unwrap();
         h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"limited"})).unwrap();
         let call = |method, args| h.core.dispatch_operator(
             "runner", operators::OperatorRole::AgentRunner, method, args,
@@ -910,6 +919,12 @@ mod tests {
     #[test]
     fn other_principal_cannot_bid_on_session() {
         let h = Home::new("");
+        for name in ["alice", "bob"] {
+            h.call(
+                "operator_add",
+                json!({"name": name, "role": "admin", "key": crate::keys::generate().public().text()}),
+            ).unwrap();
+        }
         let call = |name, method, args| h.core.dispatch_operator(
             name, operators::OperatorRole::Admin, method, args,
         );

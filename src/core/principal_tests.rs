@@ -1,8 +1,9 @@
 //! Principal ids and request identity across unsigned, signed, agent.sock, and pact channels.
 use super::agent_socket::ResolvedAgents;
 use super::principal::{
-    current_principal, last_entered_principal, peer_is_core_owner, reset_last_entered_principal,
-    Act, CounterpartyKeyGuard, PrincipalGuard, PrincipalId,
+    authorize_calls, current_principal, last_entered_principal, peer_is_core_owner,
+    reset_authorize_calls, reset_last_entered_principal, Act, CounterpartyKeyGuard, PrincipalGuard,
+    PrincipalId,
 };
 use super::test_home::{repo, Home};
 use super::*;
@@ -382,6 +383,11 @@ fn signed_operator_sets_operator_principal() {
 fn dispatch_counterparty_sets_pact_principal() {
     let h = Home::new("");
     let key = crate::keys::Keypair::from_secret(&[7u8; 32]).public();
+    h.call(
+        "pact_admit",
+        json!({"name": "acme-supplier", "key": key.text()}),
+    )
+    .unwrap();
 
     reset_last_entered_principal();
     let res = h
@@ -1497,12 +1503,16 @@ fn operator_refused_proposals_outside_org_and_owner_only_grants() {
             );
         }
 
-        // grant_confirm is refused for every operator in every mode.
-        let err = h
+        // grant_confirm is allowed for an org operator whose charter grants it,
+        // and refused for operators outside org mode (ruling 2 / grants.rs:576-581).
+        let res = h
             .core
-            .authorize(&admin, &Act::Rpc { method: "grant_confirm" })
-            .unwrap_err();
-        assert_eq!(err.code, "not_authorized", "mode={mode:?} grant_confirm: {err:?}");
+            .authorize(&admin, &Act::Rpc { method: "grant_confirm" });
+        assert_eq!(
+            res.is_ok(),
+            mode == BaselineMode::Org,
+            "mode={mode:?} grant_confirm: {res:?}"
+        );
 
         // Floor-lowering and open-target grant atoms are refused for every operator.
         for atom in [&write_lower, &write_open] {
@@ -1853,6 +1863,11 @@ fn pact_identity_callee_only_peer_checked_and_unified_naming() {
         let terms = super::pacts::terms_of(&db, "pact-id-p-ok").unwrap();
         crate::keys::PublicKey::parse(&terms.caller).unwrap()
     };
+    h.call(
+        "pact_admit",
+        json!({"name": "peer-a", "key": p_ok_caller_key.text()}),
+    )
+    .unwrap();
     let wrong_key = keys::generate();
     {
         let _wrong = CounterpartyKeyGuard::enter(wrong_key.public());
@@ -2637,14 +2652,59 @@ fn pact_rpc_counterparty_protocol_rules() {
                 &Act::Rpc { method: "pact_sync" }
             )
             .is_ok());
-        // rehearse on an unagreed pact is refused.
+        // rehearse on an unexpired offered callee pact is allowed for a party key
+        // (needed before Agree in callee-offered pacts, ruling 1).
         assert!(h
             .core
             .authorize(
                 &PrincipalId::Pact("p-offered".into()),
                 &Act::Rpc { method: "pact_rehearse" }
             )
-            .is_err());
+            .is_ok());
+    }
+    // rehearse on an offered pact with a non-party key is refused.
+    {
+        let _k = CounterpartyKeyGuard::enter(stranger.public());
+        assert_eq!(
+            h.core
+                .authorize(
+                    &PrincipalId::Pact("p-offered".into()),
+                    &Act::Rpc { method: "pact_rehearse" }
+                )
+                .unwrap_err()
+                .code,
+            "not_authorized"
+        );
+    }
+    // rehearse on an expired offered pact is refused even for a party key.
+    {
+        let yaml = format!(
+            "pact: p-offered-expired\ncaller: {}\ncallee: {}\nritual: {{name: r-ok, hash: {hash}}}\nceilings: {{deadline: 1h}}\nexpires: 2000-01-01\n",
+            peer_a.public().text(),
+            h.core.key.public().text(),
+        );
+        let t = crate::pact::parse_terms(&yaml).unwrap();
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO pacts (id, name, peer, side, terms, state, created)
+                 VALUES ('id-offered-expired', 'p-offered-expired', 'admitted-a', 'callee', ?1, 'offered', 0)",
+                params![crate::pact::terms_bytes(&t)],
+            )
+            .unwrap();
+        let _k = CounterpartyKeyGuard::enter(peer_a.public());
+        assert_eq!(
+            h.core
+                .authorize(
+                    &PrincipalId::Pact("p-offered-expired".into()),
+                    &Act::Rpc { method: "pact_rehearse" }
+                )
+                .unwrap_err()
+                .code,
+            "not_authorized"
+        );
     }
 
     // 4. post and sync on caller-side and witness pacts are allowed for a party key.
@@ -2832,13 +2892,25 @@ fn path_target_run_is_owner_only() {
 }
 
 #[test]
-fn org_operator_refused_grant_confirm() {
-    // Item 4: named test for the new refusal of grant_confirm for operators in Active org mode.
+fn org_operator_grant_confirm_requires_charter() {
+    // Ruling 2: operators may call grant_confirm in Active org mode only when
+    // their charter grants OrgPerm::Rpc("grant_confirm"), and never outside org mode.
     let h = setup_mode_home(BaselineMode::Org);
-    let err = h
+    // org-admin has template("admin") (rpc: ["*"]) -> allowed.
+    assert!(h
         .core
         .authorize(
             &PrincipalId::Operator("org-admin".into()),
+            &Act::Rpc {
+                method: "grant_confirm",
+            },
+        )
+        .is_ok());
+    // op has charter rpc: ["invoke", "grant"] (no "grant_confirm") -> refused.
+    let err = h
+        .core
+        .authorize(
+            &PrincipalId::Operator("op".into()),
             &Act::Rpc {
                 method: "grant_confirm",
             },
@@ -3266,6 +3338,24 @@ fn pact_run_under_rbac_enforce_does_not_inherit_local_owner_roles() {
         "pact run with peer-cred actor must not inherit local:owner's RBAC roles: {:?}",
         fin.error
     );
+    assert!(
+        fin.error
+            .as_deref()
+            .is_some_and(|e| e.contains("not permitted to invoke `file.write_text`")),
+        "expected RBAC denial error, got {:?}",
+        fin.error
+    );
+    let audit = h.call("audit_list", json!({})).unwrap();
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "rbac.reagent_denied"
+                && e["target"] == "file.write_text"
+                && e["outcome"] == "denied"),
+        "expected rbac.reagent_denied in audit_log: {audit}"
+    );
     assert!(!out_dir.join("p.txt").exists());
 }
 
@@ -3397,4 +3487,280 @@ fn resolve_refuses_missing_principal_before_loading_missing_ritual() {
     };
     assert_eq!(err.code, "not_authorized", "{err:?}");
     assert_eq!(err.exit, 4);
+}
+
+// =========================================================================
+// Task 4: One gate in dispatch
+// =========================================================================
+
+#[test]
+fn dispatch_checks_every_method_once() {
+    let h = Home::new("");
+    let aud_key = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "aud", "role": "auditor", "key": aud_key.public().text()}),
+    )
+    .unwrap();
+
+    for &(method, _) in super::presence::RPC_GATES {
+        reset_authorize_calls();
+        let _principal = PrincipalGuard::enter(PrincipalId::Operator("aud".into()));
+        let res = h.core.dispatch(method, json!({}));
+        if !super::operators::OperatorRole::Auditor.allows(method) {
+            let err = res.expect_err(&format!(
+                "auditor calling write method `{method}` must be refused by the gate"
+            ));
+            assert_eq!(
+                err.code, "not_authorized",
+                "auditor calling write method `{method}` must be refused by the gate: {err:?}"
+            );
+            assert_eq!(err.exit, 4, "method `{method}`");
+        }
+        assert_eq!(
+            authorize_calls(),
+            1,
+            "authorize must run exactly once for `{method}`"
+        );
+    }
+}
+
+#[test]
+fn operator_rpc_rule_is_identical_on_every_path() {
+    let h = Home::new("");
+    let roles = [
+        ("op-auditor", super::operators::OperatorRole::Auditor),
+        ("op-author", super::operators::OperatorRole::Author),
+        ("op-sec", super::operators::OperatorRole::SecurityAdmin),
+        ("op-admin", super::operators::OperatorRole::Admin),
+    ];
+    for (name, role) in roles {
+        let key = keys::generate();
+        h.call(
+            "operator_add",
+            json!({"name": name, "role": role.as_str(), "key": key.public().text()}),
+        )
+        .unwrap();
+    }
+
+    let methods = [
+        "rituals",
+        "audit_list",
+        "grant",
+        "grant_confirm",
+        "revoke",
+        "inscribe",
+        "invoke",
+        "proposal_list",
+        "shutdown",
+    ];
+    for (name, role) in roles {
+        for method in methods {
+            let via_op = h
+                .core
+                .dispatch_operator(name, role, method, json!({}));
+            let via_direct = {
+                let _p = PrincipalGuard::enter(PrincipalId::Operator(name.into()));
+                h.core.dispatch(method, json!({}))
+            };
+            let op_denied = matches!(&via_op, Err(e) if e.code == "not_authorized");
+            let direct_denied = matches!(&via_direct, Err(e) if e.code == "not_authorized");
+            assert_eq!(
+                op_denied, direct_denied,
+                "operator `{name}` ({}) on `{method}`: dispatch_operator={via_op:?} vs dispatch={via_direct:?}",
+                role.as_str()
+            );
+        }
+    }
+}
+
+#[test]
+fn handle_signed_clears_stale_thread_principal() {
+    let h = Home::new("");
+    let ward_key = keys::generate();
+    h.call(
+        "witness_accept",
+        json!({"name": "ward-a", "key": ward_key.public().text()}),
+    )
+    .unwrap();
+
+    // Bind Owner on the calling thread, then invoke handle_signed on a non-rebinding
+    // branch (ward request) and verify the stale Owner principal is not inherited
+    // by dispatch_as when caller is non-familiar, and is restored after handle_signed.
+    let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+
+    // Non-familiar dispatch_as must clear the stale Owner principal, never inherit it.
+    let err = h
+        .core
+        .dispatch_as("not-a-familiar", &[], "rituals", json!({}))
+        .unwrap_err();
+    assert_eq!(
+        err.code, "not_authorized",
+        "dispatch_as with non-familiar caller must not inherit Owner: {err:?}"
+    );
+
+    // Ward frame through handle_signed succeeds on witness_head and restores Owner on return.
+    let nonce = crate::envelope::new_nonce();
+    let frame = crate::envelope::seal_request(
+        &ward_key,
+        &h.core.key.public().id(),
+        "witness_head",
+        &json!({}),
+        now_ms(),
+        &nonce,
+    );
+    let reply = h.core.handle_signed(&frame);
+    let opened = crate::envelope::open_reply(&reply, &h.core.key.public(), &nonce).unwrap();
+    assert!(opened.is_ok(), "ward witness_head should succeed: {opened:?}");
+    assert_eq!(current_principal(), Some(PrincipalId::Owner));
+
+    // Unverified frame through handle_signed is refused and does not leak Owner.
+    let rogue_key = keys::generate();
+    let nonce2 = crate::envelope::new_nonce();
+    let frame2 = crate::envelope::seal_request(
+        &rogue_key,
+        &h.core.key.public().id(),
+        "rituals",
+        &json!({}),
+        now_ms(),
+        &nonce2,
+    );
+    let reply2 = h.core.handle_signed(&frame2);
+    assert!(
+        matches!(
+            crate::envelope::open_reply(&reply2, &h.core.key.public(), &nonce2),
+            Err(_) | Ok(Err(_))
+        ),
+        "rogue frame must be refused"
+    );
+    assert_eq!(current_principal(), Some(PrincipalId::Owner));
+}
+
+#[test]
+fn counterparty_post_and_sync_refuse_unresolvable_pact_without_peer_fallback() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let peer_key = keys::generate();
+    h.call(
+        "pact_admit",
+        json!({"name": "acme-peer", "key": peer_key.public().text()}),
+    )
+    .unwrap();
+    // Insert a real pact whose name happens to equal the peer label "acme-peer"
+    // so a fallback to peer_name would falsely resolve this pact.
+    let hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-ok' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let yaml = format!(
+        "pact: acme-peer\ncaller: {}\ncallee: {}\nritual: {{name: r-ok, hash: {hash}}}\nceilings: {{deadline: 1h}}\nexpires: 2099-01-01\n",
+        peer_key.public().text(),
+        h.core.key.public().text(),
+    );
+    let t = crate::pact::parse_terms(&yaml).unwrap();
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO pacts (id, name, peer, side, terms, state, created)
+             VALUES ('id-acme', 'acme-peer', 'acme-peer', 'callee', ?1, 'agreed', 0)",
+            params![crate::pact::terms_bytes(&t)],
+        )
+        .unwrap();
+
+    for (method, params) in [
+        ("pact_post", json!({"pact": "no-such-pact", "entry": {}})),
+        ("pact_sync", json!({"pact": "no-such-pact", "after": 0})),
+    ] {
+        reset_last_entered_principal();
+        let err = h
+            .core
+            .dispatch_counterparty("acme-peer", &peer_key.public(), method, params)
+            .unwrap_err();
+        assert!(
+            matches!(err.code.as_str(), "not_found" | "not_authorized"),
+            "{method} with unresolvable pact must be refused, got {err:?}"
+        );
+        assert_ne!(
+            last_entered_principal(),
+            Some(PrincipalId::Pact("acme-peer".into())),
+            "{method} must never fall back to peer label as PrincipalId::Pact"
+        );
+    }
+}
+
+#[test]
+fn grant_issuing_rpc_passes_through_act_rpc_gate() {
+    let h = setup_mode_home(BaselineMode::Rbac);
+    let author_key = keys::generate();
+    let sec_key = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "g-author", "role": "author", "key": author_key.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "operator_add",
+        json!({"name": "g-sec", "role": "security_admin", "key": sec_key.public().text()}),
+    )
+    .unwrap();
+
+    let grant_params = json!({
+        "ritual": "r-ok",
+        "scopes": [{"reagent": "file", "select": ["read_text"]}],
+        "on": {"root": "/work"}
+    });
+
+    // Author is refused `grant` by the Act::Rpc gate, called exactly once.
+    reset_authorize_calls();
+    let err = h
+        .core
+        .dispatch_operator(
+            "g-author",
+            super::operators::OperatorRole::Author,
+            "grant",
+            grant_params.clone(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert_eq!(authorize_calls(), 1);
+
+    // SecurityAdmin passes the Act::Rpc gate for `grant`, called exactly once.
+    reset_authorize_calls();
+    let ok = h
+        .core
+        .dispatch_operator(
+            "g-sec",
+            super::operators::OperatorRole::SecurityAdmin,
+            "grant",
+            grant_params,
+        );
+    assert!(ok.is_ok(), "security_admin grant should pass: {ok:?}");
+    assert_eq!(authorize_calls(), 1);
+}
+
+#[test]
+fn org_active_operator_refused_read_rpc_not_in_charter() {
+    // Ruling 3 (N5): in Active org mode, read-only RPCs are charter-checked.
+    let h = setup_mode_home(BaselineMode::Org);
+    // `op` in setup_mode_home(Org) has charter rpc: ["rituals", "invoke", "inscribe",
+    // "grant", "pact_call", "attune.probe"] (no "audit_list" or "grant_list").
+    for read_method in ["audit_list", "grant_list"] {
+        reset_authorize_calls();
+        let _p = PrincipalGuard::enter(PrincipalId::Operator("op".into()));
+        let err = h.core.dispatch(read_method, json!({})).unwrap_err();
+        assert_eq!(
+            err.code, "not_authorized",
+            "Active-org operator without `{read_method}` in charter must be refused (N5): {err:?}"
+        );
+        assert_eq!(err.exit, 4);
+        assert_eq!(authorize_calls(), 1);
+    }
 }

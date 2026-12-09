@@ -111,6 +111,11 @@ impl PrincipalGuard {
         let prev = CURRENT_PRINCIPAL.with(|c| c.borrow_mut().replace(principal));
         Self { prev }
     }
+
+    pub(crate) fn clear() -> Self {
+        let prev = CURRENT_PRINCIPAL.with(|c| c.borrow_mut().take());
+        Self { prev }
+    }
 }
 
 impl Drop for PrincipalGuard {
@@ -156,6 +161,8 @@ pub(crate) fn peer_is_core_owner(stream: &UnixStream) -> bool {
 #[cfg(test)]
 thread_local! {
     static LAST_ENTERED_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
+    static AUTHORIZE_CALLS: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
 }
 
 #[cfg(test)]
@@ -166,6 +173,16 @@ pub(crate) fn last_entered_principal() -> Option<PrincipalId> {
 #[cfg(test)]
 pub(crate) fn reset_last_entered_principal() {
     LAST_ENTERED_PRINCIPAL.with(|c| *c.borrow_mut() = None);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_authorize_calls() {
+    AUTHORIZE_CALLS.with(|c| c.store(0, std::sync::atomic::Ordering::SeqCst));
+}
+
+#[cfg(test)]
+pub(crate) fn authorize_calls() -> usize {
+    AUTHORIZE_CALLS.with(|c| c.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// Every authorization-checked action the core can perform on behalf of a principal.
@@ -232,6 +249,8 @@ impl Core {
     /// over today's stores through per-principal adapters (Phase 1).
     #[allow(dead_code)] // Wired into entry points and runtime in Tasks 4-7.
     pub(crate) fn authorize(&self, who: &PrincipalId, act: &Act<'_>) -> Result<(), RpcErr> {
+        #[cfg(test)]
+        AUTHORIZE_CALLS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
         if let Act::Run { ritual } = act {
             if !matches!(who, PrincipalId::Owner) && super::is_path(ritual) {
                 return Err(deny(format!(
@@ -595,7 +614,7 @@ impl Core {
                 Err(deny(format!("operator `{name}` may not read host paths")))
             }
             Act::Rpc { method } => {
-                if *method == "grant_confirm" {
+                if !org_active && *method == "grant_confirm" {
                     return Err(deny(
                         "confirming ritual grants belongs to the owner of this core",
                     ));
@@ -860,8 +879,44 @@ impl Core {
                     .optional()
                     .map_err(|e| deny(format!("cannot read pact `{name}`: {e}")))?;
                 let Some(id) = id else {
+                    return Err(RpcErr::not_found(format!("no pact `{name}`")));
+                };
+                let terms = {
+                    let db = self.db.lock().unwrap();
+                    super::pacts::terms_of(&db, &id)
+                        .map_err(|_| RpcErr::not_found(format!("no pact `{name}`")))?
+                };
+                if !self.key_is_party_to_terms(&conn_key, &terms) {
+                    return Err(RpcErr::not_found(format!("no pact `{name}`")));
+                }
+                Ok(())
+            }
+            Act::Rpc {
+                method: "pact_rehearse",
+            } => {
+                let Some(conn_key) = current_counterparty_key() else {
+                    return Err(deny("counterparty request has no authenticated key"));
+                };
+                if self.counterparty_by_key(&conn_key.id()).is_none() {
+                    return Err(deny("counterparty key is not admitted"));
+                }
+                let row: Option<(String, String)> = self
+                    .db
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT id, state FROM pacts WHERE name=?1",
+                        params![name],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| deny(format!("cannot read pact `{name}`: {e}")))?;
+                let Some((id, state)) = row else {
                     return Err(deny(format!("no pact `{name}`")));
                 };
+                if !matches!(state.as_str(), "offered" | "agreed") {
+                    return Err(deny(format!("pact `{name}` is {state}, not offered or agreed")));
+                }
                 let terms = {
                     let db = self.db.lock().unwrap();
                     super::pacts::terms_of(&db, &id)
@@ -872,12 +927,9 @@ impl Core {
                         "connection key is not a party to pact `{name}`"
                     )));
                 }
-                Ok(())
-            }
-            Act::Rpc {
-                method: "pact_rehearse",
-            } => {
-                self.live_callee_pact_terms(name)?;
+                if crate::pact::expires_ms(&terms.expires).map_or(true, |e| super::now_ms() > e) {
+                    return Err(deny(format!("pact `{name}` has expired")));
+                }
                 Ok(())
             }
             Act::Rpc { method } => Err(deny(format!(

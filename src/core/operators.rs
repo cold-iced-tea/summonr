@@ -443,6 +443,7 @@ impl Core {
         let _principal =
             principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.to_string()));
         let actor = format!("operator:{name}({})", role.as_str());
+        let _guard = super::audit::ActorGuard::enter(actor.clone());
         let org_active = match self.org_mode() {
             Ok(super::org::OrgMode::Active) => true,
             Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => false,
@@ -452,73 +453,41 @@ impl Core {
                 return Err(RpcErr::new("not_authorized", 4, reason));
             }
         };
-        if org_active {
+        // Ritual-level org scope checks stay here until Tasks 5 & 8 wire Act::Run;
+        // RPC role/charter gating is enforced once in Core::dispatch.
+        if org_active && matches!(method, "invoke" | "job_work") {
             let principal = format!("operator:{name}");
-            let mut denied: Option<String> = None;
-            if let Err(e) = self.org_chain_live(&principal) {
-                denied = Some(e);
-            } else if !OperatorRole::is_read_only(method) {
-                if let Err(e) = self.org_allows(&principal, super::org::OrgPerm::Rpc(method)) {
-                    denied = Some(e);
+            let ritual_name: Option<String> = match method {
+                "invoke" => params["target"]
+                    .as_str()
+                    .or_else(|| params["ritual"].as_str())
+                    .map(str::to_string),
+                "job_work" => params["ritual"].as_str().map(str::to_string).or_else(|| {
+                    let job = params["job"].as_str()?;
+                    let db = self.db.lock().unwrap();
+                    jobs::spec(&db, job).ok().and_then(|s| {
+                        s["ritual"]
+                            .as_str()
+                            .or_else(|| s["target"].as_str())
+                            .map(str::to_string)
+                    })
+                }),
+                _ => None,
+            };
+            if let Some(ritual) = ritual_name {
+                if let Err(reason) =
+                    self.org_allows(&principal, super::org::OrgPerm::Ritual(&ritual))
+                {
+                    self.record_audit_as(
+                        &actor,
+                        "org.denied",
+                        method,
+                        "denied",
+                        json!({"reason": reason}),
+                    );
+                    return Err(RpcErr::new("not_authorized", 4, reason));
                 }
             }
-            if denied.is_none()
-                && matches!(method, "invoke" | "simulate" | "rite_start" | "job_work")
-            {
-                let ritual_name: Option<String> = match method {
-                    "invoke" | "simulate" => params["target"]
-                        .as_str()
-                        .or_else(|| params["ritual"].as_str())
-                        .map(str::to_string),
-                    "rite_start" => params["ritual"]
-                        .as_str()
-                        .or_else(|| params["name"].as_str())
-                        .map(str::to_string),
-                    "job_work" => params["ritual"].as_str().map(str::to_string).or_else(|| {
-                        let job = params["job"].as_str()?;
-                        let db = self.db.lock().unwrap();
-                        jobs::spec(&db, job).ok().and_then(|s| {
-                            s["ritual"]
-                                .as_str()
-                                .or_else(|| s["target"].as_str())
-                                .map(str::to_string)
-                        })
-                    }),
-                    _ => None,
-                };
-                if let Some(ritual) = ritual_name {
-                    if let Err(e) = self.org_allows(&principal, super::org::OrgPerm::Ritual(&ritual))
-                    {
-                        denied = Some(e);
-                    }
-                }
-            }
-            if let Some(reason) = denied {
-                self.record_audit_as(
-                    &actor,
-                    "org.denied",
-                    method,
-                    "denied",
-                    json!({"reason": reason}),
-                );
-                return Err(RpcErr::new("not_authorized", 4, reason));
-            }
-        } else if !role.allows(method) {
-            self.record_audit_as(
-                &actor,
-                "rbac.denied",
-                method,
-                "denied",
-                json!({"role": role.as_str()}),
-            );
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                format!(
-                    "operator `{name}` with role `{}` is not authorized for `{method}`",
-                    role.as_str()
-                ),
-            ));
         }
         // Stamp operator caller identity on `invoke` so separation-of-duties can check it.
         if method == "invoke" {
@@ -526,7 +495,6 @@ impl Core {
                 m.insert("caller".into(), json!(format!("operator:{name}")));
             }
         }
-        let _guard = super::audit::ActorGuard::enter(actor);
         self.dispatch(method, params)
     }
 }

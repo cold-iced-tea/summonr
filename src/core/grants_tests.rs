@@ -162,6 +162,10 @@ fn path_run_with_granted_name_gets_no_grants() {
         "ritual": NAME,
         "steps": [{"id":"constant","operation":"data.get","arguments":{"value":true,"path":""}}]
     }).to_string()).unwrap();
+    home.call(
+        "operator_add",
+        json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+    ).unwrap();
     let err = home.core.dispatch_operator(
         "runner", operators::OperatorRole::AgentRunner, "invoke",
         json!({"target": path}),
@@ -908,6 +912,10 @@ steps:
     home.call("inscribe", json!({"path": path})).unwrap();
 
     // A SecurityAdmin operator cannot supply confirm: true for an unwarded target.
+    home.call(
+        "operator_add",
+        json!({"name": "sec", "role": "security_admin", "key": crate::keys::generate().public().text()}),
+    ).unwrap();
     let err = home
         .core
         .dispatch_operator(

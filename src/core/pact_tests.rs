@@ -431,6 +431,10 @@ fn caller_agreement_audit_failure_keeps_the_outbox_retryable() {
     let file = terms_file(&b, &a, &b, &move_one_hash(&b), "");
     b.call("pact_offer", json!({"peer":"a","file":file})).unwrap();
     a.call("pact_fetch", json!({"peer":"b"})).unwrap();
+    a.call(
+        "operator_add",
+        json!({"name": "reviewer", "role": "reviewer", "key": crate::keys::generate().public().text()}),
+    ).unwrap();
     a.core.db.lock().unwrap().execute_batch(
         "CREATE TRIGGER fail_pact_audit BEFORE INSERT ON audit_log WHEN NEW.action='pact.agree'
          BEGIN SELECT RAISE(FAIL, 'test: pact audit failed'); END;",
@@ -652,6 +656,8 @@ fn familiar_needs_pact_allow() {
 #[test]
 fn familiar_sees_only_own_calls() {
     let (a, b) = agreed("");
+    a.call("familiar_add", json!({"name": "f", "key": crate::keys::generate().public().text()})).unwrap();
+    a.call("familiar_add", json!({"name": "g", "key": crate::keys::generate().public().text()})).unwrap();
     let allowed = vec!["pact:order-parts".to_string()];
     a.core.dispatch_as("familiar:f", &allowed, "pact_call", json!({"pact": "order-parts", "args": {"amount": 1}})).unwrap();
     a.core.dispatch_as("familiar:g", &allowed, "pact_call", json!({"pact": "order-parts", "args": {"amount": 2}})).unwrap();

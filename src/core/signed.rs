@@ -40,6 +40,7 @@ pub(crate) fn is_agent(caller: &str) -> bool {
 impl Core {
     /// Verify a signed frame, act as its familiar, and sign the reply.
     pub(crate) fn handle_signed(self: &Arc<Self>, frame: &Value) -> Value {
+        let _clear_principal = principal::PrincipalGuard::clear();
         let audience = self.key.public().id();
         let now = now_ms();
         // One lookup: the familiar the signature was checked against is the
@@ -79,24 +80,7 @@ impl Core {
             Ok(opened) => {
                 if let Some((name, role, _)) = operator.into_inner().filter(|(_, _, k)| k.id() == opened.key) {
                     let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.clone()));
-                    let result = match self.org_mode() {
-                        Err(e) => Err(RpcErr::new(
-                            "not_authorized",
-                            4,
-                            format!("org state unavailable: {e}"),
-                        )),
-                        Ok(mode) => {
-                            if matches!(
-                                opened.method.as_str(),
-                                "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
-                            ) && mode != super::org::OrgMode::Active
-                            {
-                                Err(RpcErr::new("not_authorized", 4, format!("`{}` belongs to the owner of this core", opened.method)))
-                            } else {
-                                self.dispatch_operator(&name, role, &opened.method, opened.params)
-                            }
-                        }
-                    };
+                    let result = self.dispatch_operator(&name, role, &opened.method, opened.params);
                     return envelope::seal_reply(&self.key, &opened.nonce, &result);
                 }
                 let party = party.into_inner().filter(|(_, k)| k.id() == opened.key);
@@ -208,16 +192,15 @@ impl Core {
     }
 
     pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, allowed: &[String], method: &str, mut params: Value) -> Result<Value, RpcErr> {
-        let _principal = caller
-            .strip_prefix("familiar:")
-            .filter(|n| !n.is_empty())
-            .map(|n| principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(n.to_string())));
+        let _principal = match caller.strip_prefix("familiar:").filter(|n| !n.is_empty()) {
+            Some(n) => principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(n.to_string())),
+            None => principal::PrincipalGuard::clear(),
+        };
         if method == "ping" {
+            let who = principal::require_principal()?;
+            self.authorize(&who, &principal::Act::Rpc { method })?;
             let _: requests::Empty = decode(params)?;
             return Ok(crate::rpc::core_version_info());
-        }
-        if !SIGNED_METHODS.contains(&method) {
-            return Err(RpcErr::new("not_authorized", 4, format!("`{method}` belongs to the owner of this core")));
         }
         if !params.is_object() {
             return Err(RpcErr::invalid("params must be an object"));
@@ -231,18 +214,6 @@ impl Core {
                 return Err(RpcErr::new("not_authorized", 4, reason));
             }
         };
-        if org_active {
-            if let Err(reason) = self.org_chain_live(caller) {
-                self.record_audit_as(
-                    caller,
-                    "org.denied",
-                    method,
-                    "denied",
-                    json!({"reason": reason}),
-                );
-                return Err(RpcErr::new("not_authorized", 4, reason));
-            }
-        }
         // Not allowed and not saved answer alike (see `not_for_familiar`).
         let usable = |name: &str| -> Result<(), RpcErr> {
             if allowed.iter().any(|a| a == name) && self.load_ritual(name, None)?.is_some() {
@@ -289,8 +260,16 @@ impl Core {
                 }
                 self.dispatch(method, params)
             }
-            "compile" => self.compile_as(params, Some((caller, allowed))),
-            "propose_ritual" => self.propose_ritual_as(params, Some((caller, allowed))),
+            "compile" => {
+                let who = principal::require_principal()?;
+                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.compile_as(params, Some((caller, allowed)))
+            }
+            "propose_ritual" => {
+                let who = principal::require_principal()?;
+                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.propose_ritual_as(params, Some((caller, allowed)))
+            }
             "fence_list" => {
                 if let Some(raw) = params.get("summon").and_then(Value::as_str).map(str::to_owned) {
                     match self.resolve_summon_id(&raw, Some(caller)) {
@@ -305,6 +284,8 @@ impl Core {
                 Ok(self.filter_owned_by_summon(caller, all))
             }
             "drill_inline" => {
+                let who = principal::require_principal()?;
+                self.authorize(&who, &principal::Act::Rpc { method })?;
                 let name = params["ritual"].as_str().unwrap_or("").to_string();
                 if org_active {
                     if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&name)) {
@@ -325,7 +306,11 @@ impl Core {
             // A draft is the caller's own text, not a saved ritual it must be
             // allowed; the rituals the draft calls are checked against
             // `allowed`, and the drill is sealed (see `drill_draft_as`).
-            "drill_draft" => self.drill_draft_as(params, Some((caller, allowed))),
+            "drill_draft" => {
+                let who = principal::require_principal()?;
+                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.drill_draft_as(params, Some((caller, allowed)))
+            }
             "rehearse" | "invoke" => {
                 let target = params["target"].as_str().unwrap_or("").to_string();
                 Self::check_path_target(&target, caller)?;
@@ -385,6 +370,8 @@ impl Core {
                 Ok(self.filter_owned_by_summon(caller, all))
             }
             "attune.probe" => {
+                let who = principal::require_principal()?;
+                self.authorize(&who, &principal::Act::Rpc { method })?;
                 let p: super::attune::AttuneProbe = decode(params)?;
                 let (provider, _) = backend::split_model(&p.model).map_err(RpcErr::invalid)?;
                 if !allowed.contains(&format!("attune:{provider}")) {
@@ -406,6 +393,8 @@ impl Core {
                 Ok(Value::Array(visible))
             }
             "pact_show" | "pact_call" | "pact_call_status" => {
+                let who = principal::require_principal()?;
+                self.authorize(&who, &principal::Act::Rpc { method })?;
                 // Who is calling is what the signature says, never a param.
                 if let Some(m) = params.as_object_mut() {
                     m.remove("caller");
@@ -428,7 +417,7 @@ impl Core {
                     }
                 }
             }
-            _ => unreachable!("every signed method is handled above"),
+            _ => self.dispatch(method, params),
         }
     }
 }
