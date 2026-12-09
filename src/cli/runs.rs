@@ -404,8 +404,19 @@ pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
             })
         }
         Some("draws") => {
-            let pool = op.positionals.get(1).cloned();
-            finish(client.call("pool_draws", json!({"pool": pool})), op.json, |d| {
+            let pool = op
+                .positionals
+                .get(1)
+                .cloned()
+                .or_else(|| op.pool_filter.clone());
+            let params = json!({
+                "pool": pool,
+                "cost_center": op.cost_center,
+                "filter_caller": op.caller_filter,
+                "ritual_hash": op.ritual_hash,
+                "limit": op.limit,
+            });
+            finish(client.call("pool_draws", params), op.json, |d| {
                 let draws = d.as_array().cloned().unwrap_or_default();
                 if draws.is_empty() {
                     println!("{}", paint(Ink::Dim, "No pool draws recorded."));

@@ -406,6 +406,23 @@ const SPECS: &[Spec] = &[
         exits: &[],
     },
     Spec {
+        verb: "pool",
+        usage: "pools [list] [--json] | pools draws [POOL] [--pool NAME] [--cost-center CC] [--caller ID] [--ritual-hash H] [--limit N] [--json] | pools kill NAME [--presence PATH] [--json]",
+        flags: &["--pool", "--cost-center", "--caller", "--ritual-hash", "--limit", "--presence", "--json"],
+        examples: &[
+            "summonr pools list --json",
+            "summonr pool draws compute",
+            "summonr pools draws --cost-center cc-100 --caller familiar:scout --json",
+            "summonr pool kill compute",
+        ],
+        data: &[
+            ("[]", "list: configured pools with budget, spent, reserved, remaining, shadow_cost_microusd and watermarks; draws: recorded pool draws"),
+            ("pool", "kill: the pool permanently stopped"),
+            ("killed", "kill: true"),
+        ],
+        exits: &[(3, "kill: no such spending pool in config.yaml")],
+    },
+    Spec {
         verb: "satchel",
         usage: "tools [--json]",
         flags: &["--json"],
@@ -422,8 +439,10 @@ const SPECS: &[Spec] = &[
             ("running", "whether a core answers"),
             ("home", "the home directory in use, or null for the XDG layout"),
             ("config_path", "the config.yaml the core reads"),
-            ("config_loaded", "whether that file exists (false: defaults)"),
-            ("ollama_url", "the effective Ollama URL"),
+            ("config_loaded", "whether config.yaml loaded (false: defaults or failed to parse)"),
+            ("config_valid", "when not running, whether config.yaml parses cleanly"),
+            ("config_error", "when not running and config.yaml failed to parse, the parse error; otherwise null"),
+            ("ollama_url", "the effective Ollama URL, or null when config.yaml failed to parse"),
             ("resident", "models kept loaded across runs (never unloaded)"),
             ("pid", "the core's process id, when running"),
         ],
@@ -684,7 +703,7 @@ mod tests {
 
     #[test]
     fn ritual_and_flag_examples_round_trip() {
-        for verb in ["familiar", "invoke", "summon", "inscribe"] {
+        for verb in ["familiar", "invoke", "summon", "inscribe", "pool"] {
             for example in spec(verb).unwrap().examples {
                 let words = args(example.strip_prefix("summonr ").unwrap());
                 let operation = grammar::parse(&words).unwrap_or_else(|e| panic!("{example}: {e}"));
@@ -776,5 +795,34 @@ mod tests {
             run["data_shape"]["outcome"].as_str().unwrap().contains("drifted"),
             "{run}"
         );
+    }
+
+    #[test]
+    fn pool_help_lists_subcommands_and_draw_filters() {
+        let d = descriptor("pool").unwrap();
+        let usage = d["usage"].as_str().unwrap();
+        for sub in ["list", "draws", "kill"] {
+            assert!(usage.contains(sub), "pool usage missing `{sub}`: {usage}");
+        }
+        let flags = d["flags"].as_array().unwrap();
+        for expected in [
+            "--pool NAME",
+            "--cost-center CC",
+            "--caller ID",
+            "--ritual-hash H",
+            "--limit N",
+            "--presence PATH",
+            "--json",
+        ] {
+            assert!(
+                flags.iter().any(|f| f["flag"] == expected),
+                "pool help missing `{expected}`: {d}"
+            );
+        }
+        let flag_text = text("pool", Style::Flag).unwrap().join("\n");
+        assert!(flag_text.contains("draws") && flag_text.contains("kill"), "{flag_text}");
+        assert!(flag_text.contains("--cost-center CC"), "{flag_text}");
+        let kw_text = text("pool", Style::Keyword).unwrap().join("\n");
+        assert!(kw_text.contains("cost-center CC"), "{kw_text}");
     }
 }

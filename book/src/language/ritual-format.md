@@ -99,5 +99,5 @@ Evaluates a boolean [expression](expressions.md) and runs `then:` or optional `e
 Normalized at parse time before hashing and validation:
 
 - **References:** `$inputs.count` → `"${inputs.count}"`; `steps.<id>` and `steps.<id>.<field>` (except `output`, `status`, `kind`, `counts`) expand to `steps.<id>.output` / `steps.<id>.output.<field>`.
-- **Assertions and failures:** `- assert: <expr>` (optional `message:`) and `- fail: <message>` desugar to `data.assert` steps.
+- **Assertions and failures:** `- assert: <expr>` (optional `message:`) and `- fail: <message>` desugar to `data.assert` steps; when triggered, they end the run (or `each` item) with outcome [`invalid`](outcomes.md) (exit `11`).
 - **Compact schemas:** see [Schemas](schemas.md).
