@@ -714,6 +714,71 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn nucleus_parses_witness_compare_and_petition_held_by() {
+        let snap = nucleus_with(|method, params| {
+            Ok(match method {
+                "ping" => json!({"active": 1, "ended": 12, "petitions": 1}),
+                "chain_head" => json!({"seq": 466, "count": 466, "hash": "abcdef1234567890"}),
+                "petitions" => json!([{
+                    "id": "p-0193",
+                    "summon": "s-1b1f",
+                    "step": "land",
+                    "operation": "file.write_text",
+                    "arguments": {"path": "src/charter.rs"},
+                    "familiar": "familiar:andromalius",
+                    "held_by": ["floor", "step"],
+                    "created": 12345
+                }]),
+                "witness_compare" => {
+                    assert_eq!(params, json!({"live": false}));
+                    json!({
+                        "ok": true,
+                        "witnesses": 1,
+                        "conflicts": [],
+                        "observations": [
+                            {"label": "circle", "seq": 466, "hash": "abcdef1234567890", "merkle_root": null, "valid": true},
+                            {"label": "local", "seq": 466, "hash": "abcdef1234567890", "merkle_root": "root123", "valid": true}
+                        ]
+                    })
+                }
+                _ => json!([]),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(snap.witnesses.len(), 1);
+        assert_eq!(snap.witnesses[0].name, "circle");
+        assert_eq!(snap.witnesses[0].seq, 466);
+        assert!(snap.witnesses[0].valid);
+        assert_eq!(snap.witnesses[0].forks, 0);
+
+        assert_eq!(snap.petitions.len(), 1);
+        assert_eq!(snap.petitions[0].id, "p-0193");
+        assert_eq!(snap.petitions[0].held_by, vec!["floor", "step"]);
+
+        // A witness peer literally named "local" with `local: false` (or non-local merkle_root) is preserved.
+        let snap_named_local = nucleus_with(|method, _| {
+            Ok(match method {
+                "ping" => json!({"active": 0, "ended": 0, "petitions": 0}),
+                "chain_head" => json!({"seq": 10, "count": 10, "hash": "abc"}),
+                "witness_compare" => json!({
+                    "ok": true,
+                    "witnesses": 1,
+                    "conflicts": [],
+                    "observations": [
+                        {"label": "local", "seq": 10, "hash": "abc", "merkle_root": null, "local": false, "valid": true},
+                        {"label": "local", "seq": 10, "hash": "abc", "merkle_root": "root", "local": true, "valid": true}
+                    ]
+                }),
+                _ => json!([]),
+            })
+        })
+        .unwrap();
+        assert_eq!(snap_named_local.witnesses.len(), 1);
+        assert_eq!(snap_named_local.witnesses[0].name, "local");
+    }
 }
 
 #[derive(Clone)]
@@ -807,6 +872,7 @@ pub struct NucleusPetition {
     pub operation: String,
     pub target: String,
     pub familiar: Option<String>,
+    pub held_by: Vec<String>,
     pub created: i64,
 }
 
@@ -822,6 +888,7 @@ pub struct WitnessRecord {
     pub name: String,
     pub seq: i64,
     pub hash: Option<String>,
+    pub valid: bool,
     pub forks: i64,
 }
 
@@ -934,10 +1001,10 @@ pub(crate) fn nucleus_with(
     let ping = call("ping", json!({}))?;
     let familiars_val = call("familiar_list", json!({}))?;
     let active_val = call("list", json!({"scope": "active", "limit": 200}))?;
-    let ended_val = call("list", json!({"scope": "ended", "limit": 40}))?;
+    let ended_val = call("list", json!({"scope": "ended", "limit": 100}))?;
     let petitions_val = call("petitions", json!({"status": "pending"}))?;
     let chain_val = call("chain_head", json!({}))?;
-    let witnesses_val = call("witness_list", json!({}))?;
+    let witnesses_val = call("witness_compare", json!({"live": false}))?;
 
     let familiars = familiars_val
         .as_array()
@@ -985,6 +1052,14 @@ pub(crate) fn nucleus_with(
                 .or_else(|| p["arguments"]["rite"].as_str())
                 .unwrap_or("")
                 .to_owned();
+            let held_by = match &p["held_by"] {
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+                Value::String(s) if !s.is_empty() => vec![s.clone()],
+                _ => Vec::new(),
+            };
             Some(NucleusPetition {
                 id: p["id"].as_str()?.into(),
                 summon: p["summon"].as_str().unwrap_or("").into(),
@@ -992,6 +1067,7 @@ pub(crate) fn nucleus_with(
                 operation: op.into(),
                 target,
                 familiar: p["familiar"].as_str().map(str::to_owned),
+                held_by,
                 created: p["created"].as_i64().unwrap_or(0),
             })
         })
@@ -1003,16 +1079,47 @@ pub(crate) fn nucleus_with(
         hash: chain_val["hash"].as_str().unwrap_or("").into(),
     };
 
-    let witnesses = witnesses_val
+    let conflicts = witnesses_val["conflicts"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|w| {
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let peer_count = witnesses_val["witnesses"].as_u64().map(|n| n as usize);
+    let observations = witnesses_val["observations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let witnesses = observations
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, w)| {
+            let is_local = match w.get("local").and_then(Value::as_bool) {
+                Some(flag) => flag,
+                None => {
+                    // Synthetic local-chain observations from `witness_compare` are
+                    // appended after peer observations and carry `merkle_root` at head.
+                    let is_merkle_local = w["merkle_root"].is_string();
+                    let is_trailing_local = w["label"].as_str() == Some("local")
+                        && peer_count.is_some_and(|n| idx >= n)
+                        && !observations[..idx]
+                            .iter()
+                            .all(|prev| prev["label"].as_str() != Some("local") && prev["merkle_root"].is_string());
+                    is_merkle_local || is_trailing_local
+                }
+            };
+            if is_local {
+                return None;
+            }
+            let name = w["label"].as_str()?;
+            let forks = conflicts
+                .iter()
+                .filter(|c| c["a"].as_str() == Some(name) || c["b"].as_str() == Some(name))
+                .count() as i64;
             Some(WitnessRecord {
-                name: w["name"].as_str()?.into(),
+                name: name.into(),
                 seq: w["seq"].as_i64().unwrap_or(0),
                 hash: w["hash"].as_str().map(str::to_owned),
-                forks: w["forks"].as_i64().unwrap_or(0),
+                valid: w["valid"].as_bool().unwrap_or(true),
+                forks,
             })
         })
         .collect();
