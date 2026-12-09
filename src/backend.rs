@@ -175,6 +175,8 @@ pub struct ChatReq<'a> {
     pub context_window: Option<u64>,
     /// Images attached to the user turn, sent before the text.
     pub images: &'a [ImagePart],
+    /// Whether the model is configured as resident (keeps Ollama `keep_alive: -1`).
+    pub resident: bool,
 }
 
 impl ChatReq<'_> {
@@ -531,6 +533,7 @@ pub(crate) fn validate_model_settings(
         provider_output_tokens: None,
         context_window: None,
         images: &[],
+        resident: false,
     };
     let schema_mode = attunement_for(provider, model).and_then(|level| level.schema);
     let payload = match kind {
@@ -1057,13 +1060,14 @@ pub(crate) fn ollama_payload(
         );
     }
     messages.push(user);
+    let keep_alive = if req.resident { json!(-1) } else { json!("10m") };
     let mut body = json!({
         "model": model,
         "messages": messages,
         "stream": false,
         "think": think,
         "options": options,
-        "keep_alive": "10m",
+        "keep_alive": keep_alive,
     });
     if let Some(s) = decoder_schema {
         body["format"] = s.clone();
@@ -1477,6 +1481,7 @@ mod tests {
                     provider_output_tokens: provider,
                     context_window: None,
                     images: &[],
+                    resident: false,
                 };
                 let cap = req.generation_cap("openai").unwrap().unwrap();
                 assert_eq!((cap.tokens, cap.source), (expected, source));
@@ -1504,6 +1509,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap()["options"]
             .get("num_predict").is_none());
@@ -1530,6 +1536,7 @@ mod tests {
                 provider_output_tokens: None,
                 context_window: None,
                 images: &[],
+                resident: false,
             };
             let body = ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap();
             assert_eq!(body["options"]["num_predict"], expected);
@@ -1545,7 +1552,7 @@ mod tests {
         let req_with = |settings: &BTreeMap<String, Value>, f: &dyn Fn(&ChatReq)| {
             f(&ChatReq {
                 model: "m", system: "", user: "hi", schema: None, schema_order: None, settings,
-                timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[],
+                timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[], resident: false,
             });
         };
         let on = BTreeMap::from([("think".to_string(), json!(true))]);
@@ -1580,6 +1587,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None)
             .unwrap_err()
@@ -1645,6 +1653,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         let oai = chat(&url, "openai/gpt-4o-mini", req).unwrap();
         assert_eq!(oai.content, r#"{"intent":"receipt"}"#);
@@ -1666,6 +1675,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         let ant = chat(&url, "anthropic/claude-sonnet-4", req_ant).unwrap();
         assert_eq!(ant.content, r#"{"intent":"receipt"}"#);
@@ -1703,6 +1713,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         let p = payload("vllm/qwen3-8b", &req).unwrap();
         assert_eq!(p["model"], "qwen3-8b");
@@ -1788,6 +1799,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images,
+            resident: false,
         };
         f(&req)
     }
@@ -1916,6 +1928,19 @@ mod tests {
     }
 
     #[test]
+    fn ollama_keep_alive_is_minus_one_for_resident_and_10m_otherwise() {
+        with_req(&[], |req| {
+            let normal = ollama_payload("ollama", "m", req, ImageMode::Inline, None).unwrap();
+            assert_eq!(normal["keep_alive"], json!("10m"));
+
+            let resident_req = ChatReq { resident: true, ..*req };
+            let resident =
+                ollama_payload("ollama", "m", &resident_req, ImageMode::Inline, None).unwrap();
+            assert_eq!(resident["keep_alive"], json!(-1));
+        });
+    }
+
+    #[test]
     fn ollama_inline_and_placeholder_shapes() {
         let images = [img(b"\x89PNG-bytes")];
         let enc = b64(&images[0].bytes);
@@ -2012,6 +2037,7 @@ mod tests {
                 provider_output_tokens: None,
                 context_window: None,
                 images,
+                resident: false,
             })
         };
         let plain = mk(&[]);
@@ -2144,6 +2170,7 @@ mod tests {
                 provider_output_tokens: None,
                 context_window: None,
                 images,
+                resident: false,
             },
         )
     }
@@ -2766,6 +2793,7 @@ steps:
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         chat(&ollama_url, "ollama/qwen3:4b", req).unwrap();
         let raw_ollama = ollama_seen.lock().unwrap()[0].clone();
@@ -2798,6 +2826,7 @@ steps:
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         chat(&ollama_url2, "ollama/qwen3:4b", req_unordered).unwrap();
         let raw_unordered = ollama_seen2.lock().unwrap()[0].clone();
@@ -2822,6 +2851,7 @@ steps:
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         chat(&oai_url, "openai/m", req_oai).unwrap();
         let raw_oai = oai_seen.lock().unwrap()[0].clone();
@@ -2850,6 +2880,7 @@ steps:
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         probe_chat(&prompt_url, "openai/m", req_prompt, true).unwrap();
         let raw_prompt = prompt_seen.lock().unwrap()[0].clone();

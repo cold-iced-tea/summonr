@@ -380,6 +380,7 @@ fn old_v1_cassette_still_replays() {
         provider_output_tokens: None,
         context_window: None,
         images: &[],
+        resident: false,
     };
     let v1_hash = crate::cassette::model_hash("mock/keyword", &req);
     let cassette = h.path("v1.json");

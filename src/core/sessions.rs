@@ -529,6 +529,7 @@ impl Core {
                 provider_output_tokens: self.cfg.provider_output_cap(&model),
                 context_window: context_window.map(|w| w.tokens),
                 images: &[],
+                resident: self.cfg.is_resident(&model),
             },
         )
         .map_err(|e| RpcErr::new("backend_failed", 11, e))?;

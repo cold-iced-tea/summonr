@@ -704,6 +704,8 @@ impl Core {
                     "not applicable (replay)".to_string()
                 } else if run.io.scripted() {
                     "not applicable (scripted)".to_string()
+                } else if self.cfg.is_resident(m) {
+                    "resident: left loaded".to_string()
                 } else if hold_models {
                     "held for the rest of the series".to_string()
                 } else if others > 0 {

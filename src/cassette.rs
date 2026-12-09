@@ -258,6 +258,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         }
     }
 
