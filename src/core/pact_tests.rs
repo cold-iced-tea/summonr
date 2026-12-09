@@ -667,6 +667,7 @@ fn familiar_sees_only_own_calls() {
     let calls = shown["calls"].as_array().unwrap();
     assert_eq!(calls.len(), 1, "{shown}");
     assert_eq!(calls[0]["asked_by"], "familiar:f");
+    a.call("familiar_disallow", json!({"name": "f", "rituals": [], "pacts": ["order-parts"]})).unwrap();
     let listed = a.core.dispatch_as("familiar:f", &[], "pact_list", json!({})).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 0, "unallowed pacts are hidden");
     stop(&[&a, &b]);

@@ -258,19 +258,16 @@ impl Core {
             who["user"] = json!(os_user);
             return Ok(who);
         }
-        if !signed::SIGNED_METHODS.contains(&method) {
+        let principal = principal::PrincipalId::Familiar(familiar.clone());
+        if let Err(err) = self.authorize_rpc(&principal, method) {
             self.record_audit_as(
                 &actor,
                 "agent_socket.refused",
                 method,
                 "denied",
-                json!({"uid": uid, "user": os_user, "familiar": familiar, "method": method}),
+                json!({"uid": uid, "user": os_user, "familiar": familiar, "method": method, "reason": &err.message}),
             );
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                format!("`{method}` belongs to the owner of this core and is refused on agent.sock"),
-            ));
+            return Err(err);
         }
         let mut params = req.get("params").cloned().unwrap_or_else(|| json!({}));
         if let Some(obj) = params.as_object_mut() {

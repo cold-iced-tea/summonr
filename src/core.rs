@@ -997,15 +997,17 @@ impl Core {
     }
 
     /// Resolve the original summon's canonical principal for `revive` / `recast`.
-    /// Uses `principal_id` when stored; falls back to `familiar` only when
-    /// `principal_id` is `NULL` and `familiar` is non-empty. Refuses when both
-    /// are NULL/empty or unparseable (never defaults to `Owner`, fail closed).
+    /// Preserves `on_behalf` when present (so job creators, rite starters, and
+    /// multi-hop revives keep the originating principal), then `principal_id`,
+    /// falling back to `familiar` only when both are `NULL` and `familiar` is
+    /// non-empty. Refuses when missing or unparseable (never defaults to `Owner`).
     fn resolve_original_principal(
         old_id: &str,
+        old_on_behalf: Option<&str>,
         old_principal_id: Option<&str>,
         familiar: Option<&str>,
     ) -> Result<principal::PrincipalId, RpcErr> {
-        if let Some(raw) = old_principal_id {
+        if let Some(raw) = old_on_behalf.or(old_principal_id) {
             return principal::PrincipalId::parse(raw).ok_or_else(|| {
                 RpcErr::new(
                     "not_authorized",
@@ -1032,6 +1034,17 @@ impl Core {
         }
     }
 
+    /// Authorize `Act::ReadPath` and read a host file to string.
+    pub(super) fn read_host_file(
+        &self,
+        who: &principal::PrincipalId,
+        path: &Path,
+    ) -> Result<String, RpcErr> {
+        self.authorize(who, &principal::Act::ReadPath { path })?;
+        std::fs::read_to_string(path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))
+    }
+
     fn revive(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let req: requests::Summon = decode(p)?;
@@ -1050,12 +1063,13 @@ impl Core {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         )> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT parent, ritual, version, hash, inputs, status, outcome, essence, familiar, principal_id FROM summons WHERE id=?1",
+                "SELECT parent, ritual, version, hash, inputs, status, outcome, essence, familiar, principal_id, on_behalf FROM summons WHERE id=?1",
                 params![old_id],
                 |r| {
                     Ok((
@@ -1069,12 +1083,13 @@ impl Core {
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar, old_principal_id) =
+        let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar, old_principal_id, old_on_behalf) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be revived"));
@@ -1103,6 +1118,7 @@ impl Core {
         let (orig_model_override, orig_settings) = self.load_start_overrides(&old_id);
         let original = Self::resolve_original_principal(
             &old_id,
+            old_on_behalf.as_deref(),
             old_principal_id.as_deref(),
             familiar.as_deref(),
         )?;
@@ -1165,12 +1181,13 @@ impl Core {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         )> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT parent, ritual, version, hash, inputs, status, essence, familiar, principal_id FROM summons WHERE id=?1",
+                "SELECT parent, ritual, version, hash, inputs, status, essence, familiar, principal_id, on_behalf FROM summons WHERE id=?1",
                 params![old_id],
                 |r| {
                     Ok((
@@ -1183,12 +1200,13 @@ impl Core {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar, old_principal_id) =
+        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar, old_principal_id, old_on_behalf) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be recast"));
@@ -1209,6 +1227,7 @@ impl Core {
         let chosen_model = req.model.or(orig_model_override);
         let original = Self::resolve_original_principal(
             &old_id,
+            old_on_behalf.as_deref(),
             old_principal_id.as_deref(),
             familiar.as_deref(),
         )?;
@@ -1753,10 +1772,24 @@ impl Core {
             "job_work" => self.job_work(p),
             "job_status" => {
                 let p: requests::JobStatus = decode(p)?;
+                let creator = {
+                    let db = self.db.lock().unwrap();
+                    jobs::creator(&db, &p.job)?
+                };
+                if !self.principal_visible_to(&who, creator.as_deref(), false) {
+                    return Err(RpcErr::not_found("no such job"));
+                }
                 jobs::status(&self.db.lock().unwrap(), &p.job, p.offset as usize)
             }
             "job_item" => {
                 let p: requests::JobItem = decode(p)?;
+                let creator = {
+                    let db = self.db.lock().unwrap();
+                    jobs::creator(&db, &p.job).map_err(|_| RpcErr::not_found("no such job item"))?
+                };
+                if !self.principal_visible_to(&who, creator.as_deref(), false) {
+                    return Err(RpcErr::not_found("no such job item"));
+                }
                 jobs::attempts(&self.db.lock().unwrap(), &p.job, &p.item)
             }
             "job_retry" => {
@@ -1861,7 +1894,7 @@ impl Core {
             "pact_show" => self.pact_show(p),
             "pact_poll" => self.pact_poll(),
             "pact_call" => self.pact_call_as("", p),
-            "pact_call_status" => self.pact_call_status("", p),
+            "pact_call_status" => self.pact_call_status(&who.to_string(), p),
             "pact_limit" => self.pact_limit(p),
             "pact_accept" => self.pact_decide_delivery(p, true),
             "pact_end" => self.pact_end(p),

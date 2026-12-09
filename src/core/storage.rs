@@ -477,7 +477,13 @@ impl Core {
         raw: &str,
         owner: Option<&str>,
     ) -> Result<String, RpcErr> {
-        let who = owner.and_then(|c| principal::PrincipalId::parse(&Core::normalize_actor_id(c)));
+        let who = match owner {
+            None => None,
+            Some(c) => Some(
+                principal::PrincipalId::parse(&Core::normalize_actor_id(c))
+                    .ok_or_else(|| RpcErr::not_found(format!("no summon `{raw}`")))?,
+            ),
+        };
         self.resolve_summon_id_for(raw, who.as_ref().map(|p| (p, false)))
     }
 

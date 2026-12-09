@@ -9,6 +9,21 @@
 //! - Deferred rulings from Tasks 2, 4, and 6 (local-owner-only handler checks,
 //!   presence-refusal audit, ward & reliquary peer frame checks, and
 //!   `reliquary_import` host-path refusal for operators).
+//!
+//! Map → test index (final review fix round 1 additions):
+//! - C1 (`revive`/`recast` `on_behalf` preservation): `c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite`
+//! - C3 (N15 host-path reads on 6 RPCs): `c3_operators_refused_host_path_reads_on_six_additional_rpcs`
+//! - C4 (`subscribe` through `authorize_rpc`): `c4_subscribe_gated_by_authorize_rpc_refuses_agent`
+//! - C5 + I9 (N5 org visibility on glean/pool_draws/jobs/rites/pacts/assay_compare): `c5_i9_org_visibility_filters_glean_pool_draws_jobs_rites_pacts_and_assay_compare`
+//! - I1 (`dispatch_as` & drill touchstone via `Core::authorize` + wildcards): `i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards`
+//! - I2 (org-mode familiar `compile_as`/`propose_ritual_as`/`drill_draft_as`): `i2_org_familiar_compile_propose_drill_draft_consult_charter`
+//! - I3 (rite Touchstone/Assay gates carry `rites.starter`): `i3_rite_touchstone_and_assay_gates_enforce_starter_authority`
+//! - I4 (sandboxed drill owner-only via `PrincipalId`): `i4_drill_inline_sandbox_refuses_non_owner_operators`
+//! - I5 (`session_bid` via `Core::authorize(Act::Model)` & `PrincipalId` ownership): `i5_session_bid_routes_through_authorize_and_binds_principal_id`
+//! - I6 (`dataset_export` via `Core::authorize`; `audit_export.file` via `PrincipalId`): `i6_dataset_export_chartered_org_operator_and_audit_export_file_principal_keyed`
+//! - I7 (stale `org_allows` removed from `dispatch_operator`): `i7_dispatch_operator_no_stale_org_allows_before_authorize_rpc`
+//! - I8 (`agent.sock` parity via `authorize_rpc`, allows `ping`): `i8_agent_socket_parity_allows_ping_and_routes_through_authorize_rpc`
+//! - Minor 1 (`resolve_summon_id` fails closed on unparseable owner): `minor1_resolve_summon_id_fails_closed_on_unparseable_owner`
 
 use super::operators::OperatorRole;
 use super::principal::{Act, PrincipalGuard, PrincipalId};
@@ -2085,4 +2100,1180 @@ fn no_principal_gains_an_act_on_upgrade() {
             diff.reason
         );
     }
+}
+
+// ===========================================================================
+// Final review fix round 1 regression tests (C1, C3, C4, C5+I9, I1-I8, Minor 1)
+// ===========================================================================
+
+#[test]
+fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("c1-r"), false);
+    h.call("familiar_new", json!({"name": "fam-c1"})).unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "fam-c1", "rituals": ["c1-r"]}),
+    )
+    .unwrap();
+    let allowed = vec!["c1-r".to_string()];
+
+    // Hop 1: familiar runs S1, mark S1 cancelled so owner can revive it.
+    let s1 = h
+        .core
+        .dispatch_as("familiar:fam-c1", &allowed, "invoke", json!({"target": "c1-r"}))
+        .unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_run(&h, &s1);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE summons SET outcome='cancelled' WHERE id=?1",
+            params![s1],
+        )
+        .unwrap();
+
+    // Hop 2: owner revives S1 -> S2 (principal_id='owner', on_behalf='familiar:fam-c1').
+    let s2 = h.call("revive", json!({"summon": s1})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_run(&h, &s2);
+    let (p2, ob2): (Option<String>, Option<String>) = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+            params![s2],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(p2.as_deref(), Some("owner"));
+    assert_eq!(ob2.as_deref(), Some("familiar:fam-c1"));
+
+    // Mark S2 cancelled, revoke fam-c1, then attempt hop 3 revive -> must refuse.
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE summons SET outcome='cancelled' WHERE id=?1",
+            params![s2],
+        )
+        .unwrap();
+    h.call("familiar_revoke", json!({"name": "fam-c1"})).unwrap();
+    let hop3_err = h
+        .call("revive", json!({"summon": s2}))
+        .expect_err("2-hop revive after revoking original familiar must be refused");
+    assert_eq!(hop3_err.exit, 4, "{hop3_err:?}");
+
+    // Job-run recast preserves jobs.creator on on_behalf.
+    let alice_key = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "alice", "role": "admin", "key": alice_key.public().text()}),
+    )
+    .unwrap();
+    let s_job = h.call("invoke", json!({"target": "c1-r"})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_run(&h, &s_job);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE summons SET principal_id='owner', on_behalf='operator:alice' WHERE id=?1",
+            params![s_job],
+        )
+        .unwrap();
+    let s_job2 = h
+        .call("recast", json!({"summon": s_job, "from_step": "s"}))
+        .unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_run(&h, &s_job2);
+    let job_ob: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT on_behalf FROM summons WHERE id=?1",
+            params![s_job2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        job_ob.as_deref(),
+        Some("operator:alice"),
+        "recast of job run must keep creator on on_behalf"
+    );
+
+    // Rite-stage recast preserves rites.starter on on_behalf, and revoking starter refuses recast.
+    let bob_key = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "bob", "role": "admin", "key": bob_key.public().text()}),
+    )
+    .unwrap();
+    let s_rite = h.call("invoke", json!({"target": "c1-r"})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_run(&h, &s_rite);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE summons SET principal_id='owner', on_behalf='operator:bob' WHERE id=?1",
+            params![s_rite],
+        )
+        .unwrap();
+    let s_rite2 = h
+        .call("recast", json!({"summon": s_rite, "from_step": "s"}))
+        .unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_run(&h, &s_rite2);
+    let rite_ob: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT on_behalf FROM summons WHERE id=?1",
+            params![s_rite2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rite_ob.as_deref(),
+        Some("operator:bob"),
+        "recast of rite stage must keep starter on on_behalf"
+    );
+    h.call("operator_revoke", json!({"name": "bob"})).unwrap();
+    let revoked_recast = h
+        .call("recast", json!({"summon": s_rite2, "from_step": "s"}))
+        .expect_err("recast after revoking starter must be refused");
+    assert_eq!(revoked_recast.exit, 4, "{revoked_recast:?}");
+}
+
+#[test]
+fn c3_operators_refused_host_path_reads_on_six_additional_rpcs() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("c3-r"), false);
+    h.call(
+        "operator_add",
+        json!({"name": "adm", "role": "admin", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+
+    let secret = h.root.join("host-secret.yaml");
+    std::fs::write(&secret, "secret: do-not-read\n").unwrap();
+    let path_s = secret.to_str().unwrap();
+    let cwd_s = h.root.to_str().unwrap();
+
+    let cases: &[(&str, Value)] = &[
+        ("rite_rehearse", json!({"file": path_s})),
+        ("drill", json!({"ritual": "c3-r", "against": path_s, "cwd": cwd_s})),
+        ("assay", json!({"ritual": "c3-r", "against": path_s, "cwd": cwd_s})),
+        ("glean", json!({"ritual": "c3-r", "against": path_s, "cwd": cwd_s})),
+        ("pact_offer", json!({"peer": "p", "file": path_s})),
+        ("pact_verify", json!({"file": path_s})),
+    ];
+
+    for (method, params) in cases {
+        let err = h
+            .core
+            .dispatch_operator("adm", OperatorRole::Admin, method, params.clone())
+            .expect_err(&format!("operator must be refused host-path read on {method}"));
+        assert_eq!(
+            err.code, "not_authorized",
+            "{method} must fail with not_authorized via Act::ReadPath, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn c4_subscribe_gated_by_authorize_rpc_refuses_agent() {
+    let h = Home::new("");
+    let agent_res = h.core.handle_unsigned_request(
+        true,
+        &json!({"id": 1, "method": "subscribe", "params": {"caller": "agent"}}),
+        None,
+    );
+    let err = agent_res
+        .expect("subscribe without stream returns Some")
+        .expect_err("Agent must be refused subscribe via authorize_rpc");
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+
+    let owner_res = h.core.handle_unsigned_request(
+        true,
+        &json!({"id": 2, "method": "subscribe", "params": {}}),
+        None,
+    );
+    assert!(
+        owner_res.expect("subscribe returns Some").is_ok(),
+        "Owner must be allowed subscribe"
+    );
+}
+
+#[test]
+fn c5_i9_org_visibility_filters_glean_pool_draws_jobs_rites_pacts_and_assay_compare() {
+    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    h.inscribe_def(pure_ritual_def("vis-r"), false);
+
+    let alice_key = keys::generate();
+    let bob_key = keys::generate();
+    let vis_scope = Scope {
+        rituals: vec!["vis-r".into()],
+        grants: vec![],
+        rpc: vec![
+            "glean".into(),
+            "pool_draws".into(),
+            "job_status".into(),
+            "job_item".into(),
+            "rite_list".into(),
+            "rite_show".into(),
+            "rite_events".into(),
+            "pact_call_status".into(),
+            "pact_show".into(),
+            "pact_history".into(),
+            "pact_export".into(),
+            "assay_compare".into(),
+        ],
+    };
+    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
+        let c = make_charter(
+            &root,
+            &root,
+            name,
+            CharterKind::Summoner,
+            key,
+            Custody::Device,
+            "root",
+            None,
+            vis_scope.clone(),
+            1,
+        );
+        h.call("org_admit", json!({"charter": c})).unwrap();
+    }
+    h.call("org_activate", json!({})).unwrap();
+
+    // Seed Alice's records directly in SQLite.
+    let now = now_ms();
+    let peer_key = keys::generate();
+    let terms = crate::pact::Terms {
+        pact: "alice-pact".into(),
+        caller: peer_key.public().text(),
+        callee: h.core.key.public().text(),
+        witnesses: vec![],
+        ritual: crate::pact::Pinned {
+            name: "vis-r".into(),
+            hash: "h1".into(),
+        },
+        fixed: Map::new(),
+        inputs: vec![],
+        ceilings: crate::pact::Ceilings {
+            per_call: crate::ritual::Mana::default(),
+            total: crate::pact::Totals::default(),
+            deadline: "1m".into(),
+        },
+        held_by_caller: vec![],
+        accept: crate::pact::AcceptMode::Owner,
+        checks: crate::pact::Checks::default(),
+        expires: "2099-01-01".into(),
+        revises: None,
+    };
+    {
+        let db = h.core.db.lock().unwrap();
+        // 1. Ended summon for glean + pool_draws
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, result, started, ended, principal_id)
+             VALUES ('s-alice-1', 'vis-r', 1, 'h1', '{\"x\":1}', 'ended', 'returned', '{\"ok\":true}', ?1, ?1, 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pool_draws (summon, pool, reserved, at, caller) VALUES ('s-alice-1', 'p1', 100, ?1, 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        // 2. Job owned by Alice
+        db.execute(
+            "INSERT INTO jobs (name, spec, created, creator) VALUES ('job-alice', '{\"job\":\"job-alice\",\"ritual\":\"vis-r\"}', ?1, 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO job_items (job, id, version, args, ordinal) VALUES ('job-alice', 'item-1', 'v1', '{}', 0)",
+            [],
+        )
+        .unwrap();
+        // 3. Rite started by Alice
+        db.execute(
+            "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated, starter)
+             VALUES ('rite-alice', 'r-alice', 'rh1', '{\"rite\":\"r-alice\",\"stages\":[]}', '{}', 'active', ?1, ?1, 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO rite_events (rite, ts, kind, detail_json) VALUES ('rite-alice', ?1, 'started', '{}')",
+            params![now],
+        )
+        .unwrap();
+        // 4. Pact agreed by Alice + call
+        db.execute(
+            "INSERT INTO peers (name, url, key, key_id, created) VALUES ('peer-a', 'http://127.0.0.1:1', ?1, ?2, ?3)",
+            params![peer_key.public().text(), peer_key.public().id(), now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pacts (id, name, peer, side, terms, state, created, agreed_by)
+             VALUES ('pact-alice-id', 'alice-pact', 'peer-a', 'callee', ?1, 'agreed', ?2, 'operator:alice')",
+            params![crate::pact::terms_bytes(&terms), now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pact_calls (pact, call, state, asked_by, deadline) VALUES ('pact-alice-id', 1, 'accepted', 'operator:alice', ?1)",
+            params![now + 60_000],
+        )
+        .unwrap();
+        // 5. Assay series owned by Alice
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, result, started, ended, series, principal_id)
+             VALUES ('s-alice-assay', 'vis-r', 1, 'h1', '{}', 'ended', 'returned', '{}', ?1, ?1, 'series-alice', 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO assay_trials (series, ritual, trials, created)
+             VALUES ('series-alice', 'vis-r', '[{\"case\":\"c1\",\"correct\":true}]', ?1)",
+            params![now],
+        )
+        .unwrap();
+    }
+
+    // Sibling operator Bob cannot see any of Alice's records.
+    let bob_glean = h
+        .core
+        .dispatch_operator("bob", OperatorRole::Summoner, "glean", json!({"ritual": "vis-r"}))
+        .unwrap();
+    assert_eq!(bob_glean["eligible_runs"], 0, "{bob_glean}");
+    assert_eq!(bob_glean["cases"].as_array().unwrap().len(), 0);
+
+    let bob_draws = h
+        .core
+        .dispatch_operator("bob", OperatorRole::Summoner, "pool_draws", json!({}))
+        .unwrap();
+    assert_eq!(bob_draws.as_array().unwrap().len(), 0, "{bob_draws}");
+
+    assert_eq!(
+        h.core
+            .dispatch_operator("bob", OperatorRole::Summoner, "job_status", json!({"job": "job-alice"}))
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        h.core
+            .dispatch_operator(
+                "bob",
+                OperatorRole::Summoner,
+                "job_item",
+                json!({"job": "job-alice", "item": "item-1"}),
+            )
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+
+    let bob_rites = h
+        .core
+        .dispatch_operator("bob", OperatorRole::Summoner, "rite_list", json!({}))
+        .unwrap();
+    assert_eq!(bob_rites.as_array().unwrap().len(), 0, "{bob_rites}");
+    assert_eq!(
+        h.core
+            .dispatch_operator("bob", OperatorRole::Summoner, "rite_show", json!({"rite": "rite-alice"}))
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        h.core
+            .dispatch_operator("bob", OperatorRole::Summoner, "rite_events", json!({"rite": "rite-alice"}))
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+
+    assert_eq!(
+        h.core
+            .dispatch_operator(
+                "bob",
+                OperatorRole::Summoner,
+                "pact_call_status",
+                json!({"pact": "alice-pact", "call": 1}),
+            )
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        h.core
+            .dispatch_operator("bob", OperatorRole::Summoner, "pact_show", json!({"pact": "alice-pact"}))
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        h.core
+            .dispatch_operator("bob", OperatorRole::Summoner, "pact_history", json!({"pact": "alice-pact"}))
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    let bob_export_path = h.root.join("bob-pact.json");
+    assert_eq!(
+        h.core
+            .dispatch_operator(
+                "bob",
+                OperatorRole::Summoner,
+                "pact_export",
+                json!({"pact": "alice-pact", "file": bob_export_path.to_str().unwrap()}),
+            )
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert!(!bob_export_path.exists());
+
+    assert_eq!(
+        h.core
+            .dispatch_operator(
+                "bob",
+                OperatorRole::Summoner,
+                "assay_compare",
+                json!({"a": "series-alice", "b": [{"case": "c1", "correct": true}]}),
+            )
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+
+    // Alice CAN see all of her own records.
+    let alice_glean = h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "glean", json!({"ritual": "vis-r"}))
+        .unwrap();
+    assert_eq!(alice_glean["eligible_runs"], 1, "{alice_glean}");
+    let alice_draws = h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "pool_draws", json!({}))
+        .unwrap();
+    assert_eq!(alice_draws.as_array().unwrap().len(), 1, "{alice_draws}");
+    assert!(h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "job_status", json!({"job": "job-alice"}))
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator(
+            "alice",
+            OperatorRole::Summoner,
+            "job_item",
+            json!({"job": "job-alice", "item": "item-1"}),
+        )
+        .is_ok());
+    assert_eq!(
+        h.core
+            .dispatch_operator("alice", OperatorRole::Summoner, "rite_list", json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "rite_show", json!({"rite": "rite-alice"}))
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "rite_events", json!({"rite": "rite-alice"}))
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator(
+            "alice",
+            OperatorRole::Summoner,
+            "pact_call_status",
+            json!({"pact": "alice-pact", "call": 1}),
+        )
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "pact_show", json!({"pact": "alice-pact"}))
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "pact_history", json!({"pact": "alice-pact"}))
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator(
+            "alice",
+            OperatorRole::Summoner,
+            "assay_compare",
+            json!({"a": "series-alice", "b": [{"case": "c1", "correct": true}]}),
+        )
+        .is_ok());
+}
+
+#[test]
+fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("deploy-a"), false);
+    h.inscribe_def(pure_ritual_def("other-r"), false);
+    h.inscribe_def(
+        json!({
+            "ritual": "deploy-ts",
+            "reagents": {"data": {"select": ["merge"]}},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("familiar_new", json!({"name": "wild-fam"})).unwrap();
+    let allowed = vec![
+        "deploy-*".to_string(),
+        "pact:team-*".to_string(),
+        "attune:mock*".to_string(),
+    ];
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE familiars SET allowed=?1 WHERE name='wild-fam'",
+            params![serde_json::to_string(&allowed).unwrap()],
+        )
+        .unwrap();
+
+    // `rituals` lists wildcard-matched rituals and omits `other-r`.
+    let listed = h
+        .core
+        .dispatch_as("familiar:wild-fam", &allowed, "rituals", json!({}))
+        .unwrap();
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["ritual"].as_str())
+        .collect();
+    assert!(names.contains(&"deploy-a"), "{names:?}");
+    assert!(names.contains(&"deploy-ts"), "{names:?}");
+    assert!(!names.contains(&"other-r"), "{names:?}");
+
+    // `contract` succeeds via wildcard.
+    h.core
+        .dispatch_as(
+            "familiar:wild-fam",
+            &allowed,
+            "contract",
+            json!({"name": "deploy-a"}),
+        )
+        .expect("wildcard familiar must read contract of deploy-a");
+
+    // `drill_inline` with wildcard-matched touchstone `deploy-ts` succeeds.
+    let drill = h
+        .core
+        .dispatch_as(
+            "familiar:wild-fam",
+            &allowed,
+            "drill_inline",
+            json!({
+                "ritual": "deploy-a",
+                "cases": {
+                    "drill": "wild-ts",
+                    "ritual": "deploy-a",
+                    "touchstone": "deploy-ts",
+                    "cases": [{"id": "c1", "expect": {"outcome": "returned"}}]
+                }
+            }),
+        )
+        .expect("wildcard familiar must be allowed touchstone deploy-ts");
+    assert_eq!(drill["failed"], 0, "{drill}");
+
+    // `attune.probe` with wildcard `attune:mock*` passes Act::Attune (does not fail with not_authorized).
+    let attune_res = h.core.dispatch_as(
+        "familiar:wild-fam",
+        &allowed,
+        "attune.probe",
+        json!({"model": "mock/keyword"}),
+    );
+    if let Err(ref e) = attune_res {
+        assert_ne!(
+            e.code, "not_authorized",
+            "attune:mock* must pass Act::Attune check, got: {e:?}"
+        );
+    }
+
+    // `pact_list` matches wildcard `pact:team-*`.
+    let peer_key = keys::generate();
+    let terms = crate::pact::Terms {
+        pact: "team-alpha".into(),
+        caller: h.core.key.public().text(),
+        callee: peer_key.public().text(),
+        witnesses: vec![],
+        ritual: crate::pact::Pinned {
+            name: "deploy-a".into(),
+            hash: "h1".into(),
+        },
+        fixed: Map::new(),
+        inputs: vec![],
+        ceilings: crate::pact::Ceilings {
+            per_call: crate::ritual::Mana::default(),
+            total: crate::pact::Totals::default(),
+            deadline: "1m".into(),
+        },
+        held_by_caller: vec![],
+        accept: crate::pact::AcceptMode::Owner,
+        checks: crate::pact::Checks::default(),
+        expires: "2099-01-01".into(),
+        revises: None,
+    };
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO pacts (id, name, peer, side, terms, state, created)
+             VALUES ('p-team-1', 'team-alpha', 'peer', 'caller', ?1, 'agreed', 0)",
+            params![crate::pact::terms_bytes(&terms)],
+        )
+        .unwrap();
+    let pacts = h
+        .core
+        .dispatch_as("familiar:wild-fam", &allowed, "pact_list", json!({}))
+        .unwrap();
+    assert_eq!(pacts.as_array().unwrap().len(), 1, "{pacts}");
+    assert_eq!(pacts[0]["name"], "team-alpha");
+}
+
+#[test]
+fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
+    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
+    h.inscribe_def(pure_ritual_def("chartered-child"), false);
+    h.inscribe_def(pure_ritual_def("stale-child"), false);
+
+    let fam_key = keys::generate();
+    let fam_charter = make_charter(
+        &root,
+        &admin_key,
+        "org-fam",
+        CharterKind::Familiar,
+        &fam_key,
+        Custody::Device,
+        "org-admin",
+        Some(admin_hash),
+        Scope {
+            rituals: vec!["chartered-child".into()],
+            grants: vec![],
+            rpc: vec![
+                "compile".into(),
+                "propose_ritual".into(),
+                "drill_draft".into(),
+            ],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": fam_charter})).unwrap();
+    // Corrupt/stale familiars.allowed to list only `stale-child` (NOT `chartered-child`).
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE familiars SET allowed='[\"stale-child\"]' WHERE name='org-fam'",
+            [],
+        )
+        .unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let draft_for = |child: &str| {
+        json!({
+            "ritual": format!("parent-of-{child}"),
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "c", "ritual": child, "arguments": {}}],
+            "return": {"ok": true}
+        })
+    };
+    let stale_slice = vec!["stale-child".to_string()];
+
+    // Chartered child succeeds across compile, propose_ritual, and drill_draft.
+    h.core
+        .dispatch_as(
+            "familiar:org-fam",
+            &stale_slice,
+            "compile",
+            json!({"definition": draft_for("chartered-child").to_string()}),
+        )
+        .expect("org familiar compile must consult charter");
+    h.core
+        .dispatch_as(
+            "familiar:org-fam",
+            &stale_slice,
+            "propose_ritual",
+            json!({"definition": draft_for("chartered-child").to_string()}),
+        )
+        .expect("org familiar propose_ritual must consult charter");
+    h.core
+        .dispatch_as(
+            "familiar:org-fam",
+            &stale_slice,
+            "drill_draft",
+            json!({
+                "definition": draft_for("chartered-child").to_string(),
+                "cases": {"drill": "d", "ritual": "parent-of-chartered-child", "cases": [{"id": "c1", "expect": {"outcome": "returned"}}]}
+            }),
+        )
+        .expect("org familiar drill_draft must consult charter");
+
+    // Stale child (in familiars.allowed but NOT in charter) is refused on all three.
+    assert!(h
+        .core
+        .dispatch_as(
+            "familiar:org-fam",
+            &stale_slice,
+            "compile",
+            json!({"definition": draft_for("stale-child").to_string()}),
+        )
+        .is_err());
+    assert!(h
+        .core
+        .dispatch_as(
+            "familiar:org-fam",
+            &stale_slice,
+            "propose_ritual",
+            json!({"definition": draft_for("stale-child").to_string()}),
+        )
+        .is_err());
+    assert!(h
+        .core
+        .dispatch_as(
+            "familiar:org-fam",
+            &stale_slice,
+            "drill_draft",
+            json!({
+                "definition": draft_for("stale-child").to_string(),
+                "cases": {"drill": "d", "ritual": "parent-of-stale-child", "cases": [{"id": "c1", "expect": {"outcome": "returned"}}]}
+            }),
+        )
+        .is_err());
+}
+
+#[test]
+fn i3_rite_touchstone_and_assay_gates_enforce_starter_authority() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("i3-stage"), false);
+    h.inscribe_def(
+        json!({
+            "ritual": "i3-ts",
+            "inputs": {"output": {"type": "object"}},
+            "reagents": {"data": {"select": ["merge"]}},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"pass": true}}
+            }],
+            "return": {"pass": true}
+        }),
+        false,
+    );
+    let alice_key = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "alice", "role": "admin", "key": alice_key.public().text()}),
+    )
+    .unwrap();
+
+    // 1. Touchstone gate: revoke starter before advancing -> must refuse.
+    let ts_rite = h.root.join("i3-ts.rite.yaml");
+    std::fs::write(
+        &ts_rite,
+        "rite: i3-ts-rite\nstages:\n  - id: s0\n    ritual: i3-stage\n    gate:\n      type: owner\n  - id: s1\n    ritual: i3-stage\n    after: [s0]\n    gate:\n      type: touchstone\n      ritual: i3-ts\n",
+    )
+    .unwrap();
+    let started = h
+        .call("rite_start", json!({"file": ts_rite.to_str().unwrap()}))
+        .unwrap();
+    let rite_id = started["id"].as_str().unwrap().to_string();
+    let pet_id = h.call("petitions", json!({"status": "pending"}))
+        .unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.call("petition_decide", json!({"ids": [pet_id], "permit": true}))
+        .unwrap();
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE rites SET starter='operator:alice' WHERE id=?1",
+            params![rite_id],
+        )
+        .unwrap();
+    // Advance once as owner while alice is live -> Touchstone gate summon records on_behalf='operator:alice'.
+    let adv = h.call("rite_advance", json!({"rite": rite_id})).unwrap();
+    assert_eq!(adv["stages"][1]["gate_status"], "accepted", "{adv}");
+    let ts_ob: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT on_behalf FROM summons WHERE ritual='i3-ts' ORDER BY started DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ts_ob.as_deref(),
+        Some("operator:alice"),
+        "Touchstone gate summon must record rites.starter in on_behalf"
+    );
+
+    // 2. Assay gate: revoked starter must fail closed before running assay.
+    let assay_set = h.root.join("i3-assay.yaml");
+    std::fs::write(
+        &assay_set,
+        "assay_set: i3\ncases:\n  - id: c1\n    inputs: {}\n    expect: {ok: true}\n",
+    )
+    .unwrap();
+    let assay_rite = h.root.join("i3-assay.rite.yaml");
+    std::fs::write(
+        &assay_rite,
+        format!(
+            "rite: i3-assay-rite\nstages:\n  - id: s0\n    ritual: i3-stage\n    gate:\n      type: owner\n  - id: s1\n    ritual: i3-stage\n    after: [s0]\n    gate:\n      type: assay\n      against: {}\n",
+            assay_set.display()
+        ),
+    )
+    .unwrap();
+    let started2 = h
+        .call("rite_start", json!({"file": assay_rite.to_str().unwrap()}))
+        .unwrap();
+    let rite2_id = started2["id"].as_str().unwrap().to_string();
+    let pet2_id = h.call("petitions", json!({"status": "pending"}))
+        .unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.call("petition_decide", json!({"ids": [pet2_id], "permit": true}))
+        .unwrap();
+    // Mark s1 as already finished with pending assay gate, set starter to revoked operator:alice.
+    h.call("operator_revoke", json!({"name": "alice"})).unwrap();
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE rites SET starter='operator:alice' WHERE id=?1",
+            params![rite2_id],
+        )
+        .unwrap();
+    let err = h
+        .call("rite_advance", json!({"rite": rite2_id}))
+        .expect_err("Assay gate with revoked starter must be refused");
+    assert_eq!(err.exit, 4, "{err:?}");
+}
+
+#[test]
+fn i4_drill_inline_sandbox_refuses_non_owner_operators() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("i4-r"), false);
+    h.call(
+        "operator_add",
+        json!({"name": "adm", "role": "admin", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+
+    let err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "drill_inline",
+            json!({
+                "ritual": "i4-r",
+                "cases": {
+                    "drill": "sb",
+                    "ritual": "i4-r",
+                    "sandbox": "temp",
+                    "cases": [{"id": "c1", "expect": {"outcome": "returned"}}]
+                }
+            }),
+        )
+        .expect_err("non-owner operator must be refused sandboxed drill");
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(
+        err.message.contains("only the owner"),
+        "expected owner-only sandbox refusal, got: {err:?}"
+    );
+}
+
+#[test]
+fn i5_session_bid_routes_through_authorize_and_binds_principal_id() {
+    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    let op_key = keys::generate();
+    let op_scope = Scope {
+        rituals: vec!["*".into()],
+        grants: vec![
+            GrantPattern {
+                ritual: "*".into(),
+                reagent: "model".into(),
+                action: "call".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+            },
+            GrantPattern {
+                ritual: "*".into(),
+                reagent: "model".into(),
+                action: "mock/keyword".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+            },
+        ],
+        rpc: vec![
+            "session_open".into(),
+            "session_list".into(),
+            "session_bid".into(),
+        ],
+    };
+    let c = make_charter(
+        &root,
+        &root,
+        "sess-op",
+        CharterKind::Summoner,
+        &op_key,
+        Custody::Device,
+        "root",
+        None,
+        op_scope,
+        1,
+    );
+    h.call("org_admit", json!({"charter": c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let opened = h
+        .core
+        .dispatch_operator(
+            "sess-op",
+            OperatorRole::Summoner,
+            "session_open",
+            json!({"model": "mock/keyword", "mana": {"requests": 2}}),
+        )
+        .unwrap();
+    assert_eq!(opened["owner"], "operator:sess-op");
+    let sid = opened["session"].as_str().unwrap();
+
+    let listed = h
+        .core
+        .dispatch_operator("sess-op", OperatorRole::Summoner, "session_list", json!({}))
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    let before = super::principal::authorize_calls();
+    let bid = h
+        .core
+        .dispatch_operator(
+            "sess-op",
+            OperatorRole::Summoner,
+            "session_bid",
+            json!({"session": sid, "prompt": "receipt"}),
+        )
+        .unwrap();
+    assert_eq!(bid["turn"], 1);
+    assert!(
+        super::principal::authorize_calls() >= before + 2,
+        "session_bid must call Core::authorize for both Act::Rpc and Act::Model"
+    );
+}
+
+#[test]
+fn i6_dataset_export_chartered_org_operator_and_audit_export_file_principal_keyed() {
+    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    let op_key = keys::generate();
+    let c = make_charter(
+        &root,
+        &root,
+        "exp-op",
+        CharterKind::Summoner,
+        &op_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec![],
+            grants: vec![],
+            rpc: vec![
+                "dataset_export".into(),
+                "audit_export".into(),
+                "audit_verify".into(),
+                "chain_verify".into(),
+            ],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    // Chartered org operator (role=summoner) CAN call dataset_export (no `(admin)` suffix check).
+    let ds_file = h.root.join("org-dataset.jsonl");
+    let ds_ok = h
+        .core
+        .dispatch_operator(
+            "exp-op",
+            OperatorRole::Summoner,
+            "dataset_export",
+            json!({"file": ds_file.to_str().unwrap()}),
+        )
+        .expect("chartered org operator must be allowed dataset_export");
+    assert_eq!(ds_ok["lines"], 0);
+    assert!(ds_file.exists());
+
+    // audit_export with `file:` is still refused for summoner based on PrincipalId, not actor string.
+    let audit_file = h.root.join("org-audit.json");
+    let audit_err = h
+        .core
+        .dispatch_operator(
+            "exp-op",
+            OperatorRole::Summoner,
+            "audit_export",
+            json!({"file": audit_file.to_str().unwrap()}),
+        )
+        .expect_err("non-admin operator must be refused audit_export with file");
+    assert_eq!(audit_err.exit, 4, "{audit_err:?}");
+    assert!(!audit_file.exists());
+}
+
+#[test]
+fn i7_dispatch_operator_no_stale_org_allows_before_authorize_rpc() {
+    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    h.inscribe_def(pure_ritual_def("r-ok"), false);
+    h.inscribe_def(pure_ritual_def("r-denied"), false);
+    let op_key = keys::generate();
+    let c = make_charter(
+        &root,
+        &root,
+        "op-i7",
+        CharterKind::Summoner,
+        &op_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec!["r-ok".into()],
+            grants: vec![],
+            rpc: vec!["invoke".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let before = super::principal::authorize_calls();
+    let err = h
+        .core
+        .dispatch_operator(
+            "op-i7",
+            OperatorRole::Summoner,
+            "invoke",
+            json!({"target": "r-denied"}),
+        )
+        .expect_err("r-denied must be refused");
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(
+        super::principal::authorize_calls() >= before + 2,
+        "invoke must reach authorize_rpc AND authorize_run_tree (no stale pre-dispatch org_allows gate)"
+    );
+}
+
+#[test]
+fn i8_agent_socket_parity_allows_ping_and_routes_through_authorize_rpc() {
+    let h = Home::new("");
+    h.call("familiar_new", json!({"name": "sock-fam"})).unwrap();
+    let mut by_uid = std::collections::HashMap::new();
+    by_uid.insert(
+        4242u32,
+        ("agentuser".to_string(), "sock-fam".to_string()),
+    );
+    let resolved = super::agent_socket::ResolvedAgents {
+        gid: 4242,
+        group: "agents".to_string(),
+        dir: h.root.clone(),
+        by_uid,
+    };
+
+    // `ping` succeeds on agent.sock (parity with signed core.sock).
+    let ping_ok = h
+        .core
+        .handle_agent_request_as_uid(
+            &resolved,
+            4242,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}),
+        )
+        .expect("agent.sock must allow ping for parity with signed core.sock");
+    assert!(ping_ok.get("version").is_some(), "{ping_ok}");
+
+    // Owner-only method `inscribe` is refused through authorize_rpc and audited.
+    let before = super::principal::authorize_calls();
+    let err = h
+        .core
+        .handle_agent_request_as_uid(
+            &resolved,
+            4242,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "inscribe", "params": {}}),
+        )
+        .expect_err("agent.sock must refuse inscribe");
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(
+        super::principal::authorize_calls() > before,
+        "agent.sock refusal must go through Core::authorize"
+    );
+}
+
+#[test]
+fn minor1_resolve_summon_id_fails_closed_on_unparseable_owner() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("m1-r"), false);
+    let sid = h.call("invoke", json!({"target": "m1-r"})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_run(&h, &sid);
+    let err = h
+        .core
+        .resolve_summon_id(&sid, Some("garbage:not-a-principal"))
+        .expect_err("unparseable owner must fail closed, never widen to unrestricted");
+    assert_eq!(err.code, "not_found", "{err:?}");
 }

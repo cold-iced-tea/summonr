@@ -4,6 +4,7 @@ use crate::touchstone::Expected;
 
 impl Core {
     pub(super) fn assay(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Assay = decode(p)?;
         let name = p.ritual.clone();
         let (version, _, def) = self
@@ -16,7 +17,7 @@ impl Core {
         let set_json = match p.against.as_deref() {
             Some(path) => {
                 let full = PathBuf::from(&p.cwd).join(path);
-                let text = std::fs::read_to_string(&full).map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", full.display())))?;
+                let text = self.read_host_file(&who, &full)?;
                 let v: Value = serde_yaml::from_str(&text).map_err(|e| RpcErr::invalid(format!("{}: {e}", full.display())))?;
                 v.to_string()
             }
@@ -280,6 +281,7 @@ impl Core {
     }
 
     pub(super) fn glean(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Glean = decode(p)?;
         let name = p.ritual.as_str();
         if self.load_ritual(name, None)?.is_none() {
@@ -291,8 +293,7 @@ impl Core {
         let mut known: HashSet<String> = HashSet::new();
         if let Some(path) = p.against.as_deref() {
             let full = PathBuf::from(&p.cwd).join(path);
-            let text = std::fs::read_to_string(&full)
-                .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", full.display())))?;
+            let text = self.read_host_file(&who, &full)?;
             let set: AssaySet = serde_yaml::from_str(&text)
                 .map_err(|e| RpcErr::invalid(format!("{}: {e}", full.display())))?;
             known.extend(
@@ -301,17 +302,22 @@ impl Core {
                     .map(|c| Value::Object(c.inputs.clone()).to_string()),
             );
         }
+        let vis = self.sql_visibility(&who, false);
+        let (vis_clause, vis_params) = vis.summon_sql_clause("", 2);
         let rows: Vec<(String, i64, String, String, String, i64)> = {
             let db = self.db.lock().unwrap();
-            let mut st = db
-                .prepare(
-                    "SELECT id, version, inputs, result, outcome, ended FROM summons
-                     WHERE ritual=?1 AND status='ended' AND outcome IN ('returned','abstained') AND series IS NULL
-                     ORDER BY RANDOM()",
-                )
-                .map_err(storage_error)?;
+            let sql = format!(
+                "SELECT id, version, inputs, result, outcome, ended FROM summons
+                 WHERE ritual=?1 AND status='ended' AND outcome IN ('returned','abstained') AND series IS NULL
+                   AND ({vis_clause})
+                 ORDER BY RANDOM()"
+            );
+            let mut st = db.prepare(&sql).map_err(storage_error)?;
+            let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + vis_params.len());
+            bind.push(rusqlite::types::Value::Text(name.to_string()));
+            bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
             let rows = st
-                .query_map(params![name], |r| {
+                .query_map(rusqlite::params_from_iter(bind), |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -352,6 +358,7 @@ impl Core {
     /// Paired comparison between two assay runs (`a` and `b`), given either as
     /// saved `series` IDs in `summons` or inline trial arrays / assay outputs.
     pub(crate) fn assay_compare(&self, params: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let a_spec = params
             .get("a")
             .filter(|v| !v.is_null())
@@ -361,8 +368,8 @@ impl Core {
             .filter(|v| !v.is_null())
             .ok_or_else(|| RpcErr::invalid("assay_compare requires `b`"))?;
 
-        let a_trials = self.load_compare_trials(a_spec, "a")?;
-        let b_trials = self.load_compare_trials(b_spec, "b")?;
+        let a_trials = self.load_compare_trials(&who, a_spec, "a")?;
+        let b_trials = self.load_compare_trials(&who, b_spec, "b")?;
 
         let index_trials = |trials: Vec<CompareTrial>, label: &str| -> Result<BTreeMap<String, CompareTrial>, RpcErr> {
             let mut map = BTreeMap::new();
@@ -492,7 +499,12 @@ impl Core {
         }))
     }
 
-    fn load_compare_trials(&self, spec: &Value, label: &str) -> Result<Vec<CompareTrial>, RpcErr> {
+    fn load_compare_trials(
+        &self,
+        who: &principal::PrincipalId,
+        spec: &Value,
+        label: &str,
+    ) -> Result<Vec<CompareTrial>, RpcErr> {
         match spec {
             Value::Array(arr) => parse_inline_trials(arr, label),
             Value::Object(obj) => match obj.get("trials").and_then(Value::as_array) {
@@ -502,7 +514,29 @@ impl Core {
                 ))),
             },
             Value::String(series_id) => {
+                let vis = self.sql_visibility(who, false);
                 let db = self.db.lock().unwrap();
+                if !matches!(vis, principal::SqlVisibility::All) {
+                    let (vis_clause, vis_params) = vis.summon_sql_clause("", 2);
+                    let mut bind: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(1 + vis_params.len());
+                    bind.push(rusqlite::types::Value::Text(series_id.clone()));
+                    bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
+                    let visible: i64 = db
+                        .query_row(
+                            &format!(
+                                "SELECT COUNT(*) FROM summons WHERE series = ?1 AND ({vis_clause})"
+                            ),
+                            rusqlite::params_from_iter(bind),
+                            |r| r.get(0),
+                        )
+                        .map_err(storage_error)?;
+                    if visible == 0 {
+                        return Err(RpcErr::not_found(format!(
+                            "no assay trials found for series `{series_id}`"
+                        )));
+                    }
+                }
                 let stored: Option<String> = db
                     .query_row(
                         "SELECT trials FROM assay_trials WHERE series = ?1",

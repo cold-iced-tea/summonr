@@ -537,11 +537,19 @@ impl Core {
             )));
         }
         if args.file.is_some() {
-            let actor = current_actor();
-            if actor.starts_with("operator:")
-                && !actor.ends_with("(admin)")
-                && !actor.ends_with("(security_admin)")
-            {
+            let who = principal::require_principal()?;
+            let allowed_host_write = match &who {
+                principal::PrincipalId::Owner => true,
+                principal::PrincipalId::Operator(name) => matches!(
+                    self.operator_role_by_name(name),
+                    Some(
+                        super::operators::OperatorRole::Admin
+                            | super::operators::OperatorRole::SecurityAdmin
+                    )
+                ),
+                _ => false,
+            };
+            if !allowed_host_write {
                 self.record_audit(
                     "rbac.denied",
                     "audit_export.file",

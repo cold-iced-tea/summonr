@@ -41,5 +41,6 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | Owner-key channel (`core.owner_channel: key`) | In RBAC and org modes, unsigned `core.sock` keeps the signed-only front gate, so local-owner-only acts (`grant --confirm` for unwarded open targets, floor-lowering revokes) are not reachable over a signed owner key yet. Planned for Principal Tree Phase 2. |
 | Sub-daemon facets and moons | Permanent (up to 3) and short-lived numbered sub-daemons strictly narrower than their parent's current rows are planned for Principal Tree Phase 2. |
 | Daemons waiting on their own runs over `agent.sock` | `summonr wait` polls `list`, which `agent.sock` currently refuses (`SIGNED_METHODS`), so daemons cannot wait on their own runs through the CLI over `agent.sock` yet. |
+| Mid-run `familiar disallow` outside org mode | Outside org mode, revoking a familiar stops in-flight runs at the next op, model call, or held-write apply, while `familiar disallow` takes effect at the next run start (org-mode re-chartering already narrows in-flight runs). Re-checking the single-owner ritual list mid-run is planned for Principal Tree Phase 2. |
 
 One deliberate architectural choice: the core uses OS threads and blocking I/O rather than an async runtime. The socket protocol does not depend on it.

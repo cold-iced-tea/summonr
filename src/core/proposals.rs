@@ -118,14 +118,16 @@ impl Core {
         }
 
         // A familiar's first unusable child name, answered in its words.
+        let principal_who = if familiar.is_some() {
+            Some(principal::require_principal()?)
+        } else {
+            None
+        };
         let missing = std::cell::RefCell::new(None::<String>);
         let resolve = |name: &str, version: Option<u32>| {
-            let found = if familiar.is_some_and(|(_, allowed)| {
-                !allowed.iter().any(|entry| {
-                    !entry.starts_with("pact:")
-                        && !entry.starts_with("attune:")
-                        && crate::scope::pattern_covers(entry, name)
-                })
+            let found = if principal_who.as_ref().is_some_and(|p_who| {
+                self.authorize(p_who, &principal::Act::Run { ritual: name })
+                    .is_err()
             }) {
                 Ok(None)
             } else {

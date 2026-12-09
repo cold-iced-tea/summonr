@@ -130,9 +130,9 @@ impl Core {
     }
 
     pub(super) fn rite_rehearse(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: RiteStartArgs = parse(p)?;
-        let text = std::fs::read_to_string(&p.file)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
+        let text = self.read_host_file(&who, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
         let plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
             .map_err(|es| RpcErr::invalid(es.join("; ")))?;
@@ -168,9 +168,7 @@ impl Core {
     pub(super) fn rite_start(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let starter = principal::require_principal()?;
         let p: RiteStartArgs = parse(p)?;
-        self.authorize(&starter, &principal::Act::ReadPath { path: Path::new(&p.file) })?;
-        let text = std::fs::read_to_string(&p.file)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
+        let text = self.read_host_file(&starter, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
         let _plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
             .map_err(|es| RpcErr::invalid(es.join("; ")))?;
@@ -397,14 +395,17 @@ impl Core {
                     Some(GateKind::Touchstone) => {
                         let gate = st_decl.gate.as_ref().unwrap();
                         let tr = gate.ritual.as_deref().unwrap_or("");
-                        let ts_args = json!({"output": output});
-                        let ts_start = self.invoke(json!({
-                            "target": tr,
-                            "version": gate.version,
-                            "expected_hash": gate.hash,
-                            "args": ts_args,
-                            "cwd": "/",
-                        }))?;
+                        let mut ts_args = Map::new();
+                        ts_args.insert("output".to_string(), output);
+                        let ts_spec = Spec {
+                            target: tr.to_string(),
+                            version: gate.version,
+                            expected_hash: gate.hash.clone(),
+                            args: ts_args,
+                            cwd: "/".to_string(),
+                            ..Default::default()
+                        };
+                        let ts_start = self.invoke_spec(ts_spec, None, starter.clone())?;
                         let ts_id = ts_start["summon"].as_str().unwrap_or("").to_string();
                         let ts_end = self.wait(json!({"summon": ts_id, "timeout_ms": 60_000}))?;
                         let ts_ok = ts_end["outcome"] == "returned"
@@ -435,6 +436,13 @@ impl Core {
                     }
                     Some(GateKind::Assay) => {
                         let gate = st_decl.gate.as_ref().unwrap();
+                        if let Some(ref starter_p) = starter {
+                            if let Some((_, _, stage_def)) =
+                                self.load_ritual(&st_decl.ritual, st_decl.version)?
+                            {
+                                self.authorize_run_tree(starter_p, &stage_def)?;
+                            }
+                        }
                         let assay_res = self.assay(json!({
                             "ritual": st_decl.ritual,
                             "version": st_decl.version,
@@ -465,7 +473,7 @@ impl Core {
 
         // Update overall rite status.
         self.refresh_rite_status(&id)?;
-        self.rite_show(json!({"rite": id}))
+        self.rite_show_by_id(&id)
     }
 
     /// Called by `petition_decide_as` when the owner permits or denies a `rite.gate` petition.
@@ -619,13 +627,41 @@ impl Core {
         }))
     }
 
-    pub(super) fn rite_list(&self) -> Result<Value, RpcErr> {
+    fn resolve_rite_id_visible(
+        &self,
+        id_or_name: &str,
+        who: &principal::PrincipalId,
+    ) -> Result<String, RpcErr> {
+        let vis = self.sql_visibility(who, false);
+        let (vis_clause, vis_params) = vis.principal_column_clause("starter", 2);
+        let sql_q = format!(
+            "SELECT id FROM rites WHERE (id=?1 OR name=?1) AND ({vis_clause}) ORDER BY created DESC LIMIT 1"
+        );
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + vis_params.len());
+        bind.push(rusqlite::types::Value::Text(id_or_name.to_string()));
+        bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare("SELECT id, name, hash, status, created, updated FROM rites ORDER BY created DESC")
-            .map_err(sql)?;
+        db.query_row(&sql_q, rusqlite::params_from_iter(bind), |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(sql)?
+        .ok_or_else(|| RpcErr::not_found(format!("no rite `{id_or_name}`")))
+    }
+
+    pub(super) fn rite_list(&self) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let vis = self.sql_visibility(&who, false);
+        let (vis_clause, vis_params) = vis.principal_column_clause("starter", 1);
+        let sql_q = format!(
+            "SELECT id, name, hash, status, created, updated FROM rites WHERE {vis_clause} ORDER BY created DESC"
+        );
+        let bind: Vec<rusqlite::types::Value> =
+            vis_params.into_iter().map(rusqlite::types::Value::Text).collect();
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&sql_q).map_err(sql)?;
         let items: Vec<Value> = st
-            .query_map([], |r| {
+            .query_map(rusqlite::params_from_iter(bind), |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
@@ -642,9 +678,14 @@ impl Core {
     }
 
     pub(super) fn rite_show(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: RiteIdArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
-        let (def, inputs, status, _) = self.load_rite_row(&id)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
+        self.rite_show_by_id(&id)
+    }
+
+    fn rite_show_by_id(&self, id: &str) -> Result<Value, RpcErr> {
+        let (def, inputs, status, _) = self.load_rite_row(id)?;
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
@@ -723,8 +764,9 @@ impl Core {
     }
 
     pub(super) fn rite_events(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: RiteIdArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare("SELECT id, ts, kind, detail_json FROM rite_events WHERE rite=?1 ORDER BY id")

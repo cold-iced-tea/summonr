@@ -214,31 +214,6 @@ impl Core {
     }
 }
 
-pub(crate) fn check_model_authority(
-    core: &Core,
-    actor: Option<&crate::core::rbac::ActorContext>,
-    ritual: Option<&str>,
-    model: &str,
-    context: Value,
-) -> Result<(), Fail> {
-    backend::split_model(model).map_err(Fail::Failed)?;
-    if let Err((op, reason)) = core.authorize_model(actor, ritual, model) {
-        let actor = actor.map_or("anonymous", |a| a.actor_id.as_str());
-        let action = match core.org_mode() {
-            Ok(crate::core::org::OrgMode::Off | crate::core::org::OrgMode::Initialized) => "rbac.reagent_denied",
-            _ => "org.denied",
-        };
-        core.record_audit_as(
-            actor, action, &op, "denied",
-            json!({"model": model, "context": context, "reason": reason}),
-        );
-        return Err(Fail::Denied(format!(
-            "actor `{actor}` is not permitted to invoke `{op}`: {reason}"
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) fn estimated_prompt_overrun(
     system: &str, user: &str, remaining: Option<u64>,
 ) -> Option<(u64, u64)> {

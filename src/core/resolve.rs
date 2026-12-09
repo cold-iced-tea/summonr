@@ -89,15 +89,18 @@ impl Core {
     pub(crate) fn compile_as(&self, p: Value, familiar: Option<(&str, &[String])>) -> Result<Value, RpcErr> {
         let p: requests::Compile = decode(p)?;
         let all = self.resolver();
+        let principal_who = if familiar.is_some() {
+            Some(principal::require_principal()?)
+        } else {
+            None
+        };
         let missing = std::cell::RefCell::new(None::<String>);
         let resolver = |n: &str, v: Option<u32>| {
-            let found = match familiar {
-                Some((_, names))
-                    if !names.iter().any(|a| {
-                        !a.starts_with("pact:")
-                            && !a.starts_with("attune:")
-                            && crate::scope::pattern_covers(a, n)
-                    }) =>
+            let found = match principal_who.as_ref() {
+                Some(p_who)
+                    if self
+                        .authorize(p_who, &principal::Act::Run { ritual: n })
+                        .is_err() =>
                 {
                     None
                 }

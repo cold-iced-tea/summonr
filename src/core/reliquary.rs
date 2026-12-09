@@ -473,9 +473,7 @@ impl Core {
     pub(super) fn reliquary_import(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let p: ImportArgs = parse(p)?;
-        self.authorize(&who, &principal::Act::ReadPath { path: std::path::Path::new(&p.file) })?;
-        let text = std::fs::read_to_string(&p.file)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
+        let text = self.read_host_file(&who, std::path::Path::new(&p.file))?;
         let pack: SignedPack = serde_json::from_str(&text)
             .map_err(|e| RpcErr::invalid(format!("invalid pack file {}: {e}", p.file)))?;
         let trusted = match (p.key.as_deref(), p.peer.as_deref()) {

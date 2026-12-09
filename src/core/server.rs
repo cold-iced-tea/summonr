@@ -90,6 +90,9 @@ impl Core {
         };
         let _principal = principal::PrincipalGuard::enter(who.clone());
         if method == "subscribe" {
+            if let Err(e) = self.authorize_rpc(&who, method) {
+                return Some(Err(e));
+            }
             if let Some(stream) = stream {
                 self.serve_subscribe(stream, req["id"].clone(), &params);
                 return None;

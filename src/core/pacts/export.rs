@@ -68,8 +68,9 @@ impl Core {
 
     /// The thread entry by entry, each re-verified, with any forks.
     pub(in crate::core) fn pact_history(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let Which { pact, .. } = parse(p)?;
-        let row = self.pact_row(&pact)?;
+        let row = self.pact_row_visible(&who, &pact, true)?;
         let db = self.db.lock().unwrap();
         let t = terms_of(&db, &row.id)?;
         let other = self.other_key(&t)?;
@@ -98,8 +99,9 @@ impl Core {
 
     /// Write the thread for offline checking by anyone holding both keys.
     pub(in crate::core) fn pact_export(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let Export { pact, file } = parse(p)?;
-        let row = self.pact_row(&pact)?;
+        let row = self.pact_row_visible(&who, &pact, true)?;
         let export = {
             let db = self.db.lock().unwrap();
             let t = terms_of(&db, &row.id)?;
@@ -119,10 +121,10 @@ impl Core {
     /// Check an exported thread with keys this core trusts: its own, pinned
     /// peers', or one given. Keys written in the file are never used alone.
     pub(in crate::core) fn pact_verify(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let VerifyFile { file, key } = parse(p)?;
-        let export: Value = std::fs::read_to_string(&file)
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+        let text = self.read_host_file(&who, Path::new(&file))?;
+        let export: Value = serde_json::from_str(&text)
             .map_err(|e| RpcErr::invalid(format!("{file}: {e}")))?;
         if export["kind"] != "pact-thread" {
             return Err(RpcErr::invalid(format!("{file} is not a pact thread export")));

@@ -33,6 +33,7 @@ pub(in crate::core) struct Row {
     pub peer: String,
     pub side: String,
     pub state: String,
+    pub agreed_by: Option<String>,
 }
 
 /// Find a step by id anywhere in `steps`.
@@ -56,13 +57,75 @@ impl Core {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id, name, peer, side, state FROM pacts WHERE name=?1 OR id=?1",
+                "SELECT id, name, peer, side, state, agreed_by FROM pacts WHERE name=?1 OR id=?1",
                 params![which],
-                |r| Ok(Row { id: r.get(0)?, name: r.get(1)?, peer: r.get(2)?, side: r.get(3)?, state: r.get(4)? }),
+                |r| {
+                    Ok(Row {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        peer: r.get(2)?,
+                        side: r.get(3)?,
+                        state: r.get(4)?,
+                        agreed_by: r.get(5)?,
+                    })
+                },
             )
             .optional()
             .map_err(sql)?
             .ok_or_else(|| RpcErr::not_found(format!("no pact `{which}`")))
+    }
+
+    /// Resolve a pact row only if `who` may see it (`Act::See` on `agreed_by`
+    /// or `pact_calls.asked_by`); hidden pacts return `not_found`.
+    pub(super) fn pact_row_visible(
+        &self,
+        who: &super::principal::PrincipalId,
+        which: &str,
+        require_all_calls: bool,
+    ) -> Result<Row, RpcErr> {
+        let row = self.pact_row(which)?;
+        if self.can_see_all(who) {
+            return Ok(row);
+        }
+        if !require_all_calls
+            && matches!(who, super::principal::PrincipalId::Familiar(_))
+            && self
+                .authorize(who, &super::principal::Act::Pact { name: &row.name })
+                .is_ok()
+        {
+            return Ok(row);
+        }
+        if let Some(ref ag) = row.agreed_by {
+            if self.principal_visible_to(who, Some(ag), false) {
+                return Ok(row);
+            }
+            return Err(RpcErr::not_found(format!("no pact `{which}`")));
+        }
+        let callers: Vec<Option<String>> = {
+            let db = self.db.lock().unwrap();
+            let mut q = db
+                .prepare("SELECT asked_by FROM pact_calls WHERE pact=?1")
+                .map_err(sql)?;
+            let rows = q
+                .query_map(params![row.id], |r| r.get::<_, Option<String>>(0))
+                .map_err(sql)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+        };
+        let visible = if require_all_calls {
+            !callers.is_empty()
+                && callers
+                    .iter()
+                    .all(|by| self.principal_visible_to(who, by.as_deref(), true))
+        } else {
+            callers
+                .iter()
+                .any(|by| self.principal_visible_to(who, by.as_deref(), true))
+        };
+        if visible {
+            Ok(row)
+        } else {
+            Err(RpcErr::not_found(format!("no pact `{which}`")))
+        }
     }
 
     pub(super) fn pinned_peer(&self, peer: &str) -> Result<crate::keys::PublicKey, RpcErr> {
@@ -205,8 +268,9 @@ impl Core {
     }
 
     pub(in crate::core) fn pact_offer(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let Offer { peer, file, name } = parse(p)?;
-        let text = std::fs::read_to_string(&file).map_err(|e| RpcErr::invalid(format!("cannot read {file}: {e}")))?;
+        let text = self.read_host_file(&who, Path::new(&file))?;
         let t = pact::parse_terms(&text).map_err(RpcErr::invalid)?;
         let errors = pact::check_shape(&t);
         if !errors.is_empty() {
@@ -226,9 +290,8 @@ impl Core {
         let mut agreed_by: Option<String> = None;
         if side == "callee" {
             self.validate_on_callee(&t)?;
-            let offerer = super::principal::require_principal()?;
-            self.authorize_pact_agreer(&offerer, &t)?;
-            agreed_by = Some(offerer.to_string());
+            self.authorize_pact_agreer(&who, &t)?;
+            agreed_by = Some(who.to_string());
         }
         self.validate_acceptance(&t)?;
         self.check_revision(&t)?;
@@ -411,8 +474,9 @@ impl Core {
     }
 
     pub(in crate::core) fn pact_show(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let Which { pact, .. } = parse(p)?;
-        let row = self.pact_row(&pact)?;
+        let row = self.pact_row_visible(&who, &pact, false)?;
         let (t, thread, forks) = {
             let db = self.db.lock().unwrap();
             let forks: i64 = db.query_row("SELECT COUNT(*) FROM pact_forks WHERE pact=?1", params![row.id], |r| r.get(0)).map_err(sql)?;
@@ -438,12 +502,28 @@ impl Core {
         let (calls, used_totals): (Vec<Value>, (u64, u64, u64, u64, u64)) = {
             let db = self.db.lock().unwrap();
             let mut q = db.prepare("SELECT call, state, run, asked_by, deadline FROM pact_calls WHERE pact=?1 ORDER BY call").map_err(sql)?;
-            let rows = q
+            type CallSummary = (i64, String, Option<String>, Option<String>, i64);
+            let rows: Vec<CallSummary> = q
                 .query_map(params![row.id], |r| {
-                    Ok(json!({"call": r.get::<_, i64>(0)?, "state": r.get::<_, String>(1)?, "run": r.get::<_, Option<String>>(2)?, "asked_by": r.get::<_, Option<String>>(3)?, "deadline": r.get::<_, i64>(4)?}))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })
+                .map_err(sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql)?;
-            (rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?, used(&db, &row.id)?)
+            let totals = used(&db, &row.id)?;
+            drop(q);
+            drop(db);
+            let can_all = self.can_see_all(&who) || row.side == "callee";
+            let visible_rows = rows
+                .into_iter()
+                .filter(|(_, _, _, by, _)| {
+                    can_all || self.principal_visible_to(&who, by.as_deref(), true)
+                })
+                .map(|(call, state, run, asked_by, deadline)| {
+                    json!({"call": call, "state": state, "run": run, "asked_by": asked_by, "deadline": deadline})
+                })
+                .collect();
+            (visible_rows, totals)
         };
         Ok(json!({
             "name": row.name, "id": row.id, "peer": row.peer, "side": row.side, "state": row.state,
@@ -621,9 +701,9 @@ impl Core {
     pub(in crate::core) fn pact_poll(self: &Arc<Self>) -> Result<Value, RpcErr> {
         let rows: Vec<Row> = {
             let db = self.db.lock().unwrap();
-            let mut q = db.prepare("SELECT id, name, peer, side, state FROM pacts WHERE side='caller' AND state IN ('offered','agreed','superseded')").map_err(sql)?;
+            let mut q = db.prepare("SELECT id, name, peer, side, state, agreed_by FROM pacts WHERE side='caller' AND state IN ('offered','agreed','superseded')").map_err(sql)?;
             let rows = q
-                .query_map([], |r| Ok(Row { id: r.get(0)?, name: r.get(1)?, peer: r.get(2)?, side: r.get(3)?, state: r.get(4)? }))
+                .query_map([], |r| Ok(Row { id: r.get(0)?, name: r.get(1)?, peer: r.get(2)?, side: r.get(3)?, state: r.get(4)?, agreed_by: r.get(5)? }))
                 .map_err(sql)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
         };

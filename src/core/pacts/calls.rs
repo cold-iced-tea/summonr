@@ -216,8 +216,9 @@ impl Core {
         }
     }
 
-    /// A call's state and its entries; a familiar sees only its own calls.
-    pub(in crate::core) fn pact_call_status(self: &Arc<Self>, caller: &str, p: Value) -> Result<Value, RpcErr> {
+    /// A call's state and its entries; visibility is scoped via `Act::See`.
+    pub(in crate::core) fn pact_call_status(self: &Arc<Self>, _caller: &str, p: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let CallRef { pact, call, wait_ms } = parse(p)?;
         let row = self.pact_row(&pact)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(0).min(300_000));
@@ -232,7 +233,15 @@ impl Core {
                 .query_row("SELECT state, asked_by, run FROM pact_calls WHERE pact=?1 AND call=?2", params![row.id, call], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()
                 .map_err(sql)?;
-            let Some((state, asked_by, run)) = status.filter(|(_, by, _)| caller.is_empty() || by.as_deref() == Some(caller)) else {
+            let Some((state, asked_by, run)) = status.filter(|(_, by, _)| {
+                if self.can_see_all(&who) {
+                    true
+                } else if row.side == "callee" {
+                    self.principal_visible_to(&who, row.agreed_by.as_deref(), false)
+                } else {
+                    self.principal_visible_to(&who, by.as_deref(), true)
+                }
+            }) else {
                 return Err(RpcErr::not_found(format!("no call {call} under `{}`", row.name)));
             };
             let final_state = matches!(state.as_str(), "accepted" | "rejected" | "closed");

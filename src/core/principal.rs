@@ -320,9 +320,7 @@ pub(crate) enum Act<'a> {
     GrantStored { ritual: &'a str, atoms: &'a [Grant] },
     Op { ritual: &'a str, need: &'a Grant, effect: &'a str },
     Model { ritual: &'a str, model: &'a str },
-    #[allow(dead_code)] // Checked via authorize in tests; production channel checks migrate in phase 2.
     Pact { name: &'a str },
-    #[allow(dead_code)] // Checked via authorize in tests; production channel checks migrate in phase 2.
     Attune { provider: &'a str },
     ReadPath {
         #[allow(dead_code)] // Phase 1 is owner-only; per-path scopes arrive in phase 2.
@@ -485,7 +483,7 @@ impl Core {
         }
     }
 
-    fn operator_role_by_name(&self, name: &str) -> Option<OperatorRole> {
+    pub(super) fn operator_role_by_name(&self, name: &str) -> Option<OperatorRole> {
         let role_s: String = self
             .db
             .lock()
@@ -1936,6 +1934,35 @@ impl Core {
             }
         }
     }
+    /// Whether `who` may see a record owned by `owner_raw` (canonical
+    /// `PrincipalId` string, or empty string for Owner when `empty_is_owner` is
+    /// true). Missing or unparseable owners are visible only to `can_see_all`.
+    pub(crate) fn principal_visible_to(
+        &self,
+        who: &PrincipalId,
+        owner_raw: Option<&str>,
+        empty_is_owner: bool,
+    ) -> bool {
+        let subject = match owner_raw {
+            Some("") if empty_is_owner => Some(PrincipalId::Owner),
+            Some(s) if !s.is_empty() => PrincipalId::parse(s).or_else(|| {
+                PrincipalId::parse(&Core::normalize_actor_id(s))
+            }),
+            _ => None,
+        };
+        match subject {
+            Some(ref s) => self
+                .authorize(
+                    who,
+                    &Act::See {
+                        subject: s,
+                        petition: false,
+                    },
+                )
+                .is_ok(),
+            None => self.can_see_all(who),
+        }
+    }
 }
 
 struct SummonSubjects {
@@ -1955,6 +1982,28 @@ pub(crate) enum SqlVisibility {
 }
 
 impl SqlVisibility {
+    /// Build a parameterized SQL predicate matching a canonical `PrincipalId`
+    /// column (e.g. `rites.starter`, `jobs.creator`).
+    pub(crate) fn principal_column_clause(
+        &self,
+        col: &str,
+        start_idx: usize,
+    ) -> (String, Vec<String>) {
+        match self {
+            Self::All => ("1=1".to_string(), Vec::new()),
+            Self::None => ("0=1".to_string(), Vec::new()),
+            Self::Principals { ids, .. } => {
+                if ids.is_empty() {
+                    return ("0=1".to_string(), Vec::new());
+                }
+                let placeholders: Vec<String> = (0..ids.len())
+                    .map(|i| format!("?{}", start_idx + i))
+                    .collect();
+                (format!("{col} IN ({})", placeholders.join(", ")), ids.clone())
+            }
+        }
+    }
+
     /// Build a parameterized SQL predicate against a `summons` table alias
     /// (e.g. `""` for bare `FROM summons` or `"s."` for aliased `FROM summons s`),
     /// returning `(sql_fragment, bound_params)` where placeholders start at

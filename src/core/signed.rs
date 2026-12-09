@@ -188,6 +188,7 @@ impl Core {
         if !params.is_object() {
             return Err(RpcErr::invalid("params must be an object"));
         }
+        let who = principal::require_principal()?;
         let org_active = match self.org_mode() {
             Ok(super::org::OrgMode::Active) => true,
             Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => false,
@@ -197,12 +198,36 @@ impl Core {
                 return Err(RpcErr::new("not_authorized", 4, reason));
             }
         };
-        // Not allowed and not saved answer alike (see `not_for_familiar`).
-        let usable = |name: &str| -> Result<(), RpcErr> {
-            if allowed.iter().any(|a| a == name) && self.load_ritual(name, None)?.is_some() {
-                Ok(())
-            } else {
-                Err(super::familiars::not_for_familiar(caller, "ritual", name))
+        // Authorize ritual access through `Core::authorize`; in non-org mode
+        // not allowed and not saved answer alike (see `not_for_familiar`).
+        let authorize_ritual = |name: &str, m: &str| -> Result<(), RpcErr> {
+            match self.authorize(&who, &principal::Act::Run { ritual: name }) {
+                Ok(()) => {
+                    if !org_active && self.load_ritual(name, None)?.is_none() {
+                        Err(super::familiars::not_for_familiar(caller, "ritual", name))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => {
+                    if org_active {
+                        let (audit_target, detail) = if self.org_chain_live(caller).is_err() {
+                            (m, json!({"ritual": name, "reason": &e.message}))
+                        } else {
+                            (name, json!({"method": m, "reason": &e.message}))
+                        };
+                        self.record_audit_as(
+                            caller,
+                            "org.denied",
+                            audit_target,
+                            "denied",
+                            detail,
+                        );
+                        Err(e)
+                    } else {
+                        Err(super::familiars::not_for_familiar(caller, "ritual", name))
+                    }
+                }
             }
         };
         match method {
@@ -214,11 +239,7 @@ impl Core {
                     .flatten()
                     .filter(|r| {
                         r["ritual"].as_str().is_some_and(|n| {
-                            if org_active {
-                                self.org_allows(caller, super::org::OrgPerm::Ritual(n)).is_ok()
-                            } else {
-                                allowed.iter().any(|a| a == n)
-                            }
+                            self.authorize(&who, &principal::Act::Run { ritual: n }).is_ok()
                         })
                     })
                     .cloned()
@@ -227,88 +248,35 @@ impl Core {
             }
             "contract" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
-                if org_active {
-                    if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&name)) {
-                        let (audit_target, detail) = if self.org_chain_live(caller).is_err() {
-                            (method, json!({"ritual": &name, "reason": reason}))
-                        } else {
-                            (name.as_str(), json!({"method": method, "reason": reason}))
-                        };
-                        self.record_audit_as(
-                            caller,
-                            "org.denied",
-                            audit_target,
-                            "denied",
-                            detail,
-                        );
-                        return Err(RpcErr::new("not_authorized", 4, reason));
-                    }
-                } else {
-                    usable(&name)?;
-                }
+                authorize_ritual(&name, method)?;
                 self.dispatch(method, params)
             }
             "compile" => {
-                let who = principal::require_principal()?;
                 self.authorize_rpc(&who, method)?;
                 self.compile_as(params, Some((caller, allowed)))
             }
             "propose_ritual" => {
-                let who = principal::require_principal()?;
                 self.authorize_rpc(&who, method)?;
                 self.propose_ritual_as(params, Some((caller, allowed)))
             }
             "fence_list" => self.dispatch("fence_list", params),
             "drill_inline" => {
-                let who = principal::require_principal()?;
                 self.authorize_rpc(&who, method)?;
                 let name = params["ritual"].as_str().unwrap_or("").to_string();
-                if org_active {
-                    if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&name)) {
-                        self.record_audit_as(
-                            caller,
-                            "org.denied",
-                            &name,
-                            "denied",
-                            json!({"method": method, "reason": reason}),
-                        );
-                        return Err(RpcErr::new("not_authorized", 4, reason));
-                    }
-                } else {
-                    usable(&name)?;
-                }
+                authorize_ritual(&name, method)?;
                 self.drill_inline_as(params, Some((caller, allowed)))
             }
             // A draft is the caller's own text, not a saved ritual it must be
             // allowed; the rituals the draft calls are checked against
-            // `allowed`, and the drill is sealed (see `drill_draft_as`).
+            // `Core::authorize`, and the drill is sealed (see `drill_draft_as`).
             "drill_draft" => {
-                let who = principal::require_principal()?;
                 self.authorize_rpc(&who, method)?;
                 self.drill_draft_as(params, Some((caller, allowed)))
             }
             "rehearse" | "invoke" => {
                 let target = params["target"].as_str().unwrap_or("").to_string();
                 Self::check_path_target(&target, caller)?;
-                if org_active {
-                    if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&target)) {
-                        let (audit_target, detail) = if self.org_chain_live(caller).is_err() {
-                            (method, json!({"ritual": &target, "reason": reason}))
-                        } else {
-                            (target.as_str(), json!({"method": method, "reason": reason}))
-                        };
-                        self.record_audit_as(
-                            caller,
-                            "org.denied",
-                            audit_target,
-                            "denied",
-                            detail,
-                        );
-                        return Err(RpcErr::new("not_authorized", 4, reason));
-                    }
-                } else {
-                    usable(&target)?;
-                }
+                authorize_ritual(&target, method)?;
                 if let Some((field, _)) = params
                     .as_object()
                     .into_iter()
@@ -331,7 +299,6 @@ impl Core {
                 if method == "wait" && params["timeout_ms"].as_u64().is_some_and(|t| t > MAX_SIGNED_WAIT_MS) {
                     return Err(RpcErr::invalid(format!("a signed wait is at most {MAX_SIGNED_WAIT_MS} ms; wait again")));
                 }
-                let who = principal::require_principal()?;
                 let raw = params["summon"].as_str().unwrap_or("").to_string();
                 let id = self.resolve_summon_id_visible(&raw, &who)?;
                 params["summon"] = json!(id);
@@ -342,15 +309,10 @@ impl Core {
                 self.dispatch("petitions", params)
             }
             "attune.probe" => {
-                let who = principal::require_principal()?;
                 self.authorize_rpc(&who, method)?;
                 let p: super::attune::AttuneProbe = decode(params)?;
                 let (provider, _) = backend::split_model(&p.model).map_err(RpcErr::invalid)?;
-                if !allowed.contains(&format!("attune:{provider}")) {
-                    let name = caller.strip_prefix("familiar:").unwrap_or(caller);
-                    return Err(RpcErr::new("not_authorized", 4,
-                        format!("familiar `{name}` may not attune provider `{provider}`")));
-                }
+                self.authorize(&who, &principal::Act::Attune { provider })?;
                 self.attune_probe_model(&p.model, Some(caller))
             }
             "pact_list" => {
@@ -359,13 +321,16 @@ impl Core {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|r| r["name"].as_str().is_some_and(|n| allowed.contains(&format!("pact:{n}"))))
+                    .filter(|r| {
+                        r["name"].as_str().is_some_and(|n| {
+                            self.authorize(&who, &principal::Act::Pact { name: n }).is_ok()
+                        })
+                    })
                     .cloned()
                     .collect();
                 Ok(Value::Array(visible))
             }
             "pact_show" | "pact_call" | "pact_call_status" => {
-                let who = principal::require_principal()?;
                 self.authorize_rpc(&who, method)?;
                 // Who is calling is what the signature says, never a param.
                 if let Some(m) = params.as_object_mut() {
@@ -374,7 +339,10 @@ impl Core {
                 let which = params["pact"].as_str().unwrap_or("").to_string();
                 let missing = || RpcErr::not_found(format!("no pact `{which}`"));
                 let row = self.pact_row(&which).map_err(|_| missing())?;
-                if !allowed.contains(&format!("pact:{}", row.name)) {
+                if self
+                    .authorize(&who, &principal::Act::Pact { name: &row.name })
+                    .is_err()
+                {
                     return Err(missing());
                 }
                 match method {

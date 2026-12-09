@@ -8,13 +8,13 @@ use super::sandbox::Sandbox;
 
 impl Core {
     pub(super) fn drill(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Drill = decode(p)?;
         let (version, _, _) = self
             .load_ritual(&p.ritual, p.version)?
             .ok_or_else(|| self.no_ritual_err(&p.ritual, "; drills run against saved rituals"))?;
         let path = PathBuf::from(&p.cwd).join(&p.against);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
+        let text = self.read_host_file(&who, &path)?;
         let mut file =
             drill::parse(&text).map_err(|e| RpcErr::invalid(format!("{}: {e}", path.display())))?;
         if !p.inputs.is_empty() {
@@ -97,14 +97,17 @@ impl Core {
     ) -> Result<Value, RpcErr> {
         let p: requests::DrillDraft = decode(p)?;
         let all = self.resolver();
-        // A familiar's draft may call only the rituals it is allowed.
-        let resolver = |n: &str, v: Option<u32>| match who {
-            Some((_, allowed))
-                if !allowed.iter().any(|a| {
-                    !a.starts_with("pact:")
-                        && !a.starts_with("attune:")
-                        && crate::scope::pattern_covers(a, n)
-                }) =>
+        let principal_who = if who.is_some() {
+            Some(principal::require_principal()?)
+        } else {
+            None
+        };
+        // A familiar's draft may call only the rituals `Core::authorize` allows.
+        let resolver = |n: &str, v: Option<u32>| match principal_who.as_ref() {
+            Some(p_who)
+                if self
+                    .authorize(p_who, &principal::Act::Run { ritual: n })
+                    .is_err() =>
             {
                 None
             }
@@ -154,7 +157,7 @@ impl Core {
         caller_override: Option<&str>,
     ) -> Result<Value, RpcErr> {
         if file.sandbox.is_some() {
-            if who.is_some() || caller_override.is_some_and(signed::is_agent) {
+            if principal::require_principal()? != principal::PrincipalId::Owner {
                 return Err(RpcErr::new(
                     "not_authorized",
                     4,
@@ -333,7 +336,13 @@ impl Core {
             )));
         }
         let touchstone = match &file.touchstone {
-            Some(t) if who.is_some_and(|(_, allowed)| !allowed.contains(t) || matches!(self.load_ritual(t, None), Ok(None))) => {
+            Some(t)
+                if who.is_some()
+                    && (self
+                        .authorize(&principal::require_principal()?, &principal::Act::Run { ritual: t })
+                        .is_err()
+                        || matches!(self.load_ritual(t, None), Ok(None))) =>
+            {
                 // Not allowed and not saved answer alike.
                 let caller = who.map(|(c, _)| c).unwrap_or_default();
                 return Err(super::familiars::not_for_familiar(caller, "touchstone", t));
