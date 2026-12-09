@@ -2,7 +2,7 @@
 use super::agent_socket::ResolvedAgents;
 use super::principal::{
     current_principal, last_entered_principal, peer_is_core_owner, reset_last_entered_principal,
-    Act, PrincipalGuard, PrincipalId,
+    Act, CounterpartyPeerGuard, PrincipalGuard, PrincipalId,
 };
 use super::test_home::{repo, Home};
 use super::*;
@@ -548,6 +548,68 @@ pub(super) const BASELINE_AUTH_DECISIONS: &[BaselineDecision] = &[
     BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::PactPinned, act_or_method: "run:pinned_ritual", allowed: true, source: "pacts/calls.rs:361-368" },
     BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::PactPinned, act_or_method: "op:reagent.read_n3_old_gap", allowed: false, source: "rbac.rs:397-405" },
     BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::PactPinned, act_or_method: "op:reagent.read_n3_old_gap", allowed: false, source: "rbac.rs:490" },
+
+    // --- authorize_model and model.* rows (rbac.rs:335-368) ---
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::Owner, act_or_method: "model:model.call", allowed: true, source: "rbac.rs:361-382" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "model:model.call", allowed: true, source: "rbac.rs:361-382" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "model:model.call", allowed: true, source: "rbac.rs:186,353-366" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorAgentRunner, act_or_method: "model:model.call", allowed: true, source: "rbac.rs:195,353-366" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorAuthor, act_or_method: "model:model.call", allowed: true, source: "rbac.rs:207,353-366" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorPolicyAuthor, act_or_method: "model:model.call", allowed: false, source: "rbac.rs:189-190,362" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorReviewer, act_or_method: "model:model.call", allowed: false, source: "rbac.rs:199,362" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorAuditor, act_or_method: "model:model.call", allowed: false, source: "rbac.rs:203-204,362" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorSecurityAdmin, act_or_method: "model:model.call", allowed: false, source: "rbac.rs:212-213,362" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "model:charter_granted", allowed: true, source: "rbac.rs:354-360" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "model:charter_denied", allowed: false, source: "rbac.rs:354-360" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "model:charter_granted", allowed: true, source: "rbac.rs:354-360" },
+
+    // --- Operator pact_call and attune.probe (operators.rs:98-241) ---
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "rpc:pact_call", allowed: true, source: "operators.rs:101" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "rpc:attune.probe", allowed: true, source: "operators.rs:101" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAuthor, act_or_method: "rpc:pact_call", allowed: false, source: "operators.rs:147-185" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAuthor, act_or_method: "rpc:attune.probe", allowed: false, source: "operators.rs:147-185" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAgentRunner, act_or_method: "rpc:pact_call", allowed: false, source: "operators.rs:125-146" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorSecurityAdmin, act_or_method: "rpc:pact_call", allowed: false, source: "operators.rs:186-224" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorReviewer, act_or_method: "rpc:pact_call", allowed: false, source: "operators.rs:225-238" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAuditor, act_or_method: "rpc:pact_call", allowed: false, source: "operators.rs:102" },
+
+    // --- Liveness denials (familiars.rs:400,417; operators.rs:421; org.rs:246-275; pacts/calls.rs:158,308-311) ---
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::FamiliarOther, act_or_method: "liveness:revoked_or_expired_familiar", allowed: false, source: "familiars.rs:400,417" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "liveness:revoked_operator", allowed: false, source: "operators.rs:421" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "liveness:org_chain_not_live", allowed: false, source: "org.rs:246-275" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "liveness:org_chain_not_live", allowed: false, source: "org.rs:246-275" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::PactPinned, act_or_method: "liveness:pact_not_agreed_or_expired", allowed: false, source: "pacts/calls.rs:158,308-311" },
+
+    // --- Org-mode familiar pact/attune after org_admit overwrite (N6, org.rs:655,678) ---
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "pact:after_org_admit_n6_old_gap", allowed: false, source: "org.rs:655,678" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "attune:after_org_admit_n6_old_gap", allowed: false, source: "org.rs:655,678" },
+
+    // --- grant_confirm, open-target, and floor-lowering grants (local owner only, grants.rs:456-464,485-491,576-592) ---
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::Owner, act_or_method: "rpc:grant_confirm", allowed: true, source: "grants.rs:576-580" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "rpc:grant_confirm", allowed: false, source: "grants.rs:576-580" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorSecurityAdmin, act_or_method: "rpc:grant_confirm", allowed: false, source: "grants.rs:576-580" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::Owner, act_or_method: "grant:open_targets_or_lower_floor", allowed: true, source: "grants.rs:456-464" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "grant:open_targets_or_lower_floor", allowed: false, source: "grants.rs:456-464" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorSecurityAdmin, act_or_method: "grant:open_targets_or_lower_floor", allowed: false, source: "grants.rs:456-464" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "grant:open_targets_or_lower_floor", allowed: false, source: "grants.rs:456-464" },
+
+    // --- propose_ritual under rbac.enforce (hunt #7, proposals.rs:111-113, server.rs:47-48) ---
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::Owner, act_or_method: "rpc:propose_ritual_hunt7", allowed: false, source: "server.rs:47-48" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "rpc:propose_ritual_hunt7", allowed: false, source: "proposals.rs:111-113" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "rpc:propose_ritual_hunt7", allowed: false, source: "proposals.rs:111-113" },
+
+    // --- Org operator ritual check on invoke/job_work vs rehearse/revive (N4, operators.rs:465-495) ---
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "run:invoke_charter_checked", allowed: true, source: "operators.rs:466-494" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "run:job_work_charter_checked", allowed: true, source: "operators.rs:466-494" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "run:rehearse_unchecked_n4_old_gap", allowed: true, source: "operators.rs:466" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "run:revive_unchecked_n4_old_gap", allowed: true, source: "operators.rs:466" },
+
+    // --- RBAC-mode rows for familiars and agents (server.rs:30-53, rbac.rs:374-406) ---
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::Agent, act_or_method: "unsigned_rpc:rituals", allowed: false, source: "server.rs:30-53" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::Agent, act_or_method: "unsigned_rpc:invoke", allowed: false, source: "server.rs:30-53" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::Agent, act_or_method: "unsigned_rpc:ping", allowed: true, source: "server.rs:36-39" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "rpc:rituals", allowed: true, source: "signed.rs:8-12" },
+    BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "model:without_rbac_role", allowed: false, source: "rbac.rs:361-405" },
 ];
 
 #[test]
@@ -818,8 +880,8 @@ fn setup_mode_home(mode: BaselineMode) -> Home {
             .lock()
             .unwrap()
             .execute(
-                "UPDATE familiars SET allowed=?2 WHERE name='fam'",
-                params!["fam", r#"["r-ok","pact:p-ok","attune:mock"]"#],
+                "UPDATE familiars SET allowed=?1 WHERE name='fam'",
+                params![r#"["r-ok","pact:p-ok","attune:mock"]"#],
             )
             .unwrap();
         h.call("org_activate", json!({})).unwrap();
@@ -886,16 +948,19 @@ fn authorize_matrix() {
     ];
 
     // Expected allow/deny table for the fixture in `setup_mode_home`.
-    // Each cell encodes the Task 2 brief rules verbatim.
+    // Each cell encodes the Task 2 brief + fix-1 rules verbatim.
     let expected = |mode: BaselineMode, p: MatrixPrincipal, a: MatrixAct| -> bool {
         #[allow(clippy::match_same_arms)]
         match (p, a) {
             // Owner: allows every act in every mode.
             (MatrixPrincipal::Owner, _) => true,
 
-            // Agent: Rpc allowed for agent methods ("rituals"), ReadPath refused,
-            // everything else as Owner.
-            (MatrixPrincipal::Agent, MatrixAct::ReadPath) => false,
+            // Agent: Rpc allowed for agent methods ("rituals"); ReadPath, Pact,
+            // Save, and Grant refused (fix-1 #6); Run, Op, Model, Attune allowed.
+            (
+                MatrixPrincipal::Agent,
+                MatrixAct::ReadPath | MatrixAct::Pact | MatrixAct::Save | MatrixAct::Grant,
+            ) => false,
             (MatrixPrincipal::Agent, _) => true,
 
             // Familiar: Rpc in SIGNED_METHODS, Run/Save via allowed or charter,
@@ -907,17 +972,18 @@ fn authorize_matrix() {
             // Operator:
             // - ReadPath always refused (N15).
             // - Outside org mode: `op` has role `author`, which allows Rpc("rituals"),
-            //   Run, Save, Op(file.read), Model, and refuses Grant, Pact, Attune.
-            // - In org mode: `op` has charter covering r-ok, file.read on /work, model.*,
+            //   Run, Save, Grant (non-floor-lowering read atom; decision left to Rpc per fix-1 #5),
+            //   Op(file.read_text), Model, and refuses Pact, Attune.
+            // - In org mode: `op` has charter covering r-ok, file.read_text on /work, model.*,
             //   and rpc including rituals/invoke/inscribe/grant/pact_call/attune.probe.
             (MatrixPrincipal::Operator, MatrixAct::ReadPath) => false,
-            (
-                MatrixPrincipal::Operator,
-                MatrixAct::Grant | MatrixAct::Pact | MatrixAct::Attune,
-            ) => mode == BaselineMode::Org,
+            (MatrixPrincipal::Operator, MatrixAct::Pact | MatrixAct::Attune) => {
+                mode == BaselineMode::Org
+            }
             (MatrixPrincipal::Operator, _) => true,
 
-            // Pact: Run (pinned ritual), Op (within standing grants & limits), Model;
+            // Pact: Rpc ("rituals") refused (only counterparty wire RPCs allowed);
+            // Run (pinned ritual), Op (within standing grants & limits), Model allowed;
             // everything else refused. Works in all three modes (fixes N3).
             (MatrixPrincipal::Pact, MatrixAct::Run | MatrixAct::Op | MatrixAct::Model) => true,
             (MatrixPrincipal::Pact, _) => false,
@@ -1362,4 +1428,902 @@ fn pact_authorizes_pinned_ritual_and_denies_other() {
             )
             .is_err());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 fix round 1 tests (items 1-6, 8, 9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn operator_refused_proposals_outside_org_and_owner_only_grants() {
+    // Item 1: admin operator is refused proposal_* outside Active org mode,
+    // allowed inside Active org mode when charter allows it; every operator
+    // (including admin) is refused grant_confirm, open-target grants, and
+    // floor-lowering grants in every mode.
+    let write_lower = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Never,
+        open_targets: false,
+    };
+    let write_open = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Always,
+        open_targets: true,
+    };
+    let write_safe = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Always,
+        open_targets: false,
+    };
+
+    for mode in [BaselineMode::SingleOwner, BaselineMode::Rbac, BaselineMode::Org] {
+        let h = setup_mode_home(mode);
+        let admin = if mode == BaselineMode::Org {
+            PrincipalId::Operator("org-admin".into())
+        } else {
+            h.call("operator_new", json!({"name": "adm", "role": "admin"}))
+                .unwrap();
+            PrincipalId::Operator("adm".into())
+        };
+
+        for method in [
+            "proposal_list",
+            "proposal_show",
+            "proposal_accept",
+            "proposal_reject",
+        ] {
+            let res = h.core.authorize(&admin, &Act::Rpc { method });
+            assert_eq!(
+                res.is_ok(),
+                mode == BaselineMode::Org,
+                "mode={mode:?} admin rpc `{method}`: {res:?}"
+            );
+        }
+
+        // grant_confirm is refused for every operator in every mode.
+        let err = h
+            .core
+            .authorize(&admin, &Act::Rpc { method: "grant_confirm" })
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "mode={mode:?} grant_confirm: {err:?}");
+
+        // Floor-lowering and open-target grant atoms are refused for every operator.
+        for atom in [&write_lower, &write_open] {
+            let err = h
+                .core
+                .authorize(
+                    &admin,
+                    &Act::Grant {
+                        ritual: "r-ok",
+                        atoms: std::slice::from_ref(atom),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "not_authorized", "mode={mode:?} atom {atom:?}: {err:?}");
+        }
+
+        // A write atom with hold: Always and open_targets: false is allowed for admin.
+        assert!(
+            h.core
+                .authorize(
+                    &admin,
+                    &Act::Grant {
+                        ritual: "r-ok",
+                        atoms: std::slice::from_ref(&write_safe),
+                    },
+                )
+                .is_ok(),
+            "mode={mode:?} safe hold=always write grant should be allowed for admin"
+        );
+
+        // Owner is still allowed grant_confirm, open_targets, and floor-lowering.
+        assert!(h
+            .core
+            .authorize(&PrincipalId::Owner, &Act::Rpc { method: "grant_confirm" })
+            .is_ok());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Owner,
+                &Act::Grant {
+                    ritual: "r-ok",
+                    atoms: &[write_lower.clone(), write_open.clone()],
+                },
+            )
+            .is_ok());
+    }
+}
+
+#[test]
+fn org_op_mirrors_org_limit_grants_standing_grant_coverage() {
+    // Item 2: charter has `on {root: /work/a}`, standing grant has `under: /work`,
+    // need is `/work/a`. Must be refused for both operator and familiar, mirroring
+    // `org_limit_grants` (the charter does not cover the wider standing grant).
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "r-under",
+            "mana": {"requests": 0, "time": "1m"},
+            "requires": [{"reagent": "file", "action": "read_text", "on": {"under": "/work"}}],
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "r-under",
+            "scopes": [{"reagent": "file", "select": ["read_text"]}],
+            "on": {"under": "/work"}
+        }),
+    )
+    .unwrap();
+
+    let root = keys::generate();
+    let admin_key = keys::generate();
+    let op_key = keys::generate();
+    let fam_key = keys::generate();
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    let admin_hash = h
+        .call("org_admit", json!({"charter": admin_c}))
+        .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let narrow_scope = Scope {
+        rituals: vec!["r-under".into()],
+        grants: vec![GrantPattern {
+            ritual: "r-under".into(),
+            reagent: "file".into(),
+            action: "read_text".into(),
+            on: BTreeMap::from([("root".into(), "/work/a".into())]),
+            into: BTreeMap::new(),
+        }],
+        rpc: vec!["invoke".into()],
+    };
+    let op_c = make_charter(
+        &root,
+        &admin_key,
+        "narrow-op",
+        Kind::Summoner,
+        &op_key,
+        Custody::Device,
+        "org-admin",
+        Some(admin_hash),
+        narrow_scope.clone(),
+        1,
+    );
+    let op_hash = h
+        .call("org_admit", json!({"charter": op_c}))
+        .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fam_c = make_charter(
+        &root,
+        &op_key,
+        "narrow-fam",
+        Kind::Familiar,
+        &fam_key,
+        Custody::Hosted,
+        "narrow-op",
+        Some(op_hash),
+        narrow_scope,
+        1,
+    );
+    h.call("org_admit", json!({"charter": fam_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let need_a = file_read_grant("/work/a");
+    let act = Act::Op {
+        ritual: "r-under",
+        need: &need_a,
+        effect: "read",
+    };
+    for who in [
+        PrincipalId::Operator("narrow-op".into()),
+        PrincipalId::Familiar("narrow-fam".into()),
+    ] {
+        let err = h.core.authorize(&who, &act).unwrap_err();
+        assert_eq!(
+            err.code, "not_authorized",
+            "Item 2: {who} must be refused when charter root:/work/a does not cover standing grant under:/work"
+        );
+    }
+
+    // Adding an exact standing grant `root: /work/a` (which the charter covers)
+    // makes the same op succeed.
+    let h_ok = setup_mode_home(BaselineMode::Org);
+    let need_ok = file_read_grant("/work");
+    assert!(h_ok
+        .core
+        .authorize(
+            &PrincipalId::Operator("op".into()),
+            &Act::Op {
+                ritual: "r-ok",
+                need: &need_ok,
+                effect: "read",
+            }
+        )
+        .is_ok());
+}
+
+#[test]
+fn pact_op_and_model_allowed_in_pinned_child_ritual() {
+    // Item 3: pact Op/Model accepts any ritual in the pinned ritual's call tree.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "p-child",
+            "mana": {"requests": 1, "time": "1m"},
+            "requires": [{"reagent": "file", "action": "read_text", "on": {"root": "/work"}}],
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "p-parent",
+            "mana": {"requests": 1, "time": "1m"},
+            "requires": [{"reagent": "file", "action": "read_text", "on": {"root": "/work"}}],
+            "steps": [{
+                "id": "call-child",
+                "ritual": "p-child",
+                "arguments": {}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "p-parent",
+            "scopes": [{"reagent": "file", "select": ["read_text"]}],
+            "on": {"root": "/work"}
+        }),
+    )
+    .unwrap();
+    insert_agreed_pact(
+        &h,
+        "p-tree",
+        "p-parent",
+        "2099-01-01",
+        Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+    );
+
+    let who = PrincipalId::Pact("p-tree".into());
+    let need = file_read_grant("/work");
+    // Child ritual op & model are allowed.
+    assert!(h
+        .core
+        .authorize(
+            &who,
+            &Act::Op {
+                ritual: "p-child",
+                need: &need,
+                effect: "read",
+            }
+        )
+        .is_ok());
+    assert!(h
+        .core
+        .authorize(
+            &who,
+            &Act::Model {
+                ritual: "p-child",
+                model: "mock/keyword",
+            }
+        )
+        .is_ok());
+    // Unrelated ritual is still refused.
+    assert!(h
+        .core
+        .authorize(
+            &who,
+            &Act::Op {
+                ritual: "p-unrelated",
+                need: &need,
+                effect: "read",
+            }
+        )
+        .is_err());
+    // Run still requires the pinned root ritual only.
+    assert!(h.core.authorize(&who, &Act::Run { ritual: "p-parent" }).is_ok());
+    assert!(h.core.authorize(&who, &Act::Run { ritual: "p-child" }).is_err());
+}
+
+#[test]
+fn pact_identity_callee_only_peer_checked_and_unified_naming() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let need = file_read_grant("/work");
+    let pure_need = data_pure_grant();
+    let atoms = [need.clone()];
+    let path = Path::new("/tmp/x");
+
+    // 1. A caller-side row is never used by authorize_pact.
+    let hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-ok' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let peer_key = keys::generate();
+    let caller_terms = Terms {
+        pact: "caller-only".into(),
+        caller: h.core.key.public().text(),
+        callee: peer_key.public().text(),
+        witnesses: Vec::new(),
+        ritual: Pinned {
+            name: "r-ok".into(),
+            hash,
+        },
+        fixed: serde_json::Map::new(),
+        inputs: Vec::new(),
+        ceilings: Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+        held_by_caller: Vec::new(),
+        accept: crate::pact::AcceptMode::Owner,
+        checks: crate::pact::Checks::default(),
+        expires: "2099-01-01".into(),
+        revises: None,
+    };
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO pacts (id, name, peer, side, state, terms, created) VALUES ('caller-id', 'caller-only', 'peer-a', 'caller', 'agreed', ?1, ?2)",
+            params![serde_json::to_string(&caller_terms).unwrap(), now_ms()],
+        )
+        .unwrap();
+    assert!(h
+        .core
+        .authorize(
+            &PrincipalId::Pact("caller-only".into()),
+            &Act::Run { ritual: "r-ok" }
+        )
+        .is_err());
+    // Also pact id is not accepted where pact name is required.
+    assert!(h
+        .core
+        .authorize(
+            &PrincipalId::Pact("pact-id-p-ok".into()),
+            &Act::Run { ritual: "r-ok" }
+        )
+        .is_err());
+
+    // 2. Peer mismatch when CounterpartyPeerGuard is set is refused; matching peer succeeds.
+    {
+        let _wrong_peer = CounterpartyPeerGuard::enter("other-peer".into());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-ok".into()),
+                &Act::Rpc { method: "pact_post" }
+            )
+            .is_err());
+    }
+    {
+        let _right_peer = CounterpartyPeerGuard::enter("peer-a".into());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-ok".into()),
+                &Act::Rpc { method: "pact_post" }
+            )
+            .is_ok());
+    }
+
+    // 3. Unagreed and expired pacts are denied EVERY act.
+    insert_agreed_pact(
+        &h,
+        "p-unagreed",
+        "r-ok",
+        "2099-01-01",
+        Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+    );
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE pacts SET state='offered' WHERE name='p-unagreed'", [])
+        .unwrap();
+    insert_agreed_pact(
+        &h,
+        "p-expired",
+        "r-ok",
+        "2020-01-01",
+        Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+    );
+    for pact_name in ["p-unagreed", "p-expired"] {
+        let who = PrincipalId::Pact(pact_name.into());
+        let acts: [Act<'_>; 10] = [
+            Act::Rpc { method: "pact_post" },
+            Act::Run { ritual: "r-ok" },
+            Act::Save { ritual: "r-ok" },
+            Act::Grant { ritual: "r-ok", atoms: &atoms },
+            Act::Op { ritual: "r-ok", need: &need, effect: "read" },
+            Act::Op { ritual: "r-ok", need: &pure_need, effect: "pure" },
+            Act::Model { ritual: "r-ok", model: "mock/keyword" },
+            Act::Pact { name: pact_name },
+            Act::Attune { provider: "mock" },
+            Act::ReadPath { path },
+        ];
+        for act in acts {
+            assert!(
+                h.core.authorize(&who, &act).is_err(),
+                "{pact_name} must be denied {act:?}"
+            );
+        }
+    }
+
+    // 4. Both entry points (dispatch_counterparty with pact id, and callee run in calls.rs)
+    // produce the same PrincipalId::Pact(row.name).
+    reset_last_entered_principal();
+    let _ = h.core.dispatch_counterparty(
+        "peer-a",
+        &peer_key.public(),
+        "pact_sync",
+        json!({"pact": "pact-id-p-ok", "after": 0}),
+    );
+    assert_eq!(
+        last_entered_principal(),
+        Some(PrincipalId::Pact("p-ok".into())),
+        "dispatch_counterparty must enter PrincipalId::Pact(row.name), matching calls.rs"
+    );
+    let callee_run_principal = PrincipalId::parse(&format!("pact:{}", "p-ok"));
+    assert_eq!(last_entered_principal(), callee_run_principal);
+}
+
+#[test]
+fn operator_grant_act_outside_org_preserves_auditor_and_reviewer_flows() {
+    // Item 5: outside org, operator Act::Grant returns Ok after liveness +
+    // floor/open-target check so auditor's grant_list is not emptied and
+    // reviewer can permit an authority.grant petition.
+    let h = setup_mode_home(BaselineMode::Rbac);
+    h.call("operator_new", json!({"name": "aud", "role": "auditor"}))
+        .unwrap();
+    h.call("operator_new", json!({"name": "rev", "role": "reviewer"}))
+        .unwrap();
+
+    // Existing grant with hold: Never and open_targets: true (granted by owner)
+    // must NOT be falsely blocked when auditor lists grants via Act::Grant.
+    let existing_write = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Never,
+        open_targets: true,
+    };
+    let hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-ok' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-ok', ?1, ?2, ?3)",
+            params![serde_json::to_string(&existing_write).unwrap(), now_ms(), hash],
+        )
+        .unwrap();
+
+    let aud = PrincipalId::Operator("aud".into());
+    assert!(h.core.authorize(&aud, &Act::Rpc { method: "grant_list" }).is_ok());
+    assert!(h
+        .core
+        .authorize(
+            &aud,
+            &Act::Grant {
+                ritual: "r-ok",
+                atoms: &[file_read_grant("/work"), existing_write],
+            }
+        )
+        .is_ok());
+
+    let rev = PrincipalId::Operator("rev".into());
+    assert!(h
+        .core
+        .authorize(&rev, &Act::Rpc { method: "petition_decide" })
+        .is_ok());
+    assert!(h
+        .core
+        .authorize(
+            &rev,
+            &Act::Grant {
+                ritual: "r-ok",
+                atoms: &[file_read_grant("/work")],
+            }
+        )
+        .is_ok());
+}
+
+#[test]
+fn agent_and_pact_act_rules() {
+    // Item 6: Agent refuses Pact, Save, Grant; Pact Act::Rpc allows exactly
+    // pact_post, pact_sync, pact_offer, pact_offers, pact_rehearse.
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let need = file_read_grant("/work");
+    let atoms = [need.clone()];
+    for refused in [
+        Act::Pact { name: "p-ok" },
+        Act::Save { ritual: "r-ok" },
+        Act::Grant { ritual: "r-ok", atoms: &atoms },
+        Act::ReadPath { path: Path::new("/tmp/x") },
+    ] {
+        let err = h.core.authorize(&PrincipalId::Agent, &refused).unwrap_err();
+        assert_eq!(err.code, "not_authorized", "Agent must refuse {refused:?}");
+    }
+
+    let pact = PrincipalId::Pact("p-ok".into());
+    for allowed in [
+        "pact_post",
+        "pact_sync",
+        "pact_offer",
+        "pact_offers",
+        "pact_rehearse",
+    ] {
+        assert!(
+            h.core.authorize(&pact, &Act::Rpc { method: allowed }).is_ok(),
+            "Pact must allow Rpc `{allowed}`"
+        );
+    }
+    for denied in [
+        "rituals",
+        "invoke",
+        "grant",
+        "inscribe",
+        "pact_list",
+        "pact_call",
+        "pact_agree",
+        "ping",
+    ] {
+        let err = h
+            .core
+            .authorize(&pact, &Act::Rpc { method: denied })
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "Pact must refuse Rpc `{denied}`");
+    }
+}
+
+#[test]
+fn grant_path_normalization_consistent_across_floors_and_non_file_reagents() {
+    // Item 8:
+    // 1. A stored grant with root `/work/` covers a need for `/work`, and its
+    //    `hold: always` floor applies to that step via `effect_floor`.
+    let stored = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work/".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Always,
+        open_targets: false,
+    };
+    let need = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Never,
+        open_targets: false,
+    };
+    assert!(stored.covers(&need));
+    assert!(stored.same_scope(&need));
+    assert_eq!(
+        crate::ritual::intersect_grants(std::slice::from_ref(&stored), std::slice::from_ref(&need))
+            .len(),
+        1
+    );
+    let mut step_scopes = HashMap::new();
+    step_scopes.insert(
+        "w".to_string(),
+        (
+            BTreeMap::from([("root".into(), "/work".into())]),
+            BTreeMap::new(),
+        ),
+    );
+    assert_eq!(
+        super::grants::effect_floor(
+            std::slice::from_ref(&stored),
+            "w",
+            "file.write_text",
+            "write",
+            &step_scopes,
+        ),
+        Some(crate::ritual::Floor::Always),
+        "stored grant with root `/work/` must apply its hold:always floor to step `/work`"
+    );
+
+    // 2. `.` and `..` are still refused.
+    for bad in ["/work/.", "/work/./sub", "/work/../etc"] {
+        let bad_need = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: BTreeMap::from([("root".into(), bad.into())]),
+            into: BTreeMap::new(),
+            ..Default::default()
+        };
+        assert!(!stored.covers(&bad_need), "`{bad}` must be refused");
+    }
+
+    // 3. A non-file reagent whose `root` starts with `/` is NOT normalized or
+    //    falsely denied when stored and needed values match verbatim.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "r-http",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let http_grant = Grant {
+        reagent: "http".into(),
+        action: "get".into(),
+        on: BTreeMap::from([("root".into(), "/v1/".into())]),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    assert!(http_grant.covers(&http_grant));
+    let hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-http' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-http', ?1, ?2, ?3)",
+            params![serde_json::to_string(&http_grant).unwrap(), now_ms(), hash],
+        )
+        .unwrap();
+    insert_agreed_pact(
+        &h,
+        "p-http",
+        "r-http",
+        "2099-01-01",
+        Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+    );
+    assert!(
+        h.core
+            .authorize(
+                &PrincipalId::Pact("p-http".into()),
+                &Act::Op {
+                    ritual: "r-http",
+                    need: &http_grant,
+                    effect: "read",
+                }
+            )
+            .is_ok(),
+        "non-file reagent with `root: /v1/` must not be normalized or falsely denied"
+    );
+}
+
+#[test]
+fn authorize_matrix_all_operator_roles_and_rpcs() {
+    // Item 9: cover every OperatorRole and every RPC method named in operators.rs
+    // (plus proposal_* and grant_confirm).
+    use super::operators::OperatorRole;
+
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let roles = [
+        ("r-admin", OperatorRole::Admin),
+        ("r-auditor", OperatorRole::Auditor),
+        ("r-pa", OperatorRole::PolicyAuthor),
+        ("r-runner", OperatorRole::AgentRunner),
+        ("r-author", OperatorRole::Author),
+        ("r-sec", OperatorRole::SecurityAdmin),
+        ("r-rev", OperatorRole::Reviewer),
+        ("r-sum", OperatorRole::Summoner),
+    ];
+    for (name, role) in roles {
+        if role == OperatorRole::Summoner {
+            let k = keys::generate();
+            h.core
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO operators (name, role, key, key_id, created) VALUES (?1, 'summoner', ?2, ?3, ?4)",
+                    params![name, k.public().text(), k.public().id(), now_ms()],
+                )
+                .unwrap();
+        } else {
+            h.call("operator_new", json!({"name": name, "role": role.as_str()}))
+                .unwrap();
+        }
+    }
+
+    let all_methods = [
+        // Read-only methods (operators.rs:50-94)
+        "ping", "identity", "rituals", "ritual_read", "contract", "tools", "get", "wait",
+        "events", "list", "petitions", "fence_list", "familiar_list", "peer_list", "pool_list",
+        "pool_draws", "operator_list", "org_tree", "rbac_list", "pact_list", "pact_show",
+        "pact_history", "pact_call_status", "reliquary_list", "reliquary_show", "rite_list",
+        "rite_show", "rite_events", "epitaph_get", "epitaph_export", "epitaph_prove",
+        "chain_head", "chain_verify", "audit_list", "audit_verify", "audit_export",
+        "witness_list", "witness_compare", "job_status", "job_item", "session_list",
+        "session_get",
+        // Write/role methods (operators.rs:102-238)
+        "grant_list", "inscribe", "compile", "rehearse", "drill", "drill_inline", "drill_draft",
+        "assay", "assay_compare", "glean", "experiment_sweep", "experiment_judge",
+        "experiment_weigh", "reliquary_publish", "reliquary_retract", "reliquary_export",
+        "rite_rehearse", "invoke", "cancel", "revive", "recast", "rite_start", "rite_advance",
+        "session_open", "session_close", "session_soul", "session_bind", "session_imbue",
+        "session_bid", "session_lethe", "session_inscribe", "job_create", "job_work",
+        "job_retry", "grant", "revoke", "ritual_remove", "familiar_new", "familiar_add",
+        "familiar_register_grant", "familiar_allow", "familiar_disallow", "familiar_revoke",
+        "peer_add", "peer_remove", "operator_new", "operator_add", "operator_revoke",
+        "rbac_role_create", "rbac_permission_grant", "rbac_permission_revoke",
+        "rbac_actor_bind", "rbac_actor_unbind", "pact_admit", "pact_unadmit", "pact_limit",
+        "reliquary_add_peer", "reliquary_remove_peer", "reliquary_inscribe", "reliquary_import",
+        "witness_accept", "witness_drop", "witness_to", "witness_tsa", "fence_resolve",
+        "audit_prune", "petition_decide", "pact_agree", "pact_decline", "pact_accept",
+        "pact_reject", "pact_end", "rite_falsify", "rite_assert",
+        // Owner-only outside Active org / always owner-only
+        "proposal_list", "proposal_show", "proposal_accept", "proposal_reject",
+        "grant_confirm", "pact_call", "attune.probe",
+    ];
+
+    for (name, role) in roles {
+        let who = PrincipalId::Operator(name.into());
+        for method in all_methods {
+            let owner_only = method == "grant_confirm"
+                || matches!(
+                    method,
+                    "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
+                );
+            let want = !owner_only && role.allows(method);
+            let got = h.core.authorize(&who, &Act::Rpc { method });
+            assert_eq!(
+                got.is_ok(),
+                want,
+                "role={} method={method}: expected {want}, got {got:?}",
+                role.as_str()
+            );
+        }
+    }
+}
+
+#[test]
+fn revoked_operator_denied_everything() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    h.call("operator_revoke", json!({"name": "op"})).unwrap();
+    let who = PrincipalId::Operator("op".into());
+    let need = file_read_grant("/work");
+    let pure_need = data_pure_grant();
+    let atoms = [need.clone()];
+    let path = Path::new("/tmp/x");
+    let acts: [Act<'_>; 10] = [
+        Act::Rpc { method: "rituals" },
+        Act::Run { ritual: "r-ok" },
+        Act::Save { ritual: "r-ok" },
+        Act::Grant { ritual: "r-ok", atoms: &atoms },
+        Act::Op { ritual: "r-ok", need: &need, effect: "read" },
+        Act::Op { ritual: "r-ok", need: &pure_need, effect: "pure" },
+        Act::Model { ritual: "r-ok", model: "mock/keyword" },
+        Act::Pact { name: "p-ok" },
+        Act::Attune { provider: "mock" },
+        Act::ReadPath { path },
+    ];
+    for act in acts {
+        let err = h.core.authorize(&who, &act).unwrap_err();
+        assert_eq!(err.code, "not_authorized", "revoked operator must be denied {act:?}");
+    }
+}
+
+#[test]
+fn org_operator_run_rehearse_or_revive_needs_charter_ritual() {
+    // Item 9: in org mode, operator Run (used by rehearse/revive/invoke)
+    // requires OrgPerm::Ritual even when RPC `rehearse` or `revive` is allowed.
+    let h = setup_mode_home(BaselineMode::Org);
+    let who = PrincipalId::Operator("op".into());
+    assert!(h.core.authorize(&who, &Act::Run { ritual: "r-ok" }).is_ok());
+    let err = h
+        .core
+        .authorize(&who, &Act::Run { ritual: "r-not-in-charter" })
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+}
+
+#[test]
+fn org_operator_non_summoner_role_still_needs_role_allows() {
+    // Item 9: an operator row in org mode whose stored role is not `summoner`
+    // (e.g. `auditor`) must satisfy BOTH `role.allows(method)` and `OrgPerm::Rpc`.
+    let h = setup_mode_home(BaselineMode::Org);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE operators SET role='auditor' WHERE name='op'", [])
+        .unwrap();
+    let who = PrincipalId::Operator("op".into());
+    // `rituals` is allowed by both `auditor` and `op`'s charter.
+    assert!(h.core.authorize(&who, &Act::Rpc { method: "rituals" }).is_ok());
+    // `invoke` is in `op`'s charter, but NOT allowed by `OperatorRole::Auditor`.
+    let err = h
+        .core
+        .authorize(&who, &Act::Rpc { method: "invoke" })
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
 }

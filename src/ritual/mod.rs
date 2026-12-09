@@ -324,7 +324,7 @@ pub fn narrow_grants(have: &[Grant], requirements: &[Requirement]) -> Vec<Grant>
 
 /// Reagents whose `root` scope is a directory, so a grant may name a
 /// directory it lies `under` instead of the root itself.
-fn has_directory_roots(reagent: &str) -> bool {
+pub(crate) fn has_directory_roots(reagent: &str) -> bool {
     matches!(reagent, "file" | "sight")
 }
 
@@ -420,17 +420,31 @@ pub fn intersect_grants(left: &[Grant], right: &[Grant]) -> Vec<Grant> {
             if a.reagent != b.reagent || a.action != b.action {
                 continue;
             }
-            let merge = |a: &BTreeMap<String, String>,
+            let merge = |reagent: &str,
+                         a: &BTreeMap<String, String>,
                          b: &BTreeMap<String, String>|
              -> Option<BTreeMap<String, String>> {
+                let mut a = a.clone();
+                let mut b = b.clone();
+                if has_directory_roots(reagent) {
+                    for map in [&mut a, &mut b] {
+                        for key in ["root", "under"] {
+                            if let Some(val) = map.get_mut(key) {
+                                *val = normalize_grant_path(val);
+                            }
+                        }
+                    }
+                }
                 if a.iter().any(|(k, v)| b.get(k).is_some_and(|w| w != v)) {
                     return None;
                 }
-                let mut result = a.clone();
-                result.extend(b.clone());
-                Some(result)
+                a.extend(b);
+                Some(a)
             };
-            if let (Some(on), Some(into)) = (meet_on(&a.reagent, &a.on, &b.on), merge(&a.into, &b.into)) {
+            if let (Some(on), Some(into)) = (
+                meet_on(&a.reagent, &a.on, &b.on),
+                merge(&a.reagent, &a.into, &b.into),
+            ) {
                 let g = Grant {
                     reagent: a.reagent.clone(),
                     action: a.action.clone(),
@@ -479,10 +493,26 @@ impl Grant {
 
     /// Whether two grants name the exact same scope, ignoring floor and open_targets.
     pub fn same_scope(&self, other: &Grant) -> bool {
-        self.reagent == other.reagent
-            && self.action == other.action
-            && self.on == other.on
-            && self.into == other.into
+        if self.reagent != other.reagent || self.action != other.action {
+            return false;
+        }
+        if has_directory_roots(&self.reagent) {
+            let norm = |m: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+                m.iter()
+                    .map(|(k, v)| {
+                        let v = if k == "root" || k == "under" {
+                            normalize_grant_path(v)
+                        } else {
+                            v.clone()
+                        };
+                        (k.clone(), v)
+                    })
+                    .collect()
+            };
+            norm(&self.on) == norm(&other.on) && norm(&self.into) == norm(&other.into)
+        } else {
+            self.on == other.on && self.into == other.into
+        }
     }
 
     pub fn describe(&self) -> String {

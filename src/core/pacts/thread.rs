@@ -167,9 +167,35 @@ impl Core {
         });
     }
 
+    /// Resolve the canonical pact name for a counterparty request so
+    /// `PrincipalId::Pact` always carries the pact's name (matching callee runs
+    /// in `calls.rs`). Falls back to the counterparty peer name for peer-wide
+    /// queries (`pact_offers`) or unresolvable requests.
+    fn counterparty_pact_name(&self, peer_name: &str, method: &str, p: &Value) -> String {
+        if let Some(which) = p.get("pact").and_then(Value::as_str) {
+            if let Ok(row) = self.pact_row(which) {
+                return row.name;
+            }
+        }
+        if method == "pact_offer" {
+            if let Some(bytes) = p.get("entry").and_then(|e| e.get("bytes")).and_then(Value::as_str) {
+                if let Ok(entry) = serde_json::from_str::<Entry>(bytes) {
+                    if let Some(pact_name) = entry.data.get("pact").and_then(Value::as_str) {
+                        if !pact_name.is_empty() {
+                            return pact_name.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        peer_name.to_string()
+    }
+
     /// What an admitted counterparty core may ask.
     pub(crate) fn dispatch_counterparty(self: &Arc<Self>, name: &str, key: &crate::keys::PublicKey, method: &str, p: Value) -> Result<Value, RpcErr> {
-        let _principal = super::principal::PrincipalGuard::enter(super::principal::PrincipalId::Pact(name.to_string()));
+        let pact_name = self.counterparty_pact_name(name, method, &p);
+        let _peer = super::principal::CounterpartyPeerGuard::enter(name.to_string());
+        let _principal = super::principal::PrincipalGuard::enter(super::principal::PrincipalId::Pact(pact_name));
         self.expire_due(now_ms());
         match method {
             "pact_post" => {

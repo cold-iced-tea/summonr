@@ -9,10 +9,11 @@ use super::operators::OperatorRole;
 use super::org::{OrgMode, OrgPerm};
 use super::rbac::{PermissionAction, RbacDecision};
 use super::Core;
-use crate::ritual::{normalize_grant_path, Grant};
+use crate::ritual::{has_directory_roots, normalize_grant_path, Floor, Grant, Step};
 use crate::rpc::RpcErr;
 use rusqlite::{params, OptionalExtension};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -65,6 +66,34 @@ impl fmt::Display for PrincipalId {
 
 thread_local! {
     static CURRENT_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
+    static CURRENT_COUNTERPARTY_PEER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// RAII guard that records the authenticated counterparty peer name for the
+/// lifetime of a counterparty request so `authorize_pact` can verify the pact
+/// row's `peer` matches the connection's peer.
+pub(crate) struct CounterpartyPeerGuard {
+    prev: Option<String>,
+}
+
+impl CounterpartyPeerGuard {
+    pub(crate) fn enter(peer: String) -> Self {
+        let prev = CURRENT_COUNTERPARTY_PEER.with(|c| c.borrow_mut().replace(peer));
+        Self { prev }
+    }
+}
+
+impl Drop for CounterpartyPeerGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_COUNTERPARTY_PEER.with(|c| {
+            *c.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn current_counterparty_peer() -> Option<String> {
+    CURRENT_COUNTERPARTY_PEER.with(|c| c.borrow().clone())
 }
 
 /// RAII guard that binds the current thread's `PrincipalId` for the lifetime
@@ -178,19 +207,32 @@ fn deny(msg: impl Into<String>) -> RpcErr {
     RpcErr::new("not_authorized", 4, msg)
 }
 
-/// Normalize path-valued scope keys (`root`, `under`) on a grant before
-/// coverage comparison (hunt #8).
+/// Normalize path-valued scope keys (`root`, `under`) on directory-rooted
+/// reagents (`file`, `sight`) before coverage comparison (hunt #8). Non-file
+/// reagents are returned unchanged so `normalize_grant` and `Grant::covers`
+/// share the exact same per-reagent rule.
 fn normalize_grant(need: &Grant) -> Grant {
     let mut norm = need.clone();
-    for map in [&mut norm.on, &mut norm.into] {
-        for key in ["root", "under"] {
-            if let Some(val) = map.get_mut(key) {
-                *val = normalize_grant_path(val);
+    if has_directory_roots(&norm.reagent) {
+        for map in [&mut norm.on, &mut norm.into] {
+            for key in ["root", "under"] {
+                if let Some(val) = map.get_mut(key) {
+                    *val = normalize_grant_path(val);
+                }
             }
         }
     }
     norm
 }
+
+/// Counterparty wire RPC methods that `dispatch_counterparty` allows.
+const PACT_RPC_METHODS: &[&str] = &[
+    "pact_post",
+    "pact_sync",
+    "pact_offer",
+    "pact_offers",
+    "pact_rehearse",
+];
 
 impl Core {
     /// Single authorization gate for every principal and every act, implemented
@@ -228,6 +270,174 @@ impl Core {
             .ok()
             .flatten()?;
         OperatorRole::parse(&role_s).ok()
+    }
+
+    /// Whether granting `atom` on `ritual` would lower an approval floor or
+    /// open write targets relative to existing stored grants on `ritual`
+    /// (mirrors `grants.rs:426-456`).
+    fn atom_lowers_or_opens(&self, ritual: &str, atom: &Grant) -> Result<bool, RpcErr> {
+        let prior_rows: Vec<Grant> = {
+            let db = self.db.lock().unwrap();
+            let mut st = db
+                .prepare("SELECT grant_json FROM grants WHERE ritual=?1")
+                .map_err(|e| deny(format!("cannot read grants: {e}")))?;
+            let rows = st
+                .query_map(params![ritual], |r| r.get::<_, String>(0))
+                .map_err(|e| deny(format!("cannot read grants: {e}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row.map_err(|e| deny(format!("cannot read grants: {e}")))?;
+                if let Ok(parsed) = serde_json::from_str::<Grant>(&raw) {
+                    if parsed.same_scope(atom) {
+                        out.push(parsed);
+                    }
+                }
+            }
+            out
+        };
+        let eff_prior = if prior_rows.is_empty() {
+            None
+        } else {
+            let max_hold = prior_rows
+                .iter()
+                .map(|r| r.hold)
+                .max()
+                .unwrap_or(Floor::Never);
+            let all_open = prior_rows.iter().all(|r| r.open_targets);
+            Some((max_hold, all_open))
+        };
+        let is_write = crate::reagent::is_write_effect(Some(&self.cfg), &atom.reagent, &atom.action);
+        let lowers_floor = match eff_prior {
+            Some((eff_hold, _)) => eff_hold > atom.hold,
+            None => is_write && atom.hold == Floor::Never,
+        };
+        let opens_targets = atom.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
+        Ok(lowers_floor || opens_targets)
+    }
+
+    /// Org-mode `Op` check mirroring `org_limit_grants` (`org.rs:330-344`):
+    /// a standing grant counts only if the charter chain covers that standing
+    /// grant itself, and the step's `need` must be covered by a surviving grant.
+    fn authorize_org_op(&self, principal: &str, ritual: &str, need: &Grant) -> Result<(), RpcErr> {
+        let norm_need = normalize_grant(need);
+        if ritual == "*" {
+            return self
+                .org_allows(
+                    principal,
+                    OrgPerm::Grant {
+                        ritual,
+                        need: &norm_need,
+                    },
+                )
+                .map_err(deny);
+        }
+        self.org_allows(principal, OrgPerm::Ritual(ritual))
+            .map_err(deny)?;
+        self.org_allows(
+            principal,
+            OrgPerm::Grant {
+                ritual,
+                need: &norm_need,
+            },
+        )
+        .map_err(deny)?;
+        let Some((_, hash, _)) = self.load_ritual(ritual, None).map_err(|e| deny(e.message))? else {
+            return Err(deny(format!("ritual `{ritual}` is not saved")));
+        };
+        let standing = self
+            .grants_for(ritual, &hash)
+            .map_err(|e| deny(e.message))?;
+        let allowed_by_standing = standing.iter().any(|g| {
+            let norm_g = normalize_grant(g);
+            norm_g.covers(&norm_need)
+                && self
+                    .org_allows(
+                        principal,
+                        OrgPerm::Grant {
+                            ritual,
+                            need: &norm_g,
+                        },
+                    )
+                    .is_ok()
+        });
+        if allowed_by_standing {
+            Ok(())
+        } else {
+            Err(deny(format!(
+                "outside your scope: no standing grant on `{ritual}` covered by charter for `{}.{}`",
+                need.reagent, need.action
+            )))
+        }
+    }
+
+    /// Collect the names of the pinned ritual and every ritual reachable in
+    /// its call tree (bounded by `max_depth` and cycle-safe).
+    fn pinned_call_tree(&self, root_name: &str, root_hash: &str) -> Vec<String> {
+        let mut names = vec![root_name.to_string()];
+        let mut visited = HashSet::from([(root_name.to_string(), root_hash.to_string())]);
+        let root_def = {
+            let db = self.db.lock().unwrap();
+            db.query_row(
+                "SELECT def FROM rituals WHERE name=?1 AND hash=?2",
+                params![root_name, root_hash],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| crate::ritual::decode_stored(&raw).ok())
+        };
+        if let Some(def) = root_def {
+            let max_depth = self.cfg.max_depth();
+            self.collect_call_tree_steps(&def.steps, 0, max_depth, &mut visited, &mut names);
+            self.collect_call_tree_steps(&def.finally, 0, max_depth, &mut visited, &mut names);
+        }
+        names
+    }
+
+    fn collect_call_tree_steps(
+        &self,
+        steps: &[Step],
+        depth: u32,
+        max_depth: u32,
+        visited: &mut HashSet<(String, String)>,
+        names: &mut Vec<String>,
+    ) {
+        for s in steps {
+            if let Some(child_name) = &s.ritual {
+                if depth < max_depth {
+                    if let Ok(Some((_, child_hash, child_def))) =
+                        self.load_ritual(child_name, s.version)
+                    {
+                        if visited.insert((child_name.clone(), child_hash)) {
+                            if !names.iter().any(|n| n == child_name) {
+                                names.push(child_name.clone());
+                            }
+                            self.collect_call_tree_steps(
+                                &child_def.steps,
+                                depth + 1,
+                                max_depth,
+                                visited,
+                                names,
+                            );
+                            self.collect_call_tree_steps(
+                                &child_def.finally,
+                                depth + 1,
+                                max_depth,
+                                visited,
+                                names,
+                            );
+                        }
+                    }
+                }
+            }
+            for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback]
+                .into_iter()
+                .flatten()
+            {
+                self.collect_call_tree_steps(sub, depth, max_depth, visited, names);
+            }
+        }
     }
 
     fn authorize_org_model(
@@ -271,13 +481,10 @@ impl Core {
                 }
             }
             Act::ReadPath { .. } => Err(deny("unsigned agent may not read host paths")),
-            Act::Run { .. }
-            | Act::Save { .. }
-            | Act::Grant { .. }
-            | Act::Op { .. }
-            | Act::Model { .. }
-            | Act::Pact { .. }
-            | Act::Attune { .. } => Ok(()),
+            Act::Pact { .. } => Err(deny("unsigned agent may not use pacts")),
+            Act::Save { .. } => Err(deny("unsigned agent may not save rituals")),
+            Act::Grant { .. } => Err(deny("unsigned agent may not manage grants")),
+            Act::Run { .. } | Act::Op { .. } | Act::Model { .. } | Act::Attune { .. } => Ok(()),
         }
     }
 
@@ -354,19 +561,7 @@ impl Core {
                     return Ok(());
                 }
                 if org_active {
-                    if *ritual != "*" {
-                        self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                            .map_err(deny)?;
-                    }
-                    let norm = normalize_grant(need);
-                    self.org_allows(
-                        &principal,
-                        OrgPerm::Grant {
-                            ritual,
-                            need: &norm,
-                        },
-                    )
-                    .map_err(deny)
+                    self.authorize_org_op(&principal, ritual, need)
                 } else {
                     Ok(())
                 }
@@ -399,6 +594,21 @@ impl Core {
                 Err(deny(format!("operator `{name}` may not read host paths")))
             }
             Act::Rpc { method } => {
+                if *method == "grant_confirm" {
+                    return Err(deny(
+                        "confirming ritual grants belongs to the owner of this core",
+                    ));
+                }
+                if !org_active
+                    && matches!(
+                        *method,
+                        "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
+                    )
+                {
+                    return Err(deny(format!(
+                        "`{method}` belongs to the owner of this core"
+                    )));
+                }
                 if org_active {
                     if role != OperatorRole::Summoner && !role.allows(method) {
                         return Err(deny(format!(
@@ -448,6 +658,13 @@ impl Core {
                 }
             }
             Act::Grant { ritual, atoms } => {
+                for atom in *atoms {
+                    if self.atom_lowers_or_opens(ritual, atom)? {
+                        return Err(deny(
+                            "lowering an approval floor or opening write targets requires the owner",
+                        ));
+                    }
+                }
                 if org_active {
                     self.org_allows(&principal, OrgPerm::Ritual(ritual))
                         .map_err(deny)?;
@@ -462,15 +679,8 @@ impl Core {
                         )
                         .map_err(deny)?;
                     }
-                    Ok(())
-                } else if role.allows("grant") || role.allows("revoke") {
-                    Ok(())
-                } else {
-                    Err(deny(format!(
-                        "operator `{name}` with role `{}` is not authorized to manage grants on `{ritual}`",
-                        role.as_str()
-                    )))
                 }
+                Ok(())
             }
             Act::Op {
                 ritual,
@@ -481,19 +691,7 @@ impl Core {
                     return Ok(());
                 }
                 if org_active {
-                    if *ritual != "*" {
-                        self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                            .map_err(deny)?;
-                    }
-                    let norm = normalize_grant(need);
-                    self.org_allows(
-                        &principal,
-                        OrgPerm::Grant {
-                            ritual,
-                            need: &norm,
-                        },
-                    )
-                    .map_err(deny)
+                    self.authorize_org_op(&principal, ritual, need)
                 } else {
                     let action = if *effect == "read" {
                         PermissionAction::Read
@@ -547,30 +745,61 @@ impl Core {
         }
     }
 
+    /// Authorize a callee-side pact principal (`pact:NAME`).
+    ///
+    /// Uses only the callee-side row matching `name` (never a caller-side row
+    /// or pact id) and checks the connection's counterparty peer when known.
+    ///
+    /// Note: Settled #3's meet with the agreer's scope is NOT performed here;
+    /// Task 7 wires it.
     fn authorize_pact(&self, name: &str, act: &Act<'_>) -> Result<(), RpcErr> {
-        let row = self
-            .pact_row(name)
-            .map_err(|_| deny(format!("pact `{name}` is not active")))?;
-        if row.state != "agreed" {
-            return Err(deny(format!(
-                "pact `{name}` is {}, not agreed",
-                row.state
-            )));
+        let row: Option<(String, String, String)> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, peer, state FROM pacts WHERE name=?1 AND side='callee'",
+                params![name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| deny(format!("cannot read pact `{name}`: {e}")))?;
+        let Some((id, peer, state)) = row else {
+            return Err(deny(format!("callee pact `{name}` is not active")));
+        };
+        if let Some(conn_peer) = current_counterparty_peer() {
+            if peer != conn_peer {
+                return Err(deny(format!(
+                    "pact `{name}` belongs to peer `{peer}`, not `{conn_peer}`"
+                )));
+            }
+        }
+        if state != "agreed" {
+            return Err(deny(format!("pact `{name}` is {state}, not agreed")));
         }
         let terms = {
             let db = self.db.lock().unwrap();
-            super::pacts::terms_of(&db, &row.id)
+            super::pacts::terms_of(&db, &id)
                 .map_err(|_| deny(format!("pact `{name}` terms are unavailable")))?
         };
         if crate::pact::expires_ms(&terms.expires).map_or(true, |e| super::now_ms() > e) {
             return Err(deny(format!("pact `{name}` has expired")));
         }
-        let covers_ritual = |ritual: &str| {
+        let covers_root = |ritual: &str| {
             !ritual.contains('*') && crate::scope::pattern_covers(&terms.ritual.name, ritual)
         };
         match act {
+            Act::Rpc { method } => {
+                if PACT_RPC_METHODS.contains(method) {
+                    Ok(())
+                } else {
+                    Err(deny(format!(
+                        "pact `{name}` is not authorized for rpc `{method}`"
+                    )))
+                }
+            }
             Act::Run { ritual } => {
-                if covers_ritual(ritual) {
+                if covers_root(ritual) {
                     Ok(())
                 } else {
                     Err(deny(format!(
@@ -584,9 +813,14 @@ impl Core {
                 need,
                 effect,
             } => {
-                if !covers_ritual(ritual) {
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let in_tree = !ritual.contains('*')
+                    && call_tree
+                        .iter()
+                        .any(|r| crate::scope::pattern_covers(r, ritual));
+                if !in_tree {
                     return Err(deny(format!(
-                        "pact `{name}` pins `{}`, not `{ritual}`",
+                        "pact `{name}` pins `{}` (call tree does not include `{ritual}`)",
                         terms.ritual.name
                     )));
                 }
@@ -612,9 +846,14 @@ impl Core {
                 }
             }
             Act::Model { ritual, .. } => {
-                if !covers_ritual(ritual) {
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let in_tree = !ritual.contains('*')
+                    && call_tree
+                        .iter()
+                        .any(|r| crate::scope::pattern_covers(r, ritual));
+                if !in_tree {
                     return Err(deny(format!(
-                        "pact `{name}` pins `{}`, not `{ritual}`",
+                        "pact `{name}` pins `{}` (call tree does not include `{ritual}`)",
                         terms.ritual.name
                     )));
                 }
@@ -627,8 +866,7 @@ impl Core {
                 }
                 Ok(())
             }
-            Act::Rpc { .. }
-            | Act::Save { .. }
+            Act::Save { .. }
             | Act::Grant { .. }
             | Act::Pact { .. }
             | Act::Attune { .. }
