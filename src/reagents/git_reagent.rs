@@ -1401,6 +1401,7 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         "reason": "empty patch",
                     }));
                 }
+                refuse_patch_symlinks_or_gitlinks(cfg, &w.path, &insp.files, d)?;
                 let prog = cfg.git.as_deref().unwrap_or("git");
                 let launch = Launch { env: None, stdin: Some(patch.to_string()) };
                 let (check_code, check_out, check_err) = run_bounded_inner(
@@ -1469,6 +1470,144 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         }))
                     }
                 }
+}
+
+/// Refuse `apply_patch` when any path touched by the patch (including rename/copy
+/// sources and destinations, or any ancestor directory along a touched path) is a
+/// symlink (`0o120000`), gitlink (`0o160000`), or other non-regular entry in the git
+/// index (`git ls-files -s -z`) or on disk (`symlink_metadata`). Fails closed.
+fn refuse_patch_symlinks_or_gitlinks(
+    cfg: &Config,
+    worktree: &Path,
+    touched: &[String],
+    d: Option<Instant>,
+) -> Result<(), Fail> {
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let mut exact_or_ancestors = std::collections::BTreeSet::new();
+    for rel in touched {
+        if rel.is_empty() || rel.starts_with('/') {
+            return Err(Fail::Denied(format!("patch refuses unsafe path `{rel}`")));
+        }
+        let mut prefix = String::new();
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git") {
+                return Err(Fail::Denied(format!("patch refuses unsafe path `{rel}`")));
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            exact_or_ancestors.insert(prefix.clone());
+        }
+    }
+
+    // 1. Check the git index (`git ls-files -s -z`), failing closed on command or parse errors.
+    let ls_out = match git(cfg, worktree, &["ls-files", "-s", "-z"], d) {
+        Ok(out) => out,
+        Err(e @ (Fail::Cancelled | Fail::Exhausted(_))) => return Err(e),
+        Err(e) => {
+            return Err(Fail::Denied(format!(
+                "cannot inspect git index before apply_patch: {}",
+                e.message()
+            )));
+        }
+    };
+    for rec in ls_out.split('\0').filter(|s| !s.is_empty()) {
+        let Some((meta, entry_path)) = rec.split_once('\t') else {
+            return Err(Fail::Denied(
+                "cannot parse `git ls-files -s` output before apply_patch".into(),
+            ));
+        };
+        let Some(mode_str) = meta.split_ascii_whitespace().next() else {
+            return Err(Fail::Denied(
+                "missing file mode in `git ls-files -s` output".into(),
+            ));
+        };
+        let Ok(mode) = u32::from_str_radix(mode_str, 8) else {
+            return Err(Fail::Denied(format!(
+                "invalid file mode `{mode_str}` in `git ls-files -s` output"
+            )));
+        };
+        let file_type = mode & 0o170000;
+        if file_type == 0o100000 {
+            continue;
+        }
+        let overlaps = exact_or_ancestors.contains(entry_path)
+            || touched
+                .iter()
+                .any(|t| entry_path.starts_with(&format!("{t}/")));
+        if overlaps {
+            return match file_type {
+                0o120000 => Err(Fail::Denied(format!(
+                    "patch refuses to touch tracked symlink `{entry_path}`"
+                ))),
+                0o160000 => Err(Fail::Denied(format!(
+                    "patch refuses to touch tracked gitlink `{entry_path}`"
+                ))),
+                _ => Err(Fail::Denied(format!(
+                    "patch refuses to touch non-regular index entry `{entry_path}` (mode {mode_str})"
+                ))),
+            };
+        }
+    }
+
+    // 2. Check every component along each touched path on disk via `symlink_metadata`,
+    //    failing closed on symlinks, gitlink checkouts, non-regular files, or unexpected I/O errors.
+    for rel in touched {
+        let mut cur = worktree.to_path_buf();
+        let mut cur_rel = String::new();
+        for seg in rel.split('/') {
+            if !cur_rel.is_empty() {
+                cur_rel.push('/');
+            }
+            cur_rel.push_str(seg);
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    let ft = meta.file_type();
+                    if ft.is_symlink() {
+                        return Err(Fail::Denied(format!(
+                            "patch refuses to touch symlink on disk `{cur_rel}`"
+                        )));
+                    }
+                    if ft.is_dir() {
+                        match std::fs::symlink_metadata(cur.join(".git")) {
+                            Ok(_) => {
+                                return Err(Fail::Denied(format!(
+                                    "patch refuses to touch gitlink checkout on disk `{cur_rel}`"
+                                )));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(Fail::Denied(format!(
+                                    "cannot inspect `{cur_rel}/.git` before apply_patch: {e}"
+                                )));
+                            }
+                        }
+                    } else if !ft.is_file() {
+                        return Err(Fail::Denied(format!(
+                            "patch refuses to touch non-regular file on disk `{cur_rel}`"
+                        )));
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ENOTDIR) =>
+                {
+                    break;
+                }
+                Err(e) => {
+                    return Err(Fail::Denied(format!(
+                        "cannot inspect `{cur_rel}` on disk before apply_patch: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 const MAX_HASH_FILE_BYTES: usize = 16 * 1024 * 1024;

@@ -76,7 +76,7 @@
 | `data.case` | pure | Unicode lowercase or uppercase conversion. |
 | `data.lines` | pure | Split text into bounded lines, optionally numbered. |
 | `data.decode_result` | pure | Decode a bounded tagged base64 JSON result line (default prefix `SUMMONR-RESULT `) from worker output. |
-| `data.inspect_patch` | pure | Validate unified diff paths and file modes, refusing absolute paths, `..`, `.git`, and any mode that isn't a regular file: symlinks and submodules however the mode is written (git parses modes as octal, so `0120000` is a symlink too). Unparseable modes are refused. |
+| `data.inspect_patch` | pure | Validate unified diff paths and file modes across `diff --git`, `---`/`+++`, rename (`rename from`/`rename to`, `rename old`/`rename new`), and copy (`copy from`/`copy to`) headers, returning every touched source and destination path in `files` for scope checks and refusing absolute paths, `..`, `.git`, and any mode that isn't a regular file (symlinks and submodules however the mode is written, such as `0120000`, plus unparseable modes). |
 | `data.paths_outside` | pure | Return sorted paths not matching or nested beneath any owned path boundary. |
 | `data.flag_diff_claims` | pure | Flag added diff lines containing unverifiable test, CI, or approval claims (normalizing zero-width and homoglyph obfuscation). |
 
