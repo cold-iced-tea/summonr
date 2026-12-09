@@ -466,8 +466,9 @@ impl Grant {
     /// An empty scope on the grant means "any"; otherwise every key the grant
     /// names must match what is needed.
     ///
-    /// On file and sight grants, `under: DIR` covers a needed `root` that is
-    /// DIR or lies beneath it (see [`root_is_under`]).
+    /// On file and sight grants, `under: DIR` in `on` covers a needed `root`
+    /// in `on` that is DIR or lies beneath it (see [`root_is_under`]). Path
+    /// keys in `into` are compared by normalized equality only.
     pub fn covers(&self, need: &Grant) -> bool {
         let dir_roots = has_directory_roots(&self.reagent);
         let scope_ok = |have: &BTreeMap<String, String>, want: &BTreeMap<String, String>| {
