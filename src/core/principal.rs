@@ -1953,11 +1953,17 @@ pub(crate) enum SqlVisibility {
 
 impl SqlVisibility {
     /// Build a parameterized SQL predicate against a `summons` table alias
-    /// (e.g. `""` for bare columns or `"s."` for aliased `summons s`),
+    /// (e.g. `""` for bare `FROM summons` or `"s."` for aliased `FROM summons s`),
     /// returning `(sql_fragment, bound_params)` where placeholders start at
     /// `start_idx` (1-based `?N`).
     pub(crate) fn summon_sql_clause(&self, alias: &str, start_idx: usize) -> (String, Vec<String>) {
-        let id_expr = format!("{alias}id");
+        // Always qualify the outer `summons.id` so the correlated CTE's inner
+        // `FROM summons s_base` never shadows the outer row's `id`.
+        let id_expr = if alias.is_empty() {
+            "summons.id".to_string()
+        } else {
+            format!("{alias}id")
+        };
         self.summon_sql_clause_with_id(alias, &id_expr, start_idx)
     }
 
@@ -1985,7 +1991,7 @@ impl SqlVisibility {
                 let clause = format!(
                     "({alias}principal_id = ?{p1} OR {alias}on_behalf = ?{p1} OR EXISTS (\
                      WITH RECURSIVE anc(id, parent, fam, depth) AS (\
-                     SELECT id, parent, familiar, 0 FROM summons WHERE id = {id_expr} \
+                     SELECT s_base.id, s_base.parent, s_base.familiar, 0 FROM summons s_base WHERE s_base.id = {id_expr} \
                      UNION ALL \
                      SELECT s0.id, s0.parent, s0.familiar, anc.depth + 1 \
                      FROM summons s0 JOIN anc ON s0.id = anc.parent \

@@ -8832,6 +8832,131 @@ fn familiar_sees_gen2_owner_revived_child_petitions_and_fences() {
 }
 
 #[test]
+fn familiar_list_sql_visibility_sees_only_own_roots() {
+    // Fix round 3: exercise the `list` SQL visibility filter directly at the
+    // storage/filter level for a Familiar principal. The outer `summons.id`
+    // must be qualified so the correlated root-walk CTE does not compare the
+    // inner table's `id` with itself and match unrelated summons.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "fam-list-sql",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let f1_key = crate::keys::generate();
+    let f2_key = crate::keys::generate();
+    for (name, key) in [("pf", &f1_key), ("other", &f2_key)] {
+        h.call(
+            "familiar_add",
+            json!({"name": name, "key": key.public().text()}),
+        )
+        .unwrap();
+        h.call(
+            "familiar_allow",
+            json!({"name": name, "rituals": ["fam-list-sql"]}),
+        )
+        .unwrap();
+    }
+    let (ver, hash, _) = h.core.load_ritual("fam-list-sql", None).unwrap().unwrap();
+    {
+        let db = h.core.db.lock().unwrap();
+        // Owner's run (must NOT be visible to `pf`).
+        db.execute(
+            "INSERT INTO summons (id, parent, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id)
+             VALUES ('s-owner-root', NULL, 'fam-list-sql', ?1, ?2, '{}', 'ended', 'returned', 1, 10, '{}', NULL, 'owner')",
+            params![ver, hash],
+        )
+        .unwrap();
+        // Another familiar's run (must NOT be visible to `pf`).
+        db.execute(
+            "INSERT INTO summons (id, parent, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id)
+             VALUES ('s-other-root', NULL, 'fam-list-sql', ?1, ?2, '{}', 'ended', 'returned', 1, 20, '{}', 'familiar:other', 'familiar:other')",
+            params![ver, hash],
+        )
+        .unwrap();
+        // `pf`'s gen-2 root + child (BOTH must be visible to `pf`).
+        db.execute(
+            "INSERT INTO summons (id, parent, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id, on_behalf)
+             VALUES ('s-pf-gen2-root', NULL, 'fam-list-sql', ?1, ?2, '{}', 'ended', 'returned', 1, 30, '{}', 'familiar:pf', 'owner', 'owner')",
+            params![ver, hash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO summons (id, parent, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id, on_behalf)
+             VALUES ('s-pf-gen2-child', 's-pf-gen2-root', 'fam-list-sql', ?1, ?2, '{}', 'ended', 'returned', 1, 31, '{}', NULL, 'owner', 'owner')",
+            params![ver, hash],
+        )
+        .unwrap();
+    }
+
+    let pf = PrincipalId::Familiar("pf".into());
+    let sql_vis = h.core.sql_visibility(&pf, false);
+
+    // 1. `summons_visible` (ended root list, alias = "")
+    let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+    let ended = h
+        .core
+        .db
+        .summons_visible(
+            "status = 'ended' AND parent IS NULL AND ?1 = ''",
+            &vis_clause,
+            "ended DESC, id DESC",
+            "",
+            100,
+            &vis_params,
+        )
+        .unwrap();
+    let ended_ids: Vec<&str> = ended.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(
+        ended_ids,
+        vec!["s-pf-gen2-root"],
+        "familiar list SQL filter must see only its own roots, got {ended_ids:?}"
+    );
+
+    // 2. `summons_visible` (children list, alias = "")
+    let children = h
+        .core
+        .db
+        .summons_visible(
+            "parent = ?1",
+            &vis_clause,
+            "started",
+            "s-pf-gen2-root",
+            100,
+            &vis_params,
+        )
+        .unwrap();
+    let child_ids: Vec<&str> = children.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(
+        child_ids,
+        vec!["s-pf-gen2-child"],
+        "familiar children list SQL filter must see its gen-2 child, got {child_ids:?}"
+    );
+
+    // 3. `summons_ended_before_visible` (cursor pagination, alias = "")
+    let (before_clause, before_params) = sql_vis.summon_sql_clause("", 4);
+    let before = h
+        .core
+        .db
+        .summons_ended_before_visible(100, "s-zzz", 100, &before_clause, &before_params)
+        .unwrap();
+    let before_ids: Vec<&str> = before.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(
+        before_ids,
+        vec!["s-pf-gen2-root"],
+        "familiar before-cursor SQL filter must see only its own roots, got {before_ids:?}"
+    );
+}
+
+#[test]
 fn hidden_run_returns_not_found_on_revive_recast_and_cancel() {
     // I3: An org-mode operator without visibility of another operator's run gets
     // the exact not_found code and message from revive, recast, and cancel.
