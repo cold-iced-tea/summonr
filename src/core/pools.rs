@@ -52,8 +52,6 @@ struct PoolDrawsArgs {
     #[serde(default)]
     caller: Option<String>,
     #[serde(default)]
-    filter_caller: Option<String>,
-    #[serde(default)]
     ritual_hash: Option<String>,
     #[serde(default)]
     limit: Option<i64>,
@@ -734,7 +732,7 @@ impl Core {
              LEFT JOIN epitaphs e ON e.run = d.summon
              WHERE (?1 IS NULL OR d.pool = ?1)
                AND (?2 IS NULL OR d.cost_center = ?2)
-               AND (?3 IS NULL OR d.caller = ?3 OR (?3 = 'owner' AND d.caller = ''))
+               AND (?3 IS NULL OR d.caller = ?3)
                AND (?4 IS NULL OR d.ritual_hash = ?4)
                AND ({vis_clause})
              ORDER BY d.at DESC, d.rowid DESC LIMIT ?5"
@@ -742,11 +740,10 @@ impl Core {
         let mut st = db
             .prepare(&sql)
             .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        let caller_filter = args.filter_caller.or(args.caller);
         let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + vis_params.len());
         bind.push(args.pool.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(args.cost_center.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
-        bind.push(caller_filter.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
+        bind.push(args.caller.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(args.ritual_hash.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(rusqlite::types::Value::Integer(limit));
         bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));

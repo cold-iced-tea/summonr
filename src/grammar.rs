@@ -113,11 +113,6 @@ pub struct Op {
     pub template: Option<String>,
     pub expires: Option<String>,
     pub seq: Option<u64>,
-    /// `pool draws` filter clauses.
-    pub pool_filter: Option<String>,
-    pub cost_center: Option<String>,
-    pub caller_filter: Option<String>,
-    pub ritual_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -541,7 +536,7 @@ const ARITY: &[(&str, Arity)] = &[
     ("satchel", Arity::Max(0, "takes no positional arguments")),
     ("familiar", Arity::Dispatcher),
     ("peer", Arity::Dispatcher),
-    ("pool", Arity::Contextual),
+    ("pool", Arity::Max(2, "takes `list`, `draws`, or `kill <name>`")),
     ("pact", Arity::Dispatcher),
     ("petition", Arity::Contextual),
     ("offering", Arity::Max(2, "commands act on one ID at a time")),
@@ -625,13 +620,6 @@ fn positional_limit(verb: &str, typed: &str, op: &Op) -> Option<(usize, String)>
                         Some((1, format!("{typed} takes IDs or `all`"))),
                     Some("permit" | "deny" | "emend") => None,
                     Some("request") => Some((2, format!("{typed} request takes one ritual name"))),
-                    _ => Some((1, format!("{typed} list takes no extra arguments"))),
-                },
-                "pool" => match sub {
-                    Some("draws") if op.pool_filter.is_some() =>
-                        Some((1, "supply a pool name positionally or with `--pool` (`pool`), not both".into())),
-                    Some("draws") => Some((2, format!("{typed} draws takes at most one pool name"))),
-                    Some("kill") => Some((2, format!("{typed} kill takes one pool name"))),
                     _ => Some((1, format!("{typed} list takes no extra arguments"))),
                 },
                 _ => unreachable!("no positional rule for {verb}"),
@@ -826,27 +814,7 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     (
         "limit N",
         "--limit N",
-        "With history or pool draws: how many rows to return, 1 to 1000",
-    ),
-    (
-        "pool NAME",
-        "--pool NAME",
-        "With pool draws: only draws against this pool",
-    ),
-    (
-        "cost-center CC",
-        "--cost-center CC",
-        "With pool draws: only draws with this cost center",
-    ),
-    (
-        "caller ID",
-        "--caller ID",
-        "With pool draws: only draws by this caller principal",
-    ),
-    (
-        "ritual-hash H",
-        "--ritual-hash H",
-        "With pool draws: only draws of this ritual content hash",
+        "With history: how many ended summons, 1 to 1000",
     ),
     (
         "before ID",
@@ -1041,7 +1009,6 @@ fn scoped_clauses_for(verb: &str, sub: Option<&str>) -> &'static [&'static str] 
         }
         "demo" => &["yes", "repo", "since", "boundaries", "benchmark"],
         "exhume" => &["ritual", "since", "until", "outcome", "fingerprints-only"],
-        "pool" if sub == Some("draws") => POOL_DRAWS_KEYWORDS,
         "org" if sub == Some("charter") => ORG_CHARTER_KEYWORDS,
         _ => &[],
     }
@@ -1079,10 +1046,6 @@ const ORG_CHARTER_KEYWORDS: &[&str] = &[
     "parent", "scope", "signing", "custody", "template", "expires", "seq",
 ];
 
-const POOL_DRAWS_KEYWORDS: &[&str] = &[
-    "pool", "cost-center", "caller", "ritual-hash", "limit",
-];
-
 struct Cur<'a> {
     a: &'a [String],
     i: usize,
@@ -1104,7 +1067,6 @@ impl<'a> Cur<'a> {
             "petition" => self.subcommand() == Some("permit") && tok == "unbound",
             "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries" | "benchmark"),
             "exhume" => matches!(tok, "ritual" | "since" | "until" | "outcome" | "fingerprints-only"),
-            "pool" => self.subcommand() == Some("draws") && POOL_DRAWS_KEYWORDS.contains(&tok),
             "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
             _ => false,
         }
@@ -1604,19 +1566,6 @@ fn validate_command_constraints(
     if verb == "exhume" && op.positionals.is_empty() {
         return Err(cur.err(last, "give an output file for the dataset export", "dataset export FILE"));
     }
-    if (op.pool_filter.is_some()
-        || op.cost_center.is_some()
-        || op.caller_filter.is_some()
-        || op.ritual_hash.is_some()
-        || (verb == "pool" && op.limit.is_some()))
-        && !(verb == "pool" && op.positionals.first().map(String::as_str) == Some("draws"))
-    {
-        return Err(cur.err(
-            last,
-            "draw filters (`pool`, `cost-center`, `caller`, `ritual-hash`, `limit`) are valid only with `pool draws`",
-            "pools draws [--pool NAME] [--cost-center CC] [--caller ID] [--ritual-hash H] [--limit N]",
-        ));
-    }
     if verb == "org" {
         let sub = op.positionals.first().map(String::as_str);
         let is_charter = sub == Some("charter");
@@ -2070,10 +2019,6 @@ fn parse_value_clause(
         "ritual" => (&mut op.dataset_ritual, "ritual NAME / until DATE / outcome STATE", "ritual"),
         "until" => (&mut op.dataset_until, "ritual NAME / until DATE / outcome STATE", "until"),
         "outcome" => (&mut op.dataset_outcome, "ritual NAME / until DATE / outcome STATE", "outcome"),
-        "pool" => (&mut op.pool_filter, "pool NAME", "the pool"),
-        "cost-center" => (&mut op.cost_center, "cost-center CC", "the cost center"),
-        "caller" => (&mut op.caller_filter, "caller familiar:NAME", "the caller"),
-        "ritual-hash" => (&mut op.ritual_hash, "ritual-hash HASH", "the ritual hash"),
         _ => return Ok(false),
     };
     let v = value(cur, pos, attached, is_flag, example)?;
@@ -2335,10 +2280,6 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "since", "since", &op.dataset_since);
     pair(&mut out, "until", "until", &op.dataset_until);
     pair(&mut out, "outcome", "outcome", &op.dataset_outcome);
-    pair(&mut out, "pool", "pool", &op.pool_filter);
-    pair(&mut out, "cost-center", "cost-center", &op.cost_center);
-    pair(&mut out, "caller", "caller", &op.caller_filter);
-    pair(&mut out, "ritual-hash", "ritual-hash", &op.ritual_hash);
     if op.fingerprints_only {
         out.push(if kw { "fingerprints-only".into() } else { "--fingerprints-only".into() });
     }
@@ -2584,48 +2525,10 @@ mod tests {
         ("pool list returning json", "pools list --json"),
         ("pool draws compute returning json", "pools draws compute --json"),
         (
-            "pool draws pool compute cost-center cc-100 caller familiar:scout ritual-hash abc123 limit 25 returning json",
-            "pools draws --pool compute --cost-center cc-100 --caller familiar:scout --ritual-hash abc123 --limit 25 --json",
-        ),
-        (
             "pool kill compute presence ./id_ed25519_sk returning json",
             "pools kill compute --presence ./id_ed25519_sk --json",
         ),
     ];
-
-    #[test]
-    fn pool_clauses_pair_and_reject_invalid_combinations() {
-        let by_pos = p("pool draws compute cost-center cc-1").unwrap();
-        assert_eq!(by_pos.positionals, vec!["draws", "compute"]);
-        assert_eq!(by_pos.cost_center.as_deref(), Some("cc-1"));
-
-        let by_flag = p("pools draws --pool compute --cost-center cc-1 --caller familiar:scout --ritual-hash h1 --limit 10").unwrap();
-        assert_eq!(by_flag.positionals, vec!["draws"]);
-        assert_eq!(by_flag.pool_filter.as_deref(), Some("compute"));
-        assert_eq!(by_flag.cost_center.as_deref(), Some("cc-1"));
-        assert_eq!(by_flag.caller_filter.as_deref(), Some("familiar:scout"));
-        assert_eq!(by_flag.ritual_hash.as_deref(), Some("h1"));
-        assert_eq!(by_flag.limit, Some(10));
-
-        // Scoped draw words remain valid pool names under `pool kill`.
-        for reserved in ["pool", "cost-center", "caller", "ritual-hash", "limit"] {
-            let kill = p(&format!("pool kill {reserved}")).unwrap();
-            assert_eq!(kill.positionals, vec!["kill", reserved]);
-        }
-
-        // Reject positional + --pool together, extra args on list/kill, and draw filters outside `pool draws`.
-        for bad in [
-            "pools draws compute --pool other",
-            "pool draws compute pool compute",
-            "pools list extra",
-            "pools kill a b",
-            "pools list --cost-center cc-1",
-            "pools kill compute --cost-center cc-1",
-            "run r --cost-center cc-1",
-        ] {
-            assert!(p(bad).is_err(), "expected error for `{bad}`");
-        }
-    }
 
     #[test]
     fn attune_takes_exactly_one_model() {

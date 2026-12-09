@@ -37,7 +37,7 @@ A pool with neither `familiars` nor `rituals` applies to every run of its `kind`
 
 ## Cost centers and the cadastral draw ledger
 
-Every draw in `pool_draws` records the pool's optional `cost_center` and `owner`, along with the run's `ritual`, exact `ritual_hash`, `caller`, `reserved_microusd`, and—atomically when the run ends—the sealed `epitaph_hash` and reported `shadow_cost_microusd`. Query the ledger with `summonr pool draws [POOL]` (filterable via `--pool`, `--cost-center`, `--caller`, `--ritual-hash`, and `--limit`, or keyword `pool`, `cost-center`, `caller`, `ritual-hash`, `limit`; RPC `pool_draws`).
+Every draw in `pool_draws` records the pool's optional `cost_center` and `owner`, along with the run's `ritual`, exact `ritual_hash`, `caller`, `reserved_microusd`, and—atomically when the run ends—the sealed `epitaph_hash` and reported `shadow_cost_microusd`. Query the ledger with `summonr pool draws` (or RPC `pool_draws`, filterable by `pool`, `cost_center`, `caller`, or `ritual_hash`).
 
 ## Shadow costs (transaction costs)
 
@@ -99,7 +99,7 @@ $ summonr pool list
       spent $8.30 · reserved by running work $0.50
 ```
 
-`pool list --json` gives the same in micro-dollars (including `kind`, `owner`, `cost_center`, `expires`, `expired`, `killed`, and `shadow_cost_microusd`). `summonr pool draws [POOL]` (`--pool`, `--cost-center`, `--caller`, `--ritual-hash`, `--limit`) prints the cadastral draw ledger, and `summonr pool kill NAME` stops new draws against a pool. A run's `summon.start` event records each pool it drew from, the pool's remainder at that moment, and what the run reserved.
+`pool list --json` gives the same in micro-dollars (including `kind`, `owner`, `cost_center`, `expires`, `expired`, `killed`, and `shadow_cost_microusd`). `summonr pool draws` prints the cadastral draw ledger, and `summonr pool kill NAME` stops new draws against a pool. A run's `summon.start` event records each pool it drew from, the pool's remainder at that moment, and what the run reserved.
 
 ## Limits
 

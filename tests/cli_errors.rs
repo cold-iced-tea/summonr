@@ -934,16 +934,8 @@ fn stopped_core_status_parses_config_and_reports_parse_errors() {
 }
 
 #[test]
-fn pool_draws_cli_filters_and_help_pool_work_end_to_end() {
+fn help_pool_lists_existing_subcommands_and_flags() {
     let home = Home::new();
-    let cfg_dir = home.0.join("config");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
-    std::fs::write(
-        cfg_dir.join("config.yaml"),
-        "pools:\n  alpha:\n    requests: 10\n    every: 30d\n    cost_center: cc-alpha\n    rituals: [classify-message]\n  beta:\n    requests: 10\n    every: 30d\n    cost_center: cc-beta\n    rituals: [classify-message]\n",
-    )
-    .unwrap();
-
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_summonr"))
             .env("SUMMONR_HOME", &home.0)
@@ -952,67 +944,24 @@ fn pool_draws_cli_filters_and_help_pool_work_end_to_end() {
             .unwrap()
     };
 
-    // `help pool` lists list, draws, kill, and filter flags.
     let help_out = run(&["help", "pool"]);
     assert!(help_out.status.success(), "{help_out:?}");
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
-    for needle in ["list", "draws", "kill", "--cost-center", "--caller", "--ritual-hash"] {
+    for needle in ["list", "draws [POOL]", "kill NAME", "--presence PATH", "--json"] {
         assert!(help_txt.contains(needle), "help pool missing `{needle}`:\n{help_txt}");
     }
 
-    let ins = run(&["inscribe", "tests/fixtures/rituals/classify-message.yaml", "--json"]);
-    assert!(ins.status.success(), "{ins:?}");
-    let ins_body: Value = serde_json::from_slice(&ins.stdout).unwrap();
-    let hash = ins_body["data"]["hash"].as_str().unwrap().to_string();
-
-    let r = run(&[
-        "run",
-        "classify-message",
-        "--arg",
-        "text=receipt",
-        "--model",
-        "mock/keyword",
-        "--wait",
-        "--json",
-    ]);
-    assert!(r.status.success(), "{r:?}");
-
-    // Filter by `--cost-center` (matches only `alpha`, not `beta`).
-    let cc_out = run(&["pools", "draws", "--cost-center", "cc-alpha", "--json"]);
-    assert!(cc_out.status.success(), "{cc_out:?}");
-    let cc_body: Value = serde_json::from_slice(&cc_out.stdout).unwrap();
-    let cc_rows = cc_body["data"].as_array().unwrap();
-    assert_eq!(cc_rows.len(), 1, "{cc_body}");
-    assert_eq!(cc_rows[0]["pool"], "alpha", "{cc_body}");
-
-    // Filter by keyword spelling (`pool`, `caller`, `ritual-hash`, `limit`).
-    let kw_out = run(&[
-        "pool",
-        "draws",
-        "pool",
-        "beta",
-        "caller",
-        "owner",
-        "ritual-hash",
-        &hash,
-        "limit",
-        "1",
-        "returning",
-        "json",
-    ]);
-    assert!(kw_out.status.success(), "{kw_out:?}");
-    let kw_body: Value = serde_json::from_slice(&kw_out.stdout).unwrap();
-    let kw_rows = kw_body["data"].as_array().unwrap();
-    assert_eq!(kw_rows.len(), 1, "{kw_body}");
-    assert_eq!(kw_rows[0]["pool"], "beta", "{kw_body}");
-
-    // Non-matching caller returns 0 rows.
-    let empty_out = run(&["pools", "draws", "--caller", "familiar:nobody", "--json"]);
-    assert!(empty_out.status.success(), "{empty_out:?}");
-    let empty_body: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
-    assert_eq!(empty_body["data"].as_array().unwrap().len(), 0, "{empty_body}");
-
-    let _ = run(&["core", "stop"]);
+    let json_out = run(&["help", "pool", "--json"]);
+    assert!(json_out.status.success(), "{json_out:?}");
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let cmd = &body["data"]["command"];
+    assert_eq!(cmd["command"], "pools", "{body}");
+    assert_eq!(cmd["aliases"], json!(["pool"]), "{body}");
+    assert_eq!(
+        cmd["exit_codes"]["3"],
+        "kill: no such spending pool in config.yaml",
+        "{body}"
+    );
 }
 
 #[test]

@@ -407,13 +407,14 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "pool",
-        usage: "pools [list] [--json] | pools draws [POOL] [--pool NAME] [--cost-center CC] [--caller ID] [--ritual-hash H] [--limit N] [--json] | pools kill NAME [--presence PATH] [--json]",
-        flags: &["--pool", "--cost-center", "--caller", "--ritual-hash", "--limit", "--presence", "--json"],
+        usage: "pools [list | draws [POOL] | kill NAME [--presence PATH]] [--json]",
+        flags: &["--presence", "--json"],
         examples: &[
             "summonr pools list --json",
-            "summonr pool draws compute",
-            "summonr pools draws --cost-center cc-100 --caller familiar:scout --json",
+            "summonr pool draws",
+            "summonr pools draws compute --json",
             "summonr pool kill compute",
+            "summonr pools kill compute --presence ./id_ed25519_sk --json",
         ],
         data: &[
             ("[]", "list: configured pools with budget, spent, reserved, remaining, shadow_cost_microusd and watermarks; draws: recorded pool draws"),
@@ -798,31 +799,28 @@ mod tests {
     }
 
     #[test]
-    fn pool_help_lists_subcommands_and_draw_filters() {
+    fn pool_help_lists_subcommands_and_existing_flags() {
         let d = descriptor("pool").unwrap();
         let usage = d["usage"].as_str().unwrap();
-        for sub in ["list", "draws", "kill"] {
+        for sub in ["list", "draws [POOL]", "kill NAME"] {
             assert!(usage.contains(sub), "pool usage missing `{sub}`: {usage}");
         }
         let flags = d["flags"].as_array().unwrap();
-        for expected in [
-            "--pool NAME",
-            "--cost-center CC",
-            "--caller ID",
-            "--ritual-hash H",
-            "--limit N",
-            "--presence PATH",
-            "--json",
-        ] {
+        for expected in ["--presence PATH", "--json"] {
             assert!(
                 flags.iter().any(|f| f["flag"] == expected),
                 "pool help missing `{expected}`: {d}"
             );
         }
+        assert_eq!(
+            flags.iter().filter(|f| f["global"] != true).count(),
+            2,
+            "pool help should list only existing non-global flags (--presence, --json): {d}"
+        );
         let flag_text = text("pool", Style::Flag).unwrap().join("\n");
-        assert!(flag_text.contains("draws") && flag_text.contains("kill"), "{flag_text}");
-        assert!(flag_text.contains("--cost-center CC"), "{flag_text}");
+        assert!(flag_text.contains("draws [POOL]") && flag_text.contains("kill NAME"), "{flag_text}");
+        assert!(flag_text.contains("--presence PATH"), "{flag_text}");
         let kw_text = text("pool", Style::Keyword).unwrap().join("\n");
-        assert!(kw_text.contains("cost-center CC"), "{kw_text}");
+        assert!(kw_text.contains("presence PATH"), "{kw_text}");
     }
 }
