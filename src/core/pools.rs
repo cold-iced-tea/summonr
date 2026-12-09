@@ -106,27 +106,53 @@ fn pool_usage_in(
     let (fin_id, fin_now) = finishing.unwrap_or(("", 0));
     db.query_row(
         "SELECT
-           COALESCE(SUM(CASE WHEN s.id IS NULL THEN d.reserved
+           COALESCE(SUM(CASE WHEN s.id IS NULL THEN
+                               CASE WHEN e.run IS NOT NULL AND json_extract(e.body, '$.usage.cost_microusd') IS NOT NULL
+                                      THEN CAST(json_extract(e.body, '$.usage.cost_microusd') AS INTEGER)
+                                    WHEN e.run IS NOT NULL AND json_extract(e.body, '$.usage.requests') = 0
+                                      THEN 0
+                                    ELSE d.reserved END
                              WHEN s.ended IS NULL AND s.id != ?3 THEN 0
                              WHEN s.cost_microusd IS NOT NULL THEN s.cost_microusd
                              WHEN s.requests = 0 THEN 0
                              ELSE d.reserved END), 0),
            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.ended IS NULL AND s.id != ?3 THEN d.reserved ELSE 0 END), 0),
-           COALESCE(SUM(CASE WHEN s.id IS NULL THEN d.reserved_tokens
+           COALESCE(SUM(CASE WHEN s.id IS NULL THEN
+                               CASE WHEN e.run IS NOT NULL AND json_extract(e.body, '$.usage.tokens') IS NOT NULL
+                                      THEN CAST(json_extract(e.body, '$.usage.tokens') AS INTEGER)
+                                    ELSE d.reserved_tokens END
                              WHEN s.ended IS NULL AND s.id != ?3 THEN 0
                              ELSE s.tokens END), 0),
            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.ended IS NULL AND s.id != ?3 THEN d.reserved_tokens ELSE 0 END), 0),
-           COALESCE(SUM(CASE WHEN s.id IS NULL THEN d.reserved_requests
+           COALESCE(SUM(CASE WHEN s.id IS NULL THEN
+                               CASE WHEN e.run IS NOT NULL AND json_extract(e.body, '$.usage.requests') IS NOT NULL
+                                      THEN CAST(json_extract(e.body, '$.usage.requests') AS INTEGER)
+                                    ELSE d.reserved_requests END
                              WHEN s.ended IS NULL AND s.id != ?3 THEN 0
                              ELSE s.requests END), 0),
            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.ended IS NULL AND s.id != ?3 THEN d.reserved_requests ELSE 0 END), 0),
-           COALESCE(SUM(CASE WHEN s.id IS NULL THEN d.reserved_time_ms
+           COALESCE(SUM(CASE WHEN s.id IS NULL THEN
+                               CASE WHEN e.run IS NOT NULL
+                                     AND json_extract(e.body, '$.ended') IS NOT NULL
+                                     AND json_extract(e.body, '$.started') IS NOT NULL
+                                      THEN MAX(0, CAST(json_extract(e.body, '$.ended') AS INTEGER) - CAST(json_extract(e.body, '$.started') AS INTEGER))
+                                    ELSE d.reserved_time_ms END
                              WHEN s.ended IS NULL AND s.id != ?3 THEN 0
                              WHEN s.ended IS NOT NULL THEN MAX(0, s.ended - s.started)
                              ELSE MAX(0, ?4 - s.started) END), 0),
            COALESCE(SUM(CASE WHEN s.id IS NOT NULL AND s.ended IS NULL AND s.id != ?3 THEN d.reserved_time_ms ELSE 0 END), 0)
-         FROM pool_draws d LEFT JOIN summons s ON s.id = d.summon
-         WHERE d.pool = ?1 AND d.at >= ?2",
+         FROM pool_draws d
+         LEFT JOIN summons s ON s.id = d.summon
+         LEFT JOIN epitaphs e ON e.run = d.summon
+         WHERE d.pool = ?1
+           AND (
+             (s.id IS NOT NULL AND s.ended IS NULL AND s.id != ?3)
+             OR COALESCE(
+                  CASE WHEN s.id = ?3 THEN ?4 ELSE s.ended END,
+                  CAST(json_extract(e.body, '$.ended') AS INTEGER),
+                  d.at
+                ) >= ?2
+           )",
         params![pool, since, fin_id, fin_now],
         |r| {
             Ok(PoolUsage {
@@ -693,10 +719,15 @@ impl Core {
             .prepare(
                 "SELECT d.summon, d.pool, d.reserved, d.at, d.cost_center, d.owner,
                         d.ritual, d.ritual_hash, d.caller, d.epitaph_hash,
-                        d.shadow_cost_microusd, s.cost_microusd, s.outcome,
+                        d.shadow_cost_microusd,
+                        COALESCE(s.cost_microusd, CAST(json_extract(e.body, '$.usage.cost_microusd') AS INTEGER)),
+                        COALESCE(s.outcome, CAST(json_extract(e.body, '$.outcome') AS TEXT)),
                         d.reserved_tokens, d.reserved_requests, d.reserved_time_ms,
-                        s.tokens, s.requests
-                 FROM pool_draws d LEFT JOIN summons s ON s.id = d.summon
+                        COALESCE(s.tokens, CAST(json_extract(e.body, '$.usage.tokens') AS INTEGER)),
+                        COALESCE(s.requests, CAST(json_extract(e.body, '$.usage.requests') AS INTEGER))
+                 FROM pool_draws d
+                 LEFT JOIN summons s ON s.id = d.summon
+                 LEFT JOIN epitaphs e ON e.run = d.summon
                  WHERE (?1 IS NULL OR d.pool = ?1)
                    AND (?2 IS NULL OR d.cost_center = ?2)
                    AND (?3 IS NULL OR d.caller = ?3)

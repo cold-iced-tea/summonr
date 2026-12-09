@@ -516,3 +516,266 @@ fn pool_config_rejects_empty_budgets_and_bad_warn_at() {
         assert!(err.contains("pools.p"), "{bad}: {err}");
     }
 }
+
+#[test]
+fn long_running_open_reservation_survives_rolling_window() {
+    let (_t, c, _f) = core_with(
+        "pools:\n  tight:\n    cost: \"$0.01\"\n    tokens: 1000\n    requests: 2\n    time: 60s\n    every: 1h\n",
+    );
+    let now = crate::util::now_ms();
+    let old_at = now - 2 * 3_600_000; // outside the 1h rolling window
+
+    // Insert an open (still-running) summon and an ended summon at the same old timestamp.
+    {
+        let db = c.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, started, ended, requests, tokens, cost_microusd)
+             VALUES ('s-open', 'pooled', 1, 'h1', 'running', ?1, NULL, 0, 0, NULL)",
+            params![old_at],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pool_draws (summon, pool, reserved, at, reserved_tokens, reserved_requests, reserved_time_ms)
+             VALUES ('s-open', 'tight', 10000, ?1, 1000, 2, 60000)",
+            params![old_at],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, outcome, started, ended, requests, tokens, cost_microusd)
+             VALUES ('s-ended', 'pooled', 1, 'h1', 'ended', 'returned', ?1, ?2, 2, 500, 5000)",
+            params![old_at, old_at + 1000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pool_draws (summon, pool, reserved, at, reserved_tokens, reserved_requests, reserved_time_ms)
+             VALUES ('s-ended', 'tight', 10000, ?1, 1000, 2, 60000)",
+            params![old_at],
+        )
+        .unwrap();
+    }
+
+    // While `s-open` is still running, its reservation must still reduce available budget
+    // even though `d.at` is older than the 1h window; `s-ended` has aged out.
+    let status = c.dispatch("pool_list", json!({})).unwrap();
+    assert_eq!(status[0]["spent_microusd"], 0, "{status}");
+    assert_eq!(status[0]["reserved_microusd"], 10000, "{status}");
+    assert_eq!(status[0]["remaining_microusd"], 0, "{status}");
+    assert_eq!(status[0]["requests"]["spent"], 0, "{status}");
+    assert_eq!(status[0]["requests"]["reserved"], 2, "{status}");
+    assert_eq!(status[0]["requests"]["remaining"], 0, "{status}");
+
+    // A second run must NOT be able to overspend the pool while `s-open` is still running.
+    let own = pools::PoolCaps {
+        cost_microusd: Some(5000),
+        tokens: Some(500),
+        requests: Some(1),
+        time_ms: Some(10_000),
+    };
+    let (capped, _) = c.draw_pools_caps("s-next", "pooled", "", "", own, crate::util::PoolKind::Production);
+    assert_eq!(capped.requests, Some(0), "second run must not overspend open reservation");
+    assert_eq!(capped.cost_microusd, Some(0));
+    assert_eq!(capped.tokens, Some(0));
+    assert_eq!(capped.time_ms, Some(0));
+
+    // Once `s-open` ends at `now` (inside the 1h window), its reservation becomes its
+    // realized spend counted by end time, even though it started outside the window.
+    c.db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE summons SET status='ended', outcome='returned', ended=?1, requests=1, tokens=250, cost_microusd=3000 WHERE id='s-open'",
+            params![now],
+        )
+        .unwrap();
+    let after_end = c.dispatch("pool_list", json!({})).unwrap();
+    assert_eq!(after_end[0]["requests"]["reserved"], 0, "{after_end}");
+    assert_eq!(after_end[0]["requests"]["spent"], 1, "{after_end}");
+    assert_eq!(after_end[0]["requests"]["remaining"], 1, "{after_end}");
+    assert_eq!(after_end[0]["spent_microusd"], 3000, "{after_end}");
+    assert_eq!(after_end[0]["tokens"]["spent"], 250, "{after_end}");
+
+    // Even if `s-open` is pruned while its epitaph records `ended = now`, its spend still counts.
+    {
+        let mut db = c.db.lock().unwrap();
+        let tx = db.transaction().unwrap();
+        crate::core::epitaphs::write_epitaph(&tx, &c.key, "s-open").unwrap();
+        tx.execute("DELETE FROM summons WHERE id='s-open'", []).unwrap();
+        tx.commit().unwrap();
+    }
+    let after_prune = c.dispatch("pool_list", json!({})).unwrap();
+    assert_eq!(after_prune[0]["requests"]["spent"], 1, "{after_prune}");
+    assert_eq!(after_prune[0]["requests"]["remaining"], 1, "{after_prune}");
+    assert_eq!(after_prune[0]["spent_microusd"], 3000, "{after_prune}");
+
+    // Only once an ended run's end time falls outside the window does it age out.
+    let aged_body = json!({
+        "v": 1, "run": "s-open", "started": old_at, "ended": old_at + 1000,
+        "outcome": "returned", "usage": {"requests": 1, "tokens": 250, "cost_microusd": 3000}
+    });
+    c.db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE epitaphs SET body=?1 WHERE run='s-open'",
+            params![aged_body.to_string()],
+        )
+        .unwrap();
+    let after_age = c.dispatch("pool_list", json!({})).unwrap();
+    assert_eq!(after_age[0]["requests"]["spent"], 0, "{after_age}");
+    assert_eq!(after_age[0]["requests"]["remaining"], 2, "{after_age}");
+}
+
+#[test]
+fn pruning_settled_run_preserves_pool_remainder_and_next_ceiling() {
+    let (_t, c, _f) = core_priced(
+        10.0,
+        "pools:\n  cap:\n    cost: \"$1\"\n    tokens: 10000\n    requests: 10\n    time: 60s\n    every: 1h\n",
+    );
+    let ritual_file = c.paths.state.parent().unwrap().join("reserve10-use1.yaml");
+    std::fs::write(
+        &ritual_file,
+        r#"
+ritual: reserve10-use1
+model: mock/keyword
+mana: {requests: 10, tokens: 5000, cost: "$0.50", time: 30s}
+steps:
+  - id: ask
+    model:
+      instructions: "pick"
+      prompt: "hello world"
+      schema:
+        type: object
+        properties: {choice: {type: string, enum: [hello, other]}}
+        required: [choice]
+return:
+  choice: "${steps.ask.output.choice}"
+"#,
+    )
+    .unwrap();
+
+    let ended = run(&c, &ritual_file);
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(ended["requests"], 1, "{ended}");
+
+    let before = c.dispatch("pool_list", json!({})).unwrap();
+    assert_eq!(before[0]["requests"]["spent"], 1, "{before}");
+    assert_eq!(before[0]["requests"]["remaining"], 9, "{before}");
+
+    // Prune the ended summon row (`days: 0`), leaving its epitaph intact.
+    let pruned = c.dispatch("audit_prune", json!({"days": 0})).unwrap();
+    assert_eq!(pruned["pruned"], 1, "{pruned}");
+    let summon_count: i64 = c
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM summons", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(summon_count, 0);
+
+    // Pool remainder across every dimension must be unchanged by pruning.
+    let after = c.dispatch("pool_list", json!({})).unwrap();
+    assert_eq!(after[0]["spent_microusd"], before[0]["spent_microusd"], "{after}");
+    assert_eq!(after[0]["remaining_microusd"], before[0]["remaining_microusd"], "{after}");
+    for dim in ["requests", "tokens", "time_ms"] {
+        assert_eq!(
+            after[0][dim]["spent"],
+            before[0][dim]["spent"],
+            "dim {dim} spent changed after prune: before={before} after={after}"
+        );
+        assert_eq!(
+            after[0][dim]["remaining"],
+            before[0][dim]["remaining"],
+            "dim {dim} remaining changed after prune: before={before} after={after}"
+        );
+    }
+
+    // The next run's request ceiling must still be 9 (not 0).
+    let own = pools::PoolCaps {
+        cost_microusd: Some(500_000),
+        tokens: Some(5000),
+        requests: Some(10),
+        time_ms: Some(30_000),
+    };
+    let (next_caps, _) =
+        c.draw_pools_caps("s-after-prune", "reserve10-use1", "", "", own, crate::util::PoolKind::Production);
+    assert_eq!(next_caps.requests, Some(9));
+}
+
+#[test]
+fn crash_recovery_finalizes_pool_draw_with_epitaph_hash() {
+    let (_temp, p) = paths();
+    std::fs::create_dir_all(&p.config).unwrap();
+    std::fs::write(
+        p.config.join("config.yaml"),
+        "pools:\n  ops:\n    requests: 4\n    every: 1h\n    warn_at: [50, 80]\n",
+    )
+    .unwrap();
+    let now = crate::util::now_ms();
+    {
+        let c = Core::open(p.clone()).unwrap();
+        let db = c.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, status, started, requests, tokens)
+             VALUES ('s-crashed', 'pooled', 1, 'h1', 'running', ?1, 3, 100)",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pool_draws (summon, pool, reserved, at, reserved_requests)
+             VALUES ('s-crashed', 'ops', 1000, ?1, 4)",
+            params![now],
+        )
+        .unwrap();
+    }
+
+    // Reopen triggers startup crash recovery for `s-crashed`.
+    let recovered = Core::open(p).unwrap();
+    let ep_hash: String = recovered
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM epitaphs WHERE run='s-crashed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!ep_hash.is_empty());
+
+    let audit_entries = recovered.audit_list(json!({"limit": 50})).unwrap();
+    let finished = audit_entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "summon.finished" && e["target"] == "s-crashed")
+        .expect("summon.finished audit entry for interrupted run");
+    assert_eq!(finished["detail"]["epitaph_hash"], ep_hash);
+
+    let draws = recovered.pool_draws(json!({"pool": "ops"})).unwrap();
+    let draw = draws
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["summon"] == "s-crashed")
+        .expect("pool draw for interrupted run");
+    assert_eq!(draw["epitaph_hash"], ep_hash, "crash recovery must link pool draw to epitaph: {draw}");
+
+    // Crash recovery also evaluates pool watermarks (3/4 requests = 75% crosses 50%).
+    let status = recovered.dispatch("pool_list", json!({})).unwrap();
+    let watermarks = status[0]["watermarks"].as_array().unwrap();
+    assert!(
+        watermarks.iter().any(|w| w["dimension"] == "requests" && w["threshold_pct"] == 50),
+        "crash recovery must record crossed pool watermark: {status}"
+    );
+    let events = recovered.dispatch("events", json!({"summon": "s-crashed"})).unwrap();
+    assert!(
+        events.as_array().unwrap().iter().any(|e| e["kind"] == "pool.watermark"),
+        "crash recovery must append pool.watermark event before sealing epitaph: {events}"
+    );
+    assert!(
+        audit_entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "pool.watermark" && e["target"] == "ops"),
+        "crash recovery must audit pool.watermark: {audit_entries}"
+    );
+}

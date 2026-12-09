@@ -65,8 +65,8 @@ Each pool defaults to `warn_at: [50, 80]` (percentages of any declared budget di
 ## How a pool binds
 
 - **At dispatch,** a run's ceiling for each declared dimension (`cost`, `tokens`, `requests`, `time`) becomes the smallest of its own `mana` and the remainder of every pool that matches it. From there the run's meter enforces it like any `mana` cap: work past the ceiling ends the run as `exhausted` (exit `10`).
-- **Remainder** = budget, minus what runs in the window spent, minus what running runs have reserved.
-- **Reservations.** A run reserves its ceiling for each declared dimension when it starts, under one lock, so parallel runs can't overspend `cost`, `tokens`, `requests`, or `time`. When it ends, each reservation becomes its recorded usage. A ritual without a per-run `mana` cap on a dimension reserves the pool's whole remainder while it runs, so set per-run `mana` caps on rituals that share a pool and should run in parallel.
+- **Remainder** = budget, minus what runs that ended within the window spent, minus what still-running runs have reserved (regardless of when they started).
+- **Reservations.** A run reserves its ceiling for each declared dimension when it starts, under one lock, so parallel runs can't overspend `cost`, `tokens`, `requests`, or `time`, and keeps that reservation until it ends even if it runs longer than the window. When it ends, each reservation becomes its recorded usage, counted in the rolling window by when the run ended. A ritual without a per-run `mana` cap on a dimension reserves the pool's whole remainder while it runs, so set per-run `mana` caps on rituals that share a pool and should run in parallel.
 - **Unpriced models are refused under `cost:` pools,** exactly as under `mana.cost`: a run with a cost ceiling refuses a model without a `pricing:` entry, before dispatch. Pools that bound only `tokens`, `requests`, or `time` do not require `pricing:`.
 - **Children draw through their root.** A child run already charges every ancestor's meter.
 - **Free work still runs.** A dry `cost` pool refuses paid model requests and priced operations, not deterministic steps that cost nothing.

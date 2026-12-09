@@ -866,15 +866,7 @@ impl Core {
             // a second crash cannot leave an ended run without its epitaph.
             let mut db = core.db.lock().unwrap();
             let tx = db.transaction().map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE summon = ?1), ?2, 'summon.end', ?3, ?4)",
-                params![id, now_ms(), "interrupted: the core stopped while this summon was running", json!({"outcome": "interrupted"}).to_string()],
-            ).map_err(|e| e.to_string())?;
-            tx.execute(
-                "UPDATE summons SET status='ended', outcome='interrupted', ended=?2, error='the core stopped while this summon was running; completion cannot be established' WHERE id=?1",
-                params![id, now_ms()],
-            ).map_err(|e| e.to_string())?;
-            epitaphs::write_epitaph(&tx, &core.key, &id).map_err(|e| e.to_string())?;
+            let ended_ms = now_ms();
             let (ritual_name, familiar): (String, Option<String>) = tx
                 .query_row(
                     "SELECT ritual, familiar FROM summons WHERE id=?1",
@@ -882,6 +874,20 @@ impl Core {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap_or_else(|_| (String::new(), None));
+            let actor = familiar.unwrap_or_else(|| "local:core".to_string());
+            // Evaluate pool watermarks BEFORE status='ended' so pool.watermark
+            // events can be appended to this run and sealed into its epitaph.
+            pools::check_watermarks_tx(&tx, &core.key, &core.cfg, &id, &actor, ended_ms)
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE summon = ?1), ?2, 'summon.end', ?3, ?4)",
+                params![id, ended_ms, "interrupted: the core stopped while this summon was running", json!({"outcome": "interrupted"}).to_string()],
+            ).map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE summons SET status='ended', outcome='interrupted', ended=?2, error='the core stopped while this summon was running; completion cannot be established' WHERE id=?1",
+                params![id, ended_ms],
+            ).map_err(|e| e.to_string())?;
+            epitaphs::write_epitaph(&tx, &core.key, &id).map_err(|e| e.to_string())?;
             let (ep_seq, ep_hash): (i64, String) = tx
                 .query_row(
                     "SELECT seq, hash FROM epitaphs WHERE run=?1",
@@ -889,7 +895,11 @@ impl Core {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap_or_else(|_| (0, String::new()));
-            let actor = familiar.unwrap_or_else(|| "local:core".to_string());
+            let (petitions, retries) =
+                pools::summon_transaction_metrics_tx(&tx, &id).map_err(|e| e.to_string())?;
+            let shadow_cost_microusd = core.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
+            pools::finalize_draw_tx(&tx, &id, &ep_hash, shadow_cost_microusd)
+                .map_err(|e| e.to_string())?;
             audit::append_audit_tx(
                 &tx,
                 &core.key,
