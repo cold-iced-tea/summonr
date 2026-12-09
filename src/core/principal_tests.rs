@@ -4418,6 +4418,50 @@ fn familiar_same_decision_on_both_channels() {
         std::fs::read_to_string(out_dir.join("agent.txt")).unwrap(),
         "ok"
     );
+
+    // Refused case on both channels: a ritual not on `f`'s allow-list must be
+    // refused identically over a signed frame and over agent.sock.
+    h.inscribe_def(
+        json!({
+            "ritual": "fam-forbidden",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "d",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let nonce2 = new_nonce();
+    let frame2 = seal_request(
+        &fam_key,
+        &h.core.key.public().id(),
+        "invoke",
+        &json!({"target": "fam-forbidden"}),
+        now_ms(),
+        &nonce2,
+    );
+    let reply2 = h.core.handle_signed(&frame2);
+    let signed_err = open_reply(&reply2, &h.core.key.public(), &nonce2)
+        .unwrap()
+        .expect_err("signed invoke of non-allowed ritual must be refused");
+    let agent_err = {
+        let _actor = audit::ActorGuard::enter("agent:uid=1000:pid=4242".into());
+        h.core
+            .dispatch_as(
+                "familiar:f",
+                &["fam-write".to_string()],
+                "invoke",
+                json!({"target": "fam-forbidden"}),
+            )
+            .expect_err("agent.sock invoke of non-allowed ritual must be refused")
+    };
+    assert_eq!(signed_err.code, "not_found", "signed err: {signed_err:?}");
+    assert_eq!(agent_err.code, "not_found", "agent err: {agent_err:?}");
+    assert_eq!(signed_err.code, agent_err.code);
+    assert_eq!(signed_err.message, agent_err.message);
 }
 
 struct HookAfterFirstOp {
@@ -4770,13 +4814,18 @@ fn apply_uses_step_ritual_for_grants_and_principal() {
             json!({"ids": [&pid1], "permit": true, "unbound": true}),
         )
         .unwrap();
-    assert_ne!(
-        d1["decided"][0]["status"], "applied",
-        "without child standing grant, held_grants on child-h4 must refuse apply: {d1}"
+    assert_eq!(
+        d1["decided"][0]["status"], "failed",
+        "without child standing grant, held_grants on child-h4 must fail apply: {d1}"
+    );
+    assert_eq!(
+        d1["decided"][0]["result"]["error"].as_str(),
+        Some(format!("not authorized: no grant covers file.write_text on root={root}").as_str()),
+        "unexpected error reason on first apply: {d1}"
     );
     assert!(!out_dir.join("child.txt").exists());
 
-    // Now grant on child-h4 too, and also verify principal org check uses child-h4.
+    // Now grant on child-h4 too -> owner apply succeeds.
     h.call(
         "grant",
         json!({
@@ -4806,6 +4855,126 @@ fn apply_uses_step_ritual_for_grants_and_principal() {
         std::fs::read_to_string(out_dir.join("child.txt")).unwrap(),
         "from-child"
     );
+
+    // Authorize half of hunt #4: in Active org mode, charter covers BOTH
+    // parent-h4 and child-h4 when the run executes (so the child holds the
+    // write), then is narrowed to cover ONLY parent-h4 (NOT child-h4).
+    // Even though parent-h4 is covered by the charter and child-h4 has its
+    // standing grant, apply must check `step_ritual = child-h4` and refuse
+    // with `stale`.
+    std::fs::remove_file(out_dir.join("child.txt")).unwrap();
+    let org_root = keys::generate();
+    let admin_key = keys::generate();
+    let fam_key = keys::generate();
+    h.call("org_init", json!({"root_key": org_root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &org_root,
+        &org_root,
+        "h4-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    let admin_hash = h
+        .call("org_admit", json!({"charter": admin_c}))
+        .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let both_scope = Scope {
+        rituals: vec!["parent-h4".into(), "child-h4".into()],
+        grants: vec![
+            GrantPattern {
+                ritual: "parent-h4".into(),
+                reagent: "file".into(),
+                action: "write_text".into(),
+                on: BTreeMap::from([("root".into(), root.into())]),
+                into: BTreeMap::new(),
+            },
+            GrantPattern {
+                ritual: "child-h4".into(),
+                reagent: "file".into(),
+                action: "write_text".into(),
+                on: BTreeMap::from([("root".into(), root.into())]),
+                into: BTreeMap::new(),
+            },
+        ],
+        rpc: vec!["invoke".into()],
+    };
+    let fam_c1 = make_charter(
+        &org_root,
+        &admin_key,
+        "h4-fam",
+        Kind::Familiar,
+        &fam_key,
+        Custody::Hosted,
+        "h4-admin",
+        Some(admin_hash.clone()),
+        both_scope,
+        1,
+    );
+    h.call("org_admit", json!({"charter": fam_c1})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let s3 = {
+        let _g = PrincipalGuard::enter(PrincipalId::Familiar("h4-fam".into()));
+        h.core
+            .dispatch("invoke", json!({"target": "parent-h4"}))
+            .unwrap()
+    };
+    h.call("wait", json!({"summon": s3["summon"], "timeout_ms": 10_000}))
+        .unwrap();
+    let pets3 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets3.as_array().unwrap().len(), 1, "{pets3}");
+    let pid3 = pets3[0]["id"].as_str().unwrap().to_string();
+
+    // Narrow h4-fam's charter to cover parent-h4 ONLY (dropping child-h4).
+    let parent_only_scope = Scope {
+        rituals: vec!["parent-h4".into()],
+        grants: vec![GrantPattern {
+            ritual: "parent-h4".into(),
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: BTreeMap::from([("root".into(), root.into())]),
+            into: BTreeMap::new(),
+        }],
+        rpc: vec!["invoke".into()],
+    };
+    let fam_c2 = make_charter(
+        &org_root,
+        &admin_key,
+        "h4-fam",
+        Kind::Familiar,
+        &fam_key,
+        Custody::Hosted,
+        "h4-admin",
+        Some(admin_hash),
+        parent_only_scope,
+        2,
+    );
+    h.call("org_admit", json!({"charter": fam_c2})).unwrap();
+
+    let d3 = h
+        .call(
+            "petition_decide",
+            json!({"ids": [&pid3], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        d3["decided"][0]["status"], "stale",
+        "charter covering parent-h4 but not child-h4 must mark child apply stale: {d3}"
+    );
+    assert_eq!(
+        d3["decided"][0]["result"]["error"].as_str(),
+        Some("outside your scope: limited by h4-fam"),
+        "expected org charter scope refusal on child-h4 apply: {d3}"
+    );
+    assert!(!out_dir.join("child.txt").exists());
 }
 
 #[test]
@@ -4937,6 +5106,55 @@ fn pact_call_run_authorizes_as_pact_principal() {
         std::fs::read_to_string(out_dir.join("from-pact.txt")).unwrap(),
         "pact-ok"
     );
+
+    // Negative case: an operation in a ritual outside the pact's pinned call
+    // tree is refused when running as `PrincipalId::Pact("p-poller")` (whereas
+    // `Owner` would succeed).
+    h.inscribe_def(
+        json!({
+            "ritual": "pact-outside",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": root, "path": "outside.txt", "text": "nope"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "pact-outside",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    let _pact_guard = PrincipalGuard::enter(PrincipalId::Pact("p-poller".into()));
+    let outside_spec: Spec = serde_json::from_value(json!({"target": "pact-outside"})).unwrap();
+    let r_out = h.core.resolve(&outside_spec).unwrap();
+    let (_, run_out, _) = h.core.make_run(r_out, None, None, None);
+    let fin_out = h.core.complete(run_out, false);
+    assert_eq!(
+        fin_out.outcome,
+        Outcome::Failed,
+        "pact principal must be refused on ritual outside pinned call tree: {:?}",
+        fin_out.error
+    );
+    assert!(
+        fin_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("call tree does not include `pact-outside`")),
+        "expected pact call-tree refusal, got: {:?}",
+        fin_out.error
+    );
+    assert!(!out_dir.join("outside.txt").exists());
 }
 
 #[test]
@@ -5016,4 +5234,545 @@ fn on_behalf_revocation_stops_revived_run_and_apply() {
     );
     assert!(out_dir.join("a.txt").exists());
     assert!(!out_dir.join("b.txt").exists());
+
+    // Apply half: hold a write in an owner run with `on_behalf = Operator("bob")`,
+    // then revoke `bob` before permitting. Apply must be refused and marked stale.
+    h.inscribe_def(
+        json!({
+            "ritual": "behalf-held",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "h1",
+                "operation": "file.write_text",
+                "arguments": {"root": root, "path": "held.txt", "text": "held"},
+                "hold": true
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "behalf-held",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        }),
+    )
+    .unwrap();
+    h.call("operator_new", json!({"name": "bob", "role": "agent_runner"}))
+        .unwrap();
+    h.call(
+        "rbac_actor_bind",
+        json!({"actor_id": "operator:bob", "role": "admin"}),
+    )
+    .unwrap();
+
+    let held_spec: Spec = serde_json::from_value(json!({"target": "behalf-held"})).unwrap();
+    let mut r_held = h.core.resolve(&held_spec).unwrap();
+    r_held.on_behalf = Some(PrincipalId::Operator("bob".into()));
+    let (_, run_held, _) = h.core.make_run(r_held, None, None, None);
+    let fin_held = h.core.complete(run_held, false);
+    assert_eq!(fin_held.outcome, Outcome::Returned, "{:?}", fin_held.error);
+
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    let pid = pets[0]["id"].as_str().unwrap().to_string();
+
+    h.call("operator_revoke", json!({"name": "bob"})).unwrap();
+    let decided = h
+        .call(
+            "petition_decide",
+            json!({"ids": [&pid], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        decided["decided"][0]["status"], "stale",
+        "revoking on_behalf operator must mark held-write apply stale: {decided}"
+    );
+    assert!(
+        decided["decided"][0]["result"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("operator `bob` is not active")),
+        "expected on_behalf revocation reason on apply, got: {decided}"
+    );
+    assert!(!out_dir.join("held.txt").exists());
+}
+
+#[test]
+fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
+    // C1: pre-16 DB with an operator-rooted child step's held write; after
+    // migration 16, both the child summon and its petition take `operator:alice`
+    // from the root summon (never `owner`). Revoking `alice` makes permit
+    // refuse and mark the petition stale with a reason.
+    let dir = crate::store::test_support::TempDir::new("summonr-mig16-c1");
+    let base = dir.to_path_buf();
+    let p = Paths {
+        runtime: base.join("run"),
+        state: base.join("state"),
+        config: base.join("config"),
+    };
+    let out_dir = base.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&p.config).unwrap();
+    let root = out_dir.to_str().unwrap().to_string();
+    std::fs::write(p.config.join("config.yaml"), "rbac:\n  enforce: true\n").unwrap();
+
+    let (root_sid, child_sid, pet_id) = {
+        let core = Core::open(p.clone()).unwrap();
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        let child_file = base.join("mig-child.json");
+        std::fs::write(
+            &child_file,
+            serde_json::to_string(&json!({
+                "ritual": "mig-child",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "mig.txt", "text": "from-mig"},
+                    "hold": true
+                }],
+                "return": {"ok": true}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        core.dispatch(
+            "inscribe",
+            json!({"path": child_file.to_str().unwrap(), "replace": false}),
+        )
+        .unwrap();
+        let parent_file = base.join("mig-parent.json");
+        std::fs::write(
+            &parent_file,
+            serde_json::to_string(&json!({
+                "ritual": "mig-parent",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "sub",
+                    "ritual": "mig-child",
+                    "version": 1,
+                    "arguments": {}
+                }],
+                "return": {"ok": true}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        core.dispatch(
+            "inscribe",
+            json!({"path": parent_file.to_str().unwrap(), "replace": false}),
+        )
+        .unwrap();
+        for rname in ["mig-parent", "mig-child"] {
+            core.dispatch(
+                "grant",
+                json!({
+                    "ritual": rname,
+                    "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                    "on": {"root": root}
+                }),
+            )
+            .unwrap();
+        }
+        core.dispatch("operator_new", json!({"name": "alice", "role": "agent_runner"}))
+            .unwrap();
+        core.dispatch(
+            "rbac_actor_bind",
+            json!({"actor_id": "operator:alice", "role": "admin"}),
+        )
+        .unwrap();
+
+        let started = {
+            let _actor = audit::ActorGuard::enter("operator:alice".into());
+            let _op = PrincipalGuard::enter(PrincipalId::Operator("alice".into()));
+            core.dispatch("invoke", json!({"target": "mig-parent"})).unwrap()
+        };
+        let root_sid = started["summon"].as_str().unwrap().to_string();
+        core.dispatch("wait", json!({"summon": root_sid, "timeout_ms": 10_000}))
+            .unwrap();
+        let pets = core.dispatch("petitions", json!({"status": "pending"})).unwrap();
+        assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+        let pet_id = pets[0]["id"].as_str().unwrap().to_string();
+        let child_sid = pets[0]["summon"].as_str().unwrap().to_string();
+        assert_ne!(child_sid, root_sid, "petition must belong to child summon");
+
+        // Roll schema back to pre-16 (drop migration 16 columns, user_version=15).
+        let db = core.db.lock().unwrap();
+        let child_fam: Option<String> = db
+            .query_row("SELECT familiar FROM summons WHERE id=?1", params![child_sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(child_fam, None, "child summon must have familiar=NULL pre-16");
+        for (table, col) in [
+            ("summons", "principal_id"),
+            ("summons", "on_behalf"),
+            ("petitions", "principal_id"),
+            ("petitions", "on_behalf"),
+            ("jobs", "creator"),
+            ("rites", "starter"),
+            ("pacts", "agreed_by"),
+        ] {
+            db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {col};"))
+                .unwrap();
+        }
+        db.pragma_update(None, "user_version", 15i64).unwrap();
+        (root_sid, child_sid, pet_id)
+    };
+
+    // Reopen: migration 16 runs on the pre-16 DB.
+    let core = Core::open(p).unwrap();
+    {
+        let db = core.db.lock().unwrap();
+        let root_pid: Option<String> = db
+            .query_row("SELECT principal_id FROM summons WHERE id=?1", params![root_sid], |r| r.get(0))
+            .unwrap();
+        let child_pid: Option<String> = db
+            .query_row("SELECT principal_id FROM summons WHERE id=?1", params![child_sid], |r| r.get(0))
+            .unwrap();
+        let pet_pid: Option<String> = db
+            .query_row("SELECT principal_id FROM petitions WHERE id=?1", params![pet_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(root_pid.as_deref(), Some("operator:alice"));
+        assert_eq!(child_pid.as_deref(), Some("operator:alice"));
+        assert_eq!(pet_pid.as_deref(), Some("operator:alice"));
+    }
+
+    // Revoke alice, then permit: apply must be refused and petition marked stale.
+    let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+    core.dispatch("operator_revoke", json!({"name": "alice"}))
+        .unwrap();
+    let decided = core
+        .dispatch(
+            "petition_decide",
+            json!({"ids": [&pet_id], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        decided["decided"][0]["status"], "stale",
+        "revoked operator's migrated child held write must be stale: {decided}"
+    );
+    assert!(
+        decided["decided"][0]["result"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("operator `alice` is not active")),
+        "expected operator revocation reason, got: {decided}"
+    );
+    assert!(!out_dir.join("mig.txt").exists());
+}
+
+#[test]
+fn migration_16_normalizes_legacy_operator_with_role_suffix() {
+    // I2: migration 16 normalizes legacy `operator:NAME(role)` values via
+    // `normalize_actor_id` to `operator:NAME` for summons and petitions, so a
+    // migrated legacy row authorizes as that operator.
+    let dir = crate::store::test_support::TempDir::new("summonr-mig16-i2");
+    let base = dir.to_path_buf();
+    let p = Paths {
+        runtime: base.join("run"),
+        state: base.join("state"),
+        config: base.join("config"),
+    };
+    let out_dir = base.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&p.config).unwrap();
+    let root = out_dir.to_str().unwrap().to_string();
+    std::fs::write(p.config.join("config.yaml"), "rbac:\n  enforce: true\n").unwrap();
+
+    let (sid, pet_id) = {
+        let core = Core::open(p.clone()).unwrap();
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        let legacy_file = base.join("legacy-op-ritual.json");
+        std::fs::write(
+            &legacy_file,
+            serde_json::to_string(&json!({
+                "ritual": "legacy-op-ritual",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "legacy.txt", "text": "legacy-ok"},
+                    "hold": true
+                }],
+                "return": {"ok": true}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        core.dispatch(
+            "inscribe",
+            json!({"path": legacy_file.to_str().unwrap(), "replace": false}),
+        )
+        .unwrap();
+        core.dispatch(
+            "grant",
+            json!({
+                "ritual": "legacy-op-ritual",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root}
+            }),
+        )
+        .unwrap();
+        core.dispatch("operator_new", json!({"name": "alice", "role": "agent_runner"}))
+            .unwrap();
+        core.dispatch(
+            "rbac_actor_bind",
+            json!({"actor_id": "operator:alice", "role": "admin"}),
+        )
+        .unwrap();
+
+        let started = {
+            let _actor = audit::ActorGuard::enter("operator:alice(agent_runner)".into());
+            let _op = PrincipalGuard::enter(PrincipalId::Operator("alice".into()));
+            core.dispatch("invoke", json!({"target": "legacy-op-ritual"}))
+                .unwrap()
+        };
+        let sid = started["summon"].as_str().unwrap().to_string();
+        core.dispatch("wait", json!({"summon": sid, "timeout_ms": 10_000}))
+            .unwrap();
+        let pets = core.dispatch("petitions", json!({"status": "pending"})).unwrap();
+        let pet_id = pets[0]["id"].as_str().unwrap().to_string();
+
+        // Roll schema back to pre-16 with a legacy `operator:alice(agent_runner)`
+        // caller string in `summons.familiar`.
+        drop(core);
+        let db = rusqlite::Connection::open(p.db()).unwrap();
+        db.execute("DELETE FROM epitaphs", []).unwrap();
+        db.execute(
+            "UPDATE summons SET familiar='operator:alice(agent_runner)' WHERE id=?1",
+            params![sid],
+        )
+        .unwrap();
+        for (table, col) in [
+            ("summons", "principal_id"),
+            ("summons", "on_behalf"),
+            ("petitions", "principal_id"),
+            ("petitions", "on_behalf"),
+            ("jobs", "creator"),
+            ("rites", "starter"),
+            ("pacts", "agreed_by"),
+        ] {
+            db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {col};"))
+                .unwrap();
+        }
+        db.pragma_update(None, "user_version", 15i64).unwrap();
+        (sid, pet_id)
+    };
+
+    let core = Core::open(p).unwrap();
+    {
+        let db = core.db.lock().unwrap();
+        let sum_pid: Option<String> = db
+            .query_row("SELECT principal_id FROM summons WHERE id=?1", params![sid], |r| r.get(0))
+            .unwrap();
+        let pet_pid: Option<String> = db
+            .query_row("SELECT principal_id FROM petitions WHERE id=?1", params![pet_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sum_pid.as_deref(), Some("operator:alice"));
+        assert_eq!(pet_pid.as_deref(), Some("operator:alice"));
+    }
+
+    let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+    let decided = core
+        .dispatch(
+            "petition_decide",
+            json!({"ids": [&pet_id], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        decided["decided"][0]["status"], "applied",
+        "normalized legacy operator row must authorize and apply: {decided}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("legacy.txt")).unwrap(),
+        "legacy-ok"
+    );
+}
+
+#[test]
+fn acceptance_ritual_runs_as_asked_by_familiar_and_refuses_unbound_or_null() {
+    // I3: `run_acceptance` refuses when no principal is bound (check answers
+    // no), `maybe_accept` refuses NULL `asked_by`, and when `asked_by` is a
+    // familiar, the acceptance ritual runs as that familiar.
+    let h = Home::new("");
+    let acc_json = json!({
+        "ritual": "check-delivery",
+        "inputs": {"delivery": {"type": "object"}},
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "ok",
+            "operation": "data.merge",
+            "arguments": {"left": {"accept": true}, "right": {"reason": "looks good"}}
+        }],
+        "return": {"accept": true, "reason": "looks good"}
+    });
+    h.inscribe_def(acc_json.clone(), false);
+    let acc_source = serde_json::to_string(&acc_json).unwrap();
+    let acc_def = crate::ritual::parse_file(&acc_source).unwrap();
+    let acc_hash = crate::ritual::content_hash(&acc_def);
+
+    let fam_key = keys::generate();
+    h.call(
+        "familiar_add",
+        json!({"name": "acc-fam", "key": fam_key.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "acc-fam", "rituals": ["check-delivery"]}),
+    )
+    .unwrap();
+
+    let callee_key = keys::generate();
+    let terms = crate::pact::Terms {
+        pact: "p-accept".into(),
+        revises: None,
+        caller: h.core.key.public().text(),
+        callee: callee_key.public().text(),
+        witnesses: vec![],
+        ritual: crate::pact::Pinned {
+            name: "remote-work".into(),
+            hash: "0".repeat(64),
+        },
+        inputs: vec![],
+        fixed: serde_json::Map::new(),
+        held_by_caller: vec![],
+        ceilings: Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+        expires: "2099-01-01".into(),
+        checks: crate::pact::Checks {
+            schema: false,
+            ritual: Some(crate::pact::AcceptRitual {
+                name: "check-delivery".into(),
+                source: acc_source,
+                hash: acc_hash,
+            }),
+        },
+        accept: crate::pact::AcceptMode::Owner,
+    };
+    let pact_id = crate::pact::pact_id(&terms);
+
+    // 1. `run_acceptance` with no bound principal must refuse (and
+    //    `acceptance_checks` must answer `accept: false`).
+    {
+        let _clear = PrincipalGuard::clear();
+        assert_eq!(current_principal(), None);
+        let err = h
+            .core
+            .run_acceptance(&terms, &json!({"ok": true}))
+            .expect_err("run_acceptance without a bound principal must refuse");
+        assert!(!err.is_empty());
+        let checks = h.core.acceptance_checks(&terms, None, &json!({"ok": true}));
+        assert_eq!(checks["accept"], false, "unbound check must answer no: {checks}");
+    }
+
+    // Seed caller-side pact row and a Deliver entry for call 1 & call 2.
+    let e_offer = crate::pact::seal_entry(
+        &h.core.key,
+        &pact_id,
+        1,
+        crate::epitaph::ZEROS,
+        crate::pact::Kind::Offer,
+        None,
+        now_ms(),
+        serde_json::to_value(&terms).unwrap(),
+    );
+    let e_deliv1 = crate::pact::seal_entry(
+        &callee_key,
+        &pact_id,
+        2,
+        &e_offer.hash,
+        crate::pact::Kind::Deliver,
+        Some(1),
+        now_ms(),
+        json!({"outcome": "returned", "result": {"ok": true}}),
+    );
+    let e_deliv2 = crate::pact::seal_entry(
+        &callee_key,
+        &pact_id,
+        3,
+        &e_deliv1.hash,
+        crate::pact::Kind::Deliver,
+        Some(2),
+        now_ms(),
+        json!({"outcome": "returned", "result": {"ok": true}}),
+    );
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO pacts (id, name, peer, side, terms, state, created)
+             VALUES (?1, 'p-accept', 'peer-1', 'caller', ?2, 'agreed', ?3)",
+            params![pact_id, serde_json::to_string(&terms).unwrap(), now_ms()],
+        )
+        .unwrap();
+        for (n, s, by) in [
+            (1i64, &e_offer, h.core.key.public().id()),
+            (2i64, &e_deliv1, callee_key.public().id()),
+            (3i64, &e_deliv2, callee_key.public().id()),
+        ] {
+            db.execute(
+                "INSERT INTO pact_entries (pact, n, bytes, sig, hash, by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![pact_id, n, s.bytes, s.sig, s.hash, by],
+            )
+            .unwrap();
+        }
+        // Call 1 has asked_by = NULL (must be refused).
+        db.execute(
+            "INSERT INTO pact_calls (pact, call, state, asked_by, deadline)
+             VALUES (?1, 1, 'delivered', NULL, ?2)",
+            params![pact_id, now_ms() + 60_000],
+        )
+        .unwrap();
+        // Call 2 has asked_by = 'familiar:acc-fam' (must run as Familiar("acc-fam")).
+        db.execute(
+            "INSERT INTO pact_calls (pact, call, state, asked_by, deadline)
+             VALUES (?1, 2, 'delivered', 'familiar:acc-fam', ?2)",
+            params![pact_id, now_ms() + 60_000],
+        )
+        .unwrap();
+    }
+
+    // 2. `maybe_accept` with NULL `asked_by` must refuse.
+    let null_err = h
+        .core
+        .maybe_accept(&pact_id, 1)
+        .expect_err("maybe_accept must refuse NULL asked_by");
+    assert_eq!(null_err.code, "not_authorized", "{null_err:?}");
+
+    // 3. `maybe_accept` with `asked_by = familiar:acc-fam` runs the acceptance
+    //    ritual as `Familiar("acc-fam")`.
+    {
+        let _clear = PrincipalGuard::clear();
+        h.core
+            .maybe_accept(&pact_id, 2)
+            .expect("maybe_accept for familiar:acc-fam should succeed");
+    }
+    let acc_principal: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id FROM summons WHERE ritual='check-delivery' ORDER BY started DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("acceptance summon should be recorded");
+    assert_eq!(
+        acc_principal.as_deref(),
+        Some("familiar:acc-fam"),
+        "acceptance ritual must run as asked_by familiar"
+    );
 }

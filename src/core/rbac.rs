@@ -1266,7 +1266,7 @@ stages:
     }
 
     #[test]
-    fn owner_started_held_write_under_rbac_enforce_falls_back_to_local_owner() {
+    fn owner_started_held_write_under_rbac_enforce_authorizes_as_owner() {
         let home = super::test_home::Home::new("rbac:\n  enforce: true\n");
         let out_dir = home.root.join("out");
         std::fs::create_dir_all(&out_dir).unwrap();

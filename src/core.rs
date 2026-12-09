@@ -2179,11 +2179,16 @@ fn migrate_schema(
 /// `rites.starter`, and `pacts.agreed_by`.
 ///
 /// Backfill:
-/// - `summons.principal_id` is populated from legacy `summons.familiar`:
-///   `NULL` or `""` becomes `"owner"`, values that parse as a `PrincipalId`
-///   keep their canonical form, other values that are valid familiar names
-///   become `"familiar:<value>"`, and any remaining unparseable values stay
-///   `NULL` (counted in a startup log line). `summons.on_behalf` stays `NULL`.
+/// - Root `summons.principal_id` is populated from legacy `summons.familiar`:
+///   `NULL` or `""` becomes `"owner"`, legacy `operator:NAME(role)` values are
+///   normalized via `Core::normalize_actor_id` to `operator:NAME`, values that
+///   parse as a `PrincipalId` keep their canonical form, other values that are
+///   valid familiar names become `"familiar:<value>"`, and any remaining
+///   unparseable values stay `NULL` (counted in a startup log line).
+///   `summons.on_behalf` stays `NULL`.
+/// - Child `summons` and `petitions` walk `parent` to the root summon (like
+///   `Core::owner_of`) and inherit the root's `principal_id` and `on_behalf`
+///   (never `"owner"` for a child of a non-owner or orphaned run).
 /// - `jobs.creator`, `rites.starter`, and `pacts.agreed_by` stay `NULL` for
 ///   existing rows, where `NULL` means "recorded before principals".
 fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -2195,22 +2200,51 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "rites", "starter", "TEXT")?;
     add_column(tx, "pacts", "agreed_by", "TEXT")?;
 
-    let rows: Vec<(String, Option<String>)> = {
+    struct SummonRow {
+        parent: Option<String>,
+        familiar: Option<String>,
+        principal_id: Option<String>,
+        on_behalf: Option<String>,
+    }
+
+    let mut summons: HashMap<String, SummonRow> = {
         let mut stmt = tx
-            .prepare("SELECT id, familiar FROM summons WHERE principal_id IS NULL")
+            .prepare("SELECT id, parent, familiar, principal_id, on_behalf FROM summons")
             .map_err(|e| e.to_string())?;
         let mapped = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    SummonRow {
+                        parent: r.get::<_, Option<String>>(1)?,
+                        familiar: r.get::<_, Option<String>>(2)?,
+                        principal_id: r.get::<_, Option<String>>(3)?,
+                        on_behalf: r.get::<_, Option<String>>(4)?,
+                    },
+                ))
+            })
             .map_err(|e| e.to_string())?;
-        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        mapped.collect::<Result<HashMap<_, _>, _>>().map_err(|e| e.to_string())?
     };
 
     let mut unparsed: usize = 0;
-    for (id, familiar) in rows {
+
+    // Pass 1: backfill root summons from their own `familiar` column,
+    // normalizing legacy `operator:NAME(role)` values via `normalize_actor_id`.
+    let root_ids: Vec<String> = summons
+        .iter()
+        .filter(|(_, row)| {
+            row.parent.as_deref().is_none_or(str::is_empty) && row.principal_id.is_none()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in root_ids {
+        let familiar = summons.get(&id).and_then(|r| r.familiar.clone());
         let backfilled = match familiar.as_deref() {
             None | Some("") => Some(principal::PrincipalId::Owner.to_string()),
             Some(raw) => {
-                if let Some(p) = principal::PrincipalId::parse(raw) {
+                let normalized = Core::normalize_actor_id(raw);
+                if let Some(p) = principal::PrincipalId::parse(&normalized) {
                     Some(p.to_string())
                 } else if familiars::valid_name(raw).is_ok() {
                     Some(principal::PrincipalId::Familiar(raw.to_string()).to_string())
@@ -2226,17 +2260,73 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
                 params![id, pid],
             )
             .map_err(|e| e.to_string())?;
+            if let Some(row) = summons.get_mut(&id) {
+                row.principal_id = Some(pid);
+            }
         }
     }
 
-    tx.execute(
-        "UPDATE petitions
-         SET principal_id = (SELECT principal_id FROM summons WHERE summons.id = petitions.summon),
-             on_behalf = (SELECT on_behalf FROM summons WHERE summons.id = petitions.summon)
-         WHERE principal_id IS NULL AND summon != ''",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
+    // Helper: walk `parent` links to the root summon (bounded at 64 hops, like `owner_of`).
+    let root_principals = |start: &str, map: &HashMap<String, SummonRow>| -> Option<(Option<String>, Option<String>)> {
+        let mut cur = start;
+        for _ in 0..64 {
+            let row = map.get(cur)?;
+            match row.parent.as_deref().filter(|p| !p.is_empty()) {
+                Some(p) => cur = p,
+                None => return Some((row.principal_id.clone(), row.on_behalf.clone())),
+            }
+        }
+        None
+    };
+
+    // Pass 2: backfill child summons from their root summon (never defaulting
+    // to `"owner"` for a child of a non-owner or orphaned run).
+    let child_ids: Vec<String> = summons
+        .iter()
+        .filter(|(_, row)| {
+            row.parent.as_deref().is_some_and(|p| !p.is_empty()) && row.principal_id.is_none()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in child_ids {
+        let Some((pid, ob)) = root_principals(&id, &summons) else {
+            unparsed += 1;
+            continue;
+        };
+        if pid.is_some() || ob.is_some() {
+            tx.execute(
+                "UPDATE summons SET principal_id=?2, on_behalf=?3 WHERE id=?1",
+                params![id, pid, ob],
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(row) = summons.get_mut(&id) {
+                row.principal_id = pid;
+                row.on_behalf = ob;
+            }
+        }
+    }
+
+    // Pass 3: backfill petitions from the root summon of `petitions.summon`.
+    let pet_rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, summon FROM petitions WHERE principal_id IS NULL AND summon != ''")
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (pet_id, summon_id) in pet_rows {
+        if let Some((pid, ob)) = root_principals(&summon_id, &summons) {
+            if pid.is_some() || ob.is_some() {
+                tx.execute(
+                    "UPDATE petitions SET principal_id=?2, on_behalf=?3 WHERE id=?1",
+                    params![pet_id, pid, ob],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
 
     #[cfg(test)]
     LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = None);

@@ -196,6 +196,7 @@ impl Core {
     /// `run.on_behalf` when continuing earlier work (`revive`/`recast`). Both
     /// checks consult current store rows so revocations take effect at the
     /// next operation.
+    #[allow(dead_code)]
     pub(crate) fn authorize_run_act(
         &self,
         run: &Run,
@@ -407,120 +408,40 @@ impl Run {
         self.core.emit_with(&self.id, kind, &text.into(), data, false);
     }
 
-    /// Pre-execution principal guard: verifies via `Core::authorize_run_act`
+    /// Pre-execution principal guard: verifies via `Core::authorize_op_grants`
     /// that the run's recorded principal (and `on_behalf`, when present)
     /// currently permit the requested reagent operation on this step's own
     /// ritual before any side effects, probes, petitions, or fences occur.
     /// Denials are recorded to the tamper-evident `audit_log` and emitted as
     /// `rbac.denied` events.
     fn guard_reagent_rbac(&self, sid: &str, op: &str, effect: &str) -> Result<Vec<Grant>, Fail> {
-        use crate::core::principal::Act;
         let (reagent, op_action) = op
             .split_once('.')
             .ok_or_else(|| Fail::Denied(format!("bad reagent operation `{op}`")))?;
-        let record_denial = |denied: &crate::core::principal::PrincipalId, reason: String| -> Fail {
-            let actor = denied.to_string();
-            let audit_action = match self.core.org_mode() {
-                Ok(crate::core::org::OrgMode::Active) | Err(_) => "org.denied",
-                Ok(crate::core::org::OrgMode::Off | crate::core::org::OrgMode::Initialized) => {
-                    "rbac.reagent_denied"
-                }
-            };
-            let event_text = format!("{sid}: {op} denied by RBAC ({reason})");
-            self.core.record_audit_and_event(
-                &self.id,
-                &actor,
-                audit_action,
-                op,
-                "denied",
-                json!({
-                    "summon": self.id,
-                    "ritual": self.root_ritual,
-                    "step": sid,
-                    "effect": effect,
-                    "reason": reason,
-                }),
-                "rbac.denied",
-                &event_text,
-                json!({"step": sid, "operation": op, "actor": actor, "reason": reason}),
-            );
-            Fail::Denied(format!(
-                "actor `{actor}` is not permitted to invoke `{op}`: {reason}"
-            ))
+        let audit = crate::core::principal::OpAuditCtx {
+            summon: &self.id,
+            ritual: &self.root_ritual,
+            step: sid,
+            petition: None,
+            emit_event: true,
         };
-        let step_ritual = self.def.ritual.as_str();
-        if effect == "pure" {
-            let need = reagent::need(reagent, op_action, &[], &[]);
-            let act = Act::Op {
-                ritual: step_ritual,
-                need: &need,
+        self.core
+            .authorize_op_grants(
+                &self.principal,
+                self.on_behalf.as_ref(),
+                &self.def.ritual,
+                op,
+                reagent,
+                op_action,
                 effect,
-            };
-            if let Err((denied, err)) =
-                self.core
-                    .authorize_principals(&self.principal, self.on_behalf.as_ref(), &act)
-            {
-                return Err(record_denial(denied, err.message));
-            }
-            return Ok(self.grants.as_ref().clone());
-        }
-        let matching: Vec<&Grant> = self
-            .grants
-            .iter()
-            .filter(|g| g.reagent == reagent && g.action == op_action)
-            .collect();
-        if !matching.is_empty() {
-            let mut any_ok = false;
-            let mut last_denied = None;
-            for g in matching {
-                let act = Act::Op {
-                    ritual: step_ritual,
-                    need: g,
-                    effect,
-                };
-                match self
-                    .core
-                    .authorize_principals(&self.principal, self.on_behalf.as_ref(), &act)
-                {
-                    Ok(()) => any_ok = true,
-                    Err((denied, err)) => last_denied = Some((denied, err.message)),
-                }
-            }
-            if !any_ok {
-                let (denied, reason) = last_denied.unwrap();
-                return Err(record_denial(denied, reason));
-            }
-        } else {
-            let need = reagent::need(reagent, op_action, &[], &[]);
-            let act = Act::Op {
-                ritual: step_ritual,
-                need: &need,
-                effect,
-            };
-            if let Err((denied, err)) =
-                self.core
-                    .authorize_principals(&self.principal, self.on_behalf.as_ref(), &act)
-            {
-                return Err(record_denial(denied, err.message));
-            }
-        }
-        let allowed: Vec<Grant> = self
-            .grants
-            .iter()
-            .filter(|g| {
-                let g_effect = reagent::tool_meta(Some(&self.core.cfg), &g.reagent, &g.action)
-                    .map(|t| t.effect)
-                    .unwrap_or("write");
-                let act = Act::Op {
-                    ritual: step_ritual,
-                    need: g,
-                    effect: g_effect,
-                };
-                self.core.authorize_run_act(self, &act).is_ok()
+                &self.grants,
+                &audit,
+            )
+            .map_err(|(denied, reason)| {
+                Fail::Denied(format!(
+                    "actor `{denied}` is not permitted to invoke `{op}`: {reason}"
+                ))
             })
-            .cloned()
-            .collect();
-        Ok(allowed)
     }
 
     fn check_run_model_authority(&self, sid: &str, model: &str) -> Result<(), Fail> {

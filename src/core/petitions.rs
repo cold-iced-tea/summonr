@@ -679,83 +679,29 @@ impl Core {
                 .operation
                 .split_once('.')
                 .ok_or_else(|| Fail::Failed(format!("bad operation `{}`", pet.operation)))?;
-            let audit_denial = |denied: &principal::PrincipalId, reason: String| -> Fail {
-                let actor_id = denied.to_string();
-                let audit_action = match self.org_mode() {
-                    Ok(super::org::OrgMode::Active) | Err(_) => "org.denied",
-                    Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {
-                        "rbac.reagent_denied"
-                    }
-                };
-                self.record_audit_as(
-                    &actor_id,
-                    audit_action,
-                    &pet.operation,
-                    "denied",
-                    json!({
-                        "petition": pet.id,
-                        "summon": pet.summon,
-                        "ritual": pet.ritual,
-                        "step": pet.step,
-                        "effect": pet.effect,
-                        "reason": reason,
-                    }),
-                );
-                Fail::Stale {
-                    current: None,
-                    message: reason,
-                }
+            let audit = principal::OpAuditCtx {
+                summon: &pet.summon,
+                ritual: &pet.ritual,
+                step: &pet.step,
+                petition: Some(&pet.id),
+                emit_event: false,
             };
-            let matching: Vec<&Grant> = grants
-                .iter()
-                .filter(|g| g.reagent == reagent_name && g.action == op_action)
-                .collect();
-            if !matching.is_empty() {
-                let mut any_ok = false;
-                let mut last_denied = None;
-                for g in matching {
-                    let act = principal::Act::Op {
-                        ritual: &step_ritual,
-                        need: g,
-                        effect: &pet.effect,
-                    };
-                    match self.authorize_principals(&principal, on_behalf.as_ref(), &act) {
-                        Ok(()) => any_ok = true,
-                        Err((denied, err)) => last_denied = Some((denied, err.message)),
-                    }
-                }
-                if !any_ok {
-                    let (denied, reason) = last_denied.unwrap();
-                    return Err(audit_denial(denied, reason));
-                }
-            } else {
-                let need = reagent::need(reagent_name, op_action, &[], &[]);
-                let act = principal::Act::Op {
-                    ritual: &step_ritual,
-                    need: &need,
-                    effect: &pet.effect,
-                };
-                if let Err((denied, err)) =
-                    self.authorize_principals(&principal, on_behalf.as_ref(), &act)
-                {
-                    return Err(audit_denial(denied, err.message));
-                }
-            }
-            let grants: Vec<Grant> = grants
-                .into_iter()
-                .filter(|g| {
-                    let g_effect = reagent::tool_meta(Some(&self.cfg), &g.reagent, &g.action)
-                        .map(|t| t.effect)
-                        .unwrap_or("write");
-                    let act = principal::Act::Op {
-                        ritual: &step_ritual,
-                        need: g,
-                        effect: g_effect,
-                    };
-                    self.authorize_principals(&principal, on_behalf.as_ref(), &act)
-                        .is_ok()
-                })
-                .collect();
+            let grants = self
+                .authorize_op_grants(
+                    &principal,
+                    on_behalf.as_ref(),
+                    &step_ritual,
+                    &pet.operation,
+                    reagent_name,
+                    op_action,
+                    &pet.effect,
+                    &grants,
+                    &audit,
+                )
+                .map_err(|(_, message)| Fail::Stale {
+                    current: None,
+                    message,
+                })?;
             let selected = Mutex::new(pet.selection.clone());
             let auth = reagent::Authority {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,

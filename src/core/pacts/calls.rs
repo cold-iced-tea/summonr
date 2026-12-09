@@ -873,10 +873,8 @@ impl Core {
     }
 
     /// Run the caller's acceptance ritual from the source in the terms.
-    pub(super) fn run_acceptance(self: &Arc<Self>, t: &Terms, result: &Value) -> Result<(bool, String), String> {
-        let _fallback_principal = super::principal::current_principal().is_none().then(|| {
-            super::principal::PrincipalGuard::enter(super::principal::PrincipalId::Owner)
-        });
+    pub(in crate::core) fn run_acceptance(self: &Arc<Self>, t: &Terms, result: &Value) -> Result<(bool, String), String> {
+        super::principal::require_principal().map_err(|e| e.message)?;
         let r = t.checks.ritual.as_ref().ok_or("no acceptance ritual")?;
         let def = crate::ritual::parse_file(&r.source)?;
         if crate::ritual::content_hash(&def) != r.hash {
@@ -906,7 +904,7 @@ impl Core {
     }
 
     /// Caller: a delivery is settled; judge it, or ask the owner to.
-    pub(super) fn maybe_accept(self: &Arc<Self>, pact: &str, call: i64) -> Result<(), RpcErr> {
+    pub(in crate::core) fn maybe_accept(self: &Arc<Self>, pact: &str, call: i64) -> Result<(), RpcErr> {
         let row = self.pact_row(pact)?;
         let (t, thread) = {
             let db = self.db.lock().unwrap();
@@ -940,9 +938,10 @@ impl Core {
             .map_err(sql)?
             .flatten();
         let caller_principal = match asked_by.as_deref() {
-            None | Some("" | "owner") => super::principal::PrincipalId::Owner,
+            Some("" | "owner") => super::principal::PrincipalId::Owner,
             Some(raw) => super::principal::PrincipalId::parse(raw)
                 .ok_or_else(|| RpcErr::new("not_authorized", 4, format!("unparseable call principal `{raw}`")))?,
+            None => return Err(RpcErr::new("not_authorized", 4, "pact call has no recorded principal")),
         };
         let _principal = super::principal::PrincipalGuard::enter(caller_principal);
         let checks = self.acceptance_checks(&t, schema.as_ref(), &result);

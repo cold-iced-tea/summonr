@@ -981,9 +981,8 @@ fn narrowed_parent_stops_running_familiar() {
     let maria = keys::generate();
     let scribe = keys::generate();
 
-    let def_json = json!({
+    let def: Ritual = serde_json::from_value(json!({
         "ritual": "two-step-mail",
-        "reagents": {"mail": {"select": ["search", "locate"]}},
         "mana": {"requests": 0, "time": "1m"},
         "requires": [
             {"reagent": "mail", "action": "search", "on": {"folder": "Inbox"}},
@@ -994,26 +993,8 @@ fn narrowed_parent_stops_running_familiar() {
             {"id": "s1", "operation": "mail.locate", "arguments": {"message": "001"}}
         ],
         "return": {"ok": true}
-    });
-    h.inscribe_def(def_json.clone(), false);
-    h.call(
-        "grant",
-        json!({
-            "ritual": "two-step-mail",
-            "scopes": [{"reagent": "mail", "select": ["search"]}],
-            "on": {"folder": "Inbox"}
-        }),
-    )
+    }))
     .unwrap();
-    h.call(
-        "grant",
-        json!({
-            "ritual": "two-step-mail",
-            "scopes": [{"reagent": "mail", "select": ["locate"]}]
-        }),
-    )
-    .unwrap();
-    let def: Ritual = serde_json::from_value(def_json).unwrap();
     let grants: Vec<Grant> = def
         .requires
         .iter()

@@ -1097,4 +1097,283 @@ impl Core {
             ))),
         }
     }
+
+    fn prepare_op_check(
+        &self,
+        who: &PrincipalId,
+        ritual: &str,
+        effect: &str,
+    ) -> Result<OpCheck, RpcErr> {
+        match who {
+            PrincipalId::Owner | PrincipalId::Agent => Ok(OpCheck::AllowAll),
+            PrincipalId::Familiar(name) => {
+                if self.familiar_allowed_by_name(name).is_none() {
+                    return Err(deny(format!("familiar `{name}` is not active")));
+                }
+                if self.org_active()? {
+                    let principal = format!("familiar:{name}");
+                    let chain = {
+                        let db = self.db.lock().unwrap();
+                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
+                    };
+                    if effect == "pure" {
+                        return Ok(OpCheck::AllowAll);
+                    }
+                    if ritual != "*" {
+                        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
+                    }
+                    Ok(OpCheck::OrgChain(chain))
+                } else {
+                    Ok(OpCheck::AllowAll)
+                }
+            }
+            PrincipalId::Operator(name) => {
+                if self.operator_role_by_name(name).is_none() {
+                    return Err(deny(format!("operator `{name}` is not active")));
+                }
+                let principal = format!("operator:{name}");
+                if self.org_active()? {
+                    let chain = {
+                        let db = self.db.lock().unwrap();
+                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
+                    };
+                    if effect == "pure" {
+                        return Ok(OpCheck::AllowAll);
+                    }
+                    if ritual != "*" {
+                        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
+                    }
+                    Ok(OpCheck::OrgChain(chain))
+                } else if effect == "pure" {
+                    Ok(OpCheck::AllowAll)
+                } else {
+                    Ok(OpCheck::Rbac(self.actor_context_for(&principal)))
+                }
+            }
+            PrincipalId::Pact(name) => {
+                let terms = self.live_callee_pact_terms(name, true)?;
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let in_tree = !ritual.contains('*')
+                    && call_tree
+                        .iter()
+                        .any(|r| crate::scope::pattern_covers(r, ritual));
+                if !in_tree {
+                    return Err(deny(format!(
+                        "pact `{name}` pins `{}` (call tree does not include `{ritual}`)",
+                        terms.ritual.name
+                    )));
+                }
+                if effect == "pure" {
+                    return Ok(OpCheck::AllowAll);
+                }
+                if terms.ceilings.per_call.tool_calls == Some(0)
+                    || terms.ceilings.total.tool_calls == Some(0)
+                {
+                    return Err(deny(format!("pact `{name}` does not allow tool calls")));
+                }
+                let standing = self
+                    .grants_for(&terms.ritual.name, &terms.ritual.hash)
+                    .map_err(|e| deny(e.message))?;
+                Ok(OpCheck::PactGrants {
+                    name: name.clone(),
+                    standing,
+                })
+            }
+        }
+    }
+
+    fn check_op_grant(
+        &self,
+        check: &OpCheck,
+        ritual: &str,
+        need: &Grant,
+        effect: &str,
+    ) -> Result<(), RpcErr> {
+        if effect == "pure" {
+            return Ok(());
+        }
+        match check {
+            OpCheck::AllowAll => Ok(()),
+            OpCheck::OrgChain(chain) => {
+                let norm = normalize_grant(need);
+                Self::org_scope_allows(
+                    chain,
+                    OrgPerm::Grant {
+                        ritual,
+                        need: &norm,
+                    },
+                )
+                .map_err(deny)
+            }
+            OpCheck::Rbac(ctx) => {
+                let action = if effect == "read" {
+                    PermissionAction::Read
+                } else {
+                    PermissionAction::Write
+                };
+                let op = format!("{}.{}", need.reagent, need.action);
+                match self.authorize_reagent(Some(ctx), &op, action) {
+                    RbacDecision::Allow { .. } => Ok(()),
+                    RbacDecision::Deny { reason } => Err(deny(reason)),
+                }
+            }
+            OpCheck::PactGrants { name, standing } => {
+                let norm = normalize_grant(need);
+                if standing.iter().any(|g| g.covers(&norm)) {
+                    Ok(())
+                } else {
+                    Err(deny(format!(
+                        "pact `{name}` lacks standing grant for `{}.{}`",
+                        need.reagent, need.action
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Authorize a reagent operation on `step_ritual` against the run's own
+    /// `grants`, checking `principal` and (when `Some`) `on_behalf`.
+    ///
+    /// Shared by `exec.rs::guard_reagent_rbac` and `petitions.rs::apply_held_write`.
+    /// Per-operation invariants (principal liveness, live org charter chain,
+    /// RBAC actor context, callee pact terms / pinned call tree / standing
+    /// grants) are hoisted once per principal instead of recomputed per grant.
+    /// In Active org mode, charter coverage is checked against the run's own
+    /// `grants` for `step_ritual` (no standing-grant lookup on latest version).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn authorize_op_grants<'p>(
+        &self,
+        principal: &'p PrincipalId,
+        on_behalf: Option<&'p PrincipalId>,
+        step_ritual: &str,
+        op: &str,
+        reagent: &str,
+        op_action: &str,
+        effect: &str,
+        grants: &[Grant],
+        audit: &OpAuditCtx<'_>,
+    ) -> Result<Vec<Grant>, (&'p PrincipalId, String)> {
+        let record_denial = |denied: &'p PrincipalId, reason: String| -> (&'p PrincipalId, String) {
+            let actor = denied.to_string();
+            let audit_action = match self.org_mode() {
+                Ok(OrgMode::Active) | Err(_) => "org.denied",
+                Ok(OrgMode::Off | OrgMode::Initialized) => "rbac.reagent_denied",
+            };
+            let mut detail = serde_json::json!({
+                "summon": audit.summon,
+                "ritual": audit.ritual,
+                "step": audit.step,
+                "effect": effect,
+                "reason": reason,
+            });
+            if let Some(pid) = audit.petition {
+                detail["petition"] = serde_json::json!(pid);
+            }
+            if audit.emit_event {
+                let event_text = format!("{}: {op} denied by RBAC ({reason})", audit.step);
+                self.record_audit_and_event(
+                    audit.summon,
+                    &actor,
+                    audit_action,
+                    op,
+                    "denied",
+                    detail,
+                    "rbac.denied",
+                    &event_text,
+                    serde_json::json!({
+                        "step": audit.step,
+                        "operation": op,
+                        "actor": actor,
+                        "reason": reason,
+                    }),
+                );
+            } else {
+                self.record_audit_as(&actor, audit_action, op, "denied", detail);
+            }
+            (denied, reason)
+        };
+
+        let check_p = match self.prepare_op_check(principal, step_ritual, effect) {
+            Ok(c) => c,
+            Err(err) => return Err(record_denial(principal, err.message)),
+        };
+        let check_ob = match on_behalf {
+            Some(behalf) => match self.prepare_op_check(behalf, step_ritual, effect) {
+                Ok(c) => Some((behalf, c)),
+                Err(err) => return Err(record_denial(behalf, err.message)),
+            },
+            None => None,
+        };
+
+        if effect == "pure" {
+            return Ok(grants.to_vec());
+        }
+
+        let check_both = |need: &Grant, eff: &str| -> Result<(), (&'p PrincipalId, String)> {
+            if let Err(err) = self.check_op_grant(&check_p, step_ritual, need, eff) {
+                return Err((principal, err.message));
+            }
+            if let Some((behalf, ref c)) = check_ob {
+                if let Err(err) = self.check_op_grant(c, step_ritual, need, eff) {
+                    return Err((behalf, err.message));
+                }
+            }
+            Ok(())
+        };
+
+        let matching: Vec<&Grant> = grants
+            .iter()
+            .filter(|g| g.reagent == reagent && g.action == op_action)
+            .collect();
+        if !matching.is_empty() {
+            let mut any_ok = false;
+            let mut last_denied = None;
+            for g in matching {
+                match check_both(g, effect) {
+                    Ok(()) => any_ok = true,
+                    Err(e) => last_denied = Some(e),
+                }
+            }
+            if !any_ok {
+                let (denied, reason) = last_denied.unwrap();
+                return Err(record_denial(denied, reason));
+            }
+        } else {
+            let need = crate::reagent::need(reagent, op_action, &[], &[]);
+            if let Err((denied, reason)) = check_both(&need, effect) {
+                return Err(record_denial(denied, reason));
+            }
+        }
+
+        let allowed: Vec<Grant> = grants
+            .iter()
+            .filter(|g| {
+                let g_effect = crate::reagent::tool_meta(Some(&self.cfg), &g.reagent, &g.action)
+                    .map(|t| t.effect)
+                    .unwrap_or("write");
+                check_both(g, g_effect).is_ok()
+            })
+            .cloned()
+            .collect();
+        Ok(allowed)
+    }
+}
+
+/// Audit context for `Core::authorize_op_grants`.
+pub(crate) struct OpAuditCtx<'a> {
+    pub(crate) summon: &'a str,
+    pub(crate) ritual: &'a str,
+    pub(crate) step: &'a str,
+    pub(crate) petition: Option<&'a str>,
+    pub(crate) emit_event: bool,
+}
+
+enum OpCheck {
+    AllowAll,
+    OrgChain(Vec<crate::charter::Charter>),
+    Rbac(super::rbac::ActorContext),
+    PactGrants {
+        name: String,
+        standing: Vec<Grant>,
+    },
 }
