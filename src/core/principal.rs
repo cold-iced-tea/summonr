@@ -9,6 +9,7 @@ use super::operators::OperatorRole;
 use super::org::{OrgMode, OrgPerm};
 use super::rbac::{PermissionAction, RbacDecision};
 use super::Core;
+use crate::keys::PublicKey;
 use crate::ritual::{has_directory_roots, normalize_grant_path, Floor, Grant, Step};
 use crate::rpc::RpcErr;
 use rusqlite::{params, OptionalExtension};
@@ -66,34 +67,35 @@ impl fmt::Display for PrincipalId {
 
 thread_local! {
     static CURRENT_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
-    static CURRENT_COUNTERPARTY_PEER: RefCell<Option<String>> = const { RefCell::new(None) };
+    static CURRENT_COUNTERPARTY_KEY: RefCell<Option<PublicKey>> = const { RefCell::new(None) };
 }
 
-/// RAII guard that records the authenticated counterparty peer name for the
-/// lifetime of a counterparty request so `authorize_pact` can verify the pact
-/// row's `peer` matches the connection's peer.
-pub(crate) struct CounterpartyPeerGuard {
-    prev: Option<String>,
+/// RAII guard that records the authenticated counterparty's public key for the
+/// lifetime of a counterparty request so `authorize_pact` can verify the
+/// connection's key against the pact terms (`other_key` / `witnesses`) without
+/// relying on peer labels.
+pub(crate) struct CounterpartyKeyGuard {
+    prev: Option<PublicKey>,
 }
 
-impl CounterpartyPeerGuard {
-    pub(crate) fn enter(peer: String) -> Self {
-        let prev = CURRENT_COUNTERPARTY_PEER.with(|c| c.borrow_mut().replace(peer));
+impl CounterpartyKeyGuard {
+    pub(crate) fn enter(key: PublicKey) -> Self {
+        let prev = CURRENT_COUNTERPARTY_KEY.with(|c| c.borrow_mut().replace(key));
         Self { prev }
     }
 }
 
-impl Drop for CounterpartyPeerGuard {
+impl Drop for CounterpartyKeyGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
-        CURRENT_COUNTERPARTY_PEER.with(|c| {
+        CURRENT_COUNTERPARTY_KEY.with(|c| {
             *c.borrow_mut() = prev;
         });
     }
 }
 
-pub(crate) fn current_counterparty_peer() -> Option<String> {
-    CURRENT_COUNTERPARTY_PEER.with(|c| c.borrow().clone())
+pub(crate) fn current_counterparty_key() -> Option<PublicKey> {
+    CURRENT_COUNTERPARTY_KEY.with(|c| *c.borrow())
 }
 
 /// RAII guard that binds the current thread's `PrincipalId` for the lifetime
@@ -225,20 +227,18 @@ fn normalize_grant(need: &Grant) -> Grant {
     norm
 }
 
-/// Counterparty wire RPC methods that `dispatch_counterparty` allows.
-const PACT_RPC_METHODS: &[&str] = &[
-    "pact_post",
-    "pact_sync",
-    "pact_offer",
-    "pact_offers",
-    "pact_rehearse",
-];
-
 impl Core {
     /// Single authorization gate for every principal and every act, implemented
     /// over today's stores through per-principal adapters (Phase 1).
     #[allow(dead_code)] // Wired into entry points and runtime in Tasks 4-7.
     pub(crate) fn authorize(&self, who: &PrincipalId, act: &Act<'_>) -> Result<(), RpcErr> {
+        if let Act::Run { ritual } = act {
+            if !matches!(who, PrincipalId::Owner) && super::is_path(ritual) {
+                return Err(deny(format!(
+                    "ritual file target `{ritual}` requires the owner"
+                )));
+            }
+        }
         match who {
             PrincipalId::Owner => Self::authorize_owner(act),
             PrincipalId::Agent => Self::authorize_agent(act),
@@ -272,9 +272,10 @@ impl Core {
         OperatorRole::parse(&role_s).ok()
     }
 
-    /// Whether granting `atom` on `ritual` would lower an approval floor or
-    /// open write targets relative to existing stored grants on `ritual`
-    /// (mirrors `grants.rs:426-456`).
+    /// Whether granting effective `atom` (after the handler's `hold` and
+    /// `open_targets` defaulting in `grants.rs:442-455`) on `ritual` would
+    /// lower an approval floor or open write targets relative to existing
+    /// stored grants on `ritual`.
     fn atom_lowers_or_opens(&self, ritual: &str, atom: &Grant) -> Result<bool, RpcErr> {
         let prior_rows: Vec<Grant> = {
             let db = self.db.lock().unwrap();
@@ -745,35 +746,48 @@ impl Core {
         }
     }
 
-    /// Authorize a callee-side pact principal (`pact:NAME`).
-    ///
-    /// Uses only the callee-side row matching `name` (never a caller-side row
-    /// or pact id) and checks the connection's counterparty peer when known.
-    ///
-    /// Note: Settled #3's meet with the agreer's scope is NOT performed here;
-    /// Task 7 wires it.
-    fn authorize_pact(&self, name: &str, act: &Act<'_>) -> Result<(), RpcErr> {
-        let row: Option<(String, String, String)> = self
+    /// Whether `key` is a party (caller, callee, or witness) to `terms` on this core.
+    fn key_is_party_to_terms(&self, key: &PublicKey, terms: &crate::pact::Terms) -> bool {
+        let me = self.key.public().id();
+        let kid = key.id();
+        let key_id = |text: &str| PublicKey::parse(text).ok().map(|k| k.id());
+        let caller_id = key_id(&terms.caller);
+        let callee_id = key_id(&terms.callee);
+        let is_witness = |id: &str| {
+            terms
+                .witnesses
+                .iter()
+                .any(|w| key_id(w).as_deref() == Some(id))
+        };
+        (caller_id.as_deref() == Some(kid.as_str()) && callee_id.as_deref() == Some(me.as_str()))
+            || (callee_id.as_deref() == Some(kid.as_str())
+                && caller_id.as_deref() == Some(me.as_str()))
+            || (is_witness(&kid)
+                && (caller_id.as_deref() == Some(me.as_str())
+                    || callee_id.as_deref() == Some(me.as_str())))
+            || (is_witness(&me)
+                && (caller_id.as_deref() == Some(kid.as_str())
+                    || callee_id.as_deref() == Some(kid.as_str())))
+    }
+
+    /// Full callee-side pact liveness check: callee row by exact name,
+    /// `state == "agreed"`, unexpired, and key-based verification against
+    /// `other_key(terms)` when a counterparty connection key is present.
+    fn live_callee_pact_terms(&self, name: &str) -> Result<crate::pact::Terms, RpcErr> {
+        let row: Option<(String, String)> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id, peer, state FROM pacts WHERE name=?1 AND side='callee'",
+                "SELECT id, state FROM pacts WHERE name=?1 AND side='callee'",
                 params![name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| deny(format!("cannot read pact `{name}`: {e}")))?;
-        let Some((id, peer, state)) = row else {
+        let Some((id, state)) = row else {
             return Err(deny(format!("callee pact `{name}` is not active")));
         };
-        if let Some(conn_peer) = current_counterparty_peer() {
-            if peer != conn_peer {
-                return Err(deny(format!(
-                    "pact `{name}` belongs to peer `{peer}`, not `{conn_peer}`"
-                )));
-            }
-        }
         if state != "agreed" {
             return Err(deny(format!("pact `{name}` is {state}, not agreed")));
         }
@@ -782,24 +796,96 @@ impl Core {
             super::pacts::terms_of(&db, &id)
                 .map_err(|_| deny(format!("pact `{name}` terms are unavailable")))?
         };
+        if let Some(conn_key) = current_counterparty_key() {
+            let expected = self
+                .other_key(&terms)
+                .map_err(|e| deny(format!("pact `{name}` counterparty key invalid: {}", e.message)))?;
+            if conn_key.id() != expected.id() {
+                return Err(deny(format!(
+                    "connection key does not match pact `{name}` counterparty key"
+                )));
+            }
+        }
         if crate::pact::expires_ms(&terms.expires).map_or(true, |e| super::now_ms() > e) {
             return Err(deny(format!("pact `{name}` has expired")));
         }
-        let covers_root = |ritual: &str| {
-            !ritual.contains('*') && crate::scope::pattern_covers(&terms.ritual.name, ritual)
-        };
+        Ok(terms)
+    }
+
+    /// Authorize a pact principal (`pact:NAME`).
+    ///
+    /// - `Act::Rpc` for `pact_offer` / `pact_offers` requires an admitted
+    ///   counterparty connection key (no pact row, agreed state, or expiry).
+    /// - `Act::Rpc` for `pact_post` / `pact_sync` requires an admitted
+    ///   counterparty connection key that is a party (caller, callee, or
+    ///   witness) to the named pact (any side or state; handlers keep their
+    ///   own state checks).
+    /// - `Act::Rpc` for `pact_rehearse`, plus `Run`, `Op`, and `Model`,
+    ///   require a live, agreed, unexpired callee-side pact row (key-verified
+    ///   against `other_key` when a connection key is present).
+    ///
+    /// Note: Settled #3's meet with the agreer's scope is NOT performed here;
+    /// Task 7 wires it.
+    fn authorize_pact(&self, name: &str, act: &Act<'_>) -> Result<(), RpcErr> {
         match act {
-            Act::Rpc { method } => {
-                if PACT_RPC_METHODS.contains(method) {
-                    Ok(())
-                } else {
-                    Err(deny(format!(
-                        "pact `{name}` is not authorized for rpc `{method}`"
-                    )))
+            Act::Rpc {
+                method: "pact_offer" | "pact_offers",
+            } => {
+                let Some(conn_key) = current_counterparty_key() else {
+                    return Err(deny("counterparty request has no authenticated key"));
+                };
+                if self.counterparty_by_key(&conn_key.id()).is_none() {
+                    return Err(deny("counterparty key is not admitted"));
                 }
+                Ok(())
             }
+            Act::Rpc {
+                method: "pact_post" | "pact_sync",
+            } => {
+                let Some(conn_key) = current_counterparty_key() else {
+                    return Err(deny("counterparty request has no authenticated key"));
+                };
+                if self.counterparty_by_key(&conn_key.id()).is_none() {
+                    return Err(deny("counterparty key is not admitted"));
+                }
+                let id: Option<String> = self
+                    .db
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT id FROM pacts WHERE name=?1",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| deny(format!("cannot read pact `{name}`: {e}")))?;
+                let Some(id) = id else {
+                    return Err(deny(format!("no pact `{name}`")));
+                };
+                let terms = {
+                    let db = self.db.lock().unwrap();
+                    super::pacts::terms_of(&db, &id)
+                        .map_err(|_| deny(format!("pact `{name}` terms are unavailable")))?
+                };
+                if !self.key_is_party_to_terms(&conn_key, &terms) {
+                    return Err(deny(format!(
+                        "connection key is not a party to pact `{name}`"
+                    )));
+                }
+                Ok(())
+            }
+            Act::Rpc {
+                method: "pact_rehearse",
+            } => {
+                self.live_callee_pact_terms(name)?;
+                Ok(())
+            }
+            Act::Rpc { method } => Err(deny(format!(
+                "pact `{name}` is not authorized for rpc `{method}`"
+            ))),
             Act::Run { ritual } => {
-                if covers_root(ritual) {
+                let terms = self.live_callee_pact_terms(name)?;
+                if !ritual.contains('*') && crate::scope::pattern_covers(&terms.ritual.name, ritual) {
                     Ok(())
                 } else {
                     Err(deny(format!(
@@ -813,6 +899,7 @@ impl Core {
                 need,
                 effect,
             } => {
+                let terms = self.live_callee_pact_terms(name)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
                 let in_tree = !ritual.contains('*')
                     && call_tree
@@ -846,6 +933,7 @@ impl Core {
                 }
             }
             Act::Model { ritual, .. } => {
+                let terms = self.live_callee_pact_terms(name)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
                 let in_tree = !ritual.contains('*')
                     && call_tree

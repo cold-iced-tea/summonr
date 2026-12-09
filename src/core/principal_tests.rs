@@ -2,7 +2,7 @@
 use super::agent_socket::ResolvedAgents;
 use super::principal::{
     current_principal, last_entered_principal, peer_is_core_owner, reset_last_entered_principal,
-    Act, CounterpartyPeerGuard, PrincipalGuard, PrincipalId,
+    Act, CounterpartyKeyGuard, PrincipalGuard, PrincipalId,
 };
 use super::test_home::{repo, Home};
 use super::*;
@@ -578,7 +578,7 @@ pub(super) const BASELINE_AUTH_DECISIONS: &[BaselineDecision] = &[
     BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "liveness:revoked_operator", allowed: false, source: "operators.rs:421" },
     BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "liveness:org_chain_not_live", allowed: false, source: "org.rs:246-275" },
     BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "liveness:org_chain_not_live", allowed: false, source: "org.rs:246-275" },
-    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::PactPinned, act_or_method: "liveness:pact_not_agreed_or_expired", allowed: false, source: "pacts/calls.rs:158,308-311" },
+    BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::PactPinned, act_or_method: "liveness:pact_not_agreed_or_expired", allowed: false, source: "pacts/calls.rs:308-311" },
 
     // --- Org-mode familiar pact/attune after org_admit overwrite (N6, org.rs:655,678) ---
     BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::FamiliarAllowed, act_or_method: "pact:after_org_admit_n6_old_gap", allowed: false, source: "org.rs:655,678" },
@@ -588,6 +588,7 @@ pub(super) const BASELINE_AUTH_DECISIONS: &[BaselineDecision] = &[
     BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::Owner, act_or_method: "rpc:grant_confirm", allowed: true, source: "grants.rs:576-580" },
     BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "rpc:grant_confirm", allowed: false, source: "grants.rs:576-580" },
     BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorSecurityAdmin, act_or_method: "rpc:grant_confirm", allowed: false, source: "grants.rs:576-580" },
+    BaselineDecision { mode: BaselineMode::Org, principal: BaselinePrincipal::OperatorSummoner, act_or_method: "rpc:grant_confirm", allowed: true, source: "grants.rs:576-581" },
     BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::Owner, act_or_method: "grant:open_targets_or_lower_floor", allowed: true, source: "grants.rs:456-464" },
     BaselineDecision { mode: BaselineMode::SingleOwner, principal: BaselinePrincipal::OperatorAdmin, act_or_method: "grant:open_targets_or_lower_floor", allowed: false, source: "grants.rs:456-464" },
     BaselineDecision { mode: BaselineMode::Rbac, principal: BaselinePrincipal::OperatorSecurityAdmin, act_or_method: "grant:open_targets_or_lower_floor", allowed: false, source: "grants.rs:456-464" },
@@ -694,9 +695,15 @@ fn data_pure_grant() -> Grant {
 }
 
 /// Insert a live agreed callee pact pinning `ritual_name` (latest saved version)
-/// directly into `pacts` so `authorize(Pact(name), ..)` can be tested across
-/// all modes without spinning up a peer HTTP core.
-fn insert_agreed_pact(h: &Home, pact_name: &str, ritual_name: &str, expires: &str, ceilings: Ceilings) {
+/// directly into `pacts` and return the caller counterparty's keypair so tests
+/// can drive counterparty requests and `CounterpartyKeyGuard`.
+fn insert_agreed_pact(
+    h: &Home,
+    pact_name: &str,
+    ritual_name: &str,
+    expires: &str,
+    ceilings: Ceilings,
+) -> Keypair {
     let hash: String = h
         .core
         .db
@@ -738,6 +745,7 @@ fn insert_agreed_pact(h: &Home, pact_name: &str, ritual_name: &str, expires: &st
             params![id, pact_name, terms_json, now_ms()],
         )
         .unwrap();
+    peer_key
 }
 
 /// Build a test Home in the requested mode with:
@@ -1838,29 +1846,36 @@ fn pact_identity_callee_only_peer_checked_and_unified_naming() {
         )
         .is_err());
 
-    // 2. Peer mismatch when CounterpartyPeerGuard is set is refused; matching peer succeeds.
+    // 2. Key-based counterparty verification on rehearse/Run/Op/Model: wrong key
+    // is refused, matching key succeeds.
+    let p_ok_caller_key = {
+        let db = h.core.db.lock().unwrap();
+        let terms = super::pacts::terms_of(&db, "pact-id-p-ok").unwrap();
+        crate::keys::PublicKey::parse(&terms.caller).unwrap()
+    };
+    let wrong_key = keys::generate();
     {
-        let _wrong_peer = CounterpartyPeerGuard::enter("other-peer".into());
+        let _wrong = CounterpartyKeyGuard::enter(wrong_key.public());
         assert!(h
             .core
             .authorize(
                 &PrincipalId::Pact("p-ok".into()),
-                &Act::Rpc { method: "pact_post" }
+                &Act::Rpc { method: "pact_rehearse" }
             )
             .is_err());
     }
     {
-        let _right_peer = CounterpartyPeerGuard::enter("peer-a".into());
+        let _right = CounterpartyKeyGuard::enter(p_ok_caller_key);
         assert!(h
             .core
             .authorize(
                 &PrincipalId::Pact("p-ok".into()),
-                &Act::Rpc { method: "pact_post" }
+                &Act::Rpc { method: "pact_rehearse" }
             )
             .is_ok());
     }
 
-    // 3. Unagreed and expired pacts are denied EVERY act.
+    // 3. Unagreed and expired pacts are denied rehearse, Run, Op, Model, and all non-wire acts.
     insert_agreed_pact(
         &h,
         "p-unagreed",
@@ -1892,7 +1907,7 @@ fn pact_identity_callee_only_peer_checked_and_unified_naming() {
     for pact_name in ["p-unagreed", "p-expired"] {
         let who = PrincipalId::Pact(pact_name.into());
         let acts: [Act<'_>; 10] = [
-            Act::Rpc { method: "pact_post" },
+            Act::Rpc { method: "pact_rehearse" },
             Act::Run { ritual: "r-ok" },
             Act::Save { ritual: "r-ok" },
             Act::Grant { ritual: "r-ok", atoms: &atoms },
@@ -1911,22 +1926,114 @@ fn pact_identity_callee_only_peer_checked_and_unified_naming() {
         }
     }
 
-    // 4. Both entry points (dispatch_counterparty with pact id, and callee run in calls.rs)
-    // produce the same PrincipalId::Pact(row.name).
+    // 4. Drive BOTH a real counterparty entry through `thread.rs:dispatch_counterparty`
+    // AND a real callee run through `calls.rs:start_call` (via `receive`), and assert
+    // both produce the exact same `PrincipalId::Pact("p-real")`.
+    let real_peer = insert_agreed_pact(
+        &h,
+        "p-real",
+        "r-ok",
+        "2099-01-01",
+        Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+    );
+    h.call(
+        "pact_admit",
+        json!({"name": "real-peer", "key": real_peer.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "peer_add",
+        json!({"name": "real-peer", "url": "http://127.0.0.1:1", "key": real_peer.public().text()}),
+    )
+    .unwrap();
+    let real_terms = super::pacts::terms_of(&h.core.db.lock().unwrap(), "pact-id-p-real").unwrap();
+    let real_id = crate::pact::pact_id(&real_terms);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE pacts SET id=?1 WHERE name='p-real'",
+            params![real_id],
+        )
+        .unwrap();
+    let e1 = crate::pact::seal_entry(
+        &real_peer,
+        &real_id,
+        1,
+        crate::epitaph::ZEROS,
+        crate::pact::Kind::Offer,
+        None,
+        now_ms(),
+        serde_json::to_value(&real_terms).unwrap(),
+    );
+    let e2 = crate::pact::seal_entry(
+        &h.core.key,
+        &real_id,
+        2,
+        &e1.hash,
+        crate::pact::Kind::Agree,
+        None,
+        now_ms(),
+        json!({}),
+    );
+    {
+        let db = h.core.db.lock().unwrap();
+        for (n, s, by) in [
+            (1i64, &e1, real_peer.public().id()),
+            (2i64, &e2, h.core.key.public().id()),
+        ] {
+            db.execute(
+                "INSERT INTO pact_entries (pact, n, bytes, sig, hash, by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![real_id, n, s.bytes, s.sig, s.hash, by],
+            )
+            .unwrap();
+        }
+    }
+    // Entry point A: counterparty request via thread.rs (`dispatch_counterparty`).
     reset_last_entered_principal();
-    let _ = h.core.dispatch_counterparty(
-        "peer-a",
-        &peer_key.public(),
+    let sync_res = h.core.dispatch_counterparty(
+        "real-peer",
+        &real_peer.public(),
         "pact_sync",
-        json!({"pact": "pact-id-p-ok", "after": 0}),
+        json!({"pact": real_id, "after": 0}),
     );
-    assert_eq!(
-        last_entered_principal(),
-        Some(PrincipalId::Pact("p-ok".into())),
-        "dispatch_counterparty must enter PrincipalId::Pact(row.name), matching calls.rs"
+    assert!(sync_res.is_ok(), "pact_sync should succeed: {sync_res:?}");
+    let counterparty_principal = last_entered_principal();
+
+    // Entry point B: callee run via calls.rs (`start_call` triggered by `receive` on Kind::Call).
+    let e3_call = crate::pact::seal_entry(
+        &real_peer,
+        &real_id,
+        3,
+        &e2.hash,
+        crate::pact::Kind::Call,
+        Some(1),
+        now_ms(),
+        json!({"inputs": {}, "asked_by": "owner"}),
     );
-    let callee_run_principal = PrincipalId::parse(&format!("pact:{}", "p-ok"));
-    assert_eq!(last_entered_principal(), callee_run_principal);
+    let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+    h.core
+        .receive(&real_id, &e3_call, &real_peer.public())
+        .expect("receive Kind::Call should trigger start_call");
+    let callee_familiar: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT s.familiar FROM summons s JOIN pact_calls pc ON pc.run = s.id WHERE pc.pact=?1 AND pc.call=1",
+            params![real_id],
+            |r| r.get(0),
+        )
+        .expect("callee run should be recorded in summons");
+    let callee_run_principal = PrincipalId::parse(&callee_familiar);
+    assert_eq!(counterparty_principal, Some(PrincipalId::Pact("p-real".into())));
+    assert_eq!(callee_run_principal, counterparty_principal);
 }
 
 #[test]
@@ -2018,6 +2125,18 @@ fn agent_and_pact_act_rules() {
         assert_eq!(err.code, "not_authorized", "Agent must refuse {refused:?}");
     }
 
+    let p_ok_caller = {
+        let db = h.core.db.lock().unwrap();
+        let terms = super::pacts::terms_of(&db, "pact-id-p-ok").unwrap();
+        crate::keys::PublicKey::parse(&terms.caller).unwrap()
+    };
+    h.call(
+        "pact_admit",
+        json!({"name": "peer-a", "key": p_ok_caller.text()}),
+    )
+    .unwrap();
+    let _key = CounterpartyKeyGuard::enter(p_ok_caller);
+
     let pact = PrincipalId::Pact("p-ok".into());
     for allowed in [
         "pact_post",
@@ -2072,6 +2191,37 @@ fn grant_path_normalization_consistent_across_floors_and_non_file_reagents() {
     };
     assert!(stored.covers(&need));
     assert!(stored.same_scope(&need));
+    // Also verify `into` root and under normalization in Grant::covers.
+    let into_stored = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::new(),
+        into: BTreeMap::from([("root".into(), "/work/".into())]),
+        ..Default::default()
+    };
+    let into_need = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::new(),
+        into: BTreeMap::from([("root".into(), "//work".into())]),
+        ..Default::default()
+    };
+    assert!(into_stored.covers(&into_need));
+    let into_under = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::new(),
+        into: BTreeMap::from([("under".into(), "/work/".into())]),
+        ..Default::default()
+    };
+    let into_sub = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::new(),
+        into: BTreeMap::from([("root".into(), "//work/sub/".into())]),
+        ..Default::default()
+    };
+    assert!(into_under.covers(&into_sub));
     assert_eq!(
         crate::ritual::intersect_grants(std::slice::from_ref(&stored), std::slice::from_ref(&need))
             .len(),
@@ -2326,4 +2476,457 @@ fn org_operator_non_summoner_role_still_needs_role_allows() {
         .authorize(&who, &Act::Rpc { method: "invoke" })
         .unwrap_err();
     assert_eq!(err.code, "not_authorized", "{err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 fix round 2 tests (items 1-5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pact_rpc_counterparty_protocol_rules() {
+    // Item 1:
+    // - pact_offer (with no pact row) and pact_offers require only an admitted counterparty.
+    // - pact_post and pact_sync require an admitted counterparty whose key is a party
+    //   to the named pact (any side: callee, caller, witness; any state: including offered).
+    // - non-party key is refused on post and sync.
+    // - pact_rehearse on an unagreed pact is refused.
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let peer_a = keys::generate();
+    let stranger = keys::generate();
+    let witness = keys::generate();
+    h.call(
+        "pact_admit",
+        json!({"name": "admitted-a", "key": peer_a.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "pact_admit",
+        json!({"name": "admitted-stranger", "key": stranger.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "pact_admit",
+        json!({"name": "admitted-witness", "key": witness.public().text()}),
+    )
+    .unwrap();
+
+    // 1. offer with NO pact row is allowed for an admitted counterparty; refused without admission.
+    {
+        let _k = CounterpartyKeyGuard::enter(peer_a.public());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("brand-new-offer".into()),
+                &Act::Rpc { method: "pact_offer" }
+            )
+            .is_ok());
+        // 2. offers is allowed for an admitted counterparty.
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("admitted-a".into()),
+                &Act::Rpc { method: "pact_offers" }
+            )
+            .is_ok());
+    }
+    let unadmitted = keys::generate();
+    {
+        let _k = CounterpartyKeyGuard::enter(unadmitted.public());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("brand-new-offer".into()),
+                &Act::Rpc { method: "pact_offer" }
+            )
+            .is_err());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("unadmitted".into()),
+                &Act::Rpc { method: "pact_offers" }
+            )
+            .is_err());
+    }
+
+    let hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-ok' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Helper to insert a pact row with arbitrary side, state, caller, callee, witnesses.
+    let insert_row = |id: &str, name: &str, side: &str, state: &str, caller: &str, callee: &str, witnesses: Vec<String>| {
+        let terms = Terms {
+            pact: name.into(),
+            caller: caller.into(),
+            callee: callee.into(),
+            witnesses,
+            ritual: Pinned {
+                name: "r-ok".into(),
+                hash: hash.clone(),
+            },
+            fixed: serde_json::Map::new(),
+            inputs: Vec::new(),
+            ceilings: Ceilings {
+                per_call: Mana::default(),
+                total: Totals::default(),
+                deadline: "2099-01-01".into(),
+            },
+            held_by_caller: Vec::new(),
+            accept: crate::pact::AcceptMode::Owner,
+            checks: crate::pact::Checks::default(),
+            expires: "2099-01-01".into(),
+            revises: None,
+        };
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO pacts (id, name, peer, side, state, terms, created) VALUES (?1, ?2, 'peer-label', ?3, ?4, ?5, ?6)",
+                params![id, name, side, state, serde_json::to_string(&terms).unwrap(), now_ms()],
+            )
+            .unwrap();
+    };
+
+    // 3. post (agree/decline) on an `offered` pact is allowed; rehearse on it is refused.
+    insert_row(
+        "id-offered",
+        "p-offered",
+        "callee",
+        "offered",
+        &peer_a.public().text(),
+        &h.core.key.public().text(),
+        vec![],
+    );
+    {
+        let _k = CounterpartyKeyGuard::enter(peer_a.public());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-offered".into()),
+                &Act::Rpc { method: "pact_post" }
+            )
+            .is_ok());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-offered".into()),
+                &Act::Rpc { method: "pact_sync" }
+            )
+            .is_ok());
+        // rehearse on an unagreed pact is refused.
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-offered".into()),
+                &Act::Rpc { method: "pact_rehearse" }
+            )
+            .is_err());
+    }
+
+    // 4. post and sync on caller-side and witness pacts are allowed for a party key.
+    insert_row(
+        "id-caller-side",
+        "p-caller-side",
+        "caller",
+        "agreed",
+        &h.core.key.public().text(),
+        &peer_a.public().text(),
+        vec![witness.public().text()],
+    );
+    insert_row(
+        "id-witness-side",
+        "p-witness-side",
+        "witness",
+        "agreed",
+        &peer_a.public().text(),
+        &stranger.public().text(),
+        vec![h.core.key.public().text()],
+    );
+    {
+        let _k = CounterpartyKeyGuard::enter(peer_a.public());
+        for (pact, method) in [
+            ("p-caller-side", "pact_post"),
+            ("p-caller-side", "pact_sync"),
+            ("p-witness-side", "pact_post"),
+            ("p-witness-side", "pact_sync"),
+        ] {
+            assert!(
+                h.core
+                    .authorize(&PrincipalId::Pact(pact.into()), &Act::Rpc { method })
+                    .is_ok(),
+                "{pact} {method} must be allowed for party key"
+            );
+        }
+    }
+    // Witness key on caller-side pact is also a party.
+    {
+        let _k = CounterpartyKeyGuard::enter(witness.public());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-caller-side".into()),
+                &Act::Rpc { method: "pact_sync" }
+            )
+            .is_ok());
+    }
+
+    // 5. A non-party admitted key is refused on post and sync.
+    {
+        let _k = CounterpartyKeyGuard::enter(stranger.public());
+        for method in ["pact_post", "pact_sync"] {
+            assert!(
+                h.core
+                    .authorize(&PrincipalId::Pact("p-offered".into()), &Act::Rpc { method })
+                    .is_err(),
+                "non-party key must be refused on {method}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pact_peer_check_is_key_based_not_name_based() {
+    // Item 2: compare connection key against terms' other party key (`other_key`),
+    // never names across tables.
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let real_caller = insert_agreed_pact(
+        &h,
+        "p-keycheck",
+        "r-ok",
+        "2099-01-01",
+        Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+    );
+    // Give the pact row peer label `"label-in-pacts"`, while admitting the same
+    // key under a completely different counterparty name `"label-in-counterparties"`.
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE pacts SET peer='label-in-pacts' WHERE name='p-keycheck'",
+            [],
+        )
+        .unwrap();
+    h.call(
+        "pact_admit",
+        json!({"name": "label-in-counterparties", "key": real_caller.public().text()}),
+    )
+    .unwrap();
+
+    // Also admit a DIFFERENT key under the exact same label `"label-in-pacts"`.
+    let impostor = keys::generate();
+    h.call(
+        "pact_admit",
+        json!({"name": "label-in-pacts", "key": impostor.public().text()}),
+    )
+    .unwrap();
+
+    // 1. Different labels with the matching key are ALLOWED.
+    {
+        let _k = CounterpartyKeyGuard::enter(real_caller.public());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-keycheck".into()),
+                &Act::Rpc { method: "pact_rehearse" }
+            )
+            .is_ok());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-keycheck".into()),
+                &Act::Rpc { method: "pact_post" }
+            )
+            .is_ok());
+        assert!(h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-keycheck".into()),
+                &Act::Run { ritual: "r-ok" }
+            )
+            .is_ok());
+    }
+
+    // 2. Same name (`label-in-pacts`) with a different key is REFUSED.
+    {
+        let _k = CounterpartyKeyGuard::enter(impostor.public());
+        for act in [
+            Act::Rpc { method: "pact_rehearse" },
+            Act::Rpc { method: "pact_post" },
+            Act::Run { ritual: "r-ok" },
+        ] {
+            assert!(
+                h.core
+                    .authorize(&PrincipalId::Pact("p-keycheck".into()), &act)
+                    .is_err(),
+                "impostor key with same peer label must be refused on {act:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn path_target_run_is_owner_only() {
+    // Item 3: Act::Run with a file-path target is refused for every principal except Owner.
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    h.call("operator_new", json!({"name": "adm", "role": "admin"}))
+        .unwrap();
+    h.call("familiar_new", json!({"name": "wild-fam"})).unwrap();
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE familiars SET allowed='[\"*\"]' WHERE name='wild-fam'",
+            [],
+        )
+        .unwrap();
+
+    for target in ["/tmp/ritual.yaml", "./ritual.yaml", "ritual.yaml", "dir/r"] {
+        let act = Act::Run { ritual: target };
+        assert!(
+            h.core.authorize(&PrincipalId::Owner, &act).is_ok(),
+            "Owner must be allowed path target `{target}`"
+        );
+        for non_owner in [
+            PrincipalId::Agent,
+            PrincipalId::Operator("adm".into()),
+            PrincipalId::Familiar("wild-fam".into()),
+            PrincipalId::Pact("p-ok".into()),
+        ] {
+            let err = h.core.authorize(&non_owner, &act).unwrap_err();
+            assert_eq!(
+                err.code, "not_authorized",
+                "{non_owner} must be refused path target `{target}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn org_operator_refused_grant_confirm() {
+    // Item 4: named test for the new refusal of grant_confirm for operators in Active org mode.
+    let h = setup_mode_home(BaselineMode::Org);
+    let err = h
+        .core
+        .authorize(
+            &PrincipalId::Operator("org-admin".into()),
+            &Act::Rpc {
+                method: "grant_confirm",
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert_eq!(err.exit, 4);
+}
+
+#[test]
+fn operator_regrant_with_defaulted_effective_atom_not_falsely_refused() {
+    // Item 5 minor: an operator re-granting an existing write grant without an
+    // explicit --hold (handler defaults the effective atom's hold and open_targets
+    // from eff_prior per grants.rs:442-455) must not be falsely refused.
+    let h = setup_mode_home(BaselineMode::Rbac);
+    h.call("operator_new", json!({"name": "sec", "role": "security_admin"}))
+        .unwrap();
+    let hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-ok' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Case A: owner previously granted hold=Always, open_targets=false on /work.
+    let existing_always = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Always,
+        open_targets: false,
+    };
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-ok', ?1, ?2, ?3)",
+            params![serde_json::to_string(&existing_always).unwrap(), now_ms(), hash],
+        )
+        .unwrap();
+
+    let sec = PrincipalId::Operator("sec".into());
+    // Effective atom after handler defaulting (hold=Always, open_targets=false) -> allowed.
+    assert!(h
+        .core
+        .authorize(
+            &sec,
+            &Act::Grant {
+                ritual: "r-ok",
+                atoms: std::slice::from_ref(&existing_always),
+            }
+        )
+        .is_ok());
+
+    // Explicitly lowering hold Always -> Never -> refused.
+    let lowered = Grant {
+        hold: crate::ritual::Floor::Never,
+        ..existing_always
+    };
+    assert!(h
+        .core
+        .authorize(
+            &sec,
+            &Act::Grant {
+                ritual: "r-ok",
+                atoms: std::slice::from_ref(&lowered),
+            }
+        )
+        .is_err());
+
+    // Case B: owner previously granted hold=Never, open_targets=true on /work/open.
+    // Re-granting without explicit flags inherits eff_prior (hold=Never, open_targets=true) -> allowed.
+    let existing_open = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work/open".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Never,
+        open_targets: true,
+    };
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-ok', ?1, ?2, ?3)",
+            params![serde_json::to_string(&existing_open).unwrap(), now_ms(), hash],
+        )
+        .unwrap();
+    assert!(h
+        .core
+        .authorize(
+            &sec,
+            &Act::Grant {
+                ritual: "r-ok",
+                atoms: std::slice::from_ref(&existing_open),
+            }
+        )
+        .is_ok());
 }

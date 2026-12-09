@@ -194,7 +194,7 @@ impl Core {
     /// What an admitted counterparty core may ask.
     pub(crate) fn dispatch_counterparty(self: &Arc<Self>, name: &str, key: &crate::keys::PublicKey, method: &str, p: Value) -> Result<Value, RpcErr> {
         let pact_name = self.counterparty_pact_name(name, method, &p);
-        let _peer = super::principal::CounterpartyPeerGuard::enter(name.to_string());
+        let _key = super::principal::CounterpartyKeyGuard::enter(*key);
         let _principal = super::principal::PrincipalGuard::enter(super::principal::PrincipalId::Pact(pact_name));
         self.expire_due(now_ms());
         match method {

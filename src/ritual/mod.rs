@@ -469,14 +469,28 @@ impl Grant {
     /// On file and sight grants, `under: DIR` covers a needed `root` that is
     /// DIR or lies beneath it (see [`root_is_under`]).
     pub fn covers(&self, need: &Grant) -> bool {
+        let dir_roots = has_directory_roots(&self.reagent);
         let scope_ok = |have: &BTreeMap<String, String>, want: &BTreeMap<String, String>| {
-            have.iter().all(|(k, v)| want.get(k) == Some(v))
+            have.iter().all(|(k, v)| {
+                if dir_roots && k == "under" {
+                    match (want.get("root"), want.get("under")) {
+                        (Some(r), _) => root_is_under(r, v),
+                        (None, Some(d)) => root_is_under(d, v),
+                        (None, None) => false,
+                    }
+                } else if dir_roots && k == "root" {
+                    want.get(k)
+                        .is_some_and(|nv| normalize_grant_path(nv) == normalize_grant_path(v))
+                } else {
+                    want.get(k) == Some(v)
+                }
+            })
         };
         let on_ok = || {
             self.on.iter().all(|(k, v)| {
-                if k == "under" && has_directory_roots(&self.reagent) {
+                if k == "under" && dir_roots {
                     want_under(need, v)
-                } else if k == "root" && has_directory_roots(&self.reagent) {
+                } else if k == "root" && dir_roots {
                     need.on
                         .get(k)
                         .is_some_and(|nv| normalize_grant_path(nv) == normalize_grant_path(v))
