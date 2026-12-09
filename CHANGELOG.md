@@ -30,6 +30,7 @@ All notable changes to Summonr are documented in this file.
 
 ### Security
 
+- **Held child writes whose parent was already pruned fail closed.** `audit_prune` now preserves the full ancestor chain of any pending or executing petition; permits of held child writes whose parent summon was pruned before this fix are refused (fails closed) rather than proceeding without the originating root hash.
 - **A held fast-forward binds the whole commit range.** A held `git.merge_ff` is now bound to both the trunk's SHA and the source branch's SHA. Before, only the source was bound: if the trunk was rewound while the petition waited, the approved fast-forward silently carried commits the owner never saw. Now a rewound or advanced trunk, like a moved source, makes the petition `stale` and nothing merges. Merge petitions filed by an earlier build recorded only the source SHA; they fail closed as `stale` and need to be held again.
 
 ### Removed

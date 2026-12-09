@@ -494,11 +494,19 @@ impl Core {
             &r.def.mana,
             series,
         );
-        if !r.caller.is_empty() {
+        let cur_actor = audit::current_actor();
+        let recorded_caller = if !r.caller.is_empty() {
+            Some(r.caller.clone())
+        } else if cur_actor.starts_with("operator:") {
+            Some(Self::normalize_actor_id(&cur_actor))
+        } else {
+            None
+        };
+        if let Some(ref caller) = recorded_caller {
             // Children are found through their root, which records who asked.
             self.persisted(self.db.lock().unwrap().execute(
                 "UPDATE summons SET familiar=?2 WHERE id=?1",
-                params![id, r.caller],
+                params![id, caller],
             ));
         }
         self.active
@@ -518,8 +526,9 @@ impl Core {
         } else {
             crate::util::PoolKind::Production
         };
+        let draw_caller = recorded_caller.as_deref().unwrap_or(&r.caller);
         let (caps, pools) =
-            self.draw_pools_caps(&id, &r.def.ritual, &r.hash, &r.caller, own_caps, pool_kind);
+            self.draw_pools_caps(&id, &r.def.ritual, &r.hash, draw_caller, own_caps, pool_kind);
         let mut meter = Meter::new(&r.def.mana);
         if let Some(c) = caps.cost_microusd {
             meter.max_cost_microusd = Some(c);
@@ -558,7 +567,6 @@ impl Core {
             self.emit(&id, "drift", w, json!({}));
         }
         let root_ritual = r.def.ritual.clone();
-        let cur_actor = audit::current_actor();
         let org_active = !matches!(
             self.org_mode(),
             Ok(org::OrgMode::Off | org::OrgMode::Initialized)

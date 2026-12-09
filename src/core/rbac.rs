@@ -997,4 +997,426 @@ mod tests {
 
         drop(core);
     }
+
+    #[test]
+    fn revoked_operator_held_write_is_denied_on_reviewer_permit() {
+        use super::operators::OperatorRole;
+        let home = super::test_home::Home::new("");
+        let out_dir = home.root.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        home.inscribe_def(
+            json!({
+                "ritual": "held-note",
+                "inputs": {"name": {"type": "string"}},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "save",
+                    "operation": "file.write_text",
+                    "arguments": {"root": out_dir.to_str().unwrap(), "path": "${inputs.name}", "text": "hello"},
+                    "hold": true
+                }],
+                "return": {"name": "${inputs.name}"}
+            }),
+            false,
+        );
+        home.call(
+            "grant",
+            json!({
+                "ritual": "held-note",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": out_dir.to_str().unwrap()}
+            }),
+        )
+        .unwrap();
+
+        // Create an operator who can run rituals and write files, plus an independent reviewer.
+        home.call("operator_new", json!({"name": "runner", "role": "agent_runner"}))
+            .unwrap();
+        home.call("operator_new", json!({"name": "rev", "role": "reviewer"}))
+            .unwrap();
+
+        let run_as_runner = |name: &str| -> String {
+            let started = home
+                .core
+                .dispatch_operator(
+                    "runner",
+                    OperatorRole::AgentRunner,
+                    "invoke",
+                    json!({"target": "held-note", "args": {"name": name}}),
+                )
+                .unwrap();
+            let sid = started["summon"].as_str().unwrap().to_string();
+            home.call("wait", json!({"summon": sid, "timeout_ms": 10_000}))
+                .unwrap();
+            let pets = home
+                .call("petitions", json!({"status": "pending", "summon": sid}))
+                .unwrap();
+            pets.as_array().unwrap()[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // Positive case: while `runner` holds its active role, independent reviewer permit applies the write.
+        let pid_ok = run_as_runner("before-revoke.txt");
+        let decided_ok = home
+            .core
+            .dispatch_operator(
+                "rev",
+                OperatorRole::Reviewer,
+                "petition_decide",
+                json!({"ids": [&pid_ok], "permit": true, "unbound": true}),
+            )
+            .unwrap();
+        assert_eq!(decided_ok["decided"][0]["status"], "applied", "{decided_ok}");
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("before-revoke.txt")).unwrap(),
+            "hello"
+        );
+
+        // Threat case: `runner` files a second held write, then is revoked before `rev` permits it.
+        let pid_revoked = run_as_runner("after-revoke.txt");
+        home.call("operator_revoke", json!({"name": "runner"}))
+            .unwrap();
+        let decided_revoked = home
+            .core
+            .dispatch_operator(
+                "rev",
+                OperatorRole::Reviewer,
+                "petition_decide",
+                json!({"ids": [&pid_revoked], "permit": true, "unbound": true}),
+            )
+            .unwrap();
+        assert_eq!(decided_revoked["decided"][0]["status"], "failed", "{decided_revoked}");
+        assert!(
+            !out_dir.join("after-revoke.txt").exists(),
+            "revoked operator's held write must not touch target file"
+        );
+
+        let entries = home.core.audit_list(json!({"limit": 100})).unwrap();
+        assert!(
+            entries.as_array().unwrap().iter().any(|e| {
+                e["action"] == "rbac.reagent_denied"
+                    && e["actor"] == "operator:runner"
+                    && e["target"] == "file.write_text"
+                    && e["outcome"] == "denied"
+                    && e["detail"]["petition"] == pid_revoked
+            }),
+            "expected audited rbac.reagent_denied for revoked operator: {entries}"
+        );
+        assert_eq!(home.core.audit_verify().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn revoked_operator_held_write_from_rite_and_job_is_denied_on_reviewer_permit() {
+        use super::operators::OperatorRole;
+        let home = super::test_home::Home::new("");
+        let out_dir = home.root.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        home.inscribe_def(
+            json!({
+                "ritual": "held-note",
+                "inputs": {"name": {"type": "string"}},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "save",
+                    "operation": "file.write_text",
+                    "arguments": {"root": out_dir.to_str().unwrap(), "path": "${inputs.name}", "text": "hello"},
+                    "hold": true
+                }],
+                "return": {"name": "${inputs.name}"}
+            }),
+            false,
+        );
+        home.call(
+            "grant",
+            json!({
+                "ritual": "held-note",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": out_dir.to_str().unwrap()}
+            }),
+        )
+        .unwrap();
+
+        home.call("operator_new", json!({"name": "riteop", "role": "agent_runner"}))
+            .unwrap();
+        home.call("operator_new", json!({"name": "jobop", "role": "agent_runner"}))
+            .unwrap();
+        home.call("operator_new", json!({"name": "rev", "role": "reviewer"}))
+            .unwrap();
+
+        // 1. Operator-started rite (`rite_start` calls `self.invoke` without an explicit caller).
+        let rite_file = home.root.join("held-rite.yaml");
+        std::fs::write(
+            &rite_file,
+            r#"
+rite: held-rite
+inputs:
+  name: {type: string}
+stages:
+  - id: s1
+    ritual: held-note
+    inputs: {name: "${inputs.name}"}
+"#,
+        )
+        .unwrap();
+        let started = home
+            .core
+            .dispatch_operator(
+                "riteop",
+                OperatorRole::AgentRunner,
+                "rite_start",
+                json!({"file": rite_file.to_str().unwrap(), "args": {"name": "from-rite.txt"}}),
+            )
+            .unwrap();
+        let rite_summon = started["stages"][0]["summon"].as_str().unwrap().to_string();
+        assert_eq!(
+            home.core.owner_of(&rite_summon),
+            Some(Some("operator:riteop".to_string())),
+            "rite stage summon must record originating operator"
+        );
+        let rite_pets = home
+            .call("petitions", json!({"status": "pending", "summon": rite_summon}))
+            .unwrap();
+        let rite_pid = rite_pets[0]["id"].as_str().unwrap().to_string();
+
+        home.call("operator_revoke", json!({"name": "riteop"}))
+            .unwrap();
+        let decided_rite = home
+            .core
+            .dispatch_operator(
+                "rev",
+                OperatorRole::Reviewer,
+                "petition_decide",
+                json!({"ids": [&rite_pid], "permit": true, "unbound": true}),
+            )
+            .unwrap();
+        assert_eq!(decided_rite["decided"][0]["status"], "failed", "{decided_rite}");
+        assert!(!out_dir.join("from-rite.txt").exists());
+
+        // 2. Operator-started job (`job_work` calls `make_run` without an explicit caller;
+        // jobs only permit pure/read rituals, so verify the originating operator is recorded).
+        home.inscribe_def(
+            json!({
+                "ritual": "job-pure",
+                "inputs": {"text": {"type": "string"}},
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "t",
+                    "operation": "data.trim",
+                    "arguments": {"text": "${inputs.text}"}
+                }],
+                "return": {"out": "${steps.t.output}"}
+            }),
+            false,
+        );
+        home.call(
+            "job_create",
+            json!({
+                "job": "pure-job",
+                "ritual": "job-pure",
+                "items": [{"id": "item-1", "version": "v1", "args": {"text": "  hi  "}}]
+            }),
+        )
+        .unwrap();
+        let worked = home
+            .core
+            .dispatch_operator(
+                "jobop",
+                OperatorRole::AgentRunner,
+                "job_work",
+                json!({"job": "pure-job", "count": 1, "lease_ms": 60000}),
+            )
+            .unwrap();
+        let job_summon = worked["items"][0]["record"]["summon"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            home.core.owner_of(&job_summon),
+            Some(Some("operator:jobop".to_string())),
+            "job summon must record originating operator"
+        );
+
+        let entries = home.core.audit_list(json!({"limit": 100})).unwrap();
+        let arr = entries.as_array().unwrap();
+        assert!(
+            arr.iter().any(|e| {
+                e["action"] == "rbac.reagent_denied"
+                    && e["actor"] == "operator:riteop"
+                    && e["target"] == "file.write_text"
+                    && e["outcome"] == "denied"
+                    && e["detail"]["petition"] == rite_pid
+            }),
+            "expected audited rbac.reagent_denied for operator:riteop: {entries}"
+        );
+        assert_eq!(home.core.audit_verify().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn owner_started_held_write_under_rbac_enforce_falls_back_to_local_owner() {
+        let home = super::test_home::Home::new("rbac:\n  enforce: true\n");
+        let out_dir = home.root.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        home.inscribe_def(
+            json!({
+                "ritual": "owner-held",
+                "inputs": {"name": {"type": "string"}},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "save",
+                    "operation": "file.write_text",
+                    "arguments": {"root": out_dir.to_str().unwrap(), "path": "${inputs.name}", "text": "owner-ok"},
+                    "hold": true
+                }],
+                "return": {"name": "${inputs.name}"}
+            }),
+            false,
+        );
+        home.call(
+            "grant",
+            json!({
+                "ritual": "owner-held",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": out_dir.to_str().unwrap()}
+            }),
+        )
+        .unwrap();
+
+        // Bind an active RBAC role to `local:owner`.
+        home.call(
+            "rbac_actor_bind",
+            json!({"actor_id": "local:owner", "role": "admin"}),
+        )
+        .unwrap();
+
+        // Run as local owner (summons.familiar stays NULL).
+        let started = home
+            .call("invoke", json!({"target": "owner-held", "args": {"name": "allowed.txt"}}))
+            .unwrap();
+        let sid = started["summon"].as_str().unwrap().to_string();
+        home.call("wait", json!({"summon": sid, "timeout_ms": 10_000}))
+            .unwrap();
+        assert_eq!(home.core.owner_of(&sid), Some(None));
+        let pets = home
+            .call("petitions", json!({"status": "pending", "summon": sid}))
+            .unwrap();
+        let pid = pets[0]["id"].as_str().unwrap().to_string();
+
+        let decided = home
+            .call("petition_decide", json!({"ids": [&pid], "permit": true, "unbound": true}))
+            .unwrap();
+        assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("allowed.txt")).unwrap(),
+            "owner-ok"
+        );
+
+        // Unbinding `local:owner` denies subsequent owner-started held writes under rbac.enforce.
+        let started2 = home
+            .call("invoke", json!({"target": "owner-held", "args": {"name": "denied.txt"}}))
+            .unwrap();
+        let sid2 = started2["summon"].as_str().unwrap().to_string();
+        home.call("wait", json!({"summon": sid2, "timeout_ms": 10_000}))
+            .unwrap();
+        let pets2 = home
+            .call("petitions", json!({"status": "pending", "summon": sid2}))
+            .unwrap();
+        let pid2 = pets2[0]["id"].as_str().unwrap().to_string();
+
+        home.call(
+            "rbac_actor_unbind",
+            json!({"actor_id": "local:owner", "role": "admin"}),
+        )
+        .unwrap();
+        let decided2 = home
+            .call("petition_decide", json!({"ids": [&pid2], "permit": true, "unbound": true}))
+            .unwrap();
+        assert_eq!(decided2["decided"][0]["status"], "failed", "{decided2}");
+        assert!(!out_dir.join("denied.txt").exists());
+    }
+
+    #[test]
+    fn pact_run_held_write_under_rbac_enforce_falls_back_to_local_owner() {
+        let home = super::test_home::Home::new("rbac:\n  enforce: true\n");
+        let out_dir = home.root.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        home.inscribe_def(
+            json!({
+                "ritual": "pact-held",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "save",
+                    "operation": "file.write_text",
+                    "arguments": {"root": out_dir.to_str().unwrap(), "path": "from-pact.txt", "text": "pact-ok"},
+                    "hold": true
+                }],
+                "return": {"ok": true}
+            }),
+            false,
+        );
+        home.call(
+            "grant",
+            json!({
+                "ritual": "pact-held",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": out_dir.to_str().unwrap()}
+            }),
+        )
+        .unwrap();
+        home.call(
+            "rbac_actor_bind",
+            json!({"actor_id": "local:owner", "role": "admin"}),
+        )
+        .unwrap();
+
+        // Simulate a pact-originated run (`caller = "pact:partner"` recorded in `summons.familiar`).
+        let started = home
+            .call("invoke", json!({"target": "pact-held"}))
+            .unwrap();
+        let sid = started["summon"].as_str().unwrap().to_string();
+        home.call("wait", json!({"summon": sid, "timeout_ms": 10_000}))
+            .unwrap();
+        home.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE summons SET familiar='pact:partner' WHERE id=?1",
+                params![sid],
+            )
+            .unwrap();
+        assert_eq!(
+            home.core.owner_of(&sid),
+            Some(Some("pact:partner".to_string()))
+        );
+
+        let pets = home
+            .call("petitions", json!({"status": "pending", "summon": sid}))
+            .unwrap();
+        let pid = pets[0]["id"].as_str().unwrap().to_string();
+
+        // Under `rbac.enforce`, pact runs have no RBAC binding of their own and must fall back
+        // to `local:owner`, mirroring `make_run`.
+        let decided = home
+            .call("petition_decide", json!({"ids": [&pid], "permit": true, "unbound": true}))
+            .unwrap();
+        assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("from-pact.txt")).unwrap(),
+            "pact-ok"
+        );
+    }
 }

@@ -446,11 +446,17 @@ impl Core {
         {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
-            tx.execute(
-                "UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1",
-                params![pet.id, pet_status, now, res_json.to_string()],
-            )
-            .map_err(sql)?;
+            let n = tx
+                .execute(
+                    "UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1 AND status='pending'",
+                    params![pet.id, pet_status, now, res_json.to_string()],
+                )
+                .map_err(sql)?;
+            if n != 1 {
+                return Err(RpcErr::conflict(
+                    "petition already claimed; nothing was decided",
+                ));
+            }
             tx.execute(
                 "UPDATE rite_stages SET gate_status=?3, accepted=?4 WHERE rite=?1 AND stage=?2",
                 params![rite_id, stage_id, gate_status, accepted],
@@ -978,6 +984,144 @@ stages:
         assert_eq!(resumed["stages"][0]["accepted"], true);
         assert_eq!(resumed["stages"][1]["gate_status"], "pending_owner");
         assert_eq!(resumed["stages"][2]["status"], "reopened");
+    }
 
+    #[test]
+    fn rite_gate_rejects_double_decision_and_decision_after_falsify() {
+        let tmp = crate::store::test_support::TempDir::new("summonr-rite-gate-race");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let core = test_core(&tmp.join("home"));
+
+        let stage_r = tmp.join("echo-stage.yaml");
+        std::fs::write(
+            &stage_r,
+            "ritual: echo-stage\ninputs:\n  text: {type: string}\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s1\n    operation: data.trim\n    arguments: {text: \"${inputs.text}\"}\nreturn:\n  out: \"${steps.s1.output}\"\n",
+        )
+        .unwrap();
+        core.inscribe(json!({"path": stage_r.to_str().unwrap()})).unwrap();
+
+        let rite_file = tmp.join("gated.yaml");
+        std::fs::write(
+            &rite_file,
+            r#"
+rite: gated-rite
+inputs:
+  msg: {type: string}
+assumptions:
+  - id: ok
+    statement: "still valid"
+stages:
+  - id: s1
+    ritual: echo-stage
+    inputs: {text: "${inputs.msg}"}
+    assumes: [ok]
+    gate:
+      type: owner
+"#,
+        )
+        .unwrap();
+
+        // Part A: two competing decisions on one owner gate (reproducing the TOCTOU race where
+        // both callers read the pending petition before entering `decide_rite_gate`).
+        let started = core
+            .rite_start(json!({"file": rite_file.to_str().unwrap(), "args": {"msg": "a"}}))
+            .unwrap();
+        let rite_id = started["id"].as_str().unwrap().to_string();
+        let pid = started["stages"][0]["petition"].as_str().unwrap().to_string();
+        let pending_pet = core
+            .petitions(&requests::Petitions { status: requests::PetitionFilter::Pending, summon: None })
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pid)
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (c1, p1, b1) = (core.clone(), pending_pet.clone(), barrier.clone());
+        let (c2, p2, b2) = (core.clone(), pending_pet.clone(), barrier.clone());
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            c1.decide_rite_gate(&p1, true)
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            c2.decide_rite_gate(&p2, false)
+        });
+        let (r1, r2) = (t1.join().unwrap(), t2.join().unwrap());
+        let (winner_permit, loser_err) = match (r1, r2) {
+            (Ok(_), Err(e)) => (true, e),
+            (Err(e), Ok(_)) => (false, e),
+            (a, b) => panic!("expected exactly one success and one conflict: r1={a:?} r2={b:?}"),
+        };
+        assert_eq!(loser_err.code, "state_conflict", "{loser_err:?}");
+
+        let (pet_status, gate_status, accepted, event_count): (String, String, i64, i64) = {
+            let db = core.db.lock().unwrap();
+            let ps: String = db
+                .query_row("SELECT status FROM petitions WHERE id=?1", params![pid], |r| r.get(0))
+                .unwrap();
+            let (gs, acc): (String, i64) = db
+                .query_row(
+                    "SELECT gate_status, accepted FROM rite_stages WHERE rite=?1 AND stage='s1'",
+                    params![rite_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let ec: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM rite_events WHERE rite=?1 AND kind IN ('gate_accepted', 'gate_rejected')",
+                    params![rite_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (ps, gs, acc, ec)
+        };
+        assert_eq!(event_count, 1, "only one gate decision event may be recorded");
+        if winner_permit {
+            assert_eq!((pet_status.as_str(), gate_status.as_str(), accepted), ("applied", "accepted", 1));
+        } else {
+            assert_eq!((pet_status.as_str(), gate_status.as_str(), accepted), ("denied", "rejected", 0));
+        }
+
+        // Part B: a decision arriving after `rite_falsify` must conflict and leave stage invalidated.
+        let started2 = core
+            .rite_start(json!({"file": rite_file.to_str().unwrap(), "args": {"msg": "b"}}))
+            .unwrap();
+        let rite_id2 = started2["id"].as_str().unwrap().to_string();
+        let pid2 = started2["stages"][0]["petition"].as_str().unwrap().to_string();
+        let pending_pet2 = core
+            .petitions(&requests::Petitions { status: requests::PetitionFilter::Pending, summon: None })
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pid2)
+            .unwrap();
+
+        core.rite_falsify(json!({"rite": rite_id2, "assumption": "ok", "reason": "changed"}))
+            .unwrap();
+        let after_falsify = core.decide_rite_gate(&pending_pet2, true).unwrap_err();
+        assert_eq!(after_falsify.code, "state_conflict", "{after_falsify:?}");
+
+        let (ps2, gs2, acc2, ec2): (String, String, i64, i64) = {
+            let db = core.db.lock().unwrap();
+            let ps: String = db
+                .query_row("SELECT status FROM petitions WHERE id=?1", params![pid2], |r| r.get(0))
+                .unwrap();
+            let (gs, acc): (String, i64) = db
+                .query_row(
+                    "SELECT gate_status, accepted FROM rite_stages WHERE rite=?1 AND stage='s1'",
+                    params![rite_id2],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let ec: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM rite_events WHERE rite=?1 AND kind IN ('gate_accepted', 'gate_rejected')",
+                    params![rite_id2],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (ps, gs, acc, ec)
+        };
+        assert_eq!((ps2.as_str(), gs2.as_str(), acc2, ec2), ("cancelled", "invalidated", 0, 0));
+        drop(core);
     }
 }

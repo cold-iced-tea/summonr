@@ -824,11 +824,16 @@ impl Core {
             .ok_or_else(|| RpcErr::invalid("days overflow"))?;
         let cutoff_ms = now_ms().saturating_sub(window_ms);
 
-        const PRUNE_CANDIDATES_SQL: &str = "SELECT s.id FROM summons s
+        const PRUNE_CANDIDATES_SQL: &str = "WITH RECURSIVE protected(id) AS (
+               SELECT p.summon FROM petitions p WHERE p.status IN ('pending', 'executing')
+               UNION
+               SELECT s.parent FROM summons s
+               JOIN protected pr ON s.id = pr.id
+               WHERE s.parent IS NOT NULL
+             )
+             SELECT s.id FROM summons s
              WHERE s.status = 'ended' AND s.ended IS NOT NULL AND s.ended <= ?1
-               AND NOT EXISTS (
-                 SELECT 1 FROM petitions p WHERE p.summon = s.id AND p.status = 'pending'
-               )
+               AND NOT EXISTS (SELECT 1 FROM protected pr WHERE pr.id = s.id)
              ORDER BY s.ended";
 
         if args.dry_run {
@@ -1905,5 +1910,110 @@ mod tests {
         assert_eq!(audit_count("elegy.pruned"), 1);
         assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
         assert_eq!(home.call("chain_verify", json!({})).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn audit_prune_preserves_ancestor_chain_of_pending_and_executing_child_petitions() {
+        use super::test_home::Home;
+        let home = Home::new("");
+        let out_dir = home.root.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        home.inscribe_def(
+            json!({
+                "ritual": "child-writer",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": out_dir.to_str().unwrap(), "path": "child.txt", "text": "from-child"},
+                    "hold": true
+                }],
+                "return": {"ok": true}
+            }),
+            false,
+        );
+        home.inscribe_def(
+            json!({
+                "ritual": "parent-caller",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": out_dir.to_str().unwrap()}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "sub",
+                    "ritual": "child-writer",
+                    "arguments": {}
+                }],
+                "return": {"ok": true}
+            }),
+            false,
+        );
+        home.call(
+            "grant",
+            json!({
+                "ritual": "parent-caller",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": out_dir.to_str().unwrap()}
+            }),
+        )
+        .unwrap();
+
+        // Also run an unrelated ritual that SHOULD be pruned.
+        home.inscribe_def(
+            json!({
+                "ritual": "unrelated",
+                "steps": [{"id": "a", "operation": "data.trim", "arguments": {"text": "x"}}],
+                "return": {"v": "${steps.a.output}"}
+            }),
+            false,
+        );
+        let un = home.call("invoke", json!({"target": "unrelated"})).unwrap();
+        home.call("wait", json!({"summon": un["summon"], "timeout_ms": 10_000}))
+            .unwrap();
+
+        let started = home.call("invoke", json!({"target": "parent-caller"})).unwrap();
+        let parent_id = started["summon"].as_str().unwrap().to_string();
+        home.call("wait", json!({"summon": parent_id, "timeout_ms": 10_000}))
+            .unwrap();
+
+        let pets = home.call("petitions", json!({"status": "pending"})).unwrap();
+        assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+        let pid = pets[0]["id"].as_str().unwrap().to_string();
+        let child_id = pets[0]["summon"].as_str().unwrap().to_string();
+        assert_ne!(child_id, parent_id, "petition must belong to child summon");
+
+        // Dry run and real prune with days=0 must prune ONLY `unrelated`, protecting both child and parent.
+        let dry = home.call("audit_prune", json!({"days": 0, "dry_run": true})).unwrap();
+        assert_eq!(dry["would_prune"], 1, "{dry}");
+        let pruned = home.call("audit_prune", json!({"days": 0})).unwrap();
+        assert_eq!(pruned["pruned"], 1, "{pruned}");
+
+        // Mark petition as executing transiently and verify dry_run still protects both child and parent.
+        home.core
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE petitions SET status='executing' WHERE id=?1", params![pid])
+            .unwrap();
+        let dry_exec = home.call("audit_prune", json!({"days": 0, "dry_run": true})).unwrap();
+        assert_eq!(dry_exec["would_prune"], 0, "{dry_exec}");
+        home.core
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE petitions SET status='pending' WHERE id=?1", params![pid])
+            .unwrap();
+
+        // Now permit the child's pending petition: it must succeed using the preserved root hash.
+        let decided = home
+            .call("petition_decide", json!({"ids": [&pid], "permit": true, "unbound": true}))
+            .unwrap();
+        assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("child.txt")).unwrap(),
+            "from-child"
+        );
     }
 }

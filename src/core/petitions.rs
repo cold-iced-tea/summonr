@@ -609,7 +609,51 @@ impl Core {
             })?;
             let grants = ritual::intersect_grants(&current, snapshot);
             let grants = match self.org_mode() {
-                Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => grants,
+                Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {
+                    let owner = self.owner_of(&pet.summon).ok_or_else(|| {
+                        Fail::Denied("originating summon not found".into())
+                    })?;
+                    let actor = match owner.as_deref() {
+                        Some(caller)
+                            if caller.starts_with("operator:")
+                                || (self.cfg.rbac.enforce && caller.starts_with("familiar:")) =>
+                        {
+                            Some(self.actor_context_for(&Self::normalize_actor_id(caller)))
+                        }
+                        _ if self.cfg.rbac.enforce => {
+                            Some(self.actor_context_for("local:owner"))
+                        }
+                        _ => None,
+                    };
+                    let action = match pet.effect.as_str() {
+                        "pure" | "read" => super::rbac::PermissionAction::Read,
+                        _ => super::rbac::PermissionAction::Write,
+                    };
+                    if let super::rbac::RbacDecision::Deny { reason } =
+                        self.authorize_reagent(actor.as_ref(), &pet.operation, action)
+                    {
+                        let actor_id = actor
+                            .as_ref()
+                            .map(|a| a.actor_id.as_str())
+                            .unwrap_or("anonymous");
+                        self.record_audit_as(
+                            actor_id,
+                            "rbac.reagent_denied",
+                            &pet.operation,
+                            "denied",
+                            json!({
+                                "petition": pet.id,
+                                "summon": pet.summon,
+                                "ritual": pet.ritual,
+                                "step": pet.step,
+                                "effect": pet.effect,
+                                "reason": reason,
+                            }),
+                        );
+                        return Err(Fail::Denied(reason));
+                    }
+                    grants
+                }
                 Err(e) => return Err(Fail::Denied(format!("org state unavailable: {e}"))),
                 Ok(super::org::OrgMode::Active) => {
                     let actor = self.owner_of(&pet.summon).flatten()
