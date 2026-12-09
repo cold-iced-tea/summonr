@@ -4,14 +4,10 @@ use super::*;
 use crate::charter::{Charter, Custody, Kind};
 use crate::keys::PublicKey;
 
+#[cfg(test)]
 pub(crate) enum OrgPerm<'a> {
     Rpc(&'a str),
     Ritual(&'a str),
-    SessionModel(&'a Grant),
-    Grant {
-        ritual: &'a str,
-        need: &'a ritual::Grant,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,10 +126,11 @@ fn has_admin_summoner(
             if !seen.insert(cur.clone()) {
                 continue 'outer;
             }
+            let op_id = format!("operator:{cur}");
             let revoked: bool = db
                 .query_row(
-                    "SELECT revoked IS NOT NULL FROM operators WHERE name=?1",
-                    params![cur],
+                    "SELECT revoked IS NOT NULL FROM principals WHERE id=?1",
+                    params![op_id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -226,15 +223,19 @@ impl Core {
     }
 
     fn principal_is_revoked(db: &Connection, name: &str, kind: Kind) -> bool {
-        let sql_q = match kind {
-            Kind::Summoner => "SELECT revoked IS NOT NULL FROM operators WHERE name=?1",
-            Kind::Familiar => "SELECT revoked IS NOT NULL FROM familiars WHERE name=?1",
+        let id = match kind {
+            Kind::Summoner => format!("operator:{name}"),
+            Kind::Familiar => format!("familiar:{name}"),
         };
-        db.query_row(sql_q, params![name], |r| r.get::<_, bool>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or(true)
+        db.query_row(
+            "SELECT revoked IS NOT NULL FROM principals WHERE id=?1",
+            params![id],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(true)
     }
 
     /// Walk `principal`'s whole latest charter chain to `"root"`, refusing if
@@ -274,15 +275,12 @@ impl Core {
         Ok(chain)
     }
 
-    /// `Ok(())` when org mode is not active. Otherwise walks the whole latest
-    /// charter chain to `"root"` on every check: every charter in `principal`'s
-    /// chain must be non-revoked, non-expired (using the newest, non-superseded
-    /// charter for each principal), and allow `perm`. `Err` names the first
-    /// ancestor that does not.
+    #[cfg(test)]
     pub(crate) fn org_allows(&self, principal: &str, perm: OrgPerm<'_>) -> Result<(), String> {
         Self::org_allows_in(&self.db.lock().unwrap(), principal, perm)
     }
 
+    #[cfg(test)]
     pub(super) fn org_allows_in(db: &Connection, principal: &str, perm: OrgPerm<'_>) -> Result<(), String> {
         match Self::org_mode_in(db) {
             Ok(OrgMode::Off | OrgMode::Initialized) => return Ok(()),
@@ -293,13 +291,12 @@ impl Core {
         Self::org_scope_allows(&chain, perm)
     }
 
+    #[cfg(test)]
     pub(super) fn org_scope_allows(chain: &[Charter], perm: OrgPerm<'_>) -> Result<(), String> {
         for c in chain {
             let ok = match perm {
                 OrgPerm::Rpc(method) => c.scope.allows_rpc(method),
                 OrgPerm::Ritual(ritual) => c.scope.allows_ritual(ritual),
-                OrgPerm::SessionModel(need) => c.scope.allows_session_model(need),
-                OrgPerm::Grant { ritual, need } => c.scope.allows_grant(ritual, need),
             };
             if !ok {
                 return Err(format!("outside your scope: limited by {}", c.name));
@@ -340,6 +337,26 @@ impl Core {
             "INSERT INTO org_state (id, root_key, status, created) VALUES (1, ?1, 'pending', ?2)",
             params![root_pub.text(), now_ms()],
         ).map_err(sql)?;
+        // Bind the org root key onto the `owner` principal row so owner-only
+        // acts are reachable via signed owner frames (Settled #1).
+        if let Some(mut owner_row) = super::principal::principal_row_in(&tx, "owner")? {
+            if let Some(ref existing_kid) = owner_row.key_id {
+                if existing_kid != &root_pub.id() {
+                    return Err(RpcErr::conflict(
+                        "owner principal is already bound to a different key",
+                    ));
+                }
+            } else {
+                if let Some(reason) =
+                    super::principal::key_conflict_in(&tx, &root_pub.id(), Some("owner"))?
+                {
+                    return Err(RpcErr::conflict(reason));
+                }
+                owner_row.key = Some(root_pub.text());
+                owner_row.key_id = Some(root_pub.id());
+                super::principal::principal_upsert_in(&tx, &owner_row)?;
+            }
+        }
         self.audit_mutation(&tx, "org.init", &root_pub.id(),
             json!({"status": "pending", "root_id": root_pub.id()}))?;
 
@@ -360,6 +377,8 @@ impl Core {
             let _ = std::fs::remove_file(&pinned_path);
         }
         commit?;
+        drop(db);
+        self.invalidate_principal_cache();
         Ok(json!({"status": "pending", "root_id": root_pub.id()}))
     }
 
@@ -502,221 +521,129 @@ impl Core {
         let tx = db.transaction().map_err(sql)?;
         match charter.kind {
             Kind::Summoner => {
-                let fam_conflict: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM familiars WHERE name=?1",
-                        params![charter.name],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if fam_conflict > 0 {
+                let op_id = format!("operator:{}", charter.name);
+                let fam_id = format!("familiar:{}", charter.name);
+                if super::principal::principal_row_in(&tx, &fam_id)?.is_some() {
                     return Err(RpcErr::conflict(format!(
                         "`{}` is already registered as a familiar",
                         charter.name
                     )));
                 }
-                let key_conflict: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM operators WHERE key_id=?1 AND name!=?2",
-                        params![principal_pub.id(), charter.name],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if key_conflict > 0 {
-                    return Err(RpcErr::conflict(
-                        "this public key is already registered to another operator",
-                    ));
+                if let Some(reason) =
+                    super::principal::key_conflict_in(&tx, &principal_pub.id(), Some(&op_id))?
+                {
+                    return Err(RpcErr::conflict(reason));
                 }
-                let fam_key: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM familiars WHERE key_id=?1",
-                        params![principal_pub.id()],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if fam_key > 0 {
-                    return Err(RpcErr::conflict(
-                        "this public key is already registered as a familiar",
-                    ));
-                }
-                let ward_key: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM wards WHERE key_id=?1",
-                        params![principal_pub.id()],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if ward_key > 0 {
-                    return Err(RpcErr::conflict(
-                        "this public key is already registered as a ward",
-                    ));
-                }
-                let cp_key: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM counterparties WHERE key_id=?1",
-                        params![principal_pub.id()],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if cp_key > 0 {
-                    return Err(RpcErr::conflict(
-                        "this public key is already registered as a counterparty",
-                    ));
-                }
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT key_id FROM operators WHERE name=?1",
-                        params![charter.name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql)?;
-                if let Some(existing_key_id) = existing {
-                    if is_first_charter && existing_key_id != principal_pub.id() {
+                let existing = super::principal::principal_row_in(&tx, &op_id)?;
+                if let Some(ref ex) = existing {
+                    if is_first_charter && ex.key_id.as_deref() != Some(principal_pub.id().as_str()) {
                         return Err(RpcErr::conflict(format!(
                             "operator `{}` already exists with a different key",
                             charter.name
                         )));
                     }
-                    tx.execute(
-                        "UPDATE operators SET role='summoner', key=?2, key_id=?3, parent=?4 WHERE name=?1",
-                        params![
-                            charter.name,
-                            principal_pub.text(),
-                            principal_pub.id(),
-                            charter.parent
-                        ],
-                    )
-                    .map_err(sql)?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO operators (name, role, key, key_id, created, parent)
-                         VALUES (?1, 'summoner', ?2, ?3, ?4, ?5)",
-                        params![
-                            charter.name,
-                            principal_pub.text(),
-                            principal_pub.id(),
-                            now,
-                            charter.parent
-                        ],
-                    )
-                    .map_err(sql)?;
                 }
+                let parent_id = if charter.parent == "root" {
+                    "owner".to_string()
+                } else {
+                    format!("operator:{}", charter.parent)
+                };
+                let mut local_scope = crate::scope::LocalScope {
+                    pacts: if charter.scope.allows_rpc("pact_call") {
+                        vec!["*".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    providers: if charter.scope.allows_rpc("attune.probe") {
+                        vec!["*".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    paths: existing
+                        .as_ref()
+                        .map(|ex| ex.local_scope.paths.clone())
+                        .unwrap_or_default(),
+                    op_effect: None,
+                };
+                if let Some(ref ex) = existing {
+                    if !ex.local_scope.pacts.is_empty() && !local_scope.pacts.is_empty() {
+                        local_scope.pacts = local_scope.pacts.clone();
+                    }
+                }
+                let created = existing.as_ref().map(|ex| ex.created).unwrap_or(now);
+                let revoked = existing.as_ref().and_then(|ex| ex.revoked);
+                super::principal::principal_upsert_in(
+                    &tx,
+                    &super::principal::PrincipalRow {
+                        id: op_id,
+                        kind: "operator".into(),
+                        parent: Some(parent_id),
+                        key: Some(principal_pub.text()),
+                        key_id: Some(principal_pub.id()),
+                        scope: charter.scope.clone(),
+                        local_scope,
+                        template: None,
+                        charter_name: Some(charter.name.clone()),
+                        custody: None,
+                        created,
+                        expires: charter.expires,
+                        revoked,
+                    },
+                )?;
             }
             Kind::Familiar => {
-                let op_conflict: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM operators WHERE name=?1",
-                        params![charter.name],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if op_conflict > 0 {
+                let op_id = format!("operator:{}", charter.name);
+                let fam_id = format!("familiar:{}", charter.name);
+                if super::principal::principal_row_in(&tx, &op_id)?.is_some() {
                     return Err(RpcErr::conflict(format!(
                         "`{}` is already registered as an operator",
                         charter.name
                     )));
                 }
-                let ward_conflict: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM wards WHERE key_id=?1",
-                        params![principal_pub.id()],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if ward_conflict > 0 {
-                    return Err(RpcErr::conflict(
-                        "that key is a ward here; one key cannot be both a ward and a familiar",
-                    ));
-                }
-                let cp_conflict: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM counterparties WHERE key_id=?1",
-                        params![principal_pub.id()],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if cp_conflict > 0 {
-                    return Err(RpcErr::conflict(
-                        "that key is a pact counterparty here; one key cannot be both a counterparty and a familiar",
-                    ));
-                }
-                let key_conflict: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM familiars WHERE key_id=?1 AND name!=?2",
-                        params![principal_pub.id(), charter.name],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if key_conflict > 0 {
-                    return Err(RpcErr::conflict(
-                        "this public key is already registered to another familiar",
-                    ));
+                if let Some(reason) =
+                    super::principal::key_conflict_in(&tx, &principal_pub.id(), Some(&fam_id))?
+                {
+                    return Err(RpcErr::conflict(reason));
                 }
                 let fam_kind = if charter.custody == Custody::Hosted {
                     "local"
                 } else {
                     "remote"
                 };
-                let existing: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT key_id, allowed FROM familiars WHERE name=?1",
-                        params![charter.name],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(sql)?;
-                let mut merged_allowed = charter.scope.rituals.clone();
-                if let Some((_, ref prev_allowed_json)) = existing {
-                    if let Ok(prev_allowed) = serde_json::from_str::<Vec<String>>(prev_allowed_json)
-                    {
-                        for entry in prev_allowed {
-                            if (entry.starts_with("pact:") || entry.starts_with("attune:"))
-                                && !merged_allowed.contains(&entry)
-                            {
-                                merged_allowed.push(entry);
-                            }
-                        }
-                    }
-                }
-                let allowed_json = serde_json::to_string(&merged_allowed)
-                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-                if let Some((existing_key_id, _)) = existing {
-                    if is_first_charter && existing_key_id != principal_pub.id() {
+                let existing = super::principal::principal_row_in(&tx, &fam_id)?;
+                if let Some(ref ex) = existing {
+                    if is_first_charter && ex.key_id.as_deref() != Some(principal_pub.id().as_str()) {
                         return Err(RpcErr::conflict(format!(
                             "familiar `{}` already exists with a different key",
                             charter.name
                         )));
                     }
-                    tx.execute(
-                        "UPDATE familiars SET key=?2, key_id=?3, owner=?4, allowed=?5, expires_at=?6 WHERE name=?1",
-                        params![
-                            charter.name,
-                            principal_pub.text(),
-                            principal_pub.id(),
-                            charter.parent,
-                            allowed_json,
-                            charter.expires
-                        ],
-                    )
-                    .map_err(sql)?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO familiars (name, kind, key, key_id, created, allowed, expires_at, owner)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            charter.name,
-                            fam_kind,
-                            principal_pub.text(),
-                            principal_pub.id(),
-                            now,
-                            allowed_json,
-                            charter.expires,
-                            charter.parent
-                        ],
-                    )
-                    .map_err(sql)?;
                 }
+                // Preserve local `pacts`, `providers`, `paths` across re-chartering (Settled #5 / N6).
+                let local_scope = existing
+                    .as_ref()
+                    .map(|ex| ex.local_scope.clone())
+                    .unwrap_or_default();
+                let created = existing.as_ref().map(|ex| ex.created).unwrap_or(now);
+                let revoked = existing.as_ref().and_then(|ex| ex.revoked);
+                super::principal::principal_upsert_in(
+                    &tx,
+                    &super::principal::PrincipalRow {
+                        id: fam_id,
+                        kind: "familiar".into(),
+                        parent: Some(format!("operator:{}", charter.parent)),
+                        key: Some(principal_pub.text()),
+                        key_id: Some(principal_pub.id()),
+                        scope: charter.scope.clone(),
+                        local_scope,
+                        template: None,
+                        charter_name: Some(charter.name.clone()),
+                        custody: Some(fam_kind.to_string()),
+                        created,
+                        expires: charter.expires,
+                        revoked,
+                    },
+                )?;
             }
         }
 
@@ -744,6 +671,8 @@ impl Core {
             }),
         )?;
         tx.commit().map_err(sql)?;
+        drop(db);
+        self.invalidate_principal_cache();
         Ok(json!({
             "name": charter.name,
             "seq": charter.seq,
@@ -783,25 +712,13 @@ impl Core {
         {
             let mut st = tx
                 .prepare(
-                    "SELECT name FROM operators
-                     WHERE revoked IS NULL AND name NOT IN (SELECT DISTINCT name FROM charters)
-                     ORDER BY name",
+                    "SELECT id FROM principals
+                     WHERE kind IN ('operator', 'familiar') AND revoked IS NULL AND charter_name IS NULL
+                     ORDER BY id",
                 )
                 .map_err(sql)?;
             for row in st.query_map([], |r| r.get::<_, String>(0)).map_err(sql)? {
-                missing.push(format!("operator:{}", row.map_err(sql)?));
-            }
-        }
-        {
-            let mut st = tx
-                .prepare(
-                    "SELECT name FROM familiars
-                     WHERE revoked IS NULL AND name NOT IN (SELECT DISTINCT name FROM charters)
-                     ORDER BY name",
-                )
-                .map_err(sql)?;
-            for row in st.query_map([], |r| r.get::<_, String>(0)).map_err(sql)? {
-                missing.push(format!("familiar:{}", row.map_err(sql)?));
+                missing.push(row.map_err(sql)?);
             }
         }
         if !missing.is_empty() {
@@ -821,6 +738,8 @@ impl Core {
             .map_err(sql)?;
         self.audit_mutation(&tx, "org.activate", "org", json!({"status": "active"}))?;
         tx.commit().map_err(sql)?;
+        drop(db);
+        self.invalidate_principal_cache();
         Ok(json!({"status": "active"}))
     }
 

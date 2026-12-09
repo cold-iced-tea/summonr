@@ -48,12 +48,19 @@ impl Core {
                 format!("unsigned `{method}` requires the core owner's uid"),
             ));
         }
-        let require_signed = self.cfg.rbac.enforce
-            || !matches!(
-                self.org_mode(),
-                Ok(org::OrgMode::Off | org::OrgMode::Initialized)
-            );
+        let key_channel = self.cfg.core.owner_channel == crate::util::OwnerChannel::Key;
+        let org_active = !matches!(
+            self.org_mode(),
+            Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+        );
+        let require_signed = key_channel || org_active;
+        // `owner_key_init` is permitted on the unsigned owner socket ONLY while
+        // no owner key is registered yet (Settled #1).
+        let bootstrap_owner_key = method == "owner_key_init"
+            && !org_active
+            && !self.owner_has_key().unwrap_or(true);
         if require_signed
+            && !bootstrap_owner_key
             && !matches!(
                 method,
                 "ping" | "identity" | "chain_verify" | "audit_verify"
@@ -68,7 +75,7 @@ impl Core {
             let message = if method == "propose_ritual" {
                 proposals::REVIEW_UNAVAILABLE.to_string()
             } else {
-                format!("RBAC enforcement is active; `{method}` requires a signed operator request")
+                format!("signed owner/operator channel is active; `{method}` requires a signed request")
             };
             return Err(RpcErr::new("not_authorized", 4, message));
         }

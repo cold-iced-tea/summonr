@@ -100,27 +100,29 @@ fn replay_refuses_trial_even_with_recorded_success() {
 fn exec_effect_needs_write_grant() {
     let f = fixture();
     let h = trial_home(&f);
-    h.call("rbac_role_create", json!({"name":"trial-operator"})).unwrap();
-    let grant = |action| h.call("rbac_permission_grant", json!({
-        "role":"trial-operator","resource_type":"reagent","resource_pattern":"trial.run","action":action
-    })).unwrap();
-    grant("read");
     h.call(
         "operator_add",
-        json!({"name": "limited", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+        json!({"name": "limited", "template": "agent_runner", "key": crate::keys::generate().public().text()}),
     ).unwrap();
-    h.call("rbac_actor_unbind", json!({"actor_id":"operator:limited","role":"agent_runner"})).unwrap();
-    h.call("rbac_actor_bind", json!({"actor_id":"operator:limited","role":"trial-operator"})).unwrap();
+    // Narrow `limited` to read-only local op_effect first.
+    h.call(
+        "scope_set",
+        json!({"principal": "operator:limited", "local_scope": {"op_effect": "read"}}),
+    ).unwrap();
     let run = || {
         let started = h.core.dispatch_operator(
-            "limited", operators::OperatorRole::AgentRunner, "invoke", json!({"target":"run-trial"}),
+            "limited", Some("agent_runner"), "invoke", json!({"target":"run-trial"}),
         ).unwrap();
         h.call("wait", json!({"summon":started["summon"],"timeout_ms":5000})).unwrap()
     };
     let denied = run();
     assert!(!f.main().join("trial-marker").exists(), "read permission ran the configured command");
-    assert!(denied["error"].as_str().unwrap().contains("do not grant reagent `write`"), "{denied}");
-    grant("write");
+    assert!(denied["error"].as_str().unwrap().contains("not authorized"), "{denied}");
+    // Allow write ops.
+    h.call(
+        "scope_set",
+        json!({"principal": "operator:limited", "local_scope": {}}),
+    ).unwrap();
     assert_eq!(run()["result"]["passed"], true);
     assert!(f.main().join("trial-marker").exists());
 }

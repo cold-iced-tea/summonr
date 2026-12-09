@@ -73,21 +73,18 @@ fn authority_audit_failure_rolls_back_identity_roles_and_pact_admission() {
     ).unwrap();
     let key = crate::keys::generate().public();
     for (rpc, arguments) in [
-        ("operator_new", json!({"name":"runner","role":"agent_runner"})),
+        ("operator_new", json!({"name":"runner","template":"agent_runner"})),
         ("familiar_new", json!({"name":"friend"})),
         ("pact_admit", json!({"name":"peer","key":key.text()})),
-        ("rbac_role_create", json!({"name":"custom"})),
     ] {
         let err = home.call(rpc, arguments).unwrap_err();
         assert_eq!(err.code, "storage_failed", "{rpc}: {err:?}");
         assert!(err.message.contains("test: policy audit failed"), "{rpc}: {err:?}");
     }
     assert_eq!(home.call("operator_list", json!({})).unwrap(), json!([]));
-    assert!(home.core.actor_context_for("operator:runner").roles.is_empty());
+    assert!(home.core.principal_row(&super::principal::PrincipalId::Operator("runner".into())).unwrap().is_none());
     assert_eq!(home.call("familiar_list", json!({})).unwrap(), json!([]));
     assert!(home.core.counterparty_by_key(&key.id()).is_none());
-    assert!(home.call("rbac_list", json!({})).unwrap()["roles"].as_array().unwrap()
-        .iter().all(|role| role["name"] != "custom"));
     for dir in ["operators", "familiars"] {
         assert_eq!(home.core.paths.config.join(dir).read_dir().unwrap().count(), 0);
     }
@@ -164,10 +161,10 @@ fn path_run_with_granted_name_gets_no_grants() {
     }).to_string()).unwrap();
     home.call(
         "operator_add",
-        json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+        json!({"name": "runner", "template": "agent_runner", "key": crate::keys::generate().public().text()}),
     ).unwrap();
     let err = home.core.dispatch_operator(
-        "runner", operators::OperatorRole::AgentRunner, "invoke",
+        "runner", Some("agent_runner"), "invoke",
         json!({"target": path}),
     ).expect_err("an operator must be refused before creating a summon for a path");
     assert_eq!((err.code.as_str(), err.exit), ("missing_permissions", 4));
@@ -914,13 +911,13 @@ steps:
     // A SecurityAdmin operator cannot supply confirm: true for an unwarded target.
     home.call(
         "operator_add",
-        json!({"name": "sec", "role": "security_admin", "key": crate::keys::generate().public().text()}),
+        json!({"name": "sec", "template": "security_admin", "key": crate::keys::generate().public().text()}),
     ).unwrap();
     let err = home
         .core
         .dispatch_operator(
             "sec",
-            super::operators::OperatorRole::SecurityAdmin,
+            Some("security_admin"),
             "grant",
             json!({
                 "ritual": "sec-open",
@@ -1046,14 +1043,14 @@ steps:
     // a version that has open_target steps.
     home.call(
         "operator_add",
-        json!({"name": "admin", "role": "admin", "key": crate::keys::generate().public().text()}),
+        json!({"name": "admin", "template": "admin", "key": crate::keys::generate().public().text()}),
     )
     .unwrap();
     let err = home
         .core
         .dispatch_operator(
             "admin",
-            operators::OperatorRole::Admin,
+            Some("admin"),
             "grant_confirm",
             json!({"ritual": "upgraded", "expected_hash": v2_hash}),
         )
@@ -2238,7 +2235,7 @@ fn grant_uses_cross_hash_effective_floor_and_rewrites_all_hashes() {
         .unwrap();
     home.call(
         "operator_add",
-        json!({"name": "chartered", "role": "admin", "key": crate::keys::generate().public().text()}),
+        json!({"name": "chartered", "template": "admin", "key": crate::keys::generate().public().text()}),
     )
     .unwrap();
     {
@@ -2246,7 +2243,7 @@ fn grant_uses_cross_hash_effective_floor_and_rewrites_all_hashes() {
             .core
             .dispatch_operator(
                 "chartered",
-                operators::OperatorRole::Admin,
+                Some("admin"),
                 "grant",
                 json!({
                     "ritual": "xh-w",
@@ -2470,14 +2467,14 @@ fn operator_cannot_lower_when_current_hash_is_never_and_other_hash_is_always() {
 
     home.call(
         "operator_add",
-        json!({"name": "chartered", "role": "admin", "key": crate::keys::generate().public().text()}),
+        json!({"name": "chartered", "template": "admin", "key": crate::keys::generate().public().text()}),
     )
     .unwrap();
     let err = home
         .core
         .dispatch_operator(
             "chartered",
-            operators::OperatorRole::Admin,
+            Some("admin"),
             "grant",
             json!({
                 "ritual": "op-xh",

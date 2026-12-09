@@ -70,7 +70,6 @@ impl Core {
 
     pub(super) fn petitions(&self, p: &requests::Petitions) -> Result<Vec<Petition>, RpcErr> {
         let who = principal::require_principal()?;
-        let _vis = principal::VisibilityCacheGuard::enter();
         let now = now_ms();
         self.expire_due(now);
         self.persisted(self.db.lock().unwrap().execute(
@@ -263,7 +262,7 @@ impl Core {
                 None if by_caller => return Err(RpcErr::new("not_authorized", 4, "the caller decides only petitions filed under its pact")),
                 _ => {}
             }
-            if permit && !by_caller && self.cfg.rbac.require_independent_reviewer {
+            if permit && !by_caller && self.cfg.petitions.independent_reviewer {
                 if let Ok(ref decider @ super::principal::PrincipalId::Operator(ref op_name)) =
                     super::principal::require_principal()
                 {

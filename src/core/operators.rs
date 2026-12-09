@@ -1,259 +1,26 @@
-//! Operator RBAC: Ed25519-authenticated human/service operators with explicit
-//! roles (`author`, `security_admin`, `reviewer`, `auditor`, `admin`) and
-//! separation-of-duties enforcement.
+//! Ed25519-authenticated human/service operators backed by the unified
+//! `principals` table.
 use super::*;
+use crate::core::principal::{key_conflict_in, principal_upsert_in, PrincipalId, PrincipalRow};
 use crate::keys::{self, PublicKey};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OperatorRole {
-    Author,
-    PolicyAuthor,
-    AgentRunner,
-    SecurityAdmin,
-    Reviewer,
-    Auditor,
-    Admin,
-    Summoner,
-}
-
-impl OperatorRole {
-    pub(crate) fn parse(s: &str) -> Result<Self, RpcErr> {
-        match s {
-            "author" => Ok(Self::Author),
-            "policy_author" => Ok(Self::PolicyAuthor),
-            "agent_runner" => Ok(Self::AgentRunner),
-            "security_admin" => Ok(Self::SecurityAdmin),
-            "reviewer" => Ok(Self::Reviewer),
-            "auditor" => Ok(Self::Auditor),
-            "admin" => Ok(Self::Admin),
-            "summoner" => Ok(Self::Summoner),
-            other => Err(RpcErr::invalid(format!(
-                "unknown operator role `{other}`; use admin, policy_author, agent_runner, security_admin, reviewer, auditor, or author"
-            ))),
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Author => "author",
-            Self::PolicyAuthor => "policy_author",
-            Self::AgentRunner => "agent_runner",
-            Self::SecurityAdmin => "security_admin",
-            Self::Reviewer => "reviewer",
-            Self::Auditor => "auditor",
-            Self::Admin => "admin",
-            Self::Summoner => "summoner",
-        }
-    }
-
-    pub(crate) fn is_read_only(method: &str) -> bool {
-        matches!(
-            method,
-            "ping"
-                | "identity"
-                | "rituals"
-                | "ritual_read"
-                | "contract"
-                | "tools"
-                | "get"
-                | "wait"
-                | "events"
-                | "list"
-                | "petitions"
-                | "fence_list"
-                | "familiar_list"
-                | "peer_list"
-                | "pool_list"
-                | "pool_draws"
-                | "operator_list"
-                | "org_tree"
-                | "rbac_list"
-                | "pact_list"
-                | "pact_show"
-                | "pact_history"
-                | "pact_call_status"
-                | "reliquary_list"
-                | "reliquary_show"
-                | "rite_list"
-                | "rite_show"
-                | "rite_events"
-                | "epitaph_get"
-                | "epitaph_export"
-                | "epitaph_prove"
-                | "chain_head"
-                | "chain_verify"
-                | "audit_list"
-                | "audit_verify"
-                | "audit_export"
-                | "witness_list"
-                | "witness_compare"
-                | "job_status"
-                | "job_item"
-                | "session_list"
-                | "session_get"
-        )
-    }
-
-    /// Explicit role-to-RPC allowlist. Any method not listed for a role is refused.
-    pub(crate) fn allows(self, method: &str) -> bool {
-        let read_only = Self::is_read_only(method);
-        match self {
-            Self::Admin => true,
-            Self::Auditor => read_only || method == "grant_list",
-            Self::PolicyAuthor => {
-                read_only
-                    || matches!(
-                        method,
-                        "inscribe"
-                            | "compile"
-                            | "rehearse"
-                            | "drill"
-                            | "drill_inline"
-                            | "drill_draft"
-                            | "assay"
-                            | "assay_compare"
-                            | "glean"
-                            | "experiment_sweep"
-                            | "experiment_judge"
-                            | "experiment_weigh"
-                            | "reliquary_publish"
-                            | "reliquary_retract"
-                            | "reliquary_export"
-                            | "rite_rehearse"
-                    )
-            }
-            Self::AgentRunner => {
-                read_only
-                    || matches!(
-                        method,
-                        "invoke"
-                            | "cancel"
-                            | "revive"
-                            | "recast"
-                            | "rite_start"
-                            | "rite_advance"
-                            | "session_open"
-                            | "session_close"
-                            | "session_soul"
-                            | "session_bind"
-                            | "session_imbue"
-                            | "session_bid"
-                            | "session_lethe"
-                            | "job_create"
-                            | "job_work"
-                            | "job_retry"
-                    )
-            }
-            Self::Author => {
-                read_only
-                    || matches!(
-                        method,
-                        "inscribe"
-                            | "compile"
-                            | "rehearse"
-                            | "invoke"
-                            | "cancel"
-                            | "revive"
-                            | "recast"
-                            | "drill"
-                            | "drill_inline"
-                            | "drill_draft"
-                            | "assay"
-                            | "assay_compare"
-                            | "glean"
-                            | "experiment_sweep"
-                            | "experiment_judge"
-                            | "experiment_weigh"
-                            | "reliquary_publish"
-                            | "reliquary_retract"
-                            | "reliquary_export"
-                            | "rite_rehearse"
-                            | "rite_start"
-                            | "rite_advance"
-                            | "session_open"
-                            | "session_close"
-                            | "session_soul"
-                            | "session_bind"
-                            | "session_imbue"
-                            | "session_bid"
-                            | "session_lethe"
-                            | "session_inscribe"
-                            | "job_create"
-                            | "job_work"
-                            | "job_retry"
-                    )
-            }
-            Self::SecurityAdmin => {
-                read_only
-                    || matches!(
-                        method,
-                        "grant"
-                            | "grant_list"
-                            | "revoke"
-                            | "ritual_remove"
-                            | "familiar_new"
-                            | "familiar_add"
-                            | "familiar_register_grant"
-                            | "familiar_allow"
-                            | "familiar_disallow"
-                            | "familiar_revoke"
-                            | "peer_add"
-                            | "peer_remove"
-                            | "operator_new"
-                            | "operator_add"
-                            | "operator_revoke"
-                            | "rbac_role_create"
-                            | "rbac_permission_grant"
-                            | "rbac_permission_revoke"
-                            | "rbac_actor_bind"
-                            | "rbac_actor_unbind"
-                            | "pact_admit"
-                            | "pact_unadmit"
-                            | "pact_limit"
-                            | "reliquary_add_peer"
-                            | "reliquary_remove_peer"
-                            | "reliquary_inscribe"
-                            | "reliquary_import"
-                            | "witness_accept"
-                            | "witness_drop"
-                            | "witness_to"
-                            | "witness_tsa"
-                            | "fence_resolve"
-                            | "audit_prune"
-                    )
-            }
-            Self::Reviewer => {
-                read_only
-                    || matches!(
-                        method,
-                        "petition_decide"
-                            | "pact_agree"
-                            | "pact_decline"
-                            | "pact_accept"
-                            | "pact_reject"
-                            | "pact_end"
-                            | "rite_falsify"
-                            | "rite_assert"
-                    )
-            }
-            Self::Summoner => false,
-        }
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewOp {
     name: String,
-    role: String,
+    template: String,
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AddOp {
     name: String,
-    role: String,
+    template: String,
     key: String,
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -270,18 +37,84 @@ fn sql(e: rusqlite::Error) -> RpcErr {
     RpcErr::new("storage_failed", 11, e.to_string())
 }
 
+fn resolve_parent_id(parent: Option<&str>) -> Result<PrincipalId, RpcErr> {
+    match parent {
+        None | Some("" | "owner" | "root") => Ok(PrincipalId::Owner),
+        Some(raw) => {
+            if let Some(pid) = PrincipalId::parse(raw) {
+                match pid {
+                    PrincipalId::Owner | PrincipalId::Operator(_) => Ok(pid),
+                    _ => Err(RpcErr::invalid(format!(
+                        "parent `{raw}` must be `owner` or an operator"
+                    ))),
+                }
+            } else {
+                super::familiars::valid_name(raw)?;
+                Ok(PrincipalId::Operator(raw.to_string()))
+            }
+        }
+    }
+}
+
 impl Core {
     fn operator_exists(&self, name: &str, key_id: &str) -> Result<bool, RpcErr> {
+        let id = format!("operator:{name}");
         self.db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM operators WHERE name=?1 OR key_id=?2",
-                params![name, key_id],
+                "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
+                params![id, key_id],
                 |r| r.get::<_, i64>(0),
             )
             .map(|n| n > 0)
             .map_err(sql)
+    }
+
+    fn validate_operator_creation(
+        &self,
+        template_name: &str,
+        parent: Option<&str>,
+    ) -> Result<(PrincipalId, crate::scope::Scope, crate::scope::LocalScope), RpcErr> {
+        let (scope, local_scope) =
+            crate::scope::template_bundle(template_name).map_err(RpcErr::invalid)?;
+        let parent_id = resolve_parent_id(parent)?;
+        let parent_eff = self.effective_principal(&parent_id).map_err(|e| {
+            RpcErr::not_found(format!("parent `{parent_id}` is not active: {}", e.message))
+        })?;
+        parent_eff.scope.contains(&scope).map_err(|e| {
+            RpcErr::invalid(format!(
+                "template `{template_name}` is wider than parent `{parent_id}`: {e}"
+            ))
+        })?;
+        parent_eff.local_scope.contains(&local_scope).map_err(|e| {
+            RpcErr::invalid(format!(
+                "template `{template_name}` local scope is wider than parent `{parent_id}`: {e}"
+            ))
+        })?;
+        if let Ok(caller) = principal::require_principal() {
+            if !matches!(caller, PrincipalId::Owner) {
+                let caller_eff = self.effective_principal(&caller)?;
+                caller_eff.scope.contains(&scope).map_err(|e| {
+                    RpcErr::new(
+                        "not_authorized",
+                        4,
+                        format!("cannot create operator wider than caller scope: {e}"),
+                    )
+                })?;
+                caller_eff
+                    .local_scope
+                    .contains(&local_scope)
+                    .map_err(|e| {
+                        RpcErr::new(
+                            "not_authorized",
+                            4,
+                            format!("cannot create operator wider than caller local scope: {e}"),
+                        )
+                    })?;
+            }
+        }
+        Ok((parent_id, scope, local_scope))
     }
 
     pub(super) fn operator_new(&self, p: Value) -> Result<Value, RpcErr> {
@@ -296,9 +129,14 @@ impl Core {
                 return Err(RpcErr::new("storage_failed", 11, e));
             }
         }
-        let NewOp { name, role } = parse(p)?;
+        let NewOp {
+            name,
+            template,
+            parent,
+        } = parse(p)?;
         super::familiars::valid_name(&name)?;
-        let role = OperatorRole::parse(&role)?;
+        let (parent_id, scope, local_scope) =
+            self.validate_operator_creation(&template, parent.as_deref())?;
         let dir = self.paths.config.join("operators");
         let file = dir.join(format!("{name}.key"));
         if self.operator_exists(&name, "")? {
@@ -319,9 +157,22 @@ impl Core {
         let registered = (|| {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
-            self.insert_operator(&tx, &name, role, &pubkey, "operator.new")?;
+            self.insert_operator(
+                &tx,
+                &name,
+                &template,
+                &parent_id,
+                scope,
+                local_scope,
+                &pubkey,
+                "operator.new",
+            )?;
             std::fs::hard_link(&tmp, &file).map_err(|e| {
-                RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", file.display()))
+                RpcErr::new(
+                    "storage_failed",
+                    11,
+                    format!("cannot place key file {}: {e}", file.display()),
+                )
             })?;
             if let Err(e) = tx.commit() {
                 let _ = std::fs::remove_file(&file);
@@ -331,9 +182,11 @@ impl Core {
         })();
         let _ = std::fs::remove_file(&tmp);
         registered?;
+        self.invalidate_principal_cache();
         Ok(json!({
             "name": name,
-            "role": role.as_str(),
+            "template": template,
+            "parent": parent_id.to_string(),
             "key": pubkey.text(),
             "id": pubkey.id(),
             "key_file": file,
@@ -352,9 +205,15 @@ impl Core {
                 return Err(RpcErr::new("storage_failed", 11, e));
             }
         }
-        let AddOp { name, role, key } = parse(p)?;
+        let AddOp {
+            name,
+            template,
+            key,
+            parent,
+        } = parse(p)?;
         super::familiars::valid_name(&name)?;
-        let role = OperatorRole::parse(&role)?;
+        let (parent_id, scope, local_scope) =
+            self.validate_operator_creation(&template, parent.as_deref())?;
         let pubkey = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
         if self.operator_exists(&name, &pubkey.id())? {
             return Err(RpcErr::conflict(format!(
@@ -363,64 +222,108 @@ impl Core {
         }
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
-        self.insert_operator(&tx, &name, role, &pubkey, "operator.add")?;
+        self.insert_operator(
+            &tx,
+            &name,
+            &template,
+            &parent_id,
+            scope,
+            local_scope,
+            &pubkey,
+            "operator.add",
+        )?;
         tx.commit().map_err(sql)?;
-        Ok(json!({"name": name, "role": role.as_str(), "id": pubkey.id()}))
+        drop(db);
+        self.invalidate_principal_cache();
+        Ok(json!({
+            "name": name,
+            "template": template,
+            "parent": parent_id.to_string(),
+            "id": pubkey.id(),
+        }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_operator(
-        &self, tx: &rusqlite::Transaction, name: &str, role: OperatorRole,
-        pubkey: &PublicKey, action: &str,
+        &self,
+        tx: &rusqlite::Transaction,
+        name: &str,
+        template: &str,
+        parent: &PrincipalId,
+        scope: crate::scope::Scope,
+        local_scope: crate::scope::LocalScope,
+        pubkey: &PublicKey,
+        action: &str,
     ) -> Result<(), RpcErr> {
         let key_id = pubkey.id();
-        let fam_key: i64 = tx
-            .query_row("SELECT COUNT(*) FROM familiars WHERE key_id=?1", params![key_id], |r| r.get(0))
-            .map_err(sql)?;
-        if fam_key > 0 {
-            return Err(RpcErr::conflict(
-                "that key is already registered as a familiar; one key cannot be both a familiar and an operator",
-            ));
+        if let Some(reason) = key_conflict_in(tx, &key_id, None)? {
+            return Err(RpcErr::conflict(reason));
         }
-        let ward: i64 = tx
-            .query_row("SELECT COUNT(*) FROM wards WHERE key_id=?1", params![key_id], |r| r.get(0))
+        let id = format!("operator:{name}");
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM principals WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
             .map_err(sql)?;
-        if ward > 0 {
-            return Err(RpcErr::conflict(
-                "that key is a ward here; one key cannot be both a ward and an operator",
-            ));
+        if exists > 0 {
+            return Err(RpcErr::conflict(format!(
+                "an operator named `{name}` already exists; names are never reused"
+            )));
         }
-        let counterparty: i64 = tx
-            .query_row("SELECT COUNT(*) FROM counterparties WHERE key_id=?1", params![key_id], |r| r.get(0))
-            .map_err(sql)?;
-        if counterparty > 0 {
-            return Err(RpcErr::conflict(
-                "that key is a pact counterparty here; one key cannot be both a counterparty and an operator",
-            ));
-        }
-        tx.execute(
-            "INSERT INTO operators (name, role, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name, role.as_str(), pubkey.text(), pubkey.id(), now_ms()],
-        ).map_err(sql)?;
-        Self::rbac_sync_operator_role(tx, name, role.as_str())?;
-        self.audit_mutation(tx, action, name,
-            json!({"role": role.as_str(), "id": pubkey.id()}),
+        principal_upsert_in(
+            tx,
+            &PrincipalRow {
+                id,
+                kind: "operator".into(),
+                parent: Some(parent.to_string()),
+                key: Some(pubkey.text()),
+                key_id: Some(key_id.clone()),
+                scope,
+                local_scope,
+                template: Some(template.to_string()),
+                charter_name: None,
+                custody: None,
+                created: now_ms(),
+                expires: None,
+                revoked: None,
+            },
+        )?;
+        self.audit_mutation(
+            tx,
+            action,
+            name,
+            json!({"template": template, "parent": parent.to_string(), "id": key_id}),
         )
     }
 
     pub(super) fn operator_list(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
         let mut st = db
-            .prepare("SELECT name, role, key, key_id, created, revoked FROM operators ORDER BY name")
+            .prepare(
+                "SELECT id, template, parent, key, key_id, created, revoked, charter_name
+                 FROM principals WHERE kind='operator' ORDER BY id",
+            )
             .map_err(sql)?;
         let rows: Vec<Value> = st
             .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let name = id.strip_prefix("operator:").unwrap_or(&id).to_string();
+                let template: Option<String> = r.get(1)?;
+                let charter: Option<String> = r.get(7)?;
+                let label = template
+                    .clone()
+                    .unwrap_or_else(|| if charter.is_some() { "summoner".into() } else { "custom".into() });
                 Ok(json!({
-                    "name": r.get::<_, String>(0)?,
-                    "role": r.get::<_, String>(1)?,
-                    "key": r.get::<_, String>(2)?,
-                    "id": r.get::<_, String>(3)?,
-                    "created": r.get::<_, i64>(4)?,
-                    "revoked": r.get::<_, Option<i64>>(5)?,
+                    "name": name,
+                    "template": label,
+                    "parent": r.get::<_, Option<String>>(2)?,
+                    "key": r.get::<_, Option<String>>(3)?,
+                    "id": r.get::<_, Option<String>>(4)?,
+                    "created": r.get::<_, i64>(5)?,
+                    "revoked": r.get::<_, Option<i64>>(6)?,
+                    "charter": charter,
                 }))
             })
             .map_err(sql)?
@@ -431,55 +334,41 @@ impl Core {
 
     pub(super) fn operator_revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let NamedOp { name } = parse(p)?;
+        let id = format!("operator:{name}");
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
         let n = tx
             .execute(
-                "UPDATE operators SET revoked=?2 WHERE name=?1 AND revoked IS NULL",
-                params![name, now_ms()],
+                "UPDATE principals SET revoked=?2 WHERE id=?1 AND kind='operator' AND revoked IS NULL",
+                params![id, now_ms()],
             )
             .map_err(sql)?;
         if n == 0 {
             return Err(RpcErr::not_found(format!("no active operator `{name}`")));
         }
-        Self::rbac_revoke_operator_roles(&tx, &name)?;
         self.audit_mutation(&tx, "operator.revoke", &name, json!({"revoked": true}))?;
         tx.commit().map_err(sql)?;
+        drop(db);
+        self.invalidate_principal_cache();
         Ok(json!({"name": name, "revoked": true}))
     }
 
-    pub(super) fn operator_by_key(&self, key_id: &str) -> Option<(String, OperatorRole, PublicKey)> {
-        let row: Option<(String, String, String)> = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT name, role, key FROM operators WHERE key_id=?1 AND revoked IS NULL",
-                params![key_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let (name, role_s, key_s) = row?;
-        let role = OperatorRole::parse(&role_s).ok()?;
-        let pk = PublicKey::parse(&key_s).ok()?;
-        Some((name, role, pk))
-    }
-
-    /// Dispatch a signed RPC from an authenticated operator under their role's allowlist
-    /// (or under their effective org charter scope when org mode is active).
+    /// Dispatch a signed RPC from an authenticated operator under its effective
+    /// principal scope.
     pub(super) fn dispatch_operator(
         self: &Arc<Self>,
         name: &str,
-        role: OperatorRole,
+        template: Option<&str>,
         method: &str,
         mut params: Value,
     ) -> Result<Value, RpcErr> {
         let _principal =
             principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.to_string()));
-        let actor = format!("operator:{name}({})", role.as_str());
-        let _guard = super::audit::ActorGuard::enter(actor.clone());
+        let actor = match template {
+            Some(t) => format!("operator:{name}({t})"),
+            None => format!("operator:{name}"),
+        };
+        let _guard = super::audit::ActorGuard::enter(actor);
         // Never trust client-supplied caller claims on any operator RPC: stamp
         // the authenticated operator on run methods and strip it elsewhere.
         if let Some(m) = params.as_object_mut() {
@@ -499,7 +388,7 @@ mod tests {
     use crate::envelope::{new_nonce, open_reply, seal_request};
 
     fn test_paths(label: &str) -> (crate::store::test_support::TempDir, Paths) {
-        let dir = crate::store::test_support::TempDir::new(&format!("summonr-rbac-{label}"));
+        let dir = crate::store::test_support::TempDir::new(&format!("summonr-op-{label}"));
         let p = Paths {
             config: dir.join("config"),
             state: dir.join("state"),
@@ -519,8 +408,8 @@ mod tests {
     }
 
     #[test]
-    fn rbac_enforces_roles_and_logs_denials_to_audit_log() {
-        let (_temp, p) = test_paths("roles");
+    fn templates_enforce_scopes_and_log_denials_to_audit_log() {
+        let (_temp, p) = test_paths("templates");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
 
@@ -528,12 +417,10 @@ mod tests {
         let sec_key = keys::generate();
         let auditor_key = keys::generate();
 
-        core.operator_add(json!({"name": "alice", "role": "author", "key": author_key.public().text()})).unwrap();
-        core.operator_add(json!({"name": "bob", "role": "security_admin", "key": sec_key.public().text()})).unwrap();
-        core.operator_add(json!({"name": "carol", "role": "auditor", "key": auditor_key.public().text()})).unwrap();
+        core.operator_add(json!({"name": "alice", "template": "author", "key": author_key.public().text()})).unwrap();
+        core.operator_add(json!({"name": "bob", "template": "security_admin", "key": sec_key.public().text()})).unwrap();
+        core.operator_add(json!({"name": "carol", "template": "auditor", "key": auditor_key.public().text()})).unwrap();
 
-        // Host-file `inscribe` is owner-only (N15); author is refused it and
-        // also cannot grant authority.
         let rf = dir.join("r.yaml");
         std::fs::write(
             &rf,
@@ -586,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_author_and_agent_runner_roles_are_separated() {
+    fn policy_author_and_agent_runner_templates_are_separated() {
         let (_temp, p) = test_paths("author-vs-runner");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
@@ -594,8 +481,8 @@ mod tests {
         let pa_key = keys::generate();
         let runner_key = keys::generate();
 
-        core.operator_add(json!({"name": "pa", "role": "policy_author", "key": pa_key.public().text()})).unwrap();
-        core.operator_add(json!({"name": "runner", "role": "agent_runner", "key": runner_key.public().text()})).unwrap();
+        core.operator_add(json!({"name": "pa", "template": "policy_author", "key": pa_key.public().text()})).unwrap();
+        core.operator_add(json!({"name": "runner", "template": "agent_runner", "key": runner_key.public().text()})).unwrap();
 
         let rf = dir.join("r.yaml");
         std::fs::write(
@@ -604,8 +491,6 @@ mod tests {
         )
         .unwrap();
 
-        // Host-file `inscribe` is owner-only (N15); policy_author CANNOT read
-        // host paths or invoke.
         let e_read = signed_call(&core, &pa_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap_err();
         assert_eq!(e_read.code, "not_authorized");
         {
@@ -617,7 +502,6 @@ mod tests {
         let e1 = signed_call(&core, &pa_key, "invoke", json!({"target": "r2", "args": {}})).unwrap_err();
         assert_eq!(e1.code, "not_authorized");
 
-        // agent_runner CANNOT inscribe or grant, but CAN invoke.
         let e2 = signed_call(&core, &runner_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap_err();
         assert_eq!(e2.code, "not_authorized");
         let e3 = signed_call(&core, &runner_key, "grant", json!({"ritual": "r2", "scopes": []})).unwrap_err();
@@ -648,7 +532,7 @@ mod tests {
         let collision = core
             .operator_add(json!({
                 "name": "shadow",
-                "role": "admin",
+                "template": "admin",
                 "key": fam_key.public().text()
             }))
             .unwrap_err();
@@ -656,11 +540,10 @@ mod tests {
 
         core.operator_add(json!({
             "name": "boss",
-            "role": "admin",
+            "template": "admin",
             "key": admin_key.public().text()
         }))
         .unwrap();
-        // Passing spoofed `caller: "agent"` on pact_list must be stripped and succeed as admin.
         let pacts = signed_call(&core, &admin_key, "pact_list", json!({"caller": "agent"})).unwrap();
         assert!(pacts.is_array(), "expected pact list array: {pacts}");
     }

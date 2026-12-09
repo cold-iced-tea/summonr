@@ -130,10 +130,11 @@ impl ResolvedAgents {
                     ));
                 }
                 let fam = binding.familiar.trim();
+                let fam_id = format!("familiar:{fam}");
                 let exists: Option<String> = db
                     .query_row(
-                        "SELECT name FROM familiars WHERE name=?1 AND revoked IS NULL AND (expires_at IS NULL OR expires_at >= ?2)",
-                        params![fam, now],
+                        "SELECT id FROM principals WHERE id=?1 AND kind='familiar' AND revoked IS NULL AND (expires IS NULL OR expires > ?2)",
+                        params![fam_id, now],
                         |r| r.get(0),
                     )
                     .optional()
@@ -221,7 +222,8 @@ impl Core {
             ));
         };
         let actor = format!("agent:{os_user}/{familiar}");
-        let Some(_allowed) = self.familiar_allowed_by_name(familiar) else {
+        let fam_principal = principal::PrincipalId::Familiar(familiar.clone());
+        if !self.principal_is_live(&fam_principal) {
             self.record_audit_as(
                 &actor,
                 "agent_socket.refused",
@@ -234,7 +236,7 @@ impl Core {
                 4,
                 format!("familiar `{familiar}` is revoked or missing"),
             ));
-        };
+        }
         let _guard = audit::ActorGuard::enter(actor.clone());
         let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(familiar.clone()));
         if req.get("signed").is_some() {
@@ -643,8 +645,8 @@ mod tests {
             .unwrap();
         let sid = started["summon"].as_str().unwrap();
         assert_eq!(
-            h.core.owner_of(sid),
-            Some(Some("familiar:builder".to_string()))
+            h.core.summon_principal_of(sid),
+            Some(principal::PrincipalId::Familiar("builder".into()))
         );
     }
 

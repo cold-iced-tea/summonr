@@ -801,7 +801,8 @@ fn principals_from_an_earlier_build_become_familiars() {
         let db = rusqlite::Connection::open(p.db()).unwrap();
         db.execute_batch(
             "PRAGMA user_version=0;
-             CREATE TABLE IF NOT EXISTS principals (name TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, revoked INTEGER, allowed TEXT NOT NULL DEFAULT '[]');
+             DROP TABLE IF EXISTS principals;
+             CREATE TABLE principals (name TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, key_id TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, revoked INTEGER, allowed TEXT NOT NULL DEFAULT '[]');
              INSERT INTO principals VALUES ('old', 'remote', 'ed25519:x', 'kid', 1, NULL, '[]');
              ALTER TABLE summons ADD COLUMN principal TEXT;
              INSERT INTO summons (id, ritual, version, hash, status, started, principal) VALUES ('s-old', 'r', 1, 'h', 'ended', 1, 'principal:old');",
@@ -813,7 +814,10 @@ fn principals_from_an_earlier_build_become_familiars() {
     let c = Core::open(p.clone()).unwrap();
     let list = c.dispatch("familiar_list", json!({})).unwrap();
     assert_eq!(list[0]["name"], "old", "{list}");
-    assert_eq!(c.owner_of("s-old"), Some(Some("familiar:old".to_string())));
+    assert_eq!(
+        c.summon_principal_of("s-old"),
+        Some(principal::PrincipalId::Familiar("old".to_string()))
+    );
     assert!(p.config.join("familiars/old.key").exists());
     assert!(!p.config.join("principals").exists());
     drop(c);
@@ -841,7 +845,10 @@ fn patrons_from_an_earlier_build_become_familiars() {
     let list = c.dispatch("familiar_list", json!({})).unwrap();
     assert_eq!(list[0]["name"], "mid", "{list}");
     assert_eq!(list[0]["allowed"], json!(["r"]));
-    assert_eq!(c.owner_of("s-mid"), Some(Some("familiar:mid".to_string())));
+    assert_eq!(
+        c.summon_principal_of("s-mid"),
+        Some(principal::PrincipalId::Familiar("mid".to_string()))
+    );
     assert!(p.config.join("familiars/mid.key").exists());
     assert!(!p.config.join("patrons").exists());
     drop(c);
@@ -2446,7 +2453,8 @@ fn version_zero_upgrade_is_atomic_and_runs_only_once() {
     let db = Connection::open(paths.db()).unwrap();
     db.pragma_update(None, "user_version", 0).unwrap();
     db.execute_batch(
-        "CREATE TABLE principals (name, kind, key, key_id, created, revoked, allowed);
+        "DROP TABLE IF EXISTS principals;
+         CREATE TABLE principals (name, kind, key, key_id, created, revoked, allowed);
          INSERT INTO principals VALUES ('old','remote','key','kid',0,NULL,'[]');
          CREATE TABLE patrons (unexpected);"
     ).unwrap();
@@ -2454,7 +2462,10 @@ fn version_zero_upgrade_is_atomic_and_runs_only_once() {
     assert!(failure.contains("state migration 1 failed"), "{failure}");
     assert!(failure.contains("\nnext: run `summonr audit verify --json`"), "{failure}");
     assert_eq!(db.query_row("SELECT name FROM principals", [], |r| r.get::<_, String>(0)).unwrap(), "old");
-    assert_eq!(db.query_row("SELECT COUNT(*) FROM familiars", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='familiars'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
     db.execute("DROP TABLE patrons", []).unwrap();
     let c = Core::open(paths.clone()).unwrap();
     let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();

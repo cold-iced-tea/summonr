@@ -181,10 +181,11 @@ fn register_grant_valid_registers_remote_with_allowed_rituals() {
     assert_eq!(out["root_key_id"], root.public().id());
     assert_eq!(out["allowed"], json!(["total-receipt"]));
 
-    let (name, key, allowed) = h.core.familiar_by_key(&fam.public().id()).unwrap();
+    let (name, key) = h.core.familiar_by_key(&fam.public().id()).unwrap();
     assert_eq!(name, "delegated-bot");
     assert_eq!(key, fam.public());
-    assert_eq!(allowed, vec!["total-receipt".to_string()]);
+    let row = h.core.principal_row(&crate::core::principal::PrincipalId::Familiar("delegated-bot".into())).unwrap().unwrap();
+    assert_eq!(row.scope.rituals, vec!["total-receipt".to_string()]);
 }
 
 #[test]

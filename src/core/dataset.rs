@@ -741,12 +741,12 @@ mod tests {
         let admin_key = crate::keys::generate();
         h.call(
             "operator_add",
-            json!({"name": "reader", "role": "auditor", "key": reader_key.public().text()}),
+            json!({"name": "reader", "template": "auditor", "key": reader_key.public().text()}),
         )
         .unwrap();
         h.call(
             "operator_add",
-            json!({"name": "owner-admin", "role": "admin", "key": admin_key.public().text()}),
+            json!({"name": "owner-admin", "template": "admin", "key": admin_key.public().text()}),
         )
         .unwrap();
         let out_path = h.path("out.jsonl");
@@ -754,7 +754,7 @@ mod tests {
             .core
             .dispatch_operator(
                 "reader",
-                super::operators::OperatorRole::Auditor,
+                Some("auditor"),
                 "dataset_export",
                 json!({"file": out_path}),
             )
@@ -766,7 +766,7 @@ mod tests {
             .core
             .dispatch_operator(
                 "owner-admin",
-                super::operators::OperatorRole::Admin,
+                Some("admin"),
                 "dataset_export",
                 json!({"file": out_path}),
             )

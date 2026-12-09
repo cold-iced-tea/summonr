@@ -108,7 +108,8 @@ impl Core {
         {
             return Ok(proposal.summary());
         }
-        if self.cfg.rbac.enforce
+        if self.cfg.core.owner_channel == crate::util::OwnerChannel::Key
+            && !self.owner_has_key()?
             && self
                 .org_mode()
                 .map_err(|e| RpcErr::new("storage_failed", 11, e))?
@@ -320,32 +321,15 @@ impl Core {
                 [&name],
                 |row| row.get(0),
             ).map_err(storage_error)?;
-            let familiar_occupied = if direct_occupied {
+            let scope_occupied = if direct_occupied {
                 true
             } else {
                 let mut st = tx
-                    .prepare("SELECT json_each.value FROM familiars, json_each(familiars.allowed)")
-                    .map_err(storage_error)?;
-                let mut rows = st.query([]).map_err(storage_error)?;
-                let mut hit = false;
-                while let Some(row) = rows.next().map_err(storage_error)? {
-                    let pat: String = row.get(0).map_err(storage_error)?;
-                    if pat != "*"
-                        && !pat.starts_with("pact:")
-                        && !pat.starts_with("attune:")
-                        && crate::scope::pattern_covers(&pat, &name)
-                    {
-                        hit = true;
-                        break;
-                    }
-                }
-                hit
-            };
-            let rbac_occupied = if familiar_occupied {
-                true
-            } else {
-                let mut st = tx
-                    .prepare("SELECT resource_pattern FROM rbac_role_permissions WHERE resource_type='ritual'")
+                    .prepare(
+                        "SELECT json_each.value
+                         FROM principals, json_each(json_extract(principals.scope_json, '$.rituals'))
+                         WHERE principals.charter_name IS NULL",
+                    )
                     .map_err(storage_error)?;
                 let mut rows = st.query([]).map_err(storage_error)?;
                 let mut hit = false;
@@ -358,7 +342,7 @@ impl Core {
                 }
                 hit
             };
-            if direct_occupied || familiar_occupied || rbac_occupied {
+            if direct_occupied || scope_occupied {
                 return Err(RpcErr::conflict(format!(
                     "cannot accept proposal for `{name}`: the name already has a saved ritual, an effaced one, or name-scoped authority"
                 )));
@@ -564,17 +548,26 @@ steps:
     fn acceptance_refuses_existing_versions_and_dormant_name_authority() {
         let home = Home::new("");
         home.call("familiar_new", json!({"name":"old"})).unwrap();
+        home.call("operator_new", json!({"name":"op-old","template":"member"})).unwrap();
         {
             let db = home.core.db.lock().unwrap();
             db.execute("INSERT INTO rituals (name,version,hash,def,created) VALUES ('old-name',3,'old','{}',0)", []).unwrap();
             db.execute("INSERT INTO grants (ritual, grant_json, created) VALUES ('old-grant','{}',0)", [])
                 .unwrap();
+            let mut fam_row = principal::principal_row_in(&db, "familiar:old").unwrap().unwrap();
+            fam_row.scope.rituals = vec!["old-allowance".into()];
             db.execute(
-                "UPDATE familiars SET allowed='[\"old-allowance\"]' WHERE name='old'",
-                [],
+                "UPDATE principals SET scope_json=?2 WHERE id=?1",
+                params!["familiar:old", serde_json::to_string(&fam_row.scope).unwrap()],
             )
             .unwrap();
-            db.execute("INSERT INTO rbac_role_permissions VALUES ('admin','ritual','old-permission','invoke')", []).unwrap();
+            let mut op_row = principal::principal_row_in(&db, "operator:op-old").unwrap().unwrap();
+            op_row.scope.rituals = vec!["old-permission".into()];
+            db.execute(
+                "UPDATE principals SET scope_json=?2 WHERE id=?1",
+                params!["operator:op-old", serde_json::to_string(&op_row.scope).unwrap()],
+            )
+            .unwrap();
         }
         for name in ["old-name", "old-grant", "old-allowance", "old-permission"] {
             let proposal = submit(&home, &format!("ritual: {name}\n{TRIM}"));

@@ -586,9 +586,12 @@ pub struct Config {
     /// Additional allowed `Host` header values (host or host:port) for `summonr mcp http`.
     #[serde(default)]
     pub mcp_allowed_hosts: Vec<String>,
-    /// Optional Role-Based Access Control (RBAC) enforcement settings.
+    /// Core daemon channel settings (`core.owner_channel: socket | key`).
     #[serde(default)]
-    pub rbac: RbacConfig,
+    pub core: CoreConfig,
+    /// Petition review policy (`petitions.independent_reviewer`).
+    #[serde(default)]
+    pub petitions: PetitionsConfig,
     /// The `git` and `gh` programs (default: the ones on PATH).
     pub git: Option<String>,
     pub gh: Option<String>,
@@ -697,16 +700,42 @@ fn default_wasm_effect() -> String {
     "write".into()
 }
 
-/// Role-Based Access Control settings for operator separation of duties.
+/// Channel through which the `owner` principal authenticates.
+#[derive(Deserialize, serde::Serialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OwnerChannel {
+    /// Local unsigned `core.sock` from the core owner's OS UID (`SO_PEERCRED`).
+    #[default]
+    Socket,
+    /// Only frames signed with the registered owner key (or org root key).
+    Key,
+}
+
+impl OwnerChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socket => "socket",
+            Self::Key => "key",
+        }
+    }
+}
+
+/// Core daemon authentication settings (`core:` in `config.yaml`).
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct RbacConfig {
-    /// When true, unsigned local socket calls are refused (operators must sign).
+pub struct CoreConfig {
+    /// How `owner` authenticates (`socket` default, or `key` for signed-only cores).
     #[serde(default)]
-    pub enforce: bool,
-    /// When true, the operator who started a summon cannot permit its held petitions.
+    pub owner_channel: OwnerChannel,
+}
+
+/// Petition approval policy (`petitions:` in `config.yaml`).
+#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PetitionsConfig {
+    /// When true, the principal who started a summon cannot permit its held petitions.
     #[serde(default)]
-    pub require_independent_reviewer: bool,
+    pub independent_reviewer: bool,
 }
 
 /// Whether a spending pool funds routine production runs or R&D experiments.

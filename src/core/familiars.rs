@@ -1,7 +1,12 @@
 //! familiars service: owner-managed identities (agents and other devices'
-//! agents) and pinned peer cores. Private keys only ever live in key files.
+//! agents) and pinned peer cores, backed by the unified `principals` table.
+//! Private keys only ever live in key files.
 use super::*;
+use crate::core::principal::{
+    key_conflict_in, principal_row_in, principal_upsert_in, PrincipalId, PrincipalRow,
+};
 use crate::keys::{self, PublicKey};
+use crate::scope::{familiar_scope, LocalScope, Scope};
 
 /// What a familiar hears when it names a ritual (or touchstone, `kind`) it
 /// may not use. It is the same whether the ritual is saved but not allowed
@@ -41,10 +46,10 @@ struct Allow {
     name: String,
     #[serde(default)]
     rituals: Vec<String>,
-    /// Pacts the familiar may call under, stored as `pact:NAME`.
+    /// Pacts the familiar may call under.
     #[serde(default)]
     pacts: Vec<String>,
-    /// Providers the familiar may probe, stored as `attune:PROVIDER`.
+    /// Providers the familiar may probe.
     #[serde(default)]
     providers: Vec<String>,
 }
@@ -80,14 +85,30 @@ fn sql(e: rusqlite::Error) -> RpcErr {
     RpcErr::new("storage_failed", 11, e.to_string())
 }
 
+/// Render a familiar's combined legacy-style allow list (`rituals`, `pact:P`,
+/// `attune:X`) from its `Scope` and `LocalScope`.
+fn combined_allow_list(scope: &Scope, local: &LocalScope) -> Vec<String> {
+    let mut entries: Vec<String> = scope.rituals.clone();
+    for p in &local.pacts {
+        entries.push(format!("pact:{p}"));
+    }
+    for pr in &local.providers {
+        entries.push(format!("attune:{pr}"));
+    }
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
 impl Core {
     fn familiar_exists(&self, name: &str, key_id: &str) -> Result<bool, RpcErr> {
+        let id = format!("familiar:{name}");
         self.db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM familiars WHERE name=?1 OR key_id=?2",
-                params![name, key_id],
+                "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
+                params![id, key_id],
                 |r| r.get::<_, i64>(0),
             )
             .map(|n| n > 0)
@@ -95,28 +116,49 @@ impl Core {
     }
 
     fn insert_familiar(
-        &self, tx: &rusqlite::Transaction, name: &str, kind: &str, key: &PublicKey, action: &str,
+        &self,
+        tx: &rusqlite::Transaction,
+        name: &str,
+        custody: &str,
+        key: &PublicKey,
+        action: &str,
     ) -> Result<(), RpcErr> {
-        // One guard for the check and the insert, so a concurrent `witness
-        // accept` cannot put the same key in both tables.
-        let ward: i64 = tx
-            .query_row("SELECT COUNT(*) FROM wards WHERE key_id=?1", params![key.id()], |r| r.get(0))
-            .map_err(sql)?;
-        if ward > 0 {
-            return Err(RpcErr::conflict("that key is a ward here; one key cannot be both a ward and a familiar"));
+        if let Some(reason) = key_conflict_in(tx, &key.id(), None)? {
+            return Err(RpcErr::conflict(reason));
         }
-        let counterparty: i64 = tx
-            .query_row("SELECT COUNT(*) FROM counterparties WHERE key_id=?1", params![key.id()], |r| r.get(0))
+        let id = format!("familiar:{name}");
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM principals WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
             .map_err(sql)?;
-        if counterparty > 0 {
-            return Err(RpcErr::conflict("that key is a pact counterparty here; one key cannot be both a counterparty and a familiar"));
+        if exists > 0 {
+            return Err(RpcErr::conflict(format!(
+                "a familiar named `{name}` already exists; names are never reused"
+            )));
         }
-        tx.execute(
-            "INSERT INTO familiars (name, kind, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name, kind, key.text(), key.id(), now_ms()],
-        )
-        .map_err(sql)?;
-        self.audit_mutation(tx, action, name, json!({"id":key.id(),"kind":kind}))
+        let (scope, local_scope) = familiar_scope(Vec::new(), Vec::new(), Vec::new());
+        principal_upsert_in(
+            tx,
+            &PrincipalRow {
+                id,
+                kind: "familiar".into(),
+                parent: Some("owner".into()),
+                key: Some(key.text()),
+                key_id: Some(key.id()),
+                scope,
+                local_scope,
+                template: None,
+                charter_name: None,
+                custody: Some(custody.to_string()),
+                created: now_ms(),
+                expires: None,
+                revoked: None,
+            },
+        )?;
+        self.audit_mutation(tx, action, name, json!({"id": key.id(), "kind": custody}))
     }
 
     pub(super) fn familiar_new(&self, request: Value) -> Result<Value, RpcErr> {
@@ -125,7 +167,9 @@ impl Core {
         let familiar_dir = self.paths.config.join("familiars");
         let key_file = familiar_dir.join(format!("{name}.key"));
         if self.familiar_exists(&name, "")? {
-            return Err(RpcErr::conflict(format!("a familiar named `{name}` already exists; names are never reused")));
+            return Err(RpcErr::conflict(format!(
+                "a familiar named `{name}` already exists; names are never reused"
+            )));
         }
         if key_file.exists() {
             return Err(RpcErr::conflict(format!(
@@ -133,8 +177,6 @@ impl Core {
                 key_file.display()
             )));
         }
-        // A familiar begins with a name and a signing key. Its owner chooses
-        // which rituals it may call separately, with `familiar allow`.
         let signing_key = keys::generate();
         let staged_key = familiar_dir.join(format!(".{name}.key.{}", new_id("tmp")));
         keys::save_new(&staged_key, &signing_key)
@@ -144,9 +186,12 @@ impl Core {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
             self.insert_familiar(&tx, &name, "local", &public, "familiar.new")?;
-            // Linking preserves a key that appeared at the final path during registration.
             std::fs::hard_link(&staged_key, &key_file).map_err(|e| {
-                RpcErr::new("storage_failed", 11, format!("cannot place key file {}: {e}", key_file.display()))
+                RpcErr::new(
+                    "storage_failed",
+                    11,
+                    format!("cannot place key file {}: {e}", key_file.display()),
+                )
             })?;
             if let Err(e) = tx.commit() {
                 let _ = std::fs::remove_file(&key_file);
@@ -156,7 +201,13 @@ impl Core {
         })();
         let _ = std::fs::remove_file(&staged_key);
         registered?;
-        Ok(json!({"name": name, "key": public.text(), "id": public.id(), "key_file": key_file}))
+        self.invalidate_principal_cache();
+        Ok(json!({
+            "name": name,
+            "key": public.text(),
+            "id": public.id(),
+            "key_file": key_file,
+        }))
     }
 
     pub(super) fn familiar_add(&self, p: Value) -> Result<Value, RpcErr> {
@@ -172,6 +223,8 @@ impl Core {
         let tx = db.transaction().map_err(sql)?;
         self.insert_familiar(&tx, &name, "remote", &key, "familiar.add")?;
         tx.commit().map_err(sql)?;
+        drop(db);
+        self.invalidate_principal_cache();
         Ok(json!({"name": name, "id": key.id()}))
     }
 
@@ -217,7 +270,7 @@ impl Core {
                 grant.name
             )));
         }
-        let mut allowed: Vec<String> = Vec::new();
+        let mut pacts: Vec<String> = Vec::new();
         for pact in &grant.pacts {
             let row = self.pact_row(pact).map_err(|_| {
                 RpcErr::not_found(format!("no pact `{pact}`; nothing was registered"))
@@ -227,29 +280,33 @@ impl Core {
                     "this core is the callee of `{pact}`; familiars call only under pacts where this core is the caller"
                 )));
             }
-            let entry = format!("pact:{}", row.name);
-            if !allowed.contains(&entry) {
-                allowed.push(entry);
+            if !pacts.contains(&row.name) {
+                pacts.push(row.name);
             }
         }
+        let mut rituals: Vec<String> = Vec::new();
         for r in &grant.rituals {
             if self.load_ritual(r, None)?.is_none() {
                 return Err(RpcErr::not_found(format!(
                     "no ritual `{r}` in the grimoire; nothing was registered"
                 )));
             }
-            if !allowed.contains(r) {
-                allowed.push(r.clone());
+            if !rituals.contains(r) {
+                rituals.push(r.clone());
             }
         }
-        allowed.sort();
+        rituals.sort();
+        pacts.sort();
+        let (scope, local_scope) = familiar_scope(rituals, pacts, Vec::new());
+        let allowed_view = combined_allow_list(&scope, &local_scope);
         {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
+            let id = format!("familiar:{}", grant.name);
             let exists: i64 = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM familiars WHERE name=?1 OR key_id=?2",
-                    params![grant.name, familiar_pub.id()],
+                    "SELECT COUNT(*) FROM principals WHERE id=?1 OR key_id=?2",
+                    params![id, familiar_pub.id()],
                     |r| r.get(0),
                 )
                 .map_err(sql)?;
@@ -259,63 +316,95 @@ impl Core {
                     grant.name
                 )));
             }
-            let in_other: i64 = tx
-                .query_row(
-                    "SELECT (SELECT COUNT(*) FROM wards WHERE key_id=?1) + (SELECT COUNT(*) FROM counterparties WHERE key_id=?1)",
-                    params![familiar_pub.id()],
-                    |r| r.get(0),
-                )
-                .map_err(sql)?;
-            if in_other > 0 {
-                return Err(RpcErr::conflict(
-                    "that key already belongs to a ward or counterparty",
-                ));
+            if let Some(reason) = key_conflict_in(&tx, &familiar_pub.id(), None)? {
+                return Err(RpcErr::conflict(reason));
             }
-            let allowed_json = serde_json::to_string(&allowed).map_err(|e| RpcErr::invalid(e.to_string()))?;
-            tx.execute(
-                "INSERT INTO familiars(name, kind, key, key_id, created, allowed, expires_at) VALUES(?1, 'remote', ?2, ?3, ?4, ?5, ?6)",
-                params![grant.name, familiar_pub.text(), familiar_pub.id(), now_ms(), allowed_json, grant.expires_at_ms],
-            )
-            .map_err(sql)?;
-            self.audit_mutation(&tx, "familiar.register_grant", &grant.name, json!({
-                "id": familiar_pub.id(), "root_key_id": grant.root_key_id,
-                "allowed": allowed, "expires_at": grant.expires_at_ms,
-            }))?;
+            principal_upsert_in(
+                &tx,
+                &PrincipalRow {
+                    id,
+                    kind: "familiar".into(),
+                    parent: Some("owner".into()),
+                    key: Some(familiar_pub.text()),
+                    key_id: Some(familiar_pub.id()),
+                    scope,
+                    local_scope,
+                    template: None,
+                    charter_name: None,
+                    custody: Some("remote".into()),
+                    created: now_ms(),
+                    expires: grant.expires_at_ms,
+                    revoked: None,
+                },
+            )?;
+            self.audit_mutation(
+                &tx,
+                "familiar.register_grant",
+                &grant.name,
+                json!({
+                    "id": familiar_pub.id(),
+                    "root_key_id": grant.root_key_id,
+                    "allowed": allowed_view,
+                    "expires_at": grant.expires_at_ms,
+                }),
+            )?;
             tx.commit().map_err(sql)?;
         }
+        self.invalidate_principal_cache();
         Ok(json!({
             "name": grant.name,
             "kind": "remote",
             "key": familiar_pub.text(),
             "key_id": familiar_pub.id(),
             "root_key_id": grant.root_key_id,
-            "allowed": allowed,
+            "allowed": allowed_view,
         }))
     }
 
     pub(super) fn familiar_list(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
         let mut q = db
-            .prepare("SELECT name, kind, key, key_id, created, revoked, allowed FROM familiars ORDER BY created")
+            .prepare(
+                "SELECT id, custody, key, key_id, created, revoked, scope_json, local_scope_json, parent
+                 FROM principals WHERE kind='familiar' ORDER BY created, id",
+            )
             .map_err(sql)?;
         let rows = q
             .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let name = id.strip_prefix("familiar:").unwrap_or(&id).to_string();
+                let custody: String = r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "local".into());
+                let scope: Scope = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+                let local: LocalScope =
+                    serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default();
+                let allowed_view = combined_allow_list(&scope, &local);
                 Ok(json!({
-                    "name": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
-                    "key": r.get::<_, String>(2)?, "id": r.get::<_, String>(3)?,
-                    "created": r.get::<_, i64>(4)?, "revoked": r.get::<_, Option<i64>>(5)?,
-                    "allowed": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or(json!([])),
+                    "name": name,
+                    "kind": custody,
+                    "parent": r.get::<_, Option<String>>(8)?,
+                    "key": r.get::<_, Option<String>>(2)?,
+                    "id": r.get::<_, Option<String>>(3)?,
+                    "created": r.get::<_, i64>(4)?,
+                    "revoked": r.get::<_, Option<i64>>(5)?,
+                    "allowed": allowed_view,
+                    "scope": scope,
+                    "local_scope": local,
                 }))
             })
             .map_err(sql)?;
-        rows.collect::<Result<Vec<_>, _>>().map(Value::Array).map_err(sql)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map(Value::Array)
+            .map_err(sql)
     }
 
     fn no_familiar_err_in(db: &Connection, name: &str) -> RpcErr {
         let names: Vec<String> = db
-            .prepare("SELECT name FROM familiars WHERE revoked IS NULL ORDER BY name")
+            .prepare("SELECT id FROM principals WHERE kind='familiar' AND revoked IS NULL ORDER BY id")
             .and_then(|mut st| {
-                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                let rows = st.query_map([], |r| {
+                    let id: String = r.get(0)?;
+                    Ok(id.strip_prefix("familiar:").unwrap_or(&id).to_string())
+                })?;
                 rows.collect::<Result<Vec<_>, _>>()
             })
             .unwrap_or_default();
@@ -329,119 +418,159 @@ impl Core {
         ))
     }
 
-    fn allowed_of(db: &Connection, name: &str) -> Result<Vec<String>, RpcErr> {
-        let raw: Option<String> = db
-            .query_row("SELECT allowed FROM familiars WHERE name=?1 AND revoked IS NULL", params![name], |r| r.get(0))
-            .optional()
-            .map_err(sql)?;
-        let raw = raw.ok_or_else(|| Self::no_familiar_err_in(db, name))?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
-    }
-
     pub(super) fn familiar_allow(&self, p: Value, allow: bool) -> Result<Value, RpcErr> {
-        let Allow { name, rituals, pacts, providers } = parse(p)?;
-        let mut entries = rituals;
-        let ritual_count = entries.len();
+        let Allow {
+            name,
+            rituals,
+            pacts,
+            providers,
+        } = parse(p)?;
+        let mut resolved_pacts: Vec<String> = Vec::new();
         for pact in &pacts {
             if allow {
-                let row = self.pact_row(pact).map_err(|_| RpcErr::not_found(format!("no pact `{pact}`; nothing was allowed")))?;
+                let row = self
+                    .pact_row(pact)
+                    .map_err(|_| RpcErr::not_found(format!("no pact `{pact}`; nothing was allowed")))?;
                 if row.side != "caller" {
-                    return Err(RpcErr::invalid(format!("this core is the callee of `{pact}`; familiars call only under pacts where this core is the caller")));
+                    return Err(RpcErr::invalid(format!(
+                        "this core is the callee of `{pact}`; familiars call only under pacts where this core is the caller"
+                    )));
                 }
-                entries.push(format!("pact:{}", row.name));
+                resolved_pacts.push(row.name);
             } else {
-                entries.push(format!("pact:{pact}"));
+                resolved_pacts.push(pact.clone());
                 if let Ok(row) = self.pact_row(pact) {
-                    entries.push(format!("pact:{}", row.name));
+                    if !resolved_pacts.contains(&row.name) {
+                        resolved_pacts.push(row.name);
+                    }
                 }
             }
         }
         if allow {
-            for r in &entries[..ritual_count] {
+            for r in &rituals {
                 if self.load_ritual(r, None)?.is_none() {
                     return Err(self.no_ritual_err(r, "; nothing was allowed"));
                 }
             }
-        }
-        for provider in &providers {
-            if allow {
+            for provider in &providers {
                 self.require_attune_provider(provider)?;
             }
-            entries.push(format!("attune:{provider}"));
         }
-        let allowed = {
+        let pid = PrincipalId::Familiar(name.clone());
+        let id = pid.to_string();
+        let caller = principal::require_principal().ok();
+
+        // Load row & validate signed-charter protection and parent containment before mutating.
+        let existing = {
+            let db = self.db.lock().unwrap();
+            match principal_row_in(&db, &id)? {
+                Some(row) if row.revoked.is_none() => row,
+                _ => return Err(Self::no_familiar_err_in(&db, &name)),
+            }
+        };
+
+        if existing.charter_name.is_some() && !rituals.is_empty() {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!(
+                    "familiar `{name}` is backed by a signed charter; signed ritual scope changes only through `org admit`"
+                ),
+            ));
+        }
+
+        if (!resolved_pacts.is_empty() || !providers.is_empty())
+            && caller.as_ref().is_some_and(|c| !matches!(c, PrincipalId::Owner))
+        {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "local scope fields (`pacts`, `providers`) may only be modified by the owner",
+            ));
+        }
+
+        let mut new_scope = existing.scope.clone();
+        let mut new_local = existing.local_scope.clone();
+        if allow {
+            new_scope.rituals.extend(rituals);
+            new_local.pacts.extend(resolved_pacts);
+            new_local.providers.extend(providers);
+        } else {
+            new_scope.rituals.retain(|r| !rituals.contains(r));
+            new_local.pacts.retain(|p| !resolved_pacts.contains(p));
+            new_local.providers.retain(|pr| !providers.contains(pr));
+        }
+        new_scope.rituals.sort();
+        new_scope.rituals.dedup();
+        new_local.pacts.sort();
+        new_local.pacts.dedup();
+        new_local.providers.sort();
+        new_local.providers.dedup();
+
+        // Check containment against parent's current effective scope on allow.
+        if allow {
+            let parent_id = existing
+                .parent
+                .as_deref()
+                .and_then(PrincipalId::parse)
+                .unwrap_or(PrincipalId::Owner);
+            let parent_eff = self.effective_principal(&parent_id)?;
+            if existing.charter_name.is_none() {
+                parent_eff.scope.contains(&new_scope).map_err(|e| {
+                    RpcErr::invalid(format!("scope wider than parent `{parent_id}`: {e}"))
+                })?;
+            }
+            parent_eff.local_scope.contains(&new_local).map_err(|e| {
+                RpcErr::invalid(format!("local scope wider than parent `{parent_id}`: {e}"))
+            })?;
+        }
+
+        let allowed_view = combined_allow_list(&new_scope, &new_local);
+        {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
-            let mut allowed = Self::allowed_of(&tx, &name)?;
-            if allow {
-                allowed.extend(entries);
-            } else {
-                allowed.retain(|entry| !entries.contains(entry));
-            }
-            allowed.sort();
-            allowed.dedup();
-            tx.execute(
-                "UPDATE familiars SET allowed=?2 WHERE name=?1",
-                params![name, serde_json::to_string(&allowed).unwrap()],
-            ).map_err(sql)?;
-            self.audit_mutation(&tx, if allow { "familiar.allow" } else { "familiar.disallow" },
-                &name, json!({"allowed": allowed}))?;
+            let mut row = match principal_row_in(&tx, &id)? {
+                Some(r) if r.revoked.is_none() => r,
+                _ => return Err(Self::no_familiar_err_in(&tx, &name)),
+            };
+            row.scope = new_scope;
+            row.local_scope = new_local;
+            principal_upsert_in(&tx, &row)?;
+            self.audit_mutation(
+                &tx,
+                if allow {
+                    "familiar.allow"
+                } else {
+                    "familiar.disallow"
+                },
+                &name,
+                json!({"allowed": allowed_view}),
+            )?;
             tx.commit().map_err(sql)?;
-            allowed
-        };
-        Ok(json!({"name": name, "allowed": allowed}))
+        }
+        self.invalidate_principal_cache();
+        Ok(json!({"name": name, "allowed": allowed_view}))
     }
 
     pub(super) fn familiar_revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
+        let id = format!("familiar:{name}");
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
         let n = tx
-            .execute("UPDATE familiars SET revoked=?2 WHERE name=?1 AND revoked IS NULL", params![name, now_ms()])
+            .execute(
+                "UPDATE principals SET revoked=?2 WHERE id=?1 AND kind='familiar' AND revoked IS NULL",
+                params![id, now_ms()],
+            )
             .map_err(sql)?;
         if n == 0 {
             return Err(Self::no_familiar_err_in(&tx, &name));
         }
         self.audit_mutation(&tx, "familiar.revoke", &name, json!({"revoked": true}))?;
         tx.commit().map_err(sql)?;
+        drop(db);
+        self.invalidate_principal_cache();
         Ok(json!({"name": name, "revoked": true}))
-    }
-
-    /// An active familiar by key id: its name, key and allowed entries.
-    pub(super) fn familiar_allowed_by_name(&self, name: &str) -> Option<Vec<String>> {
-        let now = now_ms();
-        let allowed: String = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT allowed FROM familiars WHERE name=?1 AND revoked IS NULL AND (expires_at IS NULL OR expires_at >= ?2)",
-                params![name, now],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        Some(serde_json::from_str(&allowed).unwrap_or_default())
-    }
-
-    pub(crate) fn familiar_by_key(&self, key_id: &str) -> Option<(String, PublicKey, Vec<String>)> {
-        let now = now_ms();
-        let row: Option<(String, String, String)> = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT name, key, allowed FROM familiars WHERE key_id=?1 AND revoked IS NULL AND (expires_at IS NULL OR expires_at >= ?2)",
-                params![key_id, now],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let (name, key, allowed) = row?;
-        let key = PublicKey::parse(&key).ok()?;
-        Some((name, key, serde_json::from_str(&allowed).unwrap_or_default()))
     }
 
     pub(super) fn peer_add(&self, p: Value) -> Result<Value, RpcErr> {

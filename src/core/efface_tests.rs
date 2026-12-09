@@ -231,8 +231,8 @@ fn only_the_owner_may_remove() {
         super::presence::method_requires_presence("ritual_remove", &json!({})),
         super::presence::method_requires_presence("revoke", &json!({})),
     );
-    assert!(super::operators::OperatorRole::SecurityAdmin.allows("ritual_remove"));
-    assert!(!super::operators::OperatorRole::Author.allows("ritual_remove"));
+    assert!(crate::scope::template("security_admin").unwrap().allows_rpc("ritual_remove"));
+    assert!(!crate::scope::template("author").unwrap().allows_rpc("ritual_remove"));
 }
 
 #[test]

@@ -594,28 +594,35 @@ impl Core {
         let grants_removed: Vec<Value> =
             removed_grants.iter().map(|(grant, hash)| json!({"grant": grant, "hash": hash})).collect();
 
-        // With the last version, familiars may no longer call it by name.
+        // With the last version, non-chartered familiars may no longer call it by name.
         let mut familiars = Vec::new();
         if kept.is_empty() {
             let rows: Vec<(String, String)> = {
                 let mut q = tx
                     .prepare(
-                        "SELECT name, allowed FROM familiars
-                         WHERE EXISTS (SELECT 1 FROM json_each(familiars.allowed) WHERE value=?1) ORDER BY name",
+                        "SELECT id, scope_json FROM principals
+                         WHERE kind='familiar' AND charter_name IS NULL
+                           AND EXISTS (
+                             SELECT 1 FROM json_each(json_extract(scope_json, '$.rituals')) WHERE value=?1
+                           )
+                         ORDER BY id",
                     )
                     .map_err(storage_error)?;
                 let rows = q.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
                 rows.collect::<Result<_, _>>().map_err(storage_error)?
             };
-            for (familiar, allowed) in rows {
-                let mut allowed: Vec<String> = serde_json::from_str(&allowed).unwrap_or_default();
-                allowed.retain(|entry| entry != name);
+            for (pid, scope_raw) in rows {
+                let mut scope: crate::scope::Scope =
+                    serde_json::from_str(&scope_raw).unwrap_or_default();
+                scope.rituals.retain(|entry| entry != name);
                 tx.execute(
-                    "UPDATE familiars SET allowed=?2 WHERE name=?1",
-                    params![familiar, serde_json::to_string(&allowed).unwrap_or_default()],
+                    "UPDATE principals SET scope_json=?2 WHERE id=?1",
+                    params![pid, serde_json::to_string(&scope).unwrap_or_default()],
                 )
                 .map_err(storage_error)?;
-                familiars.push(familiar);
+                if let Some(fam_name) = pid.strip_prefix("familiar:") {
+                    familiars.push(fam_name.to_string());
+                }
             }
         }
 

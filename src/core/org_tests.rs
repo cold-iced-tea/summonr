@@ -114,20 +114,14 @@ fn admit_top_level_summoner_signed_by_root() {
     assert_eq!(out["seq"], 1);
     assert_eq!(out["hash"], c.hash());
 
-    let (role, key, parent): (String, String, Option<String>) = h
+    let row = h
         .core
-        .db
-        .lock()
+        .principal_row(&principal::PrincipalId::Operator("kash".into()))
         .unwrap()
-        .query_row(
-            "SELECT role, key, parent FROM operators WHERE name='kash'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
         .unwrap();
-    assert_eq!(role, "summoner");
-    assert_eq!(key, kash.public().text());
-    assert_eq!(parent.as_deref(), Some("root"));
+    assert_eq!(row.charter_name.as_deref(), Some("kash"));
+    assert_eq!(row.key.as_deref(), Some(kash.public().text().as_str()));
+    assert_eq!(row.parent.as_deref(), Some("owner"));
 }
 
 #[test]
@@ -178,20 +172,13 @@ fn admit_familiar_signed_by_its_summoner() {
         .dispatch("org_admit", json!({"charter": codex_c}))
         .unwrap();
 
-    let (owner, allowed): (Option<String>, String) = h
+    let row = h
         .core
-        .db
-        .lock()
+        .principal_row(&principal::PrincipalId::Familiar("codex".into()))
         .unwrap()
-        .query_row(
-            "SELECT owner, allowed FROM familiars WHERE name='codex'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
         .unwrap();
-    assert_eq!(owner.as_deref(), Some("kash"));
-    let allowed_list: Vec<String> = serde_json::from_str(&allowed).unwrap();
-    assert_eq!(allowed_list, vec!["repo-status", "commit-work"]);
+    assert_eq!(row.parent.as_deref(), Some("operator:kash"));
+    assert_eq!(row.scope.rituals, vec!["repo-status", "commit-work"]);
 
     let chain = h.core.org_chain("codex").unwrap();
     assert_eq!(chain.len(), 2);
@@ -256,16 +243,12 @@ fn admit_attaches_charter_to_existing_familiar_with_same_key() {
         .dispatch("org_admit", json!({"charter": codex_c}))
         .unwrap();
 
-    let owner: Option<String> = h
+    let row = h
         .core
-        .db
-        .lock()
+        .principal_row(&principal::PrincipalId::Familiar("codex".into()))
         .unwrap()
-        .query_row("SELECT owner FROM familiars WHERE name='codex'", [], |r| {
-            r.get(0)
-        })
         .unwrap();
-    assert_eq!(owner.as_deref(), Some("kash"));
+    assert_eq!(row.parent.as_deref(), Some("operator:kash"));
 }
 
 #[test]
@@ -599,7 +582,7 @@ fn operator_new_refused_once_initialized() {
 
     let err = h
         .core
-        .dispatch("operator_new", json!({"name": "alice", "role": "admin"}))
+        .dispatch("operator_new", json!({"name": "alice", "template": "admin"}))
         .unwrap_err();
     assert_eq!(err.code, "invalid_input");
 }
@@ -1192,7 +1175,7 @@ fn role_bindings_grant_nothing_when_active() {
     h.core
         .dispatch(
             "operator_add",
-            json!({"name": "maria", "role": "admin", "key": maria.public().text()}),
+            json!({"name": "maria", "template": "admin", "key": maria.public().text()}),
         )
         .unwrap();
 
@@ -1231,13 +1214,6 @@ fn role_bindings_grant_nothing_when_active() {
     h.core
         .dispatch("org_admit", json!({"charter": maria_c}))
         .unwrap();
-    // Explicitly re-bind maria to admin in rbac_actor_roles to prove bindings are ignored.
-    h.core
-        .dispatch(
-            "rbac_actor_bind",
-            json!({"actor_id": "operator:maria", "role": "admin"}),
-        )
-        .unwrap();
     h.core.dispatch("org_activate", json!({})).unwrap();
 
     let err = signed_call(
@@ -1249,14 +1225,18 @@ fn role_bindings_grant_nothing_when_active() {
     .unwrap_err();
     assert_eq!(err.code, "not_authorized");
 
-    let dec = h.core.authorize_reagent(
-        Some(&h.core.actor_context_for("operator:maria")),
-        "mail.locate",
-        super::rbac::PermissionAction::Read,
+    let need = crate::reagent::need("mail", "locate", &[], &[]);
+    let op_err = h.core.authorize(
+        &principal::PrincipalId::Operator("maria".into()),
+        &principal::Act::Op {
+            ritual: "r1",
+            need: &need,
+            effect: "read",
+        },
     );
     assert!(
-        matches!(dec, super::rbac::RbacDecision::Deny { .. }),
-        "expected RBAC admin role binding to grant nothing in active org mode, got: {dec:?}"
+        op_err.is_err(),
+        "expected empty member charter to deny reagent op in active org mode, got: {op_err:?}"
     );
 }
 
@@ -1447,20 +1427,24 @@ fn org_state_read_error_fails_closed() {
     assert_eq!(fam_err.code, "not_authorized");
 
     // 5. Reagent guard fails closed.
-    let dec = h.core.authorize_reagent(
-        Some(&h.core.actor_context_for("operator:kash")),
-        "mail.locate",
-        super::rbac::PermissionAction::Read,
+    let need = crate::reagent::need("mail", "locate", &[], &[]);
+    let op_err = h.core.authorize(
+        &principal::PrincipalId::Operator("kash".into()),
+        &principal::Act::Op {
+            ritual: "r1",
+            need: &need,
+            effect: "read",
+        },
     );
     assert!(
-        matches!(dec, super::rbac::RbacDecision::Deny { .. }),
-        "expected Deny when org_state read fails, got: {dec:?}"
+        op_err.is_err(),
+        "expected Deny when org_state read fails, got: {op_err:?}"
     );
 
     // 6. operator_new fails closed.
     let new_err = h
         .core
-        .dispatch("operator_new", json!({"name": "alice", "role": "admin"}))
+        .dispatch("operator_new", json!({"name": "alice", "template": "admin"}))
         .unwrap_err();
     assert_eq!(new_err.code, "storage_failed");
 
@@ -1801,7 +1785,7 @@ fn org_mode_refuses_operator_add_and_cross_table_summoner_key_collision() {
     h.call("org_init", json!({"root_key": root.public().text()})).unwrap();
     // operator_add is refused once org mode is Initialized.
     let err = h
-        .call("operator_add", json!({"name": "rogue", "role": "admin", "key": extra.public().text()}))
+        .call("operator_add", json!({"name": "rogue", "template": "admin", "key": extra.public().text()}))
         .unwrap_err();
     assert_eq!(err.exit, 2);
 

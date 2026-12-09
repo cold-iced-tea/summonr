@@ -1,18 +1,19 @@
-//! Single authorization gate (`Core::authorize`) and per-principal adapters.
+//! Single authorization gate (`Core::authorize`) backed solely by the unified
+//! `principals` store and effective-scope algebra.
 
+use super::store::EffectivePrincipal;
 use super::*;
 use crate::core::audit;
-use crate::core::operators::OperatorRole;
-use crate::core::org::{OrgMode, OrgPerm};
-use crate::core::rbac::{PermissionAction, RbacDecision};
+use crate::core::org::OrgMode;
 use crate::core::Core;
 use crate::ritual::{Grant, Step};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
 impl Core {
-    /// Single authorization gate for every principal and every act, implemented
-    /// over today's stores through per-principal adapters (Phase 1).
+    /// Single authorization gate for every principal and every act, reading
+    /// solely from `principals` effective scopes (plus callee pact terms for
+    /// `PrincipalId::Pact`).
     pub(crate) fn authorize(&self, who: &PrincipalId, act: &Act<'_>) -> Result<(), RpcErr> {
         #[cfg(test)]
         {
@@ -28,23 +29,12 @@ impl Core {
                 )));
             }
         }
-        if let Act::Op {
-            ritual,
-            need,
-            effect,
-        } = act
-        {
-            return self.authorize_op(who, ritual, need, effect);
-        }
-        if let Act::GrantStored { ritual, atoms } = act {
-            return self.authorize_grant_stored(who, ritual, atoms);
-        }
         if let Act::See { subject, petition } = act {
             return self.authorize_see(who, subject, *petition);
         }
         match who {
-            PrincipalId::Owner => Self::authorize_owner(act),
-            PrincipalId::Agent => Self::authorize_agent(act),
+            PrincipalId::Owner => Ok(()),
+            PrincipalId::Agent => self.authorize_agent(act),
             PrincipalId::Familiar(name) => self.authorize_familiar(name, act),
             PrincipalId::Operator(name) => self.authorize_operator(name, act),
             PrincipalId::Pact(name) => self.authorize_pact(name, act),
@@ -52,8 +42,7 @@ impl Core {
     }
 
     /// Single RPC gate shared by `Core::dispatch` and `dispatch_as` arms that
-    /// bypass `Core::dispatch`. Records `org.denied` / `rbac.denied` with the
-    /// exact principal-derived actor and detail shape the pre-gate paths wrote.
+    /// bypass `Core::dispatch`. Records `org.denied` / `rbac.denied` on denial.
     pub(crate) fn authorize_rpc(&self, who: &PrincipalId, method: &str) -> Result<(), RpcErr> {
         let Err(err) = self.authorize(who, &Act::Rpc { method }) else {
             return Ok(());
@@ -64,11 +53,9 @@ impl Core {
         );
         match who {
             PrincipalId::Operator(name) => {
-                let role_str = self
-                    .operator_role_by_name(name)
-                    .map(|r| r.as_str().to_string());
-                let actor = match role_str.as_deref() {
-                    Some(r) => format!("operator:{name}({r})"),
+                let tpl = self.operator_template_by_name(name);
+                let actor = match tpl.as_deref() {
+                    Some(t) => format!("operator:{name}({t})"),
                     None => {
                         let cur = audit::current_actor();
                         if cur.starts_with(&format!("operator:{name}")) {
@@ -87,8 +74,8 @@ impl Core {
                         serde_json::json!({"reason": err.message}),
                     );
                 } else {
-                    let detail = match role_str {
-                        Some(r) => serde_json::json!({"role": r, "reason": err.message}),
+                    let detail = match tpl {
+                        Some(t) => serde_json::json!({"template": t, "reason": err.message}),
                         None => serde_json::json!({"reason": err.message}),
                     };
                     self.record_audit_as(&actor, "rbac.denied", method, "denied", detail);
@@ -109,34 +96,8 @@ impl Core {
         Err(err)
     }
 
-    pub(super) fn org_active(&self) -> Result<bool, RpcErr> {
-        match self.org_mode() {
-            Ok(OrgMode::Active) => Ok(true),
-            Ok(OrgMode::Off | OrgMode::Initialized) => Ok(false),
-            Err(e) => Err(deny(format!("org state unavailable: {e}"))),
-        }
-    }
-
-    pub(in crate::core) fn operator_role_by_name(&self, name: &str) -> Option<OperatorRole> {
-        let role_s: String = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT role FROM operators WHERE name=?1 AND revoked IS NULL",
-                params![name],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        OperatorRole::parse(&role_s).ok()
-    }
-
-    /// Whether granting effective `atom` (after the handler's `hold` and
-    /// `open_targets` defaulting in `grants.rs:442-455`) on `ritual` would
-    /// lower an approval floor or open write targets relative to existing
-    /// stored grants on `ritual`.
+    /// Whether granting effective `atom` on `ritual` would lower an approval
+    /// floor or open write targets relative to existing stored grants.
     fn atom_lowers_or_opens(&self, ritual: &str, atom: &Grant) -> Result<bool, RpcErr> {
         let prior_rows: Vec<Grant> = {
             let db = self.db.lock().unwrap();
@@ -159,7 +120,9 @@ impl Core {
         };
         let refs: Vec<&Grant> = prior_rows.iter().collect();
         let eff_prior = super::super::grants::effective_prior_for(&refs);
-        Ok(super::super::grants::atom_lowers_or_opens_prior(&self.cfg, atom, eff_prior))
+        Ok(super::super::grants::atom_lowers_or_opens_prior(
+            &self.cfg, atom, eff_prior,
+        ))
     }
 
     /// Collect the names of the pinned ritual and every ritual reachable in
@@ -244,39 +207,105 @@ impl Core {
         }
     }
 
-    fn authorize_org_model(
-        &self,
-        principal: &str,
+    fn check_effective_op(
+        eff: &EffectivePrincipal,
+        ritual: &str,
+        need: &Grant,
+        effect: &str,
+    ) -> Result<(), RpcErr> {
+        if effect == "pure" {
+            return Ok(());
+        }
+        if !eff.local_scope.allows_op_effect(effect) {
+            return Err(deny(format!(
+                "`{}` is not authorized for `{effect}` reagent operations (`{}.{}`)",
+                eff.row.id, need.reagent, need.action
+            )));
+        }
+        if ritual != "*" && !eff.scope.allows_ritual(ritual) {
+            return Err(deny(format!(
+                "outside your scope: limited by {}",
+                eff.limiting_for_ritual(ritual)
+            )));
+        }
+        let norm = normalize_grant(need);
+        if ritual == "*" {
+            if eff.scope.allows_grant("*", &norm)
+                || eff.scope.grants.iter().any(|g| {
+                    g.ritual == "*"
+                        && crate::scope::pattern_covers(&g.reagent, &norm.reagent)
+                        && crate::scope::pattern_covers(&g.action, &norm.action)
+                })
+            {
+                Ok(())
+            } else {
+                Err(deny(format!(
+                    "outside your scope: limited by {}",
+                    eff.limiting_for_grant("*", &norm)
+                )))
+            }
+        } else if eff.scope.allows_grant(ritual, &norm) {
+            Ok(())
+        } else {
+            Err(deny(format!(
+                "outside your scope: limited by {}",
+                eff.limiting_for_grant(ritual, &norm)
+            )))
+        }
+    }
+
+    fn check_effective_model(
+        eff: &EffectivePrincipal,
         ritual: &str,
         model: &str,
     ) -> Result<(), RpcErr> {
+        if !eff.local_scope.allows_model() {
+            return Err(deny(format!(
+                "`{}` is not authorized for model calls (`model.{model}`)",
+                eff.row.id
+            )));
+        }
         let ritual_opt = (!ritual.is_empty() && ritual != "*").then_some(ritual);
         if let Some(r) = ritual_opt {
-            self.org_allows(principal, OrgPerm::Ritual(r))
-                .map_err(deny)?;
+            if !eff.scope.allows_ritual(r) {
+                return Err(deny(format!(
+                    "`{}` is not authorized for ritual `{r}`",
+                    eff.row.id
+                )));
+            }
         }
         for action in ["call", model] {
             let need = crate::reagent::need("model", action, &[], &[]);
-            let perm = match ritual_opt {
-                Some(r) => OrgPerm::Grant {
-                    ritual: r,
-                    need: &need,
-                },
-                None => OrgPerm::SessionModel(&need),
+            let allowed = match ritual_opt {
+                Some(r) => eff.scope.allows_grant(r, &need),
+                None => {
+                    if eff.is_chartered {
+                        eff.scope.allows_session_model(&need)
+                    } else {
+                        eff.scope.allows_grant("*", &need)
+                            || eff.scope.grants.iter().any(|g| {
+                                g.ritual == "*"
+                                    && crate::scope::pattern_covers(&g.reagent, &need.reagent)
+                                    && crate::scope::pattern_covers(&g.action, &need.action)
+                            })
+                    }
+                }
             };
-            self.org_allows(principal, perm).map_err(deny)?;
+            if !allowed {
+                return Err(deny(format!(
+                    "outside your scope: `{}` lacks model authority for `{model}`",
+                    eff.row.id
+                )));
+            }
         }
         Ok(())
     }
 
-    fn authorize_owner(_act: &Act<'_>) -> Result<(), RpcErr> {
-        Ok(())
-    }
-
-    fn authorize_agent(act: &Act<'_>) -> Result<(), RpcErr> {
+    fn authorize_agent(&self, act: &Act<'_>) -> Result<(), RpcErr> {
+        let eff = self.effective_principal(&PrincipalId::Agent)?;
         match act {
             Act::Rpc { method } => {
-                if AGENT_METHODS.contains(method) {
+                if eff.scope.allows_rpc(method) {
                     Ok(())
                 } else {
                     Err(deny(format!(
@@ -284,51 +313,77 @@ impl Core {
                     )))
                 }
             }
+            Act::Run { ritual } => {
+                if eff.scope.allows_ritual(ritual) {
+                    Ok(())
+                } else {
+                    Err(deny(format!("unsigned agent may not run `{ritual}`")))
+                }
+            }
+            Act::Op {
+                ritual,
+                need,
+                effect,
+            } => Self::check_effective_op(&eff, ritual, need, effect),
+            Act::Model { ritual, model } => Self::check_effective_model(&eff, ritual, model),
+            Act::Attune { provider } => {
+                if eff.local_scope.allows_provider(provider) {
+                    Ok(())
+                } else {
+                    Err(deny(format!(
+                        "unsigned agent may not attune provider `{provider}`"
+                    )))
+                }
+            }
             Act::ReadPath { .. } => Err(deny("unsigned agent may not read host paths")),
             Act::WritePath { .. } => Err(deny("unsigned agent may not write host paths")),
             Act::Pact { .. } => Err(deny("unsigned agent may not use pacts")),
             Act::Save { .. } => Err(deny("unsigned agent may not save rituals")),
-            Act::Grant { .. } => Err(deny("unsigned agent may not manage grants")),
-            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
-            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
+            Act::Grant { .. } | Act::GrantStored { .. } => {
+                Err(deny("unsigned agent may not manage grants"))
+            }
             Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
-            Act::Run { .. } | Act::Model { .. } | Act::Attune { .. } => Ok(()),
         }
     }
 
     fn authorize_familiar(&self, name: &str, act: &Act<'_>) -> Result<(), RpcErr> {
-        let Some(allowed) = self.familiar_allowed_by_name(name) else {
-            return Err(deny(format!("familiar `{name}` is not active")));
-        };
+        let who = PrincipalId::Familiar(name.to_string());
         if matches!(act, Act::Rpc { method: "ping" }) {
-            return Ok(());
+            return if self.principal_is_live(&who) {
+                Ok(())
+            } else {
+                Err(deny(format!("familiar `{name}` is not active")))
+            };
         }
-        let org_active = self.org_active()?;
-        let principal = format!("familiar:{name}");
-        if org_active {
-            self.org_chain_live(&principal).map_err(deny)?;
-        }
+        let eff = self.effective_principal(&who)?;
         match act {
             Act::Rpc { method } => {
-                if *method == "ping" || super::super::signed::SIGNED_METHODS.contains(method) {
-                    Ok(())
-                } else {
-                    Err(deny(format!(
+                let on_surface =
+                    *method == "ping" || super::super::signed::SIGNED_METHODS.contains(method);
+                if !on_surface {
+                    return Err(deny(format!(
                         "`{method}` belongs to the owner of this core"
-                    )))
+                    )));
                 }
+                // Chartered familiars may leave `scope.rpc` empty in their
+                // signed charter (inheriting the familiar channel surface);
+                // non-chartered familiars store explicit `FAMILIAR_RPC_METHODS`
+                // in `scope.rpc` so `scope set` can narrow them.
+                if !eff.is_chartered && !eff.scope.allows_rpc(method) {
+                    return Err(deny(format!(
+                        "familiar `{name}` is not authorized for `{method}`"
+                    )));
+                }
+                Ok(())
             }
             Act::Run { ritual } | Act::Save { ritual } => {
-                if org_active {
-                    self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                        .map_err(|reason| deny(format!("ritual `{ritual}` is {reason}")))
-                } else if !ritual.contains('*')
-                    && allowed
-                        .iter()
-                        .filter(|a| !a.starts_with("pact:") && !a.starts_with("attune:"))
-                        .any(|pat| crate::scope::pattern_covers(pat, ritual))
-                {
+                if eff.scope.allows_ritual(ritual) {
                     Ok(())
+                } else if eff.org_active {
+                    Err(deny(format!(
+                        "ritual `{ritual}` is outside your scope: limited by {}",
+                        eff.limiting_for_ritual(ritual)
+                    )))
                 } else {
                     Err(deny(format!(
                         "familiar `{name}` is not allowed ritual `{ritual}`"
@@ -336,12 +391,7 @@ impl Core {
                 }
             }
             Act::Pact { name: pact_name } => {
-                if !pact_name.contains('*')
-                    && allowed
-                        .iter()
-                        .filter_map(|a| a.strip_prefix("pact:"))
-                        .any(|pat| crate::scope::pattern_covers(pat, pact_name))
-                {
+                if eff.local_scope.allows_pact(pact_name) {
                     Ok(())
                 } else {
                     Err(deny(format!(
@@ -350,12 +400,7 @@ impl Core {
                 }
             }
             Act::Attune { provider } => {
-                if !provider.contains('*')
-                    && allowed
-                        .iter()
-                        .filter_map(|a| a.strip_prefix("attune:"))
-                        .any(|pat| crate::scope::pattern_covers(pat, provider))
-                {
+                if eff.local_scope.allows_provider(provider) {
                     Ok(())
                 } else {
                     Err(deny(format!(
@@ -363,83 +408,72 @@ impl Core {
                     )))
                 }
             }
-            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
-            Act::Model { ritual, model } => {
-                if org_active {
-                    self.authorize_org_model(&principal, ritual, model)
-                } else {
+            Act::Op {
+                ritual,
+                need,
+                effect,
+            } => Self::check_effective_op(&eff, ritual, need, effect),
+            Act::Model { ritual, model } => Self::check_effective_model(&eff, ritual, model),
+            Act::Grant { .. } | Act::GrantStored { .. } => {
+                Err(deny(format!("familiar `{name}` may not manage grants")))
+            }
+            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
+            Act::ReadPath { path } => {
+                if eff.local_scope.allows_path(&path.to_string_lossy()) {
                     Ok(())
+                } else {
+                    Err(deny(format!("familiar `{name}` may not read host paths")))
                 }
             }
-            Act::Grant { .. } => Err(deny(format!("familiar `{name}` may not manage grants"))),
-            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
-            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
-            Act::ReadPath { .. } => {
-                Err(deny(format!("familiar `{name}` may not read host paths")))
-            }
-            Act::WritePath { .. } => {
-                Err(deny(format!("familiar `{name}` may not write host paths")))
+            Act::WritePath { path, .. } => {
+                if eff.local_scope.allows_path(&path.to_string_lossy()) {
+                    Ok(())
+                } else {
+                    Err(deny(format!("familiar `{name}` may not write host paths")))
+                }
             }
         }
     }
 
     fn authorize_operator(&self, name: &str, act: &Act<'_>) -> Result<(), RpcErr> {
-        let Some(role) = self.operator_role_by_name(name) else {
-            return Err(deny(format!("operator `{name}` is not active")));
-        };
-        let org_active = self.org_active()?;
-        let principal = format!("operator:{name}");
-        if org_active {
-            self.org_chain_live(&principal).map_err(deny)?;
-        }
+        let who = PrincipalId::Operator(name.to_string());
+        let eff = self.effective_principal(&who)?;
+        let tpl_label = eff.row.template.as_deref().unwrap_or("custom");
         match act {
-            Act::ReadPath { .. } => {
-                Err(deny(format!("operator `{name}` may not read host paths")))
-            }
-            Act::WritePath { method, .. } => {
-                if org_active {
-                    let chain = {
-                        let db = self.db.lock().unwrap();
-                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
-                    };
-                    let is_org_admin = chain.iter().all(|c| {
-                        c.scope
-                            .rpc
-                            .iter()
-                            .any(|p| crate::scope::pattern_covers(p, "*"))
-                    });
-                    if is_org_admin {
-                        Ok(())
-                    } else {
-                        Err(deny(format!(
-                            "operator `{name}` may not write `{method}` output to host paths"
-                        )))
-                    }
+            Act::ReadPath { path } => {
+                if eff.local_scope.allows_path(&path.to_string_lossy()) {
+                    Ok(())
                 } else {
-                    let allowed = match *method {
-                        "audit_export" => matches!(
-                            role,
-                            OperatorRole::Admin | OperatorRole::SecurityAdmin
-                        ),
-                        _ => matches!(role, OperatorRole::Admin),
-                    };
-                    if allowed {
-                        Ok(())
-                    } else {
-                        Err(deny(format!(
-                            "operator `{name}` with role `{}` may not write `{method}` output to host paths",
-                            role.as_str()
-                        )))
-                    }
+                    Err(deny(format!("operator `{name}` may not read host paths")))
+                }
+            }
+            Act::WritePath { method, path } => {
+                let is_wildcard_admin = eff
+                    .scope
+                    .rpc
+                    .iter()
+                    .any(|p| crate::scope::pattern_covers(p, "*"));
+                let is_non_org_sec_audit = !eff.org_active
+                    && *method == "audit_export"
+                    && eff.row.template.as_deref() == Some("security_admin");
+                if is_wildcard_admin
+                    || is_non_org_sec_audit
+                    || eff.local_scope.allows_path(&path.to_string_lossy())
+                {
+                    Ok(())
+                } else {
+                    Err(deny(format!(
+                        "operator `{name}` ({tpl_label}) may not write `{method}` output to host paths"
+                    )))
                 }
             }
             Act::Rpc { method } => {
-                if !org_active && *method == "grant_confirm" {
+                if !eff.org_active && *method == "grant_confirm" {
                     return Err(deny(
                         "confirming ritual grants belongs to the owner of this core",
                     ));
                 }
-                if !org_active
+                if !eff.org_active
                     && matches!(
                         *method,
                         "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
@@ -449,54 +483,52 @@ impl Core {
                         "`{method}` belongs to the owner of this core"
                     )));
                 }
-                if org_active {
-                    if role != OperatorRole::Summoner && !role.allows(method) {
-                        return Err(deny(format!(
-                            "operator `{name}` with role `{}` is not authorized for `{method}`",
-                            role.as_str()
-                        )));
-                    }
-                    self.org_allows(&principal, OrgPerm::Rpc(method))
-                        .map_err(deny)
-                } else if role.allows(method) {
+                if eff.scope.allows_rpc(method) {
                     Ok(())
+                } else if eff.org_active {
+                    Err(deny(format!(
+                        "outside your scope: limited by {}",
+                        eff.limiting_for_rpc(method)
+                    )))
                 } else {
                     Err(deny(format!(
-                        "operator `{name}` with role `{}` is not authorized for `{method}`",
-                        role.as_str()
+                        "operator `{name}` ({tpl_label}) is not authorized for `{method}`"
                     )))
                 }
             }
             Act::Run { ritual } => {
-                if org_active {
-                    self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                        .map_err(|reason| deny(format!("ritual `{ritual}` is {reason}")))
-                } else if role.allows("invoke") || role.allows("rehearse") {
+                if !(eff.org_active
+                    || eff.scope.allows_rpc("invoke")
+                    || eff.scope.allows_rpc("rehearse"))
+                {
+                    return Err(deny(format!(
+                        "operator `{name}` ({tpl_label}) is not authorized to run `{ritual}`"
+                    )));
+                }
+                if eff.scope.allows_ritual(ritual) {
                     Ok(())
                 } else {
-                    Err(deny(format!(
-                        "operator `{name}` with role `{}` is not authorized to run `{ritual}`",
-                        role.as_str()
-                    )))
+                    Err(deny(format!("ritual `{ritual}` is outside your scope")))
                 }
             }
             Act::Save { ritual } => {
-                if org_active {
-                    self.org_allows(&principal, OrgPerm::Rpc("inscribe"))
-                        .map_err(deny)?;
-                    self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                        .map_err(deny)
-                } else if role.allows("inscribe")
-                    || role.allows("reliquary_inscribe")
-                    || role.allows("reliquary_import")
-                    || role.allows("session_inscribe")
-                {
+                let rpc_ok = if eff.org_active {
+                    eff.scope.allows_rpc("inscribe")
+                } else {
+                    eff.scope.allows_rpc("inscribe")
+                        || eff.scope.allows_rpc("reliquary_inscribe")
+                        || eff.scope.allows_rpc("reliquary_import")
+                        || eff.scope.allows_rpc("session_inscribe")
+                };
+                if !rpc_ok {
+                    return Err(deny(format!(
+                        "operator `{name}` ({tpl_label}) is not authorized to save `{ritual}`"
+                    )));
+                }
+                if eff.scope.allows_ritual(ritual) {
                     Ok(())
                 } else {
-                    Err(deny(format!(
-                        "operator `{name}` with role `{}` is not authorized to save `{ritual}`",
-                        role.as_str()
-                    )))
+                    Err(deny(format!("ritual `{ritual}` is outside your scope")))
                 }
             }
             Act::Grant { ritual, atoms } => {
@@ -507,62 +539,62 @@ impl Core {
                         ));
                     }
                 }
-                if org_active {
-                    self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                        .map_err(deny)?;
-                    for atom in *atoms {
-                        let norm = normalize_grant(atom);
-                        self.org_allows(
-                            &principal,
-                            OrgPerm::Grant {
-                                ritual,
-                                need: &norm,
-                            },
-                        )
-                        .map_err(deny)?;
+                if !eff.scope.allows_ritual(ritual) {
+                    return Err(deny(format!("ritual `{ritual}` is outside your scope")));
+                }
+                for atom in *atoms {
+                    let norm = normalize_grant(atom);
+                    if !eff.scope.allows_grant(ritual, &norm) {
+                        return Err(deny(format!(
+                            "outside your scope: operator `{name}` lacks grant authority for `{}.{}` on `{ritual}`",
+                            atom.reagent, atom.action
+                        )));
                     }
                 }
                 Ok(())
             }
-            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
-            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
-            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
-            Act::Model { ritual, model } => {
-                if org_active {
-                    self.authorize_org_model(&principal, ritual, model)
-                } else {
-                    let ctx = self.actor_context_for(&principal);
-                    let r = (!ritual.is_empty()).then_some(*ritual);
-                    self.authorize_model(Some(&ctx), r, model)
-                        .map_err(|(_, reason)| deny(reason))
+            Act::GrantStored { ritual, atoms } => {
+                if !eff.scope.allows_ritual(ritual) {
+                    return Err(deny(format!("ritual `{ritual}` is outside your scope")));
                 }
+                for atom in *atoms {
+                    let norm = normalize_grant(atom);
+                    if !eff.scope.allows_grant(ritual, &norm) {
+                        return Err(deny(format!(
+                            "outside your scope: operator `{name}` lacks grant authority for `{}.{}` on `{ritual}`",
+                            atom.reagent, atom.action
+                        )));
+                    }
+                }
+                Ok(())
             }
+            Act::Op {
+                ritual,
+                need,
+                effect,
+            } => Self::check_effective_op(&eff, ritual, need, effect),
+            Act::Model { ritual, model } => Self::check_effective_model(&eff, ritual, model),
             Act::Pact { name: pact_name } => {
-                if org_active {
-                    self.org_allows(&principal, OrgPerm::Rpc("pact_call"))
-                        .map_err(deny)
-                } else if role.allows("pact_call") {
+                if eff.scope.allows_rpc("pact_call") && eff.local_scope.allows_pact(pact_name) {
                     Ok(())
                 } else {
                     Err(deny(format!(
-                        "operator `{name}` with role `{}` is not authorized for pact `{pact_name}`",
-                        role.as_str()
+                        "operator `{name}` ({tpl_label}) is not authorized for pact `{pact_name}`"
                     )))
                 }
             }
             Act::Attune { provider } => {
-                if org_active {
-                    self.org_allows(&principal, OrgPerm::Rpc("attune.probe"))
-                        .map_err(deny)
-                } else if role.allows("attune.probe") {
+                if eff.scope.allows_rpc("attune.probe")
+                    && eff.local_scope.allows_provider(provider)
+                {
                     Ok(())
                 } else {
                     Err(deny(format!(
-                        "operator `{name}` with role `{}` may not attune provider `{provider}`",
-                        role.as_str()
+                        "operator `{name}` ({tpl_label}) may not attune provider `{provider}`"
                     )))
                 }
             }
+            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
         }
     }
 
@@ -591,9 +623,8 @@ impl Core {
     }
 
     /// Full callee-side pact liveness check: callee row by exact name,
-    /// `state == "agreed"` (or `"superseded"` when `allow_superseded` is true
-    /// for already-open calls finishing `Act::Op` / `Act::Model`), valid
-    /// `agreed_by` principal (never `Pact(_)`), unexpired, and key-based
+    /// `state == "agreed"` (or `"superseded"` when `allow_superseded` is true),
+    /// valid `agreed_by` principal (never `Pact(_)`), unexpired, and key-based
     /// verification against `other_key(terms)` when a counterparty connection
     /// key is present.
     fn live_callee_pact(
@@ -635,9 +666,9 @@ impl Core {
                 .map_err(|_| deny(format!("pact `{name}` terms are unavailable")))?
         };
         if let Some(conn_key) = current_counterparty_key() {
-            let expected = self
-                .other_key(&terms)
-                .map_err(|e| deny(format!("pact `{name}` counterparty key invalid: {}", e.message)))?;
+            let expected = self.other_key(&terms).map_err(|e| {
+                deny(format!("pact `{name}` counterparty key invalid: {}", e.message))
+            })?;
             if conn_key.id() != expected.id() {
                 return Err(deny(format!(
                     "connection key does not match pact `{name}` counterparty key"
@@ -673,19 +704,6 @@ impl Core {
         Ok(())
     }
 
-    /// Authorize a pact principal (`pact:NAME`).
-    ///
-    /// - `Act::Rpc` for `pact_offer` / `pact_offers` requires an admitted
-    ///   counterparty connection key (no pact row, agreed state, or expiry).
-    /// - `Act::Rpc` for `pact_post` / `pact_sync` requires an admitted
-    ///   counterparty connection key that is a party (caller, callee, or
-    ///   witness) to the named pact (any side or state; handlers keep their
-    ///   own state checks).
-    /// - `Act::Rpc` for `pact_rehearse` requires an admitted counterparty party
-    ///   key on a callee-side offered or agreed unexpired pact.
-    /// - `Run`, `Op`, and `Model` require a live, agreed, unexpired callee-side
-    ///   pact row (key-verified against `other_key` when a connection key is
-    ///   present), AND are met with the agreer's CURRENT authority (Settled #3).
     fn authorize_pact(&self, name: &str, act: &Act<'_>) -> Result<(), RpcErr> {
         match act {
             Act::Rpc {
@@ -764,9 +782,13 @@ impl Core {
                     return Err(RpcErr::not_found(format!("no pact `{name}`")));
                 }
                 if !matches!(state.as_str(), "offered" | "agreed") {
-                    return Err(deny(format!("pact `{name}` is {state}, not offered or agreed")));
+                    return Err(deny(format!(
+                        "pact `{name}` is {state}, not offered or agreed"
+                    )));
                 }
-                if crate::pact::expires_ms(&terms.expires).map_or(true, |e| super::super::now_ms() > e) {
+                if crate::pact::expires_ms(&terms.expires)
+                    .map_or(true, |e| super::super::now_ms() > e)
+                {
                     return Err(deny(format!("pact `{name}` has expired")));
                 }
                 Ok(())
@@ -789,7 +811,51 @@ impl Core {
                 }
                 self.authorize(&agreer, &Act::Run { ritual })
             }
-            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
+            Act::Op {
+                ritual,
+                need,
+                effect,
+            } => {
+                let (terms, agreer) = self.live_callee_pact(name, true)?;
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let in_tree = !ritual.contains('*')
+                    && call_tree
+                        .iter()
+                        .any(|r| crate::scope::pattern_covers(r, ritual));
+                if !in_tree {
+                    return Err(deny(format!(
+                        "pact `{name}` pins `{}` (call tree does not include `{ritual}`)",
+                        terms.ritual.name
+                    )));
+                }
+                self.authorize(
+                    &agreer,
+                    &Act::Op {
+                        ritual,
+                        need,
+                        effect,
+                    },
+                )?;
+                if *effect == "pure" {
+                    return Ok(());
+                }
+                if terms.ceilings.per_call.tool_calls == Some(0)
+                    || terms.ceilings.total.tool_calls == Some(0)
+                {
+                    return Err(deny(format!("pact `{name}` does not allow tool calls")));
+                }
+                let standing = self
+                    .grants_for(&terms.ritual.name, &terms.ritual.hash)
+                    .map_err(|e| deny(e.message))?;
+                let norm = normalize_grant(need);
+                if !standing.iter().any(|g| g.covers(&norm)) {
+                    return Err(deny(format!(
+                        "pact `{name}` lacks standing grant for `{}.{}`",
+                        need.reagent, need.action
+                    )));
+                }
+                Ok(())
+            }
             Act::Model { ritual, model } => {
                 let (terms, agreer) = self.live_callee_pact(name, true)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
@@ -812,10 +878,10 @@ impl Core {
                 }
                 self.authorize(&agreer, &Act::Model { ritual, model })
             }
-            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
             Act::Save { .. }
             | Act::Grant { .. }
+            | Act::GrantStored { .. }
             | Act::Pact { .. }
             | Act::Attune { .. }
             | Act::ReadPath { .. }
@@ -825,186 +891,10 @@ impl Core {
         }
     }
 
-    /// Single `Act::Op` decision implementation used by `Core::authorize`.
-    /// When an `OpCheckCacheGuard` is active (inside a single
-    /// `authorize_op_grants` call), reuses the hoisted `OpCheck` for
-    /// `(who, ritual, effect == "pure")` so `pinned_call_tree`, org chains,
-    /// and RBAC contexts are not recomputed per grant.
-    fn authorize_op(
-        &self,
-        who: &PrincipalId,
-        ritual: &str,
-        need: &Grant,
-        effect: &str,
-    ) -> Result<(), RpcErr> {
-        let is_pure = effect == "pure";
-        let cached: Option<Result<Rc<OpCheck>, RpcErr>> = OP_CHECK_CACHE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .and_then(|map| map.get(&(who.clone(), ritual.to_string(), is_pure)).cloned())
-        });
-        let check = match cached {
-            Some(res) => res?,
-            None => {
-                let computed = self.prepare_op_check(who, ritual, effect).map(Rc::new);
-                OP_CHECK_CACHE.with(|c| {
-                    if let Some(map) = c.borrow_mut().as_mut() {
-                        map.insert((who.clone(), ritual.to_string(), is_pure), computed.clone());
-                    }
-                });
-                computed?
-            }
-        };
-        self.check_op_grant(&check, ritual, need, effect)
-    }
-
-    fn prepare_op_check(
-        &self,
-        who: &PrincipalId,
-        ritual: &str,
-        effect: &str,
-    ) -> Result<OpCheck, RpcErr> {
-        match who {
-            PrincipalId::Owner | PrincipalId::Agent => Ok(OpCheck::AllowAll),
-            PrincipalId::Familiar(name) => {
-                if self.familiar_allowed_by_name(name).is_none() {
-                    return Err(deny(format!("familiar `{name}` is not active")));
-                }
-                if self.org_active()? {
-                    let principal = format!("familiar:{name}");
-                    let chain = {
-                        let db = self.db.lock().unwrap();
-                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
-                    };
-                    if effect == "pure" {
-                        return Ok(OpCheck::AllowAll);
-                    }
-                    if ritual != "*" {
-                        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
-                    }
-                    Ok(OpCheck::OrgChain(chain))
-                } else {
-                    Ok(OpCheck::AllowAll)
-                }
-            }
-            PrincipalId::Operator(name) => {
-                if self.operator_role_by_name(name).is_none() {
-                    return Err(deny(format!("operator `{name}` is not active")));
-                }
-                let principal = format!("operator:{name}");
-                if self.org_active()? {
-                    let chain = {
-                        let db = self.db.lock().unwrap();
-                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
-                    };
-                    if effect == "pure" {
-                        return Ok(OpCheck::AllowAll);
-                    }
-                    if ritual != "*" {
-                        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
-                    }
-                    Ok(OpCheck::OrgChain(chain))
-                } else if effect == "pure" {
-                    Ok(OpCheck::AllowAll)
-                } else {
-                    Ok(OpCheck::Rbac(self.actor_context_for(&principal)))
-                }
-            }
-            PrincipalId::Pact(name) => {
-                let (terms, agreer) = self.live_callee_pact(name, true)?;
-                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
-                let in_tree = !ritual.contains('*')
-                    && call_tree
-                        .iter()
-                        .any(|r| crate::scope::pattern_covers(r, ritual));
-                if !in_tree {
-                    return Err(deny(format!(
-                        "pact `{name}` pins `{}` (call tree does not include `{ritual}`)",
-                        terms.ritual.name
-                    )));
-                }
-                let agreer_check = self.prepare_op_check(&agreer, ritual, effect)?;
-                if effect == "pure" {
-                    return Ok(OpCheck::AllowAll);
-                }
-                if terms.ceilings.per_call.tool_calls == Some(0)
-                    || terms.ceilings.total.tool_calls == Some(0)
-                {
-                    return Err(deny(format!("pact `{name}` does not allow tool calls")));
-                }
-                let standing = self
-                    .grants_for(&terms.ritual.name, &terms.ritual.hash)
-                    .map_err(|e| deny(e.message))?;
-                Ok(OpCheck::PactGrants {
-                    name: name.clone(),
-                    standing,
-                    agreer: Box::new(agreer_check),
-                })
-            }
-        }
-    }
-
-    fn check_op_grant(
-        &self,
-        check: &OpCheck,
-        ritual: &str,
-        need: &Grant,
-        effect: &str,
-    ) -> Result<(), RpcErr> {
-        if effect == "pure" {
-            return Ok(());
-        }
-        match check {
-            OpCheck::AllowAll => Ok(()),
-            OpCheck::OrgChain(chain) => {
-                let norm = normalize_grant(need);
-                Self::org_scope_allows(
-                    chain,
-                    OrgPerm::Grant {
-                        ritual,
-                        need: &norm,
-                    },
-                )
-                .map_err(deny)
-            }
-            OpCheck::Rbac(ctx) => {
-                let action = if effect == "read" {
-                    PermissionAction::Read
-                } else {
-                    PermissionAction::Write
-                };
-                let op = format!("{}.{}", need.reagent, need.action);
-                match self.authorize_reagent(Some(ctx), &op, action) {
-                    RbacDecision::Allow { .. } => Ok(()),
-                    RbacDecision::Deny { reason } => Err(deny(reason)),
-                }
-            }
-            OpCheck::PactGrants {
-                name,
-                standing,
-                agreer,
-            } => {
-                let norm = normalize_grant(need);
-                if !standing.iter().any(|g| g.covers(&norm)) {
-                    return Err(deny(format!(
-                        "pact `{name}` lacks standing grant for `{}.{}`",
-                        need.reagent, need.action
-                    )));
-                }
-                self.check_op_grant(agreer, ritual, need, effect)
-            }
-        }
-    }
-
     /// Authorize a reagent operation on `step_ritual` against the run's own
     /// `grants`, checking `principal` and (when `Some`) `on_behalf`.
     ///
     /// Shared by `exec.rs::guard_reagent_rbac` and `petitions.rs::apply_held_write`.
-    /// Per-operation invariants (principal liveness, live org charter chain,
-    /// RBAC actor context, callee pact terms / pinned call tree / standing
-    /// grants) are hoisted once per principal instead of recomputed per grant.
-    /// In Active org mode, charter coverage is checked against the run's own
-    /// `grants` for `step_ritual` (no standing-grant lookup on latest version).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn authorize_op_grants<'p>(
         &self,
@@ -1035,7 +925,7 @@ impl Core {
                 detail["petition"] = serde_json::json!(pid);
             }
             if audit.emit_event {
-                let event_text = format!("{}: {op} denied by RBAC ({reason})", audit.step);
+                let event_text = format!("{}: {op} denied by authority ({reason})", audit.step);
                 self.record_audit_and_event(
                     audit.summon,
                     &actor,
@@ -1057,8 +947,6 @@ impl Core {
             }
             (denied, reason)
         };
-
-        let _op_cache = OpCheckCacheGuard::enter();
 
         if effect == "pure" {
             let need = crate::reagent::need(reagent, op_action, &[], &[]);
@@ -1119,89 +1007,6 @@ impl Core {
             .collect();
         Ok(allowed)
     }
-    /// Single `Act::GrantStored` decision implementation used by
-    /// `Core::authorize` for operations on already-stored grant rows
-    /// (`grant_confirm`, `grant_list`, `revoke`, `ritual_remove`).
-    /// When a `StoredGrantCacheGuard` is active, reuses the hoisted
-    /// `StoredGrantCheck` (liveness, org mode, live org charter chain) so
-    /// `grant_list` does not perform O(rows) DB lookups, while intentionally
-    /// skipping grant-creation floor-lowering checks (`atom_lowers_or_opens`).
-    fn authorize_grant_stored(
-        &self,
-        who: &PrincipalId,
-        ritual: &str,
-        atoms: &[Grant],
-    ) -> Result<(), RpcErr> {
-        let cached: Option<Result<Rc<StoredGrantCheck>, RpcErr>> = STORED_GRANT_CACHE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .and_then(|map| map.get(who).cloned())
-        });
-        let check = match cached {
-            Some(res) => res?,
-            None => {
-                let computed = self.prepare_stored_grant_check(who).map(Rc::new);
-                STORED_GRANT_CACHE.with(|c| {
-                    if let Some(map) = c.borrow_mut().as_mut() {
-                        map.insert(who.clone(), computed.clone());
-                    }
-                });
-                computed?
-            }
-        };
-        match check.as_ref() {
-            StoredGrantCheck::AllowAll => Ok(()),
-            StoredGrantCheck::OrgChain(chain) => {
-                Self::org_scope_allows(chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
-                for atom in atoms {
-                    let norm = normalize_grant(atom);
-                    Self::org_scope_allows(
-                        chain,
-                        OrgPerm::Grant {
-                            ritual,
-                            need: &norm,
-                        },
-                    )
-                    .map_err(deny)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn prepare_stored_grant_check(
-        &self,
-        who: &PrincipalId,
-    ) -> Result<StoredGrantCheck, RpcErr> {
-        match who {
-            PrincipalId::Owner => Ok(StoredGrantCheck::AllowAll),
-            PrincipalId::Agent => Err(deny("unsigned agent may not manage grants")),
-            PrincipalId::Familiar(name) => {
-                if self.familiar_allowed_by_name(name).is_none() {
-                    return Err(deny(format!("familiar `{name}` is not active")));
-                }
-                Err(deny(format!("familiar `{name}` may not manage grants")))
-            }
-            PrincipalId::Pact(name) => Err(deny(format!(
-                "pact `{name}` is not authorized for this act"
-            ))),
-            PrincipalId::Operator(name) => {
-                if self.operator_role_by_name(name).is_none() {
-                    return Err(deny(format!("operator `{name}` is not active")));
-                }
-                if self.org_active()? {
-                    let principal = format!("operator:{name}");
-                    let chain = {
-                        let db = self.db.lock().unwrap();
-                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
-                    };
-                    Ok(StoredGrantCheck::OrgChain(chain))
-                } else {
-                    Ok(StoredGrantCheck::AllowAll)
-                }
-            }
-        }
-    }
 
     /// Authorize `who` to run `def` and every child ritual in its call tree.
     pub(crate) fn authorize_run_tree(
@@ -1215,21 +1020,4 @@ impl Core {
         }
         Ok(())
     }
-}
-
-pub(super) enum StoredGrantCheck {
-    AllowAll,
-    OrgChain(Vec<crate::charter::Charter>),
-}
-
-
-pub(super) enum OpCheck {
-    AllowAll,
-    OrgChain(Vec<crate::charter::Charter>),
-    Rbac(super::super::rbac::ActorContext),
-    PactGrants {
-        name: String,
-        standing: Vec<Grant>,
-        agreer: Box<OpCheck>,
-    },
 }

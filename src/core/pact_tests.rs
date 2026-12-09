@@ -433,14 +433,14 @@ fn caller_agreement_audit_failure_keeps_the_outbox_retryable() {
     a.call("pact_fetch", json!({"peer":"b"})).unwrap();
     a.call(
         "operator_add",
-        json!({"name": "reviewer", "role": "reviewer", "key": crate::keys::generate().public().text()}),
+        json!({"name": "reviewer", "template": "reviewer", "key": crate::keys::generate().public().text()}),
     ).unwrap();
     a.core.db.lock().unwrap().execute_batch(
         "CREATE TRIGGER fail_pact_audit BEFORE INSERT ON audit_log WHEN NEW.action='pact.agree'
          BEGIN SELECT RAISE(FAIL, 'test: pact audit failed'); END;",
     ).unwrap();
     let first = a.core.dispatch_operator(
-        "reviewer", operators::OperatorRole::Reviewer, "pact_agree", json!({"pact":"order-parts"}),
+        "reviewer", Some("reviewer"), "pact_agree", json!({"pact":"order-parts"}),
     );
     let waiting = (state(&a, "order-parts"), count(&a, "SELECT COUNT(*) FROM pact_entries"),
         count(&a, "SELECT COUNT(*) FROM pact_outbox"));
@@ -1549,7 +1549,7 @@ fn pact_callee_runs_in_org_and_rbac_mode() {
     //    `pact:order-parts` with `on_behalf = owner`, succeeds on pinned
     //    `move-one`, and refuses a different ritual.
     {
-        let b = callee_home_with_cfg("rbac:\n  enforce: true\n");
+        let b = callee_home_with_cfg("core:\n  owner_channel: key\n");
         // Inscribe a second ritual that the pact does NOT pin.
         let other_file = b.root.join("other-ritual.yaml");
         std::fs::write(
@@ -1663,7 +1663,7 @@ fn pact_callee_runs_in_org_and_rbac_mode() {
         b.core
             .dispatch_operator(
                 "alice",
-                operators::OperatorRole::Summoner,
+                Some("summoner"),
                 "pact_agree",
                 json!({"pact": "order-parts"}),
             )
@@ -1784,7 +1784,7 @@ fn pact_agree_refused_beyond_agreer_scope() {
             .core
             .dispatch_operator(
                 "wrong-ritual",
-                operators::OperatorRole::Summoner,
+                Some("summoner"),
                 "pact_agree",
                 json!({"pact": "order-parts"}),
             )
@@ -1796,7 +1796,7 @@ fn pact_agree_refused_beyond_agreer_scope() {
             .core
             .dispatch_operator(
                 "narrow-grant",
-                operators::OperatorRole::Summoner,
+                Some("summoner"),
                 "pact_agree",
                 json!({"pact": "order-parts"}),
             )
@@ -1810,7 +1810,7 @@ fn pact_agree_refused_beyond_agreer_scope() {
             .core
             .dispatch_operator(
                 "wrong-ritual",
-                operators::OperatorRole::Summoner,
+                Some("summoner"),
                 "pact_offer",
                 json!({"peer": "a", "file": callee_file}),
             )
@@ -1826,7 +1826,7 @@ fn pact_agree_refused_beyond_agreer_scope() {
         let (a, b) = pair_with(true, callee_home());
         b.call(
             "operator_add",
-            json!({"name": "rev", "role": "reviewer", "key": crate::keys::generate().public().text()}),
+            json!({"name": "rev", "template": "reviewer", "key": crate::keys::generate().public().text()}),
         )
         .unwrap();
         let file = terms_file(&a, &a, &b, &move_one_hash(&b), "");
@@ -1836,7 +1836,7 @@ fn pact_agree_refused_beyond_agreer_scope() {
             .core
             .dispatch_operator(
                 "rev",
-                operators::OperatorRole::Reviewer,
+                Some("reviewer"),
                 "pact_agree",
                 json!({"pact": "order-parts"}),
             )
@@ -1913,7 +1913,7 @@ fn pact_agreer_narrowed_after_agree_refuses_next_run_and_op() {
     b.core
         .dispatch_operator(
             "alice",
-            operators::OperatorRole::Summoner,
+            Some("summoner"),
             "pact_agree",
             json!({"pact": "order-parts"}),
         )
@@ -2101,7 +2101,7 @@ fn operator_pact_call_acceptance_runs_as_operator_and_sends_asked_by() {
     let (a, b) = agreed("accept: checks\n");
     a.call(
         "operator_add",
-        json!({"name": "alice", "role": "admin", "key": crate::keys::generate().public().text()}),
+        json!({"name": "alice", "template": "admin", "key": crate::keys::generate().public().text()}),
     )
     .unwrap();
 
@@ -2109,7 +2109,7 @@ fn operator_pact_call_acceptance_runs_as_operator_and_sends_asked_by() {
     a.core
         .dispatch_operator(
             "alice",
-            operators::OperatorRole::Admin,
+            Some("admin"),
             "pact_call",
             json!({"pact": "order-parts", "args": {"amount": 10}}),
         )
@@ -2218,7 +2218,7 @@ fn pact_operator_agreer_revoke_refuses_run_pure_op_and_model_meet() {
     b.core
         .dispatch_operator(
             "alice",
-            operators::OperatorRole::Summoner,
+            Some("summoner"),
             "pact_agree",
             json!({"pact": "order-parts"}),
         )
@@ -2297,7 +2297,7 @@ fn pact_operator_agreer_revoke_refuses_run_pure_op_and_model_meet() {
     b.core
         .dispatch_operator(
             "org-admin",
-            operators::OperatorRole::Summoner,
+            Some("summoner"),
             "operator_revoke",
             json!({"name": "alice"}),
         )
