@@ -104,22 +104,31 @@ pub(crate) fn call_tool(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot spawn wasm runtime `{runtime}`: {e}"))?;
-
-    let req_payload = json!({"tool": tool, "arguments": args}).to_string();
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(req_payload.as_bytes()) {
-            // BrokenPipe means the child exited before reading stdin; let wait()
-            // collect its exit status and stderr rather than leaking a zombie.
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                let pid = child.id() as libc::pid_t;
+    let pid = child.id() as libc::pid_t;
+    struct PgidGuard(Option<libc::pid_t>);
+    impl PgidGuard {
+        fn kill_once(&mut self) {
+            if let Some(pid) = self.0.take() {
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                 }
-                let _ = child.wait();
-                return Err(format!("failed writing stdin to wasm reagent: {e}"));
             }
         }
     }
+    impl Drop for PgidGuard {
+        fn drop(&mut self) {
+            self.kill_once();
+        }
+    }
+    let mut pgid_guard = PgidGuard(Some(pid));
+
+    let req_payload = json!({"tool": tool, "arguments": args}).to_string();
+    let stdin = child.stdin.take();
+    let _in_handle = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(req_payload.as_bytes());
+        }
+    });
 
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -141,55 +150,48 @@ pub(crate) fn call_tool(
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break st,
+            Ok(Some(st)) => {
+                // Kill any lingering descendants in the runner's process group
+                // so inherited stdout/stderr pipes close promptly, then disarm
+                // the guard so Drop never signals a reused PID.
+                pgid_guard.kill_once();
+                break st;
+            }
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    let pid = child.id() as libc::pid_t;
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+                    pgid_guard.kill_once();
                     let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
                     return Err(format!(
                         "wasm reagent timed out after {}ms (process group killed)",
                         timeout.as_millis()
                     ));
                 }
                 if overflow.load(Ordering::SeqCst) {
-                    let pid = child.id() as libc::pid_t;
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+                    pgid_guard.kill_once();
                     let _ = child.wait();
-                    let out = out_handle.join().map_err(|_| "stdout reader panicked".to_string())?;
-                    let err = err_handle.join().map_err(|_| "stderr reader panicked".to_string())?;
+                    let out = join_bounded(out_handle, "stdout");
+                    let err = join_bounded(err_handle, "stderr");
                     out?;
                     err?;
                     return Err("wasm reagent output exceeded its cap (process group killed)".into());
                 }
                 if crate::cancel::requested() {
-                    let pid = child.id() as libc::pid_t;
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+                    pgid_guard.kill_once();
                     let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
                     return Err("wasm reagent stopped: the run was cancelled (process group killed)".into());
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(e) => return Err(format!("wait failed on wasm reagent: {e}")),
+            Err(e) => {
+                pgid_guard.kill_once();
+                let _ = child.wait();
+                return Err(format!("wait failed on wasm reagent: {e}"));
+            }
         }
     };
 
-    let out_bytes = out_handle
-        .join()
-        .map_err(|_| "stdout reader panicked".to_string())??;
-    let err_bytes = err_handle
-        .join()
-        .map_err(|_| "stderr reader panicked".to_string())??;
+    let out_bytes = join_bounded(out_handle, "stdout")?;
+    let err_bytes = join_bounded(err_handle, "stderr")?;
 
     if !status.success() {
         let err_s = String::from_utf8_lossy(&err_bytes);
@@ -204,6 +206,24 @@ pub(crate) fn call_tool(
         .map_err(|_| "wasm reagent stdout was not valid UTF-8".to_string())?;
     serde_json::from_str::<Value>(out_str.trim())
         .map_err(|e| format!("wasm reagent stdout was not valid JSON: {e}"))
+}
+
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+fn join_bounded<T>(
+    handle: std::thread::JoinHandle<Result<T, String>>,
+    stream: &str,
+) -> Result<T, String> {
+    let deadline = Instant::now() + OUTPUT_GRACE;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return Err(format!("wasm reagent {stream} did not close after exit"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    handle
+        .join()
+        .map_err(|_| format!("{stream} reader panicked"))?
 }
 
 /// Read `r` to its end, refusing more than `limit` bytes. Going over sets
@@ -357,5 +377,85 @@ mod tests {
         let err = call_tool(&cfg, "calc", &json!({}), None).unwrap_err();
         assert!(err.contains("stdout") && !err.contains("timed out"), "unexpected: {err}");
 
+    }
+
+    #[test]
+    fn large_stdin_payload_honors_timeout_without_deadlock() {
+        let dir = crate::store::test_support::TempDir::new("summonr-wasm-big-stdin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_file = dir.join("calc.wasm");
+        std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();
+        let digest = sha256_hex(WASM_MAGIC_V1);
+
+        // Runner never reads stdin and sleeps 30s.
+        let stall = dir.join("stall.sh");
+        crate::util::write_executable(&stall, "#!/bin/sh\nsleep 30\n");
+        let mut cfg = make_wasm_cfg(&wasm_file, digest, stall.display().to_string());
+        cfg.timeout_ms = Some(200);
+
+        let started = Instant::now();
+        let err = call_tool(
+            &cfg,
+            "calc",
+            &json!({"blob": "x".repeat(128 * 1024)}),
+            Some(Duration::from_millis(200)),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "deadlocked on large stdin: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn normal_exit_kills_background_descendants_and_does_not_hang_join() {
+        let dir = crate::store::test_support::TempDir::new("summonr-wasm-bg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_file = dir.join("calc.wasm");
+        std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();
+        let digest = sha256_hex(WASM_MAGIC_V1);
+        let pidfile = dir.join("bg.pid");
+
+        // Spawns a background sleep inheriting stdout/stderr, writes its PID, prints JSON, and exits 0.
+        let bg = dir.join("bg.sh");
+        crate::util::write_executable(
+            &bg,
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > \"{}\"\necho '{{\"ok\":true}}'\nexit 0\n",
+                pidfile.display()
+            ),
+        );
+        let mut cfg = make_wasm_cfg(&wasm_file, digest, bg.display().to_string());
+        cfg.timeout_ms = Some(500);
+
+        let started = Instant::now();
+        let out = call_tool(&cfg, "calc", &json!({}), Some(Duration::from_millis(500))).unwrap();
+        assert_eq!(out, json!({"ok": true}));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung waiting for background child: took {:?}",
+            started.elapsed()
+        );
+
+        let bg_pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Give the OS a moment to reap SIGKILLed descendant, then verify it is dead (or zombie).
+        let mut alive = true;
+        for _ in 0..20 {
+            let dead = unsafe { libc::kill(bg_pid, 0) } != 0;
+            let zombie = std::fs::read_to_string(format!("/proc/{bg_pid}/status"))
+                .is_ok_and(|s| s.contains("State:\tZ"));
+            if dead || zombie {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive, "background child {bg_pid} survived normal runner exit");
     }
 }

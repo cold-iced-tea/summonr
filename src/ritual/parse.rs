@@ -34,30 +34,38 @@ fn normalize_template_str(s: &mut String) {
     if !s.contains("${") {
         return;
     }
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut rest = s.as_str();
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start + 2]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else {
-            out.push_str(after);
-            rest = "";
-            break;
-        };
-        let inner = after[..end].trim();
-        if !inner.is_empty()
-            && inner
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        {
-            out.push_str(&normalize_ref(inner));
-        } else {
-            out.push_str(&after[..end]);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') && bytes.get(i + 2) == Some(&b'{') {
+            out.push_str("$${");
+            i += 3;
+            continue;
         }
-        out.push('}');
-        rest = &after[end + 1..];
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            let after = &s[i + 2..];
+            if let Some(end) = after.find('}') {
+                out.push_str("${");
+                let inner = after[..end].trim();
+                if !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    out.push_str(&normalize_ref(inner));
+                } else {
+                    out.push_str(&after[..end]);
+                }
+                out.push('}');
+                i += 2 + end + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.push_str(rest);
     *s = out;
 }
 
@@ -397,7 +405,13 @@ pub fn normalize(def: &mut Ritual) -> Result<(), String> {
     normalize_steps(&mut def.finally, &def.defs, &mut data_tools, &mut lot_tools, &mut desugared_assert, &mut seq)?;
 
     let mut from_requires: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for req in &def.requires {
+    for req in &mut def.requires {
+        for v in req.on.values_mut() {
+            normalize_template_str(v);
+        }
+        for v in req.into.values_mut() {
+            normalize_template_value(v);
+        }
         let entry = from_requires.entry(req.reagent.clone()).or_default();
         if !entry.contains(&req.action) {
             entry.push(req.action.clone());

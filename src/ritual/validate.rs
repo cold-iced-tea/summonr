@@ -680,13 +680,12 @@ impl V<'_, '_> {
                     (unwrap_null(&lt), unwrap_null(&rt)),
                     (Ty::Any, _)
                         | (_, Ty::Any)
-                        | (Ty::Int, Ty::Int)
-                        | (Ty::Num, Ty::Num)
+                        | (Ty::Int | Ty::Num, Ty::Int | Ty::Num)
                         | (Ty::Str, Ty::Str)
                 );
                 if !ok {
                     self.errors.push(format!(
-                        "{at}: ordering comparison requires two integers, two decimals, or two strings (found {} and {})",
+                        "{at}: ordering comparison requires two numbers or two strings (found {} and {})",
                         lt.label(),
                         rt.label()
                     ));
@@ -2001,6 +2000,20 @@ fn validate_inner(
             v.errors.push(format!(
                 "drift on_mismatch must be note, warn or refuse, not `{p}`"
             ));
+        }
+    }
+    for req in &def.requires {
+        for (k, val) in &req.on {
+            v.check_values(
+                &Value::String(val.clone()),
+                &format!("requires `{}.{}` on `{k}`", req.reagent, req.action),
+            );
+        }
+        for (k, val) in &req.into {
+            v.check_values(
+                val,
+                &format!("requires `{}.{}` into `{k}`", req.reagent, req.action),
+            );
         }
     }
     if def.steps.is_empty() {

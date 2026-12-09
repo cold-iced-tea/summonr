@@ -1488,7 +1488,7 @@ steps:
         );
         assert!(
             errs.iter()
-                .any(|e| e.contains("ordering comparison requires two integers")),
+                .any(|e| e.contains("ordering comparison requires two numbers or two strings")),
             "{errs:?}"
         );
 
@@ -3719,6 +3719,167 @@ steps:
         assert!(
             warnings.iter().any(|w| w.contains("configured target `pth`") && w.contains("ext.save_file")),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn requires_templates_are_normalized_and_validated_at_compile_time() {
+        use crate::ritual::{parse_file, validate};
+        let none = |_: &str, _: Option<u32>| None;
+
+        // Unknown input in `requires.on` is a compile error.
+        let bad_missing = parse_file(
+            r#"
+ritual: bad-req-missing
+inputs:
+  dir: string
+requires:
+  - reagent: file
+    action: read_text
+    on: { root: "${inputs.nonexistent}" }
+steps:
+  - id: r
+    operation: file.read_text
+    arguments: { root: "${inputs.dir}", path: a.txt }
+"#,
+        )
+        .unwrap();
+        let errs = validate(&bad_missing, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("nonexistent")),
+            "{errs:?}"
+        );
+
+        // Expression operator in `requires.into` template is a compile error.
+        let bad_expr = parse_file(
+            r#"
+ritual: bad-req-expr
+inputs:
+  count: integer
+requires:
+  - reagent: file
+    action: read_text
+    on: { root: /tmp }
+    into: { root: "${inputs.count + 1}" }
+steps:
+  - id: r
+    operation: file.read_text
+    arguments: { root: /tmp, path: a.txt }
+"#,
+        )
+        .unwrap();
+        let errs = validate(&bad_expr, &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(!errs.is_empty(), "expected template error");
+
+        // Shorthand `$inputs.dir` in `requires.on` is normalized to `${inputs.dir}` and validates.
+        let ok = parse_file(
+            r#"
+ritual: good-req
+inputs:
+  dir: string
+requires:
+  - reagent: file
+    action: read_text
+    on: { root: "$inputs.dir" }
+steps:
+  - id: r
+    operation: file.read_text
+    arguments: { root: "$inputs.dir", path: a.txt }
+"#,
+        )
+        .unwrap();
+        assert_eq!(ok.requires[0].on["root"], "${inputs.dir}");
+        validate(&ok, &none, &crate::reagent::tool, 3).unwrap();
+    }
+
+    #[test]
+    fn ordering_comparison_allows_integer_and_decimal_operands() {
+        use crate::ritual::{parse_file, validate};
+        let none = |_: &str, _: Option<u32>| None;
+        let def = parse_file(
+            r#"
+ritual: cmp-num
+inputs:
+  score: decimal
+  count: integer
+steps:
+  - id: check
+    if: inputs.score >= 0 and inputs.count > 0.5
+    then:
+      - id: ok
+        operation: data.trim
+        arguments: { text: " yes " }
+"#,
+        )
+        .unwrap();
+        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+    }
+
+    #[test]
+    fn decimal_input_with_integer_enum_coerces_and_validates() {
+        use crate::ritual::{parse_file, resolve_inputs, validate};
+        use serde_json::json;
+        let none = |_: &str, _: Option<u32>| None;
+        let def = parse_file(
+            r#"
+ritual: dec-enum
+inputs:
+  rate:
+    type: decimal
+    enum: [0, 1, 2]
+    default: 1
+steps:
+  - id: t
+    operation: data.trim
+    arguments: { text: " ok " }
+return:
+  rate: "${inputs.rate}"
+"#,
+        )
+        .unwrap();
+        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        let mut supplied = serde_json::Map::new();
+        supplied.insert("rate".into(), json!("1"));
+        let resolved = resolve_inputs(&def, &supplied).unwrap();
+        assert_eq!(resolved["rate"], json!(1.0));
+    }
+
+    #[test]
+    fn normalize_template_str_preserves_escaped_dollar_dollar_brace() {
+        use crate::ritual::{parse_file, render_value};
+        use serde_json::json;
+        let def = parse_file(
+            r#"
+ritual: escaped-tpl
+steps:
+  - id: a
+    operation: data.trim
+    arguments: { text: " hi " }
+return:
+  literal: "$${steps.a}"
+  mixed: "literal=$${steps.a} live=${steps.a}"
+"#,
+        )
+        .unwrap();
+        assert_eq!(def.ret["literal"], json!("$${steps.a}"));
+        assert_eq!(
+            def.ret["mixed"],
+            json!("literal=$${steps.a} live=${steps.a.output}")
+        );
+        struct ValueEnv(serde_json::Value);
+        impl crate::ritual::Env for ValueEnv {
+            fn lookup(&self, path: &[String]) -> Result<serde_json::Value, String> {
+                crate::ritual::descend(self.0.clone(), path, path)
+            }
+        }
+        let scope = ValueEnv(json!({"steps": {"a": {"output": "hi"}}}));
+        assert_eq!(
+            render_value(&def.ret["literal"], &scope).unwrap(),
+            json!("${steps.a}")
+        );
+        assert_eq!(
+            render_value(&def.ret["mixed"], &scope).unwrap(),
+            json!("literal=${steps.a} live=hi")
         );
     }
 }

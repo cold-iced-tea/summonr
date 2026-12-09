@@ -194,6 +194,7 @@ impl Sandbox {
         sb.repos = repos.to_vec();
         sb.roots = roots.to_vec();
         let mut repo_paths = Vec::new();
+        let mut wt_roots = Vec::new();
         for name in repos {
             let r = cfg.repos.get(name).ok_or_else(|| {
                 RpcErr::invalid(format!(
@@ -206,6 +207,9 @@ impl Sandbox {
                     "sandbox: repository {} does not exist",
                     r.path
                 )));
+            }
+            if let Some(wt) = r.worktree_root.as_deref() {
+                wt_roots.push(absolute_path(wt)?);
             }
             repo_paths.push((real, r));
         }
@@ -308,6 +312,21 @@ impl Sandbox {
                 check_copied_tree(&copy)?;
             }
         }
+        // Map any worktree_root after file_roots so a declared file root equal to
+        // or containing a worktree_root keeps its copied contents instead of being
+        // shadowed by an empty wt{i} directory.
+        wt_roots.sort_by_key(|p| p.components().count());
+        for (i, wt_real) in wt_roots.into_iter().enumerate() {
+            let mapped = match sb.rewrite_path(&wt_real) {
+                Some(mapped) => mapped,
+                None => {
+                    let mapped = dir.join(format!("wt{i}"));
+                    sb.add_map(wt_real, mapped.clone());
+                    mapped
+                }
+            };
+            fs::create_dir_all(&mapped).map_err(fs_error)?;
+        }
         Ok(sb)
     }
 
@@ -323,6 +342,7 @@ impl Sandbox {
             .map(|(n, r)| {
                 let mut r = r.clone();
                 r.path = self.rewrite_str(&r.path);
+                r.worktree_root = r.worktree_root.as_deref().map(|wt| self.rewrite_str(wt));
                 (n.clone(), r)
             })
             .collect();
@@ -565,5 +585,126 @@ mod tests {
             .err()
             .expect("linked checkout entry should be refused");
         assert!(error.message.contains("symlink"), "{}", error.message);
+    }
+
+    #[test]
+    fn sandbox_rewrites_worktree_root_so_git_worktree_add_stays_inside_sandbox() {
+        let fixture = test_dir();
+        let repo = fixture.dir.join("repo");
+        let real_wt = fixture.dir.join("real-worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&real_wt).unwrap();
+        git(&repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        commit_fixture(&repo);
+
+        let cfg: Config = serde_json::from_value(json!({
+            "repos": {
+                "demo": {
+                    "path": repo,
+                    "worktree_root": real_wt
+                }
+            }
+        }))
+        .unwrap();
+
+        let sb = Sandbox::build(&cfg, &["demo".into()], &[]).unwrap();
+        let sb_dir = sb.dir.clone();
+        let sb_cfg = sb.config(&cfg);
+        let mapped_wt = sb_cfg.repos["demo"]
+            .worktree_root
+            .as_deref()
+            .expect("worktree_root should remain set");
+        assert!(
+            Path::new(mapped_wt).starts_with(&sb_dir),
+            "worktree_root `{mapped_wt}` must be inside sandbox `{}`",
+            sb_dir.display()
+        );
+
+        let grants = vec![crate::reagent::need(
+            "git",
+            "worktree_add",
+            &[("repo", "demo")],
+            &[],
+        )];
+        let selected = std::sync::Mutex::new(std::collections::HashSet::new());
+        let auth = crate::reagent::Authority {
+            grants: &grants,
+            deadline: None,
+            on_item: None,
+            selected: &selected,
+            expected_digest: None,
+            config: Some(&sb_cfg),
+            summon_id: None,
+        };
+        let io = crate::io::Sandboxed::new(std::sync::Arc::new(crate::io::Live));
+        let out = crate::io::Io::call(
+            &io,
+            None,
+            "git.worktree_add",
+            &json!({"repo": "demo", "branch": "drill-branch"}),
+            &auth,
+        )
+        .expect("sandboxed git.worktree_add should succeed");
+        let created = PathBuf::from(out["path"].as_str().unwrap());
+        assert!(
+            created.starts_with(&sb_dir),
+            "created worktree `{}` must stay inside sandbox `{}`",
+            created.display(),
+            sb_dir.display()
+        );
+        assert!(created.is_dir());
+        assert!(
+            !real_wt.join("drill-branch").exists(),
+            "real worktree_root must not be written to"
+        );
+
+        drop(sb);
+        assert!(!created.exists());
+        assert!(!real_wt.join("drill-branch").exists());
+    }
+
+    #[test]
+    fn sandbox_file_roots_overlapping_worktree_root_preserve_copied_files() {
+        let fixture = test_dir();
+        let repo = fixture.dir.join("repo");
+        let area = fixture.dir.join("area");
+        let wt_root = area.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+        fs::write(wt_root.join("existing.txt"), "kept").unwrap();
+        git(&repo, &["init", "--quiet", "--initial-branch=master"]).unwrap();
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        commit_fixture(&repo);
+
+        let cfg: Config = serde_json::from_value(json!({
+            "repos": {
+                "demo": {
+                    "path": repo,
+                    "worktree_root": wt_root
+                }
+            }
+        }))
+        .unwrap();
+
+        // 1. File root equal to worktree_root keeps its copied files.
+        let sb_eq = Sandbox::build(&cfg, &["demo".into()], &[wt_root.to_str().unwrap().into()])
+            .unwrap();
+        let mapped_eq = PathBuf::from(sb_eq.config(&cfg).repos["demo"].worktree_root.as_ref().unwrap());
+        assert_eq!(fs::read_to_string(mapped_eq.join("existing.txt")).unwrap(), "kept");
+
+        // 2. File root containing worktree_root keeps its copied files and is not shadowed.
+        let sb_parent = Sandbox::build(&cfg, &["demo".into()], &[area.to_str().unwrap().into()])
+            .unwrap();
+        let mapped_parent = PathBuf::from(
+            sb_parent.config(&cfg).repos["demo"]
+                .worktree_root
+                .as_ref()
+                .unwrap(),
+        );
+        assert_eq!(
+            fs::read_to_string(mapped_parent.join("existing.txt")).unwrap(),
+            "kept"
+        );
     }
 }

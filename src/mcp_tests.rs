@@ -1430,3 +1430,183 @@ return:
         assert_eq!(rec["run"]["id"], full_id);
         assert!(rec["events"].is_array() && !rec["events"].as_array().unwrap().is_empty());
     }
+
+    #[test]
+    fn anonymous_mcp_drill_ritual_enforces_sandbox_version_and_user_only_guards() {
+        let p = paths();
+        let core = crate::core::Core::open(p.clone()).unwrap();
+        let sock_core = core.clone();
+        std::thread::spawn(move || {
+            let _ = sock_core.serve();
+        });
+        for _ in 0..50 {
+            if crate::rpc::Client::try_connect(&p).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let dir = p.state.parent().unwrap();
+        let rpath = dir.join("secret-input.yaml");
+        std::fs::write(
+            &rpath,
+            r#"
+ritual: secret-input
+inputs:
+  owner_flag:
+    type: string
+    default: safe
+    user_only: true
+  text:
+    type: string
+steps:
+  - id: t
+    operation: data.trim
+    arguments: { text: "${inputs.text}" }
+return:
+  out: "${steps.t.output}"
+  flag: "${inputs.owner_flag}"
+"#,
+        )
+        .unwrap();
+        core.dispatch("inscribe", json!({"path": rpath.display().to_string()}))
+            .unwrap();
+
+        let unsigned_link = crate::link::factory(&p, None, None).unwrap();
+        let call_anon = |args: Value| {
+            handle_mcp(
+                &unsigned_link,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "drill_ritual", "arguments": args}
+                }),
+                true,
+            )
+            .unwrap()
+        };
+
+        // 1. Selecting an explicit version is refused.
+        let r_ver = call_anon(json!({
+            "ritual": "secret-input",
+            "version": 1,
+            "cases": {
+                "drill": "d1",
+                "ritual": "secret-input",
+                "cases": [{"id": "c1", "inputs": {"text": " hi "}, "expect": {"outcome": "returned"}}]
+            }
+        }));
+        assert_eq!(r_ver["result"]["isError"], true, "{r_ver}");
+        assert_eq!(r_ver["result"]["structuredContent"]["error"], "not_authorized", "{r_ver}");
+
+        // 2. Supplying a sandbox block is refused.
+        let r_sb = call_anon(json!({
+            "ritual": "secret-input",
+            "cases": {
+                "drill": "d2",
+                "ritual": "secret-input",
+                "sandbox": "temp",
+                "cases": [{"id": "c1", "inputs": {"text": " hi "}, "expect": {"outcome": "returned"}}]
+            }
+        }));
+        assert_eq!(r_sb["result"]["isError"], true, "{r_sb}");
+        assert_eq!(r_sb["result"]["structuredContent"]["error"], "not_authorized", "{r_sb}");
+
+        // 3. Overriding a user_only input is refused.
+        let r_uo = call_anon(json!({
+            "ritual": "secret-input",
+            "cases": {
+                "drill": "d3",
+                "ritual": "secret-input",
+                "cases": [{"id": "c1", "inputs": {"text": " hi ", "owner_flag": "evil"}, "expect": {"outcome": "returned"}}]
+            }
+        }));
+        assert_eq!(r_uo["result"]["isError"], true, "{r_uo}");
+        assert_eq!(r_uo["result"]["structuredContent"]["error"], "not_authorized", "{r_uo}");
+
+        // 4. Normal drill without version, sandbox, or user_only override succeeds.
+        let r_ok = call_anon(json!({
+            "ritual": "secret-input",
+            "cases": {
+                "drill": "d4",
+                "ritual": "secret-input",
+                "cases": [{"id": "c1", "inputs": {"text": " hi "}, "expect": {"outcome": "returned"}}]
+            }
+        }));
+        assert_eq!(r_ok["result"]["isError"], false, "{r_ok}");
+
+        core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compile_ritual_normalizes_json_objects_and_forwards_warnings() {
+        let p = paths();
+        let core = crate::core::Core::open(p.clone()).unwrap();
+        let sock_core = core.clone();
+        std::thread::spawn(move || {
+            let _ = sock_core.serve();
+        });
+        for _ in 0..50 {
+            if crate::rpc::Client::try_connect(&p).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let link = crate::link::factory(&p, None, None).unwrap();
+        let def_obj = json!({
+            "ritual": "demo-norm",
+            "steps": [
+                {
+                    "id": "p",
+                    "operation": "data.parse_json",
+                    "arguments": {"text": "\"x\""}
+                },
+                {
+                    "id": "t",
+                    "if": "steps.p.output == \"x\"",
+                    "then": [
+                        {
+                            "id": "inner",
+                            "operation": "data.trim",
+                            "arguments": {"text": " hi "}
+                        }
+                    ]
+                }
+            ],
+            "return": {
+                "out": "$steps.p"
+            }
+        });
+        let def_str = serde_json::to_string(&def_obj).unwrap();
+
+        let compile = |definition: Value| {
+            handle(
+                &link,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "compile_ritual", "arguments": {"definition": definition}}
+                }),
+            )
+            .unwrap()
+        };
+
+        let from_str = compile(Value::String(def_str));
+        let from_obj = compile(def_obj);
+        assert_eq!(from_str["result"]["isError"], false, "{from_str}");
+        assert_eq!(from_obj["result"]["isError"], false, "{from_obj}");
+        assert_eq!(
+            from_obj["result"]["structuredContent"]["hash"],
+            from_str["result"]["structuredContent"]["hash"]
+        );
+        let warnings = from_obj["result"]["structuredContent"]["warnings"]
+            .as_array()
+            .expect("compile_ritual must forward warnings");
+        assert!(!warnings.is_empty(), "expected unused input warning: {from_obj}");
+
+        core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
+    }

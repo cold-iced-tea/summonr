@@ -28,7 +28,7 @@ impl Core {
             }
         }
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        self.run_drill_file(&p.ritual, version, &file, &path.display().to_string(), Some(&dir), None)
+        self.run_drill_file(&p.ritual, version, &file, &path.display().to_string(), Some(&dir), None, None)
     }
 
     pub(super) fn drill_inline(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
@@ -44,7 +44,8 @@ impl Core {
         who: Option<(&str, &[String])>,
     ) -> Result<Value, RpcErr> {
         let p: requests::DrillInline = decode(p)?;
-        if who.is_some() && p.version.is_some() {
+        let is_agent = who.is_some() || p.caller.as_deref().is_some_and(signed::is_agent);
+        if is_agent && p.version.is_some() {
             return Err(RpcErr::new(
                 "not_authorized",
                 4,
@@ -67,7 +68,15 @@ impl Core {
                 c.id
             )));
         }
-        self.run_drill_file(&p.ritual, version, &file, "inline drill", None, who)
+        self.run_drill_file(
+            &p.ritual,
+            version,
+            &file,
+            "inline drill",
+            None,
+            who,
+            p.caller.as_deref(),
+        )
     }
 
     pub(super) fn drill_draft(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
@@ -121,9 +130,10 @@ impl Core {
             ));
         }
         let name = def.ritual.clone();
-        self.run_drill_cases(&name, 0, &file, "draft drill", None, who, false, Some(&def))
+        self.run_drill_cases(&name, 0, &file, "draft drill", None, who, None, false, Some(&def))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_drill_file(
         self: &Arc<Self>,
         name: &str,
@@ -132,9 +142,10 @@ impl Core {
         label: &str,
         dir: Option<&Path>,
         who: Option<(&str, &[String])>,
+        caller_override: Option<&str>,
     ) -> Result<Value, RpcErr> {
         if file.sandbox.is_some() {
-            if who.is_some() {
+            if who.is_some() || caller_override.is_some_and(signed::is_agent) {
                 return Err(RpcErr::new(
                     "not_authorized",
                     4,
@@ -143,7 +154,17 @@ impl Core {
             }
             return self.run_sandboxed(name, version, file, label, dir);
         }
-        self.run_drill_cases(name, version, file, label, dir, who, false, None)
+        self.run_drill_cases(
+            name,
+            version,
+            file,
+            label,
+            dir,
+            who,
+            caller_override,
+            false,
+            None,
+        )
     }
 
     /// Run a drill's cases in a throwaway core whose only repositories and
@@ -220,7 +241,7 @@ impl Core {
                 case.inputs = m;
             }
         }
-        let mut out = temp.run_drill_cases(name, version, &local, label, dir, None, true, None)?;
+        let mut out = temp.run_drill_cases(name, version, &local, label, dir, None, None, true, None)?;
         out["sandbox"] = sb.describe();
         out["note"] = json!("case records lived in the sandbox's core and were deleted with it");
         drop(temp);
@@ -292,6 +313,7 @@ impl Core {
         label: &str,
         dir: Option<&Path>,
         who: Option<(&str, &[String])>,
+        caller_override: Option<&str>,
         sandboxed: bool,
         draft: Option<&Ritual>,
     ) -> Result<Value, RpcErr> {
@@ -328,7 +350,10 @@ impl Core {
                 version: Some(version),
                 args: case.inputs.clone(),
                 scripted: true,
-                caller: who.map(|(c, _)| c.to_string()).unwrap_or_default(),
+                caller: who
+                    .map(|(c, _)| c.to_string())
+                    .or_else(|| caller_override.map(str::to_string))
+                    .unwrap_or_default(),
                 ..Default::default()
             };
             let in_case = |mut e: RpcErr| {

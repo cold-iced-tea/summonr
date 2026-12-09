@@ -8,7 +8,8 @@ use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
 use crate::util::{sha256_hex, ColabConfig, McpReagentConfig};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -166,9 +167,7 @@ fn resolve_under_root(root: &str, candidate: &str, must_exist: bool) -> Result<P
     if !anc_canon.starts_with(&root_canon) {
         return Err(Fail::Denied("local_path escapes configured colab download_root".into()));
     }
-    if normalized.exists() {
-        let meta = std::fs::symlink_metadata(&normalized)
-            .map_err(|e| Fail::Failed(format!("cannot stat `{}`: {e}", normalized.display())))?;
+    if let Ok(meta) = std::fs::symlink_metadata(&normalized) {
         if meta.file_type().is_symlink() {
             return Err(Fail::Denied("refusing to overwrite a symlink in download_root".into()));
         }
@@ -565,15 +564,7 @@ fn download(colab: &ColabConfig, mcp: &McpReagentConfig, args: &Value, auth: &Au
     if buf.len() > MAX_TRANSFER_BYTES {
         return Err(Fail::Failed("colab download exceeded 50 MiB limit".into()));
     }
-    if let Some(parent) = local_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Fail::Failed(format!("cannot create {}: {e}", parent.display())))?;
-    }
-    let tmp = local_path.with_extension("tmp.summonr");
-    std::fs::write(&tmp, &buf)
-        .map_err(|e| Fail::Failed(format!("cannot write {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, &local_path)
-        .map_err(|e| Fail::Failed(format!("cannot move {}: {e}", local_path.display())))?;
+    write_download_atomic(&colab.download_root, &local_path, &buf)?;
     let digest = sha256_hex(&buf);
     Ok(json!({
         "local_path": local_path.to_string_lossy(),
@@ -581,6 +572,61 @@ fn download(colab: &ColabConfig, mcp: &McpReagentConfig, args: &Value, auth: &Au
         "sha256": digest,
         "found": true,
     }))
+}
+
+fn write_download_atomic(download_root: &str, local_path: &Path, buf: &[u8]) -> Result<(), Fail> {
+    let root_canon = std::fs::canonicalize(download_root).map_err(|e| {
+        Fail::Denied(format!(
+            "configured colab root `{download_root}` is unavailable: {e}"
+        ))
+    })?;
+    let parent = local_path
+        .parent()
+        .ok_or_else(|| Fail::Invalid("local_path must have a parent directory".into()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| Fail::Failed(format!("cannot create {}: {e}", parent.display())))?;
+    let verify_parent = |tmp: Option<&Path>| -> Result<(), Fail> {
+        let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
+            if let Some(t) = tmp {
+                let _ = std::fs::remove_file(t);
+            }
+            Fail::Failed(format!("cannot inspect {}: {e}", parent.display()))
+        })?;
+        if !parent_canon.starts_with(&root_canon) {
+            if let Some(t) = tmp {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(Fail::Denied(
+                "local_path escapes configured colab download_root".into(),
+            ));
+        }
+        Ok(())
+    };
+    verify_parent(None)?;
+    let tmp = parent.join(format!(".summonr-tmp-{}", crate::util::new_id("d")));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| Fail::Failed(format!("cannot create {}: {e}", tmp.display())))?;
+    if let Err(e) = file.write_all(buf).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Fail::Failed(format!("cannot write {}: {e}", tmp.display())));
+    }
+    drop(file);
+    // Re-canonicalize parent immediately before rename to guard against parent-dir symlink swap.
+    verify_parent(Some(&tmp))?;
+    if let Err(e) = std::fs::rename(&tmp, local_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Fail::Failed(format!(
+            "cannot move {}: {e}",
+            local_path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn format_execution_output(val: &Value) -> (String, bool, bool) {
@@ -781,5 +827,51 @@ mod tests {
         assert_ne!(a, c);
         let existing = "550E8400-E29B-41D4-A716-446655440000";
         assert_eq!(deterministic_uuid4(existing), existing.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn write_download_atomic_does_not_follow_sibling_tmp_symlink() {
+        let base = std::env::temp_dir().join(crate::util::new_id("colab-dl-test"));
+        let download_root = base.join("download_root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&download_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_target = outside.join("target");
+        std::fs::write(&outside_target, "original").unwrap();
+
+        // Pre-existing symlink at the old predictable `<stem>.tmp.summonr` path.
+        std::os::unix::fs::symlink(&outside_target, download_root.join("out.tmp.summonr")).unwrap();
+
+        let local_path =
+            resolve_under_root(download_root.to_str().unwrap(), "out.bin", false).unwrap();
+        write_download_atomic(download_root.to_str().unwrap(), &local_path, b"downloaded")
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&outside_target).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&local_path).unwrap(), "downloaded");
+
+        // Parent directory swapped to a symlink pointing outside download_root is refused.
+        let sub_link = download_root.join("swapped");
+        std::os::unix::fs::symlink(&outside, &sub_link).unwrap();
+        let err_parent = write_download_atomic(
+            download_root.to_str().unwrap(),
+            &sub_link.join("escaped.bin"),
+            b"bad",
+        )
+        .expect_err("symlinked parent escaping download_root must be refused");
+        assert!(
+            matches!(err_parent, Fail::Denied(_)),
+            "expected Denied, got {err_parent:?}"
+        );
+        assert!(!outside.join("escaped.bin").exists());
+
+        // Dangling symlink at local_path itself is refused by resolve_under_root.
+        std::os::unix::fs::symlink(outside.join("missing"), download_root.join("dangling.bin"))
+            .unwrap();
+        let err = resolve_under_root(download_root.to_str().unwrap(), "dangling.bin", false)
+            .expect_err("dangling symlink must be refused");
+        assert!(matches!(err, Fail::Denied(_)), "expected Denied, got {err:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

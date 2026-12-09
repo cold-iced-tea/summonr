@@ -102,7 +102,11 @@ impl Core {
         };
         let def: Ritual = match p.definition {
             Value::String(s) => ritual::parse_file(&s).map_err(RpcErr::invalid)?,
-            other => serde_json::from_value(other).map_err(|e| RpcErr::invalid(ritual::definition_error(&e)))?,
+            other => {
+                let text = serde_json::to_string(&other)
+                    .map_err(|e| RpcErr::invalid(ritual::definition_error(&e)))?;
+                ritual::parse_file(&text).map_err(RpcErr::invalid)?
+            }
         };
         let InlineContract { def, effects, return_types, mut warnings } =
             self.prepare_inline(def, &resolver).map_err(|e| match (familiar, missing.borrow().as_deref()) {
