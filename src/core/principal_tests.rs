@@ -647,7 +647,7 @@ fn baseline_enumeration_is_well_formed() {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn make_charter(
+pub(super) fn make_charter(
     root: &Keypair,
     signer: &Keypair,
     name: &str,
@@ -680,7 +680,7 @@ fn make_charter(
     )
 }
 
-fn file_read_grant(root: &str) -> Grant {
+pub(super) fn file_read_grant(root: &str) -> Grant {
     Grant {
         reagent: "file".into(),
         action: "read_text".into(),
@@ -690,7 +690,7 @@ fn file_read_grant(root: &str) -> Grant {
     }
 }
 
-fn data_pure_grant() -> Grant {
+pub(super) fn data_pure_grant() -> Grant {
     Grant {
         reagent: "data".into(),
         action: "merge".into(),
@@ -703,7 +703,7 @@ fn data_pure_grant() -> Grant {
 /// Insert a live agreed callee pact pinning `ritual_name` (latest saved version)
 /// directly into `pacts` and return the caller counterparty's keypair so tests
 /// can drive counterparty requests and `CounterpartyKeyGuard`.
-fn insert_agreed_pact(
+pub(super) fn insert_agreed_pact(
     h: &Home,
     pact_name: &str,
     ritual_name: &str,
@@ -761,7 +761,7 @@ fn insert_agreed_pact(
 ///   `rituals: ["r-ok"]`, `rpc: ["rituals", "invoke", "inscribe", "grant", "pact_call", "attune.probe"]`,
 ///   `grants: [r-ok file.read on /work, r-ok model.*]`)
 /// - agreed callee pact `p-ok` pinning `r-ok` with standing `file.read` grant on `/work`
-fn setup_mode_home(mode: BaselineMode) -> Home {
+pub(super) fn setup_mode_home(mode: BaselineMode) -> Home {
     let cfg = match mode {
         BaselineMode::Rbac => "rbac:\n  enforce: true\n",
         BaselineMode::SingleOwner | BaselineMode::Org => "",
@@ -1701,8 +1701,7 @@ fn org_op_checks_charter_coverage_of_run_grant_like_org_limit_grants() {
         );
     }
 
-    // Adding an exact standing grant `root: /work/a` (which the charter covers)
-    // makes the same op succeed.
+    // When the charter covers the run's grant (`root: /work` on `r-ok`), the op succeeds.
     let h_ok = setup_mode_home(BaselineMode::Org);
     let need_ok = file_read_grant("/work");
     assert!(h_ok

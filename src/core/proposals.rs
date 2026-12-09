@@ -108,14 +108,25 @@ impl Core {
         {
             return Ok(proposal.summary());
         }
-        if self.cfg.rbac.enforce {
+        if self.cfg.rbac.enforce
+            && self
+                .org_mode()
+                .map_err(|e| RpcErr::new("storage_failed", 11, e))?
+                != super::org::OrgMode::Active
+        {
             return Err(RpcErr::new("not_authorized", 4, REVIEW_UNAVAILABLE));
         }
 
         // A familiar's first unusable child name, answered in its words.
         let missing = std::cell::RefCell::new(None::<String>);
         let resolve = |name: &str, version: Option<u32>| {
-            let found = if familiar.is_some_and(|(_, allowed)| !allowed.iter().any(|entry| entry == name)) {
+            let found = if familiar.is_some_and(|(_, allowed)| {
+                !allowed.iter().any(|entry| {
+                    !entry.starts_with("pact:")
+                        && !entry.starts_with("attune:")
+                        && crate::scope::pattern_covers(entry, name)
+                })
+            }) {
                 Ok(None)
             } else {
                 self.load_ritual(name, version)

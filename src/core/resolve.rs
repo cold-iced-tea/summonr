@@ -92,7 +92,15 @@ impl Core {
         let missing = std::cell::RefCell::new(None::<String>);
         let resolver = |n: &str, v: Option<u32>| {
             let found = match familiar {
-                Some((_, names)) if !names.iter().any(|a| a == n) => None,
+                Some((_, names))
+                    if !names.iter().any(|a| {
+                        !a.starts_with("pact:")
+                            && !a.starts_with("attune:")
+                            && crate::scope::pattern_covers(a, n)
+                    }) =>
+                {
+                    None
+                }
                 _ => all(n, v),
             };
             if found.is_none() {

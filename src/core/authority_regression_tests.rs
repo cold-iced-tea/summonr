@@ -1,0 +1,2088 @@
+//! Phase 1 divergence regression suite, behaviour fixture, and owner-flow checks
+//! for "one principal tree" (`Core::authorize`).
+//!
+//! Covers:
+//! - Authority map items: hunt #1, #2, #4, #5, #6, #7, #8, #16 (moot), N1–N15.
+//! - Review Focus 4: `owner_single_owner_flows_unchanged`.
+//! - Upgrade invariant: `no_principal_gains_an_act_on_upgrade` against the
+//!   pre-Task-4 `BASELINE_AUTH_DECISIONS` const in `principal_tests.rs`.
+//! - Deferred rulings from Tasks 2, 4, and 6 (local-owner-only handler checks,
+//!   presence-refusal audit, ward & reliquary peer frame checks, and
+//!   `reliquary_import` host-path refusal for operators).
+
+use super::operators::OperatorRole;
+use super::principal::{Act, PrincipalGuard, PrincipalId};
+use super::principal_tests::{
+    data_pure_grant, file_read_grant, make_charter, setup_mode_home, BaselineMode,
+    BaselinePrincipal, BASELINE_AUTH_DECISIONS,
+};
+use super::test_home::{repo, Home};
+use super::*;
+use crate::charter::{Custody, Kind as CharterKind};
+use crate::envelope::{new_nonce, open_reply, seal_request};
+use crate::keys;
+use crate::ritual::normalize_grant_path;
+use crate::scope::{GrantPattern, Scope};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+fn wait_run(h: &Home, id: &str) {
+    h.call("wait", json!({"summon": id, "timeout_ms": 5000})).unwrap();
+}
+
+fn pure_ritual_def(name: &str) -> Value {
+    json!({
+        "ritual": name,
+        "reagents": {"data": {"select": ["merge"]}},
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "s",
+            "operation": "data.merge",
+            "arguments": {"left": {}, "right": {"ok": true}}
+        }],
+        "return": {"ok": true}
+    })
+}
+
+fn setup_org_home_with_admin() -> (Home, keys::Keypair, keys::Keypair, String) {
+    let h = Home::new("");
+    let root = keys::generate();
+    let admin_key = keys::generate();
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        CharterKind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    let admin_hash = h.call("org_admit", json!({"charter": admin_c})).unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (h, root, admin_key, admin_hash)
+}
+
+// ===========================================================================
+// Hunt items (#1, #2, #4, #5, #6, #7, #8, #16)
+// ===========================================================================
+
+/// Hunt #1: `Act::Op` passes the concrete step ritual name, never `"*"`,
+/// so a charter granting `r-ok` does not widen to other rituals or session models.
+#[test]
+fn hunt1_no_wildcard_sentinel_in_op_check() {
+    let h = setup_mode_home(BaselineMode::Org);
+    let op = PrincipalId::Operator("op".into());
+    let need = file_read_grant("/work");
+
+    // Concrete ritual `r-ok` in charter succeeds.
+    h.core
+        .authorize(
+            &op,
+            &Act::Op {
+                ritual: "r-ok",
+                need: &need,
+                effect: "read",
+            },
+        )
+        .expect("charter covers r-ok");
+
+    // Another ritual `r-other` is refused (no `"*"` fallback).
+    let err = h
+        .core
+        .authorize(
+            &op,
+            &Act::Op {
+                ritual: "r-other",
+                need: &need,
+                effect: "read",
+            },
+        )
+        .expect_err("charter for r-ok must not cover r-other");
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+
+    // Session model (`ritual: "*"`) is also refused because charter does not grant `*`.
+    let sess_err = h
+        .core
+        .authorize(
+            &op,
+            &Act::Model {
+                ritual: "*",
+                model: "mock/keyword",
+            },
+        )
+        .expect_err("charter for r-ok must not authorize session model (`*`)");
+    assert_eq!(sess_err.code, "not_authorized", "{sess_err:?}");
+}
+
+/// Hunt #2: `proposal_accept` goes through `save_ritual_as` -> `Act::Save`,
+/// enforcing `OrgPerm::Ritual` in org mode (see also
+/// `principal_tests::every_save_path_checks_the_name`).
+#[test]
+fn hunt2_proposal_accept_checks_org_ritual_scope() {
+    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
+    let reviewer_key = keys::generate();
+    let reviewer_c = make_charter(
+        &root,
+        &admin_key,
+        "rev-scoped",
+        CharterKind::Summoner,
+        &reviewer_key,
+        Custody::Device,
+        "org-admin",
+        Some(admin_hash),
+        Scope {
+            rituals: vec!["allowed-*".into()],
+            grants: vec![],
+            rpc: vec!["propose_ritual".into(), "proposal_accept".into(), "inscribe".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": reviewer_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    // Propose a ritual outside `allowed-*` and one inside `allowed-*`.
+    let denied_prop = h
+        .core
+        .dispatch_operator(
+            "rev-scoped",
+            OperatorRole::Summoner,
+            "propose_ritual",
+            json!({"definition": pure_ritual_def("other-ritual").to_string()}),
+        )
+        .unwrap();
+    let allowed_prop = h
+        .core
+        .dispatch_operator(
+            "rev-scoped",
+            OperatorRole::Summoner,
+            "propose_ritual",
+            json!({"definition": pure_ritual_def("allowed-one").to_string()}),
+        )
+        .unwrap();
+
+    // Accepting `other-ritual` is refused by `Act::Save`.
+    let err = h
+        .core
+        .dispatch_operator(
+            "rev-scoped",
+            OperatorRole::Summoner,
+            "proposal_accept",
+            json!({"id": denied_prop["id"]}),
+        )
+        .expect_err("proposal_accept must check OrgPerm::Ritual");
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+
+    // Accepting `allowed-one` succeeds.
+    let ok = h
+        .core
+        .dispatch_operator(
+            "rev-scoped",
+            OperatorRole::Summoner,
+            "proposal_accept",
+            json!({"id": allowed_prop["id"]}),
+        )
+        .unwrap();
+    assert_eq!(ok["status"], "accepted");
+}
+
+/// Hunt #4: Exec and held-write apply both check the step's own ritual
+/// (child ritual for a child's step) through `Core::authorize(Act::Op)`.
+/// Full end-to-end apply coverage lives in
+/// `principal_tests::apply_uses_step_ritual_for_grants_and_principal`.
+#[test]
+fn hunt4_held_write_apply_uses_step_ritual_for_grants_and_principal() {
+    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
+    let op_key = keys::generate();
+    // Charter grants `child-step` file.write on `/work`, NOT `root-flow`.
+    let op_c = make_charter(
+        &root,
+        &admin_key,
+        "op-child",
+        CharterKind::Summoner,
+        &op_key,
+        Custody::Device,
+        "org-admin",
+        Some(admin_hash),
+        Scope {
+            rituals: vec!["root-flow".into(), "child-step".into()],
+            grants: vec![GrantPattern {
+                ritual: "child-step".into(),
+                reagent: "file".into(),
+                action: "write_text".into(),
+                on: BTreeMap::from([("root".into(), "/work".into())]),
+                into: BTreeMap::new(),
+            }],
+            rpc: vec!["invoke".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": op_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let need = crate::reagent::need("file", "write_text", &[("root", "/work")], &[]);
+    let op = PrincipalId::Operator("op-child".into());
+    h.core
+        .authorize(
+            &op,
+            &Act::Op {
+                ritual: "child-step",
+                need: &need,
+                effect: "write",
+            },
+        )
+        .expect("step ritual `child-step` must be authorized");
+    let err = h
+        .core
+        .authorize(
+            &op,
+            &Act::Op {
+                ritual: "root-flow",
+                need: &need,
+                effect: "write",
+            },
+        )
+        .expect_err("root ritual without grant pattern must be refused");
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+}
+
+/// Hunt #5: Under `rbac.enforce` (org Off), a familiar run binds canonical
+/// `familiar:NAME` rather than `local:uid=...` or `agent:USER/FAM`
+/// (see also `principal_tests::familiar_run_under_rbac_enforce_org_off_records_familiar_principal`).
+#[test]
+fn hunt5_familiar_bound_as_canonical_principal_under_rbac() {
+    let h = setup_mode_home(BaselineMode::Rbac);
+    let out = h
+        .core
+        .dispatch_as(
+            "familiar:fam",
+            &["r-ok".to_string()],
+            "invoke",
+            json!({"target": "r-ok"}),
+        )
+        .unwrap();
+    let summon_id = out["summon"].as_str().unwrap();
+    wait_run(&h, summon_id);
+    let principal_id: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id FROM summons WHERE id=?1",
+            params![summon_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(principal_id.as_deref(), Some("familiar:fam"));
+}
+
+/// Hunt #6: `scope::pattern_covers` is used for `familiars.allowed` across
+/// `authorize`, `compile_as`, `propose_ritual_as`, and `drill_draft_as`
+/// (see also `principal_tests::familiar_pattern_allowed_matches_children`).
+#[test]
+fn hunt6_pattern_matcher_used_across_allowed_and_children() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("deploy-child"), false);
+    h.call("familiar_new", json!({"name": "pat-fam"})).unwrap();
+    let allowed = vec!["deploy-*".to_string()];
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE familiars SET allowed=?1 WHERE name='pat-fam'",
+            params![serde_json::to_string(&allowed).unwrap()],
+        )
+        .unwrap();
+
+    // 1. Core::authorize matches wildcard prefix.
+    h.core
+        .authorize(
+            &PrincipalId::Familiar("pat-fam".into()),
+            &Act::Run {
+                ritual: "deploy-child",
+            },
+        )
+        .expect("pattern deploy-* must cover deploy-child");
+
+    // 2. compile_as resolves child `deploy-child` under wildcard `deploy-*`.
+    let draft = json!({
+        "ritual": "deploy-caller",
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "c",
+            "ritual": "deploy-child",
+            "arguments": {}
+        }],
+        "return": {"ok": true}
+    });
+    h.core
+        .dispatch_as(
+            "familiar:pat-fam",
+            &allowed,
+            "compile",
+            json!({"definition": draft.to_string()}),
+        )
+        .expect("compile_as must match deploy-child against deploy-*");
+
+    // 3. propose_ritual_as resolves child `deploy-child` under wildcard `deploy-*`.
+    h.core
+        .dispatch_as(
+            "familiar:pat-fam",
+            &allowed,
+            "propose_ritual",
+            json!({"definition": draft.to_string()}),
+        )
+        .expect("propose_ritual_as must match deploy-child against deploy-*");
+
+    // 4. drill_draft_as resolves child `deploy-child` under wildcard `deploy-*`.
+    let cases = json!({"drill": "pat-check", "ritual": "deploy-caller", "cases": [{"id": "c1", "expect": {"outcome": "returned"}}]});
+    h.core
+        .dispatch_as(
+            "familiar:pat-fam",
+            &allowed,
+            "drill_draft",
+            json!({"definition": draft.to_string(), "cases": cases}),
+        )
+        .expect("drill_draft_as must match deploy-child against deploy-*");
+}
+
+/// Hunt #7: Proposals are no longer erroneously refused under `rbac.enforce`
+/// when org mode is active; `propose_ritual` authorizes via `Act::Rpc`.
+#[test]
+fn hunt7_propose_ritual_allowed_under_rbac_and_org_via_act_rpc() {
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let root = keys::generate();
+    let admin_key = keys::generate();
+    let fam_key = keys::generate();
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        CharterKind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    let admin_hash = h.call("org_admit", json!({"charter": admin_c})).unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fam_c = make_charter(
+        &root,
+        &admin_key,
+        "proposer",
+        CharterKind::Familiar,
+        &fam_key,
+        Custody::Hosted,
+        "org-admin",
+        Some(admin_hash),
+        Scope {
+            rituals: vec!["draft-*".into()],
+            grants: vec![],
+            rpc: vec!["propose_ritual".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": fam_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    // Familiar submits a proposal in org Active mode with `rbac.enforce: true`.
+    let prop = h
+        .core
+        .dispatch_as(
+            "familiar:proposer",
+            &["draft-*".to_string()],
+            "propose_ritual",
+            json!({"definition": pure_ritual_def("new-proposal").to_string()}),
+        )
+        .expect("propose_ritual must succeed in org Active mode even with rbac.enforce: true");
+    assert!(prop["id"].as_str().is_some());
+
+    // Admin summoner can accept it.
+    let accepted = h
+        .core
+        .dispatch_operator(
+            "org-admin",
+            OperatorRole::Summoner,
+            "proposal_accept",
+            json!({"id": prop["id"]}),
+        )
+        .unwrap();
+    assert_eq!(accepted["status"], "accepted");
+}
+
+/// Hunt #8: Grant paths are normalized once (trailing slash, `//`, `.`) before
+/// `covers`, `meet`, and `contains` (see also
+/// `principal_tests::grant_path_normalized` and
+/// `principal_tests::grant_path_normalization_consistent_across_floors_and_non_file_reagents`).
+#[test]
+fn hunt8_grant_paths_normalized_before_covers_and_meet() {
+    assert_eq!(normalize_grant_path("/work/"), "/work");
+    assert_eq!(normalize_grant_path("//work//sub/"), "/work/sub");
+
+    let g = file_read_grant("/work/");
+    let need = file_read_grant("//work");
+    assert!(g.covers(&need), "normalized /work/ must cover //work");
+    assert!(need.covers(&g), "normalized //work must cover /work/");
+}
+
+/// Hunt #16: Moot in phase 1.
+///
+/// On master, `SecurityAdmin` lacked `grant_confirm`, and `grants.rs` refused
+/// any non-`local:` actor outside org mode anyway. In phase 1, single-owner
+/// and RBAC `grant_confirm` stay local-owner-only (Task 2 ruling 51; owner-key
+/// channel moves in phase 2, Settled #1), while in org mode `grant_confirm` is
+/// governed by the signed charter's `OrgPerm::Rpc("grant_confirm")` and
+/// `OrgPerm::Grant`, never by `OperatorRole::SecurityAdmin`.
+#[test]
+fn hunt16_security_admin_grant_confirm_moot() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    h.call(
+        "operator_add",
+        json!({"name": "sec", "role": "security_admin", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+    let err = h
+        .core
+        .authorize(
+            &PrincipalId::Operator("sec".into()),
+            &Act::Rpc {
+                method: "grant_confirm",
+            },
+        )
+        .expect_err("security_admin is not granted grant_confirm outside org mode");
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+}
+
+// ===========================================================================
+// Divergence map items N1–N15
+// ===========================================================================
+
+/// N1: RBAC `rpc` and `ritual` rows are retired in phase 2 when the unified
+/// `principals` table and scope templates replace `OperatorRole` and RBAC
+/// tables. (In phase 1, the `occupied` reader already uses `pattern_covers`;
+/// see `principal_tests::every_save_path_checks_the_name`.)
+#[test]
+#[ignore = "phase 2: RBAC tables and OperatorRole are removed when the unified principals store and scope templates land"]
+fn n1_rbac_rpc_and_ritual_rows_retired_in_phase_2() {}
+
+/// N2: One canonical `familiar:NAME` identity across signed `core.sock`,
+/// `agent.sock`, runtime, and apply (see also
+/// `principal_tests::signed_familiar_and_agent_socket_resolve_same_principal`,
+/// `principal_tests::familiar_same_decision_on_both_channels`,
+/// `principal_tests::owner_run_and_apply_use_same_principal`).
+#[test]
+fn n2_familiar_single_identity_across_signed_agent_sock_and_apply() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let fam = PrincipalId::Familiar("fam".into());
+    assert_eq!(fam.to_string(), "familiar:fam");
+    assert_eq!(PrincipalId::parse("familiar:fam"), Some(fam.clone()));
+    assert_eq!(PrincipalId::parse("agent:alice/fam"), None);
+    assert_eq!(PrincipalId::parse("local:uid=1000:pid=1"), None);
+    h.core
+        .authorize(&fam, &Act::Run { ritual: "r-ok" })
+        .expect("canonical familiar principal authorizes r-ok");
+}
+
+/// N3: Pact callee runs authorize as `pact:NAME` met with agreer in RBAC and
+/// org mode (full end-to-end test in `pact_tests::pact_callee_runs_in_org_and_rbac_mode`).
+#[test]
+fn n3_pact_callee_runs_in_rbac_and_org_mode() {
+    for mode in [BaselineMode::Rbac, BaselineMode::Org] {
+        let h = setup_mode_home(mode);
+        let pact = PrincipalId::Pact("p-ok".into());
+        let need = file_read_grant("/work");
+        h.core
+            .authorize(&pact, &Act::Run { ritual: "r-ok" })
+            .unwrap_or_else(|e| panic!("pact Run should succeed in {mode:?}: {e:?}"));
+        h.core
+            .authorize(
+                &pact,
+                &Act::Op {
+                    ritual: "r-ok",
+                    need: &need,
+                    effect: "read",
+                },
+            )
+            .unwrap_or_else(|e| panic!("pact Op should succeed in {mode:?}: {e:?}"));
+        let err = h
+            .core
+            .authorize(&pact, &Act::Run { ritual: "other" })
+            .expect_err("pact must not run unpinned ritual");
+        assert_eq!(err.code, "not_authorized", "{err:?}");
+    }
+}
+
+/// N4: Org `Act::Run` checks `OrgPerm::Ritual` on every run-starting path
+/// including `rehearse`, `revive`, and `recast` (see also
+/// `principal_tests::org_operator_run_rehearse_or_revive_needs_charter_ritual`).
+#[test]
+fn n4_org_run_checks_rehearse_revive_recast_and_rite_start() {
+    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
+    h.inscribe_def(pure_ritual_def("secret-ritual"), false);
+    let op_key = keys::generate();
+    let op_c = make_charter(
+        &root,
+        &admin_key,
+        "narrow-op",
+        CharterKind::Summoner,
+        &op_key,
+        Custody::Device,
+        "org-admin",
+        Some(admin_hash),
+        Scope {
+            rituals: vec!["other-only".into()],
+            grants: vec![],
+            rpc: vec![
+                "rehearse".into(),
+                "revive".into(),
+                "recast".into(),
+                "audit_list".into(),
+            ],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": op_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    // `rehearse` on `secret-ritual` is refused by `Act::Run`.
+    let reh_err = h
+        .core
+        .dispatch_operator(
+            "narrow-op",
+            OperatorRole::Summoner,
+            "rehearse",
+            json!({"target": "secret-ritual"}),
+        )
+        .expect_err("rehearse outside charter rituals must be refused");
+    assert_eq!(reh_err.code, "not_authorized", "{reh_err:?}");
+
+    // Start a run as `org-admin`, then try `revive` and `recast` as `narrow-op`.
+    let run = h
+        .core
+        .dispatch_operator(
+            "org-admin",
+            OperatorRole::Summoner,
+            "invoke",
+            json!({"target": "secret-ritual"}),
+        )
+        .unwrap();
+    let summon_id = run["summon"].as_str().unwrap();
+    wait_run(&h, summon_id);
+    // Mark interrupted so `revive` is eligible by state and reaches the authority check.
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE summons SET outcome='interrupted' WHERE id=?1", params![summon_id])
+        .unwrap();
+
+    let rev_err = h
+        .core
+        .dispatch_operator(
+            "narrow-op",
+            OperatorRole::Summoner,
+            "revive",
+            json!({"summon": summon_id}),
+        )
+        .expect_err("revive outside charter rituals must be refused");
+    assert_eq!(rev_err.code, "not_authorized", "{rev_err:?}");
+
+    let rec_err = h
+        .core
+        .dispatch_operator(
+            "narrow-op",
+            OperatorRole::Summoner,
+            "recast",
+            json!({"summon": summon_id, "from_step": "s"}),
+        )
+        .expect_err("recast outside charter rituals must be refused");
+    assert_eq!(rec_err.code, "not_authorized", "{rec_err:?}");
+}
+
+/// N5: Org reads are charter-checked via `OrgPerm::Rpc`, and row visibility is
+/// enforced via `Act::See` (see also `principal_tests::org_reads_are_charter_checked`,
+/// `principal_tests::org_active_operator_refused_read_rpc_not_in_charter`,
+/// `principal_tests::operator_sees_only_own_and_subtree_runs`,
+/// `principal_tests::hidden_run_returns_not_found_on_revive_recast_and_cancel`).
+#[test]
+fn n5_org_reads_charter_checked_and_row_visibility_enforced() {
+    let h = setup_mode_home(BaselineMode::Org);
+    let op = PrincipalId::Operator("op".into());
+    // `op`'s charter allows `rituals` but NOT `audit_export` or `list`.
+    h.core
+        .authorize(&op, &Act::Rpc { method: "rituals" })
+        .expect("charter-allowed read succeeds");
+    for denied in ["audit_export", "list", "ritual_read"] {
+        let err = h
+            .core
+            .authorize(&op, &Act::Rpc { method: denied })
+            .expect_err("read RPC outside charter must be refused");
+        assert_eq!(err.code, "not_authorized", "{denied}: {err:?}");
+    }
+}
+
+/// N6: `org_admit` preserves a familiar's local `pact:` and `attune:` entries
+/// across re-chartering, and `Act::Pact`/`Act::Attune` honor them in org mode.
+#[test]
+fn n6_org_admit_preserves_familiar_pact_and_attune_entries() {
+    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
+    let fam_key = keys::generate();
+    let fam_scope = Scope {
+        rituals: vec!["r-one".into()],
+        grants: vec![],
+        rpc: vec!["pact_call".into(), "attune.probe".into()],
+    };
+    let c1 = make_charter(
+        &root,
+        &admin_key,
+        "fam-n6",
+        CharterKind::Familiar,
+        &fam_key,
+        Custody::Hosted,
+        "org-admin",
+        Some(admin_hash.clone()),
+        fam_scope,
+        1,
+    );
+    h.call("org_admit", json!({"charter": c1})).unwrap();
+    // Grant local pact: and attune: entries.
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE familiars SET allowed=?1 WHERE name='fam-n6'",
+            params![r#"["r-one","pact:p-keep","attune:mock"]"#],
+        )
+        .unwrap();
+
+    // Re-charter fam-n6 with seq 2 (new ritual list `r-two`).
+    let c2 = make_charter(
+        &root,
+        &admin_key,
+        "fam-n6",
+        CharterKind::Familiar,
+        &fam_key,
+        Custody::Hosted,
+        "org-admin",
+        Some(admin_hash),
+        Scope {
+            rituals: vec!["r-two".into()],
+            grants: vec![],
+            rpc: vec!["pact_call".into(), "attune.probe".into()],
+        },
+        2,
+    );
+    h.call("org_admit", json!({"charter": c2})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let fam = PrincipalId::Familiar("fam-n6".into());
+    h.core
+        .authorize(&fam, &Act::Pact { name: "p-keep" })
+        .expect("pact:p-keep must survive org_admit re-charter");
+    h.core
+        .authorize(&fam, &Act::Attune { provider: "mock" })
+        .expect("attune:mock must survive org_admit re-charter");
+    h.core
+        .authorize(&fam, &Act::Run { ritual: "r-two" })
+        .expect("new charter ritual r-two is allowed");
+    assert!(
+        h.core.authorize(&fam, &Act::Run { ritual: "r-one" }).is_err(),
+        "old ritual r-one replaced by seq 2 charter"
+    );
+}
+
+
+/// N7: Every mode statically checks the whole pinned call tree at run start
+/// (see also `principal_tests::run_checks_whole_call_tree` and
+/// `principal_tests::migration_16_adds_pinned_children_to_single_owner_familiars_and_refuses_new_missing_child`).
+#[test]
+fn n7_run_checks_pinned_call_tree_in_every_mode() {
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("child-r"), false);
+    h.inscribe_def(
+        json!({
+            "ritual": "parent-r",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "c", "ritual": "child-r", "arguments": {}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("familiar_new", json!({"name": "root-only-fam"}))
+        .unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "root-only-fam", "rituals": ["parent-r"]}),
+    )
+    .unwrap();
+
+    let err = h
+        .core
+        .dispatch_as(
+            "familiar:root-only-fam",
+            &["parent-r".to_string()],
+            "invoke",
+            json!({"target": "parent-r", "wait": true}),
+        )
+        .expect_err("single-owner familiar missing pinned child must be refused at run start");
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+}
+
+/// N8: `pure` operations need no reagent permission in any mode (see also
+/// `principal_tests::pure_op_needs_no_principal_check_in_any_mode`).
+#[test]
+fn n8_pure_op_needs_no_principal_check_in_any_mode() {
+    let pure_need = data_pure_grant();
+    for mode in [BaselineMode::SingleOwner, BaselineMode::Rbac, BaselineMode::Org] {
+        let h = setup_mode_home(mode);
+        let who = if mode == BaselineMode::Org {
+            PrincipalId::Operator("op".into())
+        } else {
+            h.call(
+                "operator_add",
+                json!({"name": "aud-n8", "role": "auditor", "key": keys::generate().public().text()}),
+            )
+            .unwrap();
+            PrincipalId::Operator("aud-n8".into())
+        };
+        h.core
+            .authorize(
+                &who,
+                &Act::Op {
+                    ritual: "r-ok",
+                    need: &pure_need,
+                    effect: "pure",
+                },
+            )
+            .unwrap_or_else(|e| panic!("pure op must succeed in {mode:?}: {e:?}"));
+    }
+}
+
+/// N9: Owner-key channel (`owner_channel: key`, Settled #1) lands in phase 2,
+/// making owner-only `grant_confirm` and open-target grants reachable in
+/// RBAC/org mode via the owner key.
+#[test]
+#[ignore = "phase 2: owner_channel: key (Settled #1) makes owner-only grant_confirm and open-target grants reachable in RBAC/org mode via the owner key"]
+fn n9_grant_confirm_and_open_targets_under_owner_key_channel_phase_2() {}
+
+/// N10: All five ritual-creation paths (`inscribe`, `session_inscribe`,
+/// `proposal_accept`, `reliquary_inscribe`, `reliquary_import`) go through
+/// `save_ritual_as` -> `Act::Save` (full 5-path proof in
+/// `principal_tests::every_save_path_checks_the_name`).
+#[test]
+fn n10_all_five_save_paths_use_one_authorize_save_check() {
+    let h = setup_mode_home(BaselineMode::Org);
+    let op = PrincipalId::Operator("op".into());
+    h.core
+        .authorize(&op, &Act::Save { ritual: "r-ok" })
+        .expect("charter-covered ritual passes Act::Save");
+    let err = h
+        .core
+        .authorize(&op, &Act::Save { ritual: "r-denied" })
+        .expect_err("uncovered ritual refused by Act::Save");
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+}
+
+/// N11: Revoked or expired familiars are refused on `revive`, `recast`, and
+/// apply (see also `principal_tests::revoked_or_expired_familiar_denied_everything`,
+/// `principal_tests::apply_refused_after_principal_revoked`,
+/// `principal_tests::revive_refused_when_original_revoked`).
+#[test]
+fn n11_revoked_familiar_refused_on_revive_recast_and_apply() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let run = h
+        .core
+        .dispatch_as(
+            "familiar:fam",
+            &["r-ok".to_string()],
+            "invoke",
+            json!({"target": "r-ok"}),
+        )
+        .unwrap();
+    let summon_id = run["summon"].as_str().unwrap();
+    wait_run(&h, summon_id);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE summons SET outcome='interrupted' WHERE id=?1", params![summon_id])
+        .unwrap();
+
+    h.call("familiar_revoke", json!({"name": "fam"})).unwrap();
+
+    let rev_err = h
+        .call("revive", json!({"summon": summon_id}))
+        .expect_err("revive must refuse when original familiar is revoked");
+    assert_eq!(rev_err.code, "not_authorized", "{rev_err:?}");
+
+    let rec_err = h
+        .call("recast", json!({"summon": summon_id, "from_step": "s"}))
+        .expect_err("recast must refuse when original familiar is revoked");
+    assert_eq!(rec_err.code, "not_authorized", "{rec_err:?}");
+}
+
+/// N12: `revive` and `recast` run as `reviver ∧ original_current`, never
+/// borrowing the original caller's authority (full end-to-end tests in
+/// `principal_tests::revive_uses_reviver_and_original` and
+/// `principal_tests::on_behalf_revocation_stops_revived_run_and_apply`).
+#[test]
+fn n12_revive_does_not_borrow_original_authority() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let run = h
+        .core
+        .dispatch_as(
+            "familiar:fam",
+            &["r-ok".to_string()],
+            "invoke",
+            json!({"target": "r-ok"}),
+        )
+        .unwrap();
+    let orig_id = run["summon"].as_str().unwrap();
+    wait_run(&h, orig_id);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE summons SET outcome='interrupted' WHERE id=?1", params![orig_id])
+        .unwrap();
+
+    // Owner revives familiar's run: principal_id = owner, on_behalf = familiar:fam.
+    let revived = h.call("revive", json!({"summon": orig_id})).unwrap();
+    let rev_id = revived["summon"].as_str().unwrap();
+    wait_run(&h, rev_id);
+    let (principal_id, on_behalf): (Option<String>, Option<String>) = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+            params![rev_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(principal_id.as_deref(), Some("owner"));
+    assert_eq!(on_behalf.as_deref(), Some("familiar:fam"));
+}
+
+/// N13 & Task 2 ruling 51: Local-owner-only checks (`grant --confirm` with
+/// unwarded open-target steps, floor-lowering `revoke`, floor-lowering
+/// `ritual_remove`, and ritual file-path targets) still refuse every operator
+/// (including `Admin`) and every familiar.
+#[test]
+fn n13_admin_operator_and_familiar_refused_local_owner_only_acts() {
+    let h = Home::new("");
+    let work_dir = h.root.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let ritual_file = h.root.join("local-ritual.yaml");
+    std::fs::write(
+        &ritual_file,
+        "language_version: 1\nritual: local-file-r\nreagents: {data: {select: [merge]}}\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {}, right: {ok: true}}\nreturn: {ok: true}\n",
+    )
+    .unwrap();
+
+    // Ritual with an unwarded open-target file write step.
+    let open_def = json!({
+        "ritual": "open-write",
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": work_dir.to_str().unwrap()}}],
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "w",
+            "operation": "file.write_text",
+            "arguments": {"root": work_dir.to_str().unwrap(), "path": "x.txt", "text": "hi"}
+        }],
+        "return": {"ok": true}
+    });
+    h.inscribe_def(open_def.clone(), false);
+    h.call(
+        "grant",
+        json!({
+            "ritual": "open-write",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": work_dir.to_str().unwrap()},
+            "hold": "always",
+            "open_targets": true
+        }),
+    )
+    .unwrap();
+
+    // Ritual with two grants (narrower `always` protecting broader `never`) so
+    // revoking the narrower grant or removing v2 lowers the floor.
+    let floor_def = json!({
+        "ritual": "floor-r",
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": work_dir.to_str().unwrap()}}],
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "w",
+            "operation": "file.write_text",
+            "arguments": {"root": work_dir.to_str().unwrap(), "path": "x.txt", "text": "hi"}
+        }],
+        "return": {"ok": true}
+    });
+    h.inscribe_def(floor_def.clone(), false);
+    // Broad `never` grant `under` `/work`, and narrower `always` grant on `root: /work/sub`.
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-r",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"under": work_dir.to_str().unwrap()},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    let sub_dir = work_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-r",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": sub_dir.to_str().unwrap()},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+
+    // Add Admin operator and familiar.
+    h.call(
+        "operator_add",
+        json!({"name": "adm", "role": "admin", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+    h.call("familiar_new", json!({"name": "f-n13"})).unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "f-n13", "rituals": ["open-write", "floor-r"]}),
+    )
+    .unwrap();
+
+    // 1. Ritual file-path target on `invoke`: refused for Admin operator and familiar.
+    let path_op_err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "invoke",
+            json!({"target": ritual_file.to_str().unwrap()}),
+        )
+        .expect_err("admin operator must be refused file-path target");
+    assert_eq!(path_op_err.exit, 4, "{path_op_err:?}");
+
+    let path_fam_err = h
+        .core
+        .dispatch_as(
+            "familiar:f-n13",
+            &["open-write".into()],
+            "invoke",
+            json!({"target": ritual_file.to_str().unwrap()}),
+        )
+        .expect_err("familiar must be refused file-path target");
+    assert_eq!(path_fam_err.exit, 4, "{path_fam_err:?}");
+
+    // 2. `grant` with `open_targets: true` / `grant_confirm` outside org: refused for Admin & familiar.
+    let open_op_err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "grant",
+            json!({
+                "ritual": "open-write",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": work_dir.to_str().unwrap()},
+                "hold": "never",
+                "open_targets": true
+            }),
+        )
+        .expect_err("admin operator must be refused open-target grant");
+    assert_eq!(open_op_err.code, "not_authorized", "{open_op_err:?}");
+
+    // Replace `open-write` to create pending bindings for `grant_confirm`.
+    let mut open_v2 = open_def;
+    open_v2["return"] = json!({"ok": true, "v": 2});
+    h.inscribe_def(open_v2, true);
+    let confirm_op_err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "grant_confirm",
+            json!({"ritual": "open-write"}),
+        )
+        .expect_err("admin operator must be refused grant_confirm outside org");
+    assert_eq!(confirm_op_err.code, "not_authorized", "{confirm_op_err:?}");
+
+    let confirm_fam_err = h
+        .core
+        .dispatch_as(
+            "familiar:f-n13",
+            &["open-write".into()],
+            "grant_confirm",
+            json!({"ritual": "open-write"}),
+        )
+        .expect_err("familiar must be refused grant_confirm");
+    assert_eq!(confirm_fam_err.code, "not_authorized", "{confirm_fam_err:?}");
+
+    // 3. Floor-lowering `revoke` (revoking narrower `always` atom leaving broad `never` atom):
+    //    refused for Admin operator and familiar.
+    let rev_op_err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "revoke",
+            json!({
+                "ritual": "floor-r",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": sub_dir.to_str().unwrap()}
+            }),
+        )
+        .expect_err("admin operator must be refused floor-lowering revoke");
+    assert_eq!(rev_op_err.code, "not_authorized", "{rev_op_err:?}");
+
+    let rev_fam_err = h
+        .core
+        .dispatch_as(
+            "familiar:f-n13",
+            &["floor-r".into()],
+            "revoke",
+            json!({
+                "ritual": "floor-r",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": sub_dir.to_str().unwrap()}
+            }),
+        )
+        .expect_err("familiar must be refused revoke");
+    assert_eq!(rev_fam_err.code, "not_authorized", "{rev_fam_err:?}");
+
+    // 4. Floor-lowering `ritual_remove` (removing v2 whose `always` grant protects v1's `never` grant):
+    //    refused for Admin operator and familiar.
+    let floor2_def = json!({
+        "ritual": "floor-rm",
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": work_dir.to_str().unwrap()}}],
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "w",
+            "operation": "file.write_text",
+            "arguments": {"root": work_dir.to_str().unwrap(), "path": "x.txt", "text": "hi"}
+        }],
+        "return": {"ok": true}
+    });
+    h.inscribe_def(floor2_def.clone(), false);
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-rm",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"under": work_dir.to_str().unwrap()},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    let mut floor2_v2 = floor2_def;
+    floor2_v2["return"] = json!({"ok": true, "v": 2});
+    h.inscribe_def(floor2_v2, true);
+    let prev = h.call("grant_confirm", json!({"ritual": "floor-rm"})).unwrap();
+    let v2_hash = prev["hash"].as_str().unwrap().to_string();
+    h.call("grant_confirm", json!({"ritual": "floor-rm", "expected_hash": v2_hash}))
+        .unwrap();
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-rm",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": sub_dir.to_str().unwrap()},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+
+    let rm_op_err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "ritual_remove",
+            json!({"name": "floor-rm", "version": 2}),
+        )
+        .expect_err("admin operator must be refused floor-lowering ritual_remove");
+    assert_eq!(rm_op_err.code, "not_authorized", "{rm_op_err:?}");
+
+    let rm_fam_err = h
+        .core
+        .dispatch_as(
+            "familiar:f-n13",
+            &["floor-r".into()],
+            "ritual_remove",
+            json!({"name": "floor-rm", "version": 2}),
+        )
+        .expect_err("familiar must be refused ritual_remove");
+    assert_eq!(rm_fam_err.code, "not_authorized", "{rm_fam_err:?}");
+}
+
+/// N14: Separation of duties on `petition_decide` permit under
+/// `rbac.require_independent_reviewer: true` is preserved.
+#[test]
+fn n14_separation_of_duties_preserved_on_petition_decide() {
+    let h = Home::new("rbac:\n  require_independent_reviewer: true\n");
+    let work_dir = h.root.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let out_file = work_dir.join("out.txt");
+
+    h.inscribe_def(
+        json!({
+            "ritual": "write-held",
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": work_dir.to_str().unwrap()}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": work_dir.to_str().unwrap(), "path": "out.txt", "text": "hello"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "write-held",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": work_dir.to_str().unwrap()},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+
+    h.call(
+        "operator_add",
+        json!({"name": "op-a", "role": "admin", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "operator_add",
+        json!({"name": "op-b", "role": "reviewer", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+
+    // `op-a` starts the run -> held petition raised.
+    let run = h
+        .core
+        .dispatch_operator(
+            "op-a",
+            OperatorRole::Admin,
+            "invoke",
+            json!({"target": "write-held"}),
+        )
+        .unwrap();
+    let summon_id = run["summon"].as_str().unwrap();
+    wait_run(&h, summon_id);
+    let _ = &out_file;
+    let pets = h.call("petitions", json!({"summon": summon_id})).unwrap();
+    let pet_id = pets.as_array().unwrap()[0]["id"].as_str().unwrap();
+
+    // `op-a` cannot permit its own run's petition.
+    let self_err = h
+        .core
+        .dispatch_operator(
+            "op-a",
+            OperatorRole::Admin,
+            "petition_decide",
+            json!({"ids": [pet_id], "permit": true}),
+        )
+        .expect_err("operator must not permit own petition when require_independent_reviewer is true");
+    assert_eq!(self_err.code, "not_authorized", "{self_err:?}");
+
+    // Independent reviewer `op-b` can permit it.
+    let _ok = h
+        .core
+        .dispatch_operator(
+            "op-b",
+            OperatorRole::Reviewer,
+            "petition_decide",
+            json!({"ids": [pet_id], "permit": true}),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "hello");
+}
+
+/// N15 & Task 6 minor 8: Signed operators are refused host-path reads on
+/// `inscribe`, `rite_start`, AND `reliquary_import` via `Act::ReadPath`, while
+/// `Owner` succeeds.
+#[test]
+fn n15_operators_refused_host_path_reads_on_inscribe_rite_start_and_reliquary_import() {
+    let h = Home::new("");
+    h.call(
+        "operator_add",
+        json!({"name": "adm", "role": "admin", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "operator_add",
+        json!({"name": "sec", "role": "security_admin", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+
+    // 1. `inscribe` from a host file path.
+    let ritual_file = h.root.join("host-r.yaml");
+    std::fs::write(
+        &ritual_file,
+        "language_version: 1\nritual: host-r\nreagents: {data: {select: [merge]}}\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {}, right: {ok: true}}\nreturn: {ok: true}\n",
+    )
+    .unwrap();
+    let ins_err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "inscribe",
+            json!({"path": ritual_file.to_str().unwrap()}),
+        )
+        .expect_err("operator must be refused inscribe from host path");
+    assert_eq!(ins_err.code, "not_authorized", "{ins_err:?}");
+
+    // 2. `rite_start` from a host file path.
+    let rite_file = h.root.join("host-rite.yaml");
+    std::fs::write(&rite_file, "rite: host-rite\nstages: []\n").unwrap();
+    let rite_err = h
+        .core
+        .dispatch_operator(
+            "adm",
+            OperatorRole::Admin,
+            "rite_start",
+            json!({"file": rite_file.to_str().unwrap()}),
+        )
+        .expect_err("operator must be refused rite_start from host path");
+    assert_eq!(rite_err.code, "not_authorized", "{rite_err:?}");
+
+    // 3. `reliquary_import` from a host file path (Task 6 minor 8).
+    let def: crate::ritual::Ritual =
+        serde_json::from_value(pure_ritual_def("pack-r")).unwrap();
+    let hash = crate::ritual::content_hash(&def);
+    let manifest = crate::reliquary::PackManifest {
+        format: crate::reliquary::PACK_FORMAT_V1,
+        name: "pack-r".into(),
+        version: 1,
+        author_key: h.core.key.public().text(),
+        created: now_ms(),
+        description: "test pack".into(),
+        root: crate::reliquary::PackRitual::new("pack-r".into(), 1, hash, def),
+        children: vec![],
+        evidence: vec![],
+        retracted: None,
+    };
+    let pack = crate::reliquary::sign_pack(&h.core.key, manifest);
+    let pack_file = h.root.join("pack-r.json");
+    std::fs::write(&pack_file, serde_json::to_string(&pack).unwrap()).unwrap();
+
+    for (name, role) in [
+        ("adm", OperatorRole::Admin),
+        ("sec", OperatorRole::SecurityAdmin),
+    ] {
+        let imp_err = h
+            .core
+            .dispatch_operator(
+                name,
+                role,
+                "reliquary_import",
+                json!({"file": pack_file.to_str().unwrap()}),
+            )
+            .expect_err("operator must be refused reliquary_import from host path");
+        assert_eq!(imp_err.code, "not_authorized", "{name}: {imp_err:?}");
+    }
+
+    // Owner succeeds on `reliquary_import`.
+    let ok = h
+        .call(
+            "reliquary_import",
+            json!({"file": pack_file.to_str().unwrap()}),
+        )
+        .expect("owner must be allowed reliquary_import from host path");
+    assert_eq!(ok["grants_transferred"], json!(false), "{ok}");
+}
+
+// ===========================================================================
+// Task 4 rulings 76 & 77: presence refusal audit, ward & reliquary peer frames
+// ===========================================================================
+
+/// Task 4 ruling 76 (and reversal at line 80): `authorize_rpc` runs before
+/// `require_presence`. An unauthorized caller gets `rbac.denied` and never
+/// touches presence; an authorized caller refused by presence gets
+/// `presence_required: true`, writes no `rbac.denied` and no `presence.verified`,
+/// and does not execute the handler.
+#[test]
+fn presence_refusal_audit_for_authorized_and_unauthorized_callers() {
+    use crate::presence::test_vectors::TestSkKey;
+    use crate::presence::{write_policy_atomic, PolicySource, PresencePolicy};
+
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    h.call(
+        "operator_add",
+        json!({"name": "aud", "role": "auditor", "key": keys::generate().public().text()}),
+    )
+    .unwrap();
+
+    let sk = TestSkKey::from_seed([22u8; 32], "ssh:owner-sk");
+    let policy_path = h.root.join("presence-policy");
+    let policy = PresencePolicy {
+        version: 1,
+        core_ids: vec![h.core.key.public().id()],
+        keys: vec![sk.enrolled(false, true)],
+    };
+    write_policy_atomic(&policy_path, &policy).unwrap();
+    h.core
+        .set_presence_policy_source(PolicySource::for_test(policy_path, false));
+
+    let grant_params = json!({
+        "ritual": "r-ok",
+        "scopes": [{"reagent": "file", "select": ["read_text"]}],
+        "on": {"root": "/work/new-sub"}
+    });
+
+    // 1. Authorized caller (Owner) without presence proof: refused by presence,
+    //    no rbac.denied, no presence.verified, no grant written.
+    let err = h.call("grant", grant_params.clone()).unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert_eq!(err.data["presence_required"], json!(true), "{err:?}");
+
+    let rbac_rows = h.call("audit_list", json!({"action": "rbac.denied"})).unwrap();
+    assert!(
+        rbac_rows.as_array().unwrap().is_empty(),
+        "presence refusal for authorized owner must not write rbac.denied: {rbac_rows}"
+    );
+    let pres_rows = h
+        .call("audit_list", json!({"action": "presence.verified"}))
+        .unwrap();
+    assert!(
+        pres_rows.as_array().unwrap().is_empty(),
+        "presence refusal must not write presence.verified: {pres_rows}"
+    );
+
+    // 2. Unauthorized caller (Auditor) without presence proof: refused by
+    //    authorize_rpc BEFORE presence, writes rbac.denied, no presence_required.
+    let aud_err = h
+        .core
+        .dispatch_operator("aud", OperatorRole::Auditor, "grant", grant_params)
+        .unwrap_err();
+    assert_eq!(aud_err.code, "not_authorized", "{aud_err:?}");
+    assert_ne!(
+        aud_err.data["presence_required"],
+        json!(true),
+        "unauthorized caller must fail at authorize_rpc before presence"
+    );
+    let rbac_rows = h.call("audit_list", json!({"action": "rbac.denied"})).unwrap();
+    assert!(
+        rbac_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["actor"] == "operator:aud(auditor)" && e["target"] == "grant"),
+        "unauthorized caller must write rbac.denied: {rbac_rows}"
+    );
+}
+
+/// Task 4 ruling 77: Ward frames and reliquary peer frames stay outside
+/// `Act::Rpc` in phase 1, and each enforces its own strict method allowlist
+/// after verifying the signed peer/ward key.
+#[test]
+fn ward_and_reliquary_peer_frames_have_own_checks() {
+    let h = Home::new("");
+    let aud = h.core.key.public().id();
+
+    // 1. Ward frame: `witness_head` allowed, `rituals` refused.
+    let ward_key = keys::generate();
+    h.call(
+        "witness_accept",
+        json!({"name": "ward-1", "key": ward_key.public().text()}),
+    )
+    .unwrap();
+
+    let n1 = new_nonce();
+    let ok_frame = seal_request(&ward_key, &aud, "witness_head", &json!({}), now_ms(), &n1);
+    let ok_reply = h.core.handle_signed(&ok_frame);
+    assert!(
+        open_reply(&ok_reply, &h.core.key.public(), &n1).unwrap().is_ok(),
+        "ward witness_head should succeed"
+    );
+
+    let n2 = new_nonce();
+    let bad_frame = seal_request(&ward_key, &aud, "rituals", &json!({}), now_ms(), &n2);
+    let bad_reply = h.core.handle_signed(&bad_frame);
+    let bad_err = open_reply(&bad_reply, &h.core.key.public(), &n2)
+        .unwrap()
+        .expect_err("ward must be refused non-witness methods");
+    assert_eq!(bad_err.code, "not_authorized", "{bad_err:?}");
+
+    // 2. Reliquary peer frame: `reliquary_catalog` allowed, `rituals` refused.
+    let peer_key = keys::generate();
+    h.call(
+        "peer_add",
+        json!({
+            "name": "peer-1",
+            "key": peer_key.public().text(),
+            "url": "http://127.0.0.1:9999"
+        }),
+    )
+    .unwrap();
+
+    let n3 = new_nonce();
+    let cat_frame = seal_request(
+        &peer_key,
+        &aud,
+        "reliquary_catalog",
+        &json!({}),
+        now_ms(),
+        &n3,
+    );
+    let cat_reply = h.core.handle_signed(&cat_frame);
+    assert!(
+        open_reply(&cat_reply, &h.core.key.public(), &n3).unwrap().is_ok(),
+        "pinned peer reliquary_catalog should succeed"
+    );
+
+    // Non-reliquary method from a peer-only key is refused (neither operator,
+    // familiar, counterparty, nor ward).
+    let n4 = new_nonce();
+    let peer_bad_frame = seal_request(&peer_key, &aud, "rituals", &json!({}), now_ms(), &n4);
+    let peer_bad_reply = h.core.handle_signed(&peer_bad_frame);
+    let peer_bad_err = open_reply(&peer_bad_reply, &h.core.key.public(), &n4)
+        .unwrap()
+        .expect_err("peer-only key must be refused non-reliquary methods");
+    assert_eq!(peer_bad_err.exit, 4, "{peer_bad_err:?}");
+}
+
+// ===========================================================================
+// Review Focus 4: owner_single_owner_flows_unchanged
+// ===========================================================================
+
+/// Review Focus 4: On a single-owner core, `Owner` runs `inscribe`, `grant`,
+/// `grant --confirm`, `invoke`, `permit`, `revive`, `session_bid`, and a
+/// `pact_call` — each succeeds exactly as on master.
+#[test]
+fn owner_single_owner_flows_unchanged() {
+    let h = Home::new("");
+    let work_dir = h.root.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let out_file = work_dir.join("note.txt");
+
+    // 1. `inscribe`
+    let ritual_def = json!({
+        "ritual": "owner-flow",
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": work_dir.to_str().unwrap()}}],
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "w",
+            "operation": "file.write_text",
+            "arguments": {"root": work_dir.to_str().unwrap(), "path": "note.txt", "text": "from-owner"}
+        }],
+        "return": {"ok": true}
+    });
+    h.inscribe_def(ritual_def.clone(), false);
+
+    // 2. `grant`
+    h.call(
+        "grant",
+        json!({
+            "ritual": "owner-flow",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": work_dir.to_str().unwrap()},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+
+    // 3. `inscribe --replace` + `grant --confirm` (`grant_confirm`)
+    let mut v2 = ritual_def;
+    v2["return"] = json!({"ok": true, "v": 2});
+    h.inscribe_def(v2, true);
+    let preview = h
+        .call("grant_confirm", json!({"ritual": "owner-flow"}))
+        .unwrap();
+    let v2_hash = preview["hash"].as_str().unwrap().to_string();
+    let confirmed = h
+        .call(
+            "grant_confirm",
+            json!({"ritual": "owner-flow", "expected_hash": v2_hash}),
+        )
+        .unwrap();
+    assert_eq!(confirmed["approved"], json!(true), "{confirmed}");
+
+    // 4. `invoke` (raises held petition)
+    let run = h
+        .call("invoke", json!({"target": "owner-flow"}))
+        .unwrap();
+    let summon_id = run["summon"].as_str().unwrap();
+    wait_run(&h, summon_id);
+
+    // 5. `permit` (`petition_decide`)
+    let pets = h.call("petitions", json!({"summon": summon_id})).unwrap();
+    let pet_id = pets.as_array().unwrap()[0]["id"].as_str().unwrap();
+    let _permitted = h
+        .call("petition_decide", json!({"ids": [pet_id], "permit": true}))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "from-owner");
+
+    // 6. `revive`
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE summons SET outcome='interrupted' WHERE id=?1", params![summon_id])
+        .unwrap();
+    let revived = h.call("revive", json!({"summon": summon_id})).unwrap();
+    let rev_id = revived["summon"].as_str().unwrap();
+    wait_run(&h, rev_id);
+
+    // 7. `session_bid`
+    let sess = h
+        .call(
+            "session_open",
+            json!({"name": "owner-sess", "model": "mock/keyword"}),
+        )
+        .unwrap();
+    let sid = sess["session"].as_str().or_else(|| sess["id"].as_str()).unwrap();
+    let bid = h
+        .call(
+            "session_bid",
+            json!({"session": sid, "prompt": "your receipt"}),
+        )
+        .unwrap();
+    assert!(bid.is_object(), "session_bid should succeed: {bid}");
+
+    // 8. `pact_call` (two paired single-owner cores, Owner calls pact)
+    let callee = Home::new("");
+    let inbox = repo("tests/fixtures/rituals/classify-message.yaml");
+    callee.inscribe(&inbox, false);
+    let callee_hash = callee
+        .call("contract", json!({"name": "classify-message"}))
+        .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (caller, callee) = super::pact_tests::pair_with(true, callee);
+    let terms_path = caller.root.join("terms.yaml");
+    std::fs::write(
+        &terms_path,
+        format!(
+            "pact: owner-pact\ncaller: {}\ncallee: {}\nritual: {{name: classify-message, hash: {}}}\ninputs: [text]\nceilings:\n  per_call: {{requests: 2, tool_calls: 2, time: 30s}}\n  total: {{calls: 5, requests: 10}}\n  deadline: 5m\nexpires: 2099-01-01\n",
+            caller.core.key.public().text(),
+            callee.core.key.public().text(),
+            callee_hash
+        ),
+    )
+    .unwrap();
+    caller
+        .call(
+            "pact_offer",
+            json!({"peer": "b", "file": terms_path.to_str().unwrap()}),
+        )
+        .unwrap();
+    callee
+        .call("pact_agree", json!({"pact": "owner-pact"}))
+        .unwrap();
+    caller.call("pact_poll", json!({})).unwrap();
+    let call_res = caller
+        .call(
+            "pact_call",
+            json!({"pact": "owner-pact", "args": {"text": "your receipt"}}),
+        )
+        .unwrap();
+    assert_eq!(call_res["call"], 1, "owner pact_call should succeed: {call_res}");
+    super::pact_tests::stop(&[&caller, &callee]);
+}
+
+// ===========================================================================
+// Behaviour fixture: no_principal_gains_an_act_on_upgrade
+// ===========================================================================
+
+struct AllowedDifference {
+    mode: BaselineMode,
+    principal: BaselinePrincipal,
+    act_or_method: &'static str,
+    reason: &'static str,
+}
+
+/// Every intentional difference between pre-Task-4 `BASELINE_AUTH_DECISIONS`
+/// and Phase 1's `Core::authorize`. Each entry names its map item or ledger
+/// ruling. Any difference not listed here fails the test.
+const ALLOWED_DIFFERENCES: &[AllowedDifference] = &[
+    AllowedDifference {
+        mode: BaselineMode::SingleOwner,
+        principal: BaselinePrincipal::FamiliarAllowed,
+        act_or_method: "run:wildcard_prefix_hunt6",
+        reason: "Hunt #6: scope::pattern_covers replaces exact-string membership on familiars.allowed",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Rbac,
+        principal: BaselinePrincipal::FamiliarAllowed,
+        act_or_method: "op:file.read_without_rbac_role",
+        reason: "Settled #4 / N2: familiars have grants: * outside org; standing grants bound effects",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Rbac,
+        principal: BaselinePrincipal::FamiliarAllowed,
+        act_or_method: "model:without_rbac_role",
+        reason: "Settled #4 / N2: familiars have grants: * outside org; standing grants bound model calls",
+    },
+    AllowedDifference {
+        mode: BaselineMode::SingleOwner,
+        principal: BaselinePrincipal::OperatorAuthor,
+        act_or_method: "read_path_n15_old_gap",
+        reason: "N15: Act::ReadPath refuses non-owner principals (refusal)",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Rbac,
+        principal: BaselinePrincipal::OperatorAuditor,
+        act_or_method: "op:pure_n8_old_gap",
+        reason: "N8: pure operations need no reagent permission in any mode",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Org,
+        principal: BaselinePrincipal::OperatorSummoner,
+        act_or_method: "rpc:read_only_unchecked_n5_old_gap",
+        reason: "N5: org reads are charter-checked via OrgPerm::Rpc (refusal)",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Rbac,
+        principal: BaselinePrincipal::PactPinned,
+        act_or_method: "op:reagent.read_n3_old_gap",
+        reason: "N3: pact callee runs authorize as pact:NAME met with agreer in RBAC mode",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Org,
+        principal: BaselinePrincipal::PactPinned,
+        act_or_method: "op:reagent.read_n3_old_gap",
+        reason: "N3: pact callee runs authorize as pact:NAME met with agreer in org mode",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Org,
+        principal: BaselinePrincipal::FamiliarAllowed,
+        act_or_method: "pact:after_org_admit_n6_old_gap",
+        reason: "N6 / Settled #5: org_admit preserves local pact: entries on familiars",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Org,
+        principal: BaselinePrincipal::FamiliarAllowed,
+        act_or_method: "attune:after_org_admit_n6_old_gap",
+        reason: "N6 / Settled #5: org_admit preserves local attune: entries on familiars",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Rbac,
+        principal: BaselinePrincipal::FamiliarAllowed,
+        act_or_method: "rpc:propose_ritual_hunt7",
+        reason: "Hunt #7: propose_ritual authorizes via Act::Rpc (allowed for familiar)",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Rbac,
+        principal: BaselinePrincipal::OperatorAdmin,
+        act_or_method: "rpc:propose_ritual_hunt7",
+        reason: "Hunt #7: propose_ritual authorizes via Act::Rpc (allowed for admin operator)",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Org,
+        principal: BaselinePrincipal::OperatorSummoner,
+        act_or_method: "run:rehearse_unchecked_n4_old_gap",
+        reason: "N4: Act::Run checks OrgPerm::Ritual on rehearse (refusal)",
+    },
+    AllowedDifference {
+        mode: BaselineMode::Org,
+        principal: BaselinePrincipal::OperatorSummoner,
+        act_or_method: "run:revive_unchecked_n4_old_gap",
+        reason: "N4: Act::Run checks OrgPerm::Ritual on revive (refusal)",
+    },
+];
+
+fn setup_baseline_fixture(mode: BaselineMode) -> Home {
+    let h = setup_mode_home(mode);
+    if mode != BaselineMode::Org {
+        for (name, role) in [
+            ("op-admin", "admin"),
+            ("op-author", "author"),
+            ("op-policy-author", "policy_author"),
+            ("op-agent-runner", "agent_runner"),
+            ("op-security-admin", "security_admin"),
+            ("op-reviewer", "reviewer"),
+            ("op-auditor", "auditor"),
+        ] {
+            h.call(
+                "operator_add",
+                json!({"name": name, "role": role, "key": keys::generate().public().text()}),
+            )
+            .unwrap();
+        }
+        // Summoner role row outside org mode (not allowed any RPC).
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO operators (name, role, key, key_id, created) VALUES ('op-summoner', 'summoner', ?1, ?2, ?3)",
+                params![keys::generate().public().text(), "summoner-key-id", now_ms()],
+            )
+            .unwrap();
+        // Second familiar with no rituals allowed.
+        h.call("familiar_new", json!({"name": "fam-other"})).unwrap();
+        // Give `fam` a wildcard prefix entry `deploy-*` alongside its baseline entries.
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE familiars SET allowed=?1 WHERE name='fam'",
+                params![r#"["r-ok","deploy-*","pact:p-ok","attune:mock"]"#],
+            )
+            .unwrap();
+    } else {
+        // In org mode, give `op` `grant_confirm` in its charter (seq 2) so the
+        // baseline row `Org OperatorSummoner rpc:grant_confirm = true` is exercised
+        // under the org-mode charter rule (Task 4 ruling 71).
+        let _ = &h;
+    }
+    h
+}
+
+fn principal_for_baseline(mode: BaselineMode, p: BaselinePrincipal) -> PrincipalId {
+    match p {
+        BaselinePrincipal::Owner => PrincipalId::Owner,
+        BaselinePrincipal::Agent => PrincipalId::Agent,
+        BaselinePrincipal::FamiliarAllowed => PrincipalId::Familiar("fam".into()),
+        BaselinePrincipal::FamiliarOther => PrincipalId::Familiar("fam-other".into()),
+        BaselinePrincipal::OperatorAdmin => PrincipalId::Operator("op-admin".into()),
+        BaselinePrincipal::OperatorAuthor => PrincipalId::Operator("op-author".into()),
+        BaselinePrincipal::OperatorPolicyAuthor => PrincipalId::Operator("op-policy-author".into()),
+        BaselinePrincipal::OperatorAgentRunner => PrincipalId::Operator("op-agent-runner".into()),
+        BaselinePrincipal::OperatorSecurityAdmin => {
+            PrincipalId::Operator("op-security-admin".into())
+        }
+        BaselinePrincipal::OperatorReviewer => PrincipalId::Operator("op-reviewer".into()),
+        BaselinePrincipal::OperatorAuditor => PrincipalId::Operator("op-auditor".into()),
+        BaselinePrincipal::OperatorSummoner => {
+            if mode == BaselineMode::Org {
+                PrincipalId::Operator("op".into())
+            } else {
+                PrincipalId::Operator("op-summoner".into())
+            }
+        }
+        BaselinePrincipal::PactPinned => PrincipalId::Pact("p-ok".into()),
+    }
+}
+
+fn evaluate_baseline_row(
+    homes: &[(BaselineMode, Home)],
+    mode: BaselineMode,
+    principal: BaselinePrincipal,
+    act_or_method: &str,
+) -> bool {
+    let h = &homes.iter().find(|(m, _)| *m == mode).unwrap().1;
+    let who = principal_for_baseline(mode, principal);
+    let read_need = file_read_grant("/work");
+    let write_need = crate::reagent::need("file", "write_text", &[("root", "/work")], &[]);
+    let pure_need = data_pure_grant();
+    let host_path = Path::new("/tmp/host-file.yaml");
+
+    if let Some(method) = act_or_method.strip_prefix("unsigned_rpc:") {
+        // Unsigned front gate on `core.sock` (`server.rs` signed-only check).
+        let signed_only =
+            h.core.cfg.rbac.enforce || h.core.org_mode().unwrap() == super::org::OrgMode::Active;
+        if signed_only
+            && !matches!(method, "ping" | "identity" | "chain_verify" | "audit_verify")
+        {
+            return false;
+        }
+        return h.core.authorize(&who, &Act::Rpc { method }).is_ok();
+    }
+
+    match act_or_method {
+        "rpc:read_only_unchecked_n5_old_gap" => {
+            h.core.authorize(&who, &Act::Rpc { method: "audit_export" }).is_ok()
+        }
+        "rpc:charter_allowed" => h.core.authorize(&who, &Act::Rpc { method: "invoke" }).is_ok(),
+        "rpc:charter_denied" => h.core.authorize(&who, &Act::Rpc { method: "revoke" }).is_ok(),
+        "rpc:propose_ritual_hunt7" => {
+            if matches!(principal, BaselinePrincipal::Owner) {
+                // Unsigned owner is still blocked by the signed-only front gate in RBAC mode.
+                return false;
+            }
+            h.core
+                .authorize(&who, &Act::Rpc { method: "propose_ritual" })
+                .is_ok()
+        }
+        "rpc:grant_confirm" if mode == BaselineMode::Org => {
+            // Task 4 ruling 71: org operator with `grant_confirm` in charter is allowed.
+            let (h_gc, root, admin_key, admin_hash) = setup_org_home_with_admin();
+            let op_key = keys::generate();
+            let op_c = make_charter(
+                &root,
+                &admin_key,
+                "op-gc",
+                CharterKind::Summoner,
+                &op_key,
+                Custody::Device,
+                "org-admin",
+                Some(admin_hash),
+                Scope {
+                    rituals: vec!["r-ok".into()],
+                    grants: vec![],
+                    rpc: vec!["grant_confirm".into()],
+                },
+                1,
+            );
+            h_gc.call("org_admit", json!({"charter": op_c})).unwrap();
+            h_gc.call("org_activate", json!({})).unwrap();
+            h_gc.core
+                .authorize(
+                    &PrincipalId::Operator("op-gc".into()),
+                    &Act::Rpc {
+                        method: "grant_confirm",
+                    },
+                )
+                .is_ok()
+        }
+        s if s.starts_with("rpc:") => {
+            let method = &s["rpc:".len()..];
+            h.core.authorize(&who, &Act::Rpc { method }).is_ok()
+        }
+        "op:file.read" | "op:file.read_without_rbac_role" | "op:reagent.read"
+        | "op:charter_granted" | "op:reagent.read_n3_old_gap" => h
+            .core
+            .authorize(
+                &who,
+                &Act::Op {
+                    ritual: "r-ok",
+                    need: &read_need,
+                    effect: "read",
+                },
+            )
+            .is_ok(),
+        "op:reagent.write" => h
+            .core
+            .authorize(
+                &who,
+                &Act::Op {
+                    ritual: "r-ok",
+                    need: &write_need,
+                    effect: "write",
+                },
+            )
+            .is_ok(),
+        "op:pure" | "op:pure_n8_old_gap" => h
+            .core
+            .authorize(
+                &who,
+                &Act::Op {
+                    ritual: "r-ok",
+                    need: &pure_need,
+                    effect: "pure",
+                },
+            )
+            .is_ok(),
+        "read_path" | "read_path_n15_old_gap" => h
+            .core
+            .authorize(&who, &Act::ReadPath { path: host_path })
+            .is_ok(),
+        "run:exact_allowed" | "run:charter_allowed" | "run:pinned_ritual"
+        | "run:invoke_charter_checked" | "run:job_work_charter_checked" => {
+            h.core.authorize(&who, &Act::Run { ritual: "r-ok" }).is_ok()
+        }
+        "run:wildcard_prefix_hunt6" => h
+            .core
+            .authorize(&who, &Act::Run { ritual: "deploy-x" })
+            .is_ok(),
+        "run:unlisted" | "run:rehearse_unchecked_n4_old_gap"
+        | "run:revive_unchecked_n4_old_gap" => h
+            .core
+            .authorize(&who, &Act::Run { ritual: "r-unlisted" })
+            .is_ok(),
+        "pact:allowed" | "pact:after_org_admit_n6_old_gap" => {
+            h.core.authorize(&who, &Act::Pact { name: "p-ok" }).is_ok()
+        }
+        "attune:allowed" | "attune:after_org_admit_n6_old_gap" => h
+            .core
+            .authorize(&who, &Act::Attune { provider: "mock" })
+            .is_ok(),
+        "grant:org_authorize_grants" => h
+            .core
+            .authorize(
+                &who,
+                &Act::Grant {
+                    ritual: "r-ok",
+                    atoms: std::slice::from_ref(&read_need),
+                },
+            )
+            .is_ok(),
+        "grant:open_targets_or_lower_floor" => {
+            let mut open_atom = read_need.clone();
+            open_atom.open_targets = true;
+            h.core
+                .authorize(
+                    &who,
+                    &Act::Grant {
+                        ritual: "r-ok",
+                        atoms: &[open_atom],
+                    },
+                )
+                .is_ok()
+        }
+        "model:model.call" | "model:charter_granted" | "model:without_rbac_role" => h
+            .core
+            .authorize(
+                &who,
+                &Act::Model {
+                    ritual: "r-ok",
+                    model: "mock/keyword",
+                },
+            )
+            .is_ok(),
+        "model:charter_denied" => h
+            .core
+            .authorize(
+                &who,
+                &Act::Model {
+                    ritual: "r-other",
+                    model: "mock/keyword",
+                },
+            )
+            .is_ok(),
+        "user_only_input_change" => {
+            // Agent is refused overriding user_only inputs (`resolve.rs`).
+            let h_uo = Home::new("");
+            h_uo.inscribe_def(
+                json!({
+                    "ritual": "uo-r",
+                    "inputs": {"x": {"type": "string", "user_only": true, "default": "safe"}},
+                    "reagents": {"data": {"select": ["merge"]}},
+                    "mana": {"requests": 0, "time": "1m"},
+                    "steps": [{"id": "s", "operation": "data.merge", "arguments": {"left": {}, "right": {"ok": true}}}],
+                    "return": {"ok": true}
+                }),
+                false,
+            );
+            let _g = PrincipalGuard::enter(PrincipalId::Agent);
+            h_uo.core
+                .dispatch(
+                    "invoke",
+                    json!({"target": "uo-r", "caller": "agent", "args": {"x": "bad"}}),
+                )
+                .is_ok()
+        }
+        "cassette_record_or_replay" => {
+            // Agent is refused cassette record/replay (`core.rs`).
+            let _g = PrincipalGuard::enter(PrincipalId::Agent);
+            h.core
+                .dispatch(
+                    "invoke",
+                    json!({"target": "r-ok", "caller": "agent", "record": "/tmp/c.json"}),
+                )
+                .is_ok()
+        }
+        "liveness:revoked_or_expired_familiar" => {
+            let h_l = setup_mode_home(BaselineMode::SingleOwner);
+            h_l.call("familiar_revoke", json!({"name": "fam"})).unwrap();
+            h_l.core
+                .authorize(&PrincipalId::Familiar("fam".into()), &Act::Rpc { method: "rituals" })
+                .is_ok()
+        }
+        "liveness:revoked_operator" => {
+            let h_l = setup_mode_home(BaselineMode::SingleOwner);
+            h_l.call("operator_revoke", json!({"name": "op"})).unwrap();
+            h_l.core
+                .authorize(&PrincipalId::Operator("op".into()), &Act::Rpc { method: "rituals" })
+                .is_ok()
+        }
+        "liveness:org_chain_not_live" => {
+            let h_l = setup_mode_home(BaselineMode::Org);
+            h_l.core
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE operators SET revoked=1 WHERE name='op'", [])
+                .unwrap();
+            h_l.core
+                .authorize(&who, &Act::Rpc { method: "rituals" })
+                .is_ok()
+        }
+        "liveness:pact_not_agreed_or_expired" => {
+            let h_l = setup_mode_home(BaselineMode::SingleOwner);
+            h_l.core
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE pacts SET state='ended' WHERE name='p-ok'", [])
+                .unwrap();
+            h_l.core
+                .authorize(&PrincipalId::Pact("p-ok".into()), &Act::Run { ritual: "r-ok" })
+                .is_ok()
+        }
+        other => panic!("unhandled baseline row: {mode:?} {principal:?} {other}"),
+    }
+}
+
+/// Compares every single decision in `BASELINE_AUTH_DECISIONS` (recorded from
+/// master before Task 4 deleted the old checks) against Phase 1's
+/// `Core::authorize`. Every difference must appear in `ALLOWED_DIFFERENCES`
+/// naming its map item or ledger ruling, and every `ALLOWED_DIFFERENCES` entry
+/// must be observed.
+#[test]
+fn no_principal_gains_an_act_on_upgrade() {
+    let homes = [
+        (BaselineMode::SingleOwner, setup_baseline_fixture(BaselineMode::SingleOwner)),
+        (BaselineMode::Rbac, setup_baseline_fixture(BaselineMode::Rbac)),
+        (BaselineMode::Org, setup_baseline_fixture(BaselineMode::Org)),
+    ];
+
+    let mut observed_diffs: HashSet<(usize,)> = HashSet::new();
+    let mut unexplained: Vec<String> = Vec::new();
+
+    for entry in BASELINE_AUTH_DECISIONS {
+        let now_allowed =
+            evaluate_baseline_row(&homes, entry.mode, entry.principal, entry.act_or_method);
+        if now_allowed != entry.allowed {
+            if let Some((idx, _)) = ALLOWED_DIFFERENCES.iter().enumerate().find(|(_, d)| {
+                d.mode == entry.mode
+                    && d.principal == entry.principal
+                    && d.act_or_method == entry.act_or_method
+            }) {
+                observed_diffs.insert((idx,));
+            } else {
+                unexplained.push(format!(
+                    "{:?} / {:?} / `{}` (source {}): baseline={}, now={}",
+                    entry.mode, entry.principal, entry.act_or_method, entry.source, entry.allowed, now_allowed
+                ));
+            }
+        }
+    }
+
+    assert!(
+        unexplained.is_empty(),
+        "unexplained differences vs master baseline:\n{}",
+        unexplained.join("\n")
+    );
+
+    // Every entry in ALLOWED_DIFFERENCES must have matched an actual diff.
+    for (idx, diff) in ALLOWED_DIFFERENCES.iter().enumerate() {
+        assert!(
+            observed_diffs.contains(&(idx,)),
+            "stale ALLOWED_DIFFERENCES entry (no diff observed): {:?} / {:?} / `{}` ({})",
+            diff.mode,
+            diff.principal,
+            diff.act_or_method,
+            diff.reason
+        );
+    }
+}

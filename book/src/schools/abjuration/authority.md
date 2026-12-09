@@ -6,6 +6,22 @@
 
 Summonr enforces permissions in code—never in a model's prompt. Authority is **deny-by-default**, scoped to exact resources, bound to ritual content hashes, and optionally gated on per-action human approval.
 
+## Principals and acts
+
+Every request entering the core resolves once to a single canonical **principal** (`PrincipalId`), and every authority decision—entry-point RPCs, run starts, ritual saves, grant changes, runtime operations, model calls, host-path reads, and row visibility—passes through one gate, `Core::authorize(principal, act)`:
+
+| Principal | Channel | Meaning |
+| --- | --- | --- |
+| `owner` | Unsigned `core.sock` from the core owner's OS UID | Full local owner authority. |
+| `agent` | Unsigned `core.sock` declaring `caller: "agent"` (e.g. anonymous `summonr mcp`) | Self-attenuated agent: cannot override `user_only` inputs, record/replay cassettes, read host paths, manage grants, save rituals, or call pacts. |
+| `familiar:NAME` | Signed frame with a familiar's key on `core.sock`, or mapped OS user on `agent.sock` | Identical principal and decisions on both channels; bounded by its allow-list (and signed charter in org mode). |
+| `operator:NAME` | Signed frame with an operator's key on `core.sock` | Bounded by its role / RBAC reagent permissions (and signed charter in org mode). |
+| `pact:NAME` | Signed frame from an admitted counterparty core, or callee pact run | Bounded to the pact's pinned ritual (and call tree), standing grants, ceilings, and the current scope of the principal that agreed the pact. |
+
+Connection facts (UID, PID, socket) are recorded as audit context and are never used as identity. Runs persist `principal_id` (and `on_behalf` for continued work such as `revive`, `recast`, jobs, and rite stages) at start so every operation, model call, child ritual, and held-write apply checks the recorded principal's *current* authority—never borrowing another principal's scope.
+
+Two layers of authority always apply together: what the **code** may do (standing grants bound to the ritual's content hash, with approval floors) and what the **principal** may do (`Act::Rpc`, `Act::Run`, `Act::Save`, `Act::Grant` / `Act::GrantStored`, `Act::Op`, `Act::Model`, `Act::Pact`, `Act::Attune`, `Act::ReadPath`, and `Act::See`). Neither layer can widen the other, and revoking a principal (or narrowing its charter) takes effect immediately at the next operation or held-write apply.
+
 ## Standing grants (`summonr allow`)
 
 Every non-pure **reagent** (scoped tool family: `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, `trial`, `mcp`, `wasm`) starts with zero permissions. To let a ritual call an operation, the owner issues a **grant** naming:

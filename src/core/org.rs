@@ -617,22 +617,35 @@ impl Core {
                         "this public key is already registered to another familiar",
                     ));
                 }
-                let allowed_json = serde_json::to_string(&charter.scope.rituals)
-                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
                 let fam_kind = if charter.custody == Custody::Hosted {
                     "local"
                 } else {
                     "remote"
                 };
-                let existing: Option<String> = tx
+                let existing: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT key_id FROM familiars WHERE name=?1",
+                        "SELECT key_id, allowed FROM familiars WHERE name=?1",
                         params![charter.name],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(sql)?;
-                if let Some(existing_key_id) = existing {
+                let mut merged_allowed = charter.scope.rituals.clone();
+                if let Some((_, ref prev_allowed_json)) = existing {
+                    if let Ok(prev_allowed) = serde_json::from_str::<Vec<String>>(prev_allowed_json)
+                    {
+                        for entry in prev_allowed {
+                            if (entry.starts_with("pact:") || entry.starts_with("attune:"))
+                                && !merged_allowed.contains(&entry)
+                            {
+                                merged_allowed.push(entry);
+                            }
+                        }
+                    }
+                }
+                let allowed_json = serde_json::to_string(&merged_allowed)
+                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                if let Some((existing_key_id, _)) = existing {
                     if is_first_charter && existing_key_id != principal_pub.id() {
                         return Err(RpcErr::conflict(format!(
                             "familiar `{}` already exists with a different key",

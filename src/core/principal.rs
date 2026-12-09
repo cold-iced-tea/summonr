@@ -34,7 +34,6 @@ impl PrincipalId {
     /// Parse a canonical principal string (`owner`, `agent`, `operator:NAME`,
     /// `familiar:NAME`, or `pact:NAME`). Returns `None` for non-canonical or
     /// empty-name strings such as `local:uid=1000:pid=5` or `familiar:`.
-    #[allow(dead_code)] // Consumed by Task 2+ and tests.
     pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "owner" => Some(Self::Owner),
@@ -309,7 +308,6 @@ pub(crate) fn reset_ward_principal() {
 }
 
 /// Every authorization-checked action the core can perform on behalf of a principal.
-#[allow(dead_code)] // Consumed by Tasks 4-7 and tests.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Act<'a> {
     Rpc { method: &'a str },
@@ -322,9 +320,14 @@ pub(crate) enum Act<'a> {
     GrantStored { ritual: &'a str, atoms: &'a [Grant] },
     Op { ritual: &'a str, need: &'a Grant, effect: &'a str },
     Model { ritual: &'a str, model: &'a str },
+    #[allow(dead_code)] // Checked via authorize in tests; production channel checks migrate in phase 2.
     Pact { name: &'a str },
+    #[allow(dead_code)] // Checked via authorize in tests; production channel checks migrate in phase 2.
     Attune { provider: &'a str },
-    ReadPath { path: &'a Path },
+    ReadPath {
+        #[allow(dead_code)] // Phase 1 is owner-only; per-path scopes arrive in phase 2.
+        path: &'a Path,
+    },
     /// Whether `who` may see a row belonging to `subject` (summon, epitaph,
     /// fence, audit entry, or petition). When `petition` is true, principals
     /// with `petition_decide` in scope also see petitions they may decide.

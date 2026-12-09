@@ -2068,22 +2068,270 @@ fn pact_acceptance_runs_as_caller() {
     a.call("familiar_revoke", json!({"name": "buyer"})).unwrap();
     poll_until_call_state(&a, 2, "rejected");
 
-    // Also verify NULL asked_by is refused by `maybe_accept`.
-    a.core
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE pact_calls SET asked_by=NULL WHERE pact=?1 AND call=2",
+    // Verify `maybe_accept` refuses a call whose `asked_by` is NULL, and
+    // `run_acceptance` refuses when no principal is bound on the thread.
+    {
+        let db = a.core.db.lock().unwrap();
+        // Remove the Reject entry for call 2 so `maybe_accept` sees it as delivered-unsettled.
+        db.execute(
+            "DELETE FROM pact_entries WHERE pact=?1 AND n=(SELECT MAX(n) FROM pact_entries WHERE pact=?1)",
             params![pact_id],
         )
         .unwrap();
-    // Insert a synthetic call 99 with NULL asked_by and a delivery entry to verify
-    // `maybe_accept` refuses NULL directly.
+        db.execute(
+            "UPDATE pact_calls SET state='delivered', asked_by=NULL WHERE pact=?1 AND call=2",
+            params![pact_id],
+        )
+        .unwrap();
+    }
+    let null_err = a
+        .core
+        .maybe_accept(&pact_id, 2)
+        .expect_err("maybe_accept must refuse NULL asked_by");
+    assert_eq!(null_err.code, "not_authorized", "{null_err:?}");
     let err = a
         .core
-        .run_acceptance(&super::pacts::terms_of(&a.core.db.lock().unwrap(), &pact_id).unwrap(), &json!({"amount": 10}))
+        .run_acceptance(
+            &super::pacts::terms_of(&a.core.db.lock().unwrap(), &pact_id).unwrap(),
+            &json!({"amount": 10}),
+        )
         .expect_err("run_acceptance without a bound principal must refuse");
     assert!(err.contains("principal"), "unexpected error: {err}");
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn operator_pact_call_acceptance_runs_as_operator_and_sends_asked_by() {
+    let (a, b) = agreed("accept: checks\n");
+    a.call(
+        "operator_add",
+        json!({"name": "alice", "role": "admin", "key": crate::keys::generate().public().text()}),
+    )
+    .unwrap();
+
+    // Operator `alice` makes the pact call.
+    a.core
+        .dispatch_operator(
+            "alice",
+            operators::OperatorRole::Admin,
+            "pact_call",
+            json!({"pact": "order-parts", "args": {"amount": 10}}),
+        )
+        .unwrap();
+    let _ = callee_run(&b, 1);
+    poll_until_call_state(&a, 1, "accepted");
+
+    // Callee received `asked_by = "operator:alice"` in the Call entry.
+    let call_entry = entries(&b, "order-parts")
+        .into_iter()
+        .find(|e| e.kind == Kind::Call && e.call == Some(1))
+        .expect("callee should have Call entry for call 1");
+    assert_eq!(
+        call_entry.data["asked_by"].as_str(),
+        Some("operator:alice"),
+        "operator name must reach peer in Call.asked_by: {call_entry:?}"
+    );
+
+    // Caller's acceptance ritual ran as `operator:alice` (never `pact:order-parts` or `owner`).
+    let (principal_id, familiar): (Option<String>, Option<String>) = a
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id, familiar FROM summons WHERE ritual='check-quote' ORDER BY started DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("acceptance ritual summon should exist");
+    assert_eq!(principal_id.as_deref(), Some("operator:alice"));
+    assert_eq!(familiar.as_deref(), Some("operator:alice"));
+    stop(&[&a, &b]);
+}
+
+#[test]
+fn pact_operator_agreer_revoke_refuses_run_pure_op_and_model_meet() {
+    use super::principal::{Act, PrincipalId};
+    use crate::charter::Kind as CKind;
+    use crate::scope::{GrantPattern, Scope};
+    use std::collections::BTreeMap;
+
+    let b = callee_home_with_cfg("");
+    let root = crate::keys::generate();
+    let admin_key = crate::keys::generate();
+    let alice_key = crate::keys::generate();
+    b.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_hash = admit_org_charter(
+        &b,
+        &root,
+        &root,
+        "org-admin",
+        CKind::Summoner,
+        &admin_key,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    let full_scope = Scope {
+        rituals: vec!["move-one".into()],
+        grants: vec![
+            GrantPattern {
+                ritual: "move-one".into(),
+                reagent: "mail".into(),
+                action: "*".into(),
+                on: BTreeMap::from([("folder".into(), "Inbox".into())]),
+                into: BTreeMap::new(),
+            },
+            GrantPattern {
+                ritual: "move-one".into(),
+                reagent: "mail".into(),
+                action: "locate".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+            },
+            GrantPattern {
+                ritual: "move-one".into(),
+                reagent: "model".into(),
+                action: "*".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+            },
+        ],
+        rpc: vec!["pact_agree".into(), "invoke".into()],
+    };
+    admit_org_charter(
+        &b,
+        &root,
+        &admin_key,
+        "alice",
+        CKind::Summoner,
+        &alice_key,
+        "org-admin",
+        Some(admin_hash.clone()),
+        full_scope,
+        1,
+    );
+    b.call("org_activate", json!({})).unwrap();
+
+    let (a, b) = pair_with(true, b);
+    let file = terms_file(&a, &a, &b, &move_one_hash(&b), "");
+    a.call("pact_offer", json!({"peer": "b", "file": file}))
+        .unwrap();
+    b.core
+        .dispatch_operator(
+            "alice",
+            operators::OperatorRole::Summoner,
+            "pact_agree",
+            json!({"pact": "order-parts"}),
+        )
+        .unwrap();
+    a.call("pact_poll", json!({})).unwrap();
+
+    let pact_principal = PrincipalId::Pact("order-parts".into());
+    let pure_need = crate::reagent::need("data", "merge", &[], &[]);
+
+    // 1. Before narrowing/revoking: Model and pure Op are allowed.
+    b.core
+        .authorize(
+            &pact_principal,
+            &Act::Model {
+                ritual: "move-one",
+                model: "mock/keyword",
+            },
+        )
+        .expect("pact Model should be allowed when agreer charter grants model.call");
+    b.core
+        .authorize(
+            &pact_principal,
+            &Act::Op {
+                ritual: "move-one",
+                need: &pure_need,
+                effect: "pure",
+            },
+        )
+        .expect("pact pure Op should be allowed while agreer is live");
+
+    // 2. Narrow alice's charter to drop `model.call`: Act::Model meet refuses.
+    admit_org_charter(
+        &b,
+        &root,
+        &admin_key,
+        "alice",
+        CKind::Summoner,
+        &alice_key,
+        "org-admin",
+        Some(admin_hash),
+        Scope {
+            rituals: vec!["move-one".into()],
+            grants: vec![
+                GrantPattern {
+                    ritual: "move-one".into(),
+                    reagent: "mail".into(),
+                    action: "*".into(),
+                    on: BTreeMap::from([("folder".into(), "Inbox".into())]),
+                    into: BTreeMap::new(),
+                },
+                GrantPattern {
+                    ritual: "move-one".into(),
+                    reagent: "mail".into(),
+                    action: "locate".into(),
+                    on: BTreeMap::new(),
+                    into: BTreeMap::new(),
+                },
+            ],
+            rpc: vec!["pact_agree".into(), "invoke".into()],
+        },
+        2,
+    );
+    let model_err = b
+        .core
+        .authorize(
+            &pact_principal,
+            &Act::Model {
+                ritual: "move-one",
+                model: "mock/keyword",
+            },
+        )
+        .expect_err("pact Model must be refused when agreer charter drops model.call");
+    assert_eq!(model_err.code, "not_authorized", "{model_err:?}");
+
+    // 3. Revoke operator-agreer `alice`: Run, pure Op, Model, and real pact_call are all refused.
+    b.core
+        .dispatch_operator(
+            "org-admin",
+            operators::OperatorRole::Summoner,
+            "operator_revoke",
+            json!({"name": "alice"}),
+        )
+        .unwrap();
+
+    let run_err = b
+        .core
+        .authorize(&pact_principal, &Act::Run { ritual: "move-one" })
+        .expect_err("pact Run must be refused after operator-agreer revoke");
+    assert_eq!(run_err.code, "not_authorized", "{run_err:?}");
+
+    let pure_err = b
+        .core
+        .authorize(
+            &pact_principal,
+            &Act::Op {
+                ritual: "move-one",
+                need: &pure_need,
+                effect: "pure",
+            },
+        )
+        .expect_err("pact pure Op must be refused after operator-agreer revoke");
+    assert_eq!(pure_err.code, "not_authorized", "{pure_err:?}");
+
+    a.call("pact_call", json!({"pact": "order-parts", "args": {"amount": 10}}))
+        .unwrap();
+    let delivered = entries(&b, "order-parts")
+        .into_iter()
+        .find(|e| e.kind == Kind::Deliver && e.call == Some(1))
+        .expect("call 1 should deliver refusal after agreer revoke");
+    assert_eq!(delivered.data["outcome"], "refused", "{delivered:?}");
     stop(&[&a, &b]);
 }

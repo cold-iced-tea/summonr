@@ -99,7 +99,15 @@ impl Core {
         let all = self.resolver();
         // A familiar's draft may call only the rituals it is allowed.
         let resolver = |n: &str, v: Option<u32>| match who {
-            Some((_, allowed)) if !allowed.iter().any(|a| a == n) => None,
+            Some((_, allowed))
+                if !allowed.iter().any(|a| {
+                    !a.starts_with("pact:")
+                        && !a.starts_with("attune:")
+                        && crate::scope::pattern_covers(a, n)
+                }) =>
+            {
+                None
+            }
             _ => all(n, v),
         };
         let def = ritual::parse_file(&p.definition).map_err(RpcErr::invalid)?;

@@ -3175,6 +3175,8 @@ mod org_tests;
 #[cfg(test)]
 mod principal_tests;
 #[cfg(test)]
+mod authority_regression_tests;
+#[cfg(test)]
 pub(crate) mod repo_tests;
 
 #[cfg(test)]
