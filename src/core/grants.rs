@@ -638,8 +638,8 @@ impl Core {
         let actor = audit::current_actor();
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
-        let gate = self.prepare_stored_grant_gate(&who)?;
-        Self::check_stored_grant_rows(&gate, name, &[])?;
+        let _stored_cache = principal::StoredGrantCacheGuard::enter();
+        self.authorize(&who, &principal::Act::GrantStored { ritual: name, atoms: &[] })?;
         let ((version, hash, current), pending, open_steps) = {
             let db = self.db.lock().unwrap();
             if !actor.starts_with("local:")
@@ -677,7 +677,13 @@ impl Core {
             (current, pending, open_steps)
         };
         let pending_atoms: Vec<Grant> = pending.iter().map(|(g, _)| g.clone()).collect();
-        Self::check_stored_grant_rows(&gate, name, &pending_atoms)?;
+        self.authorize(
+            &who,
+            &principal::Act::GrantStored {
+                ritual: name,
+                atoms: &pending_atoms,
+            },
+        )?;
         let resolver = self.resolver();
         let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
             .map(|effects| effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>());
@@ -759,9 +765,9 @@ impl Core {
     pub(super) fn grant_list(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let p: requests::GrantList = decode(p)?;
-        let gate = self.prepare_stored_grant_gate(&who)?;
+        let _stored_cache = principal::StoredGrantCacheGuard::enter();
         if let Some(ritual) = p.ritual.as_deref() {
-            Self::check_stored_grant_rows(&gate, ritual, &[])?;
+            self.authorize(&who, &principal::Act::GrantStored { ritual, atoms: &[] })?;
         }
         let mut grants = {
             let db = self.db.lock().unwrap();
@@ -776,8 +782,14 @@ impl Core {
             Store::standing_grants(&db, p.ritual.as_deref())?
         };
         grants.retain(|row| {
-            Self::check_stored_grant_rows(&gate, &row.ritual, std::slice::from_ref(&row.grant))
-                .is_ok()
+            self.authorize(
+                &who,
+                &principal::Act::GrantStored {
+                    ritual: &row.ritual,
+                    atoms: std::slice::from_ref(&row.grant),
+                },
+            )
+            .is_ok()
         });
         Ok(json!({"grants": grants}))
     }
@@ -881,8 +893,13 @@ impl Core {
                 .filter(|g| seen.insert(g.clone()))
                 .collect()
         };
-        let gate = self.prepare_stored_grant_gate(&who)?;
-        Self::check_stored_grant_rows(&gate, ritual, &pre_hit)?;
+        self.authorize(
+            &who,
+            &principal::Act::GrantStored {
+                ritual,
+                atoms: &pre_hit,
+            },
+        )?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
         let actor = audit::current_actor();

@@ -67,6 +67,7 @@ impl fmt::Display for PrincipalId {
 }
 
 type OpCheckCache = HashMap<(PrincipalId, String, bool), Result<Rc<OpCheck>, RpcErr>>;
+type StoredGrantCache = HashMap<PrincipalId, Result<Rc<StoredGrantCheck>, RpcErr>>;
 
 thread_local! {
     static CURRENT_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
@@ -76,6 +77,33 @@ thread_local! {
     /// so `pinned_call_tree`, org chains, and RBAC contexts are not recomputed
     /// per grant, while every new operation reads fresh state.
     static OP_CHECK_CACHE: RefCell<Option<OpCheckCache>> = const { RefCell::new(None) };
+    /// Per-call hoisted `StoredGrantCheck` cache, active ONLY while a
+    /// `StoredGrantCacheGuard` is held (e.g., across `grant_list` rows or
+    /// `grant_confirm`'s two `Act::GrantStored` checks) so principal liveness,
+    /// org mode, and live org chains are computed once per call instead of
+    /// O(rows) DB lookups, while every decision still runs through
+    /// `Core::authorize`.
+    static STORED_GRANT_CACHE: RefCell<Option<StoredGrantCache>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct StoredGrantCacheGuard {
+    prev: Option<StoredGrantCache>,
+}
+
+impl StoredGrantCacheGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = STORED_GRANT_CACHE.with(|c| c.borrow_mut().replace(HashMap::new()));
+        Self { prev }
+    }
+}
+
+impl Drop for StoredGrantCacheGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        STORED_GRANT_CACHE.with(|c| {
+            *c.borrow_mut() = prev;
+        });
+    }
 }
 
 struct OpCheckCacheGuard {
@@ -192,17 +220,17 @@ thread_local! {
     static AUTHORIZE_CALLS: std::sync::atomic::AtomicUsize =
         const { std::sync::atomic::AtomicUsize::new(0) };
     static LAST_WARD_PRINCIPAL: RefCell<Option<Option<PrincipalId>>> = const { RefCell::new(None) };
-    static LAST_GRANT_ATOMS: RefCell<Option<Vec<Grant>>> = const { RefCell::new(None) };
+    static CAPTURED_GRANT_ATOMS: RefCell<Vec<Vec<Grant>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
-pub(crate) fn reset_last_grant_atoms() {
-    LAST_GRANT_ATOMS.with(|c| *c.borrow_mut() = None);
+pub(crate) fn reset_captured_grant_atoms() {
+    CAPTURED_GRANT_ATOMS.with(|c| c.borrow_mut().clear());
 }
 
 #[cfg(test)]
-pub(crate) fn last_grant_atoms() -> Option<Vec<Grant>> {
-    LAST_GRANT_ATOMS.with(|c| c.borrow().clone())
+pub(crate) fn captured_grant_atoms() -> Vec<Vec<Grant>> {
+    CAPTURED_GRANT_ATOMS.with(|c| c.borrow().clone())
 }
 
 #[cfg(test)]
@@ -248,6 +276,10 @@ pub(crate) enum Act<'a> {
     Run { ritual: &'a str },
     Save { ritual: &'a str },
     Grant { ritual: &'a str, atoms: &'a [Grant] },
+    /// Operations on already-stored grant rows (`grant_confirm`, `grant_list`,
+    /// `revoke`, `ritual_remove`): decided inside `Core::authorize` without
+    /// grant-creation floor-lowering semantics (`atom_lowers_or_opens`).
+    GrantStored { ritual: &'a str, atoms: &'a [Grant] },
     Op { ritual: &'a str, need: &'a Grant, effect: &'a str },
     Model { ritual: &'a str, model: &'a str },
     Pact { name: &'a str },
@@ -307,7 +339,7 @@ impl Core {
         {
             AUTHORIZE_CALLS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
             if let Act::Grant { atoms, .. } = act {
-                LAST_GRANT_ATOMS.with(|c| *c.borrow_mut() = Some(atoms.to_vec()));
+                CAPTURED_GRANT_ATOMS.with(|c| c.borrow_mut().push(atoms.to_vec()));
             }
         }
         if let Act::Run { ritual } = act {
@@ -324,6 +356,9 @@ impl Core {
         } = act
         {
             return self.authorize_op(who, ritual, need, effect);
+        }
+        if let Act::GrantStored { ritual, atoms } = act {
+            return self.authorize_grant_stored(who, ritual, atoms);
         }
         match who {
             PrincipalId::Owner => Self::authorize_owner(act),
@@ -586,6 +621,7 @@ impl Core {
             Act::Pact { .. } => Err(deny("unsigned agent may not use pacts")),
             Act::Save { .. } => Err(deny("unsigned agent may not save rituals")),
             Act::Grant { .. } => Err(deny("unsigned agent may not manage grants")),
+            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
             Act::Run { .. } | Act::Model { .. } | Act::Attune { .. } => Ok(()),
         }
@@ -616,7 +652,7 @@ impl Core {
             Act::Run { ritual } | Act::Save { ritual } => {
                 if org_active {
                     self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                        .map_err(deny)
+                        .map_err(|reason| deny(format!("ritual `{ritual}` is {reason}")))
                 } else if !ritual.contains('*')
                     && allowed
                         .iter()
@@ -667,6 +703,7 @@ impl Core {
                 }
             }
             Act::Grant { .. } => Err(deny(format!("familiar `{name}` may not manage grants"))),
+            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::ReadPath { .. } => {
                 Err(deny(format!("familiar `{name}` may not read host paths")))
             }
@@ -723,7 +760,7 @@ impl Core {
             Act::Run { ritual } => {
                 if org_active {
                     self.org_allows(&principal, OrgPerm::Ritual(ritual))
-                        .map_err(deny)
+                        .map_err(|reason| deny(format!("ritual `{ritual}` is {reason}")))
                 } else if role.allows("invoke") || role.allows("rehearse") {
                     Ok(())
                 } else {
@@ -777,6 +814,7 @@ impl Core {
                 }
                 Ok(())
             }
+            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
             Act::Model { ritual, model } => {
                 if org_active {
@@ -1031,6 +1069,7 @@ impl Core {
                 }
                 Ok(())
             }
+            Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::Save { .. }
             | Act::Grant { .. }
             | Act::Pact { .. }
@@ -1330,18 +1369,62 @@ impl Core {
             .collect();
         Ok(allowed)
     }
-    /// Hoisted per-principal gate for operations on already-stored grant rows
-    /// (`revoke`, `ritual_remove`, `grant_list`, `grant_confirm`). Computes
-    /// liveness, org mode, and the live org charter chain once (avoiding O(rows)
-    /// DB queries in `grant_list`) and intentionally does NOT apply
-    /// grant-creation floor-lowering semantics (`atom_lowers_or_opens`) to
-    /// stored rows.
-    pub(crate) fn prepare_stored_grant_gate(
+    /// Single `Act::GrantStored` decision implementation used by
+    /// `Core::authorize` for operations on already-stored grant rows
+    /// (`grant_confirm`, `grant_list`, `revoke`, `ritual_remove`).
+    /// When a `StoredGrantCacheGuard` is active, reuses the hoisted
+    /// `StoredGrantCheck` (liveness, org mode, live org charter chain) so
+    /// `grant_list` does not perform O(rows) DB lookups, while intentionally
+    /// skipping grant-creation floor-lowering checks (`atom_lowers_or_opens`).
+    fn authorize_grant_stored(
         &self,
         who: &PrincipalId,
-    ) -> Result<StoredGrantGate, RpcErr> {
+        ritual: &str,
+        atoms: &[Grant],
+    ) -> Result<(), RpcErr> {
+        let cached: Option<Result<Rc<StoredGrantCheck>, RpcErr>> = STORED_GRANT_CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|map| map.get(who).cloned())
+        });
+        let check = match cached {
+            Some(res) => res?,
+            None => {
+                let computed = self.prepare_stored_grant_check(who).map(Rc::new);
+                STORED_GRANT_CACHE.with(|c| {
+                    if let Some(map) = c.borrow_mut().as_mut() {
+                        map.insert(who.clone(), computed.clone());
+                    }
+                });
+                computed?
+            }
+        };
+        match check.as_ref() {
+            StoredGrantCheck::AllowAll => Ok(()),
+            StoredGrantCheck::OrgChain(chain) => {
+                Self::org_scope_allows(chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
+                for atom in atoms {
+                    let norm = normalize_grant(atom);
+                    Self::org_scope_allows(
+                        chain,
+                        OrgPerm::Grant {
+                            ritual,
+                            need: &norm,
+                        },
+                    )
+                    .map_err(deny)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn prepare_stored_grant_check(
+        &self,
+        who: &PrincipalId,
+    ) -> Result<StoredGrantCheck, RpcErr> {
         match who {
-            PrincipalId::Owner => Ok(StoredGrantGate::AllowAll),
+            PrincipalId::Owner => Ok(StoredGrantCheck::AllowAll),
             PrincipalId::Agent => Err(deny("unsigned agent may not manage grants")),
             PrincipalId::Familiar(name) => {
                 if self.familiar_allowed_by_name(name).is_none() {
@@ -1362,42 +1445,16 @@ impl Core {
                         let db = self.db.lock().unwrap();
                         Self::org_chain_live_in(&db, &principal).map_err(deny)?
                     };
-                    Ok(StoredGrantGate::OrgChain(chain))
+                    Ok(StoredGrantCheck::OrgChain(chain))
                 } else {
-                    Ok(StoredGrantGate::AllowAll)
+                    Ok(StoredGrantCheck::AllowAll)
                 }
-            }
-        }
-    }
-
-    pub(crate) fn check_stored_grant_rows(
-        gate: &StoredGrantGate,
-        ritual: &str,
-        atoms: &[Grant],
-    ) -> Result<(), RpcErr> {
-        match gate {
-            StoredGrantGate::AllowAll => Ok(()),
-            StoredGrantGate::OrgChain(chain) => {
-                Self::org_scope_allows(chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
-                for atom in atoms {
-                    let norm = normalize_grant(atom);
-                    Self::org_scope_allows(
-                        chain,
-                        OrgPerm::Grant {
-                            ritual,
-                            need: &norm,
-                        },
-                    )
-                    .map_err(deny)?;
-                }
-                Ok(())
             }
         }
     }
 }
 
-/// Hoisted per-principal state for `Core::check_stored_grant_rows`.
-pub(crate) enum StoredGrantGate {
+enum StoredGrantCheck {
     AllowAll,
     OrgChain(Vec<crate::charter::Charter>),
 }

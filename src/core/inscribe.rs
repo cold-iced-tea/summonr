@@ -448,8 +448,13 @@ impl Core {
             let db = self.db.lock().unwrap();
             Self::plan_ritual_removal(&db, name, p.version)?
         };
-        let gate = self.prepare_stored_grant_gate(&who)?;
-        Self::check_stored_grant_rows(&gate, name, &pre_plan.removed_only)?;
+        self.authorize(
+            &who,
+            &Act::GrantStored {
+                ritual: name,
+                atoms: &pre_plan.removed_only,
+            },
+        )?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
         let RitualRemovalPlan {

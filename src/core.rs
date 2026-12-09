@@ -2335,10 +2335,15 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     // their allowed rituals added to `familiars.allowed` so existing familiars
     // keep running once run start checks the whole call tree.
     let mut migrated_familiars: Vec<String> = Vec::new();
-    let is_single_owner = matches!(
-        Core::org_mode_in(tx),
-        Ok(org::OrgMode::Off | org::OrgMode::Initialized)
-    );
+    let mut org_read_err: Option<String> = None;
+    let is_single_owner = match Core::org_mode_in(tx) {
+        Ok(org::OrgMode::Off | org::OrgMode::Initialized) => true,
+        Ok(org::OrgMode::Active) => false,
+        Err(e) => {
+            org_read_err = Some(e);
+            false
+        }
+    };
     if is_single_owner {
         let fam_rows: Vec<(String, String)> = {
             let mut stmt = tx
@@ -2474,6 +2479,11 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     if unparsed > 0 {
         log_lines.push(format!(
             "summonr core: migration 16 left {unparsed} summon(s) with unparseable legacy familiar values as principal_id=NULL"
+        ));
+    }
+    if let Some(e) = org_read_err {
+        log_lines.push(format!(
+            "summonr core: migration 16 skipped familiar child backfill because org state could not be read: {e}"
         ));
     }
     if !migrated_familiars.is_empty() {

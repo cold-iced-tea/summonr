@@ -6377,6 +6377,10 @@ fn run_checks_whole_call_tree() {
             panic!("org operator missing child-b in charter must be refused at run start");
         };
         assert_eq!(err.exit, 4, "{err:?}");
+        assert!(
+            err.message.contains("child-b"),
+            "org refusal must name missing child `child-b`: {err:?}"
+        );
     }
 }
 
@@ -6759,7 +6763,7 @@ fn grant_authorize_receives_effective_atoms() {
     // Operator re-grants with omitted hold & open_targets: handler defaults them
     // to the existing effective values (Never, true), so authorize(Act::Grant)
     // receives the effective atom (Never, true), NOT raw (Always, false).
-    super::principal::reset_last_grant_atoms();
+    super::principal::reset_captured_grant_atoms();
     call_sec(
         "grant",
         json!({
@@ -6769,11 +6773,11 @@ fn grant_authorize_receives_effective_atoms() {
         }),
     )
     .expect("re-grant with defaulted effective atom must be allowed");
-    let captured = super::principal::last_grant_atoms()
-        .expect("authorize must have been called with Act::Grant");
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].hold, crate::ritual::Floor::Never);
-    assert!(captured[0].open_targets);
+    let captured = super::principal::captured_grant_atoms();
+    assert_eq!(captured.len(), 1, "expected 1 Act::Grant call on grant RPC: {captured:?}");
+    assert_eq!(captured[0].len(), 1);
+    assert_eq!(captured[0][0].hold, crate::ritual::Floor::Never);
+    assert!(captured[0][0].open_targets);
 
     // Same effective-atom check on the `authority.grant` petition permit path:
     let rev_key = crate::keys::generate();
@@ -6821,7 +6825,7 @@ fn grant_authorize_receives_effective_atoms() {
             )
             .unwrap()
     };
-    super::principal::reset_last_grant_atoms();
+    super::principal::reset_captured_grant_atoms();
     let nonce = new_nonce();
     let pet_req = seal_request(
         &rev_key,
@@ -6836,11 +6840,24 @@ fn grant_authorize_receives_effective_atoms() {
         .expect("reply should verify")
         .expect("reviewer permitting authority.grant on existing (Never, open) scope should succeed");
     assert_eq!(pet_dec["decided"][0]["status"], "applied", "{pet_dec}");
-    let pet_captured = super::principal::last_grant_atoms()
-        .expect("petition permit must pass effective atoms to authorize(Act::Grant)");
-    assert_eq!(pet_captured.len(), 1);
-    assert_eq!(pet_captured[0].hold, crate::ritual::Floor::Never);
-    assert!(pet_captured[0].open_targets);
+    let pet_captured = super::principal::captured_grant_atoms();
+    assert_eq!(
+        pet_captured.len(),
+        2,
+        "expected both petition pre-check and grant handler to call authorize(Act::Grant): {pet_captured:?}"
+    );
+    for (i, atoms) in pet_captured.iter().enumerate() {
+        assert_eq!(atoms.len(), 1, "call {i}: expected 1 atom: {atoms:?}");
+        assert_eq!(
+            atoms[0].hold,
+            crate::ritual::Floor::Never,
+            "call {i} must receive effective hold=Never, not raw Always"
+        );
+        assert!(
+            atoms[0].open_targets,
+            "call {i} must receive effective open_targets=true, not raw false"
+        );
+    }
 
     // Operator granting a NEW write scope with omitted hold defaults to Floor::Always -> allowed.
     let granted = call_sec(
@@ -7156,10 +7173,33 @@ fn migration_16_adds_pinned_children_to_single_owner_familiars_and_refuses_new_m
     )
     .unwrap();
 
-    // Simulate a pre-16 DB and restart Home to trigger migration 16.
+    // Simulate a pre-16 DB (drop v16 columns like sibling migration-16 tests
+    // and roll back user_version to 15), then restart Home to trigger migration 16.
     {
         let db = h.core.db.lock().unwrap();
-        db.pragma_update(None, "user_version", 13i64).unwrap();
+        for (table, col) in [
+            ("summons", "principal_id"),
+            ("summons", "on_behalf"),
+            ("petitions", "principal_id"),
+            ("petitions", "on_behalf"),
+            ("jobs", "creator"),
+            ("rites", "starter"),
+            ("pacts", "agreed_by"),
+        ] {
+            let has_col: bool = db
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?1"),
+                    params![col],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                > 0;
+            if has_col {
+                db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {col};"))
+                    .unwrap();
+            }
+        }
+        db.pragma_update(None, "user_version", 15i64).unwrap();
     }
     let h = h.restart();
     let core = &h.core;
@@ -7308,18 +7348,25 @@ fn stored_grant_ops_do_not_apply_floor_lowering_to_inconsistent_legacy_holds() {
         open_reply(&reply, &h.core.key.public(), &nonce).expect("reply should verify")
     };
 
-    // 1. grant_list as auditor must NOT hide the Never row.
+    // 1. grant_list as auditor must NOT hide the Never row, and runs through Core::authorize.
+    reset_authorize_calls();
     let listed = signed(&aud_key, "grant_list", json!({"ritual": "r-legacy"})).unwrap();
     assert_eq!(
         listed["grants"].as_array().unwrap().len(),
         2,
         "grant_list must not hide inconsistent legacy Never row: {listed}"
     );
+    assert!(
+        authorize_calls() >= 3,
+        "grant_list must route Rpc + ritual + row checks through Core::authorize"
+    );
 
     // 2. ritual_remove of v1 (removing the Never row, leaving v2's Always row)
     //    does not lower the floor and must NOT be refused for security_admin.
+    reset_authorize_calls();
     signed(&sec_key, "ritual_remove", json!({"name": "r-legacy", "version": 1}))
         .expect("ritual_remove of legacy Never row must not be falsely blocked by atom_lowers_or_opens");
+    assert_eq!(authorize_calls(), 2, "ritual_remove must call Core::authorize for Rpc + GrantStored");
 
     // 3. Re-insert v1's Never row on a fresh ritual and revoke both rows as security_admin.
     h.inscribe_def(
