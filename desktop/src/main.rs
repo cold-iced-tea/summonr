@@ -1,10 +1,12 @@
 mod board_art;
+mod camera;
 mod client;
 mod drafts;
 mod inscription;
 #[path = "../../src/ipc_frame.rs"]
 mod ipc_frame;
 mod laboratory;
+mod nucleus;
 mod orrery;
 mod review;
 mod review_ui;
@@ -36,6 +38,17 @@ fn board_font(cx: &App) -> SharedString {
     cx.try_global::<BoardFont>()
         .map(|f| f.0.clone())
         .unwrap_or_else(|| "monospace".into())
+}
+struct DisplayFont(SharedString);
+impl Global for DisplayFont {}
+fn display_font(cx: &App) -> SharedString {
+    cx.try_global::<DisplayFont>()
+        .map(|f| f.0.clone())
+        .unwrap_or_else(|| "serif".into())
+}
+fn reduced_motion() -> bool {
+    std::env::var("SUMMONR_REDUCED_MOTION")
+        .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 fn page(cx: &App) -> Div {
     div()
@@ -1738,18 +1751,28 @@ fn main() {
         .into_iter()
         .find(|name| installed.iter().any(|f| f == name))
         .unwrap_or("monospace");
+        let serif = [
+            "IM Fell English",
+            "Liberation Serif",
+            "DejaVu Serif",
+            "Noto Serif",
+        ]
+        .into_iter()
+        .find(|name| installed.iter().any(|f| f == name))
+        .unwrap_or("serif");
         cx.set_global(BoardFont(mono.into()));
+        cx.set_global(DisplayFont(serif.into()));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
             }
         })
         .detach();
-        cx.open_window(options(900., 610., cx), |w, cx| {
-            let console = cx.new(|cx| Console::new(w, cx));
-            cx.new(|cx| Root::new(console, w, cx))
+        cx.open_window(options(1440., 900., cx), |w, cx| {
+            let home = cx.new(|cx| nucleus::Nucleus::new(w, cx));
+            cx.new(|cx| Root::new(home, w, cx))
         })
-        .expect("open Summonr console");
+        .expect("open Summonr nucleus");
         cx.activate(true);
     });
 }

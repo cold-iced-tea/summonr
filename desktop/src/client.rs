@@ -613,3 +613,179 @@ pub fn run_assay(socket: &Path, params: Value) -> Result<Value, String> {
     rpc.0.set_read_timeout(None).map_err(|e| e.to_string())?;
     rpc.call("assay", params)
 }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FamiliarRecord {
+    pub name: String,
+    pub kind: String,
+    pub created: i64,
+    pub revoked: Option<i64>,
+    pub allowed: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NucleusRun {
+    pub id: String,
+    pub ritual: String,
+    pub familiar: Option<String>,
+    pub parent: Option<String>,
+    pub outcome: Option<String>,
+    pub status: String,
+    pub started: i64,
+    pub ended: Option<i64>,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NucleusPetition {
+    pub id: String,
+    pub summon: String,
+    pub step: String,
+    pub operation: String,
+    pub target: String,
+    pub familiar: Option<String>,
+    pub created: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChainHead {
+    pub seq: i64,
+    pub count: u64,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WitnessRecord {
+    pub name: String,
+    pub seq: i64,
+    pub hash: Option<String>,
+    pub forks: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NucleusSnapshot {
+    pub active_count: u64,
+    pub graveyard_count: u64,
+    pub petition_count: u64,
+    pub familiars: Vec<FamiliarRecord>,
+    pub active: Vec<NucleusRun>,
+    pub ended: Vec<NucleusRun>,
+    pub petitions: Vec<NucleusPetition>,
+    pub chain: ChainHead,
+    pub witnesses: Vec<WitnessRecord>,
+}
+
+fn parse_nucleus_run(row: &Value) -> Option<NucleusRun> {
+    Some(NucleusRun {
+        id: row["id"].as_str()?.into(),
+        ritual: row["ritual"].as_str().unwrap_or("").into(),
+        familiar: row["familiar"].as_str().map(str::to_owned),
+        parent: row["parent"].as_str().map(str::to_owned),
+        outcome: row["outcome"].as_str().map(str::to_owned),
+        status: row["status"].as_str().unwrap_or("").into(),
+        started: row["started"].as_i64().unwrap_or(0),
+        ended: row["ended"].as_i64(),
+        tokens: row["tokens"].as_u64().unwrap_or(0),
+    })
+}
+
+pub fn nucleus(path: &Path) -> Result<NucleusSnapshot, String> {
+    let mut rpc = Reader::connect(path)?;
+    let ping = rpc.call("ping", json!({}))?;
+    let familiars_val = rpc.call("familiar_list", json!({}))?;
+    let active_val = rpc.call("list", json!({"scope": "active", "limit": 200}))?;
+    let ended_val = rpc.call("list", json!({"scope": "ended", "limit": 40}))?;
+    let petitions_val = rpc.call("petitions", json!({"status": "pending"}))?;
+    let chain_val = rpc.call("chain_head", json!({}))?;
+    let witnesses_val = rpc.call("witness_list", json!({}))?;
+
+    let familiars = familiars_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            Some(FamiliarRecord {
+                name: f["name"].as_str()?.into(),
+                kind: f["kind"].as_str().unwrap_or("local").into(),
+                created: f["created"].as_i64().unwrap_or(0),
+                revoked: f["revoked"].as_i64(),
+                allowed: f["allowed"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+            })
+        })
+        .collect();
+
+    let active = active_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(parse_nucleus_run)
+        .collect();
+
+    let ended = ended_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(parse_nucleus_run)
+        .collect();
+
+    let petitions = petitions_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let op = p["operation"].as_str().unwrap_or("action");
+            let target = p["arguments"]["path"]
+                .as_str()
+                .or_else(|| p["arguments"]["command"].as_str())
+                .or_else(|| p["arguments"]["rite"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            Some(NucleusPetition {
+                id: p["id"].as_str()?.into(),
+                summon: p["summon"].as_str().unwrap_or("").into(),
+                step: p["step"].as_str().unwrap_or("").into(),
+                operation: op.into(),
+                target,
+                familiar: p["familiar"].as_str().map(str::to_owned),
+                created: p["created"].as_i64().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let chain = ChainHead {
+        seq: chain_val["seq"].as_i64().unwrap_or(0),
+        count: chain_val["count"].as_u64().unwrap_or(0),
+        hash: chain_val["hash"].as_str().unwrap_or("").into(),
+    };
+
+    let witnesses = witnesses_val
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            Some(WitnessRecord {
+                name: w["name"].as_str()?.into(),
+                seq: w["seq"].as_i64().unwrap_or(0),
+                hash: w["hash"].as_str().map(str::to_owned),
+                forks: w["forks"].as_i64().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    Ok(NucleusSnapshot {
+        active_count: ping["active"].as_u64().unwrap_or(0),
+        graveyard_count: ping["ended"].as_u64().unwrap_or(0),
+        petition_count: ping["petitions"].as_u64().unwrap_or(0),
+        familiars,
+        active,
+        ended,
+        petitions,
+        chain,
+        witnesses,
+    })
+}
