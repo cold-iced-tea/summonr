@@ -7,13 +7,13 @@
 
 pub const DEFAULT_FOCAL: f32 = 1300.0;
 pub const DEFAULT_DIST: f32 = 1500.0;
-pub const DEFAULT_YAW: f32 = -0.6;
-pub const DEFAULT_PITCH: f32 = 0.38;
+pub const DEFAULT_YAW: f32 = 200.0_f32 * std::f32::consts::PI / 180.0;
+pub const DEFAULT_PITCH: f32 = 40.0_f32 * std::f32::consts::PI / 180.0;
 
-pub const MIN_PITCH: f32 = -0.2;
-pub const MAX_PITCH: f32 = 1.35;
-pub const MIN_DIST: f32 = 700.0;
-pub const MAX_DIST: f32 = 3200.0;
+pub const MIN_PITCH: f32 = 12.0_f32 * std::f32::consts::PI / 180.0;
+pub const MAX_PITCH: f32 = 70.0_f32 * std::f32::consts::PI / 180.0;
+pub const MIN_DIST: f32 = 1100.0;
+pub const MAX_DIST: f32 = 2800.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vec3 {
@@ -45,17 +45,6 @@ impl Vec3 {
     pub fn rot_x(self, angle: f32) -> Self {
         let (s, c) = angle.sin_cos();
         Self::new(self.x, self.y * c - self.z * s, self.y * s + self.z * c)
-    }
-
-    #[allow(dead_code)]
-    pub fn rot_z(self, angle: f32) -> Self {
-        let (s, c) = angle.sin_cos();
-        Self::new(self.x * c - self.y * s, self.x * s + self.y * c, self.z)
-    }
-
-    #[allow(dead_code)]
-    pub fn length(self) -> f32 {
-        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
     }
 }
 
@@ -110,9 +99,49 @@ impl Camera {
         self.dist = (self.dist + delta_dist).clamp(MIN_DIST, MAX_DIST);
     }
 
-    /// Transform a world point into camera space (yaw around Y, then pitch around X).
+    /// Transform a world point into camera space (yaw around Y, then look down by pitch).
     pub fn view_space(&self, p: Vec3) -> Vec3 {
-        p.rot_y(self.yaw).rot_x(self.pitch)
+        p.rot_y(self.yaw).rot_x(-self.pitch)
+    }
+
+    /// Return a camera whose focal length is scaled down (never up) so that every
+    /// point in `envelope` projects within `[pad_x, width - pad_x]` horizontally
+    /// and `[pad_top, height - pad_bottom]` vertically, centered inside that box.
+    pub fn fitted_to_viewport(
+        &self,
+        width: f32,
+        height: f32,
+        pad_x: f32,
+        pad_top: f32,
+        pad_bottom: f32,
+        envelope: &[Vec3],
+    ) -> (Self, f32, f32) {
+        let avail_w = (width - 2.0 * pad_x).max(60.0);
+        let avail_h = (height - pad_top - pad_bottom).max(60.0);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &pt in envelope {
+            let q = self.project(pt, 0.0, 0.0);
+            min_x = min_x.min(q.x);
+            max_x = max_x.max(q.x);
+            min_y = min_y.min(q.y);
+            max_y = max_y.max(q.y);
+        }
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+            return (*self, width * 0.5, pad_top + avail_h * 0.5);
+        }
+        let span_x = (max_x - min_x).max(1.0);
+        let span_y = (max_y - min_y).max(1.0);
+        let fit = (avail_w / span_x).min(avail_h / span_y).min(1.0);
+        let fitted = Self {
+            focal: self.focal * fit,
+            ..*self
+        };
+        let cx = pad_x + avail_w * 0.5 - ((min_x + max_x) * 0.5) * fit;
+        let cy = pad_top + avail_h * 0.5 - ((min_y + max_y) * 0.5) * fit;
+        (fitted, cx, cy)
     }
 
     /// Project a world point onto a viewport of `(width, height)` centered at `(cx, cy)`.
@@ -132,43 +161,6 @@ impl Camera {
 /// Depth fade from the style guide: `clamp(0.7 - depth / 900, 0.38, 1.0)`.
 pub fn depth_fade(depth: f32) -> f32 {
     (0.7 - depth / 900.0).clamp(0.38, 1.0)
-}
-
-/// An inclined circular or elliptical orbit around the origin.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Orbit {
-    pub rx: f32,
-    pub rz: f32,
-    pub inclination: f32,
-    pub node: f32,
-}
-
-impl Orbit {
-    #[allow(dead_code)]
-    pub const fn circle(radius: f32, inclination: f32, node: f32) -> Self {
-        Self {
-            rx: radius,
-            rz: radius,
-            inclination,
-            node,
-        }
-    }
-
-    pub const fn ellipse(rx: f32, rz: f32, inclination: f32, node: f32) -> Self {
-        Self {
-            rx,
-            rz,
-            inclination,
-            node,
-        }
-    }
-
-    pub fn point_at(&self, angle: f32) -> Vec3 {
-        let (s, c) = angle.sin_cos();
-        Vec3::new(self.rx * c, 0.0, self.rz * s)
-            .rot_x(self.inclination)
-            .rot_y(self.node)
-    }
 }
 
 /// Sort indices back-to-front (largest depth first) for painter's algorithm.
@@ -196,7 +188,6 @@ pub fn pick_frontmost<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::TAU;
 
     #[test]
     fn origin_projects_to_viewport_center_with_focal_over_dist() {
@@ -229,18 +220,6 @@ mod tests {
         assert!((depth_fade(-900.0) - 1.0).abs() < 1e-5);
         assert!((depth_fade(900.0) - 0.38).abs() < 1e-5);
         assert!((depth_fade(300.0) - (0.7_f32 - 300.0 / 900.0).clamp(0.38, 1.0)).abs() < 1e-5);
-    }
-
-    #[test]
-    fn rotations_and_circular_orbits_preserve_radius() {
-        let orbit = Orbit::circle(430.0, 0.75, 1.9);
-        for step in 0..16 {
-            let angle = step as f32 / 16.0 * TAU;
-            let p = orbit.point_at(angle);
-            assert!((p.length() - 430.0).abs() < 1e-3);
-            let cam = Camera::default();
-            assert!((cam.view_space(p).length() - 430.0).abs() < 1e-3);
-        }
     }
 
     #[test]
