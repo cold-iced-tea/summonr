@@ -1,18 +1,56 @@
 //! Inscribing rituals into the grimoire and listing/reading versions.
 
+use super::principal::{Act, PrincipalId};
 use super::*;
+
+/// Every ritual-creation path routes through `Core::save_ritual_as` so
+/// `Act::Save { ritual }` is authorized in one place (N10, hunt #2).
+pub(crate) enum SaveSource<'a> {
+    Inscribe {
+        def: &'a Ritual,
+        replace: bool,
+        effects: &'a [Effect],
+        source_path: Option<&'a Path>,
+    },
+    Session {
+        def: &'a Ritual,
+        replace: bool,
+        effects: &'a [Effect],
+        session_id: &'a str,
+    },
+    Proposal {
+        id: &'a str,
+    },
+    ReliquaryInscribe {
+        pack: &'a crate::reliquary::SignedPack,
+        trusted: &'a crate::keys::PublicKey,
+        replace: bool,
+    },
+    ReliquaryImport {
+        pack: &'a crate::reliquary::SignedPack,
+        trusted: &'a crate::keys::PublicKey,
+        replace: bool,
+    },
+}
 
 impl Core {
     pub(super) fn inscribe(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Inscribe = decode(p)?;
         let path = PathBuf::from(&p.cwd).join(&p.path);
+        self.authorize(&who, &Act::ReadPath { path: &path })?;
         if path.is_dir() {
-            return self.inscribe_dir(&path, &p);
+            return self.inscribe_dir(&who, &path, &p);
         }
-        self.inscribe_one(&path, &p)
+        self.inscribe_one(&who, &path, &p)
     }
 
-    pub(super) fn inscribe_one(&self, path: &Path, p: &requests::Inscribe) -> Result<Value, RpcErr> {
+    pub(super) fn inscribe_one(
+        &self,
+        who: &PrincipalId,
+        path: &Path,
+        p: &requests::Inscribe,
+    ) -> Result<Value, RpcErr> {
         let path = path.to_path_buf();
         let mut def = self.load_file(&path)?;
         if let Some(name) = &p.name {
@@ -27,7 +65,15 @@ impl Core {
                         errs.join("\n  ")
                     ))
                 })?;
-        let mut saved = self.save_ritual_version(&def, p.replace, &effects, Some(&path))?;
+        let mut saved = self.save_ritual_as(
+            who,
+            SaveSource::Inscribe {
+                def: &def,
+                replace: p.replace,
+                effects: &effects,
+                source_path: Some(&path),
+            },
+        )?;
         warnings.extend(ritual::lint(&def));
         if let Some(saved_warnings) = saved["warnings"].as_array_mut() {
             saved_warnings.extend(warnings.into_iter().map(Value::String));
@@ -39,7 +85,12 @@ impl Core {
     /// drills or rites), children before the parents that call them. Rituals
     /// named but not in the directory must already be inscribed. A cycle is
     /// refused before anything is inscribed.
-    pub(super) fn inscribe_dir(&self, dir: &Path, p: &requests::Inscribe) -> Result<Value, RpcErr> {
+    pub(super) fn inscribe_dir(
+        &self,
+        who: &PrincipalId,
+        dir: &Path,
+        p: &requests::Inscribe,
+    ) -> Result<Value, RpcErr> {
         if p.name.is_some() {
             return Err(RpcErr::invalid("`as NAME` names one ritual; it cannot be used when inscribing a directory"));
         }
@@ -120,7 +171,7 @@ impl Core {
         }
         let mut inscribed = Vec::new();
         for name in &order {
-            match self.inscribe_one(&found[name].0, p) {
+            match self.inscribe_one(who, &found[name].0, p) {
                 Ok(v) => inscribed.push(v),
                 Err(mut e) => {
                     let done: Vec<&str> = inscribed.iter().filter_map(|v| v["ritual"].as_str()).collect();
@@ -135,7 +186,73 @@ impl Core {
         Ok(json!({"directory": dir.display().to_string(), "inscribed": inscribed}))
     }
 
-    pub(crate) fn save_ritual_version(
+    /// Single save path for all five ritual-creation sources. Authorizes
+    /// `Act::Save { ritual }` for every ritual name being saved before writing.
+    pub(crate) fn save_ritual_as(
+        &self,
+        who: &PrincipalId,
+        source: SaveSource<'_>,
+    ) -> Result<Value, RpcErr> {
+        match source {
+            SaveSource::Inscribe {
+                def,
+                replace,
+                effects,
+                source_path,
+            } => {
+                self.authorize(who, &Act::Save { ritual: &def.ritual })?;
+                self.save_ritual_version(def, replace, effects, source_path)
+            }
+            SaveSource::Session {
+                def,
+                replace,
+                effects,
+                session_id,
+            } => {
+                self.authorize(who, &Act::Save { ritual: &def.ritual })?;
+                let mut saved = self.save_ritual_version(def, replace, effects, None)?;
+                saved["session"] = json!(session_id);
+                Ok(saved)
+            }
+            SaveSource::Proposal { id } => {
+                let name: String = {
+                    let db = self.db.lock().unwrap();
+                    db.query_row(
+                        "SELECT name FROM ritual_proposals WHERE id=?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage_error)?
+                    .ok_or_else(|| RpcErr::not_found(format!("no ritual proposal `{id}`")))?
+                };
+                self.authorize(who, &Act::Save { ritual: &name })?;
+                self.proposal_decide_inner(id, true)
+            }
+            SaveSource::ReliquaryInscribe {
+                pack,
+                trusted,
+                replace,
+            }
+            | SaveSource::ReliquaryImport {
+                pack,
+                trusted,
+                replace,
+            } => {
+                for pr in pack
+                    .manifest
+                    .children
+                    .iter()
+                    .chain(std::iter::once(&pack.manifest.root))
+                {
+                    self.authorize(who, &Act::Save { ritual: &pr.name })?;
+                }
+                self.inscribe_verified_pack(pack, trusted, replace)
+            }
+        }
+    }
+
+    fn save_ritual_version(
         &self,
         def: &Ritual,
         replace: bool,
@@ -145,7 +262,6 @@ impl Core {
         let hash = ritual::content_hash(def);
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
-        Self::org_authorize_grants(&tx, &audit::current_actor(), "inscribe", &def.ritual, [])?;
         let latest = Store::ritual_in(&tx, &def.ritual, None)?;
         let next = Store::next_ritual_version(&tx, &def.ritual)?;
         let version = match &latest {
@@ -255,8 +371,53 @@ impl Core {
     /// own copy of what ran, so they still read and verify. A tombstone per
     /// version keeps version numbers from ever being reused.
     pub(super) fn ritual_remove_checked(&self, p: Value, presence_skipped: bool) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::RitualRemove = decode(p)?;
         let name = p.name.as_str();
+        // Pre-read saved versions and the grants that would be removed so
+        // `Core::authorize(Act::Grant)` runs without holding the DB mutex.
+        let pre_removed_only: Vec<Grant> = {
+            let db = self.db.lock().unwrap();
+            let saved: Vec<(u32, String)> = {
+                let mut q = db
+                    .prepare("SELECT version, hash FROM rituals WHERE name=?1 ORDER BY version")
+                    .map_err(storage_error)?;
+                let rows = q.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+                rows.collect::<Result<_, _>>().map_err(storage_error)?
+            };
+            if saved.is_empty() {
+                return Err(RpcErr::not_found(format!(
+                    "no ritual `{name}` in the grimoire; `summonr grimoire` lists them"
+                )));
+            }
+            let (targets, kept): (Vec<_>, Vec<_>) = saved
+                .iter()
+                .cloned()
+                .partition(|(v, _)| p.version.is_none_or(|want| *v == want));
+            if targets.is_empty() {
+                let have: Vec<String> = saved.iter().map(|(v, _)| v.to_string()).collect();
+                return Err(RpcErr::not_found(format!(
+                    "ritual `{name}` has no version {}; saved versions: {}",
+                    p.version.unwrap_or_default(),
+                    have.join(", ")
+                )));
+            }
+            let hashes: BTreeSet<&str> = targets.iter().map(|(_, h)| h.as_str()).collect();
+            let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
+            let all_bindings = Store::grant_bindings(&db, name)?;
+            all_bindings
+                .into_iter()
+                .filter(|(_, hash)| match hash.as_deref() {
+                    Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
+                    None => kept.is_empty(),
+                })
+                .map(|(grant, _)| grant)
+                .collect()
+        };
+        self.authorize(&who, &Act::Grant { ritual: name, atoms: &[] })?;
+        if !pre_removed_only.is_empty() {
+            self.authorize(&who, &Act::Grant { ritual: name, atoms: &pre_removed_only })?;
+        }
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
         let saved: Vec<(u32, String)> = {
@@ -286,7 +447,6 @@ impl Core {
             Some(v) => format!("`{name}` v{v}"),
             None => format!("`{name}`"),
         };
-        Self::org_authorize_grants(&tx, &audit::current_actor(), "ritual_remove", name, [])?;
 
         // A run in flight holds its version.
         let in_flight: Vec<String> = {
@@ -412,9 +572,11 @@ impl Core {
                     .with(json!({"presence_required": true, "method": "ritual_remove"})));
             }
         }
-        Self::org_authorize_grants(
-            &tx, &actor, "ritual_remove", name, removed_grants.iter().map(|(g, _)| g),
-        )?;
+        if removed_only != pre_removed_only {
+            return Err(RpcErr::conflict(
+                "the ritual's grants changed while removing; retry",
+            ));
+        }
         for (grant, hash) in &removed_grants {
             tx.execute(
                 "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2 AND ritual_hash IS ?3",

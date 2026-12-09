@@ -670,6 +670,7 @@ impl Core {
     }
 
     pub(super) fn session_inscribe(&self, request: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let request: requests::SessionInscribe = decode(request)?;
         let session = self.load_session(&request.session)?;
         if session.turns.is_empty() {
@@ -712,9 +713,15 @@ impl Core {
         let effects =
             ritual::validate_with_cfg(&definition, &self.resolver(), &self.cfg, self.cfg.max_depth())
                 .map_err(|errs| RpcErr::invalid(errs.join("\n  ")))?;
-        let mut saved = self.save_ritual_version(&definition, request.replace, &effects, None)?;
-        saved["session"] = json!(session.id);
-        Ok(saved)
+        self.save_ritual_as(
+            &who,
+            inscribe::SaveSource::Session {
+                def: &definition,
+                replace: request.replace,
+                effects: &effects,
+                session_id: &session.id,
+            },
+        )
     }
 }
 

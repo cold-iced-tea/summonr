@@ -1761,8 +1761,15 @@ mod tests {
         assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
 
         // 2. Non-local operator cannot do it even with presence_skipped=false.
+        let op_key = crate::keys::generate();
+        h.core
+            .operator_add(json!({"name": "chartered", "role": "security_admin", "key": op_key.public().text()}))
+            .unwrap();
         {
             let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let _p = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Operator("chartered".into()),
+            );
             let err = h.core.revoke_checked(rev_narrow.clone(), false).unwrap_err();
             assert_eq!(err.exit, 4, "{err:?}");
             assert!(err.message.contains("local unsigned socket"), "{err:?}");
@@ -1790,6 +1797,9 @@ mod tests {
         // 6. Non-local operator cannot remove v2 when it lowers the floor.
         {
             let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let _p = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Operator("chartered".into()),
+            );
             let err = h.core.ritual_remove_checked(rm_v2.clone(), false).unwrap_err();
             assert_eq!(err.exit, 4, "{err:?}");
             assert!(err.message.contains("local unsigned socket"), "{err:?}");
@@ -1888,8 +1898,15 @@ mod tests {
         assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
 
         // 2. Chartered operator is refused.
+        let op_key = crate::keys::generate();
+        h.core
+            .operator_add(json!({"name": "chartered", "role": "security_admin", "key": op_key.public().text()}))
+            .unwrap();
         {
             let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let _p = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Operator("chartered".into()),
+            );
             let err = h.core.revoke_checked(rev_closed.clone(), false).unwrap_err();
             assert_eq!(err.exit, 4, "{err:?}");
             assert!(err.message.contains("local unsigned socket"), "{err:?}");
@@ -1910,6 +1927,9 @@ mod tests {
         // 5. Chartered operator is refused.
         {
             let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let _p = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Operator("chartered".into()),
+            );
             let err = h.core.ritual_remove_checked(rm_v2.clone(), false).unwrap_err();
             assert_eq!(err.exit, 4, "{err:?}");
             assert!(err.message.contains("local unsigned socket"), "{err:?}");

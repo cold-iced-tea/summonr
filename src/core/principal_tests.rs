@@ -3289,9 +3289,19 @@ fn job_and_rite_record_principal_and_refuse_without_principal() {
     assert_eq!(err.code, "not_authorized", "{err:?}");
     assert_eq!(err.exit, 4);
 
-    // With a PrincipalGuard active, rite_start records the starting principal.
-    let started = {
+    // With a PrincipalGuard active, rite_start records the starting principal
+    // (owner-only for host file paths per N15; non-owner is refused).
+    {
         let _guard = PrincipalGuard::enter(PrincipalId::Familiar("f".into()));
+        let err = h
+            .core
+            .rite_start(json!({"file": rite_path.to_str().unwrap()}))
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "{err:?}");
+        assert_eq!(err.exit, 4);
+    }
+    let started = {
+        let _guard = PrincipalGuard::enter(PrincipalId::Owner);
         h.core
             .rite_start(json!({"file": rite_path.to_str().unwrap()}))
             .unwrap()
@@ -3308,7 +3318,7 @@ fn job_and_rite_record_principal_and_refuse_without_principal() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(starter.as_deref(), Some("familiar:f"));
+    assert_eq!(starter.as_deref(), Some("owner"));
 }
 
 #[test]
@@ -3348,13 +3358,16 @@ fn pact_run_under_rbac_enforce_does_not_inherit_local_owner_roles() {
     .unwrap();
 
     let _actor = audit::ActorGuard::enter("local:uid=1000:pid=4242".into());
-    let _principal = PrincipalGuard::enter(PrincipalId::Pact("partner".into()));
     let spec: Spec = serde_json::from_value(json!({
         "target": "pact-write",
         "caller": "pact:partner"
     }))
     .unwrap();
-    let r = h.core.resolve(&spec).unwrap();
+    let mut r = {
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        h.core.resolve(&spec).unwrap()
+    };
+    r.principal = PrincipalId::Pact("partner".into());
     let (_, run, _) = h.core.make_run(r, None, None, None);
     let fin = h.core.complete(run, false);
     assert_eq!(
@@ -3397,6 +3410,10 @@ fn familiar_run_under_rbac_enforce_org_off_records_familiar_principal() {
         }),
         false,
     );
+
+    h.call("familiar_new", json!({"name": "f"})).unwrap();
+    h.call("familiar_allow", json!({"name": "f", "rituals": ["fam-rbac"]}))
+        .unwrap();
 
     let _actor = audit::ActorGuard::enter("agent:uid=1000:pid=99".into());
     let _principal = PrincipalGuard::enter(PrincipalId::Familiar("f".into()));
@@ -3770,7 +3787,7 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
         "expected rbac.denied with role detail: {audit}"
     );
 
-    // SecurityAdmin passes the Act::Rpc gate for `grant`, called exactly once.
+    // SecurityAdmin passes the Act::Rpc gate and Act::Grant check for `grant` (2 authorize calls).
     reset_authorize_calls();
     let ok = h
         .core
@@ -3781,7 +3798,7 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
             grant_params,
         );
     assert!(ok.is_ok(), "security_admin grant should pass: {ok:?}");
-    assert_eq!(authorize_calls(), 1);
+    assert_eq!(authorize_calls(), 2);
 }
 
 #[test]
@@ -5159,9 +5176,20 @@ fn pact_call_run_authorizes_as_pact_principal() {
         }),
     )
     .unwrap();
-    let _pact_guard = PrincipalGuard::enter(PrincipalId::Pact("p-poller".into()));
     let outside_spec: Spec = serde_json::from_value(json!({"target": "pact-outside"})).unwrap();
-    let r_out = h.core.resolve(&outside_spec).unwrap();
+    {
+        let _pact_guard = PrincipalGuard::enter(PrincipalId::Pact("p-poller".into()));
+        let Err(err) = h.core.resolve(&outside_spec) else {
+            panic!("pact principal must be refused on ritual outside pinned root at run start");
+        };
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains("pins `pact-op`, not `pact-outside`"), "{err:?}");
+    }
+    let mut r_out = {
+        let _owner_guard = PrincipalGuard::enter(PrincipalId::Owner);
+        h.core.resolve(&outside_spec).unwrap()
+    };
+    r_out.principal = PrincipalId::Pact("p-poller".into());
     let (_, run_out, _) = h.core.make_run(r_out, None, None, None);
     let fin_out = h.core.complete(run_out, false);
     assert_eq!(
@@ -5871,4 +5899,866 @@ fn acceptance_ritual_runs_as_asked_by_familiar_and_refuses_unbound_or_null() {
         Some("familiar:acc-fam"),
         "acceptance ritual must run as asked_by familiar"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Task 6: One save path, call-tree check at run start, Act::Grant, ReadPath
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_save_path_checks_the_name() {
+    let h = Home::new("");
+    let root = crate::keys::generate();
+    let op_denied_key = crate::keys::generate();
+    let op_allowed_key = crate::keys::generate();
+
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let all_save_rpcs = vec![
+        "inscribe".into(),
+        "session_inscribe".into(),
+        "proposal_accept".into(),
+        "reliquary_inscribe".into(),
+        "reliquary_import".into(),
+        "propose_ritual".into(),
+    ];
+    let admit = |name: &str, key: &crate::keys::Keypair, rituals: Vec<String>| {
+        let charter = make_charter(
+            &root,
+            &root,
+            name,
+            Kind::Summoner,
+            key,
+            Custody::Device,
+            "root",
+            None,
+            Scope {
+                rituals,
+                grants: vec![],
+                rpc: all_save_rpcs.clone(),
+            },
+            1,
+        );
+        h.call("org_admit", json!({"charter": charter})).unwrap();
+    };
+    let admin_key = crate::keys::generate();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    h.call("org_admit", json!({"charter": admin_c})).unwrap();
+    admit("op-denied", &op_denied_key, vec!["allowed-only".into()]);
+    admit("op-allowed", &op_allowed_key, vec!["target-*".into()]);
+    h.call("org_activate", json!({})).unwrap();
+
+    let denied = PrincipalId::Operator("op-denied".into());
+    let allowed = PrincipalId::Operator("op-allowed".into());
+
+    let make_def = |name: &str| -> crate::ritual::Ritual {
+        let mut d: crate::ritual::Ritual = serde_json::from_value(json!({
+            "language_version": 1,
+            "ritual": name,
+            "reagents": {"data": {"select": ["merge"]}},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }))
+        .unwrap();
+        crate::ritual::prepare(&mut d, std::path::Path::new("."), &h.core.resolver()).unwrap();
+        d
+    };
+
+    // 1. SaveSource::Inscribe
+    let def_ins = make_def("target-inscribe");
+    let eff_ins = crate::ritual::validate_with_cfg(
+        &def_ins,
+        &h.core.resolver(),
+        &h.core.cfg,
+        h.core.cfg.max_depth(),
+    )
+    .unwrap();
+    assert_eq!(
+        h.core
+            .save_ritual_as(
+                &denied,
+                super::inscribe::SaveSource::Inscribe {
+                    def: &def_ins,
+                    replace: false,
+                    effects: &eff_ins,
+                    source_path: None,
+                },
+            )
+            .unwrap_err()
+            .exit,
+        4
+    );
+    h.core
+        .save_ritual_as(
+            &allowed,
+            super::inscribe::SaveSource::Inscribe {
+                def: &def_ins,
+                replace: false,
+                effects: &eff_ins,
+                source_path: None,
+            },
+        )
+        .unwrap();
+
+    // 2. SaveSource::Session
+    let def_sess = make_def("target-session");
+    let eff_sess = crate::ritual::validate_with_cfg(
+        &def_sess,
+        &h.core.resolver(),
+        &h.core.cfg,
+        h.core.cfg.max_depth(),
+    )
+    .unwrap();
+    assert_eq!(
+        h.core
+            .save_ritual_as(
+                &denied,
+                super::inscribe::SaveSource::Session {
+                    def: &def_sess,
+                    replace: false,
+                    effects: &eff_sess,
+                    session_id: "sess-1",
+                },
+            )
+            .unwrap_err()
+            .exit,
+        4
+    );
+    let sess_res = h
+        .core
+        .save_ritual_as(
+            &allowed,
+            super::inscribe::SaveSource::Session {
+                def: &def_sess,
+                replace: false,
+                effects: &eff_sess,
+                session_id: "sess-1",
+            },
+        )
+        .unwrap();
+    assert_eq!(sess_res["session"], "sess-1");
+
+    // 3. SaveSource::Proposal
+    let prop = h
+        .call(
+            "propose_ritual",
+            json!({
+                "definition": json!({
+                    "ritual": "target-proposal",
+                    "reagents": {"data": {"select": ["merge"]}},
+                    "mana": {"requests": 0, "time": "1m"},
+                    "steps": [{
+                        "id": "s",
+                        "operation": "data.merge",
+                        "arguments": {"left": {}, "right": {"ok": true}}
+                    }],
+                    "return": {"ok": true}
+                }).to_string()
+            }),
+        )
+        .unwrap();
+    let prop_id = prop["id"].as_str().unwrap();
+    assert_eq!(
+        h.core
+            .save_ritual_as(&denied, super::inscribe::SaveSource::Proposal { id: prop_id })
+            .unwrap_err()
+            .exit,
+        4
+    );
+    let prop_ok = h
+        .core
+        .save_ritual_as(
+            &allowed,
+            super::inscribe::SaveSource::Proposal { id: prop_id },
+        )
+        .unwrap();
+    assert_eq!(prop_ok["status"], "accepted");
+
+    // 4 & 5. SaveSource::ReliquaryInscribe and SaveSource::ReliquaryImport
+    let make_pack = |name: &str| {
+        let def = make_def(name);
+        let hash = crate::ritual::content_hash(&def);
+        let manifest = crate::reliquary::PackManifest {
+            format: crate::reliquary::PACK_FORMAT_V1,
+            name: name.into(),
+            version: 1,
+            author_key: h.core.key.public().text(),
+            created: now_ms(),
+            description: "test pack".into(),
+            root: crate::reliquary::PackRitual::new(name.into(), 1, hash, def),
+            children: vec![],
+            evidence: vec![],
+            retracted: None,
+        };
+        crate::reliquary::sign_pack(&h.core.key, manifest)
+    };
+    let pack_inscribe = make_pack("target-req-inscribe");
+    assert_eq!(
+        h.core
+            .save_ritual_as(
+                &denied,
+                super::inscribe::SaveSource::ReliquaryInscribe {
+                    pack: &pack_inscribe,
+                    trusted: &h.core.key.public(),
+                    replace: false,
+                },
+            )
+            .unwrap_err()
+            .exit,
+        4
+    );
+    h.core
+        .save_ritual_as(
+            &allowed,
+            super::inscribe::SaveSource::ReliquaryInscribe {
+                pack: &pack_inscribe,
+                trusted: &h.core.key.public(),
+                replace: false,
+            },
+        )
+        .unwrap();
+
+    let pack_import = make_pack("target-req-import");
+    assert_eq!(
+        h.core
+            .save_ritual_as(
+                &denied,
+                super::inscribe::SaveSource::ReliquaryImport {
+                    pack: &pack_import,
+                    trusted: &h.core.key.public(),
+                    replace: false,
+                },
+            )
+            .unwrap_err()
+            .exit,
+        4
+    );
+    h.core
+        .save_ritual_as(
+            &allowed,
+            super::inscribe::SaveSource::ReliquaryImport {
+                pack: &pack_import,
+                trusted: &h.core.key.public(),
+                replace: false,
+            },
+        )
+        .unwrap();
+
+    // Proposal `occupied` check uses `pattern_covers` (N1's ritual-row reader).
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO rbac_role_permissions VALUES ('admin', 'ritual', 'occupied-*', 'invoke')",
+            [],
+        )
+        .unwrap();
+    }
+    let occ_prop = h
+        .call(
+            "propose_ritual",
+            json!({
+                "definition": json!({
+                    "ritual": "occupied-one",
+                    "reagents": {"data": {"select": ["merge"]}},
+                    "mana": {"requests": 0, "time": "1m"},
+                    "steps": [{
+                        "id": "s",
+                        "operation": "data.merge",
+                        "arguments": {"left": {}, "right": {"ok": true}}
+                    }],
+                    "return": {"ok": true}
+                }).to_string()
+            }),
+        )
+        .unwrap();
+    let occ_id = occ_prop["id"].as_str().unwrap();
+    let occ_err = h
+        .core
+        .save_ritual_as(
+            &PrincipalId::Owner,
+            super::inscribe::SaveSource::Proposal { id: occ_id },
+        )
+        .unwrap_err();
+    assert_eq!(occ_err.exit, 5, "pattern-covered name must be occupied: {occ_err:?}");
+}
+
+#[test]
+fn run_checks_whole_call_tree() {
+    // Single-owner mode: a familiar allowed `a` but not `a`'s child `b` is
+    // refused at run start.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "grand-c",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "child-b",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "call-c",
+                "ritual": "grand-c",
+                "arguments": {}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "root-a",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "call-b",
+                "ritual": "child-b",
+                "arguments": {}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    // v2 of child-b no longer calls grand-c, and v2 of root-a pins child-b v2.
+    h.inscribe_def(
+        json!({
+            "ritual": "child-b",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"v": 2}}
+            }],
+            "return": {"ok": true}
+        }),
+        true,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "root-a",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "call-b",
+                "ritual": "child-b",
+                "arguments": {}
+            }],
+            "return": {"ok": true}
+        }),
+        true,
+    );
+
+    h.call("familiar_new", json!({"name": "fam"})).unwrap();
+    h.call("familiar_allow", json!({"name": "fam", "rituals": ["root-a"]}))
+        .unwrap();
+
+    let spec_v2 = Spec {
+        target: "root-a".into(),
+        version: Some(2),
+        caller: "familiar:fam".into(),
+        ..Default::default()
+    };
+    {
+        let _g = PrincipalGuard::enter(PrincipalId::Familiar("fam".into()));
+        let Err(err) = h.core.resolve(&spec_v2) else {
+            panic!("missing child-b must refuse at run start");
+        };
+        assert_eq!(err.exit, 4, "missing child-b must refuse at run start: {err:?}");
+    }
+
+    // Allow child-b (still NOT grand-c): v2 succeeds, v1 still refused for grand-c!
+    h.call("familiar_allow", json!({"name": "fam", "rituals": ["child-b"]}))
+        .unwrap();
+    {
+        let _g = PrincipalGuard::enter(PrincipalId::Familiar("fam".into()));
+        assert!(h.core.resolve(&spec_v2).is_ok(), "v2 only calls child-b, so fam should pass");
+        let spec_v1 = Spec {
+            target: "root-a".into(),
+            version: Some(1),
+            caller: "familiar:fam".into(),
+            ..Default::default()
+        };
+        let Err(err) = h.core.resolve(&spec_v1) else {
+            panic!("v1 calls grand-c which fam lacks");
+        };
+        assert_eq!(err.exit, 4, "v1 calls grand-c which fam lacks: {err:?}");
+    }
+}
+
+#[test]
+fn chartered_operator_grant_atoms_checked_in_every_mode() {
+    let h = Home::new("");
+    let root = crate::keys::generate();
+    let op_key = crate::keys::generate();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "r-grant",
+            "mana": {"requests": 0, "time": "1m"},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": "/allowed"}},
+                {"reagent": "file", "action": "read_text", "on": {"root": "/denied"}}
+            ],
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let r_hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-grant' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_key = crate::keys::generate();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    h.call("org_admit", json!({"charter": admin_c})).unwrap();
+    let charter = make_charter(
+        &root,
+        &root,
+        "op",
+        Kind::Summoner,
+        &op_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec!["r-grant".into()],
+            grants: vec![GrantPattern {
+                ritual: "r-grant".into(),
+                reagent: "file".into(),
+                action: "read_text".into(),
+                on: BTreeMap::from([("root".into(), "/allowed".into())]),
+                into: BTreeMap::new(),
+            }],
+            rpc: vec![
+                "grant".into(),
+                "grant_confirm".into(),
+                "revoke".into(),
+                "grant_list".into(),
+                "petition_decide".into(),
+            ],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": charter})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let call_op = |method: &str, params: Value| -> Result<Value, RpcErr> {
+        let nonce = new_nonce();
+        let req = seal_request(&op_key, &h.core.key.public().id(), method, &params, now_ms(), &nonce);
+        let reply = h.core.handle_signed(&req);
+        open_reply(&reply, &h.core.key.public(), &nonce).expect("reply should verify")
+    };
+
+    // 1. grant: denied atom refused, allowed atom succeeds.
+    assert_eq!(
+        call_op(
+            "grant",
+            json!({
+                "ritual": "r-grant",
+                "scopes": [{"reagent": "file", "select": ["read_text"]}],
+                "on": {"root": "/denied"}
+            }),
+        )
+        .unwrap_err()
+        .exit,
+        4
+    );
+    call_op(
+        "grant",
+        json!({
+            "ritual": "r-grant",
+            "scopes": [{"reagent": "file", "select": ["read_text"]}],
+            "on": {"root": "/allowed"}
+        }),
+    )
+    .unwrap();
+
+    // Owner grants /denied too so we can test grant_list, revoke, grant_confirm.
+    h.call(
+        "grant",
+        json!({
+            "ritual": "r-grant",
+            "scopes": [{"reagent": "file", "select": ["read_text"]}],
+            "on": {"root": "/denied"}
+        }),
+    )
+    .unwrap();
+
+    // 2. grant_list filters out /denied row, keeps /allowed row.
+    let listed = call_op("grant_list", json!({"ritual": "r-grant"})).unwrap();
+    let rows = listed["grants"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "expected only /allowed grant row: {listed}");
+    assert_eq!(rows[0]["on"]["root"], "/allowed", "{listed}");
+
+    // 3. revoke: /denied refused, /allowed succeeds.
+    assert_eq!(
+        call_op(
+            "revoke",
+            json!({
+                "ritual": "r-grant",
+                "scopes": [{"reagent": "file", "select": ["read_text"]}],
+                "on": {"root": "/denied"}
+            }),
+        )
+        .unwrap_err()
+        .exit,
+        4
+    );
+    call_op(
+        "revoke",
+        json!({
+            "ritual": "r-grant",
+            "scopes": [{"reagent": "file", "select": ["read_text"]}],
+            "on": {"root": "/allowed"}
+        }),
+    )
+    .unwrap();
+
+    // 4. authority.grant permit: /denied refused (petition stays pending), /allowed succeeds.
+    let insert_auth_pet = |root_dir: &str| -> String {
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        h.core
+            .propose(
+                "",
+                "r-grant",
+                "authority",
+                "authority.grant",
+                "grant",
+                &json!({
+                    "reagent": "file",
+                    "action": "read_text",
+                    "on": {"root": root_dir},
+                    "into": {},
+                    "ritual_hash": r_hash,
+                }),
+                None,
+                &[],
+                &json!({"reason": "missing authority"}),
+                &[],
+                None,
+                false,
+                None,
+                None,
+                &[],
+            )
+            .unwrap()
+    };
+    let pid_denied = insert_auth_pet("/denied");
+    let pid_allowed = insert_auth_pet("/allowed");
+
+    let denied_dec = call_op(
+        "petition_decide",
+        json!({"ids": [&pid_denied], "permit": true}),
+    );
+    assert_eq!(
+        denied_dec.unwrap_err().exit,
+        4,
+        "authority.grant permit outside charter must be refused"
+    );
+    let still_pending: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM petitions WHERE id=?1",
+            params![&pid_denied],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_pending, "pending");
+
+    let allowed_dec = call_op(
+        "petition_decide",
+        json!({"ids": [&pid_allowed], "permit": true}),
+    )
+    .unwrap();
+    assert_eq!(allowed_dec["decided"][0]["status"], "applied");
+
+    // 5. grant_confirm: update r-grant to v2 so /denied and /allowed are suspended.
+    h.inscribe_def(
+        json!({
+            "ritual": "r-grant",
+            "mana": {"requests": 0, "time": "1m"},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": "/allowed"}},
+                {"reagent": "file", "action": "read_text", "on": {"root": "/denied"}}
+            ],
+            "steps": [{
+                "id": "s2",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        true,
+    );
+    let v2_hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-grant' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        call_op(
+            "grant_confirm",
+            json!({"ritual": "r-grant", "expected_hash": v2_hash}),
+        )
+        .unwrap_err()
+        .exit,
+        4,
+        "grant_confirm with suspended /denied atom must be refused"
+    );
+}
+
+#[test]
+fn operator_inscribe_file_refused() {
+    let h = Home::new("");
+    let op_key = crate::keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "alice", "role": "admin", "key": op_key.public().text()}),
+    )
+    .unwrap();
+
+    let ritual_file = h.root.join("host-ritual.yaml");
+    std::fs::write(
+        &ritual_file,
+        "ritual: host-r\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.merge\n    arguments: {left: {}, right: {ok: true}}\nreturn:\n  ok: true\n",
+    )
+    .unwrap();
+
+    let call_op = |method: &str, params: Value| -> Result<Value, RpcErr> {
+        let nonce = new_nonce();
+        let req = seal_request(&op_key, &h.core.key.public().id(), method, &params, now_ms(), &nonce);
+        let reply = h.core.handle_signed(&req);
+        open_reply(&reply, &h.core.key.public(), &nonce).expect("reply should verify")
+    };
+
+    // Operator is refused `inscribe` from a host file path (N15).
+    assert_eq!(
+        call_op("inscribe", json!({"path": ritual_file.to_str().unwrap()}))
+            .unwrap_err()
+            .exit,
+        4
+    );
+
+    // Owner is allowed `inscribe` from a host file path.
+    h.call("inscribe", json!({"path": ritual_file.to_str().unwrap()}))
+        .unwrap();
+
+    let rite_file = h.root.join("host.rite.yaml");
+    std::fs::write(
+        &rite_file,
+        "rite: host-rite\nstages:\n  - id: st1\n    ritual: host-r\n",
+    )
+    .unwrap();
+
+    // Operator is refused `rite_start` from a host file path (N15).
+    assert_eq!(
+        call_op("rite_start", json!({"file": rite_file.to_str().unwrap()}))
+            .unwrap_err()
+            .exit,
+        4
+    );
+
+    // Owner is allowed `rite_start` from a host file path.
+    let started = h
+        .call("rite_start", json!({"file": rite_file.to_str().unwrap()}))
+        .unwrap();
+    assert!(started["id"].is_string(), "{started}");
+}
+
+#[test]
+fn grant_authorize_receives_effective_atoms() {
+    let h = Home::new("");
+    let sec_key = crate::keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "sec", "role": "security_admin", "key": sec_key.public().text()}),
+    )
+    .unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "r-eff",
+            "mana": {"requests": 0, "time": "1m"},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": "/work"}}],
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+
+    // Owner grants file.write_text with hold: Never and open_targets: true.
+    h.call(
+        "grant",
+        json!({
+            "ritual": "r-eff",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": "/work"},
+            "hold": "never",
+            "open_targets": true
+        }),
+    )
+    .unwrap();
+
+    let call_sec = |method: &str, params: Value| -> Result<Value, RpcErr> {
+        let nonce = new_nonce();
+        let req = seal_request(&sec_key, &h.core.key.public().id(), method, &params, now_ms(), &nonce);
+        let reply = h.core.handle_signed(&req);
+        open_reply(&reply, &h.core.key.public(), &nonce).expect("reply should verify")
+    };
+
+    // Operator re-grants with omitted hold & open_targets: handler defaults them
+    // to the existing effective values (Never, true), so authorize(Act::Grant)
+    // receives the effective atom and allows it instead of falsely refusing.
+    call_sec(
+        "grant",
+        json!({
+            "ritual": "r-eff",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": "/work"}
+        }),
+    )
+    .expect("re-grant with defaulted effective atom must be allowed");
+
+    // Operator granting a NEW write scope with omitted hold defaults to Floor::Always -> allowed.
+    let granted = call_sec(
+        "grant",
+        json!({
+            "ritual": "r-eff",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": "/work2"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(granted["granted"][0]["hold"], "always");
+
+    // Operator explicitly lowering floor on a new write scope (hold: never) -> refused by authorize.
+    assert_eq!(
+        call_sec(
+            "grant",
+            json!({
+                "ritual": "r-eff",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": "/work3"},
+                "hold": "never"
+            }),
+        )
+        .unwrap_err()
+        .exit,
+        4
+    );
+}
+
+#[test]
+fn authorize_agent_op_delegates_to_shared_op_check() {
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let need = file_read_grant("/work");
+    let pure_need = data_pure_grant();
+    let grants = vec![need.clone()];
+    let audit = super::principal::OpAuditCtx {
+        summon: "s-agent",
+        ritual: "r-ok",
+        step: "s1",
+        petition: None,
+        emit_event: false,
+    };
+
+    super::principal::reset_authorize_calls();
+    assert!(h
+        .core
+        .authorize(
+            &PrincipalId::Agent,
+            &Act::Op {
+                ritual: "r-ok",
+                need: &need,
+                effect: "read",
+            },
+        )
+        .is_ok());
+    assert!(h
+        .core
+        .authorize(
+            &PrincipalId::Agent,
+            &Act::Op {
+                ritual: "r-ok",
+                need: &pure_need,
+                effect: "pure",
+            },
+        )
+        .is_ok());
+    assert_eq!(super::principal::authorize_calls(), 2);
+
+    let allowed = h
+        .core
+        .authorize_op_grants(
+            &PrincipalId::Agent,
+            None,
+            "r-ok",
+            "file.read_text",
+            "file",
+            "read_text",
+            "read",
+            &grants,
+            &audit,
+        )
+        .expect("agent op should pass shared op check");
+    assert_eq!(allowed.len(), 1);
 }

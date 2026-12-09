@@ -258,6 +258,31 @@ impl Core {
                 actor
             }
         };
+        if permit && !by_caller {
+            let decider = super::principal::require_principal()?;
+            for pet in &chosen {
+                if pet.operation == "authority.grant" {
+                    let reagent = pet.arguments["reagent"].as_str().unwrap_or("");
+                    let action = pet.arguments["action"].as_str().unwrap_or("");
+                    let on = pet.arguments.get("on").cloned().unwrap_or_else(|| json!({}));
+                    let into = pet.arguments.get("into").cloned().unwrap_or_else(|| json!({}));
+                    let grant_req: requests::Grant = decode(json!({
+                        "ritual": pet.ritual,
+                        "scopes": [{"reagent": reagent, "select": [action]}],
+                        "on": on,
+                        "into": into,
+                    }))?;
+                    let effective_atoms = self.compute_effective_grant_atoms(&grant_req)?;
+                    self.authorize(
+                        &decider,
+                        &super::principal::Act::Grant {
+                            ritual: &pet.ritual,
+                            atoms: &effective_atoms,
+                        },
+                    )?;
+                }
+            }
+        }
         let mut waiting = Vec::new();
         let mut ready = Vec::new();
         let mut relayed = Vec::new();

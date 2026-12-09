@@ -367,27 +367,91 @@ impl Core {
         self.grant_for_hash_checked(p, expected_hash, false)
     }
 
+    /// Compute the effective grant atoms for `p` after the handler's `hold`
+    /// and `open_targets` defaulting against existing stored grants on
+    /// `p.ritual`. Used before calling `Core::authorize(Act::Grant { atoms })`
+    /// so `authorize` always sees effective atoms (never raw defaults).
+    pub(super) fn compute_effective_grant_atoms(
+        &self,
+        p: &requests::Grant,
+    ) -> Result<Vec<Grant>, RpcErr> {
+        let ritual = p.ritual.as_str();
+        let mut atoms = self.grant_atoms(p)?;
+        let db = self.db.lock().unwrap();
+        let latest_hash = Store::ritual_in(&db, ritual, None)?.map(|(_, h, _)| h);
+        let all_rows: Vec<(Grant, Option<String>)> = {
+            let mut st = db
+                .prepare("SELECT grant_json, ritual_hash FROM grants WHERE ritual=?1")
+                .map_err(storage_error)?;
+            let rows = st
+                .query_map(params![ritual], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(storage_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (raw, rhash) = row.map_err(storage_error)?;
+                if let Ok(parsed) = serde_json::from_str::<Grant>(&raw) {
+                    out.push((parsed, rhash));
+                }
+            }
+            out
+        };
+        let current_existing: Vec<&Grant> = match latest_hash.as_deref() {
+            Some(h) => all_rows
+                .iter()
+                .filter(|(_, rhash)| rhash.as_deref() == Some(h))
+                .map(|(parsed, _)| parsed)
+                .collect(),
+            None => Vec::new(),
+        };
+        for g in &mut atoms {
+            let has_current = current_existing.iter().any(|e| e.same_scope(g));
+            let same_scope_rows: Vec<&Grant> = all_rows
+                .iter()
+                .map(|(parsed, _)| parsed)
+                .filter(|parsed| parsed.same_scope(g))
+                .collect();
+            if !same_scope_rows.is_empty() {
+                let max_hold = same_scope_rows
+                    .iter()
+                    .map(|r| r.hold)
+                    .max()
+                    .unwrap_or(ritual::Floor::Never);
+                let all_open = same_scope_rows.iter().all(|r| r.open_targets);
+                if p.hold.is_none() && has_current {
+                    g.hold = max_hold;
+                }
+                if p.open_targets.is_none() {
+                    g.open_targets = all_open;
+                }
+            }
+        }
+        Ok(atoms)
+    }
+
     pub(super) fn grant_for_hash_checked(
         &self,
         p: Value,
         expected_hash: Option<&str>,
         presence_skipped: bool,
     ) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Grant = decode(p)?;
         let ritual = p.ritual.as_str();
+        let effective_atoms = self.compute_effective_grant_atoms(&p)?;
+        self.authorize(
+            &who,
+            &principal::Act::Grant {
+                ritual,
+                atoms: &effective_atoms,
+            },
+        )?;
         let mut atoms = self.grant_atoms(&p)?;
         let (hash, open_steps) = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(storage_error)?;
             let actor = audit::current_actor();
-            if actor.starts_with("familiar:") {
-                return Err(RpcErr::new(
-                    "not_authorized",
-                    4,
-                    "familiars cannot grant authority or change approval floors",
-                ));
-            }
-            Self::org_authorize_grants(&tx, &actor, "grant", ritual, &atoms)?;
             let (_, hash, def) = Store::ritual_in(&tx, ritual, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;
             Self::check_grant_hash(expected_hash.or(p.expected_hash.as_deref()), &hash)?;
@@ -580,9 +644,11 @@ impl Core {
     }
 
     pub(super) fn grant_confirm(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let actor = audit::current_actor();
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
+        self.authorize(&who, &principal::Act::Grant { ritual: name, atoms: &[] })?;
         let ((version, hash, current), pending, open_steps) = {
             let db = self.db.lock().unwrap();
             if !actor.starts_with("local:")
@@ -590,7 +656,6 @@ impl Core {
             {
                 return Err(RpcErr::new("not_authorized", 4, "confirm ritual grants on the owner's local unsigned socket"));
             }
-            Self::org_authorize_grants(&db, &actor, "grant_confirm", name, [])?;
             let current = Store::ritual_in(&db, name, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
             Self::check_grant_hash(p.expected_hash.as_deref(), &current.1)?;
@@ -603,7 +668,6 @@ impl Core {
                 ));
             }
             let pending = Self::pending_bindings(&db, name, &current.1)?;
-            Self::org_authorize_grants(&db, &actor, "grant_confirm", name, pending.iter().map(|(grant, _)| grant))?;
             if pending.is_empty() {
                 let active: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM grants WHERE ritual=?1 AND ritual_hash=?2)",
@@ -621,6 +685,14 @@ impl Core {
             }
             (current, pending, open_steps)
         };
+        let pending_atoms: Vec<Grant> = pending.iter().map(|(g, _)| g.clone()).collect();
+        self.authorize(
+            &who,
+            &principal::Act::Grant {
+                ritual: name,
+                atoms: &pending_atoms,
+            },
+        )?;
         let resolver = self.resolver();
         let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
             .map(|effects| effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>());
@@ -675,7 +747,6 @@ impl Core {
                 "the grants changed. Review with `allow {name} --confirm` and retry."
             )).with(json!({"current_hash": latest_hash})));
         }
-        Self::org_authorize_grants(&tx, &actor, "grant_confirm", name, grants.iter().copied())?;
         for grant in &grants {
             tx.execute(
                 "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
@@ -701,21 +772,32 @@ impl Core {
     }
 
     pub(super) fn grant_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::GrantList = decode(p)?;
-        let db = self.db.lock().unwrap();
-        let actor = audit::current_actor();
         if let Some(ritual) = p.ritual.as_deref() {
-            Self::org_authorize_grants(&db, &actor, "grant_list", ritual, [])?;
-            let exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM rituals WHERE name=?1)", [ritual], |row| row.get(0),
-            ).map_err(storage_error)?;
-            if !exists {
-                return Err(RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")));
-            }
+            self.authorize(&who, &principal::Act::Grant { ritual, atoms: &[] })?;
         }
-        let mut grants = Store::standing_grants(&db, p.ritual.as_deref())?;
+        let mut grants = {
+            let db = self.db.lock().unwrap();
+            if let Some(ritual) = p.ritual.as_deref() {
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rituals WHERE name=?1)", [ritual], |row| row.get(0),
+                ).map_err(storage_error)?;
+                if !exists {
+                    return Err(RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")));
+                }
+            }
+            Store::standing_grants(&db, p.ritual.as_deref())?
+        };
         grants.retain(|row| {
-            Self::org_authorize_grants(&db, &actor, "grant_list", &row.ritual, [&row.grant]).is_ok()
+            self.authorize(
+                &who,
+                &principal::Act::Grant {
+                    ritual: &row.ritual,
+                    atoms: std::slice::from_ref(&row.grant),
+                },
+            )
+            .is_ok()
         });
         Ok(json!({"grants": grants}))
     }
@@ -800,12 +882,32 @@ impl Core {
     }
 
     pub(super) fn revoke_checked(&self, p: Value, presence_skipped: bool) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Grant = decode(p)?;
         if p.expected_hash.is_some() {
             return Err(RpcErr::invalid("a revoke applies across ritual hashes"));
         }
         let ritual = p.ritual.as_str();
         let atoms = self.grant_atoms(&p)?;
+        // Pre-compute the matching stored grants so `Core::authorize(Act::Grant)`
+        // runs without holding the DB mutex.
+        let pre_hit: Vec<Grant> = {
+            let db = self.db.lock().unwrap();
+            let existing = Store::grant_bindings(&db, ritual)?;
+            let (removed_all, _) = partition_revoked(&existing, &atoms);
+            let mut seen = HashSet::new();
+            removed_all
+                .into_iter()
+                .filter(|g| seen.insert(g.clone()))
+                .collect()
+        };
+        self.authorize(
+            &who,
+            &principal::Act::Grant {
+                ritual,
+                atoms: &pre_hit,
+            },
+        )?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
         let actor = audit::current_actor();
@@ -830,7 +932,10 @@ impl Core {
             .iter()
             .filter(|g| seen.insert(*g))
             .collect();
-        Self::org_authorize_grants(&tx, &actor, "revoke", ritual, hit.iter().copied())?;
+        let hit_owned: Vec<Grant> = hit.iter().copied().cloned().collect();
+        if hit_owned != pre_hit {
+            return Err(RpcErr::conflict("the ritual's grants changed while revoking; retry"));
+        }
         for g in &hit {
             tx.execute(
                 "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2",

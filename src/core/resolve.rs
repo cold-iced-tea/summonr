@@ -177,8 +177,11 @@ impl Core {
     /// Everything that can be decided before any work starts: the definition,
     /// typed inputs, effective model, authority, effects, and drift state.
     pub fn resolve(&self, spec: &Spec) -> Result<Resolved, RpcErr> {
-        let _ = principal::require_principal()?;
+        let principal = principal::require_principal()?;
         Self::check_path_target(&spec.target, &spec.caller)?;
+        if is_path(&spec.target) {
+            self.authorize(&principal, &principal::Act::Run { ritual: &spec.target })?;
+        }
         let (def, version, hash) = if is_path(&spec.target) {
             let def = self.load_file(&PathBuf::from(&spec.cwd).join(&spec.target))?;
             let hash = ritual::content_hash(&def);
@@ -191,6 +194,12 @@ impl Core {
                 })?;
             (d, v, h)
         };
+        self.authorize(&principal, &principal::Act::Run { ritual: &def.ritual })?;
+        if !matches!(principal, principal::PrincipalId::Pact(_)) {
+            for child in self.call_tree(&def) {
+                self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
+            }
+        }
         self.resolve_definition(spec, def, version, hash, true)
     }
 
@@ -203,6 +212,11 @@ impl Core {
         standing_grants: bool,
     ) -> Result<Resolved, RpcErr> {
         let principal = principal::require_principal()?;
+        if !standing_grants && !matches!(principal, principal::PrincipalId::Pact(_)) {
+            for child in self.call_tree(&def) {
+                self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
+            }
+        }
         if spec.expected_hash.as_ref().is_some_and(|h| h != &hash) {
             return Err(RpcErr::conflict(
                 "ritual contract changed; describe it again before running",

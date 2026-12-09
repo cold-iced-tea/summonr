@@ -308,25 +308,6 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn org_authorize_grants<'a>(
-        db: &Connection, actor: &str, method: &str, ritual: &str,
-        grants: impl IntoIterator<Item = &'a Grant>,
-    ) -> Result<(), RpcErr> {
-        match Self::org_mode_in(db) {
-            Ok(OrgMode::Off | OrgMode::Initialized) => return Ok(()),
-            Ok(OrgMode::Active) => {}
-            Err(e) => return Err(RpcErr::new("not_authorized", 4, format!("org state unavailable: {e}"))),
-        }
-        let deny = |reason| RpcErr::new("not_authorized", 4, reason);
-        let chain = Self::org_chain_live_in(db, actor).map_err(deny)?;
-        Self::org_scope_allows(&chain, OrgPerm::Rpc(method)).map_err(deny)?;
-        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
-        for need in grants {
-            Self::org_scope_allows(&chain, OrgPerm::Grant { ritual, need }).map_err(deny)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn org_init(&self, p: Value) -> Result<Value, RpcErr> {
         let OrgInit { root_key } = parse(p)?;
         let root_pub = PublicKey::parse(&root_key).map_err(RpcErr::invalid)?;

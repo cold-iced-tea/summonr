@@ -538,14 +538,22 @@ mod tests {
         core.operator_add(json!({"name": "bob", "role": "security_admin", "key": sec_key.public().text()})).unwrap();
         core.operator_add(json!({"name": "carol", "role": "auditor", "key": auditor_key.public().text()})).unwrap();
 
-        // Author can inscribe a ritual, but CANNOT grant authority.
+        // Host-file `inscribe` is owner-only (N15); author is refused it and
+        // also cannot grant authority.
         let rf = dir.join("r.yaml");
         std::fs::write(
             &rf,
             "ritual: r1\nmana: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
         )
         .unwrap();
-        signed_call(&core, &author_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap();
+        let err_read = signed_call(&core, &author_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap_err();
+        assert_eq!(err_read.code, "not_authorized");
+        {
+            let _owner = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Owner,
+            );
+            core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        }
         let err = signed_call(
             &core,
             &author_key,
@@ -602,8 +610,16 @@ mod tests {
         )
         .unwrap();
 
-        // policy_author can inscribe, but CANNOT invoke.
-        signed_call(&core, &pa_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap();
+        // Host-file `inscribe` is owner-only (N15); policy_author CANNOT read
+        // host paths or invoke.
+        let e_read = signed_call(&core, &pa_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap_err();
+        assert_eq!(e_read.code, "not_authorized");
+        {
+            let _owner = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Owner,
+            );
+            core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        }
         let e1 = signed_call(&core, &pa_key, "invoke", json!({"target": "r2", "args": {}})).unwrap_err();
         assert_eq!(e1.code, "not_authorized");
 

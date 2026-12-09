@@ -1108,6 +1108,9 @@ mod tests {
             "ritual: r1\nmana: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
         )
         .unwrap();
+        let _owner = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Owner,
+        );
         core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
         core.grant(json!({"ritual": "r1", "scopes": [{"reagent": "mail", "select": ["locate"]}]})).unwrap();
         core.revoke(json!({"ritual": "r1", "scopes": [{"reagent": "mail", "select": ["locate"]}]})).unwrap();

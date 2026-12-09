@@ -1158,6 +1158,19 @@ mod tests {
             .unwrap();
 
         // 1. Operator-started rite (`rite_start` calls `self.invoke` without an explicit caller).
+        home.inscribe_def(
+            json!({
+                "ritual": "rite-prep",
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "p",
+                    "operation": "data.merge",
+                    "arguments": {"left": {}, "right": {"ok": true}}
+                }],
+                "return": {"ok": true}
+            }),
+            false,
+        );
         let rite_file = home.root.join("held-rite.yaml");
         std::fs::write(
             &rite_file,
@@ -1166,13 +1179,19 @@ rite: held-rite
 inputs:
   name: {type: string}
 stages:
+  - id: s0
+    ritual: rite-prep
+    gate:
+      type: owner
   - id: s1
     ritual: held-note
+    after: [s0]
     inputs: {name: "${inputs.name}"}
 "#,
         )
         .unwrap();
-        let started = home
+        // Operators cannot read host paths via `rite_start FILE` (N15).
+        let err_read = home
             .core
             .dispatch_operator(
                 "riteop",
@@ -1180,8 +1199,31 @@ stages:
                 "rite_start",
                 json!({"file": rite_file.to_str().unwrap(), "args": {"name": "from-rite.txt"}}),
             )
+            .unwrap_err();
+        assert_eq!(err_read.exit, 4, "{err_read:?}");
+
+        // Owner starts the gated rite and opens the gate; `riteop` advances stage `s1`.
+        let owner_started = home
+            .call(
+                "rite_start",
+                json!({"file": rite_file.to_str().unwrap(), "args": {"name": "from-rite.txt"}}),
+            )
             .unwrap();
-        let rite_summon = started["stages"][0]["summon"].as_str().unwrap().to_string();
+        let rite_id = owner_started["id"].as_str().unwrap().to_string();
+        let gate_pets = home.call("petitions", json!({"status": "pending"})).unwrap();
+        let gate_pid = gate_pets[0]["id"].as_str().unwrap().to_string();
+        home.call("petition_decide", json!({"ids": [&gate_pid], "permit": true}))
+            .unwrap();
+        let started = home
+            .core
+            .dispatch_operator(
+                "riteop",
+                OperatorRole::AgentRunner,
+                "rite_advance",
+                json!({"rite": rite_id}),
+            )
+            .unwrap();
+        let rite_summon = started["stages"][1]["summon"].as_str().unwrap().to_string();
         assert_eq!(
             home.core.owner_of(&rite_summon),
             Some(Some("operator:riteop".to_string())),

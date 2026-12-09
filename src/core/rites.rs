@@ -168,6 +168,7 @@ impl Core {
     pub(super) fn rite_start(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let starter = principal::require_principal()?;
         let p: RiteStartArgs = parse(p)?;
+        self.authorize(&starter, &principal::Act::ReadPath { path: Path::new(&p.file) })?;
         let text = std::fs::read_to_string(&p.file)
             .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;

@@ -114,8 +114,8 @@ fn b_cannot_get_wait_or_cancel_a_run() {
 #[test]
 fn petitions_are_scoped_to_owner() {
     let (h, _mail) = mock_triage();
-    let a = agent(&h, "alpha", &["inbox-triage"]);
-    let b = agent(&h, "beta", &["inbox-triage"]);
+    let a = agent(&h, "alpha", &["inbox-triage", "classify-message"]);
+    let b = agent(&h, "beta", &["inbox-triage", "classify-message"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
     signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
     assert_eq!(h.petitions(), 1);
@@ -129,7 +129,7 @@ fn petitions_are_scoped_to_owner() {
 #[test]
 fn petition_list_names_the_summons_familiar() {
     let (h, _mail) = mock_triage();
-    let a = agent(&h, "alpha", &["inbox-triage"]);
+    let a = agent(&h, "alpha", &["inbox-triage", "classify-message"]);
     let fam_run = signed(
         &h,
         &a,
@@ -355,7 +355,7 @@ fn revoked_familiar_refused_next_request() {
 #[test]
 fn no_private_key_material_outside_key_files() {
     let (h, _mail) = mock_triage();
-    let a = agent(&h, "alpha", &["inbox-triage"]);
+    let a = agent(&h, "alpha", &["inbox-triage", "classify-message"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
     signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
     let _ = signed(&h, &Agent { key: crate::keys::generate() }, "rituals", json!({}));

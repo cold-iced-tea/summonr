@@ -1742,7 +1742,14 @@ fn org_grants_require_both_the_charter_scope_and_the_reviewed_hash() {
     let granted = signed_call(&h.core, &reviewer, "grant", grant("Inbox")).unwrap();
     assert_eq!(granted["hash"], initial["hash"]);
     std::fs::write(&file, definition("second").to_string()).unwrap();
-    let replaced = signed_call(&h.core, &admin, "inscribe", json!({"path":file,"replace":true})).unwrap();
+    // Operators cannot read host paths via `inscribe FILE` (N15); owner updates it.
+    assert_eq!(
+        signed_call(&h.core, &admin, "inscribe", json!({"path":file,"replace":true}))
+            .unwrap_err()
+            .exit,
+        4
+    );
+    let replaced = h.call("inscribe", json!({"path":file,"replace":true})).unwrap();
     let hash = replaced["hash"].as_str().unwrap();
     assert!(h.core.grants_for("reviewed", hash).unwrap().is_empty());
     let confirm = |hash: &Value| signed_call(&h.core, &reviewer, "grant_confirm", json!({

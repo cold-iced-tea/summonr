@@ -291,7 +291,6 @@ fn normalize_grant(need: &Grant) -> Grant {
 impl Core {
     /// Single authorization gate for every principal and every act, implemented
     /// over today's stores through per-principal adapters (Phase 1).
-    #[allow(dead_code)] // Wired into entry points and runtime in Tasks 4-7.
     pub(crate) fn authorize(&self, who: &PrincipalId, act: &Act<'_>) -> Result<(), RpcErr> {
         #[cfg(test)]
         AUTHORIZE_CALLS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
@@ -470,6 +469,18 @@ impl Core {
         names
     }
 
+    /// Every child ritual name reachable in `def`'s call tree, recursively,
+    /// reading each child from the saved definitions at its pinned version
+    /// (bounded by `max_depth` and cycle-safe).
+    pub(crate) fn call_tree(&self, def: &crate::ritual::Ritual) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut visited = HashSet::new();
+        let max_depth = self.cfg.max_depth();
+        self.collect_call_tree_steps(&def.steps, 0, max_depth, &mut visited, &mut names);
+        self.collect_call_tree_steps(&def.finally, 0, max_depth, &mut visited, &mut names);
+        names
+    }
+
     fn collect_call_tree_steps(
         &self,
         steps: &[Step],
@@ -559,7 +570,8 @@ impl Core {
             Act::Pact { .. } => Err(deny("unsigned agent may not use pacts")),
             Act::Save { .. } => Err(deny("unsigned agent may not save rituals")),
             Act::Grant { .. } => Err(deny("unsigned agent may not manage grants")),
-            Act::Run { .. } | Act::Op { .. } | Act::Model { .. } | Act::Attune { .. } => Ok(()),
+            Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
+            Act::Run { .. } | Act::Model { .. } | Act::Attune { .. } => Ok(()),
         }
     }
 
@@ -707,6 +719,8 @@ impl Core {
             }
             Act::Save { ritual } => {
                 if org_active {
+                    self.org_allows(&principal, OrgPerm::Rpc("inscribe"))
+                        .map_err(deny)?;
                     self.org_allows(&principal, OrgPerm::Ritual(ritual))
                         .map_err(deny)
                 } else if role.allows("inscribe")

@@ -232,6 +232,15 @@ impl Core {
 
     pub(super) fn proposal_decide(&self, params: Value, accept: bool) -> Result<Value, RpcErr> {
         let Id { id } = decode(params)?;
+        if accept {
+            let who = principal::require_principal()?;
+            return self.save_ritual_as(&who, inscribe::SaveSource::Proposal { id: &id });
+        }
+        self.proposal_decide_inner(&id, false)
+    }
+
+    pub(super) fn proposal_decide_inner(&self, id: &str, accept: bool) -> Result<Value, RpcErr> {
+        let id = id.to_string();
         let status = if accept { "accepted" } else { "rejected" };
         let mut db = self.db.lock().unwrap();
         let tx = db
@@ -286,16 +295,52 @@ impl Core {
         }
 
         if accept {
-            let occupied: bool = tx.query_row(
+            let direct_occupied: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM rituals WHERE name=?1)
                      OR EXISTS (SELECT 1 FROM ritual_removals WHERE name=?1)
-                     OR EXISTS (SELECT 1 FROM grants WHERE ritual=?1)
-                     OR EXISTS (SELECT 1 FROM familiars, json_each(familiars.allowed) WHERE json_each.value=?1)
-                     OR EXISTS (SELECT 1 FROM rbac_role_permissions WHERE resource_type='ritual' AND resource_pattern=?1)",
+                     OR EXISTS (SELECT 1 FROM grants WHERE ritual=?1)",
                 [&name],
                 |row| row.get(0),
             ).map_err(storage_error)?;
-            if occupied {
+            let familiar_occupied = if direct_occupied {
+                true
+            } else {
+                let mut st = tx
+                    .prepare("SELECT json_each.value FROM familiars, json_each(familiars.allowed)")
+                    .map_err(storage_error)?;
+                let mut rows = st.query([]).map_err(storage_error)?;
+                let mut hit = false;
+                while let Some(row) = rows.next().map_err(storage_error)? {
+                    let pat: String = row.get(0).map_err(storage_error)?;
+                    if pat != "*"
+                        && !pat.starts_with("pact:")
+                        && !pat.starts_with("attune:")
+                        && crate::scope::pattern_covers(&pat, &name)
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            };
+            let rbac_occupied = if familiar_occupied {
+                true
+            } else {
+                let mut st = tx
+                    .prepare("SELECT resource_pattern FROM rbac_role_permissions WHERE resource_type='ritual'")
+                    .map_err(storage_error)?;
+                let mut rows = st.query([]).map_err(storage_error)?;
+                let mut hit = false;
+                while let Some(row) = rows.next().map_err(storage_error)? {
+                    let pat: String = row.get(0).map_err(storage_error)?;
+                    if pat != "*" && crate::scope::pattern_covers(&pat, &name) {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            };
+            if direct_occupied || familiar_occupied || rbac_occupied {
                 return Err(RpcErr::conflict(format!(
                     "cannot accept proposal for `{name}`: the name already has a saved ritual, an effaced one, or name-scoped authority"
                 )));

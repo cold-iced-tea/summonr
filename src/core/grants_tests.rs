@@ -2283,6 +2283,9 @@ fn grant_transaction_rechecks_pure_raise_when_presence_skipped() {
         "hold": "always"
     });
     // No prior row at current hash -> presence_skipped=true MUST be refused inside the tx.
+    let _owner = crate::core::principal::PrincipalGuard::enter(
+        crate::core::principal::PrincipalId::Owner,
+    );
     let err = home
         .core
         .grant_for_hash_checked(raise_params.clone(), None, true)
