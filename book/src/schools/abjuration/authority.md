@@ -22,6 +22,8 @@ Connection facts (UID, PID, socket) are recorded as audit context and are never 
 
 Two layers of authority always apply together: what the **code** may do (standing grants bound to the ritual's content hash, with approval floors) and what the **principal** may do (`Act::Rpc`, `Act::Run`, `Act::Save`, `Act::Grant` / `Act::GrantStored`, `Act::Op`, `Act::Model`, `Act::Pact`, `Act::Attune`, `Act::ReadPath`, and `Act::See`). Neither layer can widen the other, and revoking a principal (or narrowing its charter) takes effect immediately at the next operation or held-write apply.
 
+All authority decisions go through `Core::authorize` in `src/core/principal.rs`; `scripts/check_authority.py` enforces this in CI across `src/**/*.rs`, and new allowlist entries may be added only with a ledgered reason.
+
 ## Standing grants (`summonr allow`)
 
 Every non-pure **reagent** (scoped tool family: `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, `trial`, `mcp`, `wasm`) starts with zero permissions. To let a ritual call an operation, the owner issues a **grant** naming:
