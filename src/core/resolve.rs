@@ -183,18 +183,11 @@ impl Core {
             let hash = ritual::content_hash(&def);
             (def, 0, hash)
         } else {
-            let (v, h, d) =
-                self.load_ritual(&spec.target, spec.version)?
-                    .ok_or_else(|| match spec.version {
-                        Some(v) => RpcErr::not_found(format!(
-                            "ritual `{}` has no version {v}",
-                            spec.target
-                        )),
-                        None => RpcErr::not_found(format!(
-                            "no ritual `{}` in the grimoire; `summonr grimoire` lists them",
-                            spec.target
-                        )),
-                    })?;
+            let (v, h, d) = self
+                .load_ritual(&spec.target, spec.version)?
+                .ok_or_else(|| {
+                    self.missing_ritual_or_version(&spec.target, spec.version, spec.caller.is_empty())
+                })?;
             (d, v, h)
         };
         self.resolve_definition(spec, def, version, hash, true)

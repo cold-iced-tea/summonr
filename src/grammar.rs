@@ -126,15 +126,19 @@ pub struct ParseError {
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "argument {} (`{}`): {}",
-            self.pos + 1,
-            self.token,
-            self.msg
-        )?;
+        if self.token.is_empty() {
+            write!(f, "{}", self.msg)?;
+        } else if self.msg.contains(&format!("`{}`", self.token)) {
+            write!(f, "{} (argument {})", self.msg, self.pos + 1)?;
+        } else {
+            write!(f, "`{}`: {} (argument {})", self.token, self.msg, self.pos + 1)?;
+        }
         if !self.hint.is_empty() {
-            write!(f, "\n  valid form: {}", self.hint)?;
+            if self.hint.starts_with("summonr help") {
+                write!(f, "\n  run `{}`", self.hint)?;
+            } else {
+                write!(f, "\n  usage: {}", self.hint)?;
+            }
         }
         Ok(())
     }
@@ -897,6 +901,130 @@ pub fn canonical_verb(word: &str) -> Option<&'static str> {
         .map(|(r, _, _, _)| *r)
 }
 
+const SUBCOMMAND_SUGGESTIONS: &[(&str, &str)] = &[
+    ("status", "summonr core status"),
+    ("restart", "summonr core restart"),
+    ("ps", "summonr circle"),
+    ("summons", "summonr circle"),
+    ("running", "summonr circle"),
+    ("active", "summonr circle"),
+    ("describe", "summonr grimoire read NAME"),
+    ("read", "summonr grimoire read NAME"),
+    ("export", "summonr dataset export FILE"),
+    ("mark", "summonr chain mark"),
+    ("accept", "summonr offering accept ID"),
+    ("reject", "summonr offering reject ID"),
+    ("enroll", "summonr presence enroll"),
+    ("charter", "summonr org charter"),
+    ("admit", "summonr org admit"),
+    ("activate", "summonr org activate"),
+    ("tree", "summonr org tree"),
+];
+
+/// Suggest the nearest real command (including two-word forms) for an unknown
+/// first argument, using the shared `did_you_mean` matcher.
+pub fn suggest_command(input: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
+    if let Some((_, cmd)) = SUBCOMMAND_SUGGESTIONS.iter().find(|(k, _)| *k == lower) {
+        return Some((*cmd).to_string());
+    }
+    let verb_candidates = VERBS.iter().flat_map(|(r, p, _, _)| {
+        std::iter::once(*r).chain((!p.is_empty()).then_some(*p))
+    });
+    if let Some(verb) = crate::util::did_you_mean(&lower, verb_candidates) {
+        return Some(format!("summonr {verb}"));
+    }
+    let sub_candidates = SUBCOMMAND_SUGGESTIONS.iter().map(|(k, _)| *k);
+    if let Some(sub) = crate::util::did_you_mean(&lower, sub_candidates) {
+        if let Some((_, cmd)) = SUBCOMMAND_SUGGESTIONS.iter().find(|(k, _)| *k == sub) {
+            return Some((*cmd).to_string());
+        }
+    }
+    None
+}
+
+const FLAGS: &[&str] = &[
+    "help",
+    "model",
+    "set",
+    "arg",
+    "arg-file",
+    "name",
+    "task",
+    "json",
+    "wait",
+    "timeout",
+    "from",
+    "select",
+    "all",
+    "on",
+    "under",
+    "into",
+    "version",
+    "replace",
+    "dry-run",
+    "against",
+    "record",
+    "replay",
+    "simulate",
+    "baseline",
+    "live",
+    "brief",
+    "cancel-on-drop",
+    "key",
+    "presence",
+    "url",
+    "via",
+    "socket",
+    "children",
+    "recursive",
+    "tsa-ca",
+    "pact",
+    "attune",
+    "reason",
+    "file",
+    "schema",
+    "session",
+    "format",
+];
+
+fn scoped_clauses_for(verb: &str, sub: Option<&str>) -> &'static [&'static str] {
+    match verb {
+        "grant" => &["confirm", "hash", "diff", "hold", "warded", "targets"],
+        "inscribe" => &["check-all"],
+        "fence" => &["pending"],
+        "graveyard" => &["limit", "before"],
+        "invoke" | "rehearse" => &["strict"],
+        "petition" => {
+            if sub == Some("permit") {
+                &["through", "unbound"]
+            } else {
+                &["through"]
+            }
+        }
+        "demo" => &["yes", "repo", "since", "boundaries", "benchmark"],
+        "exhume" => &["ritual", "since", "until", "outcome", "fingerprints-only"],
+        "org" if sub == Some("charter") => ORG_CHARTER_KEYWORDS,
+        _ => &[],
+    }
+}
+
+fn suggest_flag(verb: &str, sub: Option<&str>, name: &str) -> Option<&'static str> {
+    let candidates = scoped_clauses_for(verb, sub)
+        .iter()
+        .copied()
+        .chain(FLAGS.iter().copied());
+    crate::util::did_you_mean(name, candidates)
+}
+
+fn suggest_keyword(verb: &str, sub: Option<&str>, name: &str) -> Option<&'static str> {
+    let candidates = scoped_clauses_for(verb, sub)
+        .iter()
+        .copied()
+        .chain(KEYWORDS.iter().copied());
+    crate::util::did_you_mean(name, candidates)
+}
+
 fn plain_verb(canonical: &str) -> &str {
     VERBS
         .iter()
@@ -1007,7 +1135,7 @@ fn set_once<T>(
 fn split_assignment(tok: &str, cur: &Cur, pos: usize) -> Result<(String, String), ParseError> {
     match tok.split_once('=') {
         Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
-        _ => Err(cur.err(pos, "expected an assignment", "name=value")),
+        _ => Err(cur.err(pos, "write assignments as `name=value`", "name=value")),
     }
 }
 
@@ -1033,7 +1161,7 @@ fn assignments(
         }
     }
     if found.is_empty() {
-        return Err(cur.err(clause_pos, "expects at least one assignment", hint));
+        return Err(cur.err(clause_pos, "give at least one `name=value` assignment", hint));
     }
     for (pos, (k, v)) in found {
         if into.insert(k.clone(), v).is_some() {
@@ -1058,20 +1186,20 @@ fn value(
     match cur.peek() {
         Some(t) if is_flag && t.starts_with('-') && t.len() > 1 => Err(cur.err(
             cur.i,
-            "a value beginning with `-` must be attached",
+            "a value starting with `-` must be attached with `=`",
             format!("{}=VALUE", cur.a[clause_pos]),
         )),
         Some(t) => {
             cur.next();
             Ok(t.to_string())
         }
-        None => Err(cur.err(clause_pos, "expects a value", hint)),
+        None => Err(cur.err(clause_pos, "give a value after this clause", hint)),
     }
 }
 
 fn number(s: &str, cur: &Cur, pos: usize) -> Result<u32, ParseError> {
     s.parse()
-        .map_err(|_| cur.err(pos, format!("`{s}` is not a version number"), "version 3"))
+        .map_err(|_| cur.err(pos, format!("`{s}` isn't a version number; give a positive integer"), "version 3"))
 }
 
 pub fn parse(args: &[String]) -> Result<Op, ParseError> {
@@ -1087,14 +1215,22 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     let mut cur = Cur { a: args, i: 0, verb: "", clauses: BTreeMap::new() };
     let mut op = Op::default();
     let Some(first) = cur.next() else {
-        return Err(cur.err(0, "no command given", "summonr help"));
+        return Err(cur.err(0, "no command given; run `summonr help` to list commands", "summonr help"));
     };
     let verb = match first {
         "--help" | "-h" => "help",
         "--version" | "-V" => "version",
-        other => canonical_verb(other).ok_or_else(|| {
-            let hint = if other == "describe" { "summonr grimoire read NAME" } else { "summonr help" };
-            cur.err(0, "unknown command", hint)
+        other => canonical_verb(other).ok_or_else(|| match suggest_command(other) {
+            Some(cmd) => cur.err(
+                0,
+                format!("unknown command `{other}`; did you mean `{cmd}`?"),
+                cmd,
+            ),
+            None => cur.err(
+                0,
+                format!("unknown command `{other}`; run `summonr help` to list commands"),
+                "summonr help",
+            ),
         })?,
     };
     cur.verb = verb;
@@ -1113,7 +1249,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
         return parse_help_invocation(args, 1 + rel, &mut cur, op, executable);
     }
     if first == "dataset" && cur.next() != Some("export") {
-        return Err(cur.err(1, "expected dataset export", "dataset export FILE"));
+        return Err(cur.err(1, "`dataset` only supports `export`; run `summonr dataset export FILE`", "dataset export FILE"));
     }
     if let Some(dd) = dashdash {
         op.argv = args[dd + 1..].to_vec();
@@ -1144,7 +1280,7 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
                         } else {
                             return Err(cur.err(
                                 cur.i,
-                                format!("expected {what}, found the clause {t}"),
+                                format!("give {what} before the clause `{t}`"),
                                 format!("{first} NAME"),
                             ));
                         }
@@ -1262,7 +1398,7 @@ fn validate_command_constraints(
                 if op.positionals.len() != 1 || dashdash.is_none() || op.argv.is_empty() {
                     return Err(cur.err(
                         last,
-                        "expected `-- CMD [ARGS...]` after familiar name",
+                        "add `-- CMD [ARGS...]` after the familiar name",
                         "summonr launch NAME -- CMD",
                     ));
                 }
@@ -1270,7 +1406,7 @@ fn validate_command_constraints(
             None => {
                 return Err(cur.err(
                     0,
-                    "expected familiar name (`-- CMD`), `list`, `end ID`, or `check [NAME]`",
+                    "give a familiar name (`-- CMD`), `list`, `end ID`, or `check [NAME]`",
                     "summonr launch NAME -- CMD",
                 ));
             }
@@ -1279,7 +1415,7 @@ fn validate_command_constraints(
     if op.timeout.is_some() && !op.wait && op.verb != "await" {
         return Err(cur.err(
             cur.clause_index("within"),
-            "a wait timeout needs a wait",
+            "a wait timeout needs a waiting command; add `--wait` or `then return`",
             "then return json within 5m",
         ));
     }
@@ -1287,7 +1423,7 @@ fn validate_command_constraints(
         if s.all && !s.select.is_empty() {
             return Err(cur.err(
                 last,
-                format!("reagent `{}` has both `all` and a selection", s.reagent),
+                format!("reagent `{}` cannot have both `all` and a tool selection; choose one", s.reagent),
                 "",
             ));
         }
@@ -1404,11 +1540,26 @@ fn validate_command_constraints(
     if let Some((max, why)) = positional_limit(verb, typed, op) {
         if let Some(word) = op.positionals.get(max) {
             // Positionals occupy a contiguous prefix immediately after the verb.
+            // Never suggest keyword clauses for commands that don't take them
+            // (e.g. `summonr help org tree` must not suggest `then`).
+            let takes_clauses = !matches!(
+                verb,
+                "help" | "version" | "core" | "identity" | "satchel" | "circle"
+            );
+            if takes_clauses {
+                if let Some(cand) = suggest_keyword(verb, cur.subcommand(), word) {
+                    return Err(cur.err(
+                        positional_start + max,
+                        format!("`{word}` isn't a clause of `{typed}` (did you mean `{cand}`?)"),
+                        format!("summonr help {typed}"),
+                    ));
+                }
+            }
             return Err(cur.err(positional_start + max, format!("unexpected word `{word}`: {why}"), ""));
         }
     }
     if verb == "exhume" && op.positionals.is_empty() {
-        return Err(cur.err(last, "give an output file", "dataset export FILE"));
+        return Err(cur.err(last, "give an output file for the dataset export", "dataset export FILE"));
     }
     if verb == "org" {
         let sub = op.positionals.first().map(String::as_str);
@@ -1517,7 +1668,7 @@ fn validate_command_constraints(
     }
     if op.positionals.is_empty() && !op.check_all && !(verb == "banish" && op.all) {
         if let Some(what) = required_target_kind(verb) {
-            return Err(cur.err(usize::from(args_len > 1), format!("this command needs {what}"), ""));
+            return Err(cur.err(usize::from(args_len > 1), format!("`{typed}` needs {what}"), ""));
         }
     }
     Ok(())
@@ -1678,7 +1829,13 @@ fn parse_clauses(
                 "hold" if cur.verb == "grant" => "warded",
                 name if cur.allows_scoped_clause(name) => name,
                 _ => {
-                    return Err(cur.err(pos, "unknown flag", "summonr help"));
+                    let typed = typed_verb(cur, cur.verb);
+                    let hint = format!("summonr help {typed}");
+                    let msg = match suggest_flag(cur.verb, cur.subcommand(), name) {
+                        Some(cand) => format!("`{tok}` isn't a clause of `{typed}` (did you mean `--{cand}`?)"),
+                        None => format!("`{tok}` isn't a clause of `{typed}`; run `summonr help {typed}` to list its clauses"),
+                    };
+                    return Err(cur.err(pos, msg, hint));
                 }
             }
         } else if tok == "-h" {
@@ -1699,7 +1856,13 @@ fn parse_clauses(
                 format!("--select {first},{tok}"),
             ));
         } else {
-            return Err(cur.err(pos, "expected a clause here", "summonr help"));
+            let typed = typed_verb(cur, cur.verb);
+            let hint = format!("summonr help {typed}");
+            let msg = match suggest_keyword(cur.verb, cur.subcommand(), tok) {
+                Some(cand) => format!("`{tok}` isn't a clause of `{typed}` (did you mean `{cand}`?)"),
+                None => format!("`{tok}` isn't a clause of `{typed}`; run `summonr help {typed}` to list its clauses"),
+            };
+            return Err(cur.err(pos, msg, hint));
         };
         cur.clauses.insert(clause, pos);
 
@@ -1935,7 +2098,11 @@ fn parse_scope_clause(
         }
         "selecting" => {
             if !*scope_open {
-                return Err(cur.err(pos, "no reagent scope is open", "from mail selecting read"));
+                return Err(cur.err(
+                    pos,
+                    "open a reagent scope with `from REAGENT` (`--from`) before selecting tools",
+                    "from mail selecting read",
+                ));
             }
             let mut names: Vec<String> = Vec::new();
             if is_flag {
@@ -1952,7 +2119,7 @@ fn parse_scope_clause(
                 }
             }
             if names.is_empty() {
-                return Err(cur.err(pos, "expects at least one tool name", "selecting read search"));
+                return Err(cur.err(pos, "name at least one tool to select", "selecting read search"));
             }
             let scope = op.scopes.last_mut().unwrap();
             for n in names {
@@ -1968,7 +2135,11 @@ fn parse_scope_clause(
             } else if matches!(op.verb.as_str(), "petition" | "banish" | "help" | "fence") {
                 op.all = true;
             } else {
-                return Err(cur.err(pos, "no reagent scope is open", "from mail all"));
+                return Err(cur.err(
+                    pos,
+                    "open a reagent scope with `from REAGENT` (`--from`) before `all`",
+                    "from mail all",
+                ));
             }
         }
         "version" => {
@@ -2368,7 +2539,7 @@ mod tests {
         assert_eq!(e.hint, "--select list,read_text");
         assert!(p("allow r --from file --select list,read_text").is_ok());
         // Elsewhere a stray word keeps the general message.
-        assert!(p("allow r --from file stray").unwrap_err().msg.contains("expected a clause"));
+        assert!(p("allow r --from file stray").unwrap_err().msg.contains("isn't a clause of `allow`"));
     }
 
     #[test]
@@ -2703,18 +2874,18 @@ mod tests {
                 assert_eq!(e.token, clause, "{cmd}: {e:?}");
                 assert_eq!(
                     e.msg,
-                    format!("expected a ritual name, found the clause {clause}"),
+                    format!("give a ritual name before the clause `{clause}`"),
                     "{cmd}: {e:?}"
                 );
             }
         }
         // Also refused on rehearse, stop/banish, and stray keyword after flags.
         let e = p("rehearse given count=10").unwrap_err();
-        assert_eq!(e.msg, "expected a ritual name, found the clause given");
+        assert_eq!(e.msg, "give a ritual name before the clause `given`");
         let e = p("banish returning json").unwrap_err();
-        assert_eq!(e.msg, "expected a summon ID, found the clause returning");
+        assert_eq!(e.msg, "give a summon ID before the clause `returning`");
         let e = p("stop returning json").unwrap_err();
-        assert_eq!(e.msg, "expected a summon ID, found the clause returning");
+        assert_eq!(e.msg, "give a summon ID before the clause `returning`");
         assert!(p("run --arg count=10 given").is_err());
         assert!(p("invoke given count=10").is_err());
         // Optional-target verbs (`summon`/`session`) and `banish all` keep working.
@@ -2753,10 +2924,10 @@ mod tests {
     #[test]
     fn words_after_help_follow_normal_clause_errors_in_both_spellings() {
         for (kw, fl, needle) in [
-            ("invoke --help extra", "run --help extra", "expected a clause"),
+            ("invoke --help extra", "run --help extra", "isn't a clause of"),
             ("invoke --help --help", "run --help --help", "more than once"),
             ("invoke -h -h", "run --help -h", "more than once"),
-            ("invoke --help --help-cases-unknown", "run --help --help-cases-unknown", "unknown flag"),
+            ("invoke --help --help-cases-unknown", "run --help --help-cases-unknown", "isn't a clause of"),
             ("invoke --help returning json returning json", "run --help --json --json", "more than once"),
             ("invoke --json --help --json", "run --json --help --json", "more than once"),
             ("invoke --help=1", "run --help=1", "does not take a value"),
@@ -2777,6 +2948,72 @@ mod tests {
             assert_eq!(a, b, "{kw} vs {fl}");
             assert!(a.help);
         }
+    }
+
+    #[test]
+    fn unknown_verb_suggests_nearest_command_and_two_word_forms() {
+        let e = p("status").unwrap_err();
+        assert!(e.msg.contains("did you mean `summonr core status`?"), "{e:?}");
+        let rendered = e.to_string();
+        assert!(!rendered.starts_with("argument "), "{rendered}");
+        assert!(rendered.contains("(argument 1)"), "{rendered}");
+        assert!(rendered.contains("usage: summonr core status"), "{rendered}");
+
+        for cmd in ["ps", "summons"] {
+            let e = p(cmd).unwrap_err();
+            assert!(e.msg.contains("did you mean `summonr circle`?"), "{cmd}: {e:?}");
+        }
+
+        for (typo, expected) in [
+            ("inscrib", "summonr inscribe"),
+            ("grimoir", "summonr grimoire"),
+            ("banis", "summonr banish"),
+        ] {
+            let e = p(typo).unwrap_err();
+            assert!(
+                e.msg.contains(&format!("did you mean `{expected}`?")),
+                "{typo}: {e:?}"
+            );
+        }
+
+        let e = p("xyzzyplugh").unwrap_err();
+        assert!(!e.msg.contains("did you mean"), "{e:?}");
+        assert!(e.msg.contains("summonr help"), "{e:?}");
+        assert_eq!(e.hint, "summonr help");
+        assert!(e.to_string().contains("\n  run `summonr help`"), "{e}");
+
+        // Authority commands are never suggested for mistyped top-level words.
+        for word in ["permit", "deny", "emend", "correct"] {
+            let e = p(word).unwrap_err();
+            assert!(!e.msg.contains("petition"), "{word}: {e:?}");
+        }
+
+        // Subcommand slots on `help` never suggest unrelated keywords like `then`.
+        let e = p("help org tree").unwrap_err();
+        assert!(!e.msg.contains("did you mean"), "{e:?}");
+        assert!(!e.msg.contains("then"), "{e:?}");
+    }
+
+    #[test]
+    fn unknown_clause_suggests_nearest_flag_or_keyword() {
+        let e = p("allow r --frm file").unwrap_err();
+        assert!(
+            e.msg.contains("`--frm` isn't a clause of `allow` (did you mean `--from`?)"),
+            "{e:?}"
+        );
+        let rendered = e.to_string();
+        assert!(!rendered.starts_with("argument "), "{rendered}");
+        assert!(rendered.contains("(argument 3)"), "{rendered}");
+
+        let e = p("invoke r givn x=1").unwrap_err();
+        assert!(
+            e.msg.contains("`givn` isn't a clause of `invoke` (did you mean `given`?)"),
+            "{e:?}"
+        );
+
+        let e = p("allow r --zzzzz").unwrap_err();
+        assert!(!e.msg.contains("did you mean"), "{e:?}");
+        assert!(e.msg.contains("summonr help allow"), "{e:?}");
     }
 
     #[test]

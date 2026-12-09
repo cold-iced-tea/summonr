@@ -754,3 +754,116 @@ fn run_id_prefix_respects_caller_boundary_and_refuses_ambiguity() {
     // Sanity check: id_b still resolves by its own prefix for beta.
     assert_eq!(signed(&h, &b, "get", json!({"summon": &id_b[..10]})).unwrap()["id"], id_b);
 }
+
+#[test]
+fn restricted_caller_suggestions_never_leak_foreign_summons_or_rituals() {
+    let h = home();
+    let a = agent(&h, "alpha", &["total-receipt"]);
+    let b = agent(&h, "beta", &["total-receipt"]);
+
+    // Seed owner, alpha (root + child), and beta summons directly in storage.
+    let owner_id = "s-11111111000000000000000000000001";
+    let alpha_root = "s-22222222000000000000000000000001";
+    let alpha_child = "s-22222222aaaaaaaaaaaaaaaaaaaa0008";
+    let beta_root = "s-33333333000000000000000000000001";
+    {
+        let db = h.core.db.lock().unwrap();
+        for (sid, parent, fam) in [
+            (owner_id, None, None),
+            (alpha_root, None, Some("familiar:alpha")),
+            (alpha_child, Some(alpha_root), None),
+            (beta_root, None, Some("familiar:beta")),
+        ] {
+            db.execute(
+                "INSERT INTO summons (id, parent, ritual, version, hash, model, status, outcome, started, ended, done, total, requests, tokens, inputs, essence, familiar)
+                 VALUES (?1, ?2, 'total-receipt', 1, 'h', 'mock/keyword', 'ended', 'returned', 1, 2, 1, 1, 0, 0, '{}', '{}', ?3)",
+                rusqlite::params![sid, parent, fam],
+            )
+            .unwrap();
+        }
+    }
+
+    // Signed familiar gets suggestions for its own root and child summons.
+    let own_root_err = signed(&h, &a, "get", json!({"summon": "s-22222222000000000000000000000002"})).unwrap_err();
+    assert_eq!(own_root_err.code, "not_found");
+    assert!(own_root_err.message.contains("did you mean `s-22222222000000000000000000000001`?"), "{own_root_err:?}");
+
+    let own_child_err = signed(&h, &a, "get", json!({"summon": "s-22222222aaaaaaaaaaaaaaaaaaaa0009"})).unwrap_err();
+    assert_eq!(own_child_err.code, "not_found");
+    assert!(own_child_err.message.contains("did you mean `s-22222222aaaaaaaaaaaaaaaaaaaa0008`?"), "{own_child_err:?}");
+
+    // Signed familiar NEVER gets another familiar's or the owner's summon as a suggestion.
+    let foreign_beta = signed(&h, &a, "get", json!({"summon": "s-33333333000000000000000000000002"})).unwrap_err();
+    assert_eq!(foreign_beta.code, "not_found");
+    assert!(!foreign_beta.message.contains("did you mean"), "{foreign_beta:?}");
+    assert!(!foreign_beta.message.contains(beta_root), "{foreign_beta:?}");
+
+    let foreign_owner = signed(&h, &a, "get", json!({"summon": "s-11111111000000000000000000000002"})).unwrap_err();
+    assert_eq!(foreign_owner.code, "not_found");
+    assert!(!foreign_owner.message.contains("did you mean"), "{foreign_owner:?}");
+    assert!(!foreign_owner.message.contains(owner_id), "{foreign_owner:?}");
+
+    // Beta also cannot see alpha's child summon.
+    let beta_sees_alpha = signed(&h, &b, "get", json!({"summon": "s-22222222aaaaaaaaaaaaaaaaaaaa0009"})).unwrap_err();
+    assert_eq!(beta_sees_alpha.code, "not_found");
+    assert!(!beta_sees_alpha.message.contains("did you mean"), "{beta_sees_alpha:?}");
+
+    // Unrestricted local owner still gets summon suggestions.
+    let owner_err = h.call("get", json!({"summon": "s-11111111000000000000000000000002"})).unwrap_err();
+    assert_eq!(owner_err.code, "not_found");
+    assert!(owner_err.message.contains(&format!("did you mean `{owner_id}`?")), "{owner_err:?}");
+
+    // Agent branch in drill_inline_as never leaks saved ritual names.
+    let agent_drill = h
+        .core
+        .drill_inline_as(
+            json!({"ritual": "total-receip", "cases": {"drill": "d", "ritual": "total-receip", "cases": []}}),
+            Some(("familiar:alpha", &[])),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(agent_drill.code, "not_found");
+    assert!(!agent_drill.message.contains("did you mean"), "{agent_drill:?}");
+    assert!(!agent_drill.message.contains("total-receipt"), "{agent_drill:?}");
+
+    // Named-caller path in resolve never leaks saved ritual names (with or without version).
+    for version in [None, Some(2)] {
+        let spec = crate::core::Spec {
+            target: "total-receip".into(),
+            version,
+            cwd: h.core.paths.config.display().to_string(),
+            caller: "familiar:alpha".into(),
+            ..Default::default()
+        };
+        let err = h.core.resolve(&spec).err().unwrap();
+        assert_eq!(err.code, "not_found");
+        assert!(!err.message.contains("did you mean"), "{err:?}");
+        assert!(!err.message.contains("total-receipt"), "{err:?}");
+    }
+
+    // Unrestricted owner path in resolve suggests on missing ritual (even with version),
+    // and reports missing version only when the ritual actually exists.
+    for version in [None, Some(2)] {
+        let spec = crate::core::Spec {
+            target: "total-receip".into(),
+            version,
+            cwd: h.core.paths.config.display().to_string(),
+            ..Default::default()
+        };
+        let err = h.core.resolve(&spec).err().unwrap();
+        assert_eq!(err.code, "not_found");
+        assert!(err.message.contains("did you mean `total-receipt`?"), "{err:?}");
+    }
+    let bad_ver = h
+        .core
+        .resolve(&crate::core::Spec {
+            target: "total-receipt".into(),
+            version: Some(99),
+            cwd: h.core.paths.config.display().to_string(),
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+    assert_eq!(bad_ver.code, "not_found");
+    assert_eq!(bad_ver.message, "ritual `total-receipt` has no version 99");
+}

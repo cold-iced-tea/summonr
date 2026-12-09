@@ -311,12 +311,30 @@ impl Core {
         rows.collect::<Result<Vec<_>, _>>().map(Value::Array).map_err(sql)
     }
 
+    fn no_familiar_err_in(db: &Connection, name: &str) -> RpcErr {
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM familiars WHERE revoked IS NULL ORDER BY name")
+            .and_then(|mut st| {
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        if let Some(near) = crate::util::did_you_mean(name, names.iter().map(String::as_str)) {
+            return RpcErr::not_found(format!(
+                "no active familiar `{name}`; did you mean `{near}`?"
+            ));
+        }
+        RpcErr::not_found(format!(
+            "no active familiar `{name}`; run `summonr familiar list` to list them"
+        ))
+    }
+
     fn allowed_of(db: &Connection, name: &str) -> Result<Vec<String>, RpcErr> {
         let raw: Option<String> = db
             .query_row("SELECT allowed FROM familiars WHERE name=?1 AND revoked IS NULL", params![name], |r| r.get(0))
             .optional()
             .map_err(sql)?;
-        let raw = raw.ok_or_else(|| RpcErr::not_found(format!("no active familiar `{name}`")))?;
+        let raw = raw.ok_or_else(|| Self::no_familiar_err_in(db, name))?;
         Ok(serde_json::from_str(&raw).unwrap_or_default())
     }
 
@@ -341,7 +359,7 @@ impl Core {
         if allow {
             for r in &entries[..ritual_count] {
                 if self.load_ritual(r, None)?.is_none() {
-                    return Err(RpcErr::not_found(format!("no ritual `{r}` in the grimoire; nothing was allowed")));
+                    return Err(self.no_ritual_err(r, "; nothing was allowed"));
                 }
             }
         }
@@ -382,7 +400,7 @@ impl Core {
             .execute("UPDATE familiars SET revoked=?2 WHERE name=?1 AND revoked IS NULL", params![name, now_ms()])
             .map_err(sql)?;
         if n == 0 {
-            return Err(RpcErr::not_found(format!("no active familiar `{name}`")));
+            return Err(Self::no_familiar_err_in(&tx, &name));
         }
         self.audit_mutation(&tx, "familiar.revoke", &name, json!({"revoked": true}))?;
         tx.commit().map_err(sql)?;

@@ -309,6 +309,104 @@ impl Core {
         self.db.summons(filter, arg, limit, full)
     }
 
+    pub(super) fn no_ritual_err_in(db: &Connection, name: &str, suffix: &str) -> RpcErr {
+        let query = db
+            .prepare("SELECT DISTINCT name FROM rituals ORDER BY name")
+            .and_then(|mut st| {
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()
+            });
+        // Suggestion lookup is best-effort on an already-failing not-found path;
+        // on a query error, suggest nothing rather than masking not_found.
+        if let Ok(names) = query {
+            if let Some(near) = crate::util::did_you_mean(name, names.iter().map(String::as_str)) {
+                return RpcErr::not_found(format!(
+                    "no ritual `{name}` in the grimoire (saved rituals); did you mean `{near}`?{suffix}"
+                ));
+            }
+        }
+        if suffix.is_empty() {
+            RpcErr::not_found(format!(
+                "no ritual `{name}` in the grimoire (saved rituals); run `summonr grimoire` to list them"
+            ))
+        } else {
+            RpcErr::not_found(format!(
+                "no ritual `{name}` in the grimoire (saved rituals){suffix}"
+            ))
+        }
+    }
+
+    pub(super) fn no_ritual_err(&self, name: &str, suffix: &str) -> RpcErr {
+        let db = self.db.lock().unwrap();
+        Self::no_ritual_err_in(&db, name, suffix)
+    }
+
+    pub(super) fn missing_ritual_or_version(
+        &self,
+        name: &str,
+        version: Option<u32>,
+        suggest: bool,
+    ) -> RpcErr {
+        let db = self.db.lock().unwrap();
+        if let Some(v) = version {
+            let exists = matches!(
+                db.query_row("SELECT 1 FROM rituals WHERE name=?1 LIMIT 1", params![name], |_| Ok(()))
+                    .optional(),
+                Ok(Some(()))
+            );
+            if exists {
+                return RpcErr::not_found(format!("ritual `{name}` has no version {v}"));
+            }
+        }
+        if suggest {
+            Self::no_ritual_err_in(&db, name, "")
+        } else {
+            RpcErr::not_found(format!(
+                "no ritual `{name}` in the grimoire (saved rituals); run `summonr grimoire` to list them"
+            ))
+        }
+    }
+
+    pub(super) fn no_summon_err(&self, raw: &str, owner: Option<&str>) -> RpcErr {
+        let query = {
+            let db = self.db.lock().unwrap();
+            match owner {
+                None => db
+                    .prepare("SELECT id FROM summons ORDER BY started DESC LIMIT 200")
+                    .and_then(|mut st| {
+                        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    }),
+                Some(caller) => db
+                    .prepare(
+                        "WITH RECURSIVE tree(id, parent, depth) AS (\
+                             SELECT id, parent, 0 FROM summons WHERE parent IS NULL AND familiar = ?1 \
+                             UNION ALL \
+                             SELECT s.id, s.parent, t.depth + 1 \
+                             FROM summons s JOIN tree t ON s.parent = t.id \
+                             WHERE t.depth < 64\
+                         ) \
+                         SELECT s.id FROM summons s JOIN tree t ON s.id = t.id \
+                         ORDER BY s.started DESC LIMIT 200",
+                    )
+                    .and_then(|mut st| {
+                        let rows = st.query_map(params![caller], |r| r.get::<_, String>(0))?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    }),
+            }
+        };
+        // Suggestion lookup is best-effort on an already-failing not-found path;
+        // on a query error, suggest nothing rather than masking not_found.
+        if let Ok(ids) = query {
+            if let Some(near) = crate::util::did_you_mean(raw, ids.iter().map(String::as_str)) {
+                return RpcErr::not_found(format!("no summon `{raw}`; did you mean `{near}`?"));
+            }
+        }
+        RpcErr::not_found(format!(
+            "no summon `{raw}`; run `summonr circle` for active summons or `summonr graveyard` for ended ones"
+        ))
+    }
+
     /// Resolve a full summon ID or unique prefix (at least 8 hex characters, with
     /// or without `s-`). When `owner` is `Some(caller)`, only runs owned by that
     /// caller are considered so a prefix lookup never crosses an agent boundary.
@@ -317,11 +415,7 @@ impl Core {
         raw: &str,
         owner: Option<&str>,
     ) -> Result<String, RpcErr> {
-        let not_found = || {
-            RpcErr::not_found(format!(
-                "no summon `{raw}`; `summonr graveyard` lists ended summons"
-            ))
-        };
+        let not_found = || self.no_summon_err(raw, owner);
         let visible = |id: &str| match owner {
             None => true,
             Some(caller) => self.owner_of(id) == Some(Some(caller.to_string())),
@@ -389,11 +483,7 @@ impl Core {
             .summons("id = ?1", id, 1, true)?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                RpcErr::not_found(format!(
-                    "no summon `{id}`; `summonr graveyard` lists ended summons"
-                ))
-            })?;
+            .ok_or_else(|| self.no_summon_err(id, None))?;
         let root = self.root_of(id)?;
         value["cancellation_requested"] = json!(
             value["status"] != "ended"

@@ -56,6 +56,45 @@ pub(crate) fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Nearest match to `needle` within a small Levenshtein edit distance
+/// (1 for inputs of 4 chars or fewer, 2 for longer inputs, and at most a
+/// third of the longer word's length), or `None`.
+pub fn did_you_mean<'a>(
+    needle: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let a: Vec<char> = needle.chars().collect();
+    let max_dist = if a.len() <= 4 { 1 } else { 2 };
+    let mut best: Option<(&'a str, usize)> = None;
+    for cand in candidates {
+        let b: Vec<char> = cand.chars().collect();
+        if a.len().abs_diff(b.len()) > max_dist {
+            continue;
+        }
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut curr = vec![0; b.len() + 1];
+        for (i, ca) in a.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                curr[j + 1] = (prev[j + 1] + 1)
+                    .min(curr[j] + 1)
+                    .min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        let d = prev[b.len()];
+        if d > 0
+            && d <= max_dist
+            && d * 3 <= a.len().max(b.len())
+            && best.is_none_or(|(_, bd)| d < bd)
+        {
+            best = Some((cand, d));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
 /// Prefix of `s` at most `max_chars` Unicode scalar values long.
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() > max_chars {

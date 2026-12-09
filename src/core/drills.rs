@@ -9,12 +9,9 @@ use super::sandbox::Sandbox;
 impl Core {
     pub(super) fn drill(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let p: requests::Drill = decode(p)?;
-        let (version, _, _) = self.load_ritual(&p.ritual, p.version)?.ok_or_else(|| {
-            RpcErr::not_found(format!(
-                "no ritual `{}` in the grimoire; drills run against saved rituals",
-                p.ritual
-            ))
-        })?;
+        let (version, _, _) = self
+            .load_ritual(&p.ritual, p.version)?
+            .ok_or_else(|| self.no_ritual_err(&p.ritual, "; drills run against saved rituals"))?;
         let path = PathBuf::from(&p.cwd).join(&p.against);
         let text = std::fs::read_to_string(&path)
             .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))?;
@@ -53,10 +50,14 @@ impl Core {
             ));
         }
         let (version, _, _) = self.load_ritual(&p.ritual, p.version)?.ok_or_else(|| {
-            RpcErr::not_found(format!(
-                "no ritual `{}` in the grimoire; drills run against saved rituals",
-                p.ritual
-            ))
+            if is_agent {
+                RpcErr::not_found(format!(
+                    "no ritual `{}` in the grimoire (saved rituals); drills run against saved rituals",
+                    p.ritual
+                ))
+            } else {
+                self.no_ritual_err(&p.ritual, "; drills run against saved rituals")
+            }
         })?;
         let file = match p.cases {
             Value::String(s) => drill::parse(&s).map_err(RpcErr::invalid)?,

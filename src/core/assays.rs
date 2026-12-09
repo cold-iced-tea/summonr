@@ -6,11 +6,9 @@ impl Core {
     pub(super) fn assay(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let p: requests::Assay = decode(p)?;
         let name = p.ritual.clone();
-        let (version, _, def) = self.load_ritual(&name, p.version)?.ok_or_else(|| {
-            RpcErr::not_found(format!(
-                "no ritual `{name}` in the grimoire; assays run against saved rituals"
-            ))
-        })?;
+        let (version, _, def) = self
+            .load_ritual(&name, p.version)?
+            .ok_or_else(|| self.no_ritual_err(&name, "; assays run against saved rituals"))?;
         let record = p.baseline;
         let prior = self.baseline(&name, version)?;
         let model_override = p.model.clone();
