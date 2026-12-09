@@ -472,12 +472,14 @@ enum Arity {
 }
 
 /// One entry per canonical verb in `VERBS`, kept in lockstep by a unit test.
+/// `Arity::Max` messages omit the leading verb; `positional_limit` prepends the
+/// spelling the caller actually typed.
 const ARITY: &[(&str, Arity)] = &[
-    ("validate", Arity::Max(1, "compile takes one ritual file")),
-    ("invoke", Arity::Max(1, "run takes one ritual name or file")),
-    ("rehearse", Arity::Max(1, "rehearse takes one ritual name or file")),
-    ("inscribe", Arity::Max(1, "inscribe takes one ritual file, directory, or name")),
-    ("efface", Arity::Max(1, "efface takes one ritual name; add `version N` to remove one version")),
+    ("validate", Arity::Max(1, "takes one ritual file")),
+    ("invoke", Arity::Max(1, "takes one ritual name or file")),
+    ("rehearse", Arity::Max(1, "takes one ritual name or file")),
+    ("inscribe", Arity::Max(1, "takes one ritual file, directory, or name")),
+    ("efface", Arity::Max(1, "takes one ritual name; add `version N` to remove one version")),
     ("summon", Arity::Contextual),
     ("soul", Arity::Contextual),
     ("bind", Arity::Contextual),
@@ -485,19 +487,19 @@ const ARITY: &[(&str, Arity)] = &[
         "imbue",
         Arity::Max(
             1,
-            "imbue takes one session ID; use `at k=v` (`--set`) or `given requests=N` (`--arg`)",
+            "takes one session ID; use `at k=v` (`--set`) or `given requests=N` (`--arg`)",
         ),
     ),
     ("bid", Arity::Contextual),
     ("lethe", Arity::Contextual),
-    ("sweep", Arity::Max(1, "sweep takes one ritual name")),
-    ("judge", Arity::Max(1, "judge takes one experiment ID")),
-    ("weigh", Arity::Max(1, "weigh takes one experiment ID")),
-    ("fence", Arity::Max(2, "fence takes an action and at most one target")),
+    ("sweep", Arity::Max(1, "takes one ritual name")),
+    ("judge", Arity::Max(1, "takes one experiment ID")),
+    ("weigh", Arity::Max(1, "takes one experiment ID")),
+    ("fence", Arity::Max(2, "takes an action and at most one target")),
     ("grimoire", Arity::Contextual),
     ("grant", Arity::Contextual),
-    ("revoke", Arity::Max(1, "revoke takes one ritual name")),
-    ("circle", Arity::Max(0, "circle takes no positional arguments")),
+    ("revoke", Arity::Max(1, "takes one ritual name")),
+    ("circle", Arity::Max(0, "takes no positional arguments")),
     ("job", Arity::Dispatcher),
     ("reliquary", Arity::Dispatcher),
     ("rite", Arity::Dispatcher),
@@ -505,106 +507,116 @@ const ARITY: &[(&str, Arity)] = &[
     ("operator", Arity::Dispatcher),
     ("org", Arity::Dispatcher),
     ("rbac", Arity::Dispatcher),
-    ("await", Arity::Max(1, "wait takes one summon")),
+    ("await", Arity::Max(1, "takes one summon")),
     ("banish", Arity::Contextual),
-    ("revive", Arity::Max(1, "revive takes one summon")),
-    ("recast", Arity::Max(2, "recast takes a run ID and a step ID")),
-    ("follow", Arity::Max(1, "follow takes one summon")),
+    ("revive", Arity::Max(1, "takes one summon")),
+    ("recast", Arity::Max(2, "takes a run ID and a step ID")),
+    ("follow", Arity::Max(1, "takes one summon")),
     ("key", Arity::Dispatcher),
-    ("demo", Arity::Max(0, "demo takes no positional arguments")),
-    ("exhume", Arity::Max(1, "dataset export takes one output file")),
+    ("demo", Arity::Max(0, "takes no positional arguments")),
+    ("exhume", Arity::Max(1, "takes one output file")),
     ("possess", Arity::Dispatcher),
-    ("graveyard", Arity::Max(0, "history takes no positional arguments; use `--children RUN` to list a run's children")),
+    ("graveyard", Arity::Max(0, "takes no positional arguments; use `--children RUN` to list a run's children")),
     ("epitaph", Arity::Contextual),
-    ("chain", Arity::Max(1, "chain takes no arguments or `mark`")),
+    ("chain", Arity::Max(1, "takes no arguments or `mark`")),
     ("witness", Arity::Dispatcher),
     ("presence", Arity::Dispatcher),
-    ("verify", Arity::Max(2, "verify takes at most a file and a chain mark")),
-    ("listen", Arity::Max(1, "listen takes one address")),
-    ("identity", Arity::Max(0, "identity takes no positional arguments")),
-    ("elegy", Arity::Max(1, "record takes one summon")),
-    ("ledger", Arity::Max(1, "logs takes one summon")),
+    ("verify", Arity::Max(2, "takes at most a file and a chain mark")),
+    ("listen", Arity::Max(1, "takes one address")),
+    ("identity", Arity::Max(0, "takes no positional arguments")),
+    ("elegy", Arity::Max(1, "takes one summon")),
+    ("ledger", Arity::Max(1, "takes one summon")),
     ("assay", Arity::Contextual),
-    ("drill", Arity::Max(1, "drill takes one ritual name")),
-    ("attune", Arity::Max(1, "attune takes one <provider>/<model>")),
-    ("satchel", Arity::Max(0, "satchel takes no positional arguments")),
+    ("drill", Arity::Max(1, "takes one ritual name")),
+    ("attune", Arity::Max(1, "takes one <provider>/<model>")),
+    ("satchel", Arity::Max(0, "takes no positional arguments")),
     ("familiar", Arity::Dispatcher),
     ("peer", Arity::Dispatcher),
-    ("pool", Arity::Max(2, "pool takes `list`, `draws`, or `kill <name>`")),
+    ("pool", Arity::Max(2, "takes `list`, `draws`, or `kill <name>`")),
     ("pact", Arity::Dispatcher),
     ("petition", Arity::Contextual),
-    ("offering", Arity::Max(2, "proposal commands act on one ID at a time")),
-    ("glean", Arity::Max(2, "glean takes a ritual name and an optional count")),
+    ("offering", Arity::Max(2, "commands act on one ID at a time")),
+    ("glean", Arity::Max(2, "takes a ritual name and an optional count")),
     ("mcp", Arity::Contextual),
-    ("core", Arity::Max(1, "core takes at most one action: status, stop, or restart")),
-    ("help", Arity::Max(1, "help takes at most one command name")),
-    ("version", Arity::Max(0, "version takes no positional arguments")),
+    ("core", Arity::Max(1, "takes at most one action: status, stop, or restart")),
+    ("help", Arity::Max(1, "takes at most one command name")),
+    ("version", Arity::Max(0, "takes no positional arguments")),
 ];
 
-fn positional_limit(verb: &str, op: &Op) -> Option<(usize, &'static str)> {
+fn typed_verb<'a>(cur: &'a Cur, verb: &'a str) -> &'a str {
+    match cur.a.first().map(String::as_str) {
+        Some("--help" | "-h") => "help",
+        Some("--version" | "-V") => "version",
+        Some("dataset") => "dataset export",
+        Some(raw) => raw,
+        None => verb,
+    }
+}
+
+fn positional_limit(verb: &str, typed: &str, op: &Op) -> Option<(usize, String)> {
     let arity = ARITY
         .iter()
         .find(|(v, _)| *v == verb)
         .map(|(_, a)| *a)?;
     match arity {
-        Arity::Max(n, why) => Some((n, why)),
+        Arity::Max(n, why) => Some((n, format!("{typed} {why}"))),
         Arity::Dispatcher => None,
         Arity::Contextual => {
             let sub = op.positionals.first().map(String::as_str);
             match verb {
                 "banish" => {
                     if op.all {
-                        Some((0, "stop --all takes no summon ID; name one summon or use --all"))
+                        Some((0, format!("{typed} --all takes no summon ID; name one summon or use --all")))
                     } else {
-                        Some((1, "stop takes one summon; stop each, or use --all"))
+                        Some((1, format!("{typed} takes one summon; {typed} each, or use --all")))
                     }
                 }
                 "grimoire" => match sub {
-                    Some("read") => Some((2, "grimoire read takes one ritual name")),
-                    _ => Some((1, "grimoire takes no extra arguments; use `grimoire` or `grimoire read NAME`")),
+                    Some("read") => Some((2, format!("{typed} read takes one ritual name"))),
+                    _ => Some((1, format!("{typed} takes no extra arguments; use `{typed}` or `{typed} read NAME`"))),
                 },
                 "grant" => match sub {
                     Some("check") if op.scopes.is_empty() && !op.confirm => {
-                        Some((2, "allow check takes at most one ritual name"))
+                        Some((2, format!("{typed} check takes at most one ritual name")))
                     }
                     Some("list") if op.scopes.is_empty() && !op.confirm => {
-                        Some((2, "allow list takes at most one ritual name"))
+                        Some((2, format!("{typed} list takes at most one ritual name")))
                     }
-                    _ => Some((1, "allow takes one ritual name")),
+                    _ => Some((1, format!("{typed} takes one ritual name"))),
                 },
                 "assay" => match sub {
-                    Some("compare") => Some((3, "assay compare takes two series IDs or JSON files")),
-                    _ => Some((1, "assay takes one ritual name")),
+                    Some("compare") => Some((3, format!("{typed} compare takes two series IDs or JSON files"))),
+                    _ => Some((1, format!("{typed} takes one ritual name"))),
                 },
                 "soul" | "bind" if op.file.is_some() || op.task.is_some() =>
-                    Some((1, "supply text positionally, with `to`, or with `file`")),
+                    Some((1, "supply text positionally, with `to`, or with `file`".into())),
                 "bid" if op.task.is_some() =>
-                    Some((1, "supply the prompt positionally or with `to`")),
+                    Some((1, "supply the prompt positionally or with `to`".into())),
                 "lethe" if op.version.is_some() =>
-                    Some((1, "supply the turn count positionally or with `version`")),
-                "soul" => Some((2, "soul takes a session ID and optional system prompt")),
-                "bind" => Some((2, "bind takes a session ID and optional text")),
-                "bid" => Some((2, "bid takes a session ID and optional prompt")),
-                "lethe" => Some((2, "lethe takes a session ID and optional turn count")),
+                    Some((1, "supply the turn count positionally or with `version`".into())),
+                "soul" => Some((2, format!("{typed} takes a session ID and optional system prompt"))),
+                "bind" => Some((2, format!("{typed} takes a session ID and optional text"))),
+                "bid" => Some((2, format!("{typed} takes a session ID and optional prompt"))),
+                "lethe" => Some((2, format!("{typed} takes a session ID and optional turn count"))),
                 "epitaph" if sub == Some("verify") =>
-                    Some((2, "epitaph verify takes one proof file or `-` for stdin")),
+                    Some((2, format!("{typed} verify takes one proof file or `-` for stdin"))),
                 "epitaph" => None, // The remaining forms check exact lengths in epitaph_command.
                 "summon" => match sub {
-                    Some("close" | "show") => Some((2, "summon close/show takes one session ID")),
-                    Some("list") => Some((1, "summon list takes no extra arguments")),
-                    _ if op.name.is_some() => Some((0, "supply a session name positionally or with `as`")),
-                    _ => Some((1, "summon takes at most one session name")),
+                    Some("close" | "show") => Some((2, format!("{typed} close/show takes one session ID"))),
+                    Some("list") => Some((1, format!("{typed} list takes no extra arguments"))),
+                    _ if op.name.is_some() => Some((0, "supply a session name positionally or with `as`".into())),
+                    _ => Some((1, format!("{typed} takes at most one session name"))),
                 },
                 "mcp" => match sub {
-                    Some("http") => Some((2, "mcp http takes at most one address")),
-                    _ => Some((1, "mcp takes `stdio` or `http ADDRESS:PORT`")),
+                    Some("http") => Some((2, format!("{typed} http takes at most one address"))),
+                    _ => Some((1, format!("{typed} takes `stdio` or `http ADDRESS:PORT`"))),
                 },
                 "petition" => match sub {
                     Some("permit" | "deny") if op.all =>
-                        Some((1, "petition takes IDs or `all`")),
+                        Some((1, format!("{typed} takes IDs or `all`"))),
                     Some("permit" | "deny" | "emend") => None,
-                    Some("request") => Some((2, "petition request takes one ritual name")),
-                    _ => Some((1, "petition list takes no extra arguments")),
+                    Some("request") => Some((2, format!("{typed} request takes one ritual name"))),
+                    _ => Some((1, format!("{typed} list takes no extra arguments"))),
                 },
                 _ => unreachable!("no positional rule for {verb}"),
             }
@@ -1215,6 +1227,7 @@ fn validate_command_constraints(
     last: usize,
     args_len: usize,
 ) -> Result<(), ParseError> {
+    let typed = typed_verb(cur, verb);
     if verb == "possess" {
         let sub = op.positionals.first().map(String::as_str);
         match sub {
@@ -1222,8 +1235,8 @@ fn validate_command_constraints(
                 if op.positionals.len() > 1 || dashdash.is_some() {
                     return Err(cur.err(
                         last,
-                        "`launch list` takes no extra arguments",
-                        "summonr launch list [--json]",
+                        format!("`{typed} list` takes no extra arguments"),
+                        format!("summonr {typed} list [--json]"),
                     ));
                 }
             }
@@ -1231,8 +1244,8 @@ fn validate_command_constraints(
                 if op.positionals.len() != 2 || dashdash.is_some() {
                     return Err(cur.err(
                         last,
-                        "`launch end` requires one possession ID",
-                        "summonr launch end po-...",
+                        format!("`{typed} end` requires one possession ID"),
+                        format!("summonr {typed} end po-..."),
                     ));
                 }
             }
@@ -1240,8 +1253,8 @@ fn validate_command_constraints(
                 if op.positionals.len() > 2 || dashdash.is_some() {
                     return Err(cur.err(
                         last,
-                        "`launch check` takes at most one familiar name",
-                        "summonr launch check [NAME] [--json]",
+                        format!("`{typed} check` takes at most one familiar name"),
+                        format!("summonr {typed} check [NAME] [--json]"),
                     ));
                 }
             }
@@ -1373,10 +1386,11 @@ fn validate_command_constraints(
         let ids = op.positionals[1..].iter().take_while(|w| !w.contains('=')).count();
         let fields = &op.positionals[1 + ids..];
         if ids == 0 || fields.is_empty() {
+            let sub_typed = cur.a.get(1).map(String::as_str).unwrap_or("emend");
             return Err(cur.err(
                 positional_start + 1 + ids,
-                "petition emend takes petition IDs, then FIELD=VALUE corrections",
-                "petition emend p-1 category=dining",
+                format!("{typed} {sub_typed} takes petition IDs, then FIELD=VALUE corrections"),
+                format!("{typed} {sub_typed} p-1 category=dining"),
             ));
         }
         if let Some(word) = fields.iter().find(|w| !w.contains('=') || w.starts_with('=')) {
@@ -1387,7 +1401,7 @@ fn validate_command_constraints(
             ));
         }
     }
-    if let Some((max, why)) = positional_limit(verb, op) {
+    if let Some((max, why)) = positional_limit(verb, typed, op) {
         if let Some(word) = op.positionals.get(max) {
             // Positionals occupy a contiguous prefix immediately after the verb.
             return Err(cur.err(positional_start + max, format!("unexpected word `{word}`: {why}"), ""));
@@ -1472,7 +1486,11 @@ fn validate_command_constraints(
     }
     if verb == "attune" {
         if op.positionals.is_empty() {
-            return Err(cur.err(usize::from(args_len > 1), "attune takes one <provider>/<model>", ""));
+            return Err(cur.err(
+                usize::from(args_len > 1),
+                format!("{typed} takes one <provider>/<model>"),
+                "",
+            ));
         }
         if *op != (Op {
             verb: op.verb.clone(),
@@ -2331,8 +2349,14 @@ mod tests {
 
     #[test]
     fn attune_takes_exactly_one_model() {
-        for cmd in ["attune", "probe --json", "attune loom/qwen loom/other"] {
-            assert!(p(cmd).unwrap_err().msg.contains("attune takes one <provider>/<model>"));
+        for (cmd, needle) in [
+            ("attune", "attune takes one <provider>/<model>"),
+            ("probe --json", "probe takes one <provider>/<model>"),
+            ("attune loom/qwen loom/other", "attune takes one <provider>/<model>"),
+            ("probe loom/qwen loom/other", "probe takes one <provider>/<model>"),
+        ] {
+            let msg = p(cmd).unwrap_err().msg;
+            assert!(msg.contains(needle), "{cmd}: {msg}");
         }
         assert!(p("probe loom/qwen --dry-run").unwrap_err().msg.contains("only the JSON"));
     }
@@ -2616,21 +2640,21 @@ mod tests {
 
     #[test]
     fn surplus_positionals_are_refused_in_both_spellings() {
-        for (kw, fl, bad_word, needle) in [
-            ("banish s-1 s-2", "stop s-1 s-2", "s-2", "stop takes one summon"),
-            ("banish s-1 all", "stop s-1 --all", "s-1", "stop --all"),
-            ("grimoire read a b", "rituals read a b", "b", "grimoire read takes one ritual name"),
-            ("invoke a b", "run a b", "b", "run takes one ritual name or file"),
-            ("efface a b", "unsave a b", "b", "efface takes one ritual name"),
-            ("validate a.yaml b.yaml", "compile a.yaml b.yaml", "b.yaml", "compile takes one ritual file"),
-            ("grant check r extra", "allow check r extra", "extra", "allow check takes at most one ritual name"),
-            ("grant a b from mail all", "allow a b --from mail --all", "b", "allow takes one ritual name"),
-            ("circle extra", "list extra", "extra", "circle takes no positional arguments"),
-            ("await s-1 s-2", "wait s-1 s-2", "s-2", "wait takes one summon"),
-            ("elegy s-1 s-2", "record s-1 s-2", "s-2", "record takes one summon"),
-            ("ledger s-1 s-2", "logs s-1 s-2", "s-2", "logs takes one summon"),
+        for (kw, kw_needle, fl, fl_needle, bad_word) in [
+            ("banish s-1 s-2", "banish takes one summon", "stop s-1 s-2", "stop takes one summon", "s-2"),
+            ("banish s-1 all", "banish --all", "stop s-1 --all", "stop --all", "s-1"),
+            ("grimoire read a b", "grimoire read takes one ritual name", "rituals read a b", "rituals read takes one ritual name", "b"),
+            ("invoke a b", "invoke takes one ritual name or file", "run a b", "run takes one ritual name or file", "b"),
+            ("efface a b", "efface takes one ritual name", "unsave a b", "unsave takes one ritual name", "b"),
+            ("validate a.yaml b.yaml", "validate takes one ritual file", "compile a.yaml b.yaml", "compile takes one ritual file", "b.yaml"),
+            ("grant check r extra", "grant check takes at most one ritual name", "allow check r extra", "allow check takes at most one ritual name", "extra"),
+            ("grant a b from mail all", "grant takes one ritual name", "allow a b --from mail --all", "allow takes one ritual name", "b"),
+            ("circle extra", "circle takes no positional arguments", "list extra", "list takes no positional arguments", "extra"),
+            ("await s-1 s-2", "await takes one summon", "wait s-1 s-2", "wait takes one summon", "s-2"),
+            ("elegy s-1 s-2", "elegy takes one summon", "record s-1 s-2", "record takes one summon", "s-2"),
+            ("ledger s-1 s-2", "ledger takes one summon", "logs s-1 s-2", "logs takes one summon", "s-2"),
         ] {
-            for cmd in [kw, fl] {
+            for (cmd, needle) in [(kw, kw_needle), (fl, fl_needle)] {
                 let e = p(cmd).expect_err(cmd);
                 assert_eq!(e.token, bad_word, "{cmd}: {e:?}");
                 assert!(
@@ -2650,6 +2674,15 @@ mod tests {
         ] {
             assert_eq!(p(kw).unwrap(), p(fl).unwrap(), "{kw} vs {fl}");
         }
+    }
+
+    #[test]
+    fn arity_errors_name_the_typed_verb_with_matching_messages() {
+        let occult = p("invoke a b").unwrap_err();
+        let plain = p("run a b").unwrap_err();
+        assert_eq!(occult.msg, "unexpected word `b`: invoke takes one ritual name or file");
+        assert_eq!(plain.msg, "unexpected word `b`: run takes one ritual name or file");
+        assert_eq!(occult.msg.replace("invoke", "run"), plain.msg);
     }
 
     #[test]

@@ -16,7 +16,7 @@ On wide boards the idle inscription opens in fine-constellation glyphs that spel
 
 In the preview and dedicated run window, the seal reserves positions for named steps in the saved ritual version. Points and connecting strokes follow observed step events in ledger order. Hover or click a point to read its latest evidence. A hollow apricot point indicates a pending petition for that step. Open two records of the same ritual version to compare their paths.
 
-Click a run or rite in the console to open its desktop window, or press Alt with its directory number (1–9). Click again to raise it. Closing the window releases its observer. Open the same ID later to read the daemon's current record. Commands in the input use Summonr argument syntax, including quoted JSON. Enter submits the command.
+Click a run or rite in the console to open its desktop window, or press Alt with its directory number (1–9). Click again to raise it. Closing the window releases its observer. Open the same ID later to read the core's current record. Commands in the input use Summonr argument syntax, including quoted JSON. Enter submits the command.
 
 | Console input | Action |
 | --- | --- |

@@ -53,7 +53,7 @@ def main():
                 validator.validate(left['definition'])
                 artifacts[py]=path
                 if py=='review.py':cli('save',path) # pins the batch's existing child; no model calls
-            # Resolve contracts and previews through the actual daemon for both forms.
+            # Resolve contracts and previews through the actual core for both forms.
             for py,yml in PAIRS:
                 # Inscribe parity definitions: identical contents must not make a new version.
                 cli('save',artifacts[py])

@@ -55,7 +55,7 @@ use `data.compare` when an operation needs a computed boolean.
 `r.call` describes a child ritual, which the Rust preparation step pins to a saved
 version/hash. `r.map`, `r.filter`, and `r.fold` describe the bounded pure collection
 operations; their callbacks run once to build templates, never once per runtime
-item in Python. No callback is serialized or invoked by the daemon.
+item in Python. No callback is serialized or invoked by the core.
 
 Primitive use populates `reagents.select`; it **does not infer requirements or
 grant authority**. External reads/writes must still declare explicit `requires`

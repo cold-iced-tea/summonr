@@ -14,7 +14,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **inscribe** (`save`) | Validate a ritual, embed its bindings, pin child ritual versions, and save it under its content hash. |
 | **efface** (`unsave`) | Remove a saved ritual, or one version of it, with its grants. Its past runs stay in history and still verify. |
 | **grimoire** (`rituals`) | The local store of inscribed rituals. |
-| **reagent** | A scoped capability family: built-in `data`, `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, and `trial`, plus owner-configured stdio MCP and WebAssembly tools. |
+| **reagent** | A scoped capability family: built-in `data`, `lot`, `file`, `http`, `git`, `gh`, `mail`, `cmd`, `sight`, `trial`, and `colab`, plus owner-configured stdio MCP and WebAssembly tools. |
 | **satchel** (`tools`) | The inventory of available reagents and their tools. |
 | **grant** (`allow`) | Standing permission given by the owner to one ritual (bound to its content hash) for one tool within an explicit scope. |
 | **revoke** (`disallow`) | Withdraw a standing grant from a ritual. |
@@ -34,6 +34,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **ward** (`approval floor`) | The owner's approval floor on a write grant atom (`warded always \| never` / `--hold always \| never`). Ritual text, revisions, and child rituals can never lower a floor. |
 | **permit** / **deny** | Approve or reject a pending petition; permitting re-checks grants and resource digests before running the write. |
 | **emend** (`correct`) | Deny a pending petition and record what the model's answer should have been; sealed with the denial and exported as a label. |
+| **offering** (`proposal`) | A draft ritual submitted for owner review (`list`, `show`, `accept`, `reject`) before inscription. |
 | **verify** (command) | Check this core's epitaph chain, a chain mark, an exported receipt file, or a pact thread (`summonr verify`). |
 | **read-back check** (`verify:` step key) | A deterministic read-back after a write step that checks whether external state matches what was expected. |
 | **fence** | An external-effect write guard that prevents conflicting concurrent writes across overlapping runs. |
@@ -48,6 +49,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **await** (`wait`) | Block until a summon finishes. |
 | **banish** (`stop`) | Signal a running summon to stop while keeping finished checkpoints. |
 | **revive** (`resume`) | Resume an `exhausted`, `cancelled`, or `interrupted` root summon from its last durable checkpoint. |
+| **recast** | Branch a new summon from an earlier step checkpoint of an ended run (`summonr recast RUN STEP`). |
 
 ## Testing, replay, and drift
 
@@ -59,6 +61,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **assay** (`test`) | Score a ritual against a labeled case set to establish a baseline or detect model/provider drift. |
 | **touchstone** | A pure ritual (zero model requests) that computes expected answers for a drill or assay without hand-written labels. |
 | **glean** (`sample`) | Sample real finished runs into unlabeled candidate cases for an assay set. |
+| **exhume** (`dataset`) | Export ended runs to local JSONL with inputs, model exchanges, usage, outcomes, and review labels (`summonr dataset export`). |
 | **sweep** / **judge** / **weigh** | Experiment commands: run a parameter sweep (`experiment`), score trials (`score`), and rank/compare variants (`rank`). |
 | **attune** (`probe`) | Probe an OpenAI-compatible or Ollama provider for schema enforcement, seed determinism, and output-cap behavior. |
 
@@ -67,6 +70,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | Word | Plain gloss |
 | --- | --- |
 | **familiar** | A named agent identity with its own Ed25519 key, allowed to call only the rituals, pacts, and provider probes the owner grants it. |
+| **possess** (`launch`) | Run an external agent process under a separate OS user as a named familiar with a cleared environment and isolated socket. |
 | **summoner** | A human principal in organization mode, linked to the offline root key or a parent summoner by a signed charter. |
 | **charter** | A signed, sequenced authority document (`summonr org charter`) linking a summoner or familiar to its parent in the org tree. |
 | **rite** (`workflow`) | A multi-stage workflow chaining rituals with review gates and explicit assumptions. |
