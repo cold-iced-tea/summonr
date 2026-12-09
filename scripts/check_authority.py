@@ -29,7 +29,7 @@ ALLOWLIST = [
     ("src/core/signed.rs", "dispatch_as", "org_chain_live", 1, "post-denial audit detail: distinguish broken charter chain from out-of-scope ritual after Core::authorize denies"),
     ("src/core/org_tests.rs", "role_bindings_grant_nothing_when_active", "authorize_reagent", 1, "unit test of Core::authorize_reagent ignoring RBAC bindings in active org mode"),
     ("src/core/org_tests.rs", "org_state_read_error_fails_closed", "authorize_reagent", 1, "unit test of Core::authorize_reagent fail-closed on org_state DB error"),
-    ("src/core/principal.rs", "core_owner_uid", "geteuid", 1, "socket peer-UID binding: core.sock owner UID comparison"),
+    ("src/core/principal/mod.rs", "core_owner_uid", "geteuid", 1, "socket peer-UID binding: core.sock owner UID comparison"),
     ("src/core/agent_socket.rs", "owner_uid", "geteuid", 1, "socket peer-UID binding: prevent mapping owner UID onto agent.sock"),
     ("src/cli/possess.rs", "current_username", "geteuid", 1, "CLI helper: resolve invoking OS username for summonr possess"),
     ("src/cli/possess.rs", "is_alive_owned_by", "geteuid", 1, "CLI helper: process-group UID check for possessed child cleanup"),
@@ -46,7 +46,7 @@ ALLOWLIST = [
     ("src/core/pools.rs", "pool_kill", "current_actor", 1, "audit attribution: pool_kills.killed_by and audit_log actor"),
     ("src/core/possessions.rs", "possession_start", "current_actor", 1, "audit attribution: possession.start audit_log actor"),
     ("src/core/possessions.rs", "possession_end", "current_actor", 1, "audit attribution: possession.end audit_log actor"),
-    ("src/core/principal.rs", "authorize_rpc", "current_actor", 1, "audit attribution: org.denied / rbac.denied actor for revoked operator"),
+    ("src/core/principal/authorize.rs", "authorize_rpc", "current_actor", 1, "audit attribution: org.denied / rbac.denied actor for revoked operator"),
     ("src/core/proposals.rs", "propose_ritual_as", "current_actor", 1, "sets ritual_proposals.caller replay namespace and submitter/proposal.submit audit attribution"),
     ("src/core/proposals.rs", "proposal_decide_inner", "current_actor", 1, "audit attribution: proposal.accept / proposal.reject audit_log actor"),
     ("src/core/rbac.rs", "rbac_sync_operator_role", "current_actor", 1, "audit attribution: rbac_actor_roles.granted_by"),
@@ -56,7 +56,8 @@ ALLOWLIST = [
     ("src/core.rs", "revive", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
     ("src/core.rs", "recast", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
     ("src/core.rs", "invoke_spec", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
-    ("src/core/petitions.rs", "petition_decide_as", "current_actor", 2, "phase 2: N14 independent reviewer (separation-of-duties check) and decided_by audit attribution"),
+    ("src/core/server.rs", "handle_unsigned_request", "current_actor", 1, "audit attribution: propagate ActorGuard into cancel-on-drop tether thread"),
+    ("src/core/petitions.rs", "petition_decide_as", "current_actor", 1, "audit attribution: decided_by field on petition decision"),
     ("src/cli/work.rs", "job_command", "familiar_allowed", 1, "CLI flag validation: local allowed option-names slice, not familiars.allowed"),
     ("src/core/agent_socket.rs", "handle_agent_request_as_uid", "familiar_allowed", 1, "socket peer-UID binding: check familiar liveness before binding PrincipalGuard"),
     ("src/core/familiars.rs", "familiar_register_grant", "familiar_allowed", 2, "familiar store mutation: deduplicate initial allowed list on registration"),
@@ -237,7 +238,7 @@ def scan_source(rel, text):
         if kind != "IDENT":
             continue
         cur_fn = fn_stack[-1][0] if fn_stack else "<module>"
-        in_test, in_principal = is_test_file or bool(test_depths), rel == "src/core/principal.rs"
+        in_test, in_principal = is_test_file or bool(test_depths), (rel == "src/core/principal.rs" or rel.startswith("src/core/principal/"))
         in_decision_core = in_principal or rel == "src/core/rbac.rs"
         prev, nxt = tok(idx - 1)[:2], window[1]
 
