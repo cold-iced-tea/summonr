@@ -852,6 +852,10 @@ mod tests {
 
         let core = Core::open(p).unwrap();
 
+        // Register `limited` as an active operator (with no write reagent grants).
+        core.operator_new(json!({"name": "limited", "role": "auditor"}))
+            .unwrap();
+
         // Create a narrow custom role that can ONLY call `mail.locate` (read), not `mail.move` (write).
         core.rbac_role_create(json!({
             "name": "mail-locator",
@@ -952,7 +956,6 @@ mod tests {
             root_ritual: "move-mail".into(),
             principal: principal::PrincipalId::Operator("limited".into()),
             on_behalf: None,
-            actor: Some(core.actor_context_for("operator:limited")),
             done: 0,
             total: 0,
             finally_report: None,
@@ -1093,7 +1096,7 @@ mod tests {
                 json!({"ids": [&pid_revoked], "permit": true, "unbound": true}),
             )
             .unwrap();
-        assert_eq!(decided_revoked["decided"][0]["status"], "failed", "{decided_revoked}");
+        assert_eq!(decided_revoked["decided"][0]["status"], "stale", "{decided_revoked}");
         assert!(
             !out_dir.join("after-revoke.txt").exists(),
             "revoked operator's held write must not touch target file"
@@ -1200,7 +1203,7 @@ stages:
                 json!({"ids": [&rite_pid], "permit": true, "unbound": true}),
             )
             .unwrap();
-        assert_eq!(decided_rite["decided"][0]["status"], "failed", "{decided_rite}");
+        assert_eq!(decided_rite["decided"][0]["status"], "stale", "{decided_rite}");
         assert!(!out_dir.join("from-rite.txt").exists());
 
         // 2. Operator-started job (`job_work` calls `make_run` without an explicit caller;
@@ -1324,9 +1327,10 @@ stages:
             "owner-ok"
         );
 
-        // Unbinding `local:owner` denies subsequent owner-started held writes under rbac.enforce.
+        // Under N2 (Task 5), `Owner` runs and applies authorize `PrincipalId::Owner`
+        // directly, so unbinding `local:owner` does not deny owner-started held writes.
         let started2 = home
-            .call("invoke", json!({"target": "owner-held", "args": {"name": "denied.txt"}}))
+            .call("invoke", json!({"target": "owner-held", "args": {"name": "still-allowed.txt"}}))
             .unwrap();
         let sid2 = started2["summon"].as_str().unwrap().to_string();
         home.call("wait", json!({"summon": sid2, "timeout_ms": 10_000}))
@@ -1344,8 +1348,11 @@ stages:
         let decided2 = home
             .call("petition_decide", json!({"ids": [&pid2], "permit": true, "unbound": true}))
             .unwrap();
-        assert_eq!(decided2["decided"][0]["status"], "failed", "{decided2}");
-        assert!(!out_dir.join("denied.txt").exists());
+        assert_eq!(decided2["decided"][0]["status"], "applied", "{decided2}");
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("still-allowed.txt")).unwrap(),
+            "owner-ok"
+        );
     }
 
     #[test]

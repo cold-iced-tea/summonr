@@ -365,6 +365,9 @@ impl Core {
             // can find its pact; also makes a repeated call entry start nothing new.
             "idempotency_key": format!("pact:{pact}:{call}"),
         });
+        let _principal = super::principal::PrincipalGuard::enter(
+            super::principal::PrincipalId::Pact(row.name.clone()),
+        );
         match self.invoke(spec) {
             Ok(out) => {
                 self.db
@@ -871,9 +874,9 @@ impl Core {
 
     /// Run the caller's acceptance ritual from the source in the terms.
     pub(super) fn run_acceptance(self: &Arc<Self>, t: &Terms, result: &Value) -> Result<(bool, String), String> {
-        let _principal = super::principal::PrincipalGuard::enter(
-            super::principal::PrincipalId::Pact(t.pact.clone()),
-        );
+        let _fallback_principal = super::principal::current_principal().is_none().then(|| {
+            super::principal::PrincipalGuard::enter(super::principal::PrincipalId::Owner)
+        });
         let r = t.checks.ritual.as_ref().ok_or("no acceptance ritual")?;
         let def = crate::ritual::parse_file(&r.source)?;
         if crate::ritual::content_hash(&def) != r.hash {
@@ -924,6 +927,24 @@ impl Core {
         let Some((delivery, _)) = thread.iter().find(|(e, _)| e.kind == Kind::Deliver && e.call == Some(call)) else { return Ok(()) };
         let schema = thread.iter().find_map(|(e, _)| e.data["rehearsal"]["output_schema"].as_object().map(|o| Value::Object(o.clone())));
         let result = delivery.data["result"].clone();
+        let asked_by: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT asked_by FROM pact_calls WHERE pact=?1 AND call=?2",
+                params![pact, call],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?
+            .flatten();
+        let caller_principal = match asked_by.as_deref() {
+            None | Some("" | "owner") => super::principal::PrincipalId::Owner,
+            Some(raw) => super::principal::PrincipalId::parse(raw)
+                .ok_or_else(|| RpcErr::new("not_authorized", 4, format!("unparseable call principal `{raw}`")))?,
+        };
+        let _principal = super::principal::PrincipalGuard::enter(caller_principal);
         let checks = self.acceptance_checks(&t, schema.as_ref(), &result);
         match t.accept {
             pact::AcceptMode::Checks => {

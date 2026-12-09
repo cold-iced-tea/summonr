@@ -867,9 +867,15 @@ impl Core {
     }
 
     /// Full callee-side pact liveness check: callee row by exact name,
-    /// `state == "agreed"`, unexpired, and key-based verification against
-    /// `other_key(terms)` when a counterparty connection key is present.
-    fn live_callee_pact_terms(&self, name: &str) -> Result<crate::pact::Terms, RpcErr> {
+    /// `state == "agreed"` (or `"superseded"` when `allow_superseded` is true
+    /// for already-open calls finishing `Act::Op` / `Act::Model`), unexpired,
+    /// and key-based verification against `other_key(terms)` when a
+    /// counterparty connection key is present.
+    fn live_callee_pact_terms(
+        &self,
+        name: &str,
+        allow_superseded: bool,
+    ) -> Result<crate::pact::Terms, RpcErr> {
         let row: Option<(String, String)> = self
             .db
             .lock()
@@ -884,7 +890,8 @@ impl Core {
         let Some((id, state)) = row else {
             return Err(deny(format!("callee pact `{name}` is not active")));
         };
-        if state != "agreed" {
+        let state_ok = state == "agreed" || (allow_superseded && state == "superseded");
+        if !state_ok {
             return Err(deny(format!("pact `{name}` is {state}, not agreed")));
         }
         let terms = {
@@ -1011,7 +1018,7 @@ impl Core {
                 "pact `{name}` is not authorized for rpc `{method}`"
             ))),
             Act::Run { ritual } => {
-                let terms = self.live_callee_pact_terms(name)?;
+                let terms = self.live_callee_pact_terms(name, false)?;
                 if !ritual.contains('*') && crate::scope::pattern_covers(&terms.ritual.name, ritual) {
                     Ok(())
                 } else {
@@ -1026,7 +1033,7 @@ impl Core {
                 need,
                 effect,
             } => {
-                let terms = self.live_callee_pact_terms(name)?;
+                let terms = self.live_callee_pact_terms(name, true)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
                 let in_tree = !ritual.contains('*')
                     && call_tree
@@ -1060,7 +1067,7 @@ impl Core {
                 }
             }
             Act::Model { ritual, .. } => {
-                let terms = self.live_callee_pact_terms(name)?;
+                let terms = self.live_callee_pact_terms(name, true)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
                 let in_tree = !ritual.contains('*')
                     && call_tree

@@ -3361,7 +3361,7 @@ fn pact_run_under_rbac_enforce_does_not_inherit_local_owner_roles() {
 }
 
 #[test]
-fn familiar_run_under_rbac_enforce_org_off_keeps_bf5dee0_actor_context() {
+fn familiar_run_under_rbac_enforce_org_off_records_familiar_principal() {
     let h = Home::new("rbac:\n  enforce: true\n");
     h.inscribe_def(
         json!({
@@ -3383,11 +3383,6 @@ fn familiar_run_under_rbac_enforce_org_off_keeps_bf5dee0_actor_context() {
     .unwrap();
     let r = h.core.resolve(&spec).unwrap();
     let (_, run, _) = h.core.make_run(r, None, None, None);
-    assert_eq!(
-        run.actor.as_ref().map(|a| a.actor_id.as_str()),
-        Some("agent:uid=1000:pid=99"),
-        "familiar run under rbac.enforce (org off) must keep bf5dee0 cur_actor context"
-    );
     assert_eq!(run.principal, PrincipalId::Familiar("f".into()));
 }
 
@@ -3423,6 +3418,8 @@ fn revive_records_reviver_and_on_behalf_and_keeps_original_rbac_context() {
     )
     .unwrap();
     // Only operator:bob has admin; local:owner has no RBAC roles.
+    h.call("operator_new", json!({"name": "bob", "role": "agent_runner"}))
+        .unwrap();
     h.call(
         "rbac_actor_bind",
         json!({"actor_id": "operator:bob", "role": "admin"}),
@@ -4316,4 +4313,707 @@ fn chain_dead_familiar_contract_rehearse_invoke_audit_target_is_method() {
             "chain-dead familiar `{method}` must audit with target == method: {audit}"
         );
     }
+}
+
+// =========================================================================
+// Task 5: Runtime acts use the recorded principal
+// =========================================================================
+
+#[test]
+fn familiar_same_decision_on_both_channels() {
+    // Review Focus 1 + N2: a familiar reaching the core over a signed frame
+    // and over agent.sock in RBAC mode gets identical decisions, with NO RBAC
+    // role bound to any `local:` or `agent:` actor string.
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "fam-write",
+            "inputs": {"name": {"type": "string"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": root, "path": "${inputs.name}", "text": "ok"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "fam-write",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+
+    let fam_key = keys::generate();
+    h.call(
+        "familiar_add",
+        json!({
+            "name": "f",
+            "key": fam_key.public().text()
+        }),
+    )
+    .unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "f", "rituals": ["fam-write"]}),
+    )
+    .unwrap();
+
+    // Channel 1: signed frame on core.sock.
+    let nonce = new_nonce();
+    let frame = seal_request(
+        &fam_key,
+        &h.core.key.public().id(),
+        "invoke",
+        &json!({"target": "fam-write", "args": {"name": "signed.txt"}}),
+        now_ms(),
+        &nonce,
+    );
+    let reply = h.core.handle_signed(&frame);
+    let signed_started = open_reply(&reply, &h.core.key.public(), &nonce)
+        .unwrap()
+        .expect("signed invoke should start");
+    let signed_sid = signed_started["summon"].as_str().unwrap();
+    let signed_done = h
+        .call("wait", json!({"summon": signed_sid, "timeout_ms": 10_000}))
+        .unwrap();
+
+    // Channel 2: agent.sock path (dispatch_as with agent: actor context).
+    let agent_started = {
+        let _actor = audit::ActorGuard::enter("agent:uid=1000:pid=4242".into());
+        h.core
+            .dispatch_as(
+                "familiar:f",
+                &["fam-write".to_string()],
+                "invoke",
+                json!({"target": "fam-write", "args": {"name": "agent.txt"}}),
+            )
+            .expect("agent.sock invoke should start")
+    };
+    let agent_sid = agent_started["summon"].as_str().unwrap();
+    let agent_done = h
+        .call("wait", json!({"summon": agent_sid, "timeout_ms": 10_000}))
+        .unwrap();
+
+    assert_eq!(signed_done["outcome"], "returned", "signed: {signed_done}");
+    assert_eq!(agent_done["outcome"], "returned", "agent: {agent_done}");
+    assert_eq!(signed_done["outcome"], agent_done["outcome"]);
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("signed.txt")).unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("agent.txt")).unwrap(),
+        "ok"
+    );
+}
+
+struct HookAfterFirstOp {
+    on_first: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl crate::io::Io for HookAfterFirstOp {
+    fn chat(
+        &self,
+        base_url: &str,
+        model: &str,
+        step: &str,
+        req: crate::backend::ChatReq,
+    ) -> Result<crate::backend::ChatResp, String> {
+        crate::io::Live.chat(base_url, model, step, req)
+    }
+
+    fn call(
+        &self,
+        mail_root: Option<&str>,
+        operation: &str,
+        args: &Value,
+        auth: &crate::reagent::Authority,
+    ) -> Result<Value, crate::reagent::Fail> {
+        let out = crate::io::Live.call(mail_root, operation, args, auth)?;
+        if let Some(cb) = self.on_first.lock().unwrap().take() {
+            cb();
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn revoked_principal_stops_run_at_next_operation() {
+    // Review Focus 2: revoking the familiar between step 1 and step 2 stops
+    // the in-flight run at step 2 with a not-authorized denial.
+    let h = Home::new("");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "two-writes",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [
+                {
+                    "id": "s1",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "one.txt", "text": "1"}
+                },
+                {
+                    "id": "s2",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "two.txt", "text": "2"}
+                }
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "two-writes",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+
+    let fam_key = keys::generate();
+    h.call(
+        "familiar_add",
+        json!({
+            "name": "ephemeral",
+            "key": fam_key.public().text()
+        }),
+    )
+    .unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "ephemeral", "rituals": ["two-writes"]}),
+    )
+    .unwrap();
+
+    let core_for_cb = h.core.clone();
+    let io = std::sync::Arc::new(HookAfterFirstOp {
+        on_first: std::sync::Mutex::new(Some(Box::new(move || {
+            let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+            core_for_cb
+                .dispatch("familiar_revoke", json!({"name": "ephemeral"}))
+                .unwrap();
+        }))),
+    });
+
+    let _principal = PrincipalGuard::enter(PrincipalId::Familiar("ephemeral".into()));
+    let spec: Spec = serde_json::from_value(json!({
+        "target": "two-writes",
+        "caller": "familiar:ephemeral"
+    }))
+    .unwrap();
+    let r = h.core.resolve(&spec).unwrap();
+    let (_, run, _) = h.core.make_run(r, None, None, Some(io));
+    let fin = h.core.complete(run, false);
+
+    assert_eq!(
+        fin.outcome,
+        Outcome::Failed,
+        "step 2 must fail: {:?}",
+        fin.error
+    );
+    assert!(
+        fin.error
+            .as_deref()
+            .is_some_and(|e| e.contains("not authorized")),
+        "expected not authorized error on step 2, got: {:?}",
+        fin.error
+    );
+    assert!(out_dir.join("one.txt").exists(), "step 1 should have run");
+    assert!(
+        !out_dir.join("two.txt").exists(),
+        "step 2 must not execute after familiar revocation"
+    );
+}
+
+#[test]
+fn apply_refused_after_principal_revoked() {
+    // Review Focus 3: hold a write as familiar `f`, revoke `f`, permit:
+    // the apply is refused and the petition is marked stale with a reason.
+    let h = Home::new("");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "fam-held",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": root, "path": "held.txt", "text": "nope"},
+                "hold": true
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "fam-held",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        }),
+    )
+    .unwrap();
+
+    let fam_key = keys::generate();
+    h.call(
+        "familiar_add",
+        json!({
+            "name": "f-rev",
+            "key": fam_key.public().text()
+        }),
+    )
+    .unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "f-rev", "rituals": ["fam-held"]}),
+    )
+    .unwrap();
+
+    let started = h
+        .core
+        .dispatch_as(
+            "familiar:f-rev",
+            &["fam-held".to_string()],
+            "invoke",
+            json!({"target": "fam-held"}),
+        )
+        .unwrap();
+    let sid = started["summon"].as_str().unwrap();
+    h.call("wait", json!({"summon": sid, "timeout_ms": 10_000}))
+        .unwrap();
+    let pets = h
+        .call("petitions", json!({"status": "pending", "summon": sid}))
+        .unwrap();
+    let pid = pets[0]["id"].as_str().unwrap().to_string();
+
+    // Revoke the familiar before the owner permits the held write.
+    h.call("familiar_revoke", json!({"name": "f-rev"})).unwrap();
+
+    let decided = h
+        .call(
+            "petition_decide",
+            json!({"ids": [&pid], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        decided["decided"][0]["status"], "stale",
+        "revoked principal's petition must be marked stale: {decided}"
+    );
+    assert!(
+        decided["decided"][0]["result"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "stale petition must record a reason: {decided}"
+    );
+    assert!(
+        !out_dir.join("held.txt").exists(),
+        "refused apply must not write target file"
+    );
+}
+
+#[test]
+fn owner_run_and_apply_use_same_principal() {
+    // N2 for the owner: under rbac.enforce with NO `local:owner` or `local:uid`
+    // RBAC bindings, both the run and the held-write apply authorize `Owner`.
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "owner-n2",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": root, "path": "owner.txt", "text": "owner-ok"},
+                "hold": true
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "owner-n2",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        }),
+    )
+    .unwrap();
+
+    // No RBAC binding for `local:owner` or `local:uid=...`.
+    let started = {
+        let _actor = audit::ActorGuard::enter("local:uid=1000:pid=9999".into());
+        h.call("invoke", json!({"target": "owner-n2"})).unwrap()
+    };
+    let sid = started["summon"].as_str().unwrap();
+    let done = h
+        .call("wait", json!({"summon": sid, "timeout_ms": 10_000}))
+        .unwrap();
+    assert_eq!(done["outcome"], "returned", "{done}");
+
+    let pets = h
+        .call("petitions", json!({"status": "pending", "summon": sid}))
+        .unwrap();
+    let pid = pets[0]["id"].as_str().unwrap().to_string();
+
+    let decided = h
+        .call(
+            "petition_decide",
+            json!({"ids": [&pid], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        decided["decided"][0]["status"], "applied",
+        "owner apply must succeed without local:owner RBAC binding: {decided}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("owner.txt")).unwrap(),
+        "owner-ok"
+    );
+}
+
+#[test]
+fn apply_uses_step_ritual_for_grants_and_principal() {
+    // Hunt #4: a child's held write is checked against the child's ritual for
+    // both `held_grants` and `authorize`.
+    let h = Home::new("");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "child-h4",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": root, "path": "child.txt", "text": "from-child"},
+                "hold": true
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "parent-h4",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "sub",
+                "ritual": "child-h4",
+                "version": 1,
+                "arguments": {}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    // Grant on parent only (NOT child yet).
+    h.call(
+        "grant",
+        json!({
+            "ritual": "parent-h4",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        }),
+    )
+    .unwrap();
+
+    // Run 1: child has no standing grant of its own -> held_grants checks child-h4 -> fails.
+    let s1 = h.call("invoke", json!({"target": "parent-h4"})).unwrap();
+    h.call("wait", json!({"summon": s1["summon"], "timeout_ms": 10_000}))
+        .unwrap();
+    let pets1 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid1 = pets1[0]["id"].as_str().unwrap().to_string();
+    let d1 = h
+        .call(
+            "petition_decide",
+            json!({"ids": [&pid1], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_ne!(
+        d1["decided"][0]["status"], "applied",
+        "without child standing grant, held_grants on child-h4 must refuse apply: {d1}"
+    );
+    assert!(!out_dir.join("child.txt").exists());
+
+    // Now grant on child-h4 too, and also verify principal org check uses child-h4.
+    h.call(
+        "grant",
+        json!({
+            "ritual": "child-h4",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        }),
+    )
+    .unwrap();
+
+    let s2 = h.call("invoke", json!({"target": "parent-h4"})).unwrap();
+    h.call("wait", json!({"summon": s2["summon"], "timeout_ms": 10_000}))
+        .unwrap();
+    let pets2 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid2 = pets2[0]["id"].as_str().unwrap().to_string();
+    let d2 = h
+        .call(
+            "petition_decide",
+            json!({"ids": [&pid2], "permit": true, "unbound": true}),
+        )
+        .unwrap();
+    assert_eq!(
+        d2["decided"][0]["status"], "applied",
+        "with child standing grant, apply must succeed: {d2}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("child.txt")).unwrap(),
+        "from-child"
+    );
+}
+
+#[test]
+fn pact_call_run_authorizes_as_pact_principal() {
+    // Carried from Task 1: a pact-poller-started run (`start_call` with no
+    // active thread principal) binds `PrincipalId::Pact(name)` and authorizes
+    // its runtime operations as `Pact(name)`.
+    let h = Home::new("");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "pact-op",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": root, "path": "from-pact.txt", "text": "pact-ok"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "pact-op",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+
+    let peer_key = insert_agreed_pact(
+        &h,
+        "p-poller",
+        "pact-op",
+        "2099-01-01",
+        Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "1h".into(),
+        },
+    );
+    let terms = super::pacts::terms_of(&h.core.db.lock().unwrap(), "pact-id-p-poller").unwrap();
+    let real_id = crate::pact::pact_id(&terms);
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE pacts SET id=?1 WHERE name='p-poller'",
+            params![real_id],
+        )
+        .unwrap();
+    let e1 = crate::pact::seal_entry(
+        &peer_key,
+        &real_id,
+        1,
+        crate::epitaph::ZEROS,
+        crate::pact::Kind::Offer,
+        None,
+        now_ms(),
+        serde_json::to_value(&terms).unwrap(),
+    );
+    let e2 = crate::pact::seal_entry(
+        &h.core.key,
+        &real_id,
+        2,
+        &e1.hash,
+        crate::pact::Kind::Agree,
+        None,
+        now_ms(),
+        json!({}),
+    );
+    {
+        let db = h.core.db.lock().unwrap();
+        for (n, s, by) in [
+            (1i64, &e1, peer_key.public().id()),
+            (2i64, &e2, h.core.key.public().id()),
+        ] {
+            db.execute(
+                "INSERT INTO pact_entries (pact, n, bytes, sig, hash, by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![real_id, n, s.bytes, s.sig, s.hash, by],
+            )
+            .unwrap();
+        }
+    }
+
+    // Simulate pact_poller: NO PrincipalGuard on this thread!
+    let e3_call = crate::pact::seal_entry(
+        &peer_key,
+        &real_id,
+        3,
+        &e2.hash,
+        crate::pact::Kind::Call,
+        Some(1),
+        now_ms(),
+        json!({"inputs": {}, "asked_by": "owner"}),
+    );
+    assert_eq!(current_principal(), None);
+    h.core
+        .receive(&real_id, &e3_call, &peer_key.public())
+        .expect("receive Kind::Call without thread principal must bind Pact(name)");
+
+    let (run_id, principal_id): (String, Option<String>) = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT s.id, s.principal_id FROM summons s JOIN pact_calls pc ON pc.run = s.id WHERE pc.pact=?1 AND pc.call=1",
+            params![real_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("callee run should exist in summons");
+    assert_eq!(principal_id.as_deref(), Some("pact:p-poller"));
+
+    let waited = h
+        .call("wait", json!({"summon": run_id, "timeout_ms": 10_000}))
+        .unwrap();
+    assert_eq!(waited["outcome"], "returned", "{waited}");
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("from-pact.txt")).unwrap(),
+        "pact-ok"
+    );
+}
+
+#[test]
+fn on_behalf_revocation_stops_revived_run_and_apply() {
+    // When the owner revives an operator's run, `on_behalf` is checked on
+    // every runtime act and at held-write apply; revoking the operator stops
+    // the owner's revived run at the next operation.
+    let h = Home::new("rbac:\n  enforce: true\n");
+    let out_dir = h.root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "behalf-two",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [
+                {
+                    "id": "s1",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "a.txt", "text": "a"}
+                },
+                {
+                    "id": "s2",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "b.txt", "text": "b"}
+                }
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({
+            "ritual": "behalf-two",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    h.call("operator_new", json!({"name": "alice", "role": "agent_runner"}))
+        .unwrap();
+    h.call(
+        "rbac_actor_bind",
+        json!({"actor_id": "operator:alice", "role": "admin"}),
+    )
+    .unwrap();
+
+    let core_for_cb = h.core.clone();
+    let io = std::sync::Arc::new(HookAfterFirstOp {
+        on_first: std::sync::Mutex::new(Some(Box::new(move || {
+            let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+            core_for_cb
+                .dispatch("operator_revoke", json!({"name": "alice"}))
+                .unwrap();
+        }))),
+    });
+
+    let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+    let spec: Spec = serde_json::from_value(json!({"target": "behalf-two"})).unwrap();
+    let mut r = h.core.resolve(&spec).unwrap();
+    r.on_behalf = Some(PrincipalId::Operator("alice".into()));
+    let (_, run, _) = h.core.make_run(r, None, None, Some(io));
+    let fin = h.core.complete(run, false);
+
+    assert_eq!(fin.outcome, Outcome::Failed, "step 2 must fail: {:?}", fin.error);
+    assert!(
+        fin.error
+            .as_deref()
+            .is_some_and(|e| e.contains("operator `alice` is not active")),
+        "expected on_behalf revocation error, got {:?}",
+        fin.error
+    );
+    assert!(out_dir.join("a.txt").exists());
+    assert!(!out_dir.join("b.txt").exists());
 }

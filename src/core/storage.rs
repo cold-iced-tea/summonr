@@ -174,7 +174,7 @@ impl Core {
         mana: &Mana,
         series: Option<&str>,
     ) {
-        self.insert_summon_with(id, parent, ritual, version, hash, model, inputs, mana, series, true);
+        self.insert_summon_with(id, parent, ritual, version, hash, model, inputs, mana, series, None, None, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -189,14 +189,16 @@ impl Core {
         inputs: &Value,
         mana: &Mana,
         series: Option<&str>,
+        principal_id: Option<&str>,
+        on_behalf: Option<&str>,
         durable: bool,
     ) {
         let db = self.db.lock().unwrap();
         self.persisted(relaxed(&db, durable, |db| {
             db.execute(
-                "INSERT INTO summons (id, parent, series, ritual, version, hash, model, status, started, inputs, essence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?10)",
-                params![id, parent, series, ritual, version, hash, model, now_ms(), inputs.to_string(), serde_json::to_string(mana).unwrap_or_default()],
+                "INSERT INTO summons (id, parent, series, ritual, version, hash, model, status, started, inputs, essence, principal_id, on_behalf)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?10, ?11, ?12)",
+                params![id, parent, series, ritual, version, hash, model, now_ms(), inputs.to_string(), serde_json::to_string(mana).unwrap_or_default(), principal_id, on_behalf],
             )
         }));
     }

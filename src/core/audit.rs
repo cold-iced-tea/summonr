@@ -1964,6 +1964,15 @@ mod tests {
             }),
         )
         .unwrap();
+        home.call(
+            "grant",
+            json!({
+                "ritual": "child-writer",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": out_dir.to_str().unwrap()}
+            }),
+        )
+        .unwrap();
 
         // Also run an unrelated ritual that SHOULD be pruned.
         home.inscribe_def(

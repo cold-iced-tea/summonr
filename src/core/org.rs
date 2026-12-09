@@ -327,22 +327,6 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) fn org_limit_grants(
-        &self, actor: &str, ritual: &str, grants: &[Grant],
-    ) -> Result<Vec<Grant>, String> {
-        let db = self.db.lock().unwrap();
-        match Self::org_mode_in(&db) {
-            Ok(OrgMode::Off | OrgMode::Initialized) => return Ok(grants.to_vec()),
-            Ok(OrgMode::Active) => {}
-            Err(e) => return Err(format!("org state unavailable: {e}")),
-        }
-        let chain = Self::org_chain_live_in(&db, actor)?;
-        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual))?;
-        Ok(grants.iter().filter(|need| {
-            Self::org_scope_allows(&chain, OrgPerm::Grant { ritual, need }).is_ok()
-        }).cloned().collect())
-    }
-
     pub(super) fn org_init(&self, p: Value) -> Result<Value, RpcErr> {
         let OrgInit { root_key } = parse(p)?;
         let root_pub = PublicKey::parse(&root_key).map_err(RpcErr::invalid)?;

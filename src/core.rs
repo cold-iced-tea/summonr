@@ -2189,6 +2189,8 @@ fn migrate_schema(
 fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "summons", "principal_id", "TEXT")?;
     add_column(tx, "summons", "on_behalf", "TEXT")?;
+    add_column(tx, "petitions", "principal_id", "TEXT")?;
+    add_column(tx, "petitions", "on_behalf", "TEXT")?;
     add_column(tx, "jobs", "creator", "TEXT")?;
     add_column(tx, "rites", "starter", "TEXT")?;
     add_column(tx, "pacts", "agreed_by", "TEXT")?;
@@ -2226,6 +2228,15 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         }
     }
+
+    tx.execute(
+        "UPDATE petitions
+         SET principal_id = (SELECT principal_id FROM summons WHERE summons.id = petitions.summon),
+             on_behalf = (SELECT on_behalf FROM summons WHERE summons.id = petitions.summon)
+         WHERE principal_id IS NULL AND summon != ''",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
 
     #[cfg(test)]
     LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = None);

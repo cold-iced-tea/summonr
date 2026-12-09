@@ -41,13 +41,28 @@ impl Core {
         } else {
             Some(serde_json::to_string(held_by).unwrap_or_default())
         };
+        let (principal_id, on_behalf): (Option<String>, Option<String>) = if summon.is_empty() {
+            (None, None)
+        } else {
+            self.db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+                    params![summon],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(storage_error)?
+                .unwrap_or((None, None))
+        };
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
-               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![id, summon, ritual, step, operation, effect, args.to_string(), check.map(|c| serde_json::to_string(c).unwrap_or_default()),
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
-                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json],
+                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf],
         ));
         self.storage_health()?;
         Ok(id)
@@ -619,62 +634,128 @@ impl Core {
                 Fail::Denied("petition has no authority snapshot. Reconcile or deny it.".into())
             })?;
             let grants = ritual::intersect_grants(&current, snapshot);
-            let grants = match self.org_mode() {
-                Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {
-                    let owner = self.owner_of(&pet.summon).ok_or_else(|| {
-                        Fail::Denied("originating summon not found".into())
-                    })?;
-                    let actor = match owner.as_deref() {
-                        Some(caller)
-                            if caller.starts_with("operator:")
-                                || (self.cfg.rbac.enforce && caller.starts_with("familiar:")) =>
-                        {
-                            Some(self.actor_context_for(&Self::normalize_actor_id(caller)))
-                        }
-                        _ if self.cfg.rbac.enforce => {
-                            Some(self.actor_context_for("local:owner"))
-                        }
-                        _ => None,
-                    };
-                    let action = match pet.effect.as_str() {
-                        "pure" | "read" => super::rbac::PermissionAction::Read,
-                        _ => super::rbac::PermissionAction::Write,
-                    };
-                    if let super::rbac::RbacDecision::Deny { reason } =
-                        self.authorize_reagent(actor.as_ref(), &pet.operation, action)
-                    {
-                        let actor_id = actor
-                            .as_ref()
-                            .map(|a| a.actor_id.as_str())
-                            .unwrap_or("anonymous");
-                        self.record_audit_as(
-                            actor_id,
-                            "rbac.reagent_denied",
-                            &pet.operation,
-                            "denied",
-                            json!({
-                                "petition": pet.id,
-                                "summon": pet.summon,
-                                "ritual": pet.ritual,
-                                "step": pet.step,
-                                "effect": pet.effect,
-                                "reason": reason,
-                            }),
-                        );
-                        return Err(Fail::Denied(reason));
+            let (principal_raw, on_behalf_raw): (Option<String>, Option<String>) = self
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT principal_id, on_behalf FROM petitions WHERE id=?1",
+                    params![pet.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| Fail::Failed(e.to_string()))?;
+            let Some(principal) = principal_raw
+                .as_deref()
+                .and_then(principal::PrincipalId::parse)
+            else {
+                return Err(Fail::Stale {
+                    current: None,
+                    message: "petition has no recorded originating principal".into(),
+                });
+            };
+            let on_behalf = match on_behalf_raw.as_deref() {
+                None => None,
+                Some(raw) => match principal::PrincipalId::parse(raw) {
+                    Some(p) => Some(p),
+                    None => {
+                        return Err(Fail::Stale {
+                            current: None,
+                            message: format!("petition has unparseable on_behalf principal `{raw}`"),
+                        });
                     }
-                    grants
-                }
-                Err(e) => return Err(Fail::Denied(format!("org state unavailable: {e}"))),
-                Ok(super::org::OrgMode::Active) => {
-                    let actor = self.owner_of(&pet.summon).flatten()
-                        .ok_or_else(|| Fail::Denied("this petition has no chartered originating principal".into()))?;
-                    let ritual: String = self.db.lock().unwrap().query_row(
-                        "SELECT ritual FROM summons WHERE id=?1", params![pet.summon], |row| row.get(0),
-                    ).map_err(|e| Fail::Failed(e.to_string()))?;
-                    self.org_limit_grants(&actor, &ritual, &grants).map_err(Fail::Denied)?
+                },
+            };
+            let step_ritual: String = self
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT ritual FROM summons WHERE id=?1",
+                    params![pet.summon],
+                    |row| row.get(0),
+                )
+                .map_err(|e| Fail::Failed(e.to_string()))?;
+            let (reagent_name, op_action) = pet
+                .operation
+                .split_once('.')
+                .ok_or_else(|| Fail::Failed(format!("bad operation `{}`", pet.operation)))?;
+            let audit_denial = |denied: &principal::PrincipalId, reason: String| -> Fail {
+                let actor_id = denied.to_string();
+                let audit_action = match self.org_mode() {
+                    Ok(super::org::OrgMode::Active) | Err(_) => "org.denied",
+                    Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {
+                        "rbac.reagent_denied"
+                    }
+                };
+                self.record_audit_as(
+                    &actor_id,
+                    audit_action,
+                    &pet.operation,
+                    "denied",
+                    json!({
+                        "petition": pet.id,
+                        "summon": pet.summon,
+                        "ritual": pet.ritual,
+                        "step": pet.step,
+                        "effect": pet.effect,
+                        "reason": reason,
+                    }),
+                );
+                Fail::Stale {
+                    current: None,
+                    message: reason,
                 }
             };
+            let matching: Vec<&Grant> = grants
+                .iter()
+                .filter(|g| g.reagent == reagent_name && g.action == op_action)
+                .collect();
+            if !matching.is_empty() {
+                let mut any_ok = false;
+                let mut last_denied = None;
+                for g in matching {
+                    let act = principal::Act::Op {
+                        ritual: &step_ritual,
+                        need: g,
+                        effect: &pet.effect,
+                    };
+                    match self.authorize_principals(&principal, on_behalf.as_ref(), &act) {
+                        Ok(()) => any_ok = true,
+                        Err((denied, err)) => last_denied = Some((denied, err.message)),
+                    }
+                }
+                if !any_ok {
+                    let (denied, reason) = last_denied.unwrap();
+                    return Err(audit_denial(denied, reason));
+                }
+            } else {
+                let need = reagent::need(reagent_name, op_action, &[], &[]);
+                let act = principal::Act::Op {
+                    ritual: &step_ritual,
+                    need: &need,
+                    effect: &pet.effect,
+                };
+                if let Err((denied, err)) =
+                    self.authorize_principals(&principal, on_behalf.as_ref(), &act)
+                {
+                    return Err(audit_denial(denied, err.message));
+                }
+            }
+            let grants: Vec<Grant> = grants
+                .into_iter()
+                .filter(|g| {
+                    let g_effect = reagent::tool_meta(Some(&self.cfg), &g.reagent, &g.action)
+                        .map(|t| t.effect)
+                        .unwrap_or("write");
+                    let act = principal::Act::Op {
+                        ritual: &step_ritual,
+                        need: g,
+                        effect: g_effect,
+                    };
+                    self.authorize_principals(&principal, on_behalf.as_ref(), &act)
+                        .is_ok()
+                })
+                .collect();
             let selected = Mutex::new(pet.selection.clone());
             let auth = reagent::Authority {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,
@@ -700,14 +781,20 @@ impl Core {
     }
 
     fn held_grants(&self, petition: &Petition) -> Result<Vec<Grant>, RpcErr> {
-        let root = self.root_of(&petition.summon)?;
-        let hash: Option<String> = self.db.lock().unwrap().query_row(
-            "SELECT hash FROM summons WHERE id=?1 AND ritual=?2",
-            params![root, petition.ritual],
-            |row| row.get(0),
-        ).optional().map_err(storage_error)?;
-        let hash = hash.ok_or_else(|| RpcErr::conflict("the petition has no originating ritual content hash"))?;
-        self.grants_for(&petition.ritual, &hash)
+        let row: Option<(String, String)> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT ritual, hash FROM summons WHERE id=?1",
+                params![petition.summon],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let (ritual, hash) =
+            row.ok_or_else(|| RpcErr::conflict("the petition has no originating ritual content hash"))?;
+        self.grants_for(&ritual, &hash)
     }
 
     fn propose_missing_grants(&self, ritual: &str, hash: &str, missing: &[Grant]) -> Result<Vec<String>, RpcErr> {

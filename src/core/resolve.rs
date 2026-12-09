@@ -568,19 +568,6 @@ impl Core {
             self.emit(&id, "drift", w, json!({}));
         }
         let root_ritual = r.def.ritual.clone();
-        let org_active = !matches!(
-            self.org_mode(),
-            Ok(org::OrgMode::Off | org::OrgMode::Initialized)
-        );
-        let actor = if r.caller.starts_with("operator:") {
-            Some(self.actor_context_for(&Self::normalize_actor_id(&r.caller)))
-        } else if org_active && r.caller.starts_with("familiar:") {
-            Some(self.actor_context_for(&r.caller))
-        } else if cur_actor.starts_with("operator:") || self.cfg.rbac.enforce || org_active {
-            Some(self.actor_context_for(&Self::normalize_actor_id(&cur_actor)))
-        } else {
-            None
-        };
         let run = Run {
             pact_call: r.caller.starts_with("pact:"),
             job_claim: None,
@@ -602,7 +589,6 @@ impl Core {
             root_ritual,
             principal: r.principal,
             on_behalf: r.on_behalf,
-            actor,
             done: 0,
             total: 0,
             finally_report: None,

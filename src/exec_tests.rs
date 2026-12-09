@@ -80,7 +80,6 @@
                 root_ritual: String::new(),
                 principal: crate::core::principal::PrincipalId::Owner,
                 on_behalf: None,
-                actor: None,
                 done: 0,
                 total: 0,
                 finally_report: None,
