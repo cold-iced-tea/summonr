@@ -95,22 +95,34 @@ thread_local! {
 }
 
 pub(crate) struct VisibilityCacheGuard {
-    prev: Option<VisibilityCache>,
+    active: bool,
 }
 
 impl VisibilityCacheGuard {
+    /// Enter a per-request visibility cache scope, reusing an already-active
+    /// cache if one is open on this thread (so nested lookups inside `list` /
+    /// `petitions` do not recompute prepared invariants).
     pub(crate) fn enter() -> Self {
-        let prev = VISIBILITY_CACHE.with(|c| c.borrow_mut().replace(HashMap::new()));
-        Self { prev }
+        let already = VISIBILITY_CACHE.with(|c| {
+            let mut slot = c.borrow_mut();
+            if slot.is_some() {
+                true
+            } else {
+                *slot = Some(HashMap::new());
+                false
+            }
+        });
+        Self { active: !already }
     }
 }
 
 impl Drop for VisibilityCacheGuard {
     fn drop(&mut self) {
-        let prev = self.prev.take();
-        VISIBILITY_CACHE.with(|c| {
-            *c.borrow_mut() = prev;
-        });
+        if self.active {
+            VISIBILITY_CACHE.with(|c| {
+                *c.borrow_mut() = None;
+            });
+        }
     }
 }
 
@@ -1555,24 +1567,6 @@ impl Core {
         .is_ok()
     }
 
-    /// Whether `who` may see a petition belonging to `summon_principal`
-    /// (decided through `Core::authorize`, also allowing reviewers with
-    /// `petition_decide` in scope).
-    pub(crate) fn petition_visible_to(
-        &self,
-        who: &PrincipalId,
-        summon_principal: &PrincipalId,
-    ) -> bool {
-        self.authorize(
-            who,
-            &Act::See {
-                subject: summon_principal,
-                petition: true,
-            },
-        )
-        .is_ok()
-    }
-
     /// Fast-path check for whether `who` sees all rows (Owner or holds an
     /// `audit_*` RPC), reusing `VisibilityCacheGuard` when active.
     pub(crate) fn can_see_all(&self, who: &PrincipalId) -> bool {
@@ -1676,10 +1670,9 @@ impl Core {
                         .any(|m| allows_rpc(m));
                     (has_audit, allows_rpc("petition_decide"))
                 } else {
-                    let has_audit = matches!(
-                        role,
-                        OperatorRole::Admin | OperatorRole::Auditor | OperatorRole::SecurityAdmin
-                    );
+                    let has_audit = ["audit_list", "audit_verify", "audit_export", "audit_prune"]
+                        .iter()
+                        .any(|m| role.allows(m));
                     (has_audit, role.allows("petition_decide"))
                 };
                 if see_all {
@@ -1753,11 +1746,35 @@ impl Core {
         }
     }
 
+    /// Prepared SQL visibility predicate for `who` (reusing
+    /// `VisibilityCacheGuard` when active) so list-style reads can filter in
+    /// SQL with `LIMIT` kept and zero per-row DB lookups.
+    pub(crate) fn sql_visibility(&self, who: &PrincipalId, petition: bool) -> SqlVisibility {
+        match self.cached_visibility_check(who).as_deref() {
+            Ok(VisibilityCheck::SeeAll) => SqlVisibility::All,
+            Ok(VisibilityCheck::Subset {
+                principals,
+                all_petitions,
+            }) => {
+                if petition && *all_petitions {
+                    return SqlVisibility::All;
+                }
+                let mut ids: Vec<String> = principals.iter().map(ToString::to_string).collect();
+                ids.sort();
+                let familiar_name = match who {
+                    PrincipalId::Familiar(name) => Some(name.clone()),
+                    _ => None,
+                };
+                SqlVisibility::Principals { ids, familiar_name }
+            }
+            Err(_) => SqlVisibility::None,
+        }
+    }
+
     /// Resolve the canonical `PrincipalId` of a summon row, walking `parent`
     /// links to the root if needed (bounded at 64 hops, like `owner_of`).
-    /// Falls back to `familiar` only when `principal_id` is `NULL` (e.g.,
-    /// pre-migration or raw test fixture rows); returns `None` if the summon
-    /// does not exist or its stored principal is unparseable.
+    /// Falls back to `familiar` only when `principal_id` is `NULL` (fail-closed
+    /// for non-`SeeAll` viewers; used for pre-migration / raw test fixture rows).
     pub(crate) fn summon_principal_of(&self, summon: &str) -> Option<PrincipalId> {
         let db = self.db.lock().unwrap();
         Self::summon_principal_in(&db, summon)
@@ -1794,14 +1811,96 @@ impl Core {
         None
     }
 
+    /// Resolve the `(principal_id, on_behalf, root_familiar)` triple for a summon
+    /// by walking `parent` to the root (bounded at 64 hops). Used so single-owner
+    /// familiars see a run iff its root's `familiar` column is `familiar:F`/`F`,
+    /// or `principal_id` or `on_behalf` is `familiar:F` (I2).
+    fn summon_subjects_in(
+        db: &rusqlite::Connection,
+        summon: &str,
+    ) -> Option<(Option<PrincipalId>, Option<PrincipalId>, Option<PrincipalId>)> {
+        let mut cur = summon.to_string();
+        for _ in 0..64 {
+            let (parent, pid, ob, fam): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = db
+                .query_row(
+                    "SELECT parent, principal_id, on_behalf, familiar FROM summons WHERE id=?1",
+                    params![cur],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()?;
+            match parent.filter(|p| !p.is_empty()) {
+                Some(p) => cur = p,
+                None => {
+                    let p_id = pid.as_deref().and_then(PrincipalId::parse);
+                    let ob_id = ob.as_deref().and_then(PrincipalId::parse);
+                    let fam_id = match fam.as_deref() {
+                        None | Some("") => {
+                            if pid.is_none() {
+                                Some(PrincipalId::Owner)
+                            } else {
+                                None
+                            }
+                        }
+                        Some(raw) => PrincipalId::parse(&Core::normalize_actor_id(raw)).or_else(
+                            || {
+                                super::familiars::valid_name(raw)
+                                    .ok()
+                                    .map(|()| PrincipalId::Familiar(raw.to_string()))
+                            },
+                        ),
+                    };
+                    return Some((p_id, ob_id, fam_id));
+                }
+            }
+        }
+        None
+    }
+
     /// Whether `who` may see summon `summon_id` (routed through `Core::authorize`).
+    /// For a `Familiar` viewer, matches the old `owner_of` rule: visible if the
+    /// root's `familiar` column is `F`, or `principal_id` or `on_behalf` is `familiar:F`.
     pub(crate) fn summon_visible_to(
         &self,
         who: &PrincipalId,
         summon_id: &str,
         petition: bool,
     ) -> bool {
-        match self.summon_principal_of(summon_id) {
+        let subjects = {
+            let db = self.db.lock().unwrap();
+            Self::summon_subjects_in(&db, summon_id)
+        };
+        let Some((pid, ob, fam)) = subjects else {
+            return if petition {
+                self.can_see_all_petitions(who)
+            } else {
+                self.can_see_all(who)
+            };
+        };
+        if matches!(who, PrincipalId::Familiar(_)) {
+            for candidate in [pid, ob, fam].into_iter().flatten() {
+                if self
+                    .authorize(
+                        who,
+                        &Act::See {
+                            subject: &candidate,
+                            petition,
+                        },
+                    )
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        match pid.or(fam) {
             Some(subject) => self
                 .authorize(
                     who,
@@ -1820,20 +1919,56 @@ impl Core {
             }
         }
     }
+}
 
-    /// Resolve canonical principals for a batch of summon IDs in one DB lock.
-    pub(crate) fn summon_principals_batch(
-        &self,
-        ids: &[&str],
-    ) -> HashMap<String, Option<PrincipalId>> {
-        let db = self.db.lock().unwrap();
-        let mut out = HashMap::with_capacity(ids.len());
-        for &id in ids {
-            if !out.contains_key(id) {
-                out.insert(id.to_string(), Self::summon_principal_in(&db, id));
+pub(crate) enum SqlVisibility {
+    All,
+    Principals {
+        ids: Vec<String>,
+        familiar_name: Option<String>,
+    },
+    None,
+}
+
+impl SqlVisibility {
+    /// Build a parameterized SQL predicate against a `summons` table alias
+    /// (e.g. `""` for bare columns or `"s."` for aliased `summons s`),
+    /// returning `(sql_fragment, bound_params)` where placeholders start at
+    /// `start_idx` (1-based `?N`).
+    pub(crate) fn summon_sql_clause(&self, alias: &str, start_idx: usize) -> (String, Vec<String>) {
+        match self {
+            Self::All => ("1=1".to_string(), Vec::new()),
+            Self::None => ("0=1".to_string(), Vec::new()),
+            Self::Principals {
+                ids,
+                familiar_name: Some(fname),
+            } => {
+                let canon = format!("familiar:{fname}");
+                let p1 = start_idx;
+                let p2 = start_idx + 1;
+                let clause = format!(
+                    "({alias}principal_id = ?{p1} OR {alias}on_behalf = ?{p1} OR {alias}familiar IN (?{p1}, ?{p2}))"
+                );
+                let _ = ids;
+                (clause, vec![canon, fname.clone()])
+            }
+            Self::Principals {
+                ids,
+                familiar_name: None,
+            } => {
+                if ids.is_empty() {
+                    return ("0=1".to_string(), Vec::new());
+                }
+                let placeholders: Vec<String> = (0..ids.len())
+                    .map(|i| format!("?{}", start_idx + i))
+                    .collect();
+                let list = placeholders.join(", ");
+                let clause = format!(
+                    "({alias}principal_id IN ({list}) OR ({alias}principal_id IS NULL AND {alias}familiar IN ({list})))"
+                );
+                (clause, ids.clone())
             }
         }
-        out
     }
 }
 

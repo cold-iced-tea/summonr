@@ -498,6 +498,12 @@ impl Core {
         if self.can_see_all(who) {
             return true;
         }
+        if !run.starts_with("pact:")
+            && !run.starts_with("petition:")
+            && self.summon_visible_to(who, run, false)
+        {
+            return true;
+        }
         self.epitaph_run_principal(run, body)
             .as_ref()
             .is_some_and(|subject| self.visible_to(who, subject))
@@ -638,15 +644,86 @@ impl Core {
         if from < 1 || to < from {
             return Err(RpcErr::invalid("give a range FROM TO with 1 <= FROM <= TO"));
         }
-        let all = {
-            let db = self.db.lock().unwrap();
-            rows(&db, "WHERE seq BETWEEN ?1 AND ?2", &[&from, &to])?
+        let sql_vis = self.sql_visibility(&who, false);
+        let list: Vec<Value> = match &sql_vis {
+            principal::SqlVisibility::All => {
+                let db = self.db.lock().unwrap();
+                rows(&db, "WHERE seq BETWEEN ?1 AND ?2", &[&from, &to])?
+                    .iter()
+                    .map(shown)
+                    .collect()
+            }
+            principal::SqlVisibility::None => Vec::new(),
+            principal::SqlVisibility::Principals { .. } => {
+                // Single query joining `summons` and `petitions` (zero per-row DB lookups).
+                let (s_clause, s_params) = sql_vis.summon_sql_clause("s.", 3);
+                let raw_rows: Vec<(Row, Option<i64>, Option<String>)> = {
+                    let db = self.db.lock().unwrap();
+                    let sql_q = format!(
+                        "SELECT e.seq, e.run, e.link, e.body, e.sig, e.hash,
+                                CASE WHEN s.id IS NOT NULL THEN ({s_clause}) ELSE NULL END AS summon_vis,
+                                p.principal_id AS pet_pid
+                         FROM epitaphs e
+                         LEFT JOIN summons s ON s.id = e.run
+                         LEFT JOIN petitions p ON e.run = 'petition:' || p.id
+                         WHERE e.seq BETWEEN ?1 AND ?2
+                         ORDER BY e.seq"
+                    );
+                    let mut st = db.prepare(&sql_q).map_err(sql)?;
+                    let mut all_params: Vec<&dyn rusqlite::ToSql> =
+                        Vec::with_capacity(2 + s_params.len());
+                    all_params.push(&from);
+                    all_params.push(&to);
+                    for sp in &s_params {
+                        all_params.push(sp);
+                    }
+                    let mapped = st
+                        .query_map(rusqlite::params_from_iter(all_params), |r| {
+                            let row = Row {
+                                seq: r.get(0)?,
+                                run: r.get(1)?,
+                                link: r.get(2)?,
+                                body: r.get(3)?,
+                                sig: r.get(4)?,
+                                hash: r.get(5)?,
+                            };
+                            let summon_vis: Option<i64> = r.get(6)?;
+                            let pet_pid: Option<String> = r.get(7)?;
+                            Ok((row, summon_vis, pet_pid))
+                        })
+                        .map_err(sql)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(sql)?
+                };
+                raw_rows
+                    .into_iter()
+                    .filter(|(row, summon_vis, pet_pid)| match summon_vis {
+                        Some(1) => true,
+                        Some(_) => false,
+                        None => {
+                            // Pact, petition, or pruned summon: decide in-memory from
+                            // the already-fetched row without any extra DB lookup.
+                            let subject = if let Some(rest) = row.run.strip_prefix("pact:") {
+                                let name = rest.rsplit_once(':').map(|(n, _)| n).unwrap_or(rest);
+                                (!name.is_empty()).then(|| principal::PrincipalId::Pact(name.to_string()))
+                            } else if row.run.starts_with("petition:") {
+                                pet_pid.as_deref().and_then(principal::PrincipalId::parse)
+                            } else {
+                                serde_json::from_str::<Value>(&row.body)
+                                    .ok()
+                                    .and_then(|v| match v.get("caller") {
+                                        Some(Value::Null) => Some(principal::PrincipalId::Owner),
+                                        Some(Value::String(s)) if s.is_empty() => Some(principal::PrincipalId::Owner),
+                                        Some(Value::String(s)) => principal::PrincipalId::parse(&Self::normalize_actor_id(s)),
+                                        _ => None,
+                                    })
+                            };
+                            subject.as_ref().is_some_and(|s| self.visible_to(&who, s))
+                        }
+                    })
+                    .map(|(r, _, _)| shown(&r))
+                    .collect()
+            }
         };
-        let list: Vec<Value> = all
-            .iter()
-            .filter(|r| self.epitaph_run_visible_to(&who, &r.run, Some(&r.body)))
-            .map(shown)
-            .collect();
         Ok(json!({"core_key": self.key.public().text(), "epitaphs": list}))
     }
 

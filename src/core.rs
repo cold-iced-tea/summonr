@@ -998,8 +998,8 @@ impl Core {
 
     /// Resolve the original summon's canonical principal for `revive` / `recast`.
     /// Uses `principal_id` when stored; falls back to `familiar` only when
-    /// `principal_id` is `NULL` (pre-migration or raw test rows). Refuses
-    /// unparseable values (fail closed).
+    /// `principal_id` is `NULL` and `familiar` is non-empty. Refuses when both
+    /// are NULL/empty or unparseable (never defaults to `Owner`, fail closed).
     fn resolve_original_principal(
         old_id: &str,
         old_principal_id: Option<&str>,
@@ -1014,8 +1014,7 @@ impl Core {
                 )
             });
         }
-        match familiar {
-            None | Some("") => Ok(principal::PrincipalId::Owner),
+        match familiar.filter(|f| !f.is_empty()) {
             Some(raw) => principal::PrincipalId::parse(&Self::normalize_actor_id(raw)).ok_or_else(
                 || {
                     RpcErr::new(
@@ -1025,12 +1024,18 @@ impl Core {
                     )
                 },
             ),
+            None => Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("summon `{old_id}` has no recorded principal"),
+            )),
         }
     }
 
     fn revive(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let req: requests::Summon = decode(p)?;
-        let old_id = self.resolve_summon_id(&req.summon, None)?;
+        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
         let _admission = self.admission.lock().unwrap();
         self.storage_health()?;
         #[allow(clippy::type_complexity)]
@@ -1144,8 +1149,9 @@ impl Core {
     }
 
     fn recast(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let req: requests::Recast = decode(p)?;
-        let old_id = self.resolve_summon_id(&req.summon, None)?;
+        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
         let _admission = self.admission.lock().unwrap();
         self.storage_health()?;
         #[allow(clippy::type_complexity)]
@@ -1693,8 +1699,9 @@ impl Core {
     }
 
     fn cancel(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Summon = decode(p)?;
-        let resolved = self.resolve_summon_id(&p.summon, None)?;
+        let resolved = self.resolve_summon_id_visible(&p.summon, &who)?;
         let id = resolved.as_str();
         let root = self.root_of(id)?;
         let flag = self.active.lock().unwrap().get(&root).cloned();
@@ -1907,8 +1914,7 @@ impl Core {
                 let _vis = principal::VisibilityCacheGuard::enter();
                 let p: requests::List = decode(p)?;
                 let limit = i64::from(p.limit);
-                let see_all = self.can_see_all(&who);
-                let sql_limit = if see_all { limit } else { i64::MAX };
+                let sql_vis = self.sql_visibility(&who, false);
                 let rows = match p.scope {
                     requests::ListScope::Ended => {
                         if let Some(raw_before) = p.before.as_deref() {
@@ -1935,13 +1941,23 @@ impl Core {
                                     "summon `{before}` has not ended yet"
                                 )));
                             };
-                            self.db.summons_ended_before(before_ended, before, sql_limit)
+                            let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 4);
+                            self.db.summons_ended_before_visible(
+                                before_ended,
+                                before,
+                                limit,
+                                &vis_clause,
+                                &vis_params,
+                            )
                         } else {
-                            self.summons(
-                                "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC, id DESC",
+                            let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                            self.db.summons_visible(
+                                "status = 'ended' AND parent IS NULL AND ?1 = ''",
+                                &vis_clause,
+                                "ended DESC, id DESC",
                                 "",
-                                sql_limit,
-                                false,
+                                limit,
+                                &vis_params,
                             )
                         }
                     }
@@ -1951,13 +1967,17 @@ impl Core {
                             &who,
                             false,
                         )?;
-                        self.summons(
-                            "id IN (WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE parent = ?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent = t.id) SELECT id FROM tree) ORDER BY started",
-                            &root,
-                            sql_limit,
-                            false,
-                        )
-                        .map(|rows| depth_first(&root, rows))
+                        let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                        self.db
+                            .summons_visible(
+                                "id IN (WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE parent = ?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent = t.id) SELECT id FROM tree)",
+                                &vis_clause,
+                                "started",
+                                &root,
+                                limit,
+                                &vis_params,
+                            )
+                            .map(|rows| depth_first(&root, rows))
                     }
                     requests::ListScope::Children => {
                         let parent = self.resolve_summon_filter_visible(
@@ -1965,32 +1985,29 @@ impl Core {
                             &who,
                             false,
                         )?;
-                        self.summons("parent = ?1 ORDER BY started", &parent, sql_limit, false)
+                        let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                        self.db.summons_visible(
+                            "parent = ?1",
+                            &vis_clause,
+                            "started",
+                            &parent,
+                            limit,
+                            &vis_params,
+                        )
                     }
-                    requests::ListScope::Active => self.summons(
-                        "status != 'ended' AND ?1 = '' ORDER BY started",
-                        "",
-                        sql_limit,
-                        false,
-                    ),
+                    requests::ListScope::Active => {
+                        let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                        self.db.summons_visible(
+                            "status != 'ended' AND ?1 = ''",
+                            &vis_clause,
+                            "started",
+                            "",
+                            limit,
+                            &vis_params,
+                        )
+                    }
                 }?;
-                if see_all {
-                    return Ok(Value::Array(rows));
-                }
-                let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
-                let principals = self.summon_principals_batch(&ids);
-                let mut visible: Vec<Value> = rows
-                    .into_iter()
-                    .filter(|row| {
-                        row["id"]
-                            .as_str()
-                            .and_then(|id| principals.get(id))
-                            .and_then(Option::as_ref)
-                            .is_some_and(|p| self.visible_to(&who, p))
-                    })
-                    .collect();
-                visible.truncate(limit as usize);
-                Ok(Value::Array(visible))
+                Ok(Value::Array(rows))
             }
 
             "inscribe" => self.inscribe(p),

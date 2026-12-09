@@ -877,57 +877,90 @@ impl Core {
         if let Some(raw) = req.summon.as_deref() {
             req.summon = Some(self.resolve_summon_filter_visible(raw, &who, false)?);
         }
-        let see_all = self.can_see_all(&who);
-        let rows = {
-            let db = self.db.lock().unwrap();
-            if req.pending {
-                let mut query = db.prepare(
-                    "SELECT fence_key, summon, step, operation, effect, state, error, updated
-                     FROM effect_fence f WHERE (?1 IS NULL OR f.summon=?1)
-                     AND f.state IN ('failed', 'dispatched')
-                     AND NOT EXISTS (SELECT 1 FROM summons s WHERE s.id=f.summon AND s.status!='ended')
-                     ORDER BY updated DESC, fence_key",
-                ).map_err(storage_error)?;
-                let mapped = query.query_map([req.summon], Self::fence_row).map_err(storage_error)?;
-                mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
-            } else if let Some(summon) = req.summon {
-                Self::fences_for_conn(&db, &summon)?
-            } else if see_all {
-                let mut q = db
-                    .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence ORDER BY updated DESC LIMIT 200")
-                    .map_err(storage_error)?;
-                let mapped = q.query_map([], Self::fence_row).map_err(storage_error)?;
-                mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
-            } else {
-                let mut q = db
-                    .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence ORDER BY updated DESC")
-                    .map_err(storage_error)?;
-                let mapped = q.query_map([], Self::fence_row).map_err(storage_error)?;
-                mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        let sql_vis = self.sql_visibility(&who, false);
+        let db = self.db.lock().unwrap();
+        let rows = if req.pending {
+            let (vis_clause, vis_params) = sql_vis.summon_sql_clause("s.", 2);
+            let sql = format!(
+                "SELECT f.fence_key, f.summon, f.step, f.operation, f.effect, f.state, f.error, f.updated
+                 FROM effect_fence f
+                 LEFT JOIN summons s ON s.id = f.summon
+                 WHERE (?1 IS NULL OR f.summon=?1)
+                 AND f.state IN ('failed', 'dispatched')
+                 AND NOT EXISTS (SELECT 1 FROM summons s2 WHERE s2.id=f.summon AND s2.status!='ended')
+                 AND {vis_clause}
+                 ORDER BY f.updated DESC, f.fence_key"
+            );
+            let mut query = db.prepare(&sql).map_err(storage_error)?;
+            let mut all_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + vis_params.len());
+            all_params.push(&req.summon);
+            for p in &vis_params {
+                all_params.push(p);
+            }
+            let mapped = query
+                .query_map(rusqlite::params_from_iter(all_params), Self::fence_row)
+                .map_err(storage_error)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        } else if let Some(summon) = req.summon {
+            // `summon` was already visibility-checked by `resolve_summon_filter_visible`.
+            Self::fences_for_conn(&db, &summon)?
+        } else {
+            match &sql_vis {
+                principal::SqlVisibility::All => {
+                    let mut q = db
+                        .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence ORDER BY updated DESC LIMIT 200")
+                        .map_err(storage_error)?;
+                    let mapped = q.query_map([], Self::fence_row).map_err(storage_error)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+                }
+                // Familiar without summon filter: preserve exact old semantics
+                // (the familiar's own fences among the newest 200 overall).
+                principal::SqlVisibility::Principals {
+                    familiar_name: Some(_),
+                    ..
+                } => {
+                    let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 1);
+                    let sql = format!(
+                        "SELECT fence_key, summon, step, operation, effect, state, error, updated
+                         FROM (
+                             SELECT f.fence_key, f.summon, f.step, f.operation, f.effect, f.state, f.error, f.updated,
+                                    s.principal_id, s.on_behalf, s.familiar
+                             FROM effect_fence f
+                             LEFT JOIN summons s ON s.id = f.summon
+                             ORDER BY f.updated DESC
+                             LIMIT 200
+                         )
+                         WHERE {vis_clause}"
+                    );
+                    let mut q = db.prepare(&sql).map_err(storage_error)?;
+                    let mapped = q
+                        .query_map(rusqlite::params_from_iter(vis_params.iter()), Self::fence_row)
+                        .map_err(storage_error)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+                }
+                principal::SqlVisibility::Principals {
+                    familiar_name: None,
+                    ..
+                }
+                | principal::SqlVisibility::None => {
+                    let (vis_clause, vis_params) = sql_vis.summon_sql_clause("s.", 1);
+                    let sql = format!(
+                        "SELECT f.fence_key, f.summon, f.step, f.operation, f.effect, f.state, f.error, f.updated
+                         FROM effect_fence f
+                         LEFT JOIN summons s ON s.id = f.summon
+                         WHERE {vis_clause}
+                         ORDER BY f.updated DESC
+                         LIMIT 200"
+                    );
+                    let mut q = db.prepare(&sql).map_err(storage_error)?;
+                    let mapped = q
+                        .query_map(rusqlite::params_from_iter(vis_params.iter()), Self::fence_row)
+                        .map_err(storage_error)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+                }
             }
         };
-        if see_all {
-            return Ok(Value::Array(rows));
-        }
-        let ids: Vec<&str> = rows
-            .iter()
-            .filter_map(|r| r["summon"].as_str())
-            .collect();
-        let principals = self.summon_principals_batch(&ids);
-        let mut visible: Vec<Value> = rows
-            .into_iter()
-            .filter(|row| {
-                row["summon"]
-                    .as_str()
-                    .and_then(|s| principals.get(s))
-                    .and_then(Option::as_ref)
-                    .is_some_and(|p| self.visible_to(&who, p))
-            })
-            .collect();
-        if !req.pending {
-            visible.truncate(200);
-        }
-        Ok(Value::Array(visible))
+        Ok(Value::Array(rows))
     }
 
     pub(super) fn fence_resolve(&self, p: Value) -> Result<Value, RpcErr> {

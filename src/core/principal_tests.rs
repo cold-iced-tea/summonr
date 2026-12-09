@@ -7566,7 +7566,8 @@ fn revive_uses_reviver_and_original() {
     );
     h.call("org_admit", json!({"charter": admin_c})).unwrap();
 
-    // Operator A can run `rev-r` and has both file.read_text and file.write_text.
+    // Operator A (parent) can run `rev-r`, has both file.read_text and file.write_text,
+    // and holds `audit_list` so child B can also hold `audit_list` (giving B visibility of A's run).
     let a_key = crate::keys::generate();
     let a_c = make_charter(
         &org_root,
@@ -7601,23 +7602,26 @@ fn revive_uses_reviver_and_original() {
                 "recast".into(),
                 "get".into(),
                 "wait".into(),
+                "audit_list".into(),
             ],
         },
         1,
     );
+    let a_hash = a_c.hash();
     h.call("org_admit", json!({"charter": a_c})).unwrap();
 
-    // Operator B can run `rev-r` and has ONLY file.read_text (NO file.write_text).
+    // Operator B (child of A) can run `rev-r`, has ONLY file.read_text (NO file.write_text),
+    // and holds `audit_list` so B has visibility of A's run when reviving it.
     let b_key = crate::keys::generate();
     let b_c = make_charter(
         &org_root,
-        &org_root,
+        &a_key,
         "op-b",
         Kind::Summoner,
         &b_key,
         Custody::Device,
-        "root",
-        None,
+        "op-a",
+        Some(a_hash),
         Scope {
             rituals: vec!["rev-r".into()],
             grants: vec![GrantPattern {
@@ -7633,6 +7637,7 @@ fn revive_uses_reviver_and_original() {
                 "recast".into(),
                 "get".into(),
                 "wait".into(),
+                "audit_list".into(),
             ],
         },
         1,
@@ -8041,28 +8046,130 @@ fn operator_sees_only_own_and_subtree_runs() {
     // a reviewer sees petitions it may decide; a parent operator sees its subtree;
     // and a single-owner familiar sees only its own summons, petitions, and fences.
 
-    // --- Part 1: Non-org operators (A, B, Auditor, Reviewer) ---
+    // --- Part 1: Org-mode operators (A, B, Auditor, Reviewer) — fixes N5's cross-operator leak ---
     let h = Home::new("");
     let work = h.root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let root_s = work.to_str().unwrap().to_string();
 
+    let org_root_1 = crate::keys::generate();
+    h.call("org_init", json!({"root_key": org_root_1.public().text()}))
+        .unwrap();
+    let adm1_key = crate::keys::generate();
+    let adm1_c = make_charter(
+        &org_root_1,
+        &org_root_1,
+        "adm1",
+        Kind::Summoner,
+        &adm1_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec!["*".into()],
+            grants: vec![GrantPattern {
+                ritual: "*".into(),
+                reagent: "*".into(),
+                action: "*".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+            }],
+            rpc: vec!["*".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": adm1_c})).unwrap();
+
     let a_key = crate::keys::generate();
     let b_key = crate::keys::generate();
     let aud_key = crate::keys::generate();
     let rev_key = crate::keys::generate();
-    for (name, role, key) in [
-        ("op-a", "agent_runner", &a_key),
-        ("op-b", "agent_runner", &b_key),
-        ("op-aud", "auditor", &aud_key),
-        ("op-rev", "reviewer", &rev_key),
-    ] {
-        h.call(
-            "operator_add",
-            json!({"name": name, "role": role, "key": key.public().text()}),
-        )
-        .unwrap();
+    let op_scope = Scope {
+        rituals: vec!["vis-pure".into(), "vis-hold".into()],
+        grants: vec![GrantPattern {
+            ritual: "vis-hold".into(),
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: BTreeMap::from([("root".into(), root_s.clone())]),
+            into: BTreeMap::new(),
+        }],
+        rpc: vec![
+            "invoke".into(),
+            "get".into(),
+            "wait".into(),
+            "events".into(),
+            "list".into(),
+            "petitions".into(),
+            "fence_list".into(),
+            "epitaph_get".into(),
+            "epitaph_prove".into(),
+            "epitaph_export".into(),
+        ],
+    };
+    for (name, key) in [("op-a", &a_key), ("op-b", &b_key)] {
+        let c = make_charter(
+            &org_root_1,
+            &org_root_1,
+            name,
+            Kind::Summoner,
+            key,
+            Custody::Device,
+            "root",
+            None,
+            op_scope.clone(),
+            1,
+        );
+        h.call("org_admit", json!({"charter": c})).unwrap();
     }
+    let aud_c = make_charter(
+        &org_root_1,
+        &org_root_1,
+        "op-aud",
+        Kind::Summoner,
+        &aud_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec![],
+            grants: vec![],
+            rpc: vec![
+                "get".into(),
+                "events".into(),
+                "list".into(),
+                "petitions".into(),
+                "fence_list".into(),
+                "audit_export".into(),
+                "audit_list".into(),
+                "epitaph_get".into(),
+                "epitaph_export".into(),
+            ],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": aud_c})).unwrap();
+    let rev_c = make_charter(
+        &org_root_1,
+        &org_root_1,
+        "op-rev",
+        Kind::Summoner,
+        &rev_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec![],
+            grants: vec![],
+            rpc: vec![
+                "get".into(),
+                "list".into(),
+                "petitions".into(),
+                "petition_decide".into(),
+            ],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": rev_c})).unwrap();
 
     h.inscribe_def(
         json!({
@@ -8102,6 +8209,7 @@ fn operator_sees_only_own_and_subtree_runs() {
         }),
     )
     .unwrap();
+    h.call("org_activate", json!({})).unwrap();
 
     // Operator A runs `vis-pure` (ended + epitaph) and `vis-hold` (pending petition).
     let id_a = signed_op_call(&h, &a_key, "invoke", json!({"target": "vis-pure", "args": {}}))
@@ -8154,20 +8262,15 @@ fn operator_sees_only_own_and_subtree_runs() {
     let pets_b = signed_op_call(&h, &b_key, "petitions", json!({"status": "pending"})).unwrap();
     assert!(pets_b.as_array().unwrap().is_empty(), "B must not see A's petitions: {pets_b}");
 
-    // Operator B: `audit_export` does NOT contain A's runs in epitaphs.
-    let exp_b = signed_op_call(&h, &b_key, "audit_export", json!({"format": "json"})).unwrap();
-    let exp_b_runs: Vec<&str> = exp_b["bundle"]["epitaphs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["run"].as_str())
-        .collect();
-    assert!(!exp_b_runs.contains(&id_a.as_str()), "B's audit_export must not include A's run: {exp_b_runs:?}");
-    assert!(exp_b_runs.contains(&id_b.as_str()), "B's audit_export should include B's run: {exp_b_runs:?}");
+    // Operator B: `audit_export` is refused (B has no audit_* RPC; never signs a partial bundle).
+    let exp_b_err = signed_op_call(&h, &b_key, "audit_export", json!({"format": "json"})).unwrap_err();
+    assert_eq!(exp_b_err.code, "not_authorized", "B must not export audit bundle: {exp_b_err:?}");
 
     // Operator B: `epitaph_get`, `epitaph_prove`, `epitaph_export` do NOT show A's run.
+    let ep_missing = signed_op_call(&h, &b_key, "epitaph_get", json!({"run": "s-missing"})).unwrap_err();
     let ep_a_err = signed_op_call(&h, &b_key, "epitaph_get", json!({"run": id_a})).unwrap_err();
     assert_eq!(ep_a_err.code, "not_found");
+    assert_eq!(ep_a_err.message, ep_missing.message.replace("s-missing", &id_a));
     let ep_prove_err = signed_op_call(&h, &b_key, "epitaph_prove", json!({"run": id_a})).unwrap_err();
     assert_eq!(ep_prove_err.code, "not_found");
     let ep_exp_b = signed_op_call(&h, &b_key, "epitaph_export", json!({"from": 1, "to": 100})).unwrap();
@@ -8409,52 +8512,343 @@ fn operator_sees_only_own_and_subtree_runs() {
     ));
 
     // --- Part 3: Single-owner familiar sees only its own summons, petitions, and fences ---
+    let h_so = Home::new("");
+    let work_so = h_so.root.join("work");
+    std::fs::create_dir_all(&work_so).unwrap();
+    let root_so = work_so.to_str().unwrap().to_string();
+    h_so.inscribe_def(
+        json!({
+            "ritual": "vis-hold",
+            "mana": {"requests": 0, "time": "1m"},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root_so}}],
+            "steps": [{
+                "id": "w",
+                "operation": "file.write_text",
+                "arguments": {"root": root_so, "path": "a.txt", "text": "hi"}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h_so.call(
+        "grant",
+        json!({
+            "ritual": "vis-hold",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root_so},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+    // Verify non-org operator (agent_runner holds audit_* via is_read_only) still has SeeAll (I1).
+    let non_org_op = crate::keys::generate();
+    h_so.call(
+        "operator_add",
+        json!({"name": "so-op", "role": "agent_runner", "key": non_org_op.public().text()}),
+    )
+    .unwrap();
+    assert!(h_so.core.visible_to(
+        &PrincipalId::Operator("so-op".into()),
+        &PrincipalId::Owner,
+    ));
+
     let f1_key = crate::keys::generate();
     let f2_key = crate::keys::generate();
     for (name, key) in [("fam1", &f1_key), ("fam2", &f2_key)] {
-        h.call(
+        h_so.call(
             "familiar_add",
             json!({"name": name, "key": key.public().text()}),
         )
         .unwrap();
-        h.call(
+        h_so.call(
             "familiar_allow",
             json!({"name": name, "rituals": ["vis-hold"]}),
         )
         .unwrap();
     }
-    let f1_run = signed_op_call(&h, &f1_key, "invoke", json!({"target": "vis-hold", "args": {}}))
+    let f1_run = signed_op_call(&h_so, &f1_key, "invoke", json!({"target": "vis-hold", "args": {}}))
         .unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    signed_op_call(&h, &f1_key, "wait", json!({"summon": f1_run, "timeout_ms": 5000})).unwrap();
-    let f2_run = signed_op_call(&h, &f2_key, "invoke", json!({"target": "vis-hold", "args": {}}))
+    signed_op_call(&h_so, &f1_key, "wait", json!({"summon": f1_run, "timeout_ms": 5000})).unwrap();
+    let f2_run = signed_op_call(&h_so, &f2_key, "invoke", json!({"target": "vis-hold", "args": {}}))
         .unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    signed_op_call(&h, &f2_key, "wait", json!({"summon": f2_run, "timeout_ms": 5000})).unwrap();
+    signed_op_call(&h_so, &f2_key, "wait", json!({"summon": f2_run, "timeout_ms": 5000})).unwrap();
+
+    // Insert one fence for each familiar's run and verify fence_list scoping.
+    {
+        let db = h_so.core.db.lock().unwrap();
+        for (fk, sid) in [("fk-f1", &f1_run), ("fk-f2", &f2_run)] {
+            db.execute(
+                "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, updated)
+                 VALUES (?1, ?2, 'w', 'file.write_text', 'write', 'h', 'applied', 10)",
+                params![fk, sid],
+            )
+            .unwrap();
+        }
+    }
 
     assert_eq!(
-        signed_op_call(&h, &f1_key, "get", json!({"summon": f1_run})).unwrap()["id"],
+        signed_op_call(&h_so, &f1_key, "get", json!({"summon": f1_run})).unwrap()["id"],
         f1_run
     );
     assert_eq!(
-        signed_op_call(&h, &f1_key, "get", json!({"summon": f2_run}))
+        signed_op_call(&h_so, &f1_key, "get", json!({"summon": f2_run}))
             .unwrap_err()
             .code,
         "not_found"
     );
-    let f1_pets = signed_op_call(&h, &f1_key, "petitions", json!({})).unwrap();
+    let f1_pets = signed_op_call(&h_so, &f1_key, "petitions", json!({})).unwrap();
     assert_eq!(f1_pets.as_array().unwrap().len(), 1);
     assert_eq!(f1_pets[0]["summon"], f1_run);
-    assert!(h.core.visible_to(
+    let f1_fences = signed_op_call(&h_so, &f1_key, "fence_list", json!({})).unwrap();
+    assert_eq!(f1_fences.as_array().unwrap().len(), 1);
+    assert_eq!(f1_fences[0]["fence_key"], "fk-f1");
+    assert!(h_so.core.visible_to(
         &PrincipalId::Familiar("fam1".into()),
         &PrincipalId::Familiar("fam1".into()),
     ));
-    assert!(!h.core.visible_to(
+    assert!(!h_so.core.visible_to(
         &PrincipalId::Familiar("fam1".into()),
         &PrincipalId::Familiar("fam2".into()),
     ));
+}
+
+#[test]
+fn familiar_sees_owner_revived_run_and_fence_list_newest_200() {
+    // I2: Owner revives a familiar's summon -> familiar can still get/wait/events
+    // the revived run (matching old owner_of semantics). Also fence_list without
+    // a summon returns the familiar's own fences among the newest 200 overall.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "fam-rev",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let f_key = crate::keys::generate();
+    h.call(
+        "familiar_add",
+        json!({"name": "pf", "key": f_key.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "pf", "rituals": ["fam-rev"]}),
+    )
+    .unwrap();
+    let (ver, hash, _) = h.core.load_ritual("fam-rev", None).unwrap().unwrap();
+    let old_id = "s-fam-interrupted-000000000000001";
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id)
+             VALUES (?1, 'fam-rev', ?2, ?3, '{}', 'ended', 'interrupted', 1, 2, '{}', 'familiar:pf', 'familiar:pf')",
+            params![old_id, ver, hash],
+        )
+        .unwrap();
+    }
+
+    // Owner revives the familiar's summon: principal_id = owner, on_behalf = familiar:pf, familiar = familiar:pf.
+    let revived = h.call("revive", json!({"summon": old_id})).unwrap();
+    let new_id = revived["summon"].as_str().unwrap().to_string();
+
+    // Familiar `pf` can still wait, get, and events on the owner-revived run!
+    let waited = signed_op_call(&h, &f_key, "wait", json!({"summon": new_id, "timeout_ms": 5000}))
+        .expect("familiar must be able to wait on owner-revived run of its summon");
+    assert_eq!(waited["id"], new_id);
+    assert_eq!(waited["outcome"], "returned");
+    let got = signed_op_call(&h, &f_key, "get", json!({"summon": new_id}))
+        .expect("familiar must be able to get owner-revived run of its summon");
+    assert_eq!(got["id"], new_id);
+    let evs = signed_op_call(&h, &f_key, "events", json!({"summon": new_id}))
+        .expect("familiar must be able to read events of owner-revived run");
+    assert!(!evs.as_array().unwrap().is_empty());
+
+    // fence_list without summon: 1 old fence for pf + 200 newer fences for owner ->
+    // pf's old fence is outside the newest 200 overall, so fence_list returns [].
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, essence, principal_id)
+             VALUES ('s-owner-other', 'fam-rev', ?1, ?2, '{}', 'ended', 'returned', 1, 2, '{}', 'owner')",
+            params![ver, hash],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, updated)
+             VALUES ('pf-old', ?1, 's', 'file.write_text', 'write', 'h', 'applied', 1)",
+            params![old_id],
+        )
+        .unwrap();
+        for i in 2..=201 {
+            db.execute(
+                "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, updated)
+                 VALUES (?1, 's-owner-other', 's', 'file.write_text', 'write', 'h', 'applied', ?2)",
+                params![format!("owner-new-{i}"), i],
+            )
+            .unwrap();
+        }
+    }
+    let fences = signed_op_call(&h, &f_key, "fence_list", json!({})).unwrap();
+    assert_eq!(
+        fences.as_array().unwrap().len(),
+        0,
+        "familiar fence_list must only inspect newest 200 fences overall: {fences}"
+    );
+}
+
+#[test]
+fn hidden_run_returns_not_found_on_revive_recast_and_cancel() {
+    // I3: An org-mode operator without visibility of another operator's run gets
+    // the exact not_found code and message from revive, recast, and cancel.
+    let h = Home::new("");
+    let org_root = crate::keys::generate();
+    h.call("org_init", json!({"root_key": org_root.public().text()}))
+        .unwrap();
+    let adm_key = crate::keys::generate();
+    let adm_c = make_charter(
+        &org_root,
+        &org_root,
+        "adm",
+        Kind::Summoner,
+        &adm_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec!["*".into()],
+            grants: vec![GrantPattern {
+                ritual: "*".into(),
+                reagent: "*".into(),
+                action: "*".into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+            }],
+            rpc: vec!["*".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": adm_c})).unwrap();
+
+    let a_key = crate::keys::generate();
+    let b_key = crate::keys::generate();
+    let scope = Scope {
+        rituals: vec!["hid-r".into()],
+        grants: vec![],
+        rpc: vec![
+            "invoke".into(),
+            "revive".into(),
+            "recast".into(),
+            "cancel".into(),
+            "get".into(),
+        ],
+    };
+    for (name, key) in [("op-a", &a_key), ("op-b", &b_key)] {
+        let c = make_charter(
+            &org_root,
+            &org_root,
+            name,
+            Kind::Summoner,
+            key,
+            Custody::Device,
+            "root",
+            None,
+            scope.clone(),
+            1,
+        );
+        h.call("org_admit", json!({"charter": c})).unwrap();
+    }
+    h.inscribe_def(
+        json!({
+            "ritual": "hid-r",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s1",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("org_activate", json!({})).unwrap();
+
+    let (ver, hash, _) = h.core.load_ritual("hid-r", None).unwrap().unwrap();
+    let run_a = "s-hidden-a-0000000000000000000001";
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, essence, principal_id)
+             VALUES (?1, 'hid-r', ?2, ?3, '{}', 'ended', 'interrupted', 1, 2, '{}', 'operator:op-a')",
+            params![run_a, ver, hash],
+        )
+        .unwrap();
+    }
+
+    let missing_rev = signed_op_call(&h, &b_key, "revive", json!({"summon": "s-missing"})).unwrap_err();
+    let hid_rev = signed_op_call(&h, &b_key, "revive", json!({"summon": run_a})).unwrap_err();
+    assert_eq!(hid_rev.code, "not_found", "{hid_rev:?}");
+    assert_eq!(hid_rev.message, missing_rev.message.replace("s-missing", run_a));
+
+    let missing_rec = signed_op_call(&h, &b_key, "recast", json!({"summon": "s-missing", "from_step": "s1"})).unwrap_err();
+    let hid_rec = signed_op_call(&h, &b_key, "recast", json!({"summon": run_a, "from_step": "s1"})).unwrap_err();
+    assert_eq!(hid_rec.code, "not_found", "{hid_rec:?}");
+    assert_eq!(hid_rec.message, missing_rec.message.replace("s-missing", run_a));
+
+    let missing_can = signed_op_call(&h, &b_key, "cancel", json!({"summon": "s-missing"})).unwrap_err();
+    let hid_can = signed_op_call(&h, &b_key, "cancel", json!({"summon": run_a})).unwrap_err();
+    assert_eq!(hid_can.code, "not_found", "{hid_can:?}");
+    assert_eq!(hid_can.message, missing_can.message.replace("s-missing", run_a));
+}
+
+#[test]
+fn revive_refused_when_original_principal_and_familiar_null() {
+    // I5: A summon row with both principal_id and familiar NULL must be refused
+    // on revive and recast, never defaulted to Owner.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "null-orig",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s1",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let (ver, hash, _) = h.core.load_ritual("null-orig", None).unwrap().unwrap();
+    let null_run = "s-null-orig-000000000000000000001";
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, essence, familiar, principal_id)
+             VALUES (?1, 'null-orig', ?2, ?3, '{}', 'ended', 'interrupted', 1, 2, '{}', NULL, NULL)",
+            params![null_run, ver, hash],
+        )
+        .unwrap();
+    }
+
+    let rev_err = h.call("revive", json!({"summon": null_run})).unwrap_err();
+    assert_eq!(rev_err.code, "not_authorized", "revive on NULL/NULL must be refused: {rev_err:?}");
+
+    let rec_err = h
+        .call("recast", json!({"summon": null_run, "from_step": "s1"}))
+        .unwrap_err();
+    assert_eq!(rec_err.code, "not_authorized", "recast on NULL/NULL must be refused: {rec_err:?}");
 }

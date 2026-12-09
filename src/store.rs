@@ -453,25 +453,66 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(error)
     }
 
-    pub fn summons_ended_before(
+    pub fn summons_visible(
+        &self,
+        filter_prefix: &str,
+        vis_clause: &str,
+        order_by: &str,
+        arg: &str,
+        limit: i64,
+        vis_params: &[String],
+    ) -> Result<Vec<Value>, RpcErr> {
+        let db = self.lock().unwrap();
+        let sql = format!(
+            "SELECT id,parent,series,ritual,version,hash,model,status,outcome,started,ended,done,total,requests,tokens,inputs,essence,result,error,cleanup,familiar,cost_microusd,shadow_cost_microusd
+             FROM summons
+             WHERE {filter_prefix} AND {vis_clause}
+             ORDER BY {order_by}
+             LIMIT ?2"
+        );
+        let mut q = db.prepare(&sql).map_err(error)?;
+        let mut all_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + vis_params.len());
+        all_params.push(&arg);
+        all_params.push(&limit);
+        for p in vis_params {
+            all_params.push(p);
+        }
+        let rows = q
+            .query_map(rusqlite::params_from_iter(all_params), |r| {
+                Self::map_summon_row(r, false)
+            })
+            .map_err(error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(error)
+    }
+
+    pub fn summons_ended_before_visible(
         &self,
         before_ended: i64,
         before_id: &str,
         limit: i64,
+        vis_clause: &str,
+        vis_params: &[String],
     ) -> Result<Vec<Value>, RpcErr> {
         let db = self.lock().unwrap();
-        let mut q = db
-            .prepare(
-                "SELECT id,parent,series,ritual,version,hash,model,status,outcome,started,ended,done,total,requests,tokens,inputs,essence,result,error,cleanup,familiar,cost_microusd,shadow_cost_microusd
-                 FROM summons
-                 WHERE status = 'ended' AND parent IS NULL
-                   AND (ended < ?1 OR (ended = ?1 AND id < ?2))
-                 ORDER BY ended DESC, id DESC
-                 LIMIT ?3",
-            )
-            .map_err(error)?;
+        let sql = format!(
+            "SELECT id,parent,series,ritual,version,hash,model,status,outcome,started,ended,done,total,requests,tokens,inputs,essence,result,error,cleanup,familiar,cost_microusd,shadow_cost_microusd
+             FROM summons
+             WHERE status = 'ended' AND parent IS NULL
+               AND (ended < ?1 OR (ended = ?1 AND id < ?2))
+               AND {vis_clause}
+             ORDER BY ended DESC, id DESC
+             LIMIT ?3"
+        );
+        let mut q = db.prepare(&sql).map_err(error)?;
+        let mut all_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3 + vis_params.len());
+        all_params.push(&before_ended);
+        all_params.push(&before_id);
+        all_params.push(&limit);
+        for p in vis_params {
+            all_params.push(p);
+        }
         let rows = q
-            .query_map(params![before_ended, before_id, limit], |r| {
+            .query_map(rusqlite::params_from_iter(all_params), |r| {
                 Self::map_summon_row(r, false)
             })
             .map_err(error)?;

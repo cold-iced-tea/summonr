@@ -1110,7 +1110,7 @@ return: {{out: "${{steps.append.output}}"}}
     {
         let db = c.db.lock().unwrap();
         db.execute(
-            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended) VALUES (?1,'append-plain',1,?2,'{}','ended','interrupted',1,2)",
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, principal_id) VALUES (?1,'append-plain',1,?2,'{}','ended','interrupted',1,2,'owner')",
             rusqlite::params![id2, h2],
         ).unwrap();
         db.execute(
@@ -1194,7 +1194,7 @@ return: {{out: "${{steps.save.output}}"}}
     {
         let db = c.db.lock().unwrap();
         db.execute(
-            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended) VALUES (?1,'idem-write',1,?2,'{}','ended','interrupted',1,2)",
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, principal_id) VALUES (?1,'idem-write',1,?2,'{}','ended','interrupted',1,2,'owner')",
             rusqlite::params![id_applied, h],
         ).unwrap();
         db.execute(
@@ -1229,7 +1229,7 @@ return: {{out: "${{steps.save.output}}"}}
     {
         let db = c.db.lock().unwrap();
         db.execute(
-            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended) VALUES (?1,'idem-write',1,?2,'{}','ended','interrupted',1,2)",
+            "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, principal_id) VALUES (?1,'idem-write',1,?2,'{}','ended','interrupted',1,2,'owner')",
             rusqlite::params![id_disp, h],
         ).unwrap();
         db.execute(
