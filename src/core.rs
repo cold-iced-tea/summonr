@@ -14,6 +14,7 @@ mod petitions;
 mod possessions;
 mod pools;
 mod presence;
+pub(crate) mod principal;
 mod proposals;
 mod epitaphs;
 mod familiars;
@@ -1647,6 +1648,8 @@ impl Core {
     }
 
     pub(crate) fn dispatch(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value, RpcErr> {
+        #[cfg(test)]
+        principal::record_dispatch_principal();
         let diagnostic_method = matches!(
             method,
             "shutdown" | "chain_verify" | "audit_verify" | "audit_list" | "presence_status"
@@ -2691,6 +2694,8 @@ mod witness_tests;
 mod pact_tests;
 #[cfg(test)]
 mod org_tests;
+#[cfg(test)]
+mod principal_tests;
 #[cfg(test)]
 pub(crate) mod repo_tests;
 

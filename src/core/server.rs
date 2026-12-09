@@ -3,6 +3,74 @@
 use super::*;
 
 impl Core {
+    /// Check the unsigned-socket front gate (peer UID and RBAC/org signed-only
+    /// gate) and resolve the request's canonical principal.
+    pub(super) fn authorize_unsigned_entry(
+        &self,
+        peer_uid: Option<u32>,
+        method: &str,
+        params: &Value,
+    ) -> Result<principal::PrincipalId, RpcErr> {
+        if !principal::uid_is_core_owner(peer_uid) && method != "ping" {
+            self.record_audit(
+                "socket.unsigned_refused",
+                method,
+                "denied",
+                json!({"peer_uid": peer_uid, "reason": "peer uid is not the core owner"}),
+            );
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("unsigned `{method}` requires the core owner's uid"),
+            ));
+        }
+        let require_signed = self.cfg.rbac.enforce
+            || !matches!(
+                self.org_mode(),
+                Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+            );
+        if require_signed
+            && !matches!(
+                method,
+                "ping" | "identity" | "chain_verify" | "audit_verify"
+            )
+        {
+            self.record_audit(
+                "rbac.unsigned_refused",
+                method,
+                "denied",
+                json!({"reason": "signed requests are required"}),
+            );
+            let message = if method == "propose_ritual" {
+                proposals::REVIEW_UNAVAILABLE.to_string()
+            } else {
+                format!("RBAC enforcement is active; `{method}` requires a signed operator request")
+            };
+            return Err(RpcErr::new("not_authorized", 4, message));
+        }
+        let who = if params["caller"].as_str() == Some("agent") {
+            principal::PrincipalId::Agent
+        } else {
+            principal::PrincipalId::Owner
+        };
+        Ok(who)
+    }
+
+    /// Handle one unsigned JSON-RPC request arriving on `core.sock` from a peer
+    /// with kernel UID `peer_uid`. Exposed for unit tests to inject peer UIDs.
+    #[cfg(test)]
+    pub(super) fn handle_unsigned_request_as_uid(
+        self: &Arc<Self>,
+        peer_uid: Option<u32>,
+        req: &Value,
+    ) -> Result<Value, RpcErr> {
+        let method = req["method"].as_str().unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let who = self.authorize_unsigned_entry(peer_uid, method, &params)?;
+        let _principal = principal::PrincipalGuard::enter(who);
+        self.dispatch(method, params)
+    }
+
     /// Stream stored backlog and live emitted events to a subscribed socket client.
     pub(super) fn serve_subscribe(&self, stream: &mut std::os::unix::net::UnixStream, id: Value, params: &Value) {
         if let Err(e) = self.storage_health() {
@@ -161,6 +229,7 @@ impl Core {
                     stream.set_nonblocking(false).ok();
                     std::thread::spawn(move || {
                         let _actor = audit::ActorGuard::enter(audit::peer_cred_actor(&stream));
+                        let peer_uid = audit::peer_cred_uid(&stream);
                         while let Ok(Some(req)) = read_frame(&mut stream) {
                             let id = req["id"].clone();
                             if req.get("signed").is_some() {
@@ -172,35 +241,17 @@ impl Core {
                                 continue;
                             }
                             let method = req["method"].as_str().unwrap_or("").to_string();
-                            let require_signed = core.cfg.rbac.enforce
-                                || !matches!(
-                                    core.org_mode(),
-                                    Ok(org::OrgMode::Off | org::OrgMode::Initialized)
-                                );
-                            if require_signed
-                                && !matches!(
-                                    method.as_str(),
-                                    "ping" | "identity" | "chain_verify" | "audit_verify"
-                                )
-                            {
-                                core.record_audit(
-                                    "rbac.unsigned_refused",
-                                    &method,
-                                    "denied",
-                                    json!({"reason": "signed requests are required"}),
-                                );
-                                let message = if method == "propose_ritual" {
-                                    proposals::REVIEW_UNAVAILABLE.to_string()
-                                } else {
-                                    format!("RBAC enforcement is active; `{method}` requires a signed operator request")
-                                };
-                                let e = RpcErr::new("not_authorized", 4, message);
-                                let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.message, "data": {"code": e.code, "exit": e.exit, "detail": e.data}}});
-                                if write_frame(&mut stream, &reply).is_err() {
-                                    break;
+                            let who = match core.authorize_unsigned_entry(peer_uid, &method, &req["params"]) {
+                                Ok(who) => who,
+                                Err(e) => {
+                                    let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.message, "data": {"code": e.code, "exit": e.exit, "detail": e.data}}});
+                                    if write_frame(&mut stream, &reply).is_err() {
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
+                            };
+                            let _principal = principal::PrincipalGuard::enter(who);
                             if method == "subscribe" {
                                 core.serve_subscribe(&mut stream, id, &req["params"]);
                                 break;

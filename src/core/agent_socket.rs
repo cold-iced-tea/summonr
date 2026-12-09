@@ -236,6 +236,7 @@ impl Core {
             ));
         };
         let _guard = audit::ActorGuard::enter(actor.clone());
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(familiar.clone()));
         if req.get("signed").is_some() {
             self.record_audit_as(
                 &actor,

@@ -78,6 +78,7 @@ impl Core {
         let outcome = match envelope::open_request(frame, &lookup, &audience, now, &mut seen) {
             Ok(opened) => {
                 if let Some((name, role, _)) = operator.into_inner().filter(|(_, _, k)| k.id() == opened.key) {
+                    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.clone()));
                     let result = match self.org_mode() {
                         Err(e) => Err(RpcErr::new(
                             "not_authorized",
@@ -122,6 +123,7 @@ impl Core {
                     return envelope::seal_reply(&self.key, &opened.nonce, &Err(generic));
                 };
                 debug_assert_eq!(key_id, opened.key);
+                let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(name.clone()));
                 let caller = format!("familiar:{name}");
                 let result = self.dispatch_as(&caller, &allowed, &opened.method, opened.params);
                 return envelope::seal_reply(&self.key, &opened.nonce, &result);
