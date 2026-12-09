@@ -667,6 +667,7 @@ fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
 /// (keyword, flag, meaning)
 pub const CLAUSES: &[(&str, &str, &str)] = &[
     ("through M", "--model M", "Model override"),
+    ("through ID", "--through ID", "Snapshot petition ID for `petition permit/deny all`"),
     ("at k=v ...", "--set k=v ...", "Runtime settings"),
     ("given k=v ...", "--arg k=v ...", "Typed ritual inputs"),
     (
@@ -1502,7 +1503,7 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
         ("via", verb == "mcp", "via is valid only with mcp"),
         ("socket", verb == "mcp", "socket is valid only with mcp"),
         ("url", verb == "peer", "url is valid only with peer add"),
-        ("live", matches!(verb, "assay" | "witness"), "live is valid only with assay or witness compare"),
+        ("live", matches!(verb, "assay" | "witness" | "sweep"), "live is valid only with assay, witness compare, or sweep"),
         ("through-id", verb == "petition", "through is valid only with petition permit/deny all"),
     ] {
         if let Some(&index) = cur.clauses.get(clause).filter(|_| !allowed) {
@@ -1670,7 +1671,7 @@ fn parse_clauses(
         cur.clauses.insert(clause, pos);
 
         if conflicting_demo_clause(cur, op, clause) {
-            return Err(cur.err(pos, "--boundaries cannot be combined with --repo or --since", ""));
+            return Err(cur.err(pos, "--boundaries and --benchmark cannot be combined with each other or with --repo / --since", ""));
         }
 
         if parse_value_clause(clause, cur, pos, attached, is_flag, op)?
@@ -2829,5 +2830,56 @@ mod tests {
         assert!(p("allow inbox-triage --diff").is_err());
         assert!(p("run inbox-triage --diff").is_err());
         assert!(p("run inbox-triage diff").is_err());
+    }
+
+    #[test]
+    fn sweep_live_pairs() {
+        let a = p("sweep ./sweep.yaml live").unwrap();
+        let b = p("experiment ./sweep.yaml --live").unwrap();
+        assert_eq!(a, b);
+        assert!(a.live);
+        assert_eq!(a.verb, "sweep");
+    }
+
+    #[test]
+    fn demo_benchmark_conflict_mentions_benchmark() {
+        let err = p("demo --benchmark --repo .").unwrap_err();
+        assert!(err.msg.contains("--benchmark"), "{err:?}");
+        let err2 = p("demo --benchmark --boundaries").unwrap_err();
+        assert!(err2.msg.contains("--benchmark"), "{err2:?}");
+    }
+
+    #[test]
+    fn advertised_usage_forms_parse() {
+        // approval / petition permit --all --through ID
+        let a = p("approval permit --all --through p-123").unwrap();
+        let b = p("petition permit all through p-123").unwrap();
+        assert_eq!(a, b);
+        assert!(a.all);
+        assert_eq!(a.through.as_deref(), Some("p-123"));
+
+        // pact call with given + then return / --wait
+        let c = p("pact call my-pact given x=1 then return").unwrap();
+        let d = p("pact call my-pact --arg x=1 --wait").unwrap();
+        assert_eq!(c, d);
+        assert!(c.wait);
+        assert_eq!(c.args.get("x").map(String::as_str), Some("1"));
+
+        // reliquary inscribe / import with replacement / --replace
+        let e = p("reliquary inscribe peer pack version 1 replacement").unwrap();
+        let f = p("registry inscribe peer pack --version 1 --replace").unwrap();
+        assert_eq!(e, f);
+        assert!(e.replace);
+
+        let g = p("reliquary import ./pack.json key ed25519:abc replacement").unwrap();
+        let h = p("registry import ./pack.json --key ed25519:abc --replace").unwrap();
+        assert_eq!(g, h);
+        assert!(g.replace);
+
+        // registry publish RITUAL
+        let i = p("registry publish my-ritual").unwrap();
+        let j = p("reliquary publish my-ritual").unwrap();
+        assert_eq!(i, j);
+        assert_eq!(i.positionals, ["publish", "my-ritual"]);
     }
 }

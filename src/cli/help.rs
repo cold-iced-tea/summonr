@@ -22,7 +22,7 @@ const RUN_DATA: &[(&str, &str)] = &[
     ("id", "the summon id (s-…)"),
     ("ritual", "the ritual's name"),
     ("status", "`running` or `ended`"),
-    ("outcome", "with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted); also at the envelope's top level"),
+    ("outcome", "with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level"),
     ("result", "the return value, or {partial: …} when the run did not return"),
     ("error", "why the run did not return, or null"),
     ("usage", "requests, tokens and time used"),
@@ -33,6 +33,7 @@ const RUN_EXITS: &[(i32, &str)] = &[
     (7, "--timeout passed; the summon is still running"),
     (10, "exhausted"),
     (11, "failed, invalid, cancelled, interrupted or unverified"),
+    (12, "drifted (with --replay --strict)"),
 ];
 
 const SPECS: &[Spec] = &[
@@ -85,7 +86,7 @@ const SPECS: &[Spec] = &[
     Spec {
         verb: "invoke",
         usage: "run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]",
-        flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--wait", "--timeout", "--json", "--dry-run", "--record", "--replay", "--simulate", "--brief", "--cancel-on-drop"],
+        flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--wait", "--timeout", "--json", "--dry-run", "--record", "--replay", "--strict", "--simulate", "--brief", "--cancel-on-drop"],
         examples: &[
             "summonr run inbox-triage --arg count=10 --wait --json",
             "summonr run route-form --arg-file form=./form.txt --simulate --wait",
@@ -206,7 +207,7 @@ const SPECS: &[Spec] = &[
         usage: "test RITUAL --against SET [--baseline] [--live] [--json]",
         flags: &["--against", "--baseline", "--live", "--model", "--version", "--json"],
         examples: &["summonr test inbox-triage --against ./set.yaml --baseline"],
-        data: &[("verdict", "within tolerance, drifted or inconclusive")],
+        data: &[("drift.verdict", "within tolerance, drifted or inconclusive")],
         exits: &[(5, "no baseline"), (12, "drifted"), (13, "inconclusive")],
     },
     Spec {
@@ -343,8 +344,8 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "petition",
-        usage: "approval [list | request RITUAL [--arg k=v ...] | permit (ID... | --all) [--unbound] | deny (ID... | --all) | correct ID... FIELD=VALUE...] [--json]",
-        flags: &["--arg", "--all", "--unbound", "--json"],
+        usage: "approval [list | request RITUAL [--arg k=v ...] | permit (ID... | --all --through ID) [--unbound] | deny (ID... | --all) | correct ID... FIELD=VALUE...] [--json]",
+        flags: &["--arg", "--all", "--through", "--unbound", "--json"],
         examples: &["summonr approval --json", "summonr petition request redact-document given intake=/srv/intake out=/srv/redacted", "summonr petition permit p-12", "summonr petition emend p-12 p-13 category=dining", "summonr approval correct p-14 classify.category=travel --json"],
         data: &[("[]", "list: pending petitions with id, ritual, operation, arguments, familiar and status"),
             ("petitions", "request: IDs for missing standing grants"),
@@ -382,7 +383,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "reliquary",
-        usage: "registry publish FILE | retract PACK | add PEER | remove PEER | list [PEER]\n       summonr registry show [PEER] PACK | inscribe [PEER] PACK | export PACK FILE | import FILE [--json]",
+        usage: "registry publish RITUAL | retract PACK | add PEER | remove PEER | list [PEER]\n       summonr registry show [PEER] PACK | inscribe [PEER] PACK | export PACK FILE | import FILE [--json]",
         flags: &["--json"],
         examples: &["summonr registry list --json"],
         data: &[],
@@ -740,5 +741,39 @@ mod tests {
         let lines = text("verify", Style::Flag).unwrap().join("\n");
         assert!(lines.contains("--key K"), "{lines}");
         assert!(lines.contains("15"), "{lines}");
+    }
+
+    #[test]
+    fn help_reflects_petition_through_reliquary_ritual_assay_drift_and_run_strict() {
+        let pet = descriptor("petition").unwrap();
+        assert!(
+            pet["usage"].as_str().unwrap().contains("--all --through ID"),
+            "{pet}"
+        );
+        assert!(
+            pet["flags"].as_array().unwrap().iter().any(|f| f["flag"] == "--through ID"),
+            "{pet}"
+        );
+
+        let rel = descriptor("reliquary").unwrap();
+        assert!(
+            rel["usage"].as_str().unwrap().contains("registry publish RITUAL"),
+            "{rel}"
+        );
+
+        let assay = descriptor("assay").unwrap();
+        assert!(assay["data_shape"].get("drift.verdict").is_some(), "{assay}");
+        assert!(assay["data_shape"].get("verdict").is_none(), "{assay}");
+
+        let run = descriptor("invoke").unwrap();
+        assert!(
+            run["flags"].as_array().unwrap().iter().any(|f| f["flag"] == "--strict"),
+            "{run}"
+        );
+        assert!(run["exit_codes"].get("12").is_some(), "{run}");
+        assert!(
+            run["data_shape"]["outcome"].as_str().unwrap().contains("drifted"),
+            "{run}"
+        );
     }
 }

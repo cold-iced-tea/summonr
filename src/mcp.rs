@@ -412,7 +412,7 @@ pub fn compact(d: &Value) -> Value {
     {
         out["next"] =
             json!("Inspect partial work and effects with the user; do not rerun automatically.");
-    } else if d["outcome"] == "rejected" {
+    } else if d["outcome"] == "invalid" {
         out["next"] =
             json!("Output did not satisfy contract or verification; inspect error and get_record(run_id).");
     } else if d["outcome"] == "cancelled" {

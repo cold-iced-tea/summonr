@@ -62,6 +62,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `tools` | `satchel` | List available reagents and their tools |
 | `agent` | `familiar` | Manage signing identities and their grants for rituals, pacts, and provider probes |
 | `peers` | `peer` | Pinned remote cores: add NAME url URL key K, list, remove NAME |
+| `pools` | `pool` | Spending pools from config.yaml: budget, spent, reserved and remaining |
 | `contract` | `pact` | Manage and call agent-to-agent contracts |
 | `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer |
 | `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |

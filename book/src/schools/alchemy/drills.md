@@ -1,6 +1,6 @@
 # Drills
 
-A **drill** (`summonr drill`, plain spelling `summonr cases`) runs a saved **ritual** against scripted model answers offline—no model server is contacted and every write step is **simulated**. Use drills to unit-test branching (`if`), loops (`each`), JSON schema validation, `abstain_if`, retries, fallbacks, and effect counts.
+A **drill** (`summonr drill`, plain spelling `summonr cases`) runs a saved **ritual** against scripted model answers—no model server is contacted and every write step is **simulated**, while read operations run live under the ritual's grants unless a case names a cassette (or you run a sealed [draft drill](#drafts)). Use drills to unit-test branching (`if`), loops (`each`), JSON schema validation, `abstain_if`, retries, fallbacks, and effect counts.
 
 > **Testing only:** Scripted answers and `mock/keyword` belong in drills and automated test suites—never as a stand-in for a real model when demonstrating or running live workflows.
 
@@ -44,7 +44,7 @@ Exits `0` when every case passes, `14` when one or more cases fail, `2` on inval
 
 ## What a drill touches
 
-A drill of a saved ritual never calls a model: each model step is answered by the case's script, or fails. Writes are authorized and then simulated; exec operations are refused. Reads are not simulated: unless a case names a cassette, `file`, `mail`, `cmd read`, `git`, `http` and other read operations run live under the ritual's grants. A `touchstone` runs live too, model calls included.
+A drill of a saved ritual never calls a model: each model step is answered by the case's script, or fails. Writes are authorized and then simulated; exec operations are refused. Reads are not simulated: unless a case names a cassette, `file`, `mail`, `cmd read`, `git`, `http` and other read operations run live under the ritual's grants. A `touchstone` runs live as a pure deterministic ritual (`mana.requests: 0`, pure `data` operations only—no model calls).
 
 ## Drafts
 
