@@ -1047,15 +1047,87 @@ pub(crate) fn verify_evidence_bundle(
         expected_prev = Some((seq, hash.to_string()));
     }
 
-    // Re-verify epitaph links and Merkle root.
-    let epitaphs = body["epitaphs"].as_array().cloned().unwrap_or_default();
+    // Re-verify epitaph links, bodies, sequence/prev continuity, and Merkle root.
+    let Some(epitaphs) = body["epitaphs"].as_array() else {
+        return Err(RpcErr::new(
+            "verification_failed",
+            15,
+            "bundle epitaphs must be an array",
+        ));
+    };
     let mut hashes = Vec::with_capacity(epitaphs.len());
-    for ep in &epitaphs {
+    let mut expected_ep_prev: Option<(i64, String)> = None;
+    for ep in epitaphs {
         let link = ep["link"].as_str().unwrap_or("");
         let sig = ep["sig"].as_str().unwrap_or("");
         let hash = ep["hash"].as_str().unwrap_or("");
-        crate::epitaph::check_link(link, sig, trusted_key)
+        let link_val = crate::epitaph::check_link(link, sig, trusted_key)
             .map_err(|e| RpcErr::new("verification_failed", 15, format!("epitaph link: {e}")))?;
+        let Some(seq) = link_val["seq"].as_i64().filter(|&s| s >= 1) else {
+            return Err(RpcErr::new(
+                "verification_failed",
+                15,
+                "epitaph link has invalid seq",
+            ));
+        };
+        if ep["seq"].as_i64() != Some(seq) {
+            return Err(RpcErr::new(
+                "verification_failed",
+                15,
+                format!("epitaph #{seq} seq column does not match signed link"),
+            ));
+        }
+        let prev = link_val["prev"].as_str().unwrap_or("");
+        match &expected_ep_prev {
+            None => {
+                if unfiltered_start && (seq != 1 || prev != ZEROS) {
+                    return Err(RpcErr::new(
+                        "verification_failed",
+                        15,
+                        format!("unfiltered epitaphs must start at seq 1 with zero prev (saw seq {seq})"),
+                    ));
+                }
+                if seq == 1 && prev != ZEROS {
+                    return Err(RpcErr::new(
+                        "verification_failed",
+                        15,
+                        "epitaph #1 must have zero prev",
+                    ));
+                }
+            }
+            Some((p_seq, p_hash)) => {
+                if seq != p_seq + 1 {
+                    return Err(RpcErr::new(
+                        "verification_failed",
+                        15,
+                        format!("epitaphs sequence gap: expected {}, saw {seq}", p_seq + 1),
+                    ));
+                }
+                if prev != p_hash {
+                    return Err(RpcErr::new(
+                        "verification_failed",
+                        15,
+                        format!("epitaph #{seq} prev does not link to epitaph #{p_seq}"),
+                    ));
+                }
+            }
+        }
+        let Some(ep_body) = ep["body"].as_str() else {
+            return Err(RpcErr::new(
+                "verification_failed",
+                15,
+                format!("epitaph #{seq} body is missing or not a string"),
+            ));
+        };
+        let body_val = crate::epitaph::check_body(&link_val, ep_body)
+            .map_err(|e| RpcErr::new("verification_failed", 15, format!("epitaph #{seq} body: {e}")))?;
+        if body_val["run"].as_str().is_none() || ep["run"].as_str() != body_val["run"].as_str() {
+            return Err(RpcErr::new(
+                "verification_failed",
+                15,
+                format!("epitaph #{seq} run column does not match signed body"),
+            ));
+        }
         if crate::epitaph::hash(link) != hash {
             return Err(RpcErr::new(
                 "verification_failed",
@@ -1064,6 +1136,7 @@ pub(crate) fn verify_evidence_bundle(
             ));
         }
         hashes.push(hash.to_string());
+        expected_ep_prev = Some((seq, hash.to_string()));
     }
     let expected_merkle = crate::epitaph::merkle_root(&hashes);
     if body["epitaph_merkle_root"].as_str() != Some(expected_merkle.as_str()) {
@@ -1407,6 +1480,246 @@ mod tests {
             "expected sequence gap error, got: {}",
             err.message
         );
+
+        drop(core);
+    }
+
+    fn resign_bundle_envelope(env: &mut Value, key: &crate::keys::Keypair) {
+        let canonical = crate::util::canonical_json(&env["bundle"]);
+        let new_hash = sha256_hex(canonical.as_bytes());
+        let new_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(key.sign(BUNDLE_DOMAIN, canonical.as_bytes()));
+        env["bundle_hash"] = json!(new_hash);
+        env["signature"] = json!(new_sig);
+    }
+
+    #[test]
+    fn verify_evidence_bundle_rejects_tampered_epitaph_body() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+        let (_temp, p) = test_paths("bundle-ep-body");
+        let core = Core::open(p.clone()).unwrap();
+        let dir = p.state.parent().unwrap().to_path_buf();
+
+        let rf = dir.join("pure.yaml");
+        std::fs::write(
+            &rf,
+            "ritual: pure-ep-body\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+        )
+        .unwrap();
+        core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        let started = core.invoke(json!({"target": "pure-ep-body", "cwd": "/"})).unwrap();
+        let sid = started["summon"].as_str().unwrap().to_string();
+        let ended = core.wait(json!({"summon": sid, "timeout_ms": 10_000})).unwrap();
+        assert_eq!(ended["outcome"], "returned");
+
+        let bundle_file = dir.join("orig.bundle.json");
+        core.audit_export(json!({"file": bundle_file.to_str().unwrap()}))
+            .unwrap();
+
+        let mut env: Value =
+            serde_json::from_str(&std::fs::read_to_string(&bundle_file).unwrap()).unwrap();
+        let orig_body = env["bundle"]["epitaphs"][0]["body"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(orig_body.contains("\"outcome\":\"returned\""), "{orig_body}");
+        let tampered_body = orig_body.replacen("\"outcome\":\"returned\"", "\"outcome\":\"failed\"", 1);
+        assert_ne!(orig_body, tampered_body);
+        env["bundle"]["epitaphs"][0]["body"] = json!(tampered_body);
+        resign_bundle_envelope(&mut env, &core.key);
+
+        let tampered_file = dir.join("tampered-body.bundle.json");
+        std::fs::write(&tampered_file, serde_json::to_string(&env).unwrap()).unwrap();
+        let err = verify_evidence_bundle(tampered_file.to_str().unwrap(), &core.key.public())
+            .expect_err("tampered epitaph body must fail verification");
+        assert_eq!(err.code, "verification_failed", "{err:?}");
+        assert_eq!(err.exit, 15, "{err:?}");
+        assert!(
+            err.message.contains("body does not match its link"),
+            "expected body mismatch error, got: {}",
+            err.message
+        );
+
+        drop(core);
+    }
+
+    #[test]
+    fn verify_evidence_bundle_rejects_omitted_middle_epitaph() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+        let (_temp, p) = test_paths("bundle-ep-gap");
+        let core = Core::open(p.clone()).unwrap();
+        let dir = p.state.parent().unwrap().to_path_buf();
+
+        let rf = dir.join("pure.yaml");
+        std::fs::write(
+            &rf,
+            "ritual: pure-ep-gap\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+        )
+        .unwrap();
+        core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        for _ in 0..3 {
+            let started = core.invoke(json!({"target": "pure-ep-gap", "cwd": "/"})).unwrap();
+            let sid = started["summon"].as_str().unwrap().to_string();
+            let ended = core.wait(json!({"summon": sid, "timeout_ms": 10_000})).unwrap();
+            assert_eq!(ended["outcome"], "returned");
+        }
+
+        let bundle_file = dir.join("orig.bundle.json");
+        core.audit_export(json!({"file": bundle_file.to_str().unwrap()}))
+            .unwrap();
+
+        let mut env: Value =
+            serde_json::from_str(&std::fs::read_to_string(&bundle_file).unwrap()).unwrap();
+        let remaining_hashes: Vec<String> = {
+            let epitaphs = env["bundle"]["epitaphs"].as_array_mut().unwrap();
+            assert_eq!(epitaphs.len(), 3);
+            epitaphs.remove(1);
+            epitaphs
+                .iter()
+                .map(|e| e["hash"].as_str().unwrap().to_string())
+                .collect()
+        };
+        env["bundle"]["epitaph_merkle_root"] =
+            json!(crate::epitaph::merkle_root(&remaining_hashes));
+        resign_bundle_envelope(&mut env, &core.key);
+
+        let gap_file = dir.join("ep-gap.bundle.json");
+        std::fs::write(&gap_file, serde_json::to_string(&env).unwrap()).unwrap();
+        let err = verify_evidence_bundle(gap_file.to_str().unwrap(), &core.key.public())
+            .expect_err("omitted middle epitaph must fail verification");
+        assert_eq!(err.code, "verification_failed", "{err:?}");
+        assert_eq!(err.exit, 15, "{err:?}");
+        assert!(
+            err.message.contains("sequence gap"),
+            "expected sequence gap error, got: {}",
+            err.message
+        );
+
+        drop(core);
+    }
+
+    #[test]
+    fn verify_evidence_bundle_checks_epitaph_continuity_and_windowing() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+        let (_temp, p) = test_paths("bundle-ep-window");
+        let core = Core::open(p.clone()).unwrap();
+        let dir = p.state.parent().unwrap().to_path_buf();
+
+        let rf = dir.join("pure.yaml");
+        std::fs::write(
+            &rf,
+            "ritual: pure-ep-win\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+        )
+        .unwrap();
+        core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        for _ in 0..4 {
+            let started = core.invoke(json!({"target": "pure-ep-win", "cwd": "/"})).unwrap();
+            let sid = started["summon"].as_str().unwrap().to_string();
+            let ended = core.wait(json!({"summon": sid, "timeout_ms": 10_000})).unwrap();
+            assert_eq!(ended["outcome"], "returned");
+        }
+
+        let bundle_file = dir.join("orig.bundle.json");
+        core.audit_export(json!({"file": bundle_file.to_str().unwrap()}))
+            .unwrap();
+        let orig_env: Value =
+            serde_json::from_str(&std::fs::read_to_string(&bundle_file).unwrap()).unwrap();
+
+        let write_and_verify = |name: &str, mut env: Value| {
+            let hashes: Vec<String> = env["bundle"]["epitaphs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["hash"].as_str().unwrap().to_string())
+                .collect();
+            env["bundle"]["epitaph_merkle_root"] = json!(crate::epitaph::merkle_root(&hashes));
+            resign_bundle_envelope(&mut env, &core.key);
+            let f = dir.join(name);
+            std::fs::write(&f, serde_json::to_string(&env).unwrap()).unwrap();
+            verify_evidence_bundle(f.to_str().unwrap(), &core.key.public())
+        };
+
+        // 1. Unfiltered bundle dropping leading epitaph #1 must fail.
+        let mut no_head = orig_env.clone();
+        no_head["bundle"]["epitaphs"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let err = write_and_verify("no-head.bundle.json", no_head).unwrap_err();
+        assert_eq!(err.exit, 15);
+        assert!(
+            err.message.contains("unfiltered epitaphs must start at seq 1"),
+            "got: {}",
+            err.message
+        );
+
+        // 2. Windowed bundle (`window.from_ms` set) starting at seq 2 with contiguous [2, 3, 4] passes,
+        //    as does a full windowed export from `audit_export` starting at seq 1.
+        let win_full_file = dir.join("win-full.bundle.json");
+        core.audit_export(json!({
+            "file": win_full_file.to_str().unwrap(),
+            "from_ms": 1
+        }))
+        .unwrap();
+        let ok_full =
+            verify_evidence_bundle(win_full_file.to_str().unwrap(), &core.key.public()).unwrap();
+        assert_eq!(ok_full["ok"], true);
+
+        let mut win_slice = orig_env.clone();
+        win_slice["bundle"]["window"]["from_ms"] = json!(1);
+        win_slice["bundle"]["epitaphs"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let ok_slice = write_and_verify("win-slice.bundle.json", win_slice.clone()).unwrap();
+        assert_eq!(ok_slice["ok"], true);
+        assert_eq!(ok_slice["epitaphs"], 3);
+
+        // 3. Windowed bundle still rejects an internal sequence gap ([2, 4]).
+        let mut win_gap = win_slice;
+        win_gap["bundle"]["epitaphs"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        let err = write_and_verify("win-gap.bundle.json", win_gap).unwrap_err();
+        assert_eq!(err.exit, 15);
+        assert!(err.message.contains("sequence gap"), "got: {}", err.message);
+
+        // 4. Spliced epitaph #2 signed by the same core key with wrong `prev` hash fails.
+        let mut spliced = orig_env.clone();
+        let orig_ep2_body: Value = serde_json::from_str(
+            spliced["bundle"]["epitaphs"][1]["body"].as_str().unwrap(),
+        )
+        .unwrap();
+        let forged_ep2 = crate::epitaph::seal(&core.key, 2, &"f".repeat(64), &orig_ep2_body);
+        spliced["bundle"]["epitaphs"][1] = json!({
+            "seq": 2,
+            "run": orig_ep2_body["run"],
+            "link": forged_ep2.link,
+            "body": forged_ep2.body,
+            "sig": forged_ep2.sig,
+            "hash": forged_ep2.hash,
+        });
+        let err = write_and_verify("spliced.bundle.json", spliced).unwrap_err();
+        assert_eq!(err.exit, 15);
+        assert!(
+            err.message.contains("prev does not link"),
+            "got: {}",
+            err.message
+        );
+
+        // 5. Tampered outer `seq` or `run` column on an epitaph fails even when link & body match each other.
+        let mut bad_seq_col = orig_env.clone();
+        bad_seq_col["bundle"]["epitaphs"][0]["seq"] = json!(99);
+        let err = write_and_verify("bad-seq-col.bundle.json", bad_seq_col).unwrap_err();
+        assert_eq!(err.exit, 15);
+        assert!(err.message.contains("seq column"), "got: {}", err.message);
+
+        let mut bad_run_col = orig_env;
+        bad_run_col["bundle"]["epitaphs"][0]["run"] = json!("s-forged");
+        let err = write_and_verify("bad-run-col.bundle.json", bad_run_col).unwrap_err();
+        assert_eq!(err.exit, 15);
+        assert!(err.message.contains("run column"), "got: {}", err.message);
 
         drop(core);
     }

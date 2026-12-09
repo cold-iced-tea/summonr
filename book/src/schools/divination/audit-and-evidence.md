@@ -34,6 +34,8 @@ summonr audit prune --arg days=90 --dry-run
 summonr audit prune --arg days=90
 ```
 
+`audit verify-bundle` re-verifies the bundle envelope signature and hash, every `audit_log` entry's signature, hash, and `seq`/`prev_hash` continuity, and every epitaph's signed link, body digest, `seq`/`prev` chain continuity (allowing a non-initial starting entry when `from` is set), and `epitaph_merkle_root`.
+
 `audit prune` skips any summon that still has a pending petition and records an `elegy.pruned` entry in `audit_log`.
 
 Next: [Necromancy, the art of raising the dead](../necromancy/index.md).
