@@ -18,3 +18,4 @@ export SUMMONR_HOME="$(mktemp -d)"
 4. [Read a receipt, add in code](receipt-total.md) — model extracts integer cents, `data.sum_integers` + `data.assert` verify the subtotal
 5. [Route a contact form](route-form.md) — deterministic first; call a model only when category is `"other"`
 6. [Redact a document](redact-document.md) — scoped `--under` grants, `user_only` hold input, and post-write `file.stat` read-back check
+7. [The intake desk](intake-desk.md) — text + `sight` vision intake sorting, code-verified text quotes, unverified-image gate, held SHA-256-verified filings, and a zero-inference daily digest

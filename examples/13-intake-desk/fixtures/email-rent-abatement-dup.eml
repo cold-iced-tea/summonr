@@ -1,0 +1,16 @@
+From: Dana Kowalski <dana@kestrelroastery.example>
+To: intake@haleostrander.example
+Date: Mon, 04 May 2026 09:18:05 -0700
+Subject: Fwd: 412 Alder St HVAC outage - rent abatement schedule
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Resending in case the attachment did not come through.
+
+Attaching our rent abatement calculation for 412 Alder St after the rooftop
+HVAC unit stayed out of service for 11 days in April. Aldergate Properties LP
+has still not credited the $2,640 abatement promised under Section 14.3 of
+the commercial lease.
+
+period,days_out,daily_rent_usd,abatement_usd
+2026-04-06..2026-04-16,11,240,2640

@@ -1,0 +1,60 @@
+# Drills for intake-digest: pure zero-inference ritual (mana.requests: 0).
+#
+# From the repository root:
+#   summonr inscribe examples/13-intake-desk/intake-digest.yaml
+#   summonr allow intake-digest --from file --select write_text,stat --under "$OUT_DIR"
+#   summonr drill intake-digest against examples/13-intake-desk/intake-digest.drill.yaml \
+#     --arg out="$OUT_DIR"
+drill: intake-digest-cases
+ritual: intake-digest
+cases:
+  - id: daily-digest-with-all-piles
+    inputs:
+      date: "2026-05-07"
+      filed:
+        - "ho-2026-014-kestrel-lease/2026-05-04-kestrel-rent-abatement.eml"
+        - "ho-2026-033-veridian-supply/2026-05-03-veridian-driver-signal.json"
+      waiting:
+        - "p-example-01 (example petition ID): ho-2026-014-kestrel-lease/2026-04-18-aldergate-hvac-letter.intake.json"
+      needs_human:
+        - "email-printer-promo.eml (no matching matter)"
+        - "whatsapp-ambiguous-kestrel-veridian.txt (ambiguous between two matters)"
+        - "signal-oversized-export.txt (oversized: 78818 bytes)"
+    expect:
+      outcome: returned
+      result:
+        date: "2026-05-07"
+        path: digest-2026-05-07.md
+        filed_count: 2
+        waiting_count: 1
+        needs_human_count: 3
+      model_calls: 0
+      counts: {applied: 0, simulated: 1, held: 1}
+
+  - id: quiet-day-empty-piles
+    inputs:
+      date: "2026-05-08"
+      filed: []
+      waiting: []
+      needs_human: []
+    expect:
+      outcome: returned
+      result:
+        date: "2026-05-08"
+        path: digest-2026-05-08.md
+        filed_count: 0
+        waiting_count: 0
+        needs_human_count: 0
+      model_calls: 0
+      counts: {applied: 0, simulated: 1, held: 1}
+
+  - id: bad-date-traversal-refused
+    inputs:
+      date: "../2026-05-07"
+      filed: []
+      waiting: []
+      needs_human: []
+    expect:
+      outcome: invalid
+      model_calls: 0
+      counts: {applied: 0, simulated: 0, held: 0}

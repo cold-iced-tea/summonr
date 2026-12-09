@@ -16,6 +16,7 @@ Runnable rituals for the "Learn by example" chapters of the Summonr Book (`book/
 | [11-test-lab](11-test-lab/README.md) | Flake Court and Report to Test: adaptive reruns, regression patches, and per-execution JSONL receipts |
 | [11-update-watch](11-update-watch/README.md) | Weekly Omarchy update briefs and a snapshot-bound petition to open the update terminal |
 | [12-rented-gpu](12-rented-gpu/README.md) | Rent a Vast.ai GPU under a priced operation and a spending pool, and always destroy it |
+| [13-intake-desk](13-intake-desk/README.md) | Law-office intake desk: text + `sight` vision sorting, code-verified text quotes, unverified-image gate, held SHA-256-verified filings, and a zero-inference daily digest |
 
 Setup, from the repository root:
 

@@ -1,0 +1,17 @@
+{
+  "source": "signal-desktop-export",
+  "conversation": "Veridian Bay B Incident",
+  "exported_at": "2026-05-05T15:00:00Z",
+  "messages": [
+    {
+      "timestamp": "2026-05-03T02:21:00Z",
+      "sender": "T. Alvarez (Driver)",
+      "body": "Arrived at Veridian Cold Chain dock. Bay B alarm sounding; Northstar compressor on PO-88412 offline."
+    },
+    {
+      "timestamp": "2026-05-03T08:10:00Z",
+      "sender": "Marcus Chen",
+      "body": "Logged temperature excursion at -2.1C. Hold pallet 14 for spoilage claim inspection."
+    }
+  ]
+}

@@ -55,6 +55,7 @@
   - [Read a receipt, add in code](examples/receipt-total.md)
   - [Route a contact form](examples/route-form.md)
   - [Redact a document](examples/redact-document.md)
+  - [The intake desk](examples/intake-desk.md)
 
 # The language
 
