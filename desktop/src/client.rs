@@ -34,12 +34,37 @@ pub fn command(args: &[String]) -> Result<Value, String> {
     Ok(v["data"].clone())
 }
 
-pub fn socket() -> Result<PathBuf, String> {
-    let status = command(&["core".into(), "status".into()])?;
-    status["socket"]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreStatus {
+    pub socket: PathBuf,
+    pub config_dir: Option<PathBuf>,
+}
+
+pub fn parse_core_status(status: &Value) -> Result<CoreStatus, String> {
+    let socket = status["socket"]
         .as_str()
         .map(PathBuf::from)
-        .ok_or_else(|| "Missing core socket path".into())
+        .ok_or_else(|| "Missing core socket path".to_owned())?;
+    let config_dir = status["config_path"]
+        .as_str()
+        .map(Path::new)
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    Ok(CoreStatus { socket, config_dir })
+}
+
+pub fn core_status() -> Result<CoreStatus, String> {
+    let status = command(&["core".into(), "status".into()])?;
+    parse_core_status(&status)
+}
+
+pub fn realm_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("realm.yaml")
+}
+
+pub fn socket() -> Result<PathBuf, String> {
+    core_status().map(|s| s.socket)
 }
 
 struct Reader(UnixStream);
@@ -551,6 +576,78 @@ mod tests {
         assert_eq!(m.lines.front().unwrap().position, "002");
         assert!(m.lines.front().unwrap().current);
     }
+
+    #[test]
+    fn core_status_exposes_config_dir_and_realm_path() {
+        let parsed = parse_core_status(&json!({
+            "socket": "/tmp/summonr-test/run/core.sock",
+            "config_path": "/tmp/summonr-test/config/config.yaml",
+        }))
+        .unwrap();
+        assert_eq!(parsed.socket, PathBuf::from("/tmp/summonr-test/run/core.sock"));
+        let config_dir = parsed.config_dir.expect("config_dir must be present");
+        assert_eq!(config_dir, PathBuf::from("/tmp/summonr-test/config"));
+        assert_eq!(
+            realm_path(&config_dir),
+            PathBuf::from("/tmp/summonr-test/config/realm.yaml")
+        );
+
+        let without_cfg = parse_core_status(&json!({
+            "socket": "/tmp/summonr-test/run/core.sock",
+        }))
+        .unwrap();
+        assert_eq!(without_cfg.config_dir, None);
+    }
+
+    #[test]
+    fn nucleus_rpc_calls_are_identical_with_and_without_realm_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "summonr-realm-rpc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let realm_file = realm_path(&dir);
+
+        let run_poll = |watcher: &mut crate::realm::RealmWatcher| -> (
+            crate::realm::RealmLoad,
+            Vec<(String, Value)>,
+        ) {
+            let mut calls = Vec::new();
+            let (loaded, snap) = poll_nucleus_with(watcher, Some(&realm_file), |method, params| {
+                calls.push((method.to_owned(), params));
+                Ok(match method {
+                    "ping" => json!({"active": 0, "ended": 0, "petitions": 0}),
+                    "chain_head" => json!({"seq": 0, "count": 0, "hash": ""}),
+                    _ => json!([]),
+                })
+            });
+            assert_eq!(snap.unwrap().active_count, 0);
+            (loaded, calls)
+        };
+
+        let mut watcher = crate::realm::RealmWatcher::default();
+        let (loaded_without, without_realm) = run_poll(&mut watcher);
+        assert!(loaded_without.realm.is_none());
+
+        std::fs::write(
+            &realm_file,
+            "realm: Hearth\ndaemons:\n  - name: Bram\n    twin: tends\n    familiar: bram-realm-slug\n    motif: [\"  ╱^╲  \", \" ▄███▄ \", \"  ▀█▀  \"]\n    accent: \"#d8a478\"\nadversaries:\n  - name: Wraith\n    twin: probes\n    familiar: wraith-realm-slug\n",
+        )
+        .unwrap();
+        let (loaded_with, with_realm) = run_poll(&mut watcher);
+        assert!(loaded_with.realm.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(without_realm, with_realm);
+        assert!(!without_realm.is_empty());
+        for (method, params) in &with_realm {
+            let serialized = format!("{method} {params}");
+            assert!(!serialized.contains("bram-realm-slug"));
+            assert!(!serialized.contains("wraith-realm-slug"));
+            assert!(!serialized.contains("Hearth"));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -689,15 +786,40 @@ fn parse_nucleus_run(row: &Value) -> Option<NucleusRun> {
     })
 }
 
-pub fn nucleus(path: &Path) -> Result<NucleusSnapshot, String> {
-    let mut rpc = Reader::connect(path)?;
-    let ping = rpc.call("ping", json!({}))?;
-    let familiars_val = rpc.call("familiar_list", json!({}))?;
-    let active_val = rpc.call("list", json!({"scope": "active", "limit": 200}))?;
-    let ended_val = rpc.call("list", json!({"scope": "ended", "limit": 40}))?;
-    let petitions_val = rpc.call("petitions", json!({"status": "pending"}))?;
-    let chain_val = rpc.call("chain_head", json!({}))?;
-    let witnesses_val = rpc.call("witness_list", json!({}))?;
+/// Shared poll entry point used by `Nucleus::new`: reloads `realm.yaml` (if its
+/// mtime changed) and fetches the core snapshot. The realm file is never passed
+/// into the RPC layer.
+pub(crate) fn poll_nucleus(
+    socket: &Path,
+    watcher: &mut crate::realm::RealmWatcher,
+    realm_file: Option<&Path>,
+) -> (crate::realm::RealmLoad, Result<NucleusSnapshot, String>) {
+    match Reader::connect(socket) {
+        Ok(mut rpc) => poll_nucleus_with(watcher, realm_file, |m, p| rpc.call(m, p)),
+        Err(err) => (watcher.poll(realm_file).clone(), Err(err)),
+    }
+}
+
+pub(crate) fn poll_nucleus_with(
+    watcher: &mut crate::realm::RealmWatcher,
+    realm_file: Option<&Path>,
+    call: impl FnMut(&str, Value) -> Result<Value, String>,
+) -> (crate::realm::RealmLoad, Result<NucleusSnapshot, String>) {
+    let realm_load = watcher.poll(realm_file).clone();
+    let snap = nucleus_with(call);
+    (realm_load, snap)
+}
+
+pub(crate) fn nucleus_with(
+    mut call: impl FnMut(&str, Value) -> Result<Value, String>,
+) -> Result<NucleusSnapshot, String> {
+    let ping = call("ping", json!({}))?;
+    let familiars_val = call("familiar_list", json!({}))?;
+    let active_val = call("list", json!({"scope": "active", "limit": 200}))?;
+    let ended_val = call("list", json!({"scope": "ended", "limit": 40}))?;
+    let petitions_val = call("petitions", json!({"status": "pending"}))?;
+    let chain_val = call("chain_head", json!({}))?;
+    let witnesses_val = call("witness_list", json!({}))?;
 
     let familiars = familiars_val
         .as_array()

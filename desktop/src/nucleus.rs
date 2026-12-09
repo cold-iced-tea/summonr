@@ -1,16 +1,18 @@
-//! Home: the 3D nucleus view of Pandæmonium.
+//! Home: the 3D nucleus view.
 //!
 //! Renders the Magus' character-cell torus (`board_art::core`) at the centre,
 //! each daemon on its own inclined 3D orbit with its 13×5 character-cell seal,
 //! active runs as orbiting imps, pending petitions as lit apricot spokes with
 //! inward-travelling hollow diamonds, recent ended runs as graveyard embers,
-//! witnesses, and Shaitan on an outermost irregular path.
+//! witnesses, and configured adversaries on outer irregular paths.
 
 use super::{
     Console, RunWindow, board_art,
     camera::{self, Camera, Orbit, Projected, Vec3},
-    client::{self, FamiliarRecord, NucleusPetition, NucleusRun, NucleusSnapshot},
-    display_font, laboratory, options, orrery, review, tools,
+    client::{self, CoreStatus, FamiliarRecord, NucleusPetition, NucleusRun, NucleusSnapshot},
+    display_font, laboratory, options, orrery,
+    realm::{AdversaryEntry, Realm, RealmLoad, RealmWatcher},
+    review, sanitize, tools,
 };
 use chrono::{Local, TimeZone, Timelike};
 use gpui::{prelude::*, *};
@@ -38,89 +40,22 @@ pub const VIOLET_DEEP: u32 = 0x3a3346;
 pub const APRICOT: u32 = 0xd8a478;
 pub const APRICOT_BRIGHT: u32 = 0xffb885;
 pub const RUBRIC: u32 = 0xf49686;
+/// Dedicated colour for daemon/adversary twin text, kept distinct from every
+/// status-line colour so untrusted twins cannot imitate live status.
+pub const TWIN_COLOR: u32 = VIOLET_DEEP;
+
+pub fn realm_title(realm: Option<&Realm>) -> &str {
+    realm
+        .filter(|r| !r.name.is_empty())
+        .map(|r| r.name.as_str())
+        .unwrap_or("Summonr")
+}
 
 /// Depth layer offsets guaranteeing that the core (the Magus) always draws
 /// strictly behind every daemon plate and its name/status lines.
 pub const LAYER_ORBITS: f32 = 100_000.0;
 pub const LAYER_SPOKES: f32 = 50_000.0;
 pub const LAYER_CORE: f32 = 10_000.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CanonicalDaemon {
-    pub key: u8,
-    pub slug: &'static str,
-    pub name: &'static str,
-    pub role: &'static str,
-    pub motif: [&'static str; 3],
-    pub orbit: Orbit,
-    pub phase: f32,
-}
-
-pub const CANONICAL_DAEMONS: [CanonicalDaemon; 7] = [
-    CanonicalDaemon {
-        key: 1,
-        slug: "lilith",
-        name: "Lilith",
-        role: "draws sigils",
-        motif: [" ▲ ▲ ▲ ", " ╰─☾─╯ ", "  ╱ ╲  "],
-        orbit: Orbit::ellipse(360.0, 320.0, 0.36, 0.35),
-        phase: 0.45,
-    },
-    CanonicalDaemon {
-        key: 2,
-        slug: "seere",
-        name: "Seere",
-        role: "routes",
-        motif: ["   ┃   ", " ◂━╋━▸ ", "   ▾   "],
-        orbit: Orbit::ellipse(410.0, 370.0, 0.62, 1.30),
-        phase: 1.35,
-    },
-    CanonicalDaemon {
-        key: 3,
-        slug: "haagenti",
-        name: "Haagenti",
-        role: "runs the forge",
-        motif: ["  ╱^╲  ", " ▄███▄ ", "  ▀█▀  "],
-        orbit: Orbit::ellipse(460.0, 410.0, -0.44, 2.20),
-        phase: 2.25,
-    },
-    CanonicalDaemon {
-        key: 4,
-        slug: "foras",
-        name: "Foras",
-        role: "reviews",
-        motif: ["   ┬   ", " ┌─┴─┐ ", " ▽   ▽ "],
-        orbit: Orbit::ellipse(510.0, 450.0, 0.52, 3.15),
-        phase: 3.15,
-    },
-    CanonicalDaemon {
-        key: 5,
-        slug: "andromalius",
-        name: "Andromalius",
-        role: "lands approved work",
-        motif: [" ┌─◯─┐ ", " │ ↓ │ ", " ╘═══╛ "],
-        orbit: Orbit::ellipse(560.0, 495.0, -0.38, 4.10),
-        phase: 4.05,
-    },
-    CanonicalDaemon {
-        key: 6,
-        slug: "murmur",
-        name: "Murmur",
-        role: "keeps records",
-        motif: [" ═════ ", " ≡≡≡≡≡ ", " ═════ "],
-        orbit: Orbit::ellipse(610.0, 540.0, 0.46, 5.05),
-        phase: 4.95,
-    },
-    CanonicalDaemon {
-        key: 7,
-        slug: "vassago",
-        name: "Vassago",
-        role: "watches",
-        motif: [" ╲ │ ╱ ", " ─(◎)─ ", " ╱ │ ╲ "],
-        orbit: Orbit::ellipse(660.0, 585.0, -0.50, 5.95),
-        phase: 5.85,
-    },
-];
 
 pub fn canonical_hour(hour_24: u32) -> (&'static str, u32) {
     match hour_24 % 24 {
@@ -148,7 +83,7 @@ pub fn seal_lines(motif: [&str; 3]) -> [String; 5] {
 fn initial_motif(name: &str) -> [String; 3] {
     let ch = name
         .chars()
-        .next()
+        .find(|c| !c.is_control() && !sanitize::has_controls_single_line(&c.to_string()))
         .unwrap_or('?')
         .to_uppercase()
         .next()
@@ -164,6 +99,53 @@ fn strip_familiar_prefix(raw: Option<&str>) -> Option<&str> {
     raw.map(|s| s.strip_prefix("familiar:").unwrap_or(s))
 }
 
+/// Compute balanced orbit and starting phase for daemon `index` of `count`.
+///
+/// Daemons are distributed across 1 ring (1–6), 2 rings (7–16), or 3 rings
+/// (17–24+). Every member of a ring shares the ring's `Orbit` (same radius,
+/// inclination, and node) so each ring turns as a rigid body and plates never
+/// drift into each other or overlap at the default camera.
+pub fn daemon_orbit_and_phase(index: usize, count: usize) -> (Orbit, f32) {
+    let inclination = 0.28;
+    let node = 0.0;
+    let base_phase = 0.25;
+    if count <= 6 {
+        let n = count.max(1) as f32;
+        let phase = base_phase + (index as f32) * (TAU / n);
+        (Orbit::ellipse(460.0, 460.0 * 0.90, inclination, node), phase)
+    } else if count <= 16 {
+        let inner_len = count.div_ceil(2);
+        let outer_len = count - inner_len;
+        if index < inner_len {
+            let phase = base_phase + (index as f32) * (TAU / inner_len as f32);
+            (Orbit::ellipse(360.0, 360.0 * 0.90, inclination, node), phase)
+        } else {
+            let k = index - inner_len;
+            let step = TAU / outer_len.max(1) as f32;
+            let phase = base_phase + (k as f32 + 0.5) * step;
+            (Orbit::ellipse(620.0, 620.0 * 0.90, inclination, node), phase)
+        }
+    } else {
+        let r0 = count.div_ceil(3);
+        let r1 = (count - r0).div_ceil(2);
+        let r2 = count - r0 - r1;
+        if index < r0 {
+            let phase = base_phase + (index as f32) * (TAU / r0 as f32);
+            (Orbit::ellipse(350.0, 350.0 * 0.90, inclination, node), phase)
+        } else if index < r0 + r1 {
+            let k = index - r0;
+            let step = TAU / r1.max(1) as f32;
+            let phase = base_phase + (k as f32 + 0.33) * step;
+            (Orbit::ellipse(600.0, 600.0 * 0.90, inclination, node), phase)
+        } else {
+            let k = index - r0 - r1;
+            let step = TAU / r2.max(1) as f32;
+            let phase = base_phase + (k as f32 + 0.67) * step;
+            (Orbit::ellipse(860.0, 860.0 * 0.90, inclination, node), phase)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DaemonNode {
     pub key: Option<u8>,
@@ -171,6 +153,7 @@ pub struct DaemonNode {
     pub label: String,
     pub role: String,
     pub motif: [String; 3],
+    pub accent: Option<u32>,
     pub raised: bool,
     pub revoked: bool,
     pub allowed: Vec<String>,
@@ -183,11 +166,7 @@ pub struct DaemonNode {
 
 impl DaemonNode {
     pub fn position(&self, t: f32, reduced_motion: bool) -> Vec3 {
-        let speed = if reduced_motion || !self.raised || self.revoked {
-            0.0
-        } else {
-            0.035
-        };
+        let speed = if reduced_motion { 0.0 } else { 0.035 };
         self.orbit.point_at(self.phase + t * speed)
     }
 
@@ -211,12 +190,12 @@ impl DaemonNode {
 
     pub fn status_line(&self) -> (String, u32) {
         if !self.raised {
-            return ("not yet raised".to_owned(), FAINT);
+            return ("not yet raised".to_owned(), MUTE);
         }
         if self.revoked {
             return (
                 format!("revoked · {} in graveyard", self.ended_count),
-                FAINT,
+                RUBRIC,
             );
         }
         if self.pending_petitions > 0 {
@@ -232,15 +211,152 @@ impl DaemonNode {
         if !self.active_runs.is_empty() {
             return (format!("● {} at work", self.active_runs.len()), VIOLET);
         }
-        ("at rest".to_owned(), DIM)
+        ("at rest".to_owned(), INK)
     }
 }
 
-/// Build the daemon list from a real snapshot: the 7 canonical daemons (marked
-/// `raised: false` if not present in `snapshot.familiars`) plus any additional
-/// familiars registered on the core.
-pub fn build_daemons(snapshot: &NucleusSnapshot, demo: bool) -> Vec<DaemonNode> {
-    let mut nodes = Vec::new();
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdversaryNode {
+    pub index: usize,
+    pub count: usize,
+    pub name: String,
+    pub twin: String,
+    pub familiar: Option<String>,
+    pub raised: bool,
+    pub revoked: bool,
+    pub allowed: Vec<String>,
+    pub active_runs: Vec<NucleusRun>,
+    pub ended_count: usize,
+    pub pending_petitions: usize,
+}
+
+impl AdversaryNode {
+    pub fn position(&self, t: f32, reduced_motion: bool) -> Vec3 {
+        adversary_pos(self.index, self.count, t, reduced_motion)
+    }
+
+    pub fn status_line(&self) -> Option<(String, u32)> {
+        self.familiar.as_ref()?;
+        if !self.raised {
+            return Some(("not yet raised".to_owned(), MUTE));
+        }
+        if self.revoked {
+            return Some((
+                format!("revoked · {} in graveyard", self.ended_count),
+                RUBRIC,
+            ));
+        }
+        if self.pending_petitions > 0 {
+            let n = self.pending_petitions;
+            return Some((
+                format!(
+                    "◇ {n} {} waiting",
+                    if n == 1 { "petition" } else { "petitions" }
+                ),
+                APRICOT,
+            ));
+        }
+        if !self.active_runs.is_empty() {
+            return Some((format!("● {} at work", self.active_runs.len()), VIOLET));
+        }
+        Some(("at rest".to_owned(), INK))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NucleusRoster {
+    pub daemons: Vec<DaemonNode>,
+    pub adversaries: Vec<AdversaryNode>,
+}
+
+fn collect_familiar_activity(
+    snapshot: &NucleusSnapshot,
+    slug: &str,
+) -> (Vec<NucleusRun>, usize, usize) {
+    let active_runs: Vec<NucleusRun> = snapshot
+        .active
+        .iter()
+        .filter(|r| {
+            strip_familiar_prefix(r.familiar.as_deref())
+                .is_some_and(|n| n.eq_ignore_ascii_case(slug))
+        })
+        .cloned()
+        .collect();
+    let ended_count = snapshot
+        .ended
+        .iter()
+        .filter(|r| {
+            strip_familiar_prefix(r.familiar.as_deref())
+                .is_some_and(|n| n.eq_ignore_ascii_case(slug))
+        })
+        .count();
+    let pending_petitions = snapshot
+        .petitions
+        .iter()
+        .filter(|p| {
+            strip_familiar_prefix(p.familiar.as_deref())
+                .is_some_and(|n| n.eq_ignore_ascii_case(slug))
+        })
+        .count();
+    (active_runs, ended_count, pending_petitions)
+}
+
+fn build_adversary_node(
+    index: usize,
+    count: usize,
+    entry: &AdversaryEntry,
+    snapshot: &NucleusSnapshot,
+) -> AdversaryNode {
+    if let Some(slug) = entry.familiar.as_deref() {
+        let fam = snapshot
+            .familiars
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(slug));
+        let (active_runs, ended_count, pending_petitions) =
+            collect_familiar_activity(snapshot, slug);
+        AdversaryNode {
+            index,
+            count,
+            name: entry.name.clone(),
+            twin: entry.twin.clone(),
+            familiar: Some(slug.to_owned()),
+            raised: fam.is_some(),
+            revoked: fam.is_some_and(|f| f.revoked.is_some()),
+            allowed: fam.map(|f| f.allowed.clone()).unwrap_or_default(),
+            active_runs,
+            ended_count,
+            pending_petitions,
+        }
+    } else {
+        AdversaryNode {
+            index,
+            count,
+            name: entry.name.clone(),
+            twin: entry.twin.clone(),
+            familiar: None,
+            raised: false,
+            revoked: false,
+            allowed: Vec::new(),
+            active_runs: Vec::new(),
+            ended_count: 0,
+            pending_petitions: 0,
+        }
+    }
+}
+
+/// Build the daemon and adversary lists from a real snapshot and optional realm
+/// roster. Roster daemons come first (marked `raised: false` when absent from
+/// `snapshot.familiars`), followed by any additional registered familiars in
+/// creation order. With no realm file, all registered familiars are drawn
+/// plainly in creation order.
+pub fn build_roster(
+    snapshot: &NucleusSnapshot,
+    realm: Option<&Realm>,
+    demo: bool,
+) -> NucleusRoster {
+    let mut daemons = Vec::new();
+    let mut adversaries = Vec::new();
+
     let find_familiar = |slug: &str| -> Option<&FamiliarRecord> {
         snapshot
             .familiars
@@ -248,151 +364,156 @@ pub fn build_daemons(snapshot: &NucleusSnapshot, demo: bool) -> Vec<DaemonNode> 
             .find(|f| f.name.eq_ignore_ascii_case(slug))
     };
 
-    for canon in CANONICAL_DAEMONS {
-        let fam = find_familiar(canon.slug);
-        let mut active_runs: Vec<NucleusRun> = snapshot
-            .active
+    if let Some(realm) = realm {
+        for entry in &realm.daemons {
+            let fam = find_familiar(&entry.familiar);
+            let (active_runs, ended_count, pending_petitions) =
+                collect_familiar_activity(snapshot, &entry.familiar);
+            daemons.push(DaemonNode {
+                key: None,
+                slug: entry.familiar.clone(),
+                label: entry.name.clone(),
+                role: entry.twin.clone(),
+                motif: entry.motif.clone(),
+                accent: entry.accent,
+                raised: fam.is_some(),
+                revoked: fam.is_some_and(|f| f.revoked.is_some()),
+                allowed: fam.map(|f| f.allowed.clone()).unwrap_or_default(),
+                active_runs,
+                ended_count,
+                pending_petitions,
+                orbit: Orbit::ellipse(390.0, 343.2, 0.34, 0.35),
+                phase: 0.32,
+            });
+        }
+
+        let adv_count = realm.adversaries.len();
+        for (idx, entry) in realm.adversaries.iter().enumerate() {
+            adversaries.push(build_adversary_node(idx, adv_count, entry, snapshot));
+        }
+
+        let mut extras: Vec<&FamiliarRecord> = snapshot
+            .familiars
             .iter()
-            .filter(|r| {
-                strip_familiar_prefix(r.familiar.as_deref())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(canon.slug))
+            .filter(|fam| {
+                !realm
+                    .daemons
+                    .iter()
+                    .any(|d| d.familiar.eq_ignore_ascii_case(&fam.name))
+                    && !realm.adversaries.iter().any(|a| {
+                        a.familiar
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&fam.name))
+                    })
             })
-            .cloned()
             .collect();
-        let ended_count = snapshot
-            .ended
-            .iter()
-            .filter(|r| {
-                strip_familiar_prefix(r.familiar.as_deref())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(canon.slug))
-            })
-            .count();
-        let mut pending_petitions = snapshot
-            .petitions
-            .iter()
-            .filter(|p| {
-                strip_familiar_prefix(p.familiar.as_deref())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(canon.slug))
-            })
-            .count();
-        let mut raised = fam.is_some();
-        if demo && canon.slug == "lilith" {
-            raised = true;
-            pending_petitions = pending_petitions.max(1);
-            if active_runs.is_empty() {
-                for k in 0..3 {
-                    active_runs.push(NucleusRun {
-                        id: format!("demo-imp-{k}"),
-                        ritual: "DEMO · sigil-draft".into(),
-                        familiar: Some("familiar:lilith".into()),
-                        parent: (k == 1).then(|| "demo-imp-0".into()),
-                        outcome: None,
-                        status: "running".into(),
-                        started: 0,
-                        ended: None,
-                        tokens: 0,
-                    });
-                }
+        extras.sort_by_key(|f| f.created);
+        for fam in extras {
+            let (active_runs, ended_count, pending_petitions) =
+                collect_familiar_activity(snapshot, &fam.name);
+            daemons.push(DaemonNode {
+                key: None,
+                slug: fam.name.clone(),
+                label: sanitize::escape_single_line(&fam.name),
+                role: String::new(),
+                motif: initial_motif(&fam.name),
+                accent: None,
+                raised: true,
+                revoked: fam.revoked.is_some(),
+                allowed: fam.allowed.clone(),
+                active_runs,
+                ended_count,
+                pending_petitions,
+                orbit: Orbit::ellipse(390.0, 343.2, 0.34, 0.35),
+                phase: 0.32,
+            });
+        }
+    } else {
+        let mut fams: Vec<&FamiliarRecord> = snapshot.familiars.iter().collect();
+        fams.sort_by_key(|f| f.created);
+        for fam in fams {
+            let (active_runs, ended_count, pending_petitions) =
+                collect_familiar_activity(snapshot, &fam.name);
+            daemons.push(DaemonNode {
+                key: None,
+                slug: fam.name.clone(),
+                label: sanitize::escape_single_line(&fam.name),
+                role: String::new(),
+                motif: initial_motif(&fam.name),
+                accent: None,
+                raised: true,
+                revoked: fam.revoked.is_some(),
+                allowed: fam.allowed.clone(),
+                active_runs,
+                ended_count,
+                pending_petitions,
+                orbit: Orbit::ellipse(390.0, 343.2, 0.34, 0.35),
+                phase: 0.32,
+            });
+        }
+    }
+
+    let total = daemons.len();
+    for (idx, node) in daemons.iter_mut().enumerate() {
+        node.key = (idx < 9).then_some((idx + 1) as u8);
+        let (orbit, phase) = daemon_orbit_and_phase(idx, total);
+        node.orbit = orbit;
+        node.phase = phase;
+    }
+
+    if demo && let Some(first) = daemons.first_mut() {
+        first.pending_petitions = first.pending_petitions.max(1);
+        if first.active_runs.is_empty() {
+            let fam_slug = format!("familiar:{}", first.slug);
+            for k in 0..3 {
+                first.active_runs.push(NucleusRun {
+                    id: format!("demo-imp-{k}"),
+                    ritual: "DEMO · sample-run".into(),
+                    familiar: Some(fam_slug.clone()),
+                    parent: (k == 1).then(|| "demo-imp-0".into()),
+                    outcome: None,
+                    status: "running".into(),
+                    started: 0,
+                    ended: None,
+                    tokens: 0,
+                });
             }
         }
-        nodes.push(DaemonNode {
-            key: Some(canon.key),
-            slug: canon.slug.to_owned(),
-            label: canon.name.to_owned(),
-            role: canon.role.to_owned(),
-            motif: canon.motif.map(str::to_owned),
-            raised,
-            revoked: fam.is_some_and(|f| f.revoked.is_some()),
-            allowed: fam.map(|f| f.allowed.clone()).unwrap_or_default(),
-            active_runs,
-            ended_count,
-            pending_petitions,
-            orbit: canon.orbit,
-            phase: canon.phase,
-        });
     }
 
-    // Any extra real familiars not in the 7 canonical slots.
-    let mut extra_idx = 0usize;
-    for fam in &snapshot.familiars {
-        if CANONICAL_DAEMONS
-            .iter()
-            .any(|c| c.slug.eq_ignore_ascii_case(&fam.name))
-        {
-            continue;
-        }
-        let active_runs: Vec<NucleusRun> = snapshot
-            .active
-            .iter()
-            .filter(|r| {
-                strip_familiar_prefix(r.familiar.as_deref())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&fam.name))
-            })
-            .cloned()
-            .collect();
-        let ended_count = snapshot
-            .ended
-            .iter()
-            .filter(|r| {
-                strip_familiar_prefix(r.familiar.as_deref())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&fam.name))
-            })
-            .count();
-        let pending_petitions = snapshot
-            .petitions
-            .iter()
-            .filter(|p| {
-                strip_familiar_prefix(p.familiar.as_deref())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&fam.name))
-            })
-            .count();
-        let r = 700.0 + extra_idx as f32 * 55.0;
-        nodes.push(DaemonNode {
-            key: None,
-            slug: fam.name.clone(),
-            label: fam.name.clone(),
-            role: String::new(),
-            motif: initial_motif(&fam.name),
-            raised: true,
-            revoked: fam.revoked.is_some(),
-            allowed: fam.allowed.clone(),
-            active_runs,
-            ended_count,
-            pending_petitions,
-            orbit: Orbit::ellipse(
-                r,
-                r * 0.88,
-                0.35 + extra_idx as f32 * 0.42,
-                extra_idx as f32 * 1.9 + 0.8,
-            ),
-            phase: extra_idx as f32 * 2.1 + 0.5,
-        });
-        extra_idx += 1;
+    NucleusRoster {
+        daemons,
+        adversaries,
     }
-
-    nodes
 }
 
-/// Outermost irregular path for Shaitan (~3.6 deg/s).
-pub fn shaitan_pos(t: f32, reduced_motion: bool) -> Vec3 {
+/// Outermost irregular path for adversary `index` of `count` (~3.6 deg/s).
+/// Angular offsets and a tight radius step keep all 8 adversaries distinct
+/// and inside the default view.
+pub fn adversary_pos(index: usize, count: usize, t: f32, reduced_motion: bool) -> Vec3 {
+    let base_angle = 0.9 + (index as f32) * (TAU / count.max(1) as f32);
     let angle = if reduced_motion {
-        0.9
+        base_angle
     } else {
-        0.9 + t * (3.6_f32.to_radians())
+        base_angle + t * (3.6_f32.to_radians())
     };
-    let r = 740.0 + 75.0 * (angle * 3.0).sin();
+    let phase_off = index as f32 * 1.3;
+    let r_base = 570.0 + index as f32 * 8.0;
+    let r = r_base + 20.0 * (angle * 3.0 + phase_off).sin();
+    let tilt = if index.is_multiple_of(2) { 0.06 } else { -0.06 };
     Vec3::new(
         r * angle.cos(),
-        140.0 * (angle * 2.0 + 0.6).sin(),
+        45.0 * (angle * 2.0 + 0.6 + phase_off).sin(),
         r * angle.sin(),
     )
-    .rot_x(0.32)
+    .rot_x(tilt)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HitTarget {
     Nucleus,
     Daemon(String),
+    Adversary(usize),
     Ember(String),
     Witness(String),
 }
@@ -454,8 +575,10 @@ enum SceneKind {
         pos: Vec3,
         selected: bool,
     },
-    Shaitan {
+    Adversary {
+        node: AdversaryNode,
         trail: [Vec3; 7],
+        selected: bool,
     },
 }
 
@@ -480,9 +603,11 @@ struct SceneFrame<'a> {
 /// Build the full depth-sorted draw list for one frame. Pure and testable.
 fn build_scene_items(
     snapshot: &NucleusSnapshot,
-    daemons: &[DaemonNode],
+    roster: &NucleusRoster,
     frame: SceneFrame<'_>,
 ) -> (Vec<SceneItem>, Vec<HitCircle>) {
+    let daemons = &roster.daemons;
+    let adversaries = &roster.adversaries;
     let SceneFrame {
         camera,
         center_x,
@@ -682,17 +807,94 @@ fn build_scene_items(
         });
     }
 
-    // Shaitan on outermost irregular path with a six-dot fading trail.
-    let mut trail = [Vec3::ZERO; 7];
-    for (i, slot) in trail.iter_mut().enumerate() {
-        let dt = i as f32 * 1.4;
-        *slot = shaitan_pos(if reduced_motion { 0.0 } else { t - dt }, reduced_motion);
+    // Adversaries on outermost irregular paths, each with a six-dot fading trail.
+    let imp_speed = if reduced_motion {
+        0.0
+    } else {
+        12.0_f32.to_radians()
+    };
+    let travel = if reduced_motion {
+        0.5
+    } else {
+        (t * 0.25) % 1.0
+    };
+    for adv in adversaries {
+        let mut trail = [Vec3::ZERO; 7];
+        for (i, slot) in trail.iter_mut().enumerate() {
+            let dt = i as f32 * 1.4;
+            *slot = adv.position(if reduced_motion { 0.0 } else { t - dt }, reduced_motion);
+        }
+        let pos = trail[0];
+        if let Some(slug) = &adv.familiar {
+            daemon_positions.push((slug.clone(), pos));
+        }
+        if adv.pending_petitions > 0 {
+            items.push(SceneItem {
+                sort_depth: LAYER_SPOKES,
+                kind: SceneKind::Spoke {
+                    from: pos,
+                    lit: true,
+                    travel,
+                },
+            });
+        }
+        let adv_proj = camera.project(pos, center_x, center_y);
+        let is_selected = selected == Some(&HitTarget::Adversary(adv.index));
+        items.push(SceneItem {
+            sort_depth: adv_proj.depth,
+            kind: SceneKind::Adversary {
+                node: adv.clone(),
+                trail,
+                selected: is_selected,
+            },
+        });
+        hits.push(HitCircle {
+            target: HitTarget::Adversary(adv.index),
+            x: adv_proj.x,
+            y: adv_proj.y,
+            radius: (56.0 * adv_proj.scale).clamp(24.0, 82.0),
+            depth: adv_proj.depth,
+        });
+        // Orbiting imps around adversaries backed by a familiar.
+        let mut parent_positions: Vec<(String, Vec3)> = Vec::new();
+        for (k, imp) in adv.active_runs.iter().enumerate() {
+            if imp.parent.is_some() {
+                continue;
+            }
+            let ang = k as f32 * 2.1 + t * imp_speed;
+            let local = Vec3::new(72.0 * ang.cos(), 26.0 * (ang * 1.3).sin(), 72.0 * ang.sin());
+            let imp_pos = pos.add(local);
+            parent_positions.push((imp.id.clone(), imp_pos));
+            let imp_proj = camera.project(imp_pos, center_x, center_y);
+            items.push(SceneItem {
+                sort_depth: imp_proj.depth,
+                kind: SceneKind::Imp {
+                    pos: imp_pos,
+                    parent_pos: None,
+                },
+            });
+        }
+        for (k, imp) in adv.active_runs.iter().enumerate() {
+            let Some(parent_id) = imp.parent.as_deref() else {
+                continue;
+            };
+            let host = parent_positions
+                .iter()
+                .find(|(id, _)| id == parent_id)
+                .map(|(_, p)| *p)
+                .unwrap_or(pos);
+            let ang = k as f32 * 1.7 + t * imp_speed * 2.5;
+            let child_pos = host.add(Vec3::new(30.0 * ang.cos(), 14.0, 30.0 * ang.sin()));
+            let child_proj = camera.project(child_pos, center_x, center_y);
+            items.push(SceneItem {
+                sort_depth: child_proj.depth,
+                kind: SceneKind::Imp {
+                    pos: child_pos,
+                    parent_pos: Some(host),
+                },
+            });
+        }
     }
-    let shaitan_proj = camera.project(trail[0], center_x, center_y);
-    items.push(SceneItem {
-        sort_depth: shaitan_proj.depth,
-        kind: SceneKind::Shaitan { trail },
-    });
 
     camera::sort_back_to_front(&mut items, |item| item.sort_depth);
     (items, hits)
@@ -1094,7 +1296,7 @@ fn paint_scene(
                 let init_color = if !node.raised || node.revoked {
                     MUTE
                 } else {
-                    APRICOT
+                    node.accent.unwrap_or(APRICOT)
                 };
                 let rest_color = if !node.raised || node.revoked {
                     MUTE
@@ -1137,7 +1339,7 @@ fn paint_scene(
                     role_y,
                     meta_fs,
                     mono.clone(),
-                    color_with_alpha(MUTE, base_alpha),
+                    color_with_alpha(TWIN_COLOR, base_alpha),
                 );
                 let (status_text, status_color) = node.status_line();
                 paint_text_left(
@@ -1208,10 +1410,11 @@ fn paint_scene(
                     mono.clone(),
                     color_with_alpha(col, alpha),
                 );
+                let ritual_label = sanitize::escape_single_line(&run.ritual);
                 paint_text_centered(
                     win,
                     cx,
-                    &run.ritual,
+                    &ritual_label,
                     q.x,
                     q.y + 8.0 * q.scale,
                     (9.5 * q.scale).clamp(8.0, 12.0),
@@ -1244,10 +1447,11 @@ fn paint_scene(
                     mono.clone(),
                     color_with_alpha(if *selected { VIOLET } else { DIM }, alpha),
                 );
+                let witness_label = sanitize::escape_single_line(name);
                 paint_text_centered(
                     win,
                     cx,
-                    name,
+                    &witness_label,
                     q.x,
                     q.y + 12.0 * q.scale,
                     (15.0 * q.scale).clamp(10.0, 19.0),
@@ -1265,10 +1469,20 @@ fn paint_scene(
                     color_with_alpha(MUTE, alpha),
                 );
             }
-            SceneKind::Shaitan { trail } => {
+            SceneKind::Adversary {
+                node,
+                trail,
+                selected,
+            } => {
+                let dim_factor = if node.familiar.is_some() && (!node.raised || node.revoked) {
+                    0.55
+                } else {
+                    1.0
+                };
                 for (i, pos) in trail.iter().enumerate().skip(1).rev() {
                     let q = proj(*pos);
-                    let fade = (1.0 - i as f32 / 7.0) * 0.7 * camera::depth_fade(q.depth);
+                    let fade =
+                        (1.0 - i as f32 / 7.0) * 0.7 * camera::depth_fade(q.depth) * dim_factor;
                     let r = (2.5 * q.scale).clamp(1.5, 4.0);
                     win.paint_quad(fill(
                         Bounds::new(
@@ -1279,6 +1493,7 @@ fn paint_scene(
                     ));
                 }
                 let q = proj(trail[0]);
+                let alpha = camera::depth_fade(q.depth) * dim_factor;
                 paint_text_centered(
                     win,
                     cx,
@@ -1287,8 +1502,41 @@ fn paint_scene(
                     q.y - 8.0 * q.scale,
                     (16.0 * q.scale).clamp(11.0, 22.0),
                     mono.clone(),
-                    color_with_alpha(RUBRIC, camera::depth_fade(q.depth)),
+                    color_with_alpha(if *selected { APRICOT_BRIGHT } else { RUBRIC }, alpha),
                 );
+                paint_text_centered(
+                    win,
+                    cx,
+                    &node.name,
+                    q.x,
+                    q.y + 12.0 * q.scale,
+                    (14.0 * q.scale).clamp(10.0, 18.0),
+                    serif.clone(),
+                    color_with_alpha(if *selected { INK } else { RUBRIC }, alpha),
+                );
+                if let Some((status_text, status_color)) = node.status_line() {
+                    paint_text_centered(
+                        win,
+                        cx,
+                        &status_text,
+                        q.x,
+                        q.y + 28.0 * q.scale,
+                        (10.0 * q.scale).clamp(8.5, 13.0),
+                        mono.clone(),
+                        color_with_alpha(status_color, alpha),
+                    );
+                } else if !node.twin.is_empty() {
+                    paint_text_centered(
+                        win,
+                        cx,
+                        &node.twin,
+                        q.x,
+                        q.y + 28.0 * q.scale,
+                        (10.0 * q.scale).clamp(8.5, 13.0),
+                        mono.clone(),
+                        color_with_alpha(TWIN_COLOR, alpha),
+                    );
+                }
             }
         }
     }
@@ -1346,6 +1594,7 @@ fn rail_button(id: &'static str, label: impl Into<SharedString>, apricot: bool) 
 pub struct Nucleus {
     socket: Option<PathBuf>,
     snapshot: NucleusSnapshot,
+    realm_load: RealmLoad,
     connection: String,
     connected: bool,
     camera: Camera,
@@ -1371,37 +1620,56 @@ impl Nucleus {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
-        // Background poller reading real data from the core's existing RPCs.
+        // Background poller reading real data from the core's existing RPCs
+        // and checking realm.yaml mtime at most once per snapshot poll.
         cx.spawn(async move |this, cx| {
-            let mut socket = None;
+            let mut status: Option<CoreStatus> = None;
+            let mut watcher = RealmWatcher::default();
             loop {
                 if this.upgrade().is_none() {
                     break;
                 }
-                let current = socket.clone();
-                let (next_socket, result) = cx
+                let current = status.clone();
+                let (next_status, next_watcher, realm_load, result) = cx
                     .background_executor()
                     .spawn(async move {
                         let resolved = match current {
-                            Some(path) => Ok(path),
-                            None => client::socket(),
+                            Some(cs) => Ok(cs),
+                            None => client::core_status(),
                         };
+                        let realm_file = resolved
+                            .as_ref()
+                            .ok()
+                            .and_then(|cs| cs.config_dir.as_deref())
+                            .map(client::realm_path);
                         match resolved {
-                            Ok(path) => match client::nucleus(&path) {
-                                Ok(snap) => (Some(path), Ok(snap)),
-                                Err(err) => (None, Err(err)),
-                            },
-                            Err(err) => (None, Err(err)),
+                            Ok(cs) => {
+                                let (realm_load, snap) = client::poll_nucleus(
+                                    &cs.socket,
+                                    &mut watcher,
+                                    realm_file.as_deref(),
+                                );
+                                match snap {
+                                    Ok(snap) => (Some(cs), watcher, realm_load, Ok(snap)),
+                                    Err(err) => (None, watcher, realm_load, Err(err)),
+                                }
+                            }
+                            Err(err) => {
+                                let realm_load = watcher.poll(realm_file.as_deref()).clone();
+                                (None, watcher, realm_load, Err(err))
+                            }
                         }
                     })
                     .await;
-                socket = next_socket.clone();
+                status = next_status.clone();
+                watcher = next_watcher;
                 let has_active = result
                     .as_ref()
                     .is_ok_and(|snap| snap.active_count > 0 || !snap.active.is_empty());
                 if this
                     .update(cx, |v, cx| {
-                        v.socket = next_socket;
+                        v.socket = next_status.map(|cs| cs.socket);
+                        v.realm_load = realm_load;
                         match result {
                             Ok(snap) => {
                                 v.snapshot = snap;
@@ -1461,6 +1729,7 @@ impl Nucleus {
         Self {
             socket: None,
             snapshot: NucleusSnapshot::default(),
+            realm_load: RealmLoad::default(),
             connection: "Connecting to local core…".into(),
             connected: false,
             camera: Camera::default(),
@@ -1555,9 +1824,10 @@ impl Nucleus {
     }
 
     fn select_daemon_by_key(&mut self, digit: u8, cx: &mut Context<Self>) {
-        if let Some(canon) = CANONICAL_DAEMONS.iter().find(|d| d.key == digit) {
-            self.selected = Some(HitTarget::Daemon(canon.slug.to_owned()));
-            self.stub = Some(PanelStub::Domain(canon.slug.to_owned()));
+        let roster = build_roster(&self.snapshot, self.realm_load.realm.as_ref(), self.demo);
+        if let Some(daemon) = roster.daemons.iter().find(|d| d.key == Some(digit)) {
+            self.selected = Some(HitTarget::Daemon(daemon.slug.clone()));
+            self.stub = Some(PanelStub::Domain(daemon.slug.clone()));
             cx.notify();
         }
     }
@@ -1586,6 +1856,8 @@ impl Nucleus {
             "5" => self.select_daemon_by_key(5, cx),
             "6" => self.select_daemon_by_key(6, cx),
             "7" => self.select_daemon_by_key(7, cx),
+            "8" => self.select_daemon_by_key(8, cx),
+            "9" => self.select_daemon_by_key(9, cx),
             "h" | "H" => self.stub = Some(PanelStub::Hall),
             "l" | "L" => self.stub = Some(PanelStub::Lineage),
             "k" | "K" => self.stub = Some(PanelStub::Chain),
@@ -1612,7 +1884,9 @@ impl Nucleus {
         cx.notify();
     }
 
-    fn render_selection_card(&self, daemons: &[DaemonNode], cx: &mut Context<Self>) -> Div {
+    fn render_selection_card(&self, roster: &NucleusRoster, cx: &mut Context<Self>) -> Div {
+        let daemons = &roster.daemons;
+        let adversaries = &roster.adversaries;
         let card = |accent: u32| {
             div()
                 .bg(rgb(PANEL_2))
@@ -1794,6 +2068,39 @@ impl Nucleus {
                     card(VIOLET).child("Select a body in the nucleus.")
                 }
             }
+            Some(HitTarget::Adversary(idx)) => {
+                if let Some(a) = adversaries.get(*idx) {
+                    let mut el = card(RUBRIC).child(div().text_color(rgb(INK)).child(format!(
+                        "⸸ {} · {}",
+                        a.name,
+                        if a.twin.is_empty() {
+                            "adversary"
+                        } else {
+                            &a.twin
+                        }
+                    )));
+                    if let Some((status, status_col)) = a.status_line() {
+                        el = el
+                            .child(div().text_color(rgb(status_col)).child(status))
+                            .child(div().text_color(rgb(DIM)).child(format!(
+                                "granted: {}",
+                                if a.allowed.is_empty() {
+                                    "nothing".to_owned()
+                                } else {
+                                    a.allowed.join(", ")
+                                }
+                            )))
+                            .child(
+                                div()
+                                    .text_color(rgb(MUTE))
+                                    .child(format!("graveyard runs: {}", a.ended_count)),
+                            );
+                    }
+                    el
+                } else {
+                    card(VIOLET).child("Select a body in the nucleus.")
+                }
+            }
             Some(HitTarget::Ember(id)) => {
                 if let Some(r) = self.snapshot.ended.iter().find(|e| e.id == *id) {
                     let run_id = r.id.clone();
@@ -1847,7 +2154,7 @@ impl Nucleus {
             None => card(VIOLET).child(
                 div()
                     .text_color(rgb(MUTE))
-                    .child("Click a body or press 1–7 (daemons), 0/Space (Petitions), P/H/L/K, or B (legacy board)."),
+                    .child("Click a body or press 1–9 (daemons), 0/Space (Petitions), P/H/L/K, or B (legacy board)."),
             ),
         }
     }
@@ -1855,7 +2162,13 @@ impl Nucleus {
 
 impl Render for Nucleus {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_window_title("Pandæmonium · Summonr");
+        let title = realm_title(self.realm_load.realm.as_ref());
+        let window_title = if title == "Summonr" {
+            "Summonr".to_owned()
+        } else {
+            format!("{title} · Summonr")
+        };
+        window.set_window_title(&window_title);
         let vp = window.viewport_size();
         let vw = f32::from(vp.width);
         let stacked = vw < 820.0;
@@ -1872,11 +2185,11 @@ impl Render for Nucleus {
         } else {
             self.started_at.elapsed().as_secs_f32()
         };
-        let daemons = build_daemons(&self.snapshot, self.demo);
+        let roster = build_roster(&self.snapshot, self.realm_load.realm.as_ref(), self.demo);
         let (hour_name, hour_color) = canonical_hour(Local::now().hour());
 
         let snapshot_for_paint = self.snapshot.clone();
-        let daemons_for_paint = daemons.clone();
+        let roster_for_paint = roster.clone();
         let cam_for_paint = self.camera;
         let selected_for_paint = self.selected.clone();
         let reduced_for_paint = self.reduced_motion;
@@ -1967,6 +2280,10 @@ impl Render for Nucleus {
                             v.selected = Some(HitTarget::Daemon(slug.clone()));
                             v.stub = Some(PanelStub::Domain(slug));
                         }
+                        Some(HitTarget::Adversary(idx)) => {
+                            v.selected = Some(HitTarget::Adversary(idx));
+                            v.stub = None;
+                        }
                         Some(HitTarget::Ember(id)) => {
                             v.selected = Some(HitTarget::Ember(id));
                             v.stub = None;
@@ -2002,7 +2319,7 @@ impl Render for Nucleus {
                             f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
                         let (items, hits) = build_scene_items(
                             &snapshot_for_paint,
-                            &daemons_for_paint,
+                            &roster_for_paint,
                             SceneFrame {
                                 camera: cam_for_paint,
                                 center_x: cx_pt,
@@ -2021,7 +2338,7 @@ impl Render for Nucleus {
                 .absolute()
                 .size_full(),
             )
-            // Header overlay (top-left): Pandæmonium + canonical hour dot + connection status.
+            // Header overlay (top-left): realm name + canonical hour dot + connection/realm status.
             .child(
                 div()
                     .absolute()
@@ -2030,7 +2347,7 @@ impl Render for Nucleus {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(rubric_heading("Pandæmonium", 34.0, 52.0, APRICOT, cx))
+                    .child(rubric_heading(title, 34.0, 52.0, APRICOT, cx))
                     .child(
                         div()
                             .flex()
@@ -2048,6 +2365,14 @@ impl Render for Nucleus {
                                 )
                             }),
                     )
+                    .when_some(self.realm_load.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(RUBRIC))
+                                .child(err),
+                        )
+                    })
                     .when(self.demo, |el| {
                         el.child(
                             div()
@@ -2070,11 +2395,11 @@ impl Render for Nucleus {
                     .gap(px(4.0))
                     .child(div().text_size(px(11.5)).text_color(rgb(DIM)).child(chain_line))
                     .child(div().text_size(px(11.0)).text_color(rgb(FAINT)).child(
-                        "drag turn · shift-drag/↑↓ tilt · wheel zoom · R reset · 1–7 daemon · 0/Space/P petitions · H hall · L lineage · K chain · B board · D demo",
+                        "drag turn · shift-drag/↑↓ tilt · wheel zoom · R reset · 1–9 daemon · 0/Space/P petitions · H hall · L lineage · K chain · B board · D demo",
                     )),
             );
 
-        // Right rail: Waiting on you, Moving now, Shaitan's night, Selected.
+        // Right rail: Waiting on you, Moving now, Adversaries, Selected.
         let mut waiting_list = div().flex().flex_col().gap_2();
         if self.snapshot.petitions.is_empty() && !self.demo {
             waiting_list = waiting_list.child(
@@ -2102,13 +2427,20 @@ impl Render for Nucleus {
             }
         }
 
+        let first_daemon_name = roster
+            .daemons
+            .first()
+            .map(|d| d.label.as_str())
+            .unwrap_or("daemon");
         let mut feed = div().flex().flex_col().gap(px(3.0));
         if self.demo {
             feed = feed.child(
                 div()
                     .text_size(px(12.0))
                     .text_color(rgb(APRICOT))
-                    .child("DEMO  lilith  3 invented imps at work · 1 invented petition"),
+                    .child(format!(
+                        "DEMO  {first_daemon_name}  3 invented imps at work · 1 invented petition"
+                    )),
             );
         }
         for r in &self.snapshot.active {
@@ -2175,17 +2507,50 @@ impl Render for Nucleus {
             }
         }
 
-        let shaitan_body = if self.demo {
-            div()
-                .text_size(px(12.0))
-                .text_color(rgb(RUBRIC))
-                .child("DEMO · ‼ prompt injection aimed at Lilith · reported")
+        let mut adversaries_body = div().flex().flex_col().gap(px(4.0));
+        if roster.adversaries.is_empty() {
+            if self.demo {
+                adversaries_body = adversaries_body.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(RUBRIC))
+                        .child(format!(
+                            "DEMO · ‼ sample adversarial probe aimed at {first_daemon_name}"
+                        )),
+                );
+            } else {
+                adversaries_body = adversaries_body.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(FAINT))
+                        .child("No adversaries in the realm."),
+                );
+            }
         } else {
-            div()
-                .text_size(px(12.0))
-                .text_color(rgb(FAINT))
-                .child("No whispers recorded.")
-        };
+            for adv in &roster.adversaries {
+                let mut row = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .text_size(px(12.0))
+                    .child(div().text_color(rgb(RUBRIC)).child(format!("⸸ {}", adv.name)));
+                if !adv.twin.is_empty() {
+                    row = row.child(
+                        div()
+                            .text_color(rgb(TWIN_COLOR))
+                            .child(format!("· {}", adv.twin)),
+                    );
+                }
+                if let Some((status, status_col)) = adv.status_line() {
+                    row = row.child(
+                        div()
+                            .text_color(rgb(status_col))
+                            .child(format!("· {status}")),
+                    );
+                }
+                adversaries_body = adversaries_body.child(row);
+            }
+        }
 
         let rail = div()
             .id("nucleus-rail")
@@ -2281,8 +2646,8 @@ impl Render for Nucleus {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(rubric_heading("Shaitan's night", 24.0, 30.0, RUBRIC, cx))
-                    .child(shaitan_body),
+                    .child(rubric_heading("Adversaries", 24.0, 30.0, RUBRIC, cx))
+                    .child(adversaries_body),
             )
             .child(
                 div()
@@ -2290,7 +2655,7 @@ impl Render for Nucleus {
                     .flex_col()
                     .gap_2()
                     .child(rubric_heading("Selected", 24.0, 30.0, APRICOT, cx))
-                    .child(self.render_selection_card(&daemons, cx)),
+                    .child(self.render_selection_card(&roster, cx)),
             );
 
         div()
@@ -2346,6 +2711,59 @@ fn render_petition_card(p: &NucleusPetition, cx: &mut Context<Nucleus>) -> State
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::realm::{AdversaryEntry, DaemonEntry};
+
+    fn fixture_realm(daemon_count: usize, adversary_count: usize) -> Realm {
+        let names = [
+            "Bram", "Cinder", "Dusk", "Flint", "Gale", "Hollow", "Moth", "Thorn", "Wisp",
+            "Kestrel", "Umber", "Vesper",
+        ];
+        let adv_names = [
+            "Wraith", "Frost", "Blight", "Rime", "Soot", "Shard", "Haze", "Gloom",
+        ];
+        let daemons = (0..daemon_count)
+            .map(|i| {
+                let name = names
+                    .get(i)
+                    .copied()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Daemon{i}"));
+                let slug = name.to_ascii_lowercase();
+                let ch = name.chars().next().unwrap_or('D');
+                DaemonEntry {
+                    name,
+                    twin: format!("tends slot {i}"),
+                    familiar: slug,
+                    motif: [
+                        " ╭───╮ ".to_owned(),
+                        format!(" │ {ch} │ "),
+                        " ╰───╯ ".to_owned(),
+                    ],
+                    accent: (i == 0).then_some(0xd8a478),
+                }
+            })
+            .collect();
+        let adversaries = (0..adversary_count)
+            .map(|i| {
+                let name = adv_names
+                    .get(i)
+                    .copied()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Adv{i}"));
+                let familiar = (i == 0).then(|| name.to_ascii_lowercase());
+                AdversaryEntry {
+                    name,
+                    twin: format!("prowls rim {i}"),
+                    familiar,
+                }
+            })
+            .collect();
+        Realm {
+            name: "Hearth".to_owned(),
+            daemons,
+            adversaries,
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn canonical_hours_cover_the_full_day() {
@@ -2356,21 +2774,29 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn unraised_daemons_report_not_yet_raised_and_raised_show_real_state() {
+    fn unraised_and_revoked_familiars_cannot_be_spoofed_by_roster() {
+        let realm = fixture_realm(3, 1); // Bram, Cinder, Dusk + adversary Wraith (familiar: wraith)
         let snap = NucleusSnapshot {
             familiars: vec![
                 FamiliarRecord {
-                    name: "lilith".into(),
+                    name: "bram".into(),
                     kind: "local".into(),
-                    created: 1,
+                    created: 10,
                     revoked: None,
-                    allowed: vec!["draft-sigil".into()],
+                    allowed: vec!["kiln-check".into()],
+                },
+                FamiliarRecord {
+                    name: "cinder".into(),
+                    kind: "local".into(),
+                    created: 20,
+                    revoked: Some(99),
+                    allowed: vec!["sweep".into()],
                 },
                 FamiliarRecord {
                     name: "scout".into(),
                     kind: "local".into(),
-                    created: 2,
-                    revoked: Some(99),
+                    created: 30,
+                    revoked: Some(105),
                     allowed: vec![],
                 },
             ],
@@ -2380,29 +2806,326 @@ mod tests {
                 step: "save".into(),
                 operation: "file.write_text".into(),
                 target: "notes.md".into(),
-                familiar: Some("familiar:lilith".into()),
+                familiar: Some("familiar:bram".into()),
                 created: 100,
             }],
             ..NucleusSnapshot::default()
         };
-        let daemons = build_daemons(&snap, false);
-        assert_eq!(daemons.len(), 8); // 7 canonical + 1 extra ("scout")
-        let lilith = daemons.iter().find(|d| d.slug == "lilith").unwrap();
-        assert!(lilith.raised);
-        assert_eq!(lilith.status_line().1, APRICOT);
+        let roster = build_roster(&snap, Some(&realm), false);
+        assert_eq!(roster.daemons.len(), 4); // 3 roster + 1 extra ("scout")
 
-        let seere = daemons.iter().find(|d| d.slug == "seere").unwrap();
-        assert!(!seere.raised);
-        assert_eq!(seere.status_line(), ("not yet raised".to_owned(), FAINT));
+        // Raised familiar with pending petition
+        let bram = roster.daemons.iter().find(|d| d.slug == "bram").unwrap();
+        assert!(bram.raised && !bram.revoked);
+        assert_eq!(bram.status_line().1, APRICOT);
 
-        let scout = daemons.iter().find(|d| d.slug == "scout").unwrap();
+        // Revoked familiar in roster still shows revoked, never live
+        let cinder = roster.daemons.iter().find(|d| d.slug == "cinder").unwrap();
+        assert!(cinder.raised && cinder.revoked);
+        assert!(cinder.status_line().0.starts_with("revoked"));
+        assert_eq!(cinder.status_line().1, RUBRIC);
+
+        // Unregistered familiar in roster shows "not yet raised"
+        let dusk = roster.daemons.iter().find(|d| d.slug == "dusk").unwrap();
+        assert!(!dusk.raised);
+        assert_eq!(dusk.status_line(), ("not yet raised".to_owned(), MUTE));
+
+        // Registered familiar missing from roster appears plainly after roster
+        let scout = &roster.daemons[3];
+        assert_eq!(scout.slug, "scout");
         assert!(scout.raised && scout.revoked);
+
+        // Unregistered adversary familiar also shows "not yet raised"
+        assert_eq!(roster.adversaries.len(), 1);
+        assert!(!roster.adversaries[0].raised);
+        assert_eq!(
+            roster.adversaries[0].status_line(),
+            Some(("not yet raised".to_owned(), MUTE))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn no_realm_file_draws_all_familiars_plainly_in_creation_order() {
+        let snap = NucleusSnapshot {
+            familiars: vec![
+                FamiliarRecord {
+                    name: "late".into(),
+                    kind: "local".into(),
+                    created: 300,
+                    revoked: None,
+                    allowed: vec![],
+                },
+                FamiliarRecord {
+                    name: "first".into(),
+                    kind: "local".into(),
+                    created: 100,
+                    revoked: None,
+                    allowed: vec![],
+                },
+                FamiliarRecord {
+                    name: "middle".into(),
+                    kind: "local".into(),
+                    created: 200,
+                    revoked: None,
+                    allowed: vec![],
+                },
+            ],
+            ..NucleusSnapshot::default()
+        };
+        let roster = build_roster(&snap, None, false);
+        let slugs: Vec<&str> = roster.daemons.iter().map(|d| d.slug.as_str()).collect();
+        assert_eq!(slugs, ["first", "middle", "late"]);
+        assert!(roster.adversaries.is_empty());
+        assert_eq!(roster.daemons[0].key, Some(1));
+        assert_eq!(roster.daemons[1].key, Some(2));
+        assert_eq!(roster.daemons[2].key, Some(3));
+    }
+
+    #[::core::prelude::v1::test]
+    fn layout_for_zero_to_twenty_four_daemons_has_no_overlapping_plates() {
+        let cam = Camera::default();
+        let center_x = 440.0;
+        let center_y = 450.0;
+        let sample_times = [0.0_f32, 3.0, 10.0, 30.0, 90.0, 150.0];
+        for count in 0..=24 {
+            let realm = fixture_realm(count, 0);
+            // Interleave raised, unraised, and revoked daemons on the same rings
+            // so a regression that freezes unraised/revoked daemons collides over time.
+            let snap = NucleusSnapshot {
+                familiars: realm
+                    .daemons
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 3 != 1)
+                    .map(|(i, d)| FamiliarRecord {
+                        name: d.familiar.clone(),
+                        kind: "local".into(),
+                        created: i as i64,
+                        revoked: (i % 3 == 2).then_some(50),
+                        allowed: vec![],
+                    })
+                    .collect(),
+                ..NucleusSnapshot::default()
+            };
+            let roster = build_roster(&snap, Some(&realm), false);
+            assert_eq!(roster.daemons.len(), count);
+            for reduced in [true, false] {
+                let times: &[f32] = if reduced { &[0.0] } else { &sample_times };
+                for &t in times {
+                    let rects: Vec<(f32, f32, f32, f32)> = roster
+                        .daemons
+                        .iter()
+                        .map(|d| {
+                            let q = cam.project(d.position(t, reduced), center_x, center_y);
+                            let cell_fs = (12.0 * q.scale).clamp(8.0, 17.0);
+                            let line_h = cell_fs * 1.18;
+                            let plate_w = cell_fs * 8.6;
+                            let plate_h = line_h * 5.2;
+                            (
+                                q.x - plate_w * 0.5,
+                                q.y - plate_h * 0.5,
+                                q.x + plate_w * 0.5,
+                                q.y + plate_h * 0.5,
+                            )
+                        })
+                        .collect();
+                    for i in 0..rects.len() {
+                        for j in (i + 1)..rects.len() {
+                            let a = rects[i];
+                            let b = rects[j];
+                            let overlap_x = a.0 < b.2 && a.2 > b.0;
+                            let overlap_y = a.1 < b.3 && a.3 > b.1;
+                            assert!(
+                                !(overlap_x && overlap_y),
+                                "count={count} t={t} reduced={reduced}: daemon {i} {a:?} overlaps daemon {j} {b:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn all_eight_adversaries_stay_inside_default_view() {
+        let cam = Camera::default();
+        let center_x = 720.0;
+        let center_y = 450.0;
+        let count = 8;
+        for step in 0..36 {
+            let t = step as f32 * 3.0;
+            for i in 0..count {
+                let pos = adversary_pos(i, count, t, false);
+                let q = cam.project(pos, center_x, center_y);
+                assert!(
+                    (0.0..=1440.0).contains(&q.x) && (0.0..=900.0).contains(&q.y),
+                    "adversary {i} left default 1440x900 view at t={t}: ({}, {})",
+                    q.x,
+                    q.y
+                );
+            }
+        }
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let lin = |c: u32| -> f64 {
+            let s = (c & 0xff) as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(hex >> 16) + 0.7152 * lin(hex >> 8) + 0.0722 * lin(hex)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[::core::prelude::v1::test]
+    fn status_line_colours_are_distinct_from_twin_colour() {
+        let base = DaemonNode {
+            key: Some(1),
+            slug: "bram".into(),
+            label: "Bram".into(),
+            role: "at rest".into(),
+            motif: initial_motif("bram"),
+            accent: None,
+            raised: false,
+            revoked: false,
+            allowed: vec![],
+            active_runs: vec![],
+            ended_count: 0,
+            pending_petitions: 0,
+            orbit: Orbit::ellipse(440.0, 387.2, 0.28, 0.0),
+            phase: 0.25,
+        };
+        let states = [
+            base.clone(),
+            DaemonNode { raised: true, ..base.clone() },
+            DaemonNode { raised: true, revoked: true, ..base.clone() },
+            DaemonNode { raised: true, pending_petitions: 2, ..base.clone() },
+            DaemonNode {
+                raised: true,
+                active_runs: vec![NucleusRun::default()],
+                ..base.clone()
+            },
+        ];
+        for node in &states {
+            let (text, col) = node.status_line();
+            let cr_paper = contrast_ratio(col, PAPER);
+            let cr_twin = contrast_ratio(col, TWIN_COLOR);
+            assert!(
+                cr_paper >= 4.5,
+                "daemon status `{text}` ({col:#08x}) contrast vs PAPER must be >= 4.5 (got {cr_paper:.2})"
+            );
+            assert!(
+                cr_twin >= 2.5,
+                "daemon status `{text}` ({col:#08x}) contrast vs TWIN_COLOR must be >= 2.5 (got {cr_twin:.2})"
+            );
+        }
+
+        let adv_base = AdversaryNode {
+            index: 0,
+            count: 1,
+            name: "Wraith".into(),
+            twin: "at rest".into(),
+            familiar: Some("wraith".into()),
+            raised: false,
+            revoked: false,
+            allowed: vec![],
+            active_runs: vec![],
+            ended_count: 0,
+            pending_petitions: 0,
+        };
+        let adv_states = [
+            adv_base.clone(),
+            AdversaryNode { raised: true, ..adv_base.clone() },
+            AdversaryNode { raised: true, revoked: true, ..adv_base.clone() },
+            AdversaryNode { raised: true, pending_petitions: 1, ..adv_base.clone() },
+            AdversaryNode {
+                raised: true,
+                active_runs: vec![NucleusRun::default()],
+                ..adv_base
+            },
+        ];
+        for adv in &adv_states {
+            let (text, col) = adv.status_line().unwrap();
+            let cr_paper = contrast_ratio(col, PAPER);
+            let cr_twin = contrast_ratio(col, TWIN_COLOR);
+            assert!(
+                cr_paper >= 4.5,
+                "adversary status `{text}` ({col:#08x}) contrast vs PAPER must be >= 4.5 (got {cr_paper:.2})"
+            );
+            assert!(
+                cr_twin >= 2.5,
+                "adversary status `{text}` ({col:#08x}) contrast vs TWIN_COLOR must be >= 2.5 (got {cr_twin:.2})"
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn fallback_title_is_summonr_when_realm_has_no_name() {
+        assert_eq!(realm_title(None), "Summonr");
+        let unnamed = Realm {
+            name: String::new(),
+            daemons: vec![],
+            adversaries: vec![],
+        };
+        assert_eq!(realm_title(Some(&unnamed)), "Summonr");
+        let named = fixture_realm(1, 0);
+        assert_eq!(realm_title(Some(&named)), "Hearth");
+    }
+
+    #[::core::prelude::v1::test]
+    fn multiple_adversaries_never_coincide_and_freeze_under_reduced_motion() {
+        let count = 6;
+        for step in 0..20 {
+            let t = step as f32 * 5.0;
+            let positions: Vec<Vec3> = (0..count)
+                .map(|i| adversary_pos(i, count, t, false))
+                .collect();
+            for i in 0..count {
+                for j in (i + 1)..count {
+                    let dx = positions[i].x - positions[j].x;
+                    let dy = positions[i].y - positions[j].y;
+                    let dz = positions[i].z - positions[j].z;
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    assert!(
+                        dist > 100.0,
+                        "adversaries {i} and {j} too close ({dist}) at t={t}"
+                    );
+                }
+            }
+        }
+        assert_eq!(adversary_pos(0, 3, 0.0, true), adversary_pos(0, 3, 100.0, true));
+        assert_eq!(adversary_pos(2, 3, 0.0, true), adversary_pos(2, 3, 100.0, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn demo_mode_attaches_to_first_roster_daemon() {
+        let realm = fixture_realm(2, 0);
+        let roster = build_roster(&NucleusSnapshot::default(), Some(&realm), true);
+        assert_eq!(roster.daemons[0].slug, "bram");
+        assert!(
+            !roster.daemons[0].raised,
+            "demo mode must not mark an unraised familiar as raised"
+        );
+        assert_eq!(roster.daemons[0].pending_petitions, 1);
+        assert_eq!(roster.daemons[0].active_runs.len(), 3);
+        assert!(roster.daemons[0].active_runs[0].ritual.starts_with("DEMO"));
+        assert!(!roster.daemons[1].raised);
     }
 
     #[::core::prelude::v1::test]
     fn core_always_draws_before_every_daemon_label_at_every_camera_angle() {
         let snap = NucleusSnapshot::default();
-        let daemons = build_daemons(&snap, false);
+        let realm = fixture_realm(7, 2);
+        let roster = build_roster(&snap, Some(&realm), false);
         for yaw_step in 0..8 {
             for pitch_step in 0..4 {
                 let cam = Camera {
@@ -2412,7 +3135,7 @@ mod tests {
                 };
                 let (items, _) = build_scene_items(
                     &snap,
-                    &daemons,
+                    &roster,
                     SceneFrame {
                         camera: cam,
                         center_x: 640.0,
@@ -2444,8 +3167,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn seal_lines_keep_fixed_13x5_geometry() {
-        for d in CANONICAL_DAEMONS {
-            let lines = seal_lines(d.motif);
+        let realm = fixture_realm(5, 0);
+        for d in &realm.daemons {
+            let refs = [d.motif[0].as_str(), d.motif[1].as_str(), d.motif[2].as_str()];
+            let lines = seal_lines(refs);
             assert_eq!(lines.len(), 5);
             for line in lines {
                 assert_eq!(
@@ -2456,10 +3181,17 @@ mod tests {
                 );
             }
         }
+        let plain = initial_motif("bram");
+        let lines = seal_lines([plain[0].as_str(), plain[1].as_str(), plain[2].as_str()]);
+        assert_eq!(lines.len(), 5);
+        for line in lines {
+            assert_eq!(line.chars().count(), 13);
+        }
     }
 
     #[::core::prelude::v1::test]
     fn reduced_motion_freezes_positions_and_holds_lit_petition_at_midpoint() {
+        let realm = fixture_realm(2, 2);
         let snap = NucleusSnapshot {
             petitions: vec![NucleusPetition {
                 id: "p-1".into(),
@@ -2467,20 +3199,23 @@ mod tests {
                 step: "save".into(),
                 operation: "file.write_text".into(),
                 target: "a.md".into(),
-                familiar: Some("familiar:lilith".into()),
+                familiar: Some("familiar:bram".into()),
                 created: 10,
             }],
             ..NucleusSnapshot::default()
         };
-        let daemons = build_daemons(&snap, false);
+        let roster = build_roster(&snap, Some(&realm), false);
         assert_eq!(
-            daemons[0].position(0.0, true),
-            daemons[0].position(100.0, true)
+            roster.daemons[0].position(0.0, true),
+            roster.daemons[0].position(100.0, true)
         );
-        assert_eq!(shaitan_pos(0.0, true), shaitan_pos(100.0, true));
+        assert_eq!(
+            roster.adversaries[0].position(0.0, true),
+            roster.adversaries[0].position(100.0, true)
+        );
         let (items, _) = build_scene_items(
             &snap,
-            &daemons,
+            &roster,
             SceneFrame {
                 camera: Camera::default(),
                 center_x: 500.0,
@@ -2493,14 +3228,16 @@ mod tests {
             },
         );
         let lit_spoke = items.iter().find_map(|it| match it.kind {
-            SceneKind::Spoke { lit: true, travel, .. } => Some(travel),
+            SceneKind::Spoke {
+                lit: true, travel, ..
+            } => Some(travel),
             _ => None,
         });
         assert_eq!(lit_spoke, Some(0.5));
     }
 
     #[::core::prelude::v1::test]
-    fn headless_nucleus_mounts_and_opens_legacy_board_on_demand() {
+    fn headless_nucleus_mounts_and_selects_keys_one_through_nine() {
         gpui_platform::headless().run(|cx| {
             gpui_component::init(cx);
             let opts = options(1440.0, 900.0, cx);
@@ -2514,14 +3251,22 @@ mod tests {
             home.update(cx, |root, _, cx| {
                 let view = root.view().clone().downcast::<Nucleus>().unwrap();
                 view.update(cx, |v, cx| {
+                    v.realm_load = RealmLoad {
+                        realm: Some(fixture_realm(10, 1)),
+                        error: None,
+                    };
                     v.camera.turn(0.5);
                     assert_ne!(v.camera.yaw, camera::DEFAULT_YAW);
                     v.camera.reset();
                     assert_eq!(v.camera, Camera::default());
 
                     v.select_daemon_by_key(1, cx);
-                    assert_eq!(v.selected, Some(HitTarget::Daemon("lilith".into())));
-                    assert_eq!(v.stub, Some(PanelStub::Domain("lilith".into())));
+                    assert_eq!(v.selected, Some(HitTarget::Daemon("bram".into())));
+                    assert_eq!(v.stub, Some(PanelStub::Domain("bram".into())));
+
+                    v.select_daemon_by_key(9, cx);
+                    assert_eq!(v.selected, Some(HitTarget::Daemon("wisp".into())));
+                    assert_eq!(v.stub, Some(PanelStub::Domain("wisp".into())));
 
                     v.open_board(cx);
                     assert!(v.board_window.is_some());
