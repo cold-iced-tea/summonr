@@ -89,12 +89,12 @@ impl Core {
     pub(super) fn propose_ritual_as(
         &self,
         params: Value,
-        familiar: Option<(&str, &[String])>,
+        familiar: Option<&str>,
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
         let Submit { definition } = decode(params)?;
         let actor = familiar
-            .map(|(caller, _)| caller.to_string())
+            .map(str::to_string)
             .unwrap_or_else(audit::current_actor);
         // Unsigned submissions share a namespace across local processes.
         let caller = if familiar.is_some() || actor.starts_with("operator:") {
@@ -139,7 +139,7 @@ impl Core {
             found
         };
         let for_familiar = |e: RpcErr| match (familiar, missing.borrow().as_deref()) {
-            (Some((caller, _)), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
+            (Some(caller), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
             _ => e,
         };
         let def = ritual::parse_file(&definition).map_err(RpcErr::invalid)?;

@@ -109,19 +109,6 @@ impl Core {
             .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite inputs: {e}")))?;
         Ok((def, inputs, status, starter))
     }
-
-    fn resolve_rite_id(&self, id_or_name: &str) -> Result<String, RpcErr> {
-        let db = self.db.lock().unwrap();
-        db.query_row(
-            "SELECT id FROM rites WHERE id=?1 OR name=?1 ORDER BY created DESC LIMIT 1",
-            params![id_or_name],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(sql)?
-        .ok_or_else(|| Self::no_rite_err_in(&db, id_or_name))
-    }
-
     fn record_rite_event(&self, rite: &str, kind: &str, detail: Value) {
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO rite_events (rite, ts, kind, detail_json) VALUES (?1, ?2, ?3, ?4)",
@@ -224,8 +211,9 @@ impl Core {
     }
 
     pub(super) fn rite_advance(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let advancer = principal::require_principal()?;
         let p: RiteIdArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &advancer)?;
         let (def, inputs, _, starter_raw) = self.load_rite_row(&id)?;
         let starter: Option<principal::PrincipalId> = match starter_raw.as_deref() {
             Some(raw) => Some(principal::PrincipalId::parse(raw).ok_or_else(|| {
@@ -524,8 +512,9 @@ impl Core {
     }
 
     pub(super) fn rite_falsify(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: AssumptionChangeArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let (def, _, _, _) = self.load_rite_row(&id)?;
         if !def.assumptions.iter().any(|a| a.id == p.assumption) {
             return Err(RpcErr::not_found(format!(
@@ -596,8 +585,9 @@ impl Core {
     }
 
     pub(super) fn rite_assert(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: AssumptionChangeArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let now = now_ms();
         let n = self
             .db

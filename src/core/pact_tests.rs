@@ -644,12 +644,12 @@ fn total_calls_ceiling_refused_both_sides() {
 fn familiar_needs_pact_allow() {
     let (a, b) = agreed("");
     a.call("familiar_add", json!({"name": "f", "key": crate::keys::generate().public().text()})).unwrap();
-    let call = |allowed: &[String]| a.core.dispatch_as("familiar:f", allowed, "pact_call", json!({"pact": "order-parts", "args": {"amount": 1}}));
-    assert_eq!(call(&[]).unwrap_err().code, "not_found");
+    let call = || a.core.dispatch_as("familiar:f", "pact_call", json!({"pact": "order-parts", "args": {"amount": 1}}));
+    assert_eq!(call().unwrap_err().code, "not_found");
     let allowed = a.call("familiar_allow", json!({"name": "f", "rituals": [], "pacts": ["order-parts"]})).unwrap();
     let list: Vec<String> = serde_json::from_value(allowed["allowed"].clone()).unwrap();
     assert!(list.contains(&"pact:order-parts".to_string()), "{allowed}");
-    assert_eq!(call(&list).unwrap()["call"], 1);
+    assert_eq!(call().unwrap()["call"], 1);
     stop(&[&a, &b]);
 }
 
@@ -660,15 +660,14 @@ fn familiar_sees_only_own_calls() {
     a.call("familiar_add", json!({"name": "g", "key": crate::keys::generate().public().text()})).unwrap();
     a.call("familiar_allow", json!({"name": "f", "rituals": [], "pacts": ["order-parts"]})).unwrap();
     a.call("familiar_allow", json!({"name": "g", "rituals": [], "pacts": ["order-parts"]})).unwrap();
-    let allowed = vec!["pact:order-parts".to_string()];
-    a.core.dispatch_as("familiar:f", &allowed, "pact_call", json!({"pact": "order-parts", "args": {"amount": 1}})).unwrap();
-    a.core.dispatch_as("familiar:g", &allowed, "pact_call", json!({"pact": "order-parts", "args": {"amount": 2}})).unwrap();
-    let shown = a.core.dispatch_as("familiar:f", &allowed, "pact_show", json!({"pact": "order-parts"})).unwrap();
+    a.core.dispatch_as("familiar:f", "pact_call", json!({"pact": "order-parts", "args": {"amount": 1}})).unwrap();
+    a.core.dispatch_as("familiar:g", "pact_call", json!({"pact": "order-parts", "args": {"amount": 2}})).unwrap();
+    let shown = a.core.dispatch_as("familiar:f", "pact_show", json!({"pact": "order-parts"})).unwrap();
     let calls = shown["calls"].as_array().unwrap();
     assert_eq!(calls.len(), 1, "{shown}");
     assert_eq!(calls[0]["asked_by"], "familiar:f");
     a.call("familiar_disallow", json!({"name": "f", "rituals": [], "pacts": ["order-parts"]})).unwrap();
-    let listed = a.core.dispatch_as("familiar:f", &[], "pact_list", json!({})).unwrap();
+    let listed = a.core.dispatch_as("familiar:f", "pact_list", json!({})).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 0, "unallowed pacts are hidden");
     stop(&[&a, &b]);
 }
@@ -966,7 +965,7 @@ fn owner_rejects_with_reason() {
 fn only_owner_accepts() {
     let (a, b) = agreed("");
     held_call(&a, &b, 10);
-    let e = a.core.dispatch_as("familiar:f", &["pact:order-parts".to_string()], "pact_accept", json!({"pact": "order-parts", "call": 1})).unwrap_err();
+    let e = a.core.dispatch_as("familiar:f", "pact_accept", json!({"pact": "order-parts", "call": 1})).unwrap_err();
     assert_eq!(e.code, "not_authorized");
     stop(&[&a, &b]);
 }
@@ -2022,13 +2021,10 @@ fn pact_acceptance_runs_as_caller() {
         json!({"name": "buyer", "rituals": [], "pacts": ["order-parts"]}),
     )
     .unwrap();
-    let allowed = vec!["pact:order-parts".to_string()];
-
     // Familiar `buyer` makes the pact call.
     a.core
         .dispatch_as(
             "familiar:buyer",
-            &allowed,
             "pact_call",
             json!({"pact": "order-parts", "args": {"amount": 10}}),
         )
@@ -2059,7 +2055,6 @@ fn pact_acceptance_runs_as_caller() {
     a.core
         .dispatch_as(
             "familiar:buyer",
-            &allowed,
             "pact_call",
             json!({"pact": "order-parts", "args": {"amount": 20}}),
         )

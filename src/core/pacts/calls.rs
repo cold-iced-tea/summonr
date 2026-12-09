@@ -217,7 +217,7 @@ impl Core {
     }
 
     /// A call's state and its entries; visibility is scoped via `Act::See`.
-    pub(in crate::core) fn pact_call_status(self: &Arc<Self>, _caller: &str, p: Value) -> Result<Value, RpcErr> {
+    pub(in crate::core) fn pact_call_status(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let who = super::principal::require_principal()?;
         let CallRef { pact, call, wait_ms } = parse(p)?;
         let row = self.pact_row(&pact)?;

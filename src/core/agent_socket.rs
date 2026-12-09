@@ -221,7 +221,7 @@ impl Core {
             ));
         };
         let actor = format!("agent:{os_user}/{familiar}");
-        let Some(allowed) = self.familiar_allowed_by_name(familiar) else {
+        let Some(_allowed) = self.familiar_allowed_by_name(familiar) else {
             self.record_audit_as(
                 &actor,
                 "agent_socket.refused",
@@ -275,7 +275,7 @@ impl Core {
             obj.remove("caller");
         }
         let caller = format!("familiar:{familiar}");
-        self.dispatch_as(&caller, &allowed, method, params)
+        self.dispatch_as(&caller, method, params)
     }
 
     pub(super) fn serve_agent_connection(

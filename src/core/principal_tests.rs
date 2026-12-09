@@ -3635,7 +3635,7 @@ fn handle_signed_clears_stale_thread_principal() {
     // Non-familiar dispatch_as must clear the stale Owner principal, never inherit it.
     let err = h
         .core
-        .dispatch_as("not-a-familiar", &[], "rituals", json!({}))
+        .dispatch_as("not-a-familiar", "rituals", json!({}))
         .unwrap_err();
     assert_eq!(
         err.code, "not_authorized",
@@ -4270,7 +4270,7 @@ fn refused_familiar_never_consumes_owner_presence_challenge() {
     // and leave the owner's challenge intact.
     let err = h
         .core
-        .dispatch_as("familiar:fam", &["r-ok".to_string()], "grant", with_proof.clone())
+        .dispatch_as("familiar:fam", "grant", with_proof.clone())
         .unwrap_err();
     assert_eq!(err.code, "not_authorized", "expected not_authorized, got {err:?}");
 
@@ -4441,7 +4441,6 @@ fn familiar_same_decision_on_both_channels() {
         h.core
             .dispatch_as(
                 "familiar:f",
-                &["fam-write".to_string()],
                 "invoke",
                 json!({"target": "fam-write", "args": {"name": "agent.txt"}}),
             )
@@ -4497,7 +4496,6 @@ fn familiar_same_decision_on_both_channels() {
         h.core
             .dispatch_as(
                 "familiar:f",
-                &["fam-write".to_string()],
                 "invoke",
                 json!({"target": "fam-forbidden"}),
             )
@@ -4690,7 +4688,6 @@ fn apply_refused_after_principal_revoked() {
         .core
         .dispatch_as(
             "familiar:f-rev",
-            &["fam-held".to_string()],
             "invoke",
             json!({"target": "fam-held"}),
         )
@@ -7893,6 +7890,7 @@ fn job_and_rite_stage_check_creator_and_starter() {
             rpc: vec![
                 "job_work".into(),
                 "rite_advance".into(),
+                "audit_list".into(),
                 "invoke".into(),
                 "get".into(),
                 "wait".into(),

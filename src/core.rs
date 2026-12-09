@@ -1794,6 +1794,13 @@ impl Core {
             }
             "job_retry" => {
                 let p: requests::JobItem = decode(p)?;
+                let creator = {
+                    let db = self.db.lock().unwrap();
+                    jobs::creator(&db, &p.job).map_err(|_| RpcErr::not_found("no such job item"))?
+                };
+                if !self.principal_visible_to(&who, creator.as_deref(), false) {
+                    return Err(RpcErr::not_found("no such job item"));
+                }
                 jobs::retry(&self.db.lock().unwrap(), &p.job, &p.item)
             }
             "ping" => {
@@ -1894,7 +1901,7 @@ impl Core {
             "pact_show" => self.pact_show(p),
             "pact_poll" => self.pact_poll(),
             "pact_call" => self.pact_call_as("", p),
-            "pact_call_status" => self.pact_call_status(&who.to_string(), p),
+            "pact_call_status" => self.pact_call_status(p),
             "pact_limit" => self.pact_limit(p),
             "pact_accept" => self.pact_decide_delivery(p, true),
             "pact_end" => self.pact_end(p),

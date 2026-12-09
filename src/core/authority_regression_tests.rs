@@ -20,7 +20,8 @@
 //! - I3 (rite Touchstone/Assay gates carry `rites.starter`): `i3_rite_touchstone_and_assay_gates_enforce_starter_authority`
 //! - I4 (sandboxed drill owner-only via `PrincipalId`): `i4_drill_inline_sandbox_refuses_non_owner_operators`
 //! - I5 (`session_bid` via `Core::authorize(Act::Model)` & `PrincipalId` ownership): `i5_session_bid_routes_through_authorize_and_binds_principal_id`
-//! - I6 (`dataset_export` via `Core::authorize`; `audit_export.file` via `PrincipalId`): `i6_dataset_export_chartered_org_operator_and_audit_export_file_principal_keyed`
+//! - I6 / I6a (`dataset_export` & `audit_export.file` host writes keyed on `PrincipalId`): `i6_dataset_export_and_audit_export_file_principal_keyed`
+//! - R-rite (`rite_advance`/`rite_falsify`/`rite_assert` & `job_retry` visibility): `r_rite_write_methods_and_job_retry_enforce_visibility`
 //! - I7 (stale `org_allows` removed from `dispatch_operator`): `i7_dispatch_operator_no_stale_org_allows_before_authorize_rpc`
 //! - I8 (`agent.sock` parity via `authorize_rpc`, allows `ping`): `i8_agent_socket_parity_allows_ping_and_routes_through_authorize_rpc`
 //! - Minor 1 (`resolve_summon_id` fails closed on unparseable owner): `minor1_resolve_summon_id_fails_closed_on_unparseable_owner`
@@ -277,7 +278,6 @@ fn hunt5_familiar_bound_as_canonical_principal_under_rbac() {
         .core
         .dispatch_as(
             "familiar:fam",
-            &["r-ok".to_string()],
             "invoke",
             json!({"target": "r-ok"}),
         )
@@ -341,7 +341,6 @@ fn hunt6_pattern_matcher_used_across_allowed_and_children() {
     h.core
         .dispatch_as(
             "familiar:pat-fam",
-            &allowed,
             "compile",
             json!({"definition": draft.to_string()}),
         )
@@ -351,7 +350,6 @@ fn hunt6_pattern_matcher_used_across_allowed_and_children() {
     h.core
         .dispatch_as(
             "familiar:pat-fam",
-            &allowed,
             "propose_ritual",
             json!({"definition": draft.to_string()}),
         )
@@ -362,7 +360,6 @@ fn hunt6_pattern_matcher_used_across_allowed_and_children() {
     h.core
         .dispatch_as(
             "familiar:pat-fam",
-            &allowed,
             "drill_draft",
             json!({"definition": draft.to_string(), "cases": cases}),
         )
@@ -419,7 +416,6 @@ fn hunt7_propose_ritual_allowed_under_rbac_and_org_via_act_rpc() {
         .core
         .dispatch_as(
             "familiar:proposer",
-            &["draft-*".to_string()],
             "propose_ritual",
             json!({"definition": pure_ritual_def("new-proposal").to_string()}),
         )
@@ -750,7 +746,6 @@ fn n7_run_checks_pinned_call_tree_in_every_mode() {
         .core
         .dispatch_as(
             "familiar:root-only-fam",
-            &["parent-r".to_string()],
             "invoke",
             json!({"target": "parent-r", "wait": true}),
         )
@@ -824,7 +819,6 @@ fn n11_revoked_familiar_refused_on_revive_recast_and_apply() {
         .core
         .dispatch_as(
             "familiar:fam",
-            &["r-ok".to_string()],
             "invoke",
             json!({"target": "r-ok"}),
         )
@@ -862,7 +856,6 @@ fn n12_revive_does_not_borrow_original_authority() {
         .core
         .dispatch_as(
             "familiar:fam",
-            &["r-ok".to_string()],
             "invoke",
             json!({"target": "r-ok"}),
         )
@@ -1003,7 +996,6 @@ fn n13_admin_operator_and_familiar_refused_local_owner_only_acts() {
         .core
         .dispatch_as(
             "familiar:f-n13",
-            &["open-write".into()],
             "invoke",
             json!({"target": ritual_file.to_str().unwrap()}),
         )
@@ -1047,7 +1039,6 @@ fn n13_admin_operator_and_familiar_refused_local_owner_only_acts() {
         .core
         .dispatch_as(
             "familiar:f-n13",
-            &["open-write".into()],
             "grant_confirm",
             json!({"ritual": "open-write"}),
         )
@@ -1075,7 +1066,6 @@ fn n13_admin_operator_and_familiar_refused_local_owner_only_acts() {
         .core
         .dispatch_as(
             "familiar:f-n13",
-            &["floor-r".into()],
             "revoke",
             json!({
                 "ritual": "floor-r",
@@ -1143,7 +1133,6 @@ fn n13_admin_operator_and_familiar_refused_local_owner_only_acts() {
         .core
         .dispatch_as(
             "familiar:f-n13",
-            &["floor-r".into()],
             "ritual_remove",
             json!({"name": "floor-rm", "version": 2}),
         )
@@ -2116,12 +2105,10 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
         json!({"name": "fam-c1", "rituals": ["c1-r"]}),
     )
     .unwrap();
-    let allowed = vec!["c1-r".to_string()];
-
     // Hop 1: familiar runs S1, mark S1 cancelled so owner can revive it.
     let s1 = h
         .core
-        .dispatch_as("familiar:fam-c1", &allowed, "invoke", json!({"target": "c1-r"}))
+        .dispatch_as("familiar:fam-c1", "invoke", json!({"target": "c1-r"}))
         .unwrap()["summon"]
         .as_str()
         .unwrap()
@@ -2680,7 +2667,7 @@ fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
     // `rituals` lists wildcard-matched rituals and omits `other-r`.
     let listed = h
         .core
-        .dispatch_as("familiar:wild-fam", &allowed, "rituals", json!({}))
+        .dispatch_as("familiar:wild-fam", "rituals", json!({}))
         .unwrap();
     let names: Vec<&str> = listed
         .as_array()
@@ -2696,7 +2683,6 @@ fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
     h.core
         .dispatch_as(
             "familiar:wild-fam",
-            &allowed,
             "contract",
             json!({"name": "deploy-a"}),
         )
@@ -2707,7 +2693,6 @@ fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
         .core
         .dispatch_as(
             "familiar:wild-fam",
-            &allowed,
             "drill_inline",
             json!({
                 "ritual": "deploy-a",
@@ -2725,7 +2710,6 @@ fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
     // `attune.probe` with wildcard `attune:mock*` passes Act::Attune (does not fail with not_authorized).
     let attune_res = h.core.dispatch_as(
         "familiar:wild-fam",
-        &allowed,
         "attune.probe",
         json!({"model": "mock/keyword"}),
     );
@@ -2772,7 +2756,7 @@ fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
         .unwrap();
     let pacts = h
         .core
-        .dispatch_as("familiar:wild-fam", &allowed, "pact_list", json!({}))
+        .dispatch_as("familiar:wild-fam", "pact_list", json!({}))
         .unwrap();
     assert_eq!(pacts.as_array().unwrap().len(), 1, "{pacts}");
     assert_eq!(pacts[0]["name"], "team-alpha");
@@ -2826,13 +2810,10 @@ fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
             "return": {"ok": true}
         })
     };
-    let stale_slice = vec!["stale-child".to_string()];
-
     // Chartered child succeeds across compile, propose_ritual, and drill_draft.
     h.core
         .dispatch_as(
             "familiar:org-fam",
-            &stale_slice,
             "compile",
             json!({"definition": draft_for("chartered-child").to_string()}),
         )
@@ -2840,7 +2821,6 @@ fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
     h.core
         .dispatch_as(
             "familiar:org-fam",
-            &stale_slice,
             "propose_ritual",
             json!({"definition": draft_for("chartered-child").to_string()}),
         )
@@ -2848,7 +2828,6 @@ fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
     h.core
         .dispatch_as(
             "familiar:org-fam",
-            &stale_slice,
             "drill_draft",
             json!({
                 "definition": draft_for("chartered-child").to_string(),
@@ -2862,7 +2841,6 @@ fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
         .core
         .dispatch_as(
             "familiar:org-fam",
-            &stale_slice,
             "compile",
             json!({"definition": draft_for("stale-child").to_string()}),
         )
@@ -2871,7 +2849,6 @@ fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
         .core
         .dispatch_as(
             "familiar:org-fam",
-            &stale_slice,
             "propose_ritual",
             json!({"definition": draft_for("stale-child").to_string()}),
         )
@@ -2880,7 +2857,6 @@ fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
         .core
         .dispatch_as(
             "familiar:org-fam",
-            &stale_slice,
             "drill_draft",
             json!({
                 "definition": draft_for("stale-child").to_string(),
@@ -2963,7 +2939,12 @@ fn i3_rite_touchstone_and_assay_gates_enforce_starter_authority() {
         "Touchstone gate summon must record rites.starter in on_behalf"
     );
 
-    // 2. Assay gate: revoked starter must fail closed before running assay.
+    // 2. Assay gate stage: revoking starter refuses rite_advance before assay runs.
+    // Note: in `rite_advance`, `stage_spec` runs `invoke_spec(..., starter)` right
+    // before `GateKind::Assay` in the same loop iteration, so revoking `starter`
+    // before `rite_advance` already refuses at stage start; the `authorize_run_tree`
+    // call inside `GateKind::Assay` is defense-in-depth if `starter` is revoked
+    // while the stage summon is in flight.
     let assay_set = h.root.join("i3-assay.yaml");
     std::fs::write(
         &assay_set,
@@ -2990,7 +2971,7 @@ fn i3_rite_touchstone_and_assay_gates_enforce_starter_authority() {
         .to_string();
     h.call("petition_decide", json!({"ids": [pet2_id], "permit": true}))
         .unwrap();
-    // Mark s1 as already finished with pending assay gate, set starter to revoked operator:alice.
+    // Revoke alice and set starter to revoked operator:alice before advancing s1.
     h.call("operator_revoke", json!({"name": "alice"})).unwrap();
     h.core
         .db
@@ -3120,9 +3101,29 @@ fn i5_session_bid_routes_through_authorize_and_binds_principal_id() {
 }
 
 #[test]
-fn i6_dataset_export_chartered_org_operator_and_audit_export_file_principal_keyed() {
+fn i6_dataset_export_and_audit_export_file_principal_keyed() {
     let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
     let op_key = keys::generate();
+    // Charter grants ONLY dataset_export + audit_export (no audit_* see-all for dataset_export).
+    let ds_only_key = keys::generate();
+    let ds_only_c = make_charter(
+        &root,
+        &root,
+        "ds-only",
+        CharterKind::Summoner,
+        &ds_only_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec![],
+            grants: vec![],
+            rpc: vec!["dataset_export".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": ds_only_c})).unwrap();
+
     let c = make_charter(
         &root,
         &root,
@@ -3147,18 +3148,26 @@ fn i6_dataset_export_chartered_org_operator_and_audit_export_file_principal_keye
     h.call("org_admit", json!({"charter": c})).unwrap();
     h.call("org_activate", json!({})).unwrap();
 
-    // Chartered org operator (role=summoner) CAN call dataset_export (no `(admin)` suffix check).
+    // I6a: chartered org summoner with only Rpc("dataset_export") (no Admin role)
+    // is refused host-file dataset_export, restoring master's decision.
     let ds_file = h.root.join("org-dataset.jsonl");
-    let ds_ok = h
+    let ds_err = h
         .core
         .dispatch_operator(
-            "exp-op",
+            "ds-only",
             OperatorRole::Summoner,
             "dataset_export",
             json!({"file": ds_file.to_str().unwrap()}),
         )
-        .expect("chartered org operator must be allowed dataset_export");
-    assert_eq!(ds_ok["lines"], 0);
+        .expect_err("non-admin org summoner must be refused dataset_export");
+    assert_eq!(ds_err.exit, 4, "{ds_err:?}");
+    assert!(!ds_file.exists());
+
+    // Owner still succeeds on dataset_export.
+    let owner_ds = h
+        .call("dataset_export", json!({"file": ds_file.to_str().unwrap()}))
+        .expect("Owner must succeed on dataset_export");
+    assert_eq!(owner_ds["lines"], 0);
     assert!(ds_file.exists());
 
     // audit_export with `file:` is still refused for summoner based on PrincipalId, not actor string.
@@ -3174,6 +3183,145 @@ fn i6_dataset_export_chartered_org_operator_and_audit_export_file_principal_keye
         .expect_err("non-admin operator must be refused audit_export with file");
     assert_eq!(audit_err.exit, 4, "{audit_err:?}");
     assert!(!audit_file.exists());
+}
+
+#[test]
+fn r_rite_write_methods_and_job_retry_enforce_visibility() {
+    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    h.inscribe_def(pure_ritual_def("rr-r"), false);
+
+    let alice_key = keys::generate();
+    let bob_key = keys::generate();
+    let scope = Scope {
+        rituals: vec!["rr-r".into()],
+        grants: vec![],
+        rpc: vec![
+            "rite_advance".into(),
+            "rite_falsify".into(),
+            "rite_assert".into(),
+            "job_retry".into(),
+        ],
+    };
+    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
+        let c = make_charter(
+            &root,
+            &root,
+            name,
+            CharterKind::Summoner,
+            key,
+            Custody::Device,
+            "root",
+            None,
+            scope.clone(),
+            1,
+        );
+        h.call("org_admit", json!({"charter": c})).unwrap();
+    }
+    h.call("org_activate", json!({})).unwrap();
+
+    let now = now_ms();
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated, starter)
+             VALUES ('rite-a', 'ra', 'rh', '{\"rite\":\"ra\",\"assumptions\":[{\"id\":\"a1\",\"statement\":\"s\"}],\"stages\":[]}', '{}', 'active', ?1, ?1, 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO rite_assumptions (rite, id, statement, status, updated) VALUES ('rite-a', 'a1', 's', 'held', ?1)",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO jobs (name, spec, created, creator) VALUES ('job-a', '{\"job\":\"job-a\",\"ritual\":\"rr-r\"}', ?1, 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO job_items (job, id, version, args, ordinal, state) VALUES ('job-a', 'item-1', 'v1', '{}', 0, 'failed')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Sibling Bob (no audit_*) gets not_found on all three rite write methods and job_retry.
+    assert_eq!(
+        h.core
+            .dispatch_operator("bob", OperatorRole::Summoner, "rite_advance", json!({"rite": "rite-a"}))
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        h.core
+            .dispatch_operator(
+                "bob",
+                OperatorRole::Summoner,
+                "rite_falsify",
+                json!({"rite": "rite-a", "assumption": "a1"}),
+            )
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        h.core
+            .dispatch_operator(
+                "bob",
+                OperatorRole::Summoner,
+                "rite_assert",
+                json!({"rite": "rite-a", "assumption": "a1"}),
+            )
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        h.core
+            .dispatch_operator(
+                "bob",
+                OperatorRole::Summoner,
+                "job_retry",
+                json!({"job": "job-a", "item": "item-1"}),
+            )
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+
+    // Alice (owner of the rite and job) succeeds on all four.
+    assert!(h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "rite_advance", json!({"rite": "rite-a"}))
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator(
+            "alice",
+            OperatorRole::Summoner,
+            "rite_falsify",
+            json!({"rite": "rite-a", "assumption": "a1"}),
+        )
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator(
+            "alice",
+            OperatorRole::Summoner,
+            "rite_assert",
+            json!({"rite": "rite-a", "assumption": "a1"}),
+        )
+        .is_ok());
+    assert!(h
+        .core
+        .dispatch_operator(
+            "alice",
+            OperatorRole::Summoner,
+            "job_retry",
+            json!({"job": "job-a", "item": "item-1"}),
+        )
+        .is_ok());
 }
 
 #[test]

@@ -1495,7 +1495,6 @@ fn familiar_cannot_lower_floor() {
         .core
         .dispatch_as(
             "familiar:scribe",
-            &["writer".to_string()],
             "grant",
             json!({
                 "ritual": "writer",

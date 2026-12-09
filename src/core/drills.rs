@@ -38,7 +38,7 @@ impl Core {
     pub(super) fn drill_inline_as(
         self: &Arc<Self>,
         p: Value,
-        who: Option<(&str, &[String])>,
+        who: Option<&str>,
     ) -> Result<Value, RpcErr> {
         let p: requests::DrillInline = decode(p)?;
         let is_agent = who.is_some() || p.caller.as_deref().is_some_and(signed::is_agent);
@@ -93,7 +93,7 @@ impl Core {
     pub(super) fn drill_draft_as(
         self: &Arc<Self>,
         p: Value,
-        who: Option<(&str, &[String])>,
+        who: Option<&str>,
     ) -> Result<Value, RpcErr> {
         let p: requests::DrillDraft = decode(p)?;
         let all = self.resolver();
@@ -153,7 +153,7 @@ impl Core {
         file: &drill::DrillFile,
         label: &str,
         dir: Option<&Path>,
-        who: Option<(&str, &[String])>,
+        who: Option<&str>,
         caller_override: Option<&str>,
     ) -> Result<Value, RpcErr> {
         if file.sandbox.is_some() {
@@ -324,7 +324,7 @@ impl Core {
         file: &drill::DrillFile,
         label: &str,
         dir: Option<&Path>,
-        who: Option<(&str, &[String])>,
+        who: Option<&str>,
         caller_override: Option<&str>,
         sandboxed: bool,
         draft: Option<&Ritual>,
@@ -344,7 +344,7 @@ impl Core {
                         || matches!(self.load_ritual(t, None), Ok(None))) =>
             {
                 // Not allowed and not saved answer alike.
-                let caller = who.map(|(c, _)| c).unwrap_or_default();
+                let caller = who.unwrap_or_default();
                 return Err(super::familiars::not_for_familiar(caller, "touchstone", t));
             }
             Some(t) => {
@@ -369,7 +369,7 @@ impl Core {
                 args: case.inputs.clone(),
                 scripted: true,
                 caller: who
-                    .map(|(c, _)| c.to_string())
+                    .map(str::to_string)
                     .or_else(|| caller_override.map(str::to_string))
                     .unwrap_or_default(),
                 ..Default::default()

@@ -54,6 +54,22 @@ impl Drop for StagedFile {
 
 impl Core {
     pub(super) fn dataset_export(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let allowed_export = match &who {
+            principal::PrincipalId::Owner => true,
+            principal::PrincipalId::Operator(name) => matches!(
+                self.operator_role_by_name(name),
+                Some(super::operators::OperatorRole::Admin)
+            ),
+            _ => false,
+        };
+        if !allowed_export {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "dataset export requires the owner or an admin",
+            ));
+        }
         let args: Export = serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
         let dir = args
             .file

@@ -86,7 +86,7 @@ impl Core {
     /// Compile an inline definition. With `familiar` (its caller and allowed
     /// rituals), `ritual:` steps resolve only against those rituals, and any
     /// other name answers as missing, in the familiar's words.
-    pub(crate) fn compile_as(&self, p: Value, familiar: Option<(&str, &[String])>) -> Result<Value, RpcErr> {
+    pub(crate) fn compile_as(&self, p: Value, familiar: Option<&str>) -> Result<Value, RpcErr> {
         let p: requests::Compile = decode(p)?;
         let all = self.resolver();
         let principal_who = if familiar.is_some() {
@@ -121,7 +121,7 @@ impl Core {
         };
         let InlineContract { def, effects, return_types, mut warnings } =
             self.prepare_inline(def, &resolver).map_err(|e| match (familiar, missing.borrow().as_deref()) {
-                (Some((caller, _)), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
+                (Some(caller), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
                 _ => e,
             })?;
         warnings.extend(ritual::lint(&def));

@@ -100,7 +100,7 @@ impl Core {
                     let result = self.dispatch_ward(&name, &key, &opened.method, opened.params);
                     return envelope::seal_reply(&self.key, &opened.nonce, &result);
                 }
-                let Some((key_id, name, allowed)) = found.into_inner().filter(|(k, _, _)| *k == opened.key) else {
+                let Some((key_id, name, _allowed)) = found.into_inner().filter(|(k, _, _)| *k == opened.key) else {
                     // Unreachable unless the lookup and the signature disagree; refuse.
                     self.refused(&Refusal::UnknownKey, &opened.key);
                     let generic = RpcErr::new("not_authenticated", 4, "request not authenticated");
@@ -109,7 +109,7 @@ impl Core {
                 debug_assert_eq!(key_id, opened.key);
                 let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(name.clone()));
                 let caller = format!("familiar:{name}");
-                let result = self.dispatch_as(&caller, &allowed, &opened.method, opened.params);
+                let result = self.dispatch_as(&caller, &opened.method, opened.params);
                 return envelope::seal_reply(&self.key, &opened.nonce, &result);
             }
             Err(refusal) => refusal,
@@ -174,7 +174,7 @@ impl Core {
         None
     }
 
-    pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, allowed: &[String], method: &str, mut params: Value) -> Result<Value, RpcErr> {
+    pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, method: &str, mut params: Value) -> Result<Value, RpcErr> {
         let _principal = match caller.strip_prefix("familiar:").filter(|n| !n.is_empty()) {
             Some(n) => principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(n.to_string())),
             None => principal::PrincipalGuard::clear(),
@@ -253,25 +253,25 @@ impl Core {
             }
             "compile" => {
                 self.authorize_rpc(&who, method)?;
-                self.compile_as(params, Some((caller, allowed)))
+                self.compile_as(params, Some(caller))
             }
             "propose_ritual" => {
                 self.authorize_rpc(&who, method)?;
-                self.propose_ritual_as(params, Some((caller, allowed)))
+                self.propose_ritual_as(params, Some(caller))
             }
             "fence_list" => self.dispatch("fence_list", params),
             "drill_inline" => {
                 self.authorize_rpc(&who, method)?;
                 let name = params["ritual"].as_str().unwrap_or("").to_string();
                 authorize_ritual(&name, method)?;
-                self.drill_inline_as(params, Some((caller, allowed)))
+                self.drill_inline_as(params, Some(caller))
             }
             // A draft is the caller's own text, not a saved ritual it must be
             // allowed; the rituals the draft calls are checked against
             // `Core::authorize`, and the drill is sealed (see `drill_draft_as`).
             "drill_draft" => {
                 self.authorize_rpc(&who, method)?;
-                self.drill_draft_as(params, Some((caller, allowed)))
+                self.drill_draft_as(params, Some(caller))
             }
             "rehearse" | "invoke" => {
                 let target = params["target"].as_str().unwrap_or("").to_string();
@@ -347,7 +347,7 @@ impl Core {
                 }
                 match method {
                     "pact_call" => self.pact_call_as(caller, params),
-                    "pact_call_status" => self.pact_call_status(caller, params),
+                    "pact_call_status" => self.pact_call_status(params),
                     _ => {
                         let mut shown = self.pact_show(params)?;
                         // A familiar sees only the calls it made.
