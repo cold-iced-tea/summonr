@@ -1401,9 +1401,16 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         "reason": "empty patch",
                     }));
                 }
-                refuse_patch_symlinks_or_gitlinks(cfg, &w.path, &insp.files, d)?;
                 let prog = cfg.git.as_deref().unwrap_or("git");
                 let launch = Launch { env: None, stdin: Some(patch.to_string()) };
+                let git_files = git_patch_paths(prog, cfg, &w.path, &launch, d)?;
+                refuse_patch_symlinks_or_gitlinks(cfg, &w.path, &git_files, d)?;
+                if git_files != insp.files {
+                    return Err(Fail::Denied(format!(
+                        "patch target mismatch: git apply parsed {git_files:?} but inspect_patch parsed {:?}",
+                        insp.files
+                    )));
+                }
                 let (check_code, check_out, check_err) = run_bounded_inner(
                     prog,
                     &["apply", "--check", "--index"],
@@ -1431,7 +1438,7 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         Ok(json!({
                             "applied": true,
                             "already_applied": false,
-                            "files": insp.files,
+                            "files": git_files,
                             "reason": Value::Null,
                         }))
                     } else {
@@ -1458,7 +1465,7 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         Ok(json!({
                             "applied": true,
                             "already_applied": true,
-                            "files": insp.files,
+                            "files": git_files,
                             "reason": Value::Null,
                         }))
                     } else {
@@ -1470,6 +1477,198 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         }))
                     }
                 }
+}
+
+/// Ask `git apply` itself (with `--index`, matching the real apply invocation)
+/// which paths and modes the patch touches, failing closed if git rejects the
+/// patch structure or emits anything that does not parse cleanly.
+///
+/// `git apply --numstat -z` reports `new_name` (or `old_name` for deletions),
+/// while `git apply --numstat -z --reverse` swaps `old_name` and `new_name`
+/// before printing, giving exact NUL-delimited unquoted paths for both sides of
+/// every rename and copy; `git apply --summary` cross-checks summary lines and
+/// canonicalized octal modes.
+fn git_patch_paths(
+    prog: &str,
+    cfg: &Config,
+    worktree: &Path,
+    launch: &Launch,
+    d: Option<Instant>,
+) -> Result<Vec<String>, Fail> {
+    let run_git_query = |args: &[&str]| -> Result<String, Fail> {
+        let (code, out, err) =
+            run_bounded_inner(prog, args, worktree, d, true, None, Some(cfg), launch, None)?;
+        if code != 0 {
+            let msg = err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("invalid patch")
+                .trim();
+            return Err(Fail::Denied(format!(
+                "git apply rejected patch before applying: {msg}"
+            )));
+        }
+        Ok(out)
+    };
+
+    let fwd_out = run_git_query(&[
+        "-c",
+        "core.quotepath=false",
+        "apply",
+        "--numstat",
+        "-z",
+        "--index",
+        "-",
+    ])?;
+    let rev_out = run_git_query(&[
+        "-c",
+        "core.quotepath=false",
+        "apply",
+        "--numstat",
+        "-z",
+        "--reverse",
+        "--index",
+        "-",
+    ])?;
+    let sum_out = run_git_query(&[
+        "-c",
+        "core.quotepath=false",
+        "apply",
+        "--summary",
+        "--index",
+        "-",
+    ])?;
+
+    let mut paths = parse_git_apply_numstat_z(&fwd_out)?;
+    for p in parse_git_apply_numstat_z(&rev_out)? {
+        paths.insert(p);
+    }
+    validate_git_apply_summary(&sum_out)?;
+    if paths.is_empty() {
+        return Err(Fail::Denied(
+            "git apply --numstat reported no target paths".into(),
+        ));
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn parse_git_apply_numstat_z(out: &str) -> Result<std::collections::BTreeSet<String>, Fail> {
+    if out.is_empty() || !out.ends_with('\0') {
+        return Err(Fail::Denied(
+            "cannot parse `git apply --numstat -z` output".into(),
+        ));
+    }
+    let parts: Vec<&str> = out[..out.len() - 1].split('\0').collect();
+    if parts.is_empty() {
+        return Err(Fail::Denied(
+            "`git apply --numstat -z` produced no records".into(),
+        ));
+    }
+    let is_count = |s: &str| s == "-" || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    let mut paths = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let rec = parts[i];
+        let Some((added, rest)) = rec.split_once('\t') else {
+            return Err(Fail::Denied(
+                "malformed record in `git apply --numstat -z` output".into(),
+            ));
+        };
+        let Some((deleted, path)) = rest.split_once('\t') else {
+            return Err(Fail::Denied(
+                "malformed record in `git apply --numstat -z` output".into(),
+            ));
+        };
+        if !is_count(added) || !is_count(deleted) {
+            return Err(Fail::Denied(
+                "invalid line counts in `git apply --numstat -z` output".into(),
+            ));
+        }
+        if path.is_empty() {
+            // Two-path `-z` rename/copy record (`<added>\t<deleted>\t\0<old>\0<new>\0`).
+            let (Some(&old_p), Some(&new_p)) = (parts.get(i + 1), parts.get(i + 2)) else {
+                return Err(Fail::Denied(
+                    "truncated rename record in `git apply --numstat -z` output".into(),
+                ));
+            };
+            if old_p.is_empty() || new_p.is_empty() {
+                return Err(Fail::Denied(
+                    "empty path in `git apply --numstat -z` rename record".into(),
+                ));
+            }
+            paths.insert(old_p.to_string());
+            paths.insert(new_p.to_string());
+            i += 3;
+        } else {
+            paths.insert(path.to_string());
+            i += 1;
+        }
+    }
+    Ok(paths)
+}
+
+fn validate_git_apply_summary(out: &str) -> Result<(), Fail> {
+    let check_regular_mode = |m: &str| -> Result<(), Fail> {
+        if m.is_empty() || !m.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(Fail::Denied(format!(
+                "invalid mode `{m}` in `git apply --summary` output"
+            )));
+        }
+        let Ok(mode) = u32::from_str_radix(m, 8) else {
+            return Err(Fail::Denied(format!(
+                "invalid mode `{m}` in `git apply --summary` output"
+            )));
+        };
+        if (mode & 0o170000) != 0o100000 {
+            return Err(Fail::Denied(format!(
+                "patch refuses non-regular file mode {m}"
+            )));
+        }
+        Ok(())
+    };
+
+    for line in out.lines().filter(|l| !l.is_empty()) {
+        if let Some(rest) = line
+            .strip_prefix(" create mode ")
+            .or_else(|| line.strip_prefix(" delete mode "))
+        {
+            let Some((mode, path)) = rest.split_once(' ') else {
+                return Err(Fail::Denied(
+                    "malformed create/delete line in `git apply --summary` output".into(),
+                ));
+            };
+            if path.is_empty() {
+                return Err(Fail::Denied(
+                    "empty path in `git apply --summary` output".into(),
+                ));
+            }
+            check_regular_mode(mode)?;
+        } else if let Some(rest) = line.strip_prefix(" mode change ") {
+            let modes_part = rest.split(' ').take(3).collect::<Vec<_>>();
+            if modes_part.len() != 3 || modes_part[1] != "=>" {
+                return Err(Fail::Denied(
+                    "malformed mode change line in `git apply --summary` output".into(),
+                ));
+            }
+            check_regular_mode(modes_part[0])?;
+            check_regular_mode(modes_part[2])?;
+        } else if line.starts_with(" rename ")
+            || line.starts_with(" copy ")
+            || line.starts_with(" rewrite ")
+        {
+            if !line.ends_with("%)") {
+                return Err(Fail::Denied(
+                    "malformed rename/copy/rewrite line in `git apply --summary` output".into(),
+                ));
+            }
+        } else {
+            return Err(Fail::Denied(
+                "unrecognized line in `git apply --summary` output".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse `apply_patch` when any path touched by the patch (including rename/copy
@@ -1487,11 +1686,18 @@ fn refuse_patch_symlinks_or_gitlinks(
     }
     let mut exact_or_ancestors = std::collections::BTreeSet::new();
     for rel in touched {
-        if rel.is_empty() || rel.starts_with('/') {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.starts_with('\\')
+            || rel.contains('\0')
+            || rel.contains('\r')
+            || rel.contains('\n')
+            || (rel.as_bytes().get(1) == Some(&b':') && rel.as_bytes()[0].is_ascii_alphabetic())
+        {
             return Err(Fail::Denied(format!("patch refuses unsafe path `{rel}`")));
         }
         let mut prefix = String::new();
-        for seg in rel.split('/') {
+        for seg in rel.split(['/', '\\']) {
             if seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git") {
                 return Err(Fail::Denied(format!("patch refuses unsafe path `{rel}`")));
             }

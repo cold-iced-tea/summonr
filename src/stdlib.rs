@@ -1035,37 +1035,91 @@ fn parse_two_diff_tokens(rest: &str) -> Result<(String, String), String> {
 }
 
 /// Record a `diff --git`, `--- `, or `+++ ` path after validating it and applying
-/// git's `-p1` leading-component stripping rules.
+/// git's `-p1` leading-component stripping rule.
 fn record_p1_patch_path(
     files: &mut std::collections::BTreeSet<String>,
     path: &str,
-    std_prefix: &str,
+    require_slash: bool,
 ) -> Result<(), String> {
-    if let Some(stripped) = path.strip_prefix(std_prefix) {
-        files.insert(validate_patch_rel_path(stripped)?);
-        return Ok(());
-    }
     let whole = validate_patch_rel_path(path)?;
-    files.insert(whole);
-    if let Some((_, p1_stripped)) = path.split_once('/') {
-        files.insert(validate_patch_rel_path(p1_stripped)?);
+    match whole.split_once('/') {
+        Some((_, p1_stripped)) => {
+            files.insert(validate_patch_rel_path(p1_stripped)?);
+            Ok(())
+        }
+        None if require_slash => Err(format!(
+            "patch `diff --git` path `{path}` lacks leading prefix component"
+        )),
+        None => {
+            files.insert(whole);
+            Ok(())
+        }
     }
-    Ok(())
+}
+
+/// Whether `ts` matches Git's `apply.c` `timestamp_regexp`:
+/// `^[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?)?( [-+][0-9]{2}:?[0-9]{2})?$`
+/// anchored to the end of the header line.
+fn is_trailing_epoch_timestamp(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    if b.len() < 10
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || b[4] != b'-'
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || b[7] != b'-'
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let mut i = 10;
+    // Optional ` HH:MM:SS` (+ optional `.fffffffff`)
+    if i + 9 <= b.len()
+        && b[i] == b' '
+        && b[i + 1..i + 3].iter().all(u8::is_ascii_digit)
+        && b[i + 3] == b':'
+        && b[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+        && b[i + 6] == b':'
+        && b[i + 7..i + 9].iter().all(u8::is_ascii_digit)
+    {
+        i += 9;
+        if i < b.len() && b[i] == b'.' {
+            let frac_start = i + 1;
+            let mut k = frac_start;
+            while k < b.len() && b[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k == frac_start {
+                return false;
+            }
+            i = k;
+        }
+    }
+    // Optional ` [-+]HH:?MM`
+    if i + 6 <= b.len()
+        && b[i] == b' '
+        && matches!(b[i + 1], b'+' | b'-')
+        && b[i + 2..i + 4].iter().all(u8::is_ascii_digit)
+    {
+        if b[i + 4] == b':' {
+            if i + 7 <= b.len() && b[i + 5..i + 7].iter().all(u8::is_ascii_digit) {
+                i += 7;
+            } else {
+                return false;
+            }
+        } else if b[i + 4..i + 6].iter().all(u8::is_ascii_digit) {
+            i += 6;
+        } else {
+            return false;
+        }
+    }
+    i == b.len()
 }
 
 /// Git's `parse_traditional_patch` (`find_name_common` / `has_epoch_timestamp`)
-/// strips a space-separated `YYYY-MM-DD...` timestamp from unquoted `--- ` / `+++ `
-/// headers when no `diff --git` header precedes them.
+/// strips a trailing space-separated timestamp at the end of unquoted, tab-free
+/// `--- ` / `+++ ` headers when no `diff --git` header precedes them.
 fn strip_traditional_timestamp(s: &str) -> &str {
     let b = s.as_bytes();
-    let is_ymd = |at: usize| -> bool {
-        at + 10 <= b.len()
-            && b[at..at + 4].iter().all(u8::is_ascii_digit)
-            && b[at + 4] == b'-'
-            && b[at + 5..at + 7].iter().all(u8::is_ascii_digit)
-            && b[at + 7] == b'-'
-            && b[at + 8..at + 10].iter().all(u8::is_ascii_digit)
-    };
     let mut i = 0;
     while i < b.len() {
         if b[i] == b' ' {
@@ -1073,7 +1127,7 @@ fn strip_traditional_timestamp(s: &str) -> &str {
             while j < b.len() && b[j] == b' ' {
                 j += 1;
             }
-            if is_ymd(j) {
+            if is_trailing_epoch_timestamp(&s[j..]) {
                 return &s[..i];
             }
             i = j;
@@ -1154,41 +1208,39 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
                 Ok(pair) => pair,
                 Err(e) => return reject(e),
             };
-            if let Err(e) = record_p1_patch_path(&mut files, &lhs, "a/") {
+            if let Err(e) = record_p1_patch_path(&mut files, &lhs, true) {
                 return reject(e);
             }
-            if let Err(e) = record_p1_patch_path(&mut files, &rhs, "b/") {
+            if let Err(e) = record_p1_patch_path(&mut files, &rhs, true) {
                 return reject(e);
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            let token = rest.split('\t').next().unwrap_or(rest);
-            let token = if !in_git_diff && !token.starts_with('"') {
-                strip_traditional_timestamp(token)
-            } else {
-                token
+            let token = match rest.split_once('\t') {
+                Some((before_tab, _)) => before_tab,
+                None if !in_git_diff && !rest.starts_with('"') => strip_traditional_timestamp(rest),
+                None => rest,
             };
             let unquoted = match unquote_diff_path(token) {
                 Ok(u) => u,
                 Err(e) => return reject(e),
             };
             if unquoted != "/dev/null" {
-                if let Err(e) = record_p1_patch_path(&mut files, &unquoted, "a/") {
+                if let Err(e) = record_p1_patch_path(&mut files, &unquoted, false) {
                     return reject(e);
                 }
             }
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            let token = rest.split('\t').next().unwrap_or(rest);
-            let token = if !in_git_diff && !token.starts_with('"') {
-                strip_traditional_timestamp(token)
-            } else {
-                token
+            let token = match rest.split_once('\t') {
+                Some((before_tab, _)) => before_tab,
+                None if !in_git_diff && !rest.starts_with('"') => strip_traditional_timestamp(rest),
+                None => rest,
             };
             let unquoted = match unquote_diff_path(token) {
                 Ok(u) => u,
                 Err(e) => return reject(e),
             };
             if unquoted != "/dev/null" {
-                if let Err(e) = record_p1_patch_path(&mut files, &unquoted, "b/") {
+                if let Err(e) = record_p1_patch_path(&mut files, &unquoted, false) {
                     return reject(e);
                 }
             }
@@ -1221,6 +1273,13 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
             if let Err(e) = validate_patch_index_line(rest, line) {
                 return reject(e);
             }
+        } else if !line.starts_with("similarity index ")
+            && !line.starts_with("dissimilarity index ")
+        {
+            // Any line outside Git's `parse_git_diff_header` `op_table` ends the
+            // `diff --git` header block, so a following `--- ` / `+++ ` pair is
+            // parsed by git as a traditional patch.
+            in_git_diff = false;
         }
     }
     PatchInspection {
@@ -2208,6 +2267,82 @@ mod tests {
         ] {
             let insp = inspect_patch(bad_patch);
             assert!(!insp.safe, "{label} must be refused, got files {:?}", insp.files);
+        }
+    }
+
+    #[test]
+    fn inspect_patch_only_strips_trailing_timestamps_not_mid_path_dates() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        // Regression case from review: `+++ b/owned 2020-01-01/x` has a mid-path date, not a
+        // trailing timestamp, so it must NOT be truncated to `"owned"`.
+        let mid_path = "--- /dev/null\n+++ b/owned 2020-01-01/x\n@@ -0,0 +1 @@\n+hi\n";
+        let insp = inspect_patch(mid_path);
+        assert!(insp.safe, "{:?}", insp.reason);
+        assert_eq!(insp.files, vec!["owned 2020-01-01/x".to_string()]);
+        let outside = run(
+            "paths_outside",
+            json!({
+                "paths": insp.files,
+                "owned": ["owned/"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(outside, json!(["owned 2020-01-01/x"]));
+
+        match Command::new("git").arg("--version").output() {
+            Ok(out) if out.status.success() => {}
+            _ => return,
+        }
+        let temp = crate::store::test_support::TempDir::new("summonr-inspect-patch-timestamps");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+
+        for (hdr, expected) in [
+            ("+++ b/owned 2020-01-01/x", "owned 2020-01-01/x"),
+            ("+++ b/lnk 2020-01-01", "lnk"),
+            ("+++ b/lnk 2020-01-01 12:34:56", "lnk"),
+            ("+++ b/lnk 2020-01-01 12:34:56.123456789 -0700", "lnk"),
+            ("+++ b/lnk 2020-01-01 12:34:56 +05:30", "lnk"),
+            ("+++ b/lnk 2020-01-01 +0000", "lnk"),
+            ("+++ b/dir 2019-05-05/f 2020-01-01 08:00:00", "dir 2019-05-05/f"),
+            ("+++ b/lnk 2020-01-01 trailing", "lnk 2020-01-01 trailing"),
+            ("+++ b/lnk 2020-01-01T12:34:56Z", "lnk 2020-01-01T12:34:56Z"),
+            ("+++ b/lnk 2020-01-01\tnote", "lnk 2020-01-01"),
+        ] {
+            let patch = format!("--- /dev/null\n{hdr}\n@@ -0,0 +1 @@\n+hi\n");
+            let insp = inspect_patch(&patch);
+            assert!(insp.safe, "`{hdr}` should be safe: {:?}", insp.reason);
+            assert_eq!(insp.files, vec![expected.to_string()], "mismatch for `{hdr}`");
+
+            let mut child = Command::new("git")
+                .args(["apply", "--numstat", "-z", "--index", "-"])
+                .current_dir(&temp)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(patch.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git numstat failed for `{hdr}`");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let git_path = stdout
+                .trim_end_matches('\0')
+                .splitn(3, '\t')
+                .nth(2)
+                .unwrap();
+            assert_eq!(git_path, expected, "git numstat disagreed on `{hdr}`");
         }
     }
 
