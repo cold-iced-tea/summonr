@@ -114,8 +114,8 @@ Scripts should match the lowercase outcome key in JSON. The CLI also shows an ar
 | `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. | 0 |
 | `exhausted` | SPENT | Reached a mana ceiling. | 10 |
 | `cancelled` | BANISHED | Stopped by `banish` / `stop`. | 11 |
-| `invalid` | SPOKE AMISS | A model reply failed to parse or violated its schema. | 11 |
-| `failed` | FELL | A step, assertion, condition, or authorization check failed. | 11 |
+| `invalid` | SPOKE AMISS | A model reply failed to parse or violated its schema, or a `data.*` check (such as `data.assert`) rejected a value. | 11 |
+| `failed` | FELL | An external tool step, `if` condition, or authorization check failed. | 11 |
 | `unverified` | UNVERIFIED | A completed write failed its read-back `verify` check. | 11 |
 | `interrupted` | LOST | The core stopped mid-run; completion could not be established. | 11 |
 | `drifted` | DRIFTED | A `replay --strict` run finished with unused recorded entries. | 12 |

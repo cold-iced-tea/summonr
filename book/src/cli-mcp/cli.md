@@ -62,7 +62,7 @@ Run `summonr help --json` or `summonr <command> --help --json` for machine-reada
 | `tools` | `satchel` | List available reagents and their tools |
 | `agent` | `familiar` | Manage signing identities and their grants for rituals, pacts, and provider probes |
 | `peers` | `peer` | Pinned remote cores: add NAME url URL key K, list, remove NAME |
-| `pools` | `pool` | Spending pools from config.yaml: budget, spent, reserved and remaining |
+| `pools` | `pool` | Spending pools from config.yaml: list, draws, and kill |
 | `contract` | `pact` | Manage and call agent-to-agent contracts |
 | `approval` | `petition` | Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer |
 | `proposal` | `offering` | Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID |
@@ -129,7 +129,7 @@ Every command with `--json` returns one JSON object on stdout:
 ```
 
 - `ok` reports transport/command acceptance (`true` even when a completed run ends `exhausted`, `invalid`, or `drifted`).
-- `outcome` reports the run verdict when applicable (`returned`, `abstained`, `exhausted`, `invalid`, `drifted`, `failed`, `cancelled`, `unverified`, `interrupted`).
+- `outcome` reports the run verdict when applicable (`returned`, `abstained`, `exhausted`, `invalid`, `drifted`, `failed`, `cancelled`, `unverified`, `interrupted`). Note that MCP run tools (`run_ritual`, `check_run`, `ritual_<name>`, …) do not use this envelope and report the combined running/verdict status under `state` instead of `outcome`; see [MCP reference](mcp.md#cli---json-vs-mcp-response-fields) for the full field mapping.
 - When `ok` is `false`, `error` holds `{code, message}` (for example `not_authorized`, with `data.grant_commands` listing the exact `summonr allow` commands).
 
 ## Exit codes

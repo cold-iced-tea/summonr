@@ -54,6 +54,21 @@ In addition to one dynamic `ritual_<name>` shortcut tool per allowed ritual, Sum
 
 Any limit not declared on the ritual is `null`.
 
+## CLI `--json` vs MCP response fields
+
+MCP tools return compact task-oriented `structuredContent` objects directly rather than wrapping replies in [CLI `--json` envelopes](cli.md#json-envelope) (`{schema_version, ok, outcome, data, error, warnings}`). Scripts bridging both surfaces should note the field mapping:
+
+| Concept | CLI `--json` | MCP `structuredContent` |
+| --- | --- | --- |
+| Run verdict / in-flight state | Top-level `outcome` (`"returned"`, `"invalid"`, …; `null` while running) plus `data.status` (`"running"` \| `"ended"`) and `data.outcome` | `state` (`"running"` while in flight, or the terminal outcome string such as `"returned"`, `"invalid"`, `"failed"`, `"exhausted"`; **no `outcome` key** on `run_ritual`, `check_run`, `simulate_ritual`, `record_ritual`, `replay_ritual`, or `ritual_<name>`) |
+| Run identifier | `data.id` (`"s-…"`) | `run_id` (`"s-…"`) |
+| Return payload | `data.result` | `result` (omitted while `"running"`; replaced by `result_truncated: true`, `result_bytes`, and `result_preview` above 32 KiB) |
+| Usage counters | `data.requests`, `data.tokens`, `data.cost_microusd` | `usage: {requests, reported_tokens}` plus `mana` |
+| Full record + events | `summonr record ID --json` → `data` holds the run record (`data.outcome`, `data.result`, `data.events`, `data.children`, …) | `get_record` → `{run: {id, status, outcome, result, …}, events: [...], next_after}` (`run.result` moves to `result_page` when `result_offset` / `result_limit` are set) |
+| Pending held writes | `summonr petition --json` → `data` is `[...]` (each entry has `operation`, `familiar`, `status`, …) | `list_held_actions` → `{held: [...], note: "…"}` (`held` array; each entry uses `action` for `operation`: `{id, ritual, action, arguments, because, digest, unbound, requires_unbound}`) |
+| Effect fences | `summonr fence list --json` → `data` is `[...]` | `list_fences` → `{fences: [...], note: "…"}` |
+| Transport / validation error | `ok: false`, `error: {code, message, arg_index?}` | Tool result `isError: true`, `{error: "<code>", message: "…", retryable: <bool>, user_must_run?: [...]}` |
+
 ## What MCP tools can never do
 
 MCP exposes **no** tools to issue or confirm grants (`allow`), approve or deny held writes (`petition permit/deny`), accept proposals (`proposal accept`), manage operators/familiars, or record assay baselines. Those actions belong strictly to the human owner.

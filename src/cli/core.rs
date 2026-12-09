@@ -374,15 +374,40 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
                 // What a core started now would load.
                 let config_path = paths.config.join("config.yaml");
-                let loaded = load_config(paths).ok();
-                let ollama = loaded.as_ref().map(crate::util::Config::ollama_url);
-                let resident = loaded.map(|c| c.resident).unwrap_or_default();
+                let payload = match Config::load(paths) {
+                    Ok(cfg) => json!({
+                        "running": false,
+                        "home": paths.home(),
+                        "config_path": config_path,
+                        "config_loaded": config_path.is_file(),
+                        "config_valid": true,
+                        "config_error": null,
+                        "ollama_url": cfg.ollama_url(),
+                        "resident": cfg.resident,
+                        "socket": paths.socket(),
+                    }),
+                    Err(err) => json!({
+                        "running": false,
+                        "home": paths.home(),
+                        "config_path": config_path,
+                        "config_loaded": false,
+                        "config_valid": false,
+                        "config_error": err,
+                        "ollama_url": null,
+                        "resident": [],
+                        "socket": paths.socket(),
+                    }),
+                };
                 return finish(
-                    Ok(json!({"running": false, "home": paths.home(), "config_path": config_path,
-                              "config_loaded": config_path.is_file(), "ollama_url": ollama,
-                              "resident": resident, "socket": paths.socket()})),
+                    Ok(payload),
                     op.json,
-                    |_| println!("No core is running. Any command starts one."),
+                    |d| {
+                        if let Some(err) = d["config_error"].as_str() {
+                            println!("No core is running (config.yaml failed to parse: {err}).");
+                        } else {
+                            println!("No core is running. Any command starts one.");
+                        }
+                    },
                 );
             }
             let res = Client::connect_existing(paths)

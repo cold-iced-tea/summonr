@@ -27,7 +27,7 @@
 | `data.any` | pure | `true` when at least one boolean in `values` is `true`. |
 | `data.logic` | pure | Explicit boolean logic (`and`, `or`, `xor`, `not`). |
 | `data.select` | pure | Conditional value selection (`condition`, `then`, `else`) without branching steps. |
-| `data.assert` | pure | Require an explicit boolean `condition` (fails with `message` when `false`). |
+| `data.assert` | pure | Require an explicit boolean `condition`; when `false`, ends the run (or `each` item) with outcome [`invalid`](outcomes.md) (exit `11`) and `message`. |
 | `data.coalesce` | pure | First non-null element of `values`, or `null`. |
 
 ## JSON, objects, and hashing

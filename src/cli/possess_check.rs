@@ -199,22 +199,32 @@ fn check_config(
     probe: &dyn CheckProbe,
     results: &mut Vec<CheckResult>,
 ) -> Option<CheckedConfig> {
-    let fail = |detail: String, results: &mut Vec<CheckResult>| -> Option<CheckedConfig> {
+    let fail_with = |detail: String, fix: String, results: &mut Vec<CheckResult>| -> Option<CheckedConfig> {
         results.push(CheckResult::fail(
             "config",
             None,
             detail,
-            config_yaml_fix(paths, owner, filter_familiar),
+            fix,
         ));
         for id in ["group", "owner_in_group", "socket_dir", "tmpfiles", "core"] {
             results.push(CheckResult::skip(id, None, "depends on: config"));
         }
         None
     };
+    let fail = |detail: String, results: &mut Vec<CheckResult>| -> Option<CheckedConfig> {
+        fail_with(detail, config_yaml_fix(paths, owner, filter_familiar), results)
+    };
 
     let cfg = match probe.load_config(paths) {
         Ok(c) => c,
-        Err(e) => return fail(format!("config.yaml failed to parse: {e}"), results),
+        Err(e) => {
+            let cfg_path = paths.config.join("config.yaml");
+            return fail_with(
+                format!("config.yaml failed to parse: {e}"),
+                format!("fix config.yaml ({})", cfg_path.display()),
+                results,
+            );
+        }
     };
     let Some(agents) = cfg.agents.as_ref() else {
         return fail("no `agents:` section in config.yaml".into(), results);
@@ -1073,6 +1083,26 @@ mod tests {
         assert!(fix.contains("summonr-agent: {familiar: builder}"), "{fix}");
         assert_eq!(find(&results, "group").status, CheckStatus::Skip);
         assert_eq!(find(&results, "core").status, CheckStatus::Skip);
+    }
+
+    #[test]
+    fn unparseable_config_reports_fix_config_yaml_instead_of_agents_snippet() {
+        let mut probe = healthy_probe();
+        probe.config = Err("/tmp/summonr-test/config/config.yaml: unknown field `bogus` at line 1 column 1".into());
+        let results = run_checks(&sample_paths(), None, &probe);
+        let cfg = find(&results, "config");
+        assert_eq!(cfg.status, CheckStatus::Fail);
+        assert!(cfg.detail.contains("config.yaml failed to parse"), "{cfg:?}");
+        assert!(cfg.detail.contains("unknown field `bogus`"), "{cfg:?}");
+        let fix = cfg.fix.as_deref().unwrap();
+        assert!(
+            fix.to_ascii_lowercase().contains("fix") && fix.contains("config.yaml"),
+            "{fix}"
+        );
+        assert!(
+            !fix.contains("agents:"),
+            "parse error fix must not advise adding `agents:`: {fix}"
+        );
     }
 
     #[test]

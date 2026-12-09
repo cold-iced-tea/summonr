@@ -422,7 +422,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "pool",
         "pools",
         false,
-        "Spending pools from config.yaml: budget, spent, reserved and remaining",
+        "Spending pools from config.yaml: list, draws, and kill",
     ),
     (
         "pact",
@@ -774,6 +774,11 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
         "key K",
         "--key K",
         "A public key (ed25519:…) for familiar add or peer add",
+    ),
+    (
+        "presence PATH",
+        "--presence PATH",
+        "Hardware-backed OpenSSH key for owner-presence-gated acts",
     ),
     ("url U", "--url U", "A peer core's URL for peer add"),
     ("pact P", "--pact P", "With familiar allow: a pact the familiar may call under"),
@@ -2516,6 +2521,13 @@ mod tests {
         ("graveyard children s-1 recursive", "history --children s-1 --recursive"),
         ("history limit 100 before s-1 returning json", "history --limit 100 --before s-1 --json"),
         ("graveyard limit 100 before s-1 returning json", "history --limit 100 --before s-1 --json"),
+        ("pool", "pools"),
+        ("pool list returning json", "pools list --json"),
+        ("pool draws compute returning json", "pools draws compute --json"),
+        (
+            "pool kill compute presence ./id_ed25519_sk returning json",
+            "pools kill compute --presence ./id_ed25519_sk --json",
+        ),
     ];
 
     #[test]

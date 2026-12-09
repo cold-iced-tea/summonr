@@ -840,3 +840,353 @@ fn cli_voice_suggestions_and_json_error_codes_stay_stable() {
 
     let _ = run(&["core", "stop"]);
 }
+
+#[test]
+fn stopped_core_status_parses_config_and_reports_parse_errors() {
+    let home = Home::new();
+    let cfg_dir = home.0.join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    // 1. No config.yaml yet: config_loaded is false, config_valid is true, defaults reported.
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env("SUMMONR_HOME", &home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["core", "status", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["data"]["running"], false, "{body}");
+    assert_eq!(body["data"]["config_loaded"], false, "{body}");
+    assert_eq!(body["data"]["config_valid"], true, "{body}");
+    assert!(body["data"]["config_error"].is_null(), "{body}");
+    assert!(
+        body["data"]["ollama_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("http")),
+        "{body}"
+    );
+
+    // 2. Valid config.yaml: config_loaded is true, config_valid is true, custom ollama_url reported.
+    let cfg_path = cfg_dir.join("config.yaml");
+    std::fs::write(&cfg_path, "ollama_url: http://127.0.0.1:11499\n").unwrap();
+    let out = run(&["core", "status", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["data"]["running"], false, "{body}");
+    assert_eq!(body["data"]["config_loaded"], true, "{body}");
+    assert_eq!(body["data"]["config_valid"], true, "{body}");
+    assert!(body["data"]["config_error"].is_null(), "{body}");
+    assert_eq!(body["data"]["ollama_url"], "http://127.0.0.1:11499", "{body}");
+
+    // 3. Unparseable config.yaml: config_loaded is false, config_valid is false, config_error names the problem.
+    std::fs::write(
+        &cfg_path,
+        "ollama_url: http://127.0.0.1:11434\nbogus_unknown_key: 123\n",
+    )
+    .unwrap();
+    let out = run(&["core", "status", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["data"]["running"], false, "{body}");
+    assert_eq!(body["data"]["config_loaded"], false, "{body}");
+    assert_eq!(body["data"]["config_valid"], false, "{body}");
+    let err = body["data"]["config_error"]
+        .as_str()
+        .expect("config_error must be a string when invalid");
+    assert!(err.contains("bogus_unknown_key"), "{err}");
+    assert!(body["data"]["ollama_url"].is_null(), "{body}");
+
+    // Human `core status` also reports the invalid config instead of saying any command starts a core.
+    let human = run(&["core", "status"]);
+    assert!(human.status.success(), "{human:?}");
+    let human_txt = String::from_utf8_lossy(&human.stdout);
+    assert!(human_txt.contains("bogus_unknown_key"), "{human_txt}");
+    assert!(!human_txt.contains("Any command starts one."), "{human_txt}");
+
+    // 4. `launch check --json` on the same broken config reports the parse error with a "fix config.yaml" fix,
+    // without suggesting pasting an `agents:` block.
+    let check_out = run(&["launch", "check", "--json"]);
+    assert_eq!(check_out.status.code(), Some(15), "{check_out:?}");
+    let check_body: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    let cfg_check = &check_body["data"]["checks"][0];
+    assert_eq!(cfg_check["id"], "config", "{cfg_check}");
+    assert_eq!(cfg_check["status"], "fail", "{cfg_check}");
+    assert!(
+        cfg_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("bogus_unknown_key"),
+        "{cfg_check}"
+    );
+    let fix = cfg_check["fix"].as_str().unwrap();
+    assert!(
+        fix.to_ascii_lowercase().contains("fix") && fix.contains("config.yaml"),
+        "{fix}"
+    );
+    assert!(
+        !fix.contains("agents:"),
+        "parse error fix must not suggest adding agents:: {fix}"
+    );
+}
+
+#[test]
+fn help_pool_lists_existing_subcommands_and_flags() {
+    let home = Home::new();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env("SUMMONR_HOME", &home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let help_out = run(&["help", "pool"]);
+    assert!(help_out.status.success(), "{help_out:?}");
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    for needle in ["list", "draws [POOL]", "kill NAME", "--presence PATH", "--json"] {
+        assert!(help_txt.contains(needle), "help pool missing `{needle}`:\n{help_txt}");
+    }
+
+    let json_out = run(&["help", "pool", "--json"]);
+    assert!(json_out.status.success(), "{json_out:?}");
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let cmd = &body["data"]["command"];
+    assert_eq!(cmd["command"], "pools", "{body}");
+    assert_eq!(cmd["aliases"], json!(["pool"]), "{body}");
+    assert_eq!(
+        cmd["exit_codes"]["3"],
+        "kill: no such spending pool in config.yaml",
+        "{body}"
+    );
+}
+
+#[test]
+fn data_assert_ends_with_invalid_and_book_documents_invalid_outcome() {
+    let home = Home::new();
+    let ritual_path = home.0.join("guard-check.yaml");
+    std::fs::write(
+        &ritual_path,
+        r#"ritual: guard-check
+mana: {requests: 0, tool_calls: 4}
+inputs:
+  ok: {type: boolean}
+steps:
+  - id: explicit_guard
+    operation: data.assert
+    arguments:
+      condition: "${inputs.ok}"
+      message: "guard rejected input"
+  - assert: inputs.ok
+    message: "shorthand guard rejected input"
+return:
+  ok: "${inputs.ok}"
+"#,
+    )
+    .unwrap();
+
+    let drill_path = home.0.join("guard-check.drill.yaml");
+    std::fs::write(
+        &drill_path,
+        r#"drill: guard-check-cases
+ritual: guard-check
+cases:
+  - id: false-is-invalid
+    inputs: {ok: false}
+    expect: {outcome: invalid}
+"#,
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env("SUMMONR_HOME", &home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let ins = run_cli(&["inscribe", ritual_path.to_str().unwrap()]);
+    assert!(ins.status.success(), "{ins:?}");
+
+    let failed_run = run_cli(&[
+        "run",
+        "guard-check",
+        "--arg",
+        "ok=false",
+        "--wait",
+        "--json",
+    ]);
+    assert_eq!(failed_run.status.code(), Some(11), "{failed_run:?}");
+    let body: Value = serde_json::from_slice(&failed_run.stdout).unwrap();
+    assert_eq!(body["outcome"], "invalid", "{body}");
+    assert_eq!(body["data"]["outcome"], "invalid", "{body}");
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("guard rejected input"),
+        "{body}"
+    );
+
+    let drill_out = run_cli(&["drill", "guard-check", "--against", drill_path.to_str().unwrap()]);
+    assert!(drill_out.status.success(), "{drill_out:?}");
+
+    let _ = run_cli(&["core", "stop"]);
+
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let data_md = std::fs::read_to_string(repo.join("book/src/language/data.md")).unwrap();
+    let assert_row = data_md
+        .lines()
+        .find(|l| l.contains("| `data.assert` |"))
+        .expect("data.assert row in data.md");
+    assert!(
+        assert_row.contains("`invalid`"),
+        "data.md must state `data.assert` ends the run as `invalid`: {assert_row}"
+    );
+
+    let format_md =
+        std::fs::read_to_string(repo.join("book/src/language/ritual-format.md")).unwrap();
+    assert!(
+        format_md.contains("`data.assert`") && format_md.contains("`invalid`") && format_md.contains("- assert:"),
+        "ritual-format.md must note `- assert:` / `- fail:` end runs as `invalid`"
+    );
+    let assert_bullet = format_md
+        .lines()
+        .find(|l| l.contains("- assert:"))
+        .expect("assert shorthand bullet in ritual-format.md");
+    assert!(
+        assert_bullet.contains("`invalid`"),
+        "ritual-format.md shorthand line must state `invalid` outcome: {assert_bullet}"
+    );
+
+    for rel in ["book/src/language/outcomes.md", "book/src/start/words.md"] {
+        let page = std::fs::read_to_string(repo.join(rel)).unwrap();
+        let invalid_row = page
+            .lines()
+            .find(|l| l.starts_with("| `invalid` |"))
+            .unwrap_or_else(|| panic!("missing `invalid` row in {rel}"));
+        let failed_row = page
+            .lines()
+            .find(|l| l.starts_with("| `failed` |"))
+            .unwrap_or_else(|| panic!("missing `failed` row in {rel}"));
+        assert!(
+            invalid_row.contains("data.assert") || invalid_row.contains("data.*"),
+            "{rel} `invalid` row must mention data.*/data.assert checks: {invalid_row}"
+        );
+        assert!(
+            !failed_row.contains("assertion"),
+            "{rel} `failed` row must not claim assertions end as `failed`: {failed_row}"
+        );
+    }
+}
+
+#[test]
+fn cli_json_and_mcp_response_mapping_matches_live_shapes_and_book() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = Home::new();
+    let ritual_path = home.0.join("echo-ok.yaml");
+    std::fs::write(
+        &ritual_path,
+        r#"ritual: echo-ok
+mana: {requests: 0, tool_calls: 2}
+inputs:
+  ok: {type: boolean}
+steps:
+  - id: check
+    operation: data.assert
+    arguments: {condition: "${inputs.ok}", message: "not ok"}
+return:
+  ok: "${inputs.ok}"
+"#,
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env("SUMMONR_HOME", &home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_cli(&["inscribe", ritual_path.to_str().unwrap()]).status.success());
+
+    let cli_run_out = run_cli(&["run", "echo-ok", "--arg", "ok=true", "--wait", "--json"]);
+    assert!(cli_run_out.status.success(), "{cli_run_out:?}");
+    let cli_run: Value = serde_json::from_slice(&cli_run_out.stdout).unwrap();
+    assert_eq!(cli_run["outcome"], "returned", "{cli_run}");
+    assert_eq!(cli_run["data"]["status"], "ended", "{cli_run}");
+    assert_eq!(cli_run["data"]["outcome"], "returned", "{cli_run}");
+    assert!(cli_run["data"].get("state").is_none(), "{cli_run}");
+    let run_id = cli_run["data"]["id"].as_str().unwrap().to_string();
+
+    let cli_rec_out = run_cli(&["record", &run_id, "--json"]);
+    assert!(cli_rec_out.status.success(), "{cli_rec_out:?}");
+    let cli_rec: Value = serde_json::from_slice(&cli_rec_out.stdout).unwrap();
+    assert_eq!(cli_rec["outcome"], "returned", "{cli_rec}");
+    assert!(cli_rec["data"]["events"].is_array(), "{cli_rec}");
+
+    let cli_pet_out = run_cli(&["petition", "--json"]);
+    assert!(cli_pet_out.status.success(), "{cli_pet_out:?}");
+    let cli_pet: Value = serde_json::from_slice(&cli_pet_out.stdout).unwrap();
+    assert!(cli_pet["data"].is_array(), "{cli_pet}");
+
+    // Compare against MCP structuredContent for run_ritual, check_run, get_record, list_held_actions.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .env("SUMMONR_HOME", &home.0)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for msg in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_ritual", "arguments": {"name": "echo-ok", "inputs": {"ok": true}}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "check_run", "arguments": {"run_id": run_id}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_record", "arguments": {"run_id": run_id}}}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "list_held_actions", "arguments": {}}}),
+        ] {
+            writeln!(stdin, "{msg}").unwrap();
+        }
+    }
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success(), "{mcp_out:?}");
+    let replies: std::collections::BTreeMap<u64, Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| Some((v["id"].as_u64()?, v["result"]["structuredContent"].clone())))
+        .collect();
+
+    for id in [2u64, 3u64] {
+        let sc = &replies[&id];
+        assert_eq!(sc["state"], "returned", "{sc}");
+        assert!(sc.get("outcome").is_none(), "MCP compact response uses `state`, not `outcome`: {sc}");
+        assert!(sc["run_id"].is_string(), "{sc}");
+        assert_eq!(sc["result"], json!({"ok": true}), "{sc}");
+    }
+    assert!(replies[&4]["run"].is_object() && replies[&4]["events"].is_array(), "{}", replies[&4]);
+    assert!(replies[&5]["held"].is_array() && replies[&5]["note"].is_string(), "{}", replies[&5]);
+
+    let _ = run_cli(&["core", "stop"]);
+
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mcp_md = std::fs::read_to_string(repo.join("book/src/cli-mcp/mcp.md")).unwrap();
+    for needle in ["`state`", "`outcome`", "`run_id`", "`held`", "`get_record`", "`list_held_actions`"] {
+        assert!(mcp_md.contains(needle), "mcp.md missing {needle} in CLI/MCP mapping");
+    }
+    let cli_md = std::fs::read_to_string(repo.join("book/src/cli-mcp/cli.md")).unwrap();
+    assert!(
+        cli_md.contains("`state`") && cli_md.contains("mcp.md"),
+        "cli.md JSON envelope section must cross-reference MCP's `state` mapping"
+    );
+}
