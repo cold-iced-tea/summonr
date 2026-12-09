@@ -1176,6 +1176,7 @@ mod tests {
 
     #[test]
     fn audit_export_verify_bundle_and_prune_preserve_chain() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("bundle-prune");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
@@ -1230,6 +1231,7 @@ mod tests {
 
     #[test]
     fn execution_record_chaining_siem_export_and_tamper_detection() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("siem-tamper");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();
@@ -1295,6 +1297,7 @@ mod tests {
 
     #[test]
     fn pre_anchoring_epitaphs_are_legacy_but_later_gaps_fail() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("legacy-anchors");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();

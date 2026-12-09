@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
 pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS jobs(name TEXT PRIMARY KEY, spec TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs(name TEXT PRIMARY KEY, spec TEXT NOT NULL, created INTEGER NOT NULL, creator TEXT);
 CREATE TABLE IF NOT EXISTS job_items(job TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,args TEXT NOT NULL,
  ordinal INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'ready',generation INTEGER NOT NULL DEFAULT 0,
  owner TEXT,expires INTEGER,result TEXT,PRIMARY KEY(job,id));
@@ -52,6 +52,7 @@ pub fn create(
     manifest: &Manifest,
     spec: &Value,
     now: i64,
+    creator: Option<&str>,
 ) -> Result<Value, RpcErr> {
     if !name(&manifest.job) || manifest.items.is_empty() || manifest.items.len() > 10000 {
         return Err(RpcErr::invalid(
@@ -80,8 +81,8 @@ pub fn create(
         ));
     }
     tx.execute(
-        "INSERT INTO jobs VALUES (?1,?2,?3)",
-        params![manifest.job, spec.to_string(), now],
+        "INSERT INTO jobs(name, spec, created, creator) VALUES (?1,?2,?3,?4)",
+        params![manifest.job, spec.to_string(), now, creator],
     )
     .map_err(db)?;
     for (i, item) in manifest.items.iter().enumerate() {
@@ -315,7 +316,7 @@ mod tests {
                 })
                 .collect(),
         };
-        create(&mut c, &m, &json!({"target":"classify"}), 0).unwrap();
+        create(&mut c, &m, &json!({"target":"classify"}), 0, Some("owner")).unwrap();
         c
     }
     #[test]
@@ -448,7 +449,7 @@ mod tests {
     fn invalid_manifests_and_limits_do_not_reserve_work() {
         let mut conn = setup();
         let m:Manifest=serde_json::from_value(json!({"job":"bad","ritual":"r","items":[{"id":"same","version":"1","args":{}},{"id":"same","version":"2","args":{}}]})).unwrap();
-        assert!(create(&mut conn, &m, &json!({}), 0).is_err());
+        assert!(create(&mut conn, &m, &json!({}), 0, Some("owner")).is_err());
         assert!(spec(&conn, "bad").is_err());
         for (count, lease) in [(0, 1000), (101, 1000), (1, 0), (1, 3600001)] {
             assert!(claim(&mut conn, "sorting", "w", count, lease, 0).is_err());

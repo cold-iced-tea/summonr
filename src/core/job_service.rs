@@ -3,6 +3,7 @@ use super::*;
 
 impl Core {
     pub(super) fn job_create(&self, p: Value) -> Result<Value, RpcErr> {
+        let creator = principal::require_principal()?;
         if p.to_string().len() > 8 * 1024 * 1024 {
             return Err(RpcErr::invalid("job manifest exceeds 8 MiB"));
         }
@@ -26,7 +27,14 @@ impl Core {
             ritual::resolve_inputs(&def, &item.args).map_err(RpcErr::invalid)?;
         }
         let spec = json!({"target":manifest.ritual,"version":version,"expected_hash":hash});
-        jobs::create(&mut self.db.lock().unwrap(), &manifest, &spec, now_ms())
+        let creator_str = creator.to_string();
+        jobs::create(
+            &mut self.db.lock().unwrap(),
+            &manifest,
+            &spec,
+            now_ms(),
+            Some(&creator_str),
+        )
     }
 
     pub(super) fn job_work(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {

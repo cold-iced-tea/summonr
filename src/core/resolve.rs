@@ -361,8 +361,10 @@ impl Core {
         } else {
             Vec::new()
         };
+        let principal = principal::require_principal()?;
         Ok(Resolved {
             caller: spec.caller.clone(),
+            principal,
             def,
             version,
             hash,
@@ -491,21 +493,19 @@ impl Core {
             &r.def.mana,
             series,
         );
-        let cur_actor = audit::current_actor();
+        let principal_str = r.principal.to_string();
         let recorded_caller = if !r.caller.is_empty() {
             Some(r.caller.clone())
-        } else if cur_actor.starts_with("operator:") {
-            Some(Self::normalize_actor_id(&cur_actor))
+        } else if matches!(r.principal, principal::PrincipalId::Operator(_)) {
+            Some(principal_str.clone())
         } else {
             None
         };
-        if let Some(ref caller) = recorded_caller {
-            // Children are found through their root, which records who asked.
-            self.persisted(self.db.lock().unwrap().execute(
-                "UPDATE summons SET familiar=?2 WHERE id=?1",
-                params![id, caller],
-            ));
-        }
+        // Children are found through their root, which records who asked.
+        self.persisted(self.db.lock().unwrap().execute(
+            "UPDATE summons SET principal_id=?2, familiar=?3 WHERE id=?1",
+            params![id, principal_str, recorded_caller],
+        ));
         self.active
             .lock()
             .unwrap()
@@ -568,14 +568,19 @@ impl Core {
             self.org_mode(),
             Ok(org::OrgMode::Off | org::OrgMode::Initialized)
         );
-        let actor = if r.caller.starts_with("operator:") {
-            Some(self.actor_context_for(&Self::normalize_actor_id(&r.caller)))
-        } else if org_active && r.caller.starts_with("familiar:") {
-            Some(self.actor_context_for(&r.caller))
-        } else if cur_actor.starts_with("operator:") || self.cfg.rbac.enforce || org_active {
-            Some(self.actor_context_for(&Self::normalize_actor_id(&cur_actor)))
-        } else {
-            None
+        let actor = match &r.principal {
+            principal::PrincipalId::Operator(_) => Some(self.actor_context_for(&principal_str)),
+            principal::PrincipalId::Familiar(_) if org_active || self.cfg.rbac.enforce => {
+                Some(self.actor_context_for(&principal_str))
+            }
+            principal::PrincipalId::Owner
+            | principal::PrincipalId::Agent
+            | principal::PrincipalId::Pact(_)
+                if self.cfg.rbac.enforce || org_active =>
+            {
+                Some(self.actor_context_for("local:owner"))
+            }
+            _ => None,
         };
         let run = Run {
             pact_call: r.caller.starts_with("pact:"),
@@ -596,6 +601,8 @@ impl Core {
             io: io.unwrap_or_else(|| Arc::new(crate::io::Live)),
             models_used: Arc::new(Mutex::new(BTreeSet::new())),
             root_ritual,
+            principal: r.principal,
+            on_behalf: None,
             actor,
             done: 0,
             total: 0,

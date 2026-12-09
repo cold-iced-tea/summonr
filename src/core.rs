@@ -570,7 +570,9 @@ pub use requests::Invoke as Spec;
 
 pub struct Resolved {
     /// Who asked: empty for the owner, `agent`, or `familiar:NAME`.
+    /// Retained for display and cassettes; authority uses `principal`.
     pub caller: String,
+    pub(crate) principal: principal::PrincipalId,
     pub def: Ritual,
     pub version: u32,
     pub hash: String,
@@ -2097,7 +2099,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 16;
 
 fn migrate_schema(
     db: &mut Connection,
@@ -2146,6 +2148,80 @@ fn migrate_schema(
             tx.pragma_update(None, "user_version", 13i64).map_err(err)?;
         }
         tx.commit().map_err(err)?;
+    }
+    // Migrations 14..=15 are reserved for parallel branches; migration 16
+    // records canonical principal attribution on summons, jobs, rites, and pacts.
+    {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
+        if current < 16 {
+            record_run_principals(&tx)
+                .map_err(|e| startup_recovery(format!("state migration 16 failed: {e}")))?;
+            tx.pragma_update(None, "user_version", 16i64).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Migration 16: record canonical principals on runs, jobs, rites, and pacts.
+///
+/// Adds `summons.principal_id`, `summons.on_behalf`, `jobs.creator`,
+/// `rites.starter`, and `pacts.agreed_by`.
+///
+/// Backfill:
+/// - `summons.principal_id` is populated from legacy `summons.familiar`:
+///   `NULL` or `""` becomes `"owner"`, values that parse as a `PrincipalId`
+///   keep their canonical form, other values that are valid familiar names
+///   become `"familiar:<value>"`, and any remaining unparseable values stay
+///   `NULL` (counted in a startup log line). `summons.on_behalf` stays `NULL`.
+/// - `jobs.creator`, `rites.starter`, and `pacts.agreed_by` stay `NULL` for
+///   existing rows, where `NULL` means "recorded before principals".
+fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "summons", "principal_id", "TEXT")?;
+    add_column(tx, "summons", "on_behalf", "TEXT")?;
+    add_column(tx, "jobs", "creator", "TEXT")?;
+    add_column(tx, "rites", "starter", "TEXT")?;
+    add_column(tx, "pacts", "agreed_by", "TEXT")?;
+
+    let rows: Vec<(String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, familiar FROM summons WHERE principal_id IS NULL")
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let mut unparsed: usize = 0;
+    for (id, familiar) in rows {
+        let backfilled = match familiar.as_deref() {
+            None | Some("") => Some(principal::PrincipalId::Owner.to_string()),
+            Some(raw) => {
+                if let Some(p) = principal::PrincipalId::parse(raw) {
+                    Some(p.to_string())
+                } else if familiars::valid_name(raw).is_ok() {
+                    Some(principal::PrincipalId::Familiar(raw.to_string()).to_string())
+                } else {
+                    unparsed += 1;
+                    None
+                }
+            }
+        };
+        if let Some(pid) = backfilled {
+            tx.execute(
+                "UPDATE summons SET principal_id=?2 WHERE id=?1",
+                params![id, pid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if unparsed > 0 {
+        eprintln!(
+            "summonr core: migration 16 left {unparsed} summon(s) with unparseable legacy familiar values as principal_id=NULL"
+        );
     }
     Ok(())
 }

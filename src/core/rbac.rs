@@ -950,6 +950,8 @@ mod tests {
             io: Arc::new(crate::io::Live),
             models_used: Arc::new(Mutex::new(BTreeSet::new())),
             root_ritual: "move-mail".into(),
+            principal: principal::PrincipalId::Operator("limited".into()),
+            on_behalf: None,
             actor: Some(core.actor_context_for("operator:limited")),
             done: 0,
             total: 0,

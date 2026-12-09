@@ -185,6 +185,7 @@ fn second_core_cannot_recover_live_runs() {
 }
 #[test]
 fn storage_failure_blocks_new_execution() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
@@ -242,6 +243,7 @@ fn terminal_event_and_state_commit_together() {
 }
 #[test]
 fn idempotent_submission_reuses_run_and_rejects_changed_inputs() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
@@ -369,6 +371,7 @@ fn concurrent_decisions_claim_once() {
 }
 #[test]
 fn caller_hash_and_limits_are_checked_without_inference() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);

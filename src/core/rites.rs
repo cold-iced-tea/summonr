@@ -166,6 +166,7 @@ impl Core {
     }
 
     pub(super) fn rite_start(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let starter = principal::require_principal()?;
         let p: RiteStartArgs = parse(p)?;
         let text = std::fs::read_to_string(&p.file)
             .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
@@ -176,20 +177,22 @@ impl Core {
         let hash = rite::rite_hash(&def);
         let id = new_id("rite");
         let now = now_ms();
+        let starter_str = starter.to_string();
 
         {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
             tx.execute(
-                "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6)",
+                "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated, starter)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, ?7)",
                 params![
                     id,
                     def.rite,
                     hash,
                     serde_json::to_string(&def).unwrap_or_default(),
                     inputs.to_string(),
-                    now
+                    now,
+                    starter_str
                 ],
             )
             .map_err(sql)?;
@@ -909,6 +912,7 @@ stages:
 
     #[test]
     fn rite_gates_and_assumption_reopening() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let tmp = crate::store::test_support::TempDir::new("summonr-rite-test");
         std::fs::create_dir_all(&tmp).unwrap();
         let core = test_core(&tmp.join("home"));
@@ -1008,6 +1012,7 @@ stages:
 
     #[test]
     fn rite_gate_rejects_double_decision_and_decision_after_falsify() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let tmp = crate::store::test_support::TempDir::new("summonr-rite-gate-race");
         std::fs::create_dir_all(&tmp).unwrap();
         let core = test_core(&tmp.join("home"));

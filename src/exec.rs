@@ -320,6 +320,10 @@ pub struct Run {
     pub models_used: Arc<Mutex<BTreeSet<String>>>,
     /// The directly invoked ritual, whose standing grants this summon uses.
     pub root_ritual: String,
+    /// Canonical principal that started this run.
+    pub(crate) principal: crate::core::principal::PrincipalId,
+    /// Original principal when this run continues earlier work (revive/recast).
+    pub(crate) on_behalf: Option<crate::core::principal::PrincipalId>,
     /// Authenticated actor context for pre-execution RBAC reagent checks.
     pub actor: Option<crate::core::rbac::ActorContext>,
     pub done: u64,
@@ -516,6 +520,8 @@ impl Run {
             io: self.io.clone(),
             models_used: self.models_used.clone(),
             root_ritual: self.root_ritual.clone(),
+            principal: self.principal.clone(),
+            on_behalf: self.on_behalf.clone(),
             actor: self.actor.clone(),
             done: 0,
             total: 0,
@@ -2003,6 +2009,8 @@ impl Run {
             io: self.io.clone(),
             models_used: self.models_used.clone(),
             root_ritual: self.root_ritual.clone(),
+            principal: self.principal.clone(),
+            on_behalf: self.on_behalf.clone(),
             actor: self.actor.clone(),
             done: 0,
             total: 0,

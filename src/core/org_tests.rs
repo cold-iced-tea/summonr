@@ -1133,6 +1133,8 @@ fn narrowed_parent_stops_running_familiar() {
         io,
         models_used: Arc::new(Mutex::new(BTreeSet::new())),
         root_ritual: "two-step-mail".into(),
+        principal: principal::PrincipalId::Familiar("scribe".into()),
+        on_behalf: None,
         actor: Some(h.core.actor_context_for("familiar:scribe")),
         done: 0,
         total: 0,

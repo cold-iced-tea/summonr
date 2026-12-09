@@ -2946,3 +2946,265 @@ fn operator_regrant_with_defaulted_effective_atom_not_falsely_refused() {
         )
         .is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// Task 3: Migration 16 — runs, jobs, rites, and pacts record their principals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn migration_backfills_run_principals() {
+    let dir = crate::store::test_support::TempDir::new("summonr-mig16");
+    let root = dir.to_path_buf();
+    let p = Paths {
+        runtime: root.join("run"),
+        state: root.join("state"),
+        config: root.join("config"),
+    };
+    drop(Core::open(p.clone()).unwrap());
+
+    // Rewind the database to schema 15 (before migration 16 columns existed)
+    // and populate legacy summons, jobs, rites, and pacts rows.
+    {
+        let db = rusqlite::Connection::open(p.db()).unwrap();
+        for (table, col) in [
+            ("summons", "principal_id"),
+            ("summons", "on_behalf"),
+            ("jobs", "creator"),
+            ("rites", "starter"),
+            ("pacts", "agreed_by"),
+        ] {
+            let has_col: bool = {
+                let mut stmt = db.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+                let found = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|c| c == col);
+                found
+            };
+            if has_col {
+                db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {col};"))
+                    .unwrap();
+            }
+        }
+        db.pragma_update(None, "user_version", 15i64).unwrap();
+
+        let cases: &[(&str, Option<&str>)] = &[
+            ("s-fam", Some("familiar:a")),
+            ("s-op", Some("operator:b")),
+            ("s-pact", Some("pact:c")),
+            ("s-empty", Some("")),
+            ("s-null", None),
+            ("s-bare", Some("legacy-bot")),
+            ("s-invalid", Some("NOT_A_VALID_FAMILIAR!")),
+        ];
+        for (id, familiar) in cases {
+            db.execute(
+                "INSERT INTO summons (id, ritual, version, hash, status, started, familiar)
+                 VALUES (?1, 'r', 1, 'h', 'ended', 1, ?2)",
+                params![id, familiar],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO jobs (name, spec, created) VALUES ('old-job', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated)
+             VALUES ('rite-old', 'old-rite', 'h', '{}', '{}', 'active', 1, 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pacts (id, name, peer, side, terms, state, created)
+             VALUES ('pact-old', 'old-pact', 'peer', 'caller', '{}', 'active', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let c = Core::open(p.clone()).unwrap();
+    let db = c.db.lock().unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 16, "schema should migrate to version 16");
+
+    let expected: &[(&str, Option<&str>)] = &[
+        ("s-fam", Some("familiar:a")),
+        ("s-op", Some("operator:b")),
+        ("s-pact", Some("pact:c")),
+        ("s-empty", Some("owner")),
+        ("s-null", Some("owner")),
+        ("s-bare", Some("familiar:legacy-bot")),
+        ("s-invalid", None),
+    ];
+    for (id, want_principal) in expected {
+        let (got_principal, got_on_behalf): (Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            got_principal.as_deref(),
+            *want_principal,
+            "summon {id} principal_id mismatch"
+        );
+        assert_eq!(
+            got_on_behalf, None,
+            "summon {id} on_behalf must be NULL after backfill"
+        );
+    }
+
+    let job_creator: Option<String> = db
+        .query_row("SELECT creator FROM jobs WHERE name='old-job'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(job_creator, None, "existing jobs.creator must stay NULL");
+
+    let rite_starter: Option<String> = db
+        .query_row("SELECT starter FROM rites WHERE id='rite-old'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rite_starter, None, "existing rites.starter must stay NULL");
+
+    let pact_agreed_by: Option<String> = db
+        .query_row("SELECT agreed_by FROM pacts WHERE id='pact-old'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pact_agreed_by, None, "existing pacts.agreed_by must stay NULL");
+}
+
+#[test]
+fn new_run_records_principal() {
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "echo-p",
+            "reagents": {"data": {"select": ["merge"]}},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "s", "operation": "data.merge", "arguments": {"left": {"ok": true}, "right": {}}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("familiar_new", json!({"name": "f"})).unwrap();
+    h.call("familiar_allow", json!({"name": "f", "rituals": ["echo-p"]}))
+        .unwrap();
+
+    let started = {
+        let _guard = PrincipalGuard::enter(PrincipalId::Familiar("f".into()));
+        h.core
+            .dispatch(
+                "invoke",
+                json!({"target": "echo-p", "caller": "familiar:f"}),
+            )
+            .unwrap()
+    };
+    let sid = started["summon"].as_str().unwrap().to_string();
+    h.call("wait", json!({"summon": &sid, "timeout_ms": 10_000}))
+        .unwrap();
+
+    let (principal_id, on_behalf): (Option<String>, Option<String>) = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+            params![&sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(principal_id.as_deref(), Some("familiar:f"));
+    assert_eq!(on_behalf, None);
+}
+
+#[test]
+fn job_and_rite_record_principal_and_refuse_without_principal() {
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "work-p",
+            "reagents": {"data": {"select": ["merge"]}},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "s", "operation": "data.merge", "arguments": {"left": {"ok": true}, "right": {}}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+
+    let job_manifest = json!({
+        "job": "j-no-principal",
+        "ritual": "work-p",
+        "items": [{"id": "1", "version": "v1", "args": {}}]
+    });
+
+    // Without a PrincipalGuard active, job_create must refuse (not_authorized),
+    // never silently defaulting to owner.
+    let err = h.core.job_create(job_manifest.clone()).unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert_eq!(err.exit, 4);
+
+    // With a PrincipalGuard active, job_create records the creating principal.
+    {
+        let _guard = PrincipalGuard::enter(PrincipalId::Operator("alice".into()));
+        h.core
+            .job_create(json!({
+                "job": "j-with-principal",
+                "ritual": "work-p",
+                "items": [{"id": "1", "version": "v1", "args": {}}]
+            }))
+            .unwrap();
+    }
+    let creator: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT creator FROM jobs WHERE name='j-with-principal'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(creator.as_deref(), Some("operator:alice"));
+
+    // Write a minimal rite file for rite_start tests.
+    let rite_path = h.root.join("minimal.rite.yaml");
+    std::fs::write(
+        &rite_path,
+        "rite: minimal-p\nstages:\n  - id: s1\n    ritual: work-p\n",
+    )
+    .unwrap();
+
+    // Without a PrincipalGuard active, rite_start must refuse (not_authorized).
+    let err = h
+        .core
+        .rite_start(json!({"file": rite_path.to_str().unwrap()}))
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert_eq!(err.exit, 4);
+
+    // With a PrincipalGuard active, rite_start records the starting principal.
+    let started = {
+        let _guard = PrincipalGuard::enter(PrincipalId::Familiar("f".into()));
+        h.core
+            .rite_start(json!({"file": rite_path.to_str().unwrap()}))
+            .unwrap()
+    };
+    let rite_id = started["id"].as_str().unwrap();
+    let starter: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT starter FROM rites WHERE id=?1",
+            params![rite_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(starter.as_deref(), Some("familiar:f"));
+}
