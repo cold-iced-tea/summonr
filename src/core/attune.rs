@@ -336,6 +336,7 @@ impl ProbeRun<'_> {
             provider_output_tokens: self.provider_cap,
             context_window: None,
             images: &[],
+            resident: self.core.cfg.is_resident(self.model),
         };
         self.meter.requests.fetch_add(1, Ordering::SeqCst);
         self.persist_usage();

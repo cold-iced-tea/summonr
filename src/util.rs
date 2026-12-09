@@ -486,6 +486,9 @@ pub struct Config {
     pub style: Option<String>,
     /// Preferred inference model for the interactive demo.
     pub default_model: Option<String>,
+    /// Models kept loaded in memory across runs (never unloaded; Ollama requests use `keep_alive: -1`).
+    #[serde(default)]
+    pub resident: Vec<String>,
     pub ollama_url: Option<String>,
     pub openai_url: Option<String>,
     pub anthropic_url: Option<String>,
@@ -1354,6 +1357,24 @@ impl Config {
                 return Err(format!("{}: providers.{name}: `url` is required for kind `{}`", p.display(), provider.kind));
             }
         }
+        for model_id in &cfg.resident {
+            let (provider, model) = crate::backend::split_model(model_id)
+                .map_err(|e| format!("{}: resident: {e}", p.display()))?;
+            if provider.trim().is_empty() || model.trim().is_empty() || model_id != model_id.trim() {
+                return Err(format!(
+                    "{}: resident: model `{model_id}` must be written backend/model without surrounding whitespace",
+                    p.display()
+                ));
+            }
+            let known_provider = matches!(provider, "ollama" | "openai" | "anthropic" | "mock")
+                || cfg.providers.contains_key(provider);
+            if !known_provider {
+                return Err(format!(
+                    "{}: resident: unknown provider `{provider}` in `{model_id}`; use ollama/, openai/, anthropic/, mock/, or a provider configured in `providers:`",
+                    p.display()
+                ));
+            }
+        }
         for (name, mcp) in &cfg.mcp_reagents {
             let has_cmd = !mcp.command.is_empty();
             let has_url = mcp.url.as_deref().is_some_and(|u| !u.trim().is_empty());
@@ -1756,6 +1777,11 @@ impl Config {
         self.max_depth.unwrap_or(3)
     }
 
+    /// Whether `model_id` is configured as a resident model (kept loaded across runs).
+    pub fn is_resident(&self, model_id: &str) -> bool {
+        self.resident.iter().any(|m| m == model_id)
+    }
+
     /// The owner's declared price for one operation: `cmd:NAME` for a configured
     /// command, else `reagent.tool`. Returns the price's key and micro-dollars.
     pub fn operation_cost(&self, operation: &str, args: &serde_json::Value) -> Option<(String, u64)> {
@@ -1927,6 +1953,33 @@ mod tests {
         assert!(e.contains("`A`"), "{e}");
         let e = load_yaml(&format!("{base}    env_optional: [B, B]\n")).unwrap_err();
         assert!(e.contains("`B`"), "{e}");
+    }
+
+    #[test]
+    fn resident_config_validates_and_defaults_empty() {
+        let empty = load_yaml("").unwrap();
+        assert!(empty.resident.is_empty());
+        assert!(!empty.is_resident("ollama/m"));
+
+        let ok = load_yaml(
+            "providers:\n  gpu:\n    kind: ollama\n    url: http://127.0.0.1:11434\nresident: [ollama/qwen3:8b, gpu/llama3]\n",
+        )
+        .unwrap();
+        assert_eq!(ok.resident, vec!["ollama/qwen3:8b", "gpu/llama3"]);
+        assert!(ok.is_resident("ollama/qwen3:8b"));
+        assert!(ok.is_resident("gpu/llama3"));
+        assert!(!ok.is_resident("ollama/other"));
+
+        for bad in ["qwen3:8b", "/m", "ollama/", " ollama/m", "ollama/ "] {
+            let err = load_yaml(&format!("resident: [\"{bad}\"]\n")).unwrap_err();
+            assert!(err.contains("resident"), "{bad}: {err}");
+        }
+
+        let err = load_yaml("resident: [mystery/m]\n").unwrap_err();
+        assert!(
+            err.contains("resident") && err.contains("unknown provider `mystery`"),
+            "{err}"
+        );
     }
 
     #[test]

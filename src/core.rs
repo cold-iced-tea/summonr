@@ -1707,6 +1707,7 @@ impl Core {
                     "config_path": config_path,
                     "config_loaded": config_path.is_file(),
                     "ollama_url": self.cfg.ollama_url(),
+                    "resident": self.cfg.resident,
                     "saved_ritual_warning": self.saved_ritual_warning,
                     "supervisor": self.supervisor.lock().unwrap().as_ref().map(Supervisor::to_json),
                 }))

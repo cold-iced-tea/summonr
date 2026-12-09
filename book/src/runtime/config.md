@@ -7,6 +7,7 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `default_model` | unset | Default model for `summonr demo` when `--model` is omitted |
+| `resident` | `[]` | Full model IDs (for example `[ollama/qwen3:8b]`) kept loaded across runs: runs, assays, and attune probes never unload them, and Ollama requests send `keep_alive: -1` instead of `"10m"`. Trade-off: the model stays pinned in GPU memory, so other models may not fit beside it |
 | `ollama_url` | see below | Ollama server URL (`http://` added if no scheme is given) |
 | `openai_url` | `https://api.openai.com` | OpenAI-compatible `/v1/chat/completions` base URL for `openai/<model>` |
 | `anthropic_url` | `https://api.anthropic.com` | Anthropic `/v1/messages` base URL for `anthropic/<model>` |

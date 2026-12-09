@@ -718,6 +718,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         let resp = Live
             .chat("http://unused", "mock/keyword", "s", req)
@@ -755,6 +756,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         }
     }
 
@@ -950,6 +952,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         let hash = cassette::model_hash_v2("classify", "mock/keyword", &mk("original"));
         let c = Cassette {
@@ -1183,6 +1186,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         }
     }
 
@@ -1308,6 +1312,7 @@ mod tests {
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
 
         let first = rec.chat("u", "mock/m", "ask", req());

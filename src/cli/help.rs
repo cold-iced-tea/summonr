@@ -424,6 +424,7 @@ const SPECS: &[Spec] = &[
             ("config_path", "the config.yaml the core reads"),
             ("config_loaded", "whether that file exists (false: defaults)"),
             ("ollama_url", "the effective Ollama URL"),
+            ("resident", "models kept loaded across runs (never unloaded)"),
             ("pid", "the core's process id, when running"),
         ],
         exits: &[(8, "the core is unavailable")],

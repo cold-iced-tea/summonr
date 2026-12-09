@@ -1778,6 +1778,7 @@ impl Run {
             provider_output_tokens: self.core.cfg.provider_output_cap(&model),
             context_window: num_ctx,
             images: &images,
+            resident: self.core.cfg.is_resident(&model),
         };
         let current_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
             Some(self.meters[0].cost_microusd.load(Ordering::SeqCst))

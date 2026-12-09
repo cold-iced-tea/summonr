@@ -282,7 +282,7 @@ mod tests {
         let settings = BTreeMap::new();
         let req = ChatReq {
             model: "default", system: "Be brief.", user, schema, schema_order: None, settings: &settings,
-            timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[],
+            timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[], resident: false,
         };
         chat("mycli", "default", p, None, req)
     }
@@ -351,7 +351,7 @@ mod tests {
         p.args = vec!["-m=${model}".into(), "${prompt}".into()];
         p.stdin = Some("none".into());
         let settings = BTreeMap::new();
-        let req = |user: &'static str| ChatReq { model: "m", system: "", user, schema: None, schema_order: None, settings: &settings, timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[] };
+        let req = |user: &'static str| ChatReq { model: "m", system: "", user, schema: None, schema_order: None, settings: &settings, timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[], resident: false };
         assert_eq!(chat("c", "fast", &p, None, req("say hi")).unwrap().content, "-m=fast|say hi");
         assert!(chat("c", "fast", &p, None, req("two\nlines")).err_text().contains("cannot span lines"));
         assert!(chat("c", "fast", &p, None, req("--yolo")).err_text().contains("option"));
@@ -481,6 +481,7 @@ steps:
             provider_output_tokens: None,
             context_window: None,
             images: &[],
+            resident: false,
         };
         let prompt = prompt_text(&req);
         assert!(

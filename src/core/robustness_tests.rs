@@ -2603,3 +2603,170 @@ fn pending_fences_find_old_unresolved_writes_and_skip_started_runs() {
     assert_eq!(scoped.as_array().unwrap().len(), 1);
     assert_eq!(scoped[0]["fence_key"], "old");
 }
+
+type RecordedRequests = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// Fake Ollama server that records every `(request_line, parsed_body)` and
+/// answers `/api/chat`, `/api/generate`, `/api/show`, `/api/tags`, `/api/version`.
+fn fake_ollama_recorder() -> (u16, RecordedRequests) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded: RecordedRequests = Arc::new(Mutex::new(Vec::new()));
+    let log = recorded.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) <= 2 {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut buf = vec![0u8; len];
+            if len > 0 && r.read_exact(&mut buf).is_err() {
+                continue;
+            }
+            let body: Value = if buf.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&buf).unwrap_or(Value::Null)
+            };
+            log.lock().unwrap().push((line.trim().to_string(), body));
+            let reply = if line.starts_with("POST /api/chat") {
+                r#"{"message":{"content":"{\"ok\":true}"},"done_reason":"stop","prompt_eval_count":4,"eval_count":2}"#
+            } else if line.starts_with("POST /api/show") {
+                r#"{"capabilities":["completion"]}"#
+            } else if line.starts_with("GET /api/tags") {
+                r#"{"models":[{"name":"stay:latest","digest":"d1","details":{}},{"name":"evict:latest","digest":"d2","details":{}}]}"#
+            } else if line.starts_with("GET /api/version") {
+                r#"{"version":"0.9"}"#
+            } else {
+                "{}"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (port, recorded)
+}
+
+#[test]
+fn resident_model_skips_unload_and_sends_keep_alive_minus_one() {
+    let (port, recorded) = fake_ollama_recorder();
+    let h = super::test_home::Home::new(&format!(
+        "ollama_url: http://127.0.0.1:{port}\nresident: [ollama/stay]\n"
+    ));
+
+    let ping = h.call("ping", json!({})).unwrap();
+    assert_eq!(ping["resident"], json!(["ollama/stay"]));
+
+    let def = json!({
+        "ritual": "two-models",
+        "steps": [
+            {"id": "first", "model": {"name": "ollama/stay", "prompt": "hi", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}},
+            {"id": "second", "model": {"name": "ollama/evict", "prompt": "hi", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}}
+        ],
+        "return": {"a": "${steps.first.output.ok}", "b": "${steps.second.output.ok}"}
+    });
+    h.inscribe_def(def, false);
+
+    let done = h.run(json!({"target": "two-models"}));
+    assert_eq!(done["outcome"], "returned", "{done}");
+
+    let cleanup = done["cleanup"].as_array().unwrap();
+    let by_model: std::collections::BTreeMap<&str, &str> = cleanup
+        .iter()
+        .filter_map(|c| Some((c["model"].as_str()?, c["result"].as_str()?)))
+        .collect();
+    assert_eq!(by_model.get("ollama/stay"), Some(&"resident: left loaded"), "{done}");
+    assert_eq!(by_model.get("ollama/evict"), Some(&"unload requested"), "{done}");
+
+    let reqs = recorded.lock().unwrap();
+    let chats: Vec<&Value> = reqs
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /api/chat"))
+        .map(|(_, body)| body)
+        .collect();
+    let stay_chat = chats.iter().find(|b| b["model"] == "stay").expect("chat for stay");
+    let evict_chat = chats.iter().find(|b| b["model"] == "evict").expect("chat for evict");
+    assert_eq!(stay_chat["keep_alive"], json!(-1), "{stay_chat}");
+    assert_eq!(evict_chat["keep_alive"], json!("10m"), "{evict_chat}");
+
+    let unloads: Vec<&Value> = reqs
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /api/generate"))
+        .map(|(_, body)| body)
+        .collect();
+    assert!(
+        !unloads.iter().any(|b| b["model"] == "stay"),
+        "resident model must not be unloaded: {unloads:?}"
+    );
+    assert!(
+        unloads.iter().any(|b| b["model"] == "evict" && b["keep_alive"] == json!(0)),
+        "non-resident model must still be unloaded: {unloads:?}"
+    );
+}
+
+#[test]
+fn assay_does_not_unload_resident_model() {
+    let (port, recorded) = fake_ollama_recorder();
+    let h = super::test_home::Home::new(&format!(
+        "ollama_url: http://127.0.0.1:{port}\nresident: [ollama/stay]\n"
+    ));
+
+    let def = json!({
+        "ritual": "assay-two-models",
+        "steps": [
+            {"id": "first", "model": {"name": "ollama/stay", "prompt": "hi", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}},
+            {"id": "second", "model": {"name": "ollama/evict", "prompt": "hi", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}}
+        ],
+        "return": {"ok": "${steps.first.output.ok}"}
+    });
+    h.inscribe_def(def, false);
+
+    let set_path = h.path("set.json");
+    std::fs::write(
+        &set_path,
+        json!({"assay_set": "res", "cases": [{"id": "c1", "inputs": {}, "expect": {"ok": true}}]})
+            .to_string(),
+    )
+    .unwrap();
+
+    let report = h
+        .call(
+            "assay",
+            json!({"ritual": "assay-two-models", "against": set_path, "cwd": "/"}),
+        )
+        .unwrap();
+    assert_eq!(report["account"]["correct"], 1, "{report}");
+
+    let reqs = recorded.lock().unwrap();
+    let unloads: Vec<&Value> = reqs
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /api/generate"))
+        .map(|(_, body)| body)
+        .collect();
+    assert!(
+        !unloads.iter().any(|b| b["model"] == "stay"),
+        "assay must not unload resident model: {unloads:?}"
+    );
+    assert!(
+        unloads.iter().any(|b| b["model"] == "evict" && b["keep_alive"] == json!(0)),
+        "assay must still unload non-resident model: {unloads:?}"
+    );
+}

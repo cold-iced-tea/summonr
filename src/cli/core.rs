@@ -374,10 +374,13 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
                 // What a core started now would load.
                 let config_path = paths.config.join("config.yaml");
-                let ollama = load_config(paths).map(|c| c.ollama_url()).ok();
+                let loaded = load_config(paths).ok();
+                let ollama = loaded.as_ref().map(crate::util::Config::ollama_url);
+                let resident = loaded.map(|c| c.resident).unwrap_or_default();
                 return finish(
                     Ok(json!({"running": false, "home": paths.home(), "config_path": config_path,
-                              "config_loaded": config_path.is_file(), "ollama_url": ollama, "socket": paths.socket()})),
+                              "config_loaded": config_path.is_file(), "ollama_url": ollama,
+                              "resident": resident, "socket": paths.socket()})),
                     op.json,
                     |_| println!("No core is running. Any command starts one."),
                 );
@@ -412,6 +415,10 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
                     if d["config_loaded"] == false { " (none; defaults)" } else { "" }
                 );
                 println!("  ollama  {}", s(d, "ollama_url"));
+                if let Some(res) = d["resident"].as_array().filter(|a| !a.is_empty()) {
+                    let list: Vec<&str> = res.iter().filter_map(Value::as_str).collect();
+                    println!("  resident {}", list.join(", "));
+                }
                 if let Some(sup) = d["supervisor"].as_object() {
                     println!(
                         "  supervisor {} ({})",

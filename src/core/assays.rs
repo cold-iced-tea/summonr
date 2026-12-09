@@ -72,7 +72,9 @@ impl Core {
         impl Drop for UnloadGuard<'_> {
             fn drop(&mut self) {
                 for m in &self.models {
-                    backend::unload(&self.cfg.backend_url_for(m), m);
+                    if !self.cfg.is_resident(m) {
+                        backend::unload(&self.cfg.backend_url_for(m), m);
+                    }
                 }
             }
         }
