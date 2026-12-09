@@ -658,6 +658,8 @@ fn familiar_sees_only_own_calls() {
     let (a, b) = agreed("");
     a.call("familiar_add", json!({"name": "f", "key": crate::keys::generate().public().text()})).unwrap();
     a.call("familiar_add", json!({"name": "g", "key": crate::keys::generate().public().text()})).unwrap();
+    a.call("familiar_allow", json!({"name": "f", "rituals": [], "pacts": ["order-parts"]})).unwrap();
+    a.call("familiar_allow", json!({"name": "g", "rituals": [], "pacts": ["order-parts"]})).unwrap();
     let allowed = vec!["pact:order-parts".to_string()];
     a.core.dispatch_as("familiar:f", &allowed, "pact_call", json!({"pact": "order-parts", "args": {"amount": 1}})).unwrap();
     a.core.dispatch_as("familiar:g", &allowed, "pact_call", json!({"pact": "order-parts", "args": {"amount": 2}})).unwrap();

@@ -163,6 +163,7 @@ thread_local! {
     static LAST_ENTERED_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
     static AUTHORIZE_CALLS: std::sync::atomic::AtomicUsize =
         const { std::sync::atomic::AtomicUsize::new(0) };
+    static LAST_WARD_PRINCIPAL: RefCell<Option<Option<PrincipalId>>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -183,6 +184,21 @@ pub(crate) fn reset_authorize_calls() {
 #[cfg(test)]
 pub(crate) fn authorize_calls() -> usize {
     AUTHORIZE_CALLS.with(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[cfg(test)]
+pub(crate) fn record_ward_principal(who: Option<PrincipalId>) {
+    LAST_WARD_PRINCIPAL.with(|c| *c.borrow_mut() = Some(who));
+}
+
+#[cfg(test)]
+pub(crate) fn last_ward_principal() -> Option<Option<PrincipalId>> {
+    LAST_WARD_PRINCIPAL.with(|c| c.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_ward_principal() {
+    LAST_WARD_PRINCIPAL.with(|c| *c.borrow_mut() = None);
 }
 
 /// Every authorization-checked action the core can perform on behalf of a principal.
@@ -265,6 +281,64 @@ impl Core {
             PrincipalId::Operator(name) => self.authorize_operator(name, act),
             PrincipalId::Pact(name) => self.authorize_pact(name, act),
         }
+    }
+
+    /// Single RPC gate shared by `Core::dispatch` and `dispatch_as` arms that
+    /// bypass `Core::dispatch`. Records `org.denied` / `rbac.denied` with the
+    /// exact principal-derived actor and detail shape the pre-gate paths wrote.
+    pub(crate) fn authorize_rpc(&self, who: &PrincipalId, method: &str) -> Result<(), RpcErr> {
+        let Err(err) = self.authorize(who, &Act::Rpc { method }) else {
+            return Ok(());
+        };
+        let org_active = !matches!(
+            self.org_mode(),
+            Ok(OrgMode::Off | OrgMode::Initialized)
+        );
+        match who {
+            PrincipalId::Operator(name) => {
+                let role_str = self
+                    .operator_role_by_name(name)
+                    .map(|r| r.as_str().to_string());
+                let actor = match role_str.as_deref() {
+                    Some(r) => format!("operator:{name}({r})"),
+                    None => {
+                        let cur = audit::current_actor();
+                        if cur.starts_with(&format!("operator:{name}")) {
+                            cur
+                        } else {
+                            format!("operator:{name}")
+                        }
+                    }
+                };
+                if org_active {
+                    self.record_audit_as(
+                        &actor,
+                        "org.denied",
+                        method,
+                        "denied",
+                        serde_json::json!({"reason": err.message}),
+                    );
+                } else {
+                    let detail = match role_str {
+                        Some(r) => serde_json::json!({"role": r, "reason": err.message}),
+                        None => serde_json::json!({"reason": err.message}),
+                    };
+                    self.record_audit_as(&actor, "rbac.denied", method, "denied", detail);
+                }
+            }
+            PrincipalId::Familiar(name) if org_active => {
+                let actor = format!("familiar:{name}");
+                self.record_audit_as(
+                    &actor,
+                    "org.denied",
+                    method,
+                    "denied",
+                    serde_json::json!({"reason": err.message}),
+                );
+            }
+            _ => {}
+        }
+        Err(err)
     }
 
     fn org_active(&self) -> Result<bool, RpcErr> {
@@ -512,6 +586,9 @@ impl Core {
         let Some(allowed) = self.familiar_allowed_by_name(name) else {
             return Err(deny(format!("familiar `{name}` is not active")));
         };
+        if matches!(act, Act::Rpc { method: "ping" }) {
+            return Ok(());
+        }
         let org_active = self.org_active()?;
         let principal = format!("familiar:{name}");
         if org_active {
@@ -905,27 +982,25 @@ impl Core {
                     .lock()
                     .unwrap()
                     .query_row(
-                        "SELECT id, state FROM pacts WHERE name=?1",
+                        "SELECT id, state FROM pacts WHERE name=?1 AND side='callee'",
                         params![name],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(|e| deny(format!("cannot read pact `{name}`: {e}")))?;
                 let Some((id, state)) = row else {
-                    return Err(deny(format!("no pact `{name}`")));
+                    return Err(RpcErr::not_found(format!("no pact `{name}`")));
                 };
-                if !matches!(state.as_str(), "offered" | "agreed") {
-                    return Err(deny(format!("pact `{name}` is {state}, not offered or agreed")));
-                }
                 let terms = {
                     let db = self.db.lock().unwrap();
                     super::pacts::terms_of(&db, &id)
-                        .map_err(|_| deny(format!("pact `{name}` terms are unavailable")))?
+                        .map_err(|_| RpcErr::not_found(format!("no pact `{name}`")))?
                 };
                 if !self.key_is_party_to_terms(&conn_key, &terms) {
-                    return Err(deny(format!(
-                        "connection key is not a party to pact `{name}`"
-                    )));
+                    return Err(RpcErr::not_found(format!("no pact `{name}`")));
+                }
+                if !matches!(state.as_str(), "offered" | "agreed") {
+                    return Err(deny(format!("pact `{name}` is {state}, not offered or agreed")));
                 }
                 if crate::pact::expires_ms(&terms.expires).map_or(true, |e| super::now_ms() > e) {
                     return Err(deny(format!("pact `{name}` has expired")));

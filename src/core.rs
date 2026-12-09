@@ -1685,23 +1685,7 @@ impl Core {
         }
         let presence_proof = p.as_object_mut().and_then(|obj| obj.remove("_presence"));
         let presence_skipped = self.require_presence(method, &p, presence_proof)?;
-        if let Err(err) = self.authorize(&who, &principal::Act::Rpc { method }) {
-            let org_active = !matches!(
-                self.org_mode(),
-                Ok(org::OrgMode::Off | org::OrgMode::Initialized)
-            );
-            match &who {
-                principal::PrincipalId::Operator(_) => {
-                    let action = if org_active { "org.denied" } else { "rbac.denied" };
-                    self.record_audit(action, method, "denied", json!({"reason": err.message}));
-                }
-                principal::PrincipalId::Familiar(_) if org_active => {
-                    self.record_audit("org.denied", method, "denied", json!({"reason": err.message}));
-                }
-                _ => {}
-            }
-            return Err(err);
-        }
+        self.authorize_rpc(&who, method)?;
         let result = match method {
             "job_create" => self.job_create(p),
             "job_work" => self.job_work(p),

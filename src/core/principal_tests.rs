@@ -1,9 +1,9 @@
 //! Principal ids and request identity across unsigned, signed, agent.sock, and pact channels.
 use super::agent_socket::ResolvedAgents;
 use super::principal::{
-    authorize_calls, current_principal, last_entered_principal, peer_is_core_owner,
-    reset_authorize_calls, reset_last_entered_principal, Act, CounterpartyKeyGuard, PrincipalGuard,
-    PrincipalId,
+    authorize_calls, current_principal, last_entered_principal, last_ward_principal,
+    peer_is_core_owner, reset_authorize_calls, reset_last_entered_principal, reset_ward_principal,
+    Act, CounterpartyKeyGuard, PrincipalGuard, PrincipalId,
 };
 use super::test_home::{repo, Home};
 use super::*;
@@ -2662,7 +2662,8 @@ fn pact_rpc_counterparty_protocol_rules() {
             )
             .is_ok());
     }
-    // rehearse on an offered pact with a non-party key is refused.
+    // rehearse on an offered pact with a non-party key is refused with not_found
+    // (anti-oracle, checked before revealing state).
     {
         let _k = CounterpartyKeyGuard::enter(stranger.public());
         assert_eq!(
@@ -2673,7 +2674,7 @@ fn pact_rpc_counterparty_protocol_rules() {
                 )
                 .unwrap_err()
                 .code,
-            "not_authorized"
+            "not_found"
         );
     }
     // rehearse on an expired offered pact is refused even for a party key.
@@ -3599,7 +3600,8 @@ fn handle_signed_clears_stale_thread_principal() {
         "dispatch_as with non-familiar caller must not inherit Owner: {err:?}"
     );
 
-    // Ward frame through handle_signed succeeds on witness_head and restores Owner on return.
+    // Ward frame through handle_signed clears Owner inside dispatch_ward and restores it on return.
+    reset_ward_principal();
     let nonce = crate::envelope::new_nonce();
     let frame = crate::envelope::seal_request(
         &ward_key,
@@ -3612,6 +3614,11 @@ fn handle_signed_clears_stale_thread_principal() {
     let reply = h.core.handle_signed(&frame);
     let opened = crate::envelope::open_reply(&reply, &h.core.key.public(), &nonce).unwrap();
     assert!(opened.is_ok(), "ward witness_head should succeed: {opened:?}");
+    assert_eq!(
+        last_ward_principal(),
+        Some(None),
+        "dispatch_ward must observe None principal, never stale Owner"
+    );
     assert_eq!(current_principal(), Some(PrincipalId::Owner));
 
     // Unverified frame through handle_signed is refused and does not leak Owner.
@@ -3718,7 +3725,8 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
         "on": {"root": "/work"}
     });
 
-    // Author is refused `grant` by the Act::Rpc gate, called exactly once.
+    // Author is refused `grant` by the Act::Rpc gate, called exactly once,
+    // and rbac.denied audit detail carries the operator's role.
     reset_authorize_calls();
     let err = h
         .core
@@ -3731,6 +3739,15 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
         .unwrap_err();
     assert_eq!(err.code, "not_authorized", "{err:?}");
     assert_eq!(authorize_calls(), 1);
+    let audit = h.call("audit_list", json!({"action": "rbac.denied"})).unwrap();
+    assert!(
+        audit.as_array().unwrap().iter().any(|e| {
+            e["actor"] == "operator:g-author(author)"
+                && e["target"] == "grant"
+                && e["detail"]["role"] == "author"
+        }),
+        "expected rbac.denied with role detail: {audit}"
+    );
 
     // SecurityAdmin passes the Act::Rpc gate for `grant`, called exactly once.
     reset_authorize_calls();
@@ -3763,4 +3780,308 @@ fn org_active_operator_refused_read_rpc_not_in_charter() {
         assert_eq!(err.exit, 4);
         assert_eq!(authorize_calls(), 1);
     }
+}
+
+#[test]
+fn familiar_org_denied_audit_records_familiar_actor_on_signed_and_agent_sock() {
+    // Fix 1 Important #1: a chain-dead familiar's denial over a signed frame
+    // and over agent.sock records `org.denied` with actor `familiar:NAME`,
+    // both for a `Core::dispatch` method (`rituals`) and a self-gated
+    // `dispatch_as` arm (`compile`).
+    let h = Home::new("");
+    let root = keys::generate();
+    let admin_key = keys::generate();
+    let fam_key = keys::generate();
+
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    h.call("org_admit", json!({"charter": admin_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    // Add a familiar row that has no org charter (so its org chain is not live).
+    h.call(
+        "familiar_add",
+        json!({"name": "unchartered", "key": fam_key.public().text()}),
+    )
+    .unwrap();
+
+    // 1. Signed frame: `rituals` (Core::dispatch) and `compile` (dispatch_as self-gated arm).
+    for (method, params) in [
+        ("rituals", json!({})),
+        ("compile", json!({"yaml": "ritual: x\nsteps: []\n"})),
+    ] {
+        let nonce = new_nonce();
+        let frame = seal_request(
+            &fam_key,
+            &h.core.key.public().id(),
+            method,
+            &params,
+            now_ms(),
+            &nonce,
+        );
+        let reply = h.core.handle_signed(&frame);
+        let opened = open_reply(&reply, &h.core.key.public(), &nonce).unwrap();
+        let err = opened.unwrap_err();
+        assert_eq!(err.code, "not_authorized", "signed {method}: {err:?}");
+    }
+
+    let audit_after_signed = h.call("audit_list", json!({"action": "org.denied"})).unwrap();
+    let signed_entries = audit_after_signed.as_array().unwrap();
+    for method in ["rituals", "compile"] {
+        assert!(
+            signed_entries.iter().any(|e| {
+                e["actor"] == "familiar:unchartered"
+                    && e["target"] == method
+                    && e["outcome"] == "denied"
+            }),
+            "signed {method} must audit org.denied as familiar:unchartered: {audit_after_signed}"
+        );
+    }
+
+    // 2. agent.sock: `rituals` and `compile` also record actor `familiar:unchartered`.
+    let mut by_uid = HashMap::new();
+    by_uid.insert(4242u32, ("agentuser".to_string(), "unchartered".to_string()));
+    let resolved = ResolvedAgents {
+        gid: 999,
+        group: "summonr-agents".to_string(),
+        dir: h.root.join("agents"),
+        by_uid,
+    };
+    let before_count = signed_entries.len();
+    for (method, params) in [
+        ("rituals", json!({})),
+        ("compile", json!({"yaml": "ritual: x\nsteps: []\n"})),
+    ] {
+        let err = h
+            .core
+            .handle_agent_request_as_uid(&resolved, 4242, &json!({"method": method, "params": params}))
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "agent.sock {method}: {err:?}");
+    }
+    let audit_after_sock = h.call("audit_list", json!({"action": "org.denied"})).unwrap();
+    let new_entries = &audit_after_sock.as_array().unwrap()[before_count..];
+    for method in ["rituals", "compile"] {
+        assert!(
+            new_entries.iter().any(|e| {
+                e["actor"] == "familiar:unchartered"
+                    && e["target"] == method
+                    && e["outcome"] == "denied"
+            }),
+            "agent.sock {method} must audit org.denied as familiar:unchartered: {audit_after_sock}"
+        );
+    }
+}
+
+#[test]
+fn pact_rehearse_refuses_caller_side_and_returns_not_found_for_non_party_or_missing() {
+    // Fix 1 Important #2 & Minor #4:
+    // - pact_rehearse requires side='callee' (caller-side pact is refused with not_found).
+    // - non-party or non-existent pact returns not_found (checked before revealing state).
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let peer_a = keys::generate();
+    let stranger = keys::generate();
+    h.call(
+        "pact_admit",
+        json!({"name": "peer-a", "key": peer_a.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "pact_admit",
+        json!({"name": "stranger", "key": stranger.public().text()}),
+    )
+    .unwrap();
+    let hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-ok' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Caller-side agreed pact where peer_a is callee and this core is caller.
+    let caller_terms = Terms {
+        pact: "p-caller-only".into(),
+        caller: h.core.key.public().text(),
+        callee: peer_a.public().text(),
+        witnesses: Vec::new(),
+        ritual: Pinned {
+            name: "r-ok".into(),
+            hash: hash.clone(),
+        },
+        fixed: serde_json::Map::new(),
+        inputs: Vec::new(),
+        ceilings: Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "2099-01-01".into(),
+        },
+        held_by_caller: Vec::new(),
+        accept: crate::pact::AcceptMode::Owner,
+        checks: crate::pact::Checks::default(),
+        expires: "2099-01-01".into(),
+        revises: None,
+    };
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO pacts (id, name, peer, side, state, terms, created)
+             VALUES ('id-caller-only', 'p-caller-only', 'peer-a', 'caller', 'agreed', ?1, 0)",
+            params![serde_json::to_string(&caller_terms).unwrap()],
+        )
+        .unwrap();
+
+    // Callee-side declined pact (bad state) to verify party membership is checked
+    // before revealing state.
+    let declined_terms = Terms {
+        pact: "p-closed".into(),
+        caller: peer_a.public().text(),
+        callee: h.core.key.public().text(),
+        witnesses: Vec::new(),
+        ritual: Pinned {
+            name: "r-ok".into(),
+            hash,
+        },
+        fixed: serde_json::Map::new(),
+        inputs: Vec::new(),
+        ceilings: Ceilings {
+            per_call: Mana::default(),
+            total: Totals::default(),
+            deadline: "2099-01-01".into(),
+        },
+        held_by_caller: Vec::new(),
+        accept: crate::pact::AcceptMode::Owner,
+        checks: crate::pact::Checks::default(),
+        expires: "2099-01-01".into(),
+        revises: None,
+    };
+    h.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO pacts (id, name, peer, side, state, terms, created)
+             VALUES ('id-closed', 'p-closed', 'peer-a', 'callee', 'declined', ?1, 0)",
+            params![serde_json::to_string(&declined_terms).unwrap()],
+        )
+        .unwrap();
+
+    // 1. Admitted party rehearsing a caller-side pact is refused with not_found.
+    {
+        let _k = CounterpartyKeyGuard::enter(peer_a.public());
+        let err = h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-caller-only".into()),
+                &Act::Rpc {
+                    method: "pact_rehearse",
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "not_found", "caller-side pact must be refused: {err:?}");
+    }
+
+    // 2. Non-existent pact answers not_found.
+    {
+        let _k = CounterpartyKeyGuard::enter(peer_a.public());
+        let err = h
+            .core
+            .authorize(
+                &PrincipalId::Pact("no-such-pact".into()),
+                &Act::Rpc {
+                    method: "pact_rehearse",
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "not_found", "missing pact must answer not_found: {err:?}");
+    }
+
+    // 3. Non-party key on a declined callee pact gets not_found (does not reveal "declined").
+    {
+        let _k = CounterpartyKeyGuard::enter(stranger.public());
+        let err = h
+            .core
+            .authorize(
+                &PrincipalId::Pact("p-closed".into()),
+                &Act::Rpc {
+                    method: "pact_rehearse",
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "not_found", "non-party must get not_found: {err:?}");
+        assert!(
+            !err.message.contains("declined"),
+            "non-party error must not reveal pact state: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn chain_dead_familiar_can_still_ping() {
+    // Fix 1 Important #3: an active familiar whose org chain is not live still pings OK.
+    let h = Home::new("");
+    let root = keys::generate();
+    let admin_key = keys::generate();
+    let fam_key = keys::generate();
+
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    h.call("org_admit", json!({"charter": admin_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+    h.call(
+        "familiar_add",
+        json!({"name": "ping-fam", "key": fam_key.public().text()}),
+    )
+    .unwrap();
+
+    // Direct authorize + signed frame ping both succeed.
+    assert!(h
+        .core
+        .authorize(
+            &PrincipalId::Familiar("ping-fam".into()),
+            &Act::Rpc { method: "ping" }
+        )
+        .is_ok());
+    let nonce = new_nonce();
+    let frame = seal_request(
+        &fam_key,
+        &h.core.key.public().id(),
+        "ping",
+        &json!({}),
+        now_ms(),
+        &nonce,
+    );
+    let reply = h.core.handle_signed(&frame);
+    let opened = open_reply(&reply, &h.core.key.public(), &nonce).unwrap();
+    assert!(opened.is_ok(), "chain-dead familiar ping must succeed: {opened:?}");
 }

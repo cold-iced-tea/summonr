@@ -198,7 +198,7 @@ impl Core {
         };
         if method == "ping" {
             let who = principal::require_principal()?;
-            self.authorize(&who, &principal::Act::Rpc { method })?;
+            self.authorize_rpc(&who, method)?;
             let _: requests::Empty = decode(params)?;
             return Ok(crate::rpc::core_version_info());
         }
@@ -262,12 +262,12 @@ impl Core {
             }
             "compile" => {
                 let who = principal::require_principal()?;
-                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.authorize_rpc(&who, method)?;
                 self.compile_as(params, Some((caller, allowed)))
             }
             "propose_ritual" => {
                 let who = principal::require_principal()?;
-                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.authorize_rpc(&who, method)?;
                 self.propose_ritual_as(params, Some((caller, allowed)))
             }
             "fence_list" => {
@@ -285,7 +285,7 @@ impl Core {
             }
             "drill_inline" => {
                 let who = principal::require_principal()?;
-                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.authorize_rpc(&who, method)?;
                 let name = params["ritual"].as_str().unwrap_or("").to_string();
                 if org_active {
                     if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&name)) {
@@ -308,7 +308,7 @@ impl Core {
             // `allowed`, and the drill is sealed (see `drill_draft_as`).
             "drill_draft" => {
                 let who = principal::require_principal()?;
-                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.authorize_rpc(&who, method)?;
                 self.drill_draft_as(params, Some((caller, allowed)))
             }
             "rehearse" | "invoke" => {
@@ -371,7 +371,7 @@ impl Core {
             }
             "attune.probe" => {
                 let who = principal::require_principal()?;
-                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.authorize_rpc(&who, method)?;
                 let p: super::attune::AttuneProbe = decode(params)?;
                 let (provider, _) = backend::split_model(&p.model).map_err(RpcErr::invalid)?;
                 if !allowed.contains(&format!("attune:{provider}")) {
@@ -394,7 +394,7 @@ impl Core {
             }
             "pact_show" | "pact_call" | "pact_call_status" => {
                 let who = principal::require_principal()?;
-                self.authorize(&who, &principal::Act::Rpc { method })?;
+                self.authorize_rpc(&who, method)?;
                 // Who is calling is what the signature says, never a param.
                 if let Some(m) = params.as_object_mut() {
                     m.remove("caller");
