@@ -201,6 +201,7 @@ impl Core {
         let who = super::principal::PrincipalId::Pact(pact_name);
         let _key = super::principal::CounterpartyKeyGuard::enter(*key);
         let _principal = super::principal::PrincipalGuard::enter(who.clone());
+        let _actor = super::audit::ActorGuard::enter(who.to_string());
         self.authorize(&who, &super::principal::Act::Rpc { method })?;
         match method {
             "pact_post" => {

@@ -109,6 +109,7 @@ impl Core {
                 debug_assert_eq!(key_id, opened.key);
                 let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(name.clone()));
                 let caller = format!("familiar:{name}");
+                let _actor = audit::ActorGuard::enter(caller.clone());
                 let result = self.dispatch_as(&caller, &opened.method, opened.params);
                 return envelope::seal_reply(&self.key, &opened.nonce, &result);
             }
@@ -157,6 +158,9 @@ impl Core {
 
     /// The caller that started the run this summon belongs to: `None` if no
     /// such summon, `Some(None)` if the owner started it.
+    /// Retained for legacy regression tests only; production code uses
+    /// `summon_principal_of`.
+    #[cfg(test)]
     pub(crate) fn owner_of(&self, summon: &str) -> Option<Option<String>> {
         let db = self.db.lock().unwrap();
         let mut id = summon.to_string();

@@ -2,6 +2,38 @@
 
 use super::*;
 
+/// Effective prior `(strictest_floor, all_open_targets)` across same-scope
+/// stored grant rows for a ritual.
+pub(super) fn effective_prior_for(same_scope_rows: &[&Grant]) -> Option<(ritual::Floor, bool)> {
+    if same_scope_rows.is_empty() {
+        return None;
+    }
+    let max_hold = same_scope_rows
+        .iter()
+        .map(|r| r.hold)
+        .max()
+        .unwrap_or(ritual::Floor::Never);
+    let all_open = same_scope_rows.iter().all(|r| r.open_targets);
+    Some((max_hold, all_open))
+}
+
+/// Single shared rule for whether granting `atom` lowers an approval floor or
+/// opens write targets relative to `eff_prior` (shared by `grants.rs` and
+/// `principal/authorize.rs`).
+pub(super) fn atom_lowers_or_opens_prior(
+    cfg: &Config,
+    atom: &Grant,
+    eff_prior: Option<(ritual::Floor, bool)>,
+) -> bool {
+    let is_write = reagent::is_write_effect(Some(cfg), &atom.reagent, &atom.action);
+    let lowers_floor = match eff_prior {
+        Some((eff_hold, _)) => eff_hold > atom.hold,
+        None => is_write && atom.hold == ritual::Floor::Never,
+    };
+    let opens_targets = atom.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
+    lowers_floor || opens_targets
+}
+
 type ChildKey = (String, Option<u32>);
 type MemoKey = (String, Option<u32>, u32);
 
@@ -427,17 +459,7 @@ impl Core {
                 .map(|(_, parsed, _, _)| parsed)
                 .filter(|parsed| parsed.same_scope(g))
                 .collect();
-            let eff_prior = if same_scope_rows.is_empty() {
-                None
-            } else {
-                let max_hold = same_scope_rows
-                    .iter()
-                    .map(|r| r.hold)
-                    .max()
-                    .unwrap_or(ritual::Floor::Never);
-                let all_open = same_scope_rows.iter().all(|r| r.open_targets);
-                Some((max_hold, all_open))
-            };
+            let eff_prior = effective_prior_for(&same_scope_rows);
             if let Some((eff_hold, eff_open)) = eff_prior {
                 if p.hold.is_none() && has_current {
                     g.hold = eff_hold;
@@ -513,13 +535,7 @@ impl Core {
 
             let mut any_lowers_or_opens = false;
             for (g, eff_prior) in atoms.iter().zip(effective_priors.iter().copied()) {
-                let is_write = reagent::is_write_effect(Some(&self.cfg), &g.reagent, &g.action);
-                let lowers_floor = match eff_prior {
-                    Some((eff_hold, _)) => eff_hold > g.hold,
-                    None => is_write && g.hold == ritual::Floor::Never,
-                };
-                let opens_targets = g.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
-                if lowers_floor || opens_targets {
+                if atom_lowers_or_opens_prior(&self.cfg, g, eff_prior) {
                     any_lowers_or_opens = true;
                     if who != principal::PrincipalId::Owner {
                         return Err(RpcErr::new(

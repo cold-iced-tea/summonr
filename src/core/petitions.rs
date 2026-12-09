@@ -264,13 +264,10 @@ impl Core {
                 _ => {}
             }
             if permit && !by_caller && self.cfg.rbac.require_independent_reviewer {
-                let actor = super::audit::current_actor();
-                if let Some(op_name) = actor
-                    .strip_prefix("operator:")
-                    .and_then(|s| s.split('(').next())
+                if let Ok(ref decider @ super::principal::PrincipalId::Operator(ref op_name)) =
+                    super::principal::require_principal()
                 {
-                    let expected_owner = format!("operator:{op_name}");
-                    if self.owner_of(&pet.summon) == Some(Some(expected_owner)) {
+                    if self.summon_principal_of(&pet.summon).as_ref() == Some(decider) {
                         self.record_audit(
                             "rbac.self_approval_refused",
                             &pet.id,

@@ -129,7 +129,9 @@ impl Core {
                 params["summon"].as_str().map(String::from).and_then(|summon| {
                     let c = self.clone();
                     let tether_principal = who.clone();
+                    let tether_actor = audit::current_actor();
                     watch_for_drop(s, done.clone(), move || {
+                        let _actor = audit::ActorGuard::enter(tether_actor);
                         let _principal = principal::PrincipalGuard::enter(tether_principal);
                         eprintln!("summonr core: the client waiting on {summon} went away; cancelling it");
                         let _ = c.dispatch("cancel", json!({"summon": summon}));
