@@ -260,8 +260,15 @@ impl Core {
         };
         if permit && !by_caller {
             let decider = super::principal::require_principal()?;
+            let org_active = !matches!(
+                self.org_mode(),
+                Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+            );
             for pet in &chosen {
                 if pet.operation == "authority.grant" {
+                    if org_active {
+                        self.authorize(&decider, &super::principal::Act::Rpc { method: "grant" })?;
+                    }
                     let reagent = pet.arguments["reagent"].as_str().unwrap_or("");
                     let action = pet.arguments["action"].as_str().unwrap_or("");
                     let on = pet.arguments.get("on").cloned().unwrap_or_else(|| json!({}));

@@ -195,10 +195,8 @@ impl Core {
             (d, v, h)
         };
         self.authorize(&principal, &principal::Act::Run { ritual: &def.ritual })?;
-        if !matches!(principal, principal::PrincipalId::Pact(_)) {
-            for child in self.call_tree(&def) {
-                self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
-            }
+        for child in self.call_tree(&def) {
+            self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
         }
         self.resolve_definition(spec, def, version, hash, true)
     }
@@ -212,7 +210,7 @@ impl Core {
         standing_grants: bool,
     ) -> Result<Resolved, RpcErr> {
         let principal = principal::require_principal()?;
-        if !standing_grants && !matches!(principal, principal::PrincipalId::Pact(_)) {
+        if !standing_grants {
             for child in self.call_tree(&def) {
                 self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
             }

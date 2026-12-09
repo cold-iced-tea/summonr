@@ -239,6 +239,11 @@ impl Core {
         self.proposal_decide_inner(&id, false)
     }
 
+    /// Execute a proposal decision inside an immediate transaction.
+    ///
+    /// **Caller invariant:** when `accept == true`, ONLY `Core::save_ritual_as`
+    /// may call this helper, after authorizing `Act::Save { ritual }`. Direct
+    /// callers may only pass `accept == false` (reject).
     pub(super) fn proposal_decide_inner(&self, id: &str, accept: bool) -> Result<Value, RpcErr> {
         let id = id.to_string();
         let status = if accept { "accepted" } else { "rejected" };

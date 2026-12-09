@@ -2331,16 +2331,163 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
         }
     }
 
+    // Pass 4 (Settled #7): single-owner familiars get the pinned children of
+    // their allowed rituals added to `familiars.allowed` so existing familiars
+    // keep running once run start checks the whole call tree.
+    let mut migrated_familiars: Vec<String> = Vec::new();
+    let is_single_owner = matches!(
+        Core::org_mode_in(tx),
+        Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+    );
+    if is_single_owner {
+        let fam_rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT name, allowed FROM familiars ORDER BY name")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        if !fam_rows.is_empty() {
+            let saved_rituals: Vec<(String, String, Ritual)> = {
+                let mut stmt = tx
+                    .prepare("SELECT name, hash, def FROM rituals ORDER BY name, version")
+                    .map_err(|e| e.to_string())?;
+                let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    let name: String = row.get(0).map_err(|e| e.to_string())?;
+                    let hash: String = row.get(1).map_err(|e| e.to_string())?;
+                    let raw: String = row.get(2).map_err(|e| e.to_string())?;
+                    if let Ok(def) = ritual::decode_stored(&raw) {
+                        out.push((name, hash, def));
+                    }
+                }
+                out
+            };
+
+            fn collect_pinned_children_tx(
+                tx: &rusqlite::Transaction<'_>,
+                steps: &[ritual::Step],
+                depth: u32,
+                visited: &mut HashSet<(String, String)>,
+                out: &mut Vec<String>,
+            ) {
+                for s in steps {
+                    if let Some(child_name) = &s.ritual {
+                        if !out.iter().any(|n| n == child_name) {
+                            out.push(child_name.clone());
+                        }
+                        if depth < 64 {
+                            if let Ok(Some((_, child_hash, child_def))) =
+                                Store::ritual_in(tx, child_name, s.version)
+                            {
+                                if visited.insert((child_name.clone(), child_hash)) {
+                                    collect_pinned_children_tx(
+                                        tx,
+                                        &child_def.steps,
+                                        depth + 1,
+                                        visited,
+                                        out,
+                                    );
+                                    collect_pinned_children_tx(
+                                        tx,
+                                        &child_def.finally,
+                                        depth + 1,
+                                        visited,
+                                        out,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback]
+                        .into_iter()
+                        .flatten()
+                    {
+                        collect_pinned_children_tx(tx, sub, depth, visited, out);
+                    }
+                }
+            }
+
+            for (fam_name, allowed_json) in fam_rows {
+                let mut allowed: Vec<String> =
+                    serde_json::from_str(&allowed_json).unwrap_or_default();
+                let ritual_pats: Vec<String> = allowed
+                    .iter()
+                    .filter(|a| !a.starts_with("pact:") && !a.starts_with("attune:"))
+                    .cloned()
+                    .collect();
+                if ritual_pats.is_empty() {
+                    continue;
+                }
+                let mut children = Vec::new();
+                let mut visited = HashSet::new();
+                for (r_name, r_hash, r_def) in &saved_rituals {
+                    if ritual_pats
+                        .iter()
+                        .any(|pat| crate::scope::pattern_covers(pat, r_name))
+                    {
+                        visited.insert((r_name.clone(), r_hash.clone()));
+                        collect_pinned_children_tx(tx, &r_def.steps, 0, &mut visited, &mut children);
+                        collect_pinned_children_tx(
+                            tx,
+                            &r_def.finally,
+                            0,
+                            &mut visited,
+                            &mut children,
+                        );
+                    }
+                }
+                let mut added: Vec<String> = children
+                    .into_iter()
+                    .filter(|c| {
+                        !ritual_pats
+                            .iter()
+                            .any(|pat| crate::scope::pattern_covers(pat, c))
+                    })
+                    .collect();
+                added.sort();
+                added.dedup();
+                if !added.is_empty() {
+                    allowed.extend(added.iter().cloned());
+                    allowed.sort();
+                    allowed.dedup();
+                    let updated =
+                        serde_json::to_string(&allowed).map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "UPDATE familiars SET allowed=?2 WHERE name=?1",
+                        params![fam_name, updated],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    migrated_familiars.push(format!("{fam_name}: +{}", added.join(", ")));
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = None);
 
+    let mut log_lines: Vec<String> = Vec::new();
     if unparsed > 0 {
-        let msg = format!(
+        log_lines.push(format!(
             "summonr core: migration 16 left {unparsed} summon(s) with unparseable legacy familiar values as principal_id=NULL"
-        );
+        ));
+    }
+    if !migrated_familiars.is_empty() {
+        log_lines.push(format!(
+            "summonr core: migration 16 added pinned child rituals to familiars: {}",
+            migrated_familiars.join("; ")
+        ));
+    }
+    if !log_lines.is_empty() {
+        for line in &log_lines {
+            eprintln!("{line}");
+        }
         #[cfg(test)]
-        LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = Some(msg.clone()));
-        eprintln!("{msg}");
+        LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = Some(log_lines.join("\n")));
     }
     Ok(())
 }

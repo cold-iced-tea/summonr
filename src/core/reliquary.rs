@@ -557,6 +557,10 @@ impl Core {
 
     /// Inscribe a verified pack's full closure into the local grimoire.
     /// Never transfers grants; records author-claimed evidence separately from local baselines.
+    ///
+    /// **Caller invariant:** only `Core::save_ritual_as` (and unit tests) may
+    /// call this helper, after authorizing `Act::Save` for every ritual in the
+    /// pack. Do not call it directly from other handlers.
     pub(super) fn inscribe_verified_pack(
         &self,
         pack: &SignedPack,

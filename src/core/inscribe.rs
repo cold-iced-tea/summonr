@@ -3,6 +3,15 @@
 use super::principal::{Act, PrincipalId};
 use super::*;
 
+struct RitualRemovalPlan {
+    saved: Vec<(u32, String)>,
+    targets: Vec<(u32, String)>,
+    kept: Vec<(u32, String)>,
+    removed_grants: Vec<(Grant, Option<String>)>,
+    remaining_grants: Vec<Grant>,
+    removed_only: Vec<Grant>,
+}
+
 /// Every ritual-creation path routes through `Core::save_ritual_as` so
 /// `Act::Save { ritual }` is authorized in one place (N10, hunt #2).
 pub(crate) enum SaveSource<'a> {
@@ -370,61 +379,21 @@ impl Core {
     /// epitaphs and the audit log are never touched: past runs keep their
     /// own copy of what ran, so they still read and verify. A tombstone per
     /// version keeps version numbers from ever being reused.
-    pub(super) fn ritual_remove_checked(&self, p: Value, presence_skipped: bool) -> Result<Value, RpcErr> {
-        let who = principal::require_principal()?;
-        let p: requests::RitualRemove = decode(p)?;
-        let name = p.name.as_str();
-        // Pre-read saved versions and the grants that would be removed so
-        // `Core::authorize(Act::Grant)` runs without holding the DB mutex.
-        let pre_removed_only: Vec<Grant> = {
-            let db = self.db.lock().unwrap();
-            let saved: Vec<(u32, String)> = {
-                let mut q = db
-                    .prepare("SELECT version, hash FROM rituals WHERE name=?1 ORDER BY version")
-                    .map_err(storage_error)?;
-                let rows = q.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
-                rows.collect::<Result<_, _>>().map_err(storage_error)?
-            };
-            if saved.is_empty() {
-                return Err(RpcErr::not_found(format!(
-                    "no ritual `{name}` in the grimoire; `summonr grimoire` lists them"
-                )));
-            }
-            let (targets, kept): (Vec<_>, Vec<_>) = saved
-                .iter()
-                .cloned()
-                .partition(|(v, _)| p.version.is_none_or(|want| *v == want));
-            if targets.is_empty() {
-                let have: Vec<String> = saved.iter().map(|(v, _)| v.to_string()).collect();
-                return Err(RpcErr::not_found(format!(
-                    "ritual `{name}` has no version {}; saved versions: {}",
-                    p.version.unwrap_or_default(),
-                    have.join(", ")
-                )));
-            }
-            let hashes: BTreeSet<&str> = targets.iter().map(|(_, h)| h.as_str()).collect();
-            let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
-            let all_bindings = Store::grant_bindings(&db, name)?;
-            all_bindings
-                .into_iter()
-                .filter(|(_, hash)| match hash.as_deref() {
-                    Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
-                    None => kept.is_empty(),
-                })
-                .map(|(grant, _)| grant)
-                .collect()
-        };
-        self.authorize(&who, &Act::Grant { ritual: name, atoms: &[] })?;
-        if !pre_removed_only.is_empty() {
-            self.authorize(&who, &Act::Grant { ritual: name, atoms: &pre_removed_only })?;
-        }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(storage_error)?;
+    /// Plan which saved versions and bound grants of `name` would be removed
+    /// by `ritual_remove` (shared between pre-authorization and the write
+    /// transaction so both run the exact same logic).
+    fn plan_ritual_removal(
+        db: &Connection,
+        name: &str,
+        version: Option<u32>,
+    ) -> Result<RitualRemovalPlan, RpcErr> {
         let saved: Vec<(u32, String)> = {
-            let mut q = tx
+            let mut q = db
                 .prepare("SELECT version, hash FROM rituals WHERE name=?1 ORDER BY version")
                 .map_err(storage_error)?;
-            let rows = q.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+            let rows = q
+                .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(storage_error)?;
             rows.collect::<Result<_, _>>().map_err(storage_error)?
         };
         if saved.is_empty() {
@@ -433,15 +402,64 @@ impl Core {
         let (targets, kept): (Vec<_>, Vec<_>) = saved
             .iter()
             .cloned()
-            .partition(|(v, _)| p.version.is_none_or(|want| *v == want));
+            .partition(|(v, _)| version.is_none_or(|want| *v == want));
         if targets.is_empty() {
             let have: Vec<String> = saved.iter().map(|(v, _)| v.to_string()).collect();
             return Err(RpcErr::not_found(format!(
                 "ritual `{name}` has no version {}; saved versions: {}",
-                p.version.unwrap_or_default(),
+                version.unwrap_or_default(),
                 have.join(", ")
             )));
         }
+        let hashes: BTreeSet<&str> = targets.iter().map(|(_, h)| h.as_str()).collect();
+        let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
+        let all_bindings = Store::grant_bindings(db, name)?;
+        let mut removed_grants: Vec<(Grant, Option<String>)> = Vec::new();
+        let mut remaining_grants: Vec<Grant> = Vec::new();
+        for (grant, hash) in all_bindings {
+            let is_removed = match hash.as_deref() {
+                Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
+                None => kept.is_empty(),
+            };
+            if is_removed {
+                removed_grants.push((grant, hash));
+            } else {
+                remaining_grants.push(grant);
+            }
+        }
+        let removed_only: Vec<Grant> = removed_grants.iter().map(|(g, _)| g.clone()).collect();
+        Ok(RitualRemovalPlan {
+            saved,
+            targets,
+            kept,
+            removed_grants,
+            remaining_grants,
+            removed_only,
+        })
+    }
+
+    pub(super) fn ritual_remove_checked(&self, p: Value, presence_skipped: bool) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let p: requests::RitualRemove = decode(p)?;
+        let name = p.name.as_str();
+        // Pre-read saved versions and the grants that would be removed so
+        // authorization runs without holding the DB mutex.
+        let pre_plan = {
+            let db = self.db.lock().unwrap();
+            Self::plan_ritual_removal(&db, name, p.version)?
+        };
+        let gate = self.prepare_stored_grant_gate(&who)?;
+        Self::check_stored_grant_rows(&gate, name, &pre_plan.removed_only)?;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(storage_error)?;
+        let RitualRemovalPlan {
+            saved,
+            targets,
+            kept,
+            removed_grants,
+            remaining_grants,
+            removed_only,
+        } = Self::plan_ritual_removal(&tx, name, p.version)?;
         let versions: BTreeSet<u32> = targets.iter().map(|(v, _)| *v).collect();
         let label = match p.version {
             Some(v) => format!("`{name}` v{v}"),
@@ -541,24 +559,8 @@ impl Core {
             .with(json!({"pacts": pacts})));
         }
 
-        // Grants bound to content no remaining version has.
-        let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
-        let all_bindings = Store::grant_bindings(&tx, name)?;
-        let mut removed_grants: Vec<(Grant, Option<String>)> = Vec::new();
-        let mut remaining_grants: Vec<Grant> = Vec::new();
-        for (grant, hash) in all_bindings {
-            let is_removed = match hash.as_deref() {
-                Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
-                None => kept.is_empty(),
-            };
-            if is_removed {
-                removed_grants.push((grant, hash));
-            } else {
-                remaining_grants.push(grant);
-            }
-        }
+        // Grants bound to content no remaining version has (computed by plan_ritual_removal).
         let actor = audit::current_actor();
-        let removed_only: Vec<Grant> = removed_grants.iter().map(|(g, _)| g.clone()).collect();
         if grants::removal_lowers_floor(&self.cfg, &removed_only, &remaining_grants) {
             if !actor.starts_with("local:") {
                 return Err(RpcErr::new(
@@ -572,7 +574,7 @@ impl Core {
                     .with(json!({"presence_required": true, "method": "ritual_remove"})));
             }
         }
-        if removed_only != pre_removed_only {
+        if removed_only != pre_plan.removed_only {
             return Err(RpcErr::conflict(
                 "the ritual's grants changed while removing; retry",
             ));

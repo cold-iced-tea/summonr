@@ -192,6 +192,17 @@ thread_local! {
     static AUTHORIZE_CALLS: std::sync::atomic::AtomicUsize =
         const { std::sync::atomic::AtomicUsize::new(0) };
     static LAST_WARD_PRINCIPAL: RefCell<Option<Option<PrincipalId>>> = const { RefCell::new(None) };
+    static LAST_GRANT_ATOMS: RefCell<Option<Vec<Grant>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_last_grant_atoms() {
+    LAST_GRANT_ATOMS.with(|c| *c.borrow_mut() = None);
+}
+
+#[cfg(test)]
+pub(crate) fn last_grant_atoms() -> Option<Vec<Grant>> {
+    LAST_GRANT_ATOMS.with(|c| c.borrow().clone())
 }
 
 #[cfg(test)]
@@ -293,7 +304,12 @@ impl Core {
     /// over today's stores through per-principal adapters (Phase 1).
     pub(crate) fn authorize(&self, who: &PrincipalId, act: &Act<'_>) -> Result<(), RpcErr> {
         #[cfg(test)]
-        AUTHORIZE_CALLS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        {
+            AUTHORIZE_CALLS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            if let Act::Grant { atoms, .. } = act {
+                LAST_GRANT_ATOMS.with(|c| *c.borrow_mut() = Some(atoms.to_vec()));
+            }
+        }
         if let Act::Run { ritual } = act {
             if !matches!(who, PrincipalId::Owner) && super::is_path(ritual) {
                 return Err(deny(format!(
@@ -491,14 +507,14 @@ impl Core {
     ) {
         for s in steps {
             if let Some(child_name) = &s.ritual {
+                if !names.iter().any(|n| n == child_name) {
+                    names.push(child_name.clone());
+                }
                 if depth < max_depth {
                     if let Ok(Some((_, child_hash, child_def))) =
                         self.load_ritual(child_name, s.version)
                     {
                         if visited.insert((child_name.clone(), child_hash)) {
-                            if !names.iter().any(|n| n == child_name) {
-                                names.push(child_name.clone());
-                            }
                             self.collect_call_tree_steps(
                                 &child_def.steps,
                                 depth + 1,
@@ -978,7 +994,12 @@ impl Core {
             ))),
             Act::Run { ritual } => {
                 let terms = self.live_callee_pact_terms(name, false)?;
-                if !ritual.contains('*') && crate::scope::pattern_covers(&terms.ritual.name, ritual) {
+                let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
+                let in_tree = !ritual.contains('*')
+                    && call_tree
+                        .iter()
+                        .any(|r| crate::scope::pattern_covers(r, ritual));
+                if in_tree {
                     Ok(())
                 } else {
                     Err(deny(format!(
@@ -1309,6 +1330,76 @@ impl Core {
             .collect();
         Ok(allowed)
     }
+    /// Hoisted per-principal gate for operations on already-stored grant rows
+    /// (`revoke`, `ritual_remove`, `grant_list`, `grant_confirm`). Computes
+    /// liveness, org mode, and the live org charter chain once (avoiding O(rows)
+    /// DB queries in `grant_list`) and intentionally does NOT apply
+    /// grant-creation floor-lowering semantics (`atom_lowers_or_opens`) to
+    /// stored rows.
+    pub(crate) fn prepare_stored_grant_gate(
+        &self,
+        who: &PrincipalId,
+    ) -> Result<StoredGrantGate, RpcErr> {
+        match who {
+            PrincipalId::Owner => Ok(StoredGrantGate::AllowAll),
+            PrincipalId::Agent => Err(deny("unsigned agent may not manage grants")),
+            PrincipalId::Familiar(name) => {
+                if self.familiar_allowed_by_name(name).is_none() {
+                    return Err(deny(format!("familiar `{name}` is not active")));
+                }
+                Err(deny(format!("familiar `{name}` may not manage grants")))
+            }
+            PrincipalId::Pact(name) => Err(deny(format!(
+                "pact `{name}` is not authorized for this act"
+            ))),
+            PrincipalId::Operator(name) => {
+                if self.operator_role_by_name(name).is_none() {
+                    return Err(deny(format!("operator `{name}` is not active")));
+                }
+                if self.org_active()? {
+                    let principal = format!("operator:{name}");
+                    let chain = {
+                        let db = self.db.lock().unwrap();
+                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
+                    };
+                    Ok(StoredGrantGate::OrgChain(chain))
+                } else {
+                    Ok(StoredGrantGate::AllowAll)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn check_stored_grant_rows(
+        gate: &StoredGrantGate,
+        ritual: &str,
+        atoms: &[Grant],
+    ) -> Result<(), RpcErr> {
+        match gate {
+            StoredGrantGate::AllowAll => Ok(()),
+            StoredGrantGate::OrgChain(chain) => {
+                Self::org_scope_allows(chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
+                for atom in atoms {
+                    let norm = normalize_grant(atom);
+                    Self::org_scope_allows(
+                        chain,
+                        OrgPerm::Grant {
+                            ritual,
+                            need: &norm,
+                        },
+                    )
+                    .map_err(deny)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Hoisted per-principal state for `Core::check_stored_grant_rows`.
+pub(crate) enum StoredGrantGate {
+    AllowAll,
+    OrgChain(Vec<crate::charter::Charter>),
 }
 
 /// Audit context for `Core::authorize_op_grants`.

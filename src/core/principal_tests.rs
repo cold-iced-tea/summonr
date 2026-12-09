@@ -1807,9 +1807,10 @@ fn pact_op_and_model_allowed_in_pinned_child_ritual() {
             }
         )
         .is_err());
-    // Run still requires the pinned root ritual only.
+    // Run accepts the pinned root and its pinned call-tree children, and refuses unrelated rituals (Minor 2).
     assert!(h.core.authorize(&who, &Act::Run { ritual: "p-parent" }).is_ok());
-    assert!(h.core.authorize(&who, &Act::Run { ritual: "p-child" }).is_err());
+    assert!(h.core.authorize(&who, &Act::Run { ritual: "p-child" }).is_ok());
+    assert!(h.core.authorize(&who, &Act::Run { ritual: "p-unrelated" }).is_err());
 }
 
 #[test]
@@ -5980,7 +5981,7 @@ fn every_save_path_checks_the_name() {
         d
     };
 
-    // 1. SaveSource::Inscribe
+    // 1. SaveSource::Inscribe (authorize called exactly once per call)
     let def_ins = make_def("target-inscribe");
     let eff_ins = crate::ritual::validate_with_cfg(
         &def_ins,
@@ -5989,6 +5990,7 @@ fn every_save_path_checks_the_name() {
         h.core.cfg.max_depth(),
     )
     .unwrap();
+    reset_authorize_calls();
     assert_eq!(
         h.core
             .save_ritual_as(
@@ -6004,6 +6006,8 @@ fn every_save_path_checks_the_name() {
             .exit,
         4
     );
+    assert_eq!(authorize_calls(), 1);
+    reset_authorize_calls();
     h.core
         .save_ritual_as(
             &allowed,
@@ -6015,8 +6019,9 @@ fn every_save_path_checks_the_name() {
             },
         )
         .unwrap();
+    assert_eq!(authorize_calls(), 1);
 
-    // 2. SaveSource::Session
+    // 2. SaveSource::Session (authorize called exactly once per call)
     let def_sess = make_def("target-session");
     let eff_sess = crate::ritual::validate_with_cfg(
         &def_sess,
@@ -6025,6 +6030,7 @@ fn every_save_path_checks_the_name() {
         h.core.cfg.max_depth(),
     )
     .unwrap();
+    reset_authorize_calls();
     assert_eq!(
         h.core
             .save_ritual_as(
@@ -6040,6 +6046,8 @@ fn every_save_path_checks_the_name() {
             .exit,
         4
     );
+    assert_eq!(authorize_calls(), 1);
+    reset_authorize_calls();
     let sess_res = h
         .core
         .save_ritual_as(
@@ -6052,9 +6060,10 @@ fn every_save_path_checks_the_name() {
             },
         )
         .unwrap();
+    assert_eq!(authorize_calls(), 1);
     assert_eq!(sess_res["session"], "sess-1");
 
-    // 3. SaveSource::Proposal
+    // 3. SaveSource::Proposal (authorize called exactly once per call)
     let prop = h
         .call(
             "propose_ritual",
@@ -6074,6 +6083,7 @@ fn every_save_path_checks_the_name() {
         )
         .unwrap();
     let prop_id = prop["id"].as_str().unwrap();
+    reset_authorize_calls();
     assert_eq!(
         h.core
             .save_ritual_as(&denied, super::inscribe::SaveSource::Proposal { id: prop_id })
@@ -6081,6 +6091,8 @@ fn every_save_path_checks_the_name() {
             .exit,
         4
     );
+    assert_eq!(authorize_calls(), 1);
+    reset_authorize_calls();
     let prop_ok = h
         .core
         .save_ritual_as(
@@ -6088,6 +6100,7 @@ fn every_save_path_checks_the_name() {
             super::inscribe::SaveSource::Proposal { id: prop_id },
         )
         .unwrap();
+    assert_eq!(authorize_calls(), 1);
     assert_eq!(prop_ok["status"], "accepted");
 
     // 4 & 5. SaveSource::ReliquaryInscribe and SaveSource::ReliquaryImport
@@ -6109,6 +6122,7 @@ fn every_save_path_checks_the_name() {
         crate::reliquary::sign_pack(&h.core.key, manifest)
     };
     let pack_inscribe = make_pack("target-req-inscribe");
+    reset_authorize_calls();
     assert_eq!(
         h.core
             .save_ritual_as(
@@ -6123,6 +6137,8 @@ fn every_save_path_checks_the_name() {
             .exit,
         4
     );
+    assert_eq!(authorize_calls(), 1);
+    reset_authorize_calls();
     h.core
         .save_ritual_as(
             &allowed,
@@ -6133,8 +6149,10 @@ fn every_save_path_checks_the_name() {
             },
         )
         .unwrap();
+    assert_eq!(authorize_calls(), 1);
 
     let pack_import = make_pack("target-req-import");
+    reset_authorize_calls();
     assert_eq!(
         h.core
             .save_ritual_as(
@@ -6149,6 +6167,8 @@ fn every_save_path_checks_the_name() {
             .exit,
         4
     );
+    assert_eq!(authorize_calls(), 1);
+    reset_authorize_calls();
     h.core
         .save_ritual_as(
             &allowed,
@@ -6159,6 +6179,7 @@ fn every_save_path_checks_the_name() {
             },
         )
         .unwrap();
+    assert_eq!(authorize_calls(), 1);
 
     // Proposal `occupied` check uses `pattern_covers` (N1's ritual-row reader).
     {
@@ -6304,11 +6325,63 @@ fn run_checks_whole_call_tree() {
             panic!("v1 calls grand-c which fam lacks");
         };
         assert_eq!(err.exit, 4, "v1 calls grand-c which fam lacks: {err:?}");
+        assert!(err.message.contains("grand-c"), "refusal should name missing child: {err:?}");
+    }
+
+    // Active org mode also checks the whole call tree for chartered operators.
+    h.call("familiar_revoke", json!({"name": "fam"})).unwrap();
+    let root = crate::keys::generate();
+    let admin_key = crate::keys::generate();
+    let op_key = crate::keys::generate();
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    h.call("org_admit", json!({"charter": admin_c})).unwrap();
+    let op_c = make_charter(
+        &root,
+        &root,
+        "op-root-only",
+        Kind::Summoner,
+        &op_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec!["root-a".into()],
+            grants: vec![],
+            rpc: vec!["invoke".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": op_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+    {
+        let _g = PrincipalGuard::enter(PrincipalId::Operator("op-root-only".into()));
+        let spec_org = Spec {
+            target: "root-a".into(),
+            version: Some(2),
+            ..Default::default()
+        };
+        let Err(err) = h.core.resolve(&spec_org) else {
+            panic!("org operator missing child-b in charter must be refused at run start");
+        };
+        assert_eq!(err.exit, 4, "{err:?}");
     }
 }
 
 #[test]
-fn chartered_operator_grant_atoms_checked_in_every_mode() {
+fn chartered_operator_grant_atoms_checked_in_org_mode() {
     let h = Home::new("");
     let root = crate::keys::generate();
     let op_key = crate::keys::generate();
@@ -6561,6 +6634,24 @@ fn chartered_operator_grant_atoms_checked_in_every_mode() {
         4,
         "grant_confirm with suspended /denied atom must be refused"
     );
+
+    // 5b. grant_confirm allow case: revoke /denied as owner so only /allowed is suspended,
+    // then `op` can confirm it.
+    h.call(
+        "revoke",
+        json!({
+            "ritual": "r-grant",
+            "scopes": [{"reagent": "file", "select": ["read_text"]}],
+            "on": {"root": "/denied"}
+        }),
+    )
+    .unwrap();
+    let confirmed = call_op(
+        "grant_confirm",
+        json!({"ritual": "r-grant", "expected_hash": v2_hash}),
+    )
+    .expect("grant_confirm with only covered /allowed atom must succeed");
+    assert_eq!(confirmed["approved"], true, "{confirmed}");
 }
 
 #[test]
@@ -6667,7 +6758,8 @@ fn grant_authorize_receives_effective_atoms() {
 
     // Operator re-grants with omitted hold & open_targets: handler defaults them
     // to the existing effective values (Never, true), so authorize(Act::Grant)
-    // receives the effective atom and allows it instead of falsely refusing.
+    // receives the effective atom (Never, true), NOT raw (Always, false).
+    super::principal::reset_last_grant_atoms();
     call_sec(
         "grant",
         json!({
@@ -6677,6 +6769,78 @@ fn grant_authorize_receives_effective_atoms() {
         }),
     )
     .expect("re-grant with defaulted effective atom must be allowed");
+    let captured = super::principal::last_grant_atoms()
+        .expect("authorize must have been called with Act::Grant");
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].hold, crate::ritual::Floor::Never);
+    assert!(captured[0].open_targets);
+
+    // Same effective-atom check on the `authority.grant` petition permit path:
+    let rev_key = crate::keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "rev", "role": "reviewer", "key": rev_key.public().text()}),
+    )
+    .unwrap();
+    let r_hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-eff' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let auth_pid = {
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        h.core
+            .propose(
+                "",
+                "r-eff",
+                "authority",
+                "authority.grant",
+                "grant",
+                &json!({
+                    "reagent": "file",
+                    "action": "write_text",
+                    "on": {"root": "/work"},
+                    "into": {},
+                    "ritual_hash": r_hash,
+                }),
+                None,
+                &[],
+                &json!({"reason": "re-grant"}),
+                &[],
+                None,
+                false,
+                None,
+                None,
+                &[],
+            )
+            .unwrap()
+    };
+    super::principal::reset_last_grant_atoms();
+    let nonce = new_nonce();
+    let pet_req = seal_request(
+        &rev_key,
+        &h.core.key.public().id(),
+        "petition_decide",
+        &json!({"ids": [&auth_pid], "permit": true}),
+        now_ms(),
+        &nonce,
+    );
+    let pet_reply = h.core.handle_signed(&pet_req);
+    let pet_dec = open_reply(&pet_reply, &h.core.key.public(), &nonce)
+        .expect("reply should verify")
+        .expect("reviewer permitting authority.grant on existing (Never, open) scope should succeed");
+    assert_eq!(pet_dec["decided"][0]["status"], "applied", "{pet_dec}");
+    let pet_captured = super::principal::last_grant_atoms()
+        .expect("petition permit must pass effective atoms to authorize(Act::Grant)");
+    assert_eq!(pet_captured.len(), 1);
+    assert_eq!(pet_captured[0].hold, crate::ritual::Floor::Never);
+    assert!(pet_captured[0].open_targets);
 
     // Operator granting a NEW write scope with omitted hold defaults to Floor::Always -> allowed.
     let granted = call_sec(
@@ -6761,4 +6925,528 @@ fn authorize_agent_op_delegates_to_shared_op_check() {
         )
         .expect("agent op should pass shared op check");
     assert_eq!(allowed.len(), 1);
+
+    // Refusal cases: Agent still refuses privileged acts (Save, Grant, ReadPath, Pact).
+    assert_eq!(
+        h.core
+            .authorize(&PrincipalId::Agent, &Act::Save { ritual: "r-ok" })
+            .unwrap_err()
+            .exit,
+        4
+    );
+    assert_eq!(
+        h.core
+            .authorize(
+                &PrincipalId::Agent,
+                &Act::Grant {
+                    ritual: "r-ok",
+                    atoms: &grants,
+                },
+            )
+            .unwrap_err()
+            .exit,
+        4
+    );
+    assert_eq!(
+        h.core
+            .authorize(
+                &PrincipalId::Agent,
+                &Act::ReadPath {
+                    path: std::path::Path::new("/etc/hosts"),
+                },
+            )
+            .unwrap_err()
+            .exit,
+        4
+    );
+    assert_eq!(
+        h.core
+            .authorize(&PrincipalId::Agent, &Act::Pact { name: "p-ok" })
+            .unwrap_err()
+            .exit,
+        4
+    );
+}
+
+#[test]
+fn org_authority_grant_permit_requires_grant_rpc() {
+    // Fix 1 I1: in Active org mode, permitting an `authority.grant` petition
+    // requires OrgPerm::Rpc("grant") in addition to `petition_decide` and
+    // covering grant patterns.
+    let h = Home::new("");
+    let root = crate::keys::generate();
+    let admin_key = crate::keys::generate();
+    let decider_key = crate::keys::generate();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "r-auth",
+            "mana": {"requests": 0, "time": "1m"},
+            "requires": [{"reagent": "file", "action": "read_text", "on": {"root": "/allowed"}}],
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let r_hash: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT hash FROM rituals WHERE name='r-auth' ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    h.call("org_admit", json!({"charter": admin_c})).unwrap();
+    // Charter has `petition_decide` and covering grant patterns, but NO `grant` rpc.
+    let decider_c = make_charter(
+        &root,
+        &root,
+        "no-grant-rpc",
+        Kind::Summoner,
+        &decider_key,
+        Custody::Device,
+        "root",
+        None,
+        Scope {
+            rituals: vec!["r-auth".into()],
+            grants: vec![GrantPattern {
+                ritual: "r-auth".into(),
+                reagent: "file".into(),
+                action: "read_text".into(),
+                on: BTreeMap::from([("root".into(), "/allowed".into())]),
+                into: BTreeMap::new(),
+            }],
+            rpc: vec!["petition_decide".into()],
+        },
+        1,
+    );
+    h.call("org_admit", json!({"charter": decider_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+
+    let pid = {
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        h.core
+            .propose(
+                "",
+                "r-auth",
+                "authority",
+                "authority.grant",
+                "grant",
+                &json!({
+                    "reagent": "file",
+                    "action": "read_text",
+                    "on": {"root": "/allowed"},
+                    "into": {},
+                    "ritual_hash": r_hash,
+                }),
+                None,
+                &[],
+                &json!({"reason": "missing authority"}),
+                &[],
+                None,
+                false,
+                None,
+                None,
+                &[],
+            )
+            .unwrap()
+    };
+
+    let nonce = new_nonce();
+    let req = seal_request(
+        &decider_key,
+        &h.core.key.public().id(),
+        "petition_decide",
+        &json!({"ids": [&pid], "permit": true}),
+        now_ms(),
+        &nonce,
+    );
+    let reply = h.core.handle_signed(&req);
+    let err = open_reply(&reply, &h.core.key.public(), &nonce)
+        .expect("reply should verify")
+        .expect_err("charter without rpc `grant` must be refused on authority.grant permit");
+    assert_eq!(err.exit, 4, "{err:?}");
+    let status: String = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM petitions WHERE id=?1",
+            params![&pid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "pending", "refused permit must leave petition pending");
+}
+
+#[test]
+fn migration_16_adds_pinned_children_to_single_owner_familiars_and_refuses_new_missing_child() {
+    // Fix 1 I4 (Settled #7 migration):
+    // (a) Pre-16 DB with a familiar allowed only `root-a` (which pins `child-b` -> `grand-c`)
+    //     gets the pinned children added during migration 16, logged, and keeps running.
+    // (b) A familiar created after upgrade with only `root-a` is refused at run start
+    //     naming the missing child.
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "grand-c",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "child-b",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "call-c",
+                "ritual": "grand-c",
+                "arguments": {}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "root-a",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "call-b",
+                "ritual": "child-b",
+                "arguments": {}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call("familiar_new", json!({"name": "legacy-fam"})).unwrap();
+    h.call(
+        "familiar_allow",
+        json!({"name": "legacy-fam", "rituals": ["root-a"]}),
+    )
+    .unwrap();
+
+    // Simulate a pre-16 DB and restart Home to trigger migration 16.
+    {
+        let db = h.core.db.lock().unwrap();
+        db.pragma_update(None, "user_version", 13i64).unwrap();
+    }
+    let h = h.restart();
+    let core = &h.core;
+    let log = super::last_migration_16_log().expect("migration 16 should log added child rituals");
+    assert!(log.contains("legacy-fam"), "log should name familiar: {log}");
+    assert!(log.contains("child-b"), "log should name child-b: {log}");
+    assert!(log.contains("grand-c"), "log should name grand-c: {log}");
+
+    // (a) Migrated familiar still resolves `root-a` after upgrade.
+    let spec = Spec {
+        target: "root-a".into(),
+        caller: "familiar:legacy-fam".into(),
+        ..Default::default()
+    };
+    {
+        let _g = PrincipalGuard::enter(PrincipalId::Familiar("legacy-fam".into()));
+        assert!(
+            core.resolve(&spec).is_ok(),
+            "migrated familiar should still resolve root-a"
+        );
+    }
+
+    // (b) Familiar created after upgrade listing only `root-a` is refused, naming `child-b`.
+    {
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        core.dispatch("familiar_new", json!({"name": "new-fam"})).unwrap();
+        core.dispatch(
+            "familiar_allow",
+            json!({"name": "new-fam", "rituals": ["root-a"]}),
+        )
+        .unwrap();
+    }
+    {
+        let _g = PrincipalGuard::enter(PrincipalId::Familiar("new-fam".into()));
+        let new_spec = Spec {
+            target: "root-a".into(),
+            caller: "familiar:new-fam".into(),
+            ..Default::default()
+        };
+        let Err(err) = core.resolve(&new_spec) else {
+            panic!("new familiar missing child-b must be refused at run start");
+        };
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(
+            err.message.contains("child-b"),
+            "refusal must name missing child `child-b`: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn stored_grant_ops_do_not_apply_floor_lowering_to_inconsistent_legacy_holds() {
+    // Fix 1 Minor 3 (promoted): revoke, ritual_remove, and grant_list must not
+    // apply `atom_lowers_or_opens` to stored rows, even with inconsistent legacy
+    // holds across hashes.
+    let h = Home::new("");
+    let sec_key = crate::keys::generate();
+    let aud_key = crate::keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "sec", "role": "security_admin", "key": sec_key.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "operator_add",
+        json!({"name": "aud", "role": "auditor", "key": aud_key.public().text()}),
+    )
+    .unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "r-legacy",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s1",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"v": 1}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "r-legacy",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s2",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"v": 2}}
+            }],
+            "return": {"ok": true}
+        }),
+        true,
+    );
+    let (h1, h2): (String, String) = {
+        let db = h.core.db.lock().unwrap();
+        let h1 = db
+            .query_row(
+                "SELECT hash FROM rituals WHERE name='r-legacy' AND version=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let h2 = db
+            .query_row(
+                "SELECT hash FROM rituals WHERE name='r-legacy' AND version=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (h1, h2)
+    };
+
+    // Insert inconsistent legacy holds for the same scope across v1 (Never) and v2 (Always).
+    let g_never = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::from([("root".into(), "/work".into())]),
+        into: BTreeMap::new(),
+        hold: crate::ritual::Floor::Never,
+        open_targets: false,
+    };
+    let g_always = Grant {
+        hold: crate::ritual::Floor::Always,
+        ..g_never.clone()
+    };
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-legacy', ?1, 1, ?2)",
+            params![serde_json::to_string(&g_never).unwrap(), h1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-legacy', ?1, 2, ?2)",
+            params![serde_json::to_string(&g_always).unwrap(), h2],
+        )
+        .unwrap();
+    }
+
+    let signed = |key: &crate::keys::Keypair, method: &str, params: Value| -> Result<Value, RpcErr> {
+        let nonce = new_nonce();
+        let req = seal_request(key, &h.core.key.public().id(), method, &params, now_ms(), &nonce);
+        let reply = h.core.handle_signed(&req);
+        open_reply(&reply, &h.core.key.public(), &nonce).expect("reply should verify")
+    };
+
+    // 1. grant_list as auditor must NOT hide the Never row.
+    let listed = signed(&aud_key, "grant_list", json!({"ritual": "r-legacy"})).unwrap();
+    assert_eq!(
+        listed["grants"].as_array().unwrap().len(),
+        2,
+        "grant_list must not hide inconsistent legacy Never row: {listed}"
+    );
+
+    // 2. ritual_remove of v1 (removing the Never row, leaving v2's Always row)
+    //    does not lower the floor and must NOT be refused for security_admin.
+    signed(&sec_key, "ritual_remove", json!({"name": "r-legacy", "version": 1}))
+        .expect("ritual_remove of legacy Never row must not be falsely blocked by atom_lowers_or_opens");
+
+    // 3. Re-insert v1's Never row on a fresh ritual and revoke both rows as security_admin.
+    h.inscribe_def(
+        json!({
+            "ritual": "r-rev",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s1",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"v": 1}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-rev', ?1, 1, 'old-h')",
+            params![serde_json::to_string(&g_never).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('r-rev', ?1, 2, 'cur-h')",
+            params![serde_json::to_string(&g_always).unwrap()],
+        )
+        .unwrap();
+    }
+    signed(
+        &sec_key,
+        "revoke",
+        json!({
+            "ritual": "r-rev",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": "/work"}
+        }),
+    )
+    .expect("revoke of inconsistent legacy rows must not be falsely blocked by atom_lowers_or_opens");
+}
+
+#[test]
+fn call_tree_includes_missing_child_and_fails_closed() {
+    // Fix 1 Minor 1: `call_tree` includes a child name even when loading it fails,
+    // so run-start authorization fails closed on the missing child name.
+    let h = Home::new("");
+    let def: crate::ritual::Ritual = serde_json::from_value(json!({
+        "language_version": 1,
+        "ritual": "orphan-root",
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "call-missing",
+            "ritual": "ghost-child",
+            "arguments": {}
+        }],
+        "return": {"ok": true}
+    }))
+    .unwrap();
+    let tree = h.core.call_tree(&def);
+    assert!(
+        tree.iter().any(|n| n == "ghost-child"),
+        "call_tree must include unloaded child name: {tree:?}"
+    );
+}
+
+#[test]
+fn non_owner_principal_recorded_on_rite_stage_summon() {
+    // Fix 1 Minor 6: restore coverage that a non-owner principal is recorded
+    // on rite stage summons (via `rite_advance` after owner starts the rite).
+    let h = Home::new("");
+    let op_key = crate::keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "rite-adv", "role": "agent_runner", "key": op_key.public().text()}),
+    )
+    .unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "rite-step",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{
+                "id": "s",
+                "operation": "data.merge",
+                "arguments": {"left": {}, "right": {"ok": true}}
+            }],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let rite_file = h.root.join("non-owner.rite.yaml");
+    std::fs::write(
+        &rite_file,
+        "rite: non-owner-rite\nstages:\n  - id: s0\n    ritual: rite-step\n    gate:\n      type: owner\n  - id: s1\n    ritual: rite-step\n    after: [s0]\n",
+    )
+    .unwrap();
+    let started = h
+        .call("rite_start", json!({"file": rite_file.to_str().unwrap()}))
+        .unwrap();
+    let rite_id = started["id"].as_str().unwrap();
+    let gate_pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let gate_pid = gate_pets[0]["id"].as_str().unwrap();
+    h.call("petition_decide", json!({"ids": [gate_pid], "permit": true}))
+        .unwrap();
+
+    let nonce = new_nonce();
+    let req = seal_request(
+        &op_key,
+        &h.core.key.public().id(),
+        "rite_advance",
+        &json!({"rite": rite_id}),
+        now_ms(),
+        &nonce,
+    );
+    let reply = h.core.handle_signed(&req);
+    let advanced = open_reply(&reply, &h.core.key.public(), &nonce)
+        .expect("reply should verify")
+        .expect("rite_advance by operator should succeed");
+    let s1_summon = advanced["stages"][1]["summon"].as_str().unwrap();
+    let recorded: Option<String> = h
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT principal_id FROM summons WHERE id=?1",
+            params![s1_summon],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded.as_deref(), Some("operator:rite-adv"));
 }

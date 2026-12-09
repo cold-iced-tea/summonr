@@ -367,6 +367,90 @@ impl Core {
         self.grant_for_hash_checked(p, expected_hash, false)
     }
 
+    /// Single source of truth for resolving effective grant atoms against stored
+    /// grants in `db` (applying `hold` and `open_targets` defaulting across all
+    /// hashes of `p.ritual`). Returns `(all_rows, effective_priors, all_have_current_row)`.
+    #[allow(clippy::type_complexity)]
+    fn resolve_effective_grant_atoms_in(
+        db: &Connection,
+        p: &requests::Grant,
+        latest_hash: Option<&str>,
+        atoms: &mut [Grant],
+    ) -> Result<
+        (
+            Vec<(String, Grant, Option<String>, i64)>,
+            Vec<Option<(ritual::Floor, bool)>>,
+            bool,
+        ),
+        RpcErr,
+    > {
+        let ritual = p.ritual.as_str();
+        let all_rows: Vec<(String, Grant, Option<String>, i64)> = {
+            let mut st = db
+                .prepare("SELECT grant_json, ritual_hash, created FROM grants WHERE ritual=?1")
+                .map_err(storage_error)?;
+            let rows = st
+                .query_map(params![ritual], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(storage_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (raw, rhash, created) = row.map_err(storage_error)?;
+                if let Ok(parsed) = serde_json::from_str::<Grant>(&raw) {
+                    out.push((raw, parsed, rhash, created));
+                }
+            }
+            out
+        };
+        let current_existing: Vec<&Grant> = match latest_hash {
+            Some(h) => all_rows
+                .iter()
+                .filter(|(_, _, rhash, _)| rhash.as_deref() == Some(h))
+                .map(|(_, parsed, _, _)| parsed)
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut effective_priors: Vec<Option<(ritual::Floor, bool)>> = Vec::with_capacity(atoms.len());
+        let mut all_have_current_row = !atoms.is_empty();
+        for g in atoms.iter_mut() {
+            let has_current = current_existing.iter().any(|e| e.same_scope(g));
+            if !has_current {
+                all_have_current_row = false;
+            }
+            let same_scope_rows: Vec<&Grant> = all_rows
+                .iter()
+                .map(|(_, parsed, _, _)| parsed)
+                .filter(|parsed| parsed.same_scope(g))
+                .collect();
+            let eff_prior = if same_scope_rows.is_empty() {
+                None
+            } else {
+                let max_hold = same_scope_rows
+                    .iter()
+                    .map(|r| r.hold)
+                    .max()
+                    .unwrap_or(ritual::Floor::Never);
+                let all_open = same_scope_rows.iter().all(|r| r.open_targets);
+                Some((max_hold, all_open))
+            };
+            if let Some((eff_hold, eff_open)) = eff_prior {
+                if p.hold.is_none() && has_current {
+                    g.hold = eff_hold;
+                }
+                if p.open_targets.is_none() {
+                    g.open_targets = eff_open;
+                }
+            }
+            effective_priors.push(eff_prior);
+        }
+        Ok((all_rows, effective_priors, all_have_current_row))
+    }
+
     /// Compute the effective grant atoms for `p` after the handler's `hold`
     /// and `open_targets` defaulting against existing stored grants on
     /// `p.ritual`. Used before calling `Core::authorize(Act::Grant { atoms })`
@@ -375,58 +459,10 @@ impl Core {
         &self,
         p: &requests::Grant,
     ) -> Result<Vec<Grant>, RpcErr> {
-        let ritual = p.ritual.as_str();
         let mut atoms = self.grant_atoms(p)?;
         let db = self.db.lock().unwrap();
-        let latest_hash = Store::ritual_in(&db, ritual, None)?.map(|(_, h, _)| h);
-        let all_rows: Vec<(Grant, Option<String>)> = {
-            let mut st = db
-                .prepare("SELECT grant_json, ritual_hash FROM grants WHERE ritual=?1")
-                .map_err(storage_error)?;
-            let rows = st
-                .query_map(params![ritual], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                })
-                .map_err(storage_error)?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (raw, rhash) = row.map_err(storage_error)?;
-                if let Ok(parsed) = serde_json::from_str::<Grant>(&raw) {
-                    out.push((parsed, rhash));
-                }
-            }
-            out
-        };
-        let current_existing: Vec<&Grant> = match latest_hash.as_deref() {
-            Some(h) => all_rows
-                .iter()
-                .filter(|(_, rhash)| rhash.as_deref() == Some(h))
-                .map(|(parsed, _)| parsed)
-                .collect(),
-            None => Vec::new(),
-        };
-        for g in &mut atoms {
-            let has_current = current_existing.iter().any(|e| e.same_scope(g));
-            let same_scope_rows: Vec<&Grant> = all_rows
-                .iter()
-                .map(|(parsed, _)| parsed)
-                .filter(|parsed| parsed.same_scope(g))
-                .collect();
-            if !same_scope_rows.is_empty() {
-                let max_hold = same_scope_rows
-                    .iter()
-                    .map(|r| r.hold)
-                    .max()
-                    .unwrap_or(ritual::Floor::Never);
-                let all_open = same_scope_rows.iter().all(|r| r.open_targets);
-                if p.hold.is_none() && has_current {
-                    g.hold = max_hold;
-                }
-                if p.open_targets.is_none() {
-                    g.open_targets = all_open;
-                }
-            }
-        }
+        let latest_hash = Store::ritual_in(&db, p.ritual.as_str(), None)?.map(|(_, h, _)| h);
+        Self::resolve_effective_grant_atoms_in(&db, p, latest_hash.as_deref(), &mut atoms)?;
         Ok(atoms)
     }
 
@@ -460,69 +496,24 @@ impl Core {
                     "grants suspended after a change. Review with `allow {ritual} --confirm`."
                 )).with(json!({"current_hash": hash})));
             }
-            // Load every row for this ritual across all hashes so floor and
-            // open_targets comparisons use the cross-hash effective values
-            // (matching Store::grants) and stay consistent across hashes.
-            let all_rows: Vec<(String, Grant, Option<String>, i64)> = {
-                let mut st = tx
-                    .prepare("SELECT grant_json, ritual_hash, created FROM grants WHERE ritual=?1")
-                    .map_err(storage_error)?;
-                let rows = st
-                    .query_map(params![ritual], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(storage_error)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let (raw, rhash, created) = row.map_err(storage_error)?;
-                    if let Ok(parsed) = serde_json::from_str::<Grant>(&raw) {
-                        out.push((raw, parsed, rhash, created));
-                    }
-                }
-                out
-            };
+            // Resolve effective atoms inside the transaction using the exact
+            // same helper and refuse if concurrent grant changes caused drift
+            // from the atoms authorized above.
+            let (all_rows, effective_priors, all_have_current_row) =
+                Self::resolve_effective_grant_atoms_in(&tx, &p, Some(&hash), &mut atoms)?;
+            if atoms != effective_atoms {
+                return Err(RpcErr::conflict(
+                    "the ritual's grants changed while granting; retry",
+                ));
+            }
             let current_existing: Vec<&Grant> = all_rows
                 .iter()
                 .filter(|(_, _, rhash, _)| rhash.as_deref() == Some(hash.as_str()))
                 .map(|(_, parsed, _, _)| parsed)
                 .collect();
 
-            let mut effective_priors: Vec<Option<(ritual::Floor, bool)>> = Vec::with_capacity(atoms.len());
-            let mut all_have_current_row = !atoms.is_empty();
             let mut any_lowers_or_opens = false;
-            for g in &mut atoms {
-                let has_current = current_existing.iter().any(|e| e.same_scope(g));
-                if !has_current {
-                    all_have_current_row = false;
-                }
-                let same_scope_rows: Vec<&Grant> = all_rows
-                    .iter()
-                    .map(|(_, parsed, _, _)| parsed)
-                    .filter(|parsed| parsed.same_scope(g))
-                    .collect();
-                let eff_prior = if same_scope_rows.is_empty() {
-                    None
-                } else {
-                    let max_hold = same_scope_rows
-                        .iter()
-                        .map(|r| r.hold)
-                        .max()
-                        .unwrap_or(ritual::Floor::Never);
-                    let all_open = same_scope_rows.iter().all(|r| r.open_targets);
-                    Some((max_hold, all_open))
-                };
-                if let Some((eff_hold, eff_open)) = eff_prior {
-                    if p.hold.is_none() && has_current {
-                        g.hold = eff_hold;
-                    }
-                    if p.open_targets.is_none() {
-                        g.open_targets = eff_open;
-                    }
-                }
+            for (g, eff_prior) in atoms.iter().zip(effective_priors.iter().copied()) {
                 let is_write = reagent::is_write_effect(Some(&self.cfg), &g.reagent, &g.action);
                 let lowers_floor = match eff_prior {
                     Some((eff_hold, _)) => eff_hold > g.hold,
@@ -539,7 +530,6 @@ impl Core {
                         ));
                     }
                 }
-                effective_priors.push(eff_prior);
             }
             let is_pure_raise = all_have_current_row
                 && !p.confirm
@@ -648,7 +638,8 @@ impl Core {
         let actor = audit::current_actor();
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
-        self.authorize(&who, &principal::Act::Grant { ritual: name, atoms: &[] })?;
+        let gate = self.prepare_stored_grant_gate(&who)?;
+        Self::check_stored_grant_rows(&gate, name, &[])?;
         let ((version, hash, current), pending, open_steps) = {
             let db = self.db.lock().unwrap();
             if !actor.starts_with("local:")
@@ -686,13 +677,7 @@ impl Core {
             (current, pending, open_steps)
         };
         let pending_atoms: Vec<Grant> = pending.iter().map(|(g, _)| g.clone()).collect();
-        self.authorize(
-            &who,
-            &principal::Act::Grant {
-                ritual: name,
-                atoms: &pending_atoms,
-            },
-        )?;
+        Self::check_stored_grant_rows(&gate, name, &pending_atoms)?;
         let resolver = self.resolver();
         let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
             .map(|effects| effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>());
@@ -774,8 +759,9 @@ impl Core {
     pub(super) fn grant_list(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let p: requests::GrantList = decode(p)?;
+        let gate = self.prepare_stored_grant_gate(&who)?;
         if let Some(ritual) = p.ritual.as_deref() {
-            self.authorize(&who, &principal::Act::Grant { ritual, atoms: &[] })?;
+            Self::check_stored_grant_rows(&gate, ritual, &[])?;
         }
         let mut grants = {
             let db = self.db.lock().unwrap();
@@ -790,14 +776,8 @@ impl Core {
             Store::standing_grants(&db, p.ritual.as_deref())?
         };
         grants.retain(|row| {
-            self.authorize(
-                &who,
-                &principal::Act::Grant {
-                    ritual: &row.ritual,
-                    atoms: std::slice::from_ref(&row.grant),
-                },
-            )
-            .is_ok()
+            Self::check_stored_grant_rows(&gate, &row.ritual, std::slice::from_ref(&row.grant))
+                .is_ok()
         });
         Ok(json!({"grants": grants}))
     }
@@ -901,13 +881,8 @@ impl Core {
                 .filter(|g| seen.insert(g.clone()))
                 .collect()
         };
-        self.authorize(
-            &who,
-            &principal::Act::Grant {
-                ritual,
-                atoms: &pre_hit,
-            },
-        )?;
+        let gate = self.prepare_stored_grant_gate(&who)?;
+        Self::check_stored_grant_rows(&gate, ritual, &pre_hit)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
         let actor = audit::current_actor();
