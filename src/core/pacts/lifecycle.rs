@@ -181,13 +181,21 @@ impl Core {
         if taken(wanted) { format!("{wanted}-{}", &id[..8]) } else { wanted.to_string() }
     }
 
-    pub(super) fn insert_pact(&self, id: &str, name: &str, peer: &str, side: &str, t: &Terms) -> Result<(), RpcErr> {
+    pub(super) fn insert_pact(
+        &self,
+        id: &str,
+        name: &str,
+        peer: &str,
+        side: &str,
+        t: &Terms,
+        agreed_by: Option<&str>,
+    ) -> Result<(), RpcErr> {
         self.db
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO pacts (id, name, peer, side, terms, state, created) VALUES (?1, ?2, ?3, ?4, ?5, 'offered', ?6)",
-                params![id, name, peer, side, pact::terms_bytes(t), now_ms()],
+                "INSERT INTO pacts (id, name, peer, side, terms, state, created, agreed_by) VALUES (?1, ?2, ?3, ?4, ?5, 'offered', ?6, ?7)",
+                params![id, name, peer, side, pact::terms_bytes(t), now_ms(), agreed_by],
             )
             .map_err(|e| match e {
                 rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => RpcErr::conflict("this pact or its name already exists here"),
@@ -215,14 +223,18 @@ impl Core {
         if self.pinned_peer(&peer)?.id() != self.other_key(&t)?.id() {
             return Err(RpcErr::invalid(format!("peer `{peer}` is not the other core these terms name")));
         }
+        let mut agreed_by: Option<String> = None;
         if side == "callee" {
             self.validate_on_callee(&t)?;
+            let offerer = super::principal::require_principal()?;
+            self.authorize_pact_agreer(&offerer, &t)?;
+            agreed_by = Some(offerer.to_string());
         }
         self.validate_acceptance(&t)?;
         self.check_revision(&t)?;
         let id = pact::pact_id(&t);
         let name = self.unique_name(name.as_deref().unwrap_or(&t.pact), &id);
-        self.insert_pact(&id, &name, &peer, side, &t)?;
+        self.insert_pact(&id, &name, &peer, side, &t, agreed_by.as_deref())?;
         let data = serde_json::to_value(&t).expect("terms serialise");
         let entry = if side == "callee" {
             let mut db = self.db.lock().unwrap();
@@ -272,7 +284,7 @@ impl Core {
         self.check_revision(&t)?;
         if self.pact_row(&id).is_err() {
             let name = self.unique_name(&t.pact, &id);
-            self.insert_pact(&id, &name, &peer, side, &t)?;
+            self.insert_pact(&id, &name, &peer, side, &t, None)?;
         }
         self.receive(&id, entry, key)
     }
@@ -316,7 +328,7 @@ impl Core {
                 continue;
             }
             let name = self.unique_name(&t.pact, &id);
-            self.insert_pact(&id, &name, &peer, "caller", &t)?;
+            self.insert_pact(&id, &name, &peer, "caller", &t, None)?;
             self.receive(&id, &s, &peer_key)?;
             fetched += 1;
         }
@@ -337,10 +349,15 @@ impl Core {
             return Err(RpcErr::new("not_authorized", 4, "this core made the offer; the other party must agree or decline it"));
         }
         let t = terms_of(&self.db.lock().unwrap(), &row.id)?;
+        let mut agreed_by: Option<String> = None;
         let (kind, data) = match (agree, row.side.as_str()) {
             (true, "callee") => {
                 self.validate_acceptance(&t)?;
-                (Kind::Agree, json!({"rehearsal": self.validate_on_callee(&t)?}))
+                let rehearsal = self.validate_on_callee(&t)?;
+                let agreer = super::principal::require_principal()?;
+                self.authorize_pact_agreer(&agreer, &t)?;
+                agreed_by = Some(agreer.to_string());
+                (Kind::Agree, json!({"rehearsal": rehearsal}))
             }
             (true, _) => {
                 self.validate_acceptance(&t)?;
@@ -362,7 +379,7 @@ impl Core {
                     return Err(RpcErr::conflict(format!("pact `{}` is {current}, not offered", row.name)));
                 }
                 let s = append_own(&tx, &self.key, &row.id, kind, None, data)?;
-                self.apply_pact_agreement(&tx, &row.id, kind, &s.hash, &audit::current_actor())?;
+                self.apply_pact_agreement(&tx, &row.id, kind, &s.hash, &audit::current_actor(), agreed_by.as_deref())?;
                 tx.commit().map_err(sql)?;
                 s
             };
@@ -440,7 +457,13 @@ impl Core {
 
     /// Apply an agreement decision in the transaction that stores its signed entry.
     pub(super) fn apply_pact_agreement(
-        &self, tx: &rusqlite::Transaction, pact: &str, kind: Kind, hash: &str, actor: &str,
+        &self,
+        tx: &rusqlite::Transaction,
+        pact: &str,
+        kind: Kind,
+        hash: &str,
+        actor: &str,
+        agreed_by: Option<&str>,
     ) -> Result<(), RpcErr> {
         let (state, action) = match kind {
             Kind::Agree => ("agreed", "pact.agree"),
@@ -448,8 +471,8 @@ impl Core {
             _ => return Ok(()),
         };
         let changed = tx.execute(
-            "UPDATE pacts SET state=?2 WHERE id=?1 AND state='offered'",
-            params![pact, state],
+            "UPDATE pacts SET state=?2, agreed_by=COALESCE(?3, agreed_by) WHERE id=?1 AND state='offered'",
+            params![pact, state, agreed_by],
         ).map_err(sql)?;
         if changed != 0 {
             audit::append_audit_tx(tx, &self.key, actor, action, pact, "ok",
@@ -478,7 +501,7 @@ impl Core {
                 params![pact, s.hash], |r| r.get(0),
             ).optional().map_err(sql)?.flatten();
             let actor = requested_by.unwrap_or_else(|| format!("core:{}", e.by));
-            self.apply_pact_agreement(&tx, pact, e.kind, &s.hash, &actor)?;
+            self.apply_pact_agreement(&tx, pact, e.kind, &s.hash, &actor, None)?;
         }
         tx.execute("DELETE FROM pact_outbox WHERE pact=?1 AND hash=?2", params![pact, s.hash]).map_err(sql)?;
         tx.commit().map_err(sql)?;

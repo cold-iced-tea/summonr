@@ -262,7 +262,7 @@ impl Core {
             if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Duplicate) {
                 let e: Entry = serde_json::from_str(&entry.bytes)
                     .map_err(|e| RpcErr::invalid(e.to_string()))?;
-                self.apply_pact_agreement(&tx, pact, e.kind, &entry.hash, &format!("core:{}", e.by))?;
+                self.apply_pact_agreement(&tx, pact, e.kind, &entry.hash, &format!("core:{}", e.by), None)?;
             }
             tx.commit().map_err(sql)?;
             outcome

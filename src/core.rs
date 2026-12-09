@@ -1253,12 +1253,17 @@ impl Core {
     fn invoke(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let spec: Spec = decode(p)?;
         Self::check_path_target(&spec.target, &spec.caller)?;
-        self.invoke_spec(spec, None)
+        self.invoke_spec(spec, None, None)
     }
 
     /// An embedded definition is passed only by the core's pact acceptance
     /// path. RPC callers resolve a target and can never supply this value.
-    fn invoke_spec(self: &Arc<Self>, spec: Spec, embedded: Option<Ritual>) -> Result<Value, RpcErr> {
+    fn invoke_spec(
+        self: &Arc<Self>,
+        spec: Spec,
+        embedded: Option<Ritual>,
+        on_behalf: Option<principal::PrincipalId>,
+    ) -> Result<Value, RpcErr> {
         if signed::is_agent(&spec.caller) && (spec.record.is_some() || spec.replay.is_some())
         {
             return Err(RpcErr::new(
@@ -1319,12 +1324,15 @@ impl Core {
             }
         }
         self.admit()?;
-        let r = if let Some(def) = embedded {
+        let mut r = if let Some(def) = embedded {
             let hash = ritual::content_hash(&def);
             self.resolve_definition(&spec, def, 0, hash, false)?
         } else {
             self.resolve(&spec)?
         };
+        if let Some(behalf) = on_behalf {
+            r.on_behalf = Some(behalf);
+        }
         if let Err(mut e) = Self::check_authority(&r) {
             if spec.petition_missing && !r.missing.is_empty() {
                 let pids = self.propose_missing_authority(&r)?;
@@ -2189,8 +2197,9 @@ fn migrate_schema(
 /// - Child `summons` and `petitions` walk `parent` to the root summon (like
 ///   `Core::owner_of`) and inherit the root's `principal_id` and `on_behalf`
 ///   (never `"owner"` for a child of a non-owner or orphaned run).
-/// - `jobs.creator`, `rites.starter`, and `pacts.agreed_by` stay `NULL` for
-///   existing rows, where `NULL` means "recorded before principals".
+/// - `pacts.agreed_by` is backfilled to `"owner"` for existing rows.
+/// - `jobs.creator` and `rites.starter` stay `NULL` for existing rows, where
+///   `NULL` means "recorded before principals".
 fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "summons", "principal_id", "TEXT")?;
     add_column(tx, "summons", "on_behalf", "TEXT")?;
@@ -2199,6 +2208,11 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "jobs", "creator", "TEXT")?;
     add_column(tx, "rites", "starter", "TEXT")?;
     add_column(tx, "pacts", "agreed_by", "TEXT")?;
+    tx.execute(
+        "UPDATE pacts SET agreed_by=?1 WHERE agreed_by IS NULL",
+        params![principal::PrincipalId::Owner.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
 
     struct SummonRow {
         parent: Option<String>,

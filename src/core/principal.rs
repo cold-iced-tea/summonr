@@ -881,31 +881,42 @@ impl Core {
 
     /// Full callee-side pact liveness check: callee row by exact name,
     /// `state == "agreed"` (or `"superseded"` when `allow_superseded` is true
-    /// for already-open calls finishing `Act::Op` / `Act::Model`), unexpired,
-    /// and key-based verification against `other_key(terms)` when a
-    /// counterparty connection key is present.
-    fn live_callee_pact_terms(
+    /// for already-open calls finishing `Act::Op` / `Act::Model`), valid
+    /// `agreed_by` principal (never `Pact(_)`), unexpired, and key-based
+    /// verification against `other_key(terms)` when a counterparty connection
+    /// key is present.
+    fn live_callee_pact(
         &self,
         name: &str,
         allow_superseded: bool,
-    ) -> Result<crate::pact::Terms, RpcErr> {
-        let row: Option<(String, String)> = self
+    ) -> Result<(crate::pact::Terms, PrincipalId), RpcErr> {
+        let row: Option<(String, String, Option<String>)> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT id, state FROM pacts WHERE name=?1 AND side='callee'",
+                "SELECT id, state, agreed_by FROM pacts WHERE name=?1 AND side='callee'",
                 params![name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| deny(format!("cannot read pact `{name}`: {e}")))?;
-        let Some((id, state)) = row else {
+        let Some((id, state, agreed_by_raw)) = row else {
             return Err(deny(format!("callee pact `{name}` is not active")));
         };
         let state_ok = state == "agreed" || (allow_superseded && state == "superseded");
         if !state_ok {
             return Err(deny(format!("pact `{name}` is {state}, not agreed")));
+        }
+        let agreer = match agreed_by_raw.as_deref() {
+            Some(raw) => PrincipalId::parse(raw)
+                .ok_or_else(|| deny(format!("pact `{name}` has unparseable agreer `{raw}`")))?,
+            None => return Err(deny(format!("pact `{name}` has no recorded agreer"))),
+        };
+        if matches!(agreer, PrincipalId::Pact(_)) {
+            return Err(deny(format!(
+                "pact `{name}` cannot be agreed by a pact principal"
+            )));
         }
         let terms = {
             let db = self.db.lock().unwrap();
@@ -925,7 +936,30 @@ impl Core {
         if crate::pact::expires_ms(&terms.expires).map_or(true, |e| super::now_ms() > e) {
             return Err(deny(format!("pact `{name}` has expired")));
         }
-        Ok(terms)
+        Ok((terms, agreer))
+    }
+
+    /// Check that `agreer` currently has authority over the pinned ritual (and
+    /// its pinned call tree) and the pinned hash's standing grants (Settled #3).
+    pub(in crate::core) fn authorize_pact_agreer(
+        &self,
+        agreer: &PrincipalId,
+        t: &crate::pact::Terms,
+    ) -> Result<(), RpcErr> {
+        for ritual in self.pinned_call_tree(&t.ritual.name, &t.ritual.hash) {
+            self.authorize(agreer, &Act::Run { ritual: &ritual })?;
+        }
+        let grants = self
+            .grants_for(&t.ritual.name, &t.ritual.hash)
+            .map_err(|e| deny(e.message))?;
+        self.authorize(
+            agreer,
+            &Act::GrantStored {
+                ritual: &t.ritual.name,
+                atoms: &grants,
+            },
+        )?;
+        Ok(())
     }
 
     /// Authorize a pact principal (`pact:NAME`).
@@ -936,12 +970,11 @@ impl Core {
     ///   counterparty connection key that is a party (caller, callee, or
     ///   witness) to the named pact (any side or state; handlers keep their
     ///   own state checks).
-    /// - `Act::Rpc` for `pact_rehearse`, plus `Run`, `Op`, and `Model`,
-    ///   require a live, agreed, unexpired callee-side pact row (key-verified
-    ///   against `other_key` when a connection key is present).
-    ///
-    /// Note: Settled #3's meet with the agreer's scope is NOT performed here;
-    /// Task 7 wires it.
+    /// - `Act::Rpc` for `pact_rehearse` requires an admitted counterparty party
+    ///   key on a callee-side offered or agreed unexpired pact.
+    /// - `Run`, `Op`, and `Model` require a live, agreed, unexpired callee-side
+    ///   pact row (key-verified against `other_key` when a connection key is
+    ///   present), AND are met with the agreer's CURRENT authority (Settled #3).
     fn authorize_pact(&self, name: &str, act: &Act<'_>) -> Result<(), RpcErr> {
         match act {
             Act::Rpc {
@@ -1031,24 +1064,23 @@ impl Core {
                 "pact `{name}` is not authorized for rpc `{method}`"
             ))),
             Act::Run { ritual } => {
-                let terms = self.live_callee_pact_terms(name, false)?;
+                let (terms, agreer) = self.live_callee_pact(name, false)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
                 let in_tree = !ritual.contains('*')
                     && call_tree
                         .iter()
                         .any(|r| crate::scope::pattern_covers(r, ritual));
-                if in_tree {
-                    Ok(())
-                } else {
-                    Err(deny(format!(
+                if !in_tree {
+                    return Err(deny(format!(
                         "pact `{name}` pins `{}`, not `{ritual}`",
                         terms.ritual.name
-                    )))
+                    )));
                 }
+                self.authorize(&agreer, &Act::Run { ritual })
             }
             Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
-            Act::Model { ritual, .. } => {
-                let terms = self.live_callee_pact_terms(name, true)?;
+            Act::Model { ritual, model } => {
+                let (terms, agreer) = self.live_callee_pact(name, true)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
                 let in_tree = !ritual.contains('*')
                     && call_tree
@@ -1067,7 +1099,7 @@ impl Core {
                         "pact `{name}` does not allow model requests"
                     )));
                 }
-                Ok(())
+                self.authorize(&agreer, &Act::Model { ritual, model })
             }
             Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::Save { .. }
@@ -1166,7 +1198,7 @@ impl Core {
                 }
             }
             PrincipalId::Pact(name) => {
-                let terms = self.live_callee_pact_terms(name, true)?;
+                let (terms, agreer) = self.live_callee_pact(name, true)?;
                 let call_tree = self.pinned_call_tree(&terms.ritual.name, &terms.ritual.hash);
                 let in_tree = !ritual.contains('*')
                     && call_tree
@@ -1178,6 +1210,7 @@ impl Core {
                         terms.ritual.name
                     )));
                 }
+                let agreer_check = self.prepare_op_check(&agreer, ritual, effect)?;
                 if effect == "pure" {
                     return Ok(OpCheck::AllowAll);
                 }
@@ -1192,6 +1225,7 @@ impl Core {
                 Ok(OpCheck::PactGrants {
                     name: name.clone(),
                     standing,
+                    agreer: Box::new(agreer_check),
                 })
             }
         }
@@ -1232,16 +1266,19 @@ impl Core {
                     RbacDecision::Deny { reason } => Err(deny(reason)),
                 }
             }
-            OpCheck::PactGrants { name, standing } => {
+            OpCheck::PactGrants {
+                name,
+                standing,
+                agreer,
+            } => {
                 let norm = normalize_grant(need);
-                if standing.iter().any(|g| g.covers(&norm)) {
-                    Ok(())
-                } else {
-                    Err(deny(format!(
+                if !standing.iter().any(|g| g.covers(&norm)) {
+                    return Err(deny(format!(
                         "pact `{name}` lacks standing grant for `{}.{}`",
                         need.reagent, need.action
-                    )))
+                    )));
                 }
+                self.check_op_grant(agreer, ritual, need, effect)
             }
         }
     }
@@ -1475,5 +1512,6 @@ enum OpCheck {
     PactGrants {
         name: String,
         standing: Vec<Grant>,
+        agreer: Box<OpCheck>,
     },
 }

@@ -747,7 +747,7 @@ fn insert_agreed_pact(
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO pacts (id, name, peer, side, state, terms, created) VALUES (?1, ?2, 'peer-a', 'callee', 'agreed', ?3, ?4)",
+            "INSERT INTO pacts (id, name, peer, side, state, terms, created, agreed_by) VALUES (?1, ?2, 'peer-a', 'callee', 'agreed', ?3, ?4, 'owner')",
             params![id, pact_name, terms_json, now_ms()],
         )
         .unwrap();
@@ -3176,7 +3176,11 @@ fn migration_backfills_run_principals() {
     let pact_agreed_by: Option<String> = db
         .query_row("SELECT agreed_by FROM pacts WHERE id='pact-old'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(pact_agreed_by, None, "existing pacts.agreed_by must stay NULL");
+    assert_eq!(
+        pact_agreed_by.as_deref(),
+        Some("owner"),
+        "existing pacts.agreed_by must be backfilled to owner"
+    );
 }
 
 #[test]
