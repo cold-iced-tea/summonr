@@ -648,6 +648,72 @@ mod tests {
             assert!(!serialized.contains("Hearth"));
         }
     }
+
+    #[test]
+    fn refused_or_unavailable_possession_list_gives_no_possessions_and_no_error() {
+        for err_msg in ["unknown method: possession_list", "permission denied"] {
+            let snap = nucleus_with(|method, _| match method {
+                "ping" => Ok(json!({"active": 0, "ended": 0, "petitions": 0})),
+                "chain_head" => Ok(json!({"seq": 0, "count": 0, "hash": ""})),
+                "possession_list" => Err(err_msg.to_owned()),
+                _ => Ok(json!([])),
+            })
+            .expect("possession_list failure must not fail nucleus poll");
+            assert!(snap.possessions.is_empty());
+        }
+    }
+
+    #[test]
+    fn possession_list_keeps_only_live_entries_and_program_basename() {
+        let snap = nucleus_with(|method, _| match method {
+            "ping" => Ok(json!({"active": 0, "ended": 0, "petitions": 0})),
+            "chain_head" => Ok(json!({"seq": 0, "count": 0, "hash": ""})),
+            "possession_list" => Ok(json!([
+                {
+                    "id": "po-live-argv",
+                    "familiar": "bram",
+                    "os_user": "agent-bram",
+                    "argv": ["/usr/bin/agy", "--continue", "--secret", "token"],
+                    "pid": 4242,
+                    "started_ms": 1_700_000_000_000i64,
+                    "ended_ms": null
+                },
+                {
+                    "id": "po-live-cmd",
+                    "familiar": "cinder",
+                    "command": "/usr/bin/agy --continue",
+                    "pid": 4243,
+                    "started_ms": 1_700_000_000_100i64,
+                    "ended_ms": null
+                },
+                {
+                    "id": "po-ended",
+                    "familiar": "dusk",
+                    "argv": ["/usr/local/bin/claude", "-c"],
+                    "pid": 4244,
+                    "started_ms": 1_700_000_000_200i64,
+                    "ended_ms": 1_700_000_001_000i64
+                }
+            ])),
+            _ => Ok(json!([])),
+        })
+        .unwrap();
+        assert_eq!(
+            snap.possessions,
+            vec![
+                NucleusPossession {
+                    familiar: "bram".into(),
+                    program: "agy".into(),
+                    started_ms: 1_700_000_000_000,
+                },
+                NucleusPossession {
+                    familiar: "cinder".into(),
+                    program: "agy".into(),
+                    started_ms: 1_700_000_000_100,
+                },
+            ]
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -759,6 +825,13 @@ pub struct WitnessRecord {
     pub forks: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NucleusPossession {
+    pub familiar: String,
+    pub program: String,
+    pub started_ms: i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NucleusSnapshot {
     pub active_count: u64,
@@ -770,6 +843,51 @@ pub struct NucleusSnapshot {
     pub petitions: Vec<NucleusPetition>,
     pub chain: ChainHead,
     pub witnesses: Vec<WitnessRecord>,
+    pub possessions: Vec<NucleusPossession>,
+}
+
+/// Extract only the executable's basename from a command path or command line,
+/// stripping directory components and arguments.
+pub fn program_basename(raw: &str) -> Option<String> {
+    let token = raw.split_whitespace().next()?;
+    let name = Path::new(token).file_name()?.to_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(crate::sanitize::escape_single_line(name))
+}
+
+fn parse_live_possession(row: &Value) -> Option<NucleusPossession> {
+    if row.get("ended_ms").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    if row
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "live")
+    {
+        return None;
+    }
+    let familiar = row["familiar"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let raw_cmd = row["argv"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .or_else(|| row["command"].as_str())?;
+    let program = program_basename(raw_cmd)?;
+    let started_ms = row["started_ms"]
+        .as_i64()
+        .or_else(|| row["started"].as_i64())
+        .unwrap_or(0);
+    Some(NucleusPossession {
+        familiar,
+        program,
+        started_ms,
+    })
 }
 
 fn parse_nucleus_run(row: &Value) -> Option<NucleusRun> {
@@ -899,6 +1017,14 @@ pub(crate) fn nucleus_with(
         })
         .collect();
 
+    let possessions = call("possession_list", json!({}))
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| parse_live_possession(&row))
+        .collect();
+
     Ok(NucleusSnapshot {
         active_count: ping["active"].as_u64().unwrap_or(0),
         graveyard_count: ping["ended"].as_u64().unwrap_or(0),
@@ -909,5 +1035,6 @@ pub(crate) fn nucleus_with(
         petitions,
         chain,
         witnesses,
+        possessions,
     })
 }
