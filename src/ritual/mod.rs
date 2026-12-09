@@ -328,15 +328,41 @@ fn has_directory_roots(reagent: &str) -> bool {
     matches!(reagent, "file" | "sight")
 }
 
+/// Normalize a lexical absolute directory path by collapsing repeated `/`
+/// separators and stripping trailing slashes (except for `"/"`). Relative
+/// paths, NUL-containing paths, and paths containing `.` or `..` segments are
+/// returned unchanged so `file_reagent::validate_root` still rejects them.
+pub(crate) fn normalize_grant_path(path: &str) -> String {
+    if !path.starts_with('/') || path.contains('\0') {
+        return path.to_string();
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return path.to_string();
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
 /// Whether directory `root` is `dir` or lies beneath it. Purely lexical:
-/// both must be absolute with no `.` or `..` parts, so the comparison is of
-/// path components and `/work-other` is not under `/work`. Symlinks are not
-/// resolved here; the file and sight reagents refuse any symlink along a
-/// root when they open it.
+/// both must be absolute with no `..` parts, so the comparison is of
+/// normalized path components and `/work-other` is not under `/work`. Symlinks
+/// are not resolved here; the file and sight reagents refuse any symlink along
+/// a root when they open it.
 pub fn root_is_under(root: &str, dir: &str) -> bool {
     let parts = |p: &str| -> Option<Vec<String>> {
-        crate::file_reagent::validate_root(p).ok()?;
-        Some(p.split('/').filter(|x| !x.is_empty()).map(String::from).collect())
+        let norm = normalize_grant_path(p);
+        crate::file_reagent::validate_root(&norm).ok()?;
+        Some(norm.split('/').filter(|x| !x.is_empty()).map(String::from).collect())
     };
     match (parts(root), parts(dir)) {
         (Some(r), Some(d)) => r.starts_with(&d),
@@ -355,6 +381,13 @@ fn meet_on(
     let mut a = a.clone();
     let mut b = b.clone();
     if has_directory_roots(reagent) {
+        for map in [&mut a, &mut b] {
+            for key in ["root", "under"] {
+                if let Some(val) = map.get_mut(key) {
+                    *val = normalize_grant_path(val);
+                }
+            }
+        }
         let dirs: Vec<String> = [a.remove("under"), b.remove("under")].into_iter().flatten().collect();
         match a.get("root").or(b.get("root")) {
             // A root (equal on both sides, checked below) under every directory.
@@ -429,6 +462,10 @@ impl Grant {
             self.on.iter().all(|(k, v)| {
                 if k == "under" && has_directory_roots(&self.reagent) {
                     want_under(need, v)
+                } else if k == "root" && has_directory_roots(&self.reagent) {
+                    need.on
+                        .get(k)
+                        .is_some_and(|nv| normalize_grant_path(nv) == normalize_grant_path(v))
                 } else {
                     need.on.get(k) == Some(v)
                 }
