@@ -565,9 +565,8 @@ impl Core {
         }
 
         // Grants bound to content no remaining version has (computed by plan_ritual_removal).
-        let actor = audit::current_actor();
         if grants::removal_lowers_floor(&self.cfg, &removed_only, &remaining_grants) {
-            if !actor.starts_with("local:") {
+            if who != principal::PrincipalId::Owner {
                 return Err(RpcErr::new(
                     "not_authorized",
                     4,

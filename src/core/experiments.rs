@@ -50,7 +50,7 @@ impl Core {
             .map(crate::util::parse_cost_microusd)
             .transpose()
             .map_err(RpcErr::invalid)?;
-        let caller = audit::current_actor();
+        let caller = principal::require_principal()?.to_string();
         self.check_pools_admissible(&req.ritual, &caller, crate::util::PoolKind::Exploration)?;
 
         let exp_id = new_id("exp");
