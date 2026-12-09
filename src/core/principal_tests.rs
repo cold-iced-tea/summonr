@@ -2214,14 +2214,30 @@ fn grant_path_normalization_consistent_across_floors_and_non_file_reagents() {
         into: BTreeMap::from([("under".into(), "/work/".into())]),
         ..Default::default()
     };
-    let into_sub = Grant {
+    let into_under_norm = Grant {
         reagent: "file".into(),
         action: "write_text".into(),
         on: BTreeMap::new(),
-        into: BTreeMap::from([("root".into(), "//work/sub/".into())]),
+        into: BTreeMap::from([("under".into(), "/work".into())]),
         ..Default::default()
     };
-    assert!(into_under.covers(&into_sub));
+    let into_under_sub = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::new(),
+        into: BTreeMap::from([("under".into(), "/work/sub".into())]),
+        ..Default::default()
+    };
+    let into_root_sub = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: BTreeMap::new(),
+        into: BTreeMap::from([("root".into(), "/work/sub".into())]),
+        ..Default::default()
+    };
+    assert!(into_under.covers(&into_under_norm));
+    assert!(!into_under_norm.covers(&into_under_sub));
+    assert!(!into_under_norm.covers(&into_root_sub));
     assert_eq!(
         crate::ritual::intersect_grants(std::slice::from_ref(&stored), std::slice::from_ref(&need))
             .len(),

@@ -472,13 +472,7 @@ impl Grant {
         let dir_roots = has_directory_roots(&self.reagent);
         let scope_ok = |have: &BTreeMap<String, String>, want: &BTreeMap<String, String>| {
             have.iter().all(|(k, v)| {
-                if dir_roots && k == "under" {
-                    match (want.get("root"), want.get("under")) {
-                        (Some(r), _) => root_is_under(r, v),
-                        (None, Some(d)) => root_is_under(d, v),
-                        (None, None) => false,
-                    }
-                } else if dir_roots && k == "root" {
+                if dir_roots && (k == "root" || k == "under") {
                     want.get(k)
                         .is_some_and(|nv| normalize_grant_path(nv) == normalize_grant_path(v))
                 } else {
