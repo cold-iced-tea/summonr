@@ -72,6 +72,24 @@ impl Core {
         ritual::resolve_inputs(&shell, &supplied).map_err(RpcErr::invalid)
     }
 
+    fn no_rite_err_in(db: &Connection, id_or_name: &str) -> RpcErr {
+        let names: Vec<String> = db
+            .prepare("SELECT DISTINCT name FROM rites UNION SELECT id FROM rites ORDER BY 1")
+            .and_then(|mut st| {
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        if let Some(near) = crate::util::did_you_mean(id_or_name, names.iter().map(String::as_str)) {
+            return RpcErr::not_found(format!(
+                "no rite (workflow) `{id_or_name}`; did you mean `{near}`?"
+            ));
+        }
+        RpcErr::not_found(format!(
+            "no rite (workflow) `{id_or_name}`; run `summonr rite list` to list them"
+        ))
+    }
+
     fn load_rite_row(&self, id: &str) -> Result<(RiteDef, Value, String), RpcErr> {
         let db = self.db.lock().unwrap();
         let row: Option<(String, String, String)> = db
@@ -83,7 +101,7 @@ impl Core {
             .optional()
             .map_err(sql)?;
         let Some((def_s, inp_s, status)) = row else {
-            return Err(RpcErr::not_found(format!("no rite `{id}`")));
+            return Err(Self::no_rite_err_in(&db, id));
         };
         let def: RiteDef = serde_json::from_str(&def_s)
             .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite: {e}")))?;
@@ -101,7 +119,7 @@ impl Core {
         )
         .optional()
         .map_err(sql)?
-        .ok_or_else(|| RpcErr::not_found(format!("no rite `{id_or_name}`")))
+        .ok_or_else(|| Self::no_rite_err_in(&db, id_or_name))
     }
 
     fn record_rite_event(&self, rite: &str, kind: &str, detail: Value) {

@@ -320,35 +320,6 @@ impl V<'_, '_> {
         }
     }
 
-    fn did_you_mean<'b>(needle: &str, candidates: impl Iterator<Item = &'b str>) -> Option<&'b str> {
-        let a: Vec<char> = needle.chars().collect();
-        let max_dist = if a.len() <= 3 { 1 } else { 2 };
-        let mut best: Option<(&'b str, usize)> = None;
-        for cand in candidates {
-            let b: Vec<char> = cand.chars().collect();
-            if a.len().abs_diff(b.len()) > max_dist {
-                continue;
-            }
-            let mut prev: Vec<usize> = (0..=b.len()).collect();
-            let mut curr = vec![0; b.len() + 1];
-            for (i, ca) in a.iter().enumerate() {
-                curr[0] = i + 1;
-                for (j, cb) in b.iter().enumerate() {
-                    let cost = usize::from(ca != cb);
-                    curr[j + 1] = (prev[j + 1] + 1)
-                        .min(curr[j] + 1)
-                        .min(prev[j] + cost);
-                }
-                std::mem::swap(&mut prev, &mut curr);
-            }
-            let d = prev[b.len()];
-            if d > 0 && d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((cand, d));
-            }
-        }
-        best.map(|(s, _)| s)
-    }
-
     fn descend_type(&mut self, mut ty: Ty, tail: &[String], full: &[String], at: &str) -> Ty {
         let shown = full.join(".");
         let mut is_null = false;
@@ -363,7 +334,7 @@ impl V<'_, '_> {
                     Some(f) => f.clone(),
                     None if closed => {
                         let known: Vec<&str> = fields.keys().map(String::as_str).collect();
-                        let hint = Self::did_you_mean(seg, known.iter().copied())
+                        let hint = crate::util::did_you_mean(seg, known.iter().copied())
                             .map(|s| format!("; did you mean `{s}`?"))
                             .unwrap_or_default();
                         self.errors.push(format!(
@@ -413,7 +384,7 @@ impl V<'_, '_> {
                         self.descend_type(base, &path[2..], path, at)
                     }
                     None => {
-                        let hint = Self::did_you_mean(n, self.def.inputs.keys().map(String::as_str))
+                        let hint = crate::util::did_you_mean(n, self.def.inputs.keys().map(String::as_str))
                             .map(|s| format!("; did you mean `{s}`?"))
                             .unwrap_or_default();
                         self.errors.push(format!(
@@ -483,7 +454,7 @@ impl V<'_, '_> {
                             }
                         },
                         None => {
-                            let hint = Self::did_you_mean(
+                            let hint = crate::util::did_you_mean(
                                 n,
                                 self.ids.iter().flat_map(|f| f.keys().map(String::as_str)),
                             )

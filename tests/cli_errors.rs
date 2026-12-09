@@ -708,3 +708,135 @@ fn empty_summonr_home_and_empty_home_flag_fail_before_creating_anything() {
         assert!(!dir.0.join("run").exists(), "run/ must not be created");
     }
 }
+
+#[test]
+fn cli_voice_suggestions_and_json_error_codes_stay_stable() {
+    let home = Home::new();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_summonr"))
+            .env("SUMMONR_HOME", &home.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Unknown verb & unknown clause in JSON mode keep exit 2 and invalid_syntax.
+    for (args, needle, idx) in [
+        (&["status", "--json"][..], "summonr core status", 0),
+        (&["ps", "--json"][..], "summonr circle", 0),
+        (&["summons", "--json"][..], "summonr circle", 0),
+        (&["inscrib", "--json"][..], "summonr inscribe", 0),
+        (&["xyzzyplugh", "--json"][..], "summonr help", 0),
+        (&["allow", "r", "--frm", "file", "--json"][..], "--from", 2),
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_syntax", "{args:?}: {body}");
+        assert_eq!(body["error"]["arg_index"], json!(idx), "{args:?}: {body}");
+        let msg = body["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(needle), "{args:?}: {msg}");
+        assert!(!msg.starts_with("argument "), "{args:?}: {msg}");
+    }
+
+    // 2. Save two rituals in the temp home, run one, and create a familiar.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals");
+    for file in ["classify-message.yaml", "inbox-triage.yaml"] {
+        let p = fixtures.join(file);
+        let out = run(&["inscribe", p.to_str().unwrap(), "--json"]);
+        assert!(out.status.success(), "inscribe {file}: {out:?}");
+    }
+
+    // Unknown ritual name suggests the nearest saved ritual (both human and JSON).
+    let out = run(&["run", "classify-mesage", "--model", "mock/keyword"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("did you mean `classify-message`?"), "{stderr}");
+
+    let out = run(&["run", "classify-mesage", "--model", "mock/keyword", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did you mean `classify-message`?"),
+        "{body}"
+    );
+
+    // Unknown ritual name with --version still reports missing ritual (not missing version),
+    // while an existing ritual with a missing version reports missing version.
+    let out = run(&["grimoire", "read", "classify-mesage", "--version", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did you mean `classify-message`?"),
+        "{body}"
+    );
+
+    let out = run(&["grimoire", "read", "classify-message", "--version", "99", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "ritual `classify-message` has no version 99"
+    );
+
+    // Run classify-message once to produce a real summon ID, then query a 1-char typo.
+    let out = run(&[
+        "run",
+        "classify-message",
+        "--arg",
+        "text=your receipt",
+        "--model",
+        "mock/keyword",
+        "--wait",
+        "--json",
+    ]);
+    assert!(out.status.success(), "run classify-message: {out:?}");
+    let run_body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let real_id = run_body["data"]["id"].as_str().unwrap().to_string();
+    let mut chars: Vec<char> = real_id.chars().collect();
+    let last = chars.last_mut().unwrap();
+    *last = if *last == '0' { '1' } else { '0' };
+    let typo_id: String = chars.into_iter().collect();
+
+    let out = run(&["elegy", &typo_id, "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("did you mean `{real_id}`?")),
+        "{body}"
+    );
+
+    // Unknown familiar name suggests the nearest active familiar.
+    let out = run(&["familiar", "new", "scribe", "--json"]);
+    assert!(out.status.success(), "familiar new: {out:?}");
+    let out = run(&["familiar", "revoke", "scrib", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did you mean `scribe`?"),
+        "{body}"
+    );
+
+    let _ = run(&["core", "stop"]);
+}

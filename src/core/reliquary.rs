@@ -225,9 +225,9 @@ impl Core {
 
     pub(super) fn reliquary_publish(&self, p: Value) -> Result<Value, RpcErr> {
         let p: PublishArgs = parse(p)?;
-        let (v, h, def) = self.load_ritual(&p.ritual, p.version)?.ok_or_else(|| {
-            RpcErr::not_found(format!("no ritual `{}` in the grimoire", p.ritual))
-        })?;
+        let (v, h, def) = self
+            .load_ritual(&p.ritual, p.version)?
+            .ok_or_else(|| self.no_ritual_err(&p.ritual, ""))?;
         // Ensure ritual validates cleanly before publishing.
         ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
             .map_err(|e| RpcErr::invalid(e.join("; ")))?;

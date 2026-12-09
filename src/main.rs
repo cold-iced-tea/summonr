@@ -608,7 +608,13 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
                 }
                 0
             }
-            None => finish(Err(RpcErr::not_found(format!("no command `{name}`; `summonr help` lists them"))), json_out, |_| {}),
+            None => {
+                let msg = match grammar::suggest_command(&name) {
+                    Some(cmd) => format!("no command `{name}`; did you mean `{cmd}`?"),
+                    None => format!("no command `{name}`; run `summonr help` to list commands"),
+                };
+                finish(Err(RpcErr::not_found(msg)), json_out, |_| {})
+            }
         };
     }
 

@@ -235,7 +235,7 @@ impl Core {
         let version = p.version;
         let (v, hash, def) = self
             .load_ritual(name, version)?
-            .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` at that version")))?;
+            .ok_or_else(|| self.missing_ritual_or_version(name, version, true))?;
         let mut base = self.baseline(name, v)?;
         if let Some(b) = base.as_mut() {
             b.as_object_mut().unwrap().remove("set_json");
@@ -267,9 +267,7 @@ impl Core {
             rows.collect::<Result<_, _>>().map_err(storage_error)?
         };
         if saved.is_empty() {
-            return Err(RpcErr::not_found(format!(
-                "no ritual `{name}` in the grimoire; `summonr grimoire` lists them"
-            )));
+            return Err(Self::no_ritual_err_in(&tx, name, ""));
         }
         let (targets, kept): (Vec<_>, Vec<_>) = saved
             .iter()

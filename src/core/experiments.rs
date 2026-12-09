@@ -17,7 +17,7 @@ impl Core {
         let req: requests::Sweep = decode(p)?;
         let (version, _, _) = self
             .load_ritual(&req.ritual, req.version)?
-            .ok_or_else(|| RpcErr::not_found(format!("no ritual `{}` in the grimoire", req.ritual)))?;
+            .ok_or_else(|| self.no_ritual_err(&req.ritual, ""))?;
         let models: Vec<Option<String>> = if req.models.is_empty() {
             vec![None]
         } else {
