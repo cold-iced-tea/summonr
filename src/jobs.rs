@@ -110,6 +110,15 @@ pub fn spec(conn: &Connection, job: &str) -> Result<Value, RpcErr> {
         .ok_or_else(|| RpcErr::not_found("no such job"))?;
     serde_json::from_str(&raw).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))
 }
+
+pub fn creator(conn: &Connection, job: &str) -> Result<Option<String>, RpcErr> {
+    conn.query_row("SELECT creator FROM jobs WHERE name=?1", [job], |r| {
+        r.get::<_, Option<String>>(0)
+    })
+    .optional()
+    .map_err(db)?
+    .ok_or_else(|| RpcErr::not_found("no such job"))
+}
 fn expire(tx: &Transaction, job: &str, now: i64) -> Result<(), RpcErr> {
     tx.execute(
         "UPDATE job_attempts SET state='expired' WHERE job=?1 AND state='claimed' AND expires<=?2",

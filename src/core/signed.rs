@@ -174,23 +174,6 @@ impl Core {
         None
     }
 
-    /// Keep only array items whose `summon` belongs to `caller`.
-    fn filter_owned_by_summon(&self, caller: &str, items: Value) -> Value {
-        let mine: Vec<Value> = items
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| {
-                item["summon"]
-                    .as_str()
-                    .and_then(|s| self.owner_of(s))
-                    == Some(Some(caller.to_string()))
-            })
-            .cloned()
-            .collect();
-        Value::Array(mine)
-    }
-
     pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, allowed: &[String], method: &str, mut params: Value) -> Result<Value, RpcErr> {
         let _principal = match caller.strip_prefix("familiar:").filter(|n| !n.is_empty()) {
             Some(n) => principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(n.to_string())),
@@ -275,19 +258,7 @@ impl Core {
                 self.authorize_rpc(&who, method)?;
                 self.propose_ritual_as(params, Some((caller, allowed)))
             }
-            "fence_list" => {
-                if let Some(raw) = params.get("summon").and_then(Value::as_str).map(str::to_owned) {
-                    match self.resolve_summon_id(&raw, Some(caller)) {
-                        Ok(id) => params["summon"] = json!(id),
-                        Err(e) if e.code == "not_found" => {
-                            params["summon"] = json!(format!("{raw}\u{0}missing"));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                let all = self.dispatch("fence_list", params)?;
-                Ok(self.filter_owned_by_summon(caller, all))
-            }
+            "fence_list" => self.dispatch("fence_list", params),
             "drill_inline" => {
                 let who = principal::require_principal()?;
                 self.authorize_rpc(&who, method)?;
@@ -360,24 +331,15 @@ impl Core {
                 if method == "wait" && params["timeout_ms"].as_u64().is_some_and(|t| t > MAX_SIGNED_WAIT_MS) {
                     return Err(RpcErr::invalid(format!("a signed wait is at most {MAX_SIGNED_WAIT_MS} ms; wait again")));
                 }
+                let who = principal::require_principal()?;
                 let raw = params["summon"].as_str().unwrap_or("").to_string();
-                let id = self.resolve_summon_id(&raw, Some(caller))?;
+                let id = self.resolve_summon_id_visible(&raw, &who)?;
                 params["summon"] = json!(id);
                 self.dispatch(method, params)
             }
             "petitions" => {
                 params["status"] = json!("pending");
-                if let Some(raw) = params.get("summon").and_then(Value::as_str).map(str::to_owned) {
-                    match self.resolve_summon_id(&raw, Some(caller)) {
-                        Ok(id) => params["summon"] = json!(id),
-                        Err(e) if e.code == "not_found" => {
-                            params["summon"] = json!(format!("{raw}\u{0}missing"));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                let all = self.dispatch("petitions", params)?;
-                Ok(self.filter_owned_by_summon(caller, all))
+                self.dispatch("petitions", params)
             }
             "attune.probe" => {
                 let who = principal::require_principal()?;

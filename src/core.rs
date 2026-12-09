@@ -996,6 +996,38 @@ impl Core {
         Ok(())
     }
 
+    /// Resolve the original summon's canonical principal for `revive` / `recast`.
+    /// Uses `principal_id` when stored; falls back to `familiar` only when
+    /// `principal_id` is `NULL` (pre-migration or raw test rows). Refuses
+    /// unparseable values (fail closed).
+    fn resolve_original_principal(
+        old_id: &str,
+        old_principal_id: Option<&str>,
+        familiar: Option<&str>,
+    ) -> Result<principal::PrincipalId, RpcErr> {
+        if let Some(raw) = old_principal_id {
+            return principal::PrincipalId::parse(raw).ok_or_else(|| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("summon `{old_id}` has unparseable principal `{raw}`"),
+                )
+            });
+        }
+        match familiar {
+            None | Some("") => Ok(principal::PrincipalId::Owner),
+            Some(raw) => principal::PrincipalId::parse(&Self::normalize_actor_id(raw)).ok_or_else(
+                || {
+                    RpcErr::new(
+                        "not_authorized",
+                        4,
+                        format!("summon `{old_id}` has unparseable caller `{raw}`"),
+                    )
+                },
+            ),
+        }
+    }
+
     fn revive(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let req: requests::Summon = decode(p)?;
         let old_id = self.resolve_summon_id(&req.summon, None)?;
@@ -1064,6 +1096,11 @@ impl Core {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
         let (orig_model_override, orig_settings) = self.load_start_overrides(&old_id);
+        let original = Self::resolve_original_principal(
+            &old_id,
+            old_principal_id.as_deref(),
+            familiar.as_deref(),
+        )?;
         let spec = Spec {
             target: ritual,
             version: Some(version as u32),
@@ -1076,7 +1113,8 @@ impl Core {
             ..Default::default()
         };
         let mut r = self.resolve(&spec)?;
-        r.on_behalf = old_principal_id.as_deref().and_then(principal::PrincipalId::parse);
+        self.authorize_run_tree(&original, &r.def)?;
+        r.on_behalf = Some(original);
         Self::check_authority(&r)?;
         self.admit()?;
         let (id, run, _cancel) = self.make_run(r, orig_model_override, None, None);
@@ -1163,6 +1201,11 @@ impl Core {
             .unwrap_or_default();
         let (orig_model_override, orig_settings) = self.load_start_overrides(&old_id);
         let chosen_model = req.model.or(orig_model_override);
+        let original = Self::resolve_original_principal(
+            &old_id,
+            old_principal_id.as_deref(),
+            familiar.as_deref(),
+        )?;
         let spec = Spec {
             target: ritual,
             version: Some(version as u32),
@@ -1175,7 +1218,8 @@ impl Core {
             ..Default::default()
         };
         let mut r = self.resolve(&spec)?;
-        r.on_behalf = old_principal_id.as_deref().and_then(principal::PrincipalId::parse);
+        self.authorize_run_tree(&original, &r.def)?;
+        r.on_behalf = Some(original);
         let step_idx = r
             .def
             .steps
@@ -1331,6 +1375,7 @@ impl Core {
             self.resolve(&spec)?
         };
         if let Some(behalf) = on_behalf {
+            self.authorize_run_tree(&behalf, &r.def)?;
             r.on_behalf = Some(behalf);
         }
         if let Err(mut e) = Self::check_authority(&r) {
@@ -1556,8 +1601,9 @@ impl Core {
     }
 
     fn wait(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Wait = decode(p)?;
-        let id = self.resolve_summon_id(&p.summon, None)?;
+        let id = self.resolve_summon_id_visible(&p.summon, &who)?;
         let deadline = p
             .timeout_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -1579,8 +1625,9 @@ impl Core {
     }
 
     fn events(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Events = decode(p)?;
-        let resolved = self.resolve_summon_filter(&p.summon, None)?;
+        let resolved = self.resolve_summon_filter_visible(&p.summon, &who, false)?;
         let id = resolved.as_str();
         let after = p.after as i64;
         let limit = p.limit;
@@ -1843,8 +1890,9 @@ impl Core {
             "rehearse" => self.rehearse(p),
             "wait" => self.wait(p),
             "get" => {
+                let who = principal::require_principal()?;
                 let p: requests::Summon = decode(p)?;
-                let id = self.resolve_summon_id(&p.summon, None)?;
+                let id = self.resolve_summon_id_visible(&p.summon, &who)?;
                 let s = self.summon(&id)?;
                 if p.brief {
                     self.brief(s)
@@ -1855,12 +1903,16 @@ impl Core {
             "events" => self.events(p),
             "cancel" => self.cancel(p),
             "list" => {
+                let who = principal::require_principal()?;
+                let _vis = principal::VisibilityCacheGuard::enter();
                 let p: requests::List = decode(p)?;
                 let limit = i64::from(p.limit);
-                Ok(Value::Array(match p.scope {
+                let see_all = self.can_see_all(&who);
+                let sql_limit = if see_all { limit } else { i64::MAX };
+                let rows = match p.scope {
                     requests::ListScope::Ended => {
                         if let Some(raw_before) = p.before.as_deref() {
-                            let before = self.resolve_summon_id(raw_before, None)?;
+                            let before = self.resolve_summon_id_visible(raw_before, &who)?;
                             let before = before.as_str();
                             let cursor: Option<(String, Option<i64>)> = self
                                 .db
@@ -1883,43 +1935,62 @@ impl Core {
                                     "summon `{before}` has not ended yet"
                                 )));
                             };
-                            self.db.summons_ended_before(before_ended, before, limit)
+                            self.db.summons_ended_before(before_ended, before, sql_limit)
                         } else {
                             self.summons(
                                 "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC, id DESC",
                                 "",
-                                limit,
+                                sql_limit,
                                 false,
                             )
                         }
                     }
                     requests::ListScope::Children if p.recursive => {
-                        let root = self.resolve_summon_filter(
+                        let root = self.resolve_summon_filter_visible(
                             p.summon.as_deref().expect("validated child scope"),
-                            None,
+                            &who,
+                            false,
                         )?;
                         self.summons(
                             "id IN (WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE parent = ?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent = t.id) SELECT id FROM tree) ORDER BY started",
                             &root,
-                            limit,
+                            sql_limit,
                             false,
                         )
                         .map(|rows| depth_first(&root, rows))
                     }
                     requests::ListScope::Children => {
-                        let parent = self.resolve_summon_filter(
+                        let parent = self.resolve_summon_filter_visible(
                             p.summon.as_deref().expect("validated child scope"),
-                            None,
+                            &who,
+                            false,
                         )?;
-                        self.summons("parent = ?1 ORDER BY started", &parent, limit, false)
+                        self.summons("parent = ?1 ORDER BY started", &parent, sql_limit, false)
                     }
                     requests::ListScope::Active => self.summons(
                         "status != 'ended' AND ?1 = '' ORDER BY started",
                         "",
-                        limit,
+                        sql_limit,
                         false,
                     ),
-                }?))
+                }?;
+                if see_all {
+                    return Ok(Value::Array(rows));
+                }
+                let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+                let principals = self.summon_principals_batch(&ids);
+                let mut visible: Vec<Value> = rows
+                    .into_iter()
+                    .filter(|row| {
+                        row["id"]
+                            .as_str()
+                            .and_then(|id| principals.get(id))
+                            .and_then(Option::as_ref)
+                            .is_some_and(|p| self.visible_to(&who, p))
+                    })
+                    .collect();
+                visible.truncate(limit as usize);
+                Ok(Value::Array(visible))
             }
 
             "inscribe" => self.inscribe(p),

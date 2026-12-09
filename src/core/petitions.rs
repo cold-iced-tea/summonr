@@ -69,6 +69,8 @@ impl Core {
     }
 
     pub(super) fn petitions(&self, p: &requests::Petitions) -> Result<Vec<Petition>, RpcErr> {
+        let who = principal::require_principal()?;
+        let _vis = principal::VisibilityCacheGuard::enter();
         let now = now_ms();
         self.expire_due(now);
         self.persisted(self.db.lock().unwrap().execute(
@@ -77,56 +79,80 @@ impl Core {
         ));
         let status = p.status.as_str();
         let resolved_summon = match p.summon.as_deref() {
-            Some(raw) => self.resolve_summon_filter(raw, None)?,
+            Some(raw) => self.resolve_summon_filter_visible(raw, &who, true)?,
             None => String::new(),
         };
         let summon = resolved_summon.as_str();
-        let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare(
-                "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction, p.held_by
-                 FROM petitions p LEFT JOIN summons s ON s.id = p.summon
-                 WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
-                 ORDER BY p.created, p.rowid",
-            )
-            .map_err(storage_error)?;
-        let rows = st
-            .query_map(params![status, summon], |r| {
-                let operation: String = r.get(4)?;
-                let digest: Option<String> = r.get(15)?;
-                let explicit: bool = r.get(16)?;
-                let familiar: Option<String> = r.get(17)?;
-                let correction = parse_json(r.get::<_, Option<String>>(18)?)?;
-                let held_by: Vec<String> = match r.get::<_, Option<String>>(19)? {
-                    Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
-                let relayed = operation == "pact.decide";
-                let digest = digest.or_else(|| {
-                    if relayed { arguments["digest"].as_str().map(String::from) } else { None }
-                });
-                let held_write = !matches!(operation.as_str(),
-                    "authority.grant" | "pact.decide" | "pact.accept" | "rite.gate");
-                let unbound = (held_write || relayed) && digest.is_none();
-                let requires_unbound = (held_write && digest.is_none() && !explicit)
-                    || (relayed && digest.is_none() && arguments["requires_unbound"].as_bool().unwrap_or(true));
-                serde_json::from_value(json!({
-                    "id": r.get::<_, String>(0)?, "summon": r.get::<_, String>(1)?, "ritual": r.get::<_, String>(2)?,
-                    "step": r.get::<_, String>(3)?, "operation": operation, "effect": r.get::<_, String>(5)?,
-                    "arguments": arguments, "verify": parse_json(r.get::<_, Option<String>>(7)?)?,
-                    "because": parse_json(Some(r.get::<_, String>(8)?))?, "status": r.get::<_, String>(9)?,
-                    "created": r.get::<_, i64>(10)?, "decided": r.get::<_, Option<i64>>(11)?,
-                    "result": parse_json(r.get::<_, Option<String>>(12)?)?, "selection": parse_json(Some(r.get::<_, String>(13)?))?,
-                    "authority": parse_json(r.get::<_, Option<String>>(14)?)?,
-                    "digest": digest, "unbound": unbound, "requires_unbound": requires_unbound,
-                    "familiar": familiar,
-                    "correction": (!correction.is_null()).then_some(correction),
-                    "held_by": held_by,
-                })).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))
-            })
-            .map_err(storage_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)
+        let see_all_petitions = self.can_see_all_petitions(&who);
+        let collected: Vec<(Petition, Option<String>, Option<String>)> = {
+            let db = self.db.lock().unwrap();
+            let mut st = db
+                .prepare(
+                    "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction, p.held_by, p.principal_id, s.principal_id
+                     FROM petitions p LEFT JOIN summons s ON s.id = p.summon
+                     WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
+                     ORDER BY p.created, p.rowid",
+                )
+                .map_err(storage_error)?;
+            let rows = st
+                .query_map(params![status, summon], |r| {
+                    let operation: String = r.get(4)?;
+                    let digest: Option<String> = r.get(15)?;
+                    let explicit: bool = r.get(16)?;
+                    let familiar: Option<String> = r.get(17)?;
+                    let correction = parse_json(r.get::<_, Option<String>>(18)?)?;
+                    let held_by: Vec<String> = match r.get::<_, Option<String>>(19)? {
+                        Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    let pet_pid: Option<String> = r.get(20)?;
+                    let sum_pid: Option<String> = r.get(21)?;
+                    let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
+                    let relayed = operation == "pact.decide";
+                    let digest = digest.or_else(|| {
+                        if relayed { arguments["digest"].as_str().map(String::from) } else { None }
+                    });
+                    let held_write = !matches!(operation.as_str(),
+                        "authority.grant" | "pact.decide" | "pact.accept" | "rite.gate");
+                    let unbound = (held_write || relayed) && digest.is_none();
+                    let requires_unbound = (held_write && digest.is_none() && !explicit)
+                        || (relayed && digest.is_none() && arguments["requires_unbound"].as_bool().unwrap_or(true));
+                    let pet: Petition = serde_json::from_value(json!({
+                        "id": r.get::<_, String>(0)?, "summon": r.get::<_, String>(1)?, "ritual": r.get::<_, String>(2)?,
+                        "step": r.get::<_, String>(3)?, "operation": operation, "effect": r.get::<_, String>(5)?,
+                        "arguments": arguments, "verify": parse_json(r.get::<_, Option<String>>(7)?)?,
+                        "because": parse_json(Some(r.get::<_, String>(8)?))?, "status": r.get::<_, String>(9)?,
+                        "created": r.get::<_, i64>(10)?, "decided": r.get::<_, Option<i64>>(11)?,
+                        "result": parse_json(r.get::<_, Option<String>>(12)?)?, "selection": parse_json(Some(r.get::<_, String>(13)?))?,
+                        "authority": parse_json(r.get::<_, Option<String>>(14)?)?,
+                        "digest": digest, "unbound": unbound, "requires_unbound": requires_unbound,
+                        "familiar": familiar,
+                        "correction": (!correction.is_null()).then_some(correction),
+                        "held_by": held_by,
+                    })).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))?;
+                    Ok((pet, pet_pid, sum_pid))
+                })
+                .map_err(storage_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        };
+        if see_all_petitions {
+            return Ok(collected.into_iter().map(|(pet, _, _)| pet).collect());
+        }
+        let mut out = Vec::with_capacity(collected.len());
+        for (pet, pet_pid, sum_pid) in collected {
+            let subject = pet_pid
+                .as_deref()
+                .and_then(principal::PrincipalId::parse)
+                .or_else(|| sum_pid.as_deref().and_then(principal::PrincipalId::parse))
+                .or_else(|| self.summon_principal_of(&pet.summon));
+            if subject
+                .as_ref()
+                .is_some_and(|s| self.petition_visible_to(&who, s))
+            {
+                out.push(pet);
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn petition_decide(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {

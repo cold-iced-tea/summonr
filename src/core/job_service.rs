@@ -43,13 +43,14 @@ impl Core {
         let count = p.count;
         let lease = p.lease_ms;
         let owner = new_id("worker");
-        let (spec, claims) = {
+        let (spec, creator_raw, claims) = {
             let _admission = self.admission.lock().unwrap();
             if self.active.lock().unwrap().len() >= self.cfg.max_active_runs.unwrap_or(16) {
                 return Err(RpcErr::conflict("active run limit reached"));
             }
             let mut conn = self.db.lock().unwrap();
             let spec = jobs::spec(&conn, job)?;
+            let creator_raw = jobs::creator(&conn, job)?;
             let claims = jobs::claim(
                 &mut conn,
                 job,
@@ -58,7 +59,17 @@ impl Core {
                 lease as i64,
                 now_ms(),
             )?;
-            (spec, claims)
+            (spec, creator_raw, claims)
+        };
+        let job_creator: Option<principal::PrincipalId> = match creator_raw.as_deref() {
+            Some(raw) => Some(principal::PrincipalId::parse(raw).ok_or_else(|| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("job `{job}` has unparseable creator `{raw}`"),
+                )
+            })?),
+            None => None,
         };
         let mut records = Vec::new();
         for claim in claims {
@@ -77,7 +88,11 @@ impl Core {
                         "{}ms",
                         claim.expires.saturating_sub(now_ms()).max(0)
                     ));
-                    let resolved = self.resolve(&spec)?;
+                    let mut resolved = self.resolve(&spec)?;
+                    if let Some(ref creator) = job_creator {
+                        self.authorize_run_tree(creator, &resolved.def)?;
+                        resolved.on_behalf = Some(creator.clone());
+                    }
                     job_effects(&resolved.effects)?;
                     Self::check_authority(&resolved)?;
                     jobs::check(&self.db.lock().unwrap(), &claim, now_ms())?;

@@ -516,6 +516,8 @@ impl Core {
     /// containing the `audit_log`, `epitaphs` chain + Merkle root, peer witnessings,
     /// RFC 3161 timestamps, and active governance controls summary.
     pub(super) fn audit_export(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let _vis = principal::VisibilityCacheGuard::enter();
         let args: AuditExportArgs = if p.is_object() && p.as_object().unwrap().is_empty() {
             AuditExportArgs::default()
         } else {
@@ -680,6 +682,40 @@ impl Core {
                 "config_sha256": cfg_hash,
             });
             (audit_rows, ep_rows, ep_hashes, witnessings, timestamps, controls)
+        };
+
+        let see_all = self.can_see_all(&who);
+        let (audit_rows, epitaph_rows, epitaph_hashes) = if see_all {
+            (audit_rows, epitaph_rows, epitaph_hashes)
+        } else {
+            let filtered_audit: Vec<Value> = audit_rows
+                .into_iter()
+                .filter(|entry| {
+                    if let Some(sid) = entry["detail"]["summon"].as_str() {
+                        return self.summon_visible_to(&who, sid, false);
+                    }
+                    let actor = entry["actor"].as_str().unwrap_or("");
+                    let subject = if actor.starts_with("local:") {
+                        Some(principal::PrincipalId::Owner)
+                    } else {
+                        principal::PrincipalId::parse(&Core::normalize_actor_id(actor))
+                    };
+                    subject
+                        .as_ref()
+                        .is_some_and(|s| self.visible_to(&who, s))
+                })
+                .collect();
+            let mut filtered_ep = Vec::new();
+            let mut filtered_hashes = Vec::new();
+            for (ep, hash) in epitaph_rows.into_iter().zip(epitaph_hashes) {
+                let run = ep["run"].as_str().unwrap_or("");
+                let body = ep["body"].as_str();
+                if self.epitaph_run_visible_to(&who, run, body) {
+                    filtered_ep.push(ep);
+                    filtered_hashes.push(hash);
+                }
+            }
+            (filtered_audit, filtered_ep, filtered_hashes)
         };
 
         let merkle_root = crate::epitaph::merkle_root(&epitaph_hashes);
@@ -1354,6 +1390,7 @@ mod tests {
 
     #[test]
     fn verify_evidence_bundle_rejects_omitted_audit_entries() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("bundle-gap");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();

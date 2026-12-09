@@ -194,10 +194,7 @@ impl Core {
                 })?;
             (d, v, h)
         };
-        self.authorize(&principal, &principal::Act::Run { ritual: &def.ritual })?;
-        for child in self.call_tree(&def) {
-            self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
-        }
+        self.authorize_run_tree(&principal, &def)?;
         self.resolve_definition(spec, def, version, hash, true)
     }
 

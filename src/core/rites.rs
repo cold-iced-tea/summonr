@@ -90,24 +90,24 @@ impl Core {
         ))
     }
 
-    fn load_rite_row(&self, id: &str) -> Result<(RiteDef, Value, String), RpcErr> {
+    fn load_rite_row(&self, id: &str) -> Result<(RiteDef, Value, String, Option<String>), RpcErr> {
         let db = self.db.lock().unwrap();
-        let row: Option<(String, String, String)> = db
+        let row: Option<(String, String, String, Option<String>)> = db
             .query_row(
-                "SELECT def_json, inputs_json, status FROM rites WHERE id=?1 OR name=?1 ORDER BY created DESC LIMIT 1",
+                "SELECT def_json, inputs_json, status, starter FROM rites WHERE id=?1 OR name=?1 ORDER BY created DESC LIMIT 1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(sql)?;
-        let Some((def_s, inp_s, status)) = row else {
+        let Some((def_s, inp_s, status, starter)) = row else {
             return Err(Self::no_rite_err_in(&db, id));
         };
         let def: RiteDef = serde_json::from_str(&def_s)
             .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite: {e}")))?;
         let inputs: Value = serde_json::from_str(&inp_s)
             .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite inputs: {e}")))?;
-        Ok((def, inputs, status))
+        Ok((def, inputs, status, starter))
     }
 
     fn resolve_rite_id(&self, id_or_name: &str) -> Result<String, RpcErr> {
@@ -228,7 +228,17 @@ impl Core {
     pub(super) fn rite_advance(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let p: RiteIdArgs = parse(p)?;
         let id = self.resolve_rite_id(&p.rite)?;
-        let (def, inputs, _) = self.load_rite_row(&id)?;
+        let (def, inputs, _, starter_raw) = self.load_rite_row(&id)?;
+        let starter: Option<principal::PrincipalId> = match starter_raw.as_deref() {
+            Some(raw) => Some(principal::PrincipalId::parse(raw).ok_or_else(|| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("rite `{id}` has unparseable starter `{raw}`"),
+                )
+            })?),
+            None => None,
+        };
         let order = rite::topo_order(&def.stages).map_err(RpcErr::invalid)?;
 
         let mut progressed = true;
@@ -286,14 +296,17 @@ impl Core {
                 ));
                 self.record_rite_event(&id, "stage_started", json!({"stage": sid, "ritual": st_decl.ritual}));
 
-                // Run the pinned stage ritual through the normal summon executor.
-                let started = match self.invoke(json!({
-                    "target": st_decl.ritual,
-                    "version": st_decl.version,
-                    "expected_hash": st_decl.hash,
-                    "args": rendered_args,
-                    "cwd": "/",
-                })) {
+                // Run the pinned stage ritual through the normal summon executor,
+                // recording `on_behalf` = `rites.starter` and authorizing both principals.
+                let stage_spec = Spec {
+                    target: st_decl.ritual.clone(),
+                    version: st_decl.version,
+                    expected_hash: st_decl.hash.clone(),
+                    args: rendered_args,
+                    cwd: "/".to_string(),
+                    ..Default::default()
+                };
+                let started = match self.invoke_spec(stage_spec, None, starter.clone()) {
                     Ok(started) => started,
                     Err(error) => {
                         self.persisted(self.db.lock().unwrap().execute(
@@ -505,7 +518,7 @@ impl Core {
     pub(super) fn rite_falsify(&self, p: Value) -> Result<Value, RpcErr> {
         let p: AssumptionChangeArgs = parse(p)?;
         let id = self.resolve_rite_id(&p.rite)?;
-        let (def, _, _) = self.load_rite_row(&id)?;
+        let (def, _, _, _) = self.load_rite_row(&id)?;
         if !def.assumptions.iter().any(|a| a.id == p.assumption) {
             return Err(RpcErr::not_found(format!(
                 "rite `{id}` has no assumption `{}`",
@@ -631,7 +644,7 @@ impl Core {
     pub(super) fn rite_show(&self, p: Value) -> Result<Value, RpcErr> {
         let p: RiteIdArgs = parse(p)?;
         let id = self.resolve_rite_id(&p.rite)?;
-        let (def, inputs, status) = self.load_rite_row(&id)?;
+        let (def, inputs, status, _) = self.load_rite_row(&id)?;
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(

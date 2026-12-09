@@ -352,6 +352,7 @@ fn concurrent_decisions_claim_once() {
             let id = id.clone();
             let b = barrier.clone();
             std::thread::spawn(move || {
+                let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
                 b.wait();
                 c.petition_decide(json!({"ids":[id],"permit":false}))
                     .is_ok()

@@ -369,58 +369,65 @@ impl Core {
         }
     }
 
-    pub(super) fn no_summon_err(&self, raw: &str, owner: Option<&str>) -> RpcErr {
-        let query = {
+    pub(super) fn no_summon_err_for(
+        &self,
+        raw: &str,
+        viewer: Option<(&principal::PrincipalId, bool)>,
+    ) -> RpcErr {
+        let ids: Vec<String> = {
             let db = self.db.lock().unwrap();
-            match owner {
-                None => db
-                    .prepare("SELECT id FROM summons ORDER BY started DESC LIMIT 200")
-                    .and_then(|mut st| {
-                        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-                        rows.collect::<Result<Vec<_>, _>>()
-                    }),
-                Some(caller) => db
-                    .prepare(
-                        "WITH RECURSIVE tree(id, parent, depth) AS (\
-                             SELECT id, parent, 0 FROM summons WHERE parent IS NULL AND familiar = ?1 \
-                             UNION ALL \
-                             SELECT s.id, s.parent, t.depth + 1 \
-                             FROM summons s JOIN tree t ON s.parent = t.id \
-                             WHERE t.depth < 64\
-                         ) \
-                         SELECT s.id FROM summons s JOIN tree t ON s.id = t.id \
-                         ORDER BY s.started DESC LIMIT 200",
-                    )
-                    .and_then(|mut st| {
-                        let rows = st.query_map(params![caller], |r| r.get::<_, String>(0))?;
-                        rows.collect::<Result<Vec<_>, _>>()
-                    }),
-            }
+            db.prepare("SELECT id FROM summons ORDER BY started DESC LIMIT 200")
+                .and_then(|mut st| {
+                    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default()
         };
-        // Suggestion lookup is best-effort on an already-failing not-found path;
-        // on a query error, suggest nothing rather than masking not_found.
-        if let Ok(ids) = query {
-            if let Some(near) = crate::util::did_you_mean(raw, ids.iter().map(String::as_str)) {
-                return RpcErr::not_found(format!("no summon `{raw}`; did you mean `{near}`?"));
-            }
+        let visible_ids: Vec<&str> = ids
+            .iter()
+            .filter(|id| match viewer {
+                None => true,
+                Some((who, petition)) => self.summon_visible_to(who, id, petition),
+            })
+            .map(String::as_str)
+            .collect();
+        if let Some(near) = crate::util::did_you_mean(raw, visible_ids.into_iter()) {
+            return RpcErr::not_found(format!("no summon `{raw}`; did you mean `{near}`?"));
         }
         RpcErr::not_found(format!(
             "no summon `{raw}`; run `summonr circle` for active summons or `summonr graveyard` for ended ones"
         ))
     }
 
+    pub(super) fn no_summon_err(&self, raw: &str, owner: Option<&str>) -> RpcErr {
+        let who = match owner {
+            None => principal::current_principal(),
+            Some(c) => match principal::PrincipalId::parse(&Core::normalize_actor_id(c)) {
+                Some(p) => Some(p),
+                None => {
+                    return RpcErr::not_found(format!(
+                        "no summon `{raw}`; run `summonr circle` for active summons or `summonr graveyard` for ended ones"
+                    ));
+                }
+            },
+        };
+        self.no_summon_err_for(raw, who.as_ref().map(|p| (p, false)))
+    }
+
     /// Resolve a full summon ID or unique prefix (at least 8 hex characters, with
-    /// or without `s-`). When `owner` is `Some(caller)`, only runs owned by that
-    /// caller are considered so a prefix lookup never crosses an agent boundary.
-    pub(super) fn resolve_summon_id(
+    /// or without `s-`). When `viewer` is `Some((who, petition))`, only runs
+    /// visible to `who` (via `Core::authorize(who, &Act::See { .. })`) are
+    /// considered so hidden runs are indistinguishable from missing runs.
+    pub(super) fn resolve_summon_id_for(
         &self,
         raw: &str,
-        owner: Option<&str>,
+        viewer: Option<(&principal::PrincipalId, bool)>,
     ) -> Result<String, RpcErr> {
-        let not_found = || self.no_summon_err(raw, owner);
-        let visible = |id: &str| match owner {
+        let not_found = || self.no_summon_err_for(raw, viewer);
+        let _vis = principal::VisibilityCacheGuard::enter();
+        let visible = |id: &str| match viewer {
             None => true,
-            Some(caller) => self.owner_of(id) == Some(Some(caller.to_string())),
+            Some((who, petition)) => self.summon_visible_to(who, id, petition),
         };
         let exact: Option<String> = {
             let db = self.db.lock().unwrap();
@@ -465,17 +472,47 @@ impl Core {
         }
     }
 
-    /// Resolve a summon filter value: returns the unique ID if matched, refuses
-    /// if ambiguous, and keeps `raw` if no summon matches (so list filters still
-    /// return `[]`).
-    pub(super) fn resolve_summon_filter(
+    pub(super) fn resolve_summon_id(
         &self,
         raw: &str,
         owner: Option<&str>,
     ) -> Result<String, RpcErr> {
-        match self.resolve_summon_id(raw, owner) {
+        let who = owner.and_then(|c| principal::PrincipalId::parse(&Core::normalize_actor_id(c)));
+        self.resolve_summon_id_for(raw, who.as_ref().map(|p| (p, false)))
+    }
+
+    pub(super) fn resolve_summon_id_visible(
+        &self,
+        raw: &str,
+        who: &principal::PrincipalId,
+    ) -> Result<String, RpcErr> {
+        self.resolve_summon_id_for(raw, Some((who, false)))
+    }
+
+    /// Resolve a summon filter value: returns the unique visible ID if matched,
+    /// refuses if ambiguous among visible runs, and returns an unmatchable
+    /// sentinel if no visible summon matches (so list filters return `[]`
+    /// without leaking hidden runs).
+    pub(super) fn resolve_summon_filter_visible(
+        &self,
+        raw: &str,
+        who: &principal::PrincipalId,
+        petition: bool,
+    ) -> Result<String, RpcErr> {
+        match self.resolve_summon_id_for(raw, Some((who, petition))) {
             Ok(id) => Ok(id),
-            Err(e) if e.code == "not_found" => Ok(raw.to_string()),
+            Err(e) if e.code == "not_found" => {
+                let see_all = if petition {
+                    self.can_see_all_petitions(who)
+                } else {
+                    self.can_see_all(who)
+                };
+                if see_all {
+                    Ok(raw.to_string())
+                } else {
+                    Ok(format!("{raw}\u{0}missing"))
+                }
+            }
             Err(e) => Err(e),
         }
     }
@@ -834,31 +871,63 @@ impl Core {
     }
 
     pub(super) fn fence_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let _vis = principal::VisibilityCacheGuard::enter();
         let mut req: requests::FenceList = decode(p)?;
         if let Some(raw) = req.summon.as_deref() {
-            req.summon = Some(self.resolve_summon_filter(raw, None)?);
+            req.summon = Some(self.resolve_summon_filter_visible(raw, &who, false)?);
         }
-        let db = self.db.lock().unwrap();
-        let rows = if req.pending {
-            let mut query = db.prepare(
-                "SELECT fence_key, summon, step, operation, effect, state, error, updated
-                 FROM effect_fence f WHERE (?1 IS NULL OR f.summon=?1)
-                 AND f.state IN ('failed', 'dispatched')
-                 AND NOT EXISTS (SELECT 1 FROM summons s WHERE s.id=f.summon AND s.status!='ended')
-                 ORDER BY updated DESC, fence_key",
-            ).map_err(storage_error)?;
-            let mapped = query.query_map([req.summon], Self::fence_row).map_err(storage_error)?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
-        } else if let Some(summon) = req.summon {
-            Self::fences_for_conn(&db, &summon)?
-        } else {
-            let mut q = db
-                .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence ORDER BY updated DESC LIMIT 200")
-                .map_err(storage_error)?;
-            let mapped = q.query_map([], Self::fence_row).map_err(storage_error)?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+        let see_all = self.can_see_all(&who);
+        let rows = {
+            let db = self.db.lock().unwrap();
+            if req.pending {
+                let mut query = db.prepare(
+                    "SELECT fence_key, summon, step, operation, effect, state, error, updated
+                     FROM effect_fence f WHERE (?1 IS NULL OR f.summon=?1)
+                     AND f.state IN ('failed', 'dispatched')
+                     AND NOT EXISTS (SELECT 1 FROM summons s WHERE s.id=f.summon AND s.status!='ended')
+                     ORDER BY updated DESC, fence_key",
+                ).map_err(storage_error)?;
+                let mapped = query.query_map([req.summon], Self::fence_row).map_err(storage_error)?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+            } else if let Some(summon) = req.summon {
+                Self::fences_for_conn(&db, &summon)?
+            } else if see_all {
+                let mut q = db
+                    .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence ORDER BY updated DESC LIMIT 200")
+                    .map_err(storage_error)?;
+                let mapped = q.query_map([], Self::fence_row).map_err(storage_error)?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+            } else {
+                let mut q = db
+                    .prepare("SELECT fence_key, summon, step, operation, effect, state, error, updated FROM effect_fence ORDER BY updated DESC")
+                    .map_err(storage_error)?;
+                let mapped = q.query_map([], Self::fence_row).map_err(storage_error)?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(storage_error)?
+            }
         };
-        Ok(Value::Array(rows))
+        if see_all {
+            return Ok(Value::Array(rows));
+        }
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r["summon"].as_str())
+            .collect();
+        let principals = self.summon_principals_batch(&ids);
+        let mut visible: Vec<Value> = rows
+            .into_iter()
+            .filter(|row| {
+                row["summon"]
+                    .as_str()
+                    .and_then(|s| principals.get(s))
+                    .and_then(Option::as_ref)
+                    .is_some_and(|p| self.visible_to(&who, p))
+            })
+            .collect();
+        if !req.pending {
+            visible.truncate(200);
+        }
+        Ok(Value::Array(visible))
     }
 
     pub(super) fn fence_resolve(&self, p: Value) -> Result<Value, RpcErr> {

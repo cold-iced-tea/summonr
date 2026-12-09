@@ -68,6 +68,7 @@ impl fmt::Display for PrincipalId {
 
 type OpCheckCache = HashMap<(PrincipalId, String, bool), Result<Rc<OpCheck>, RpcErr>>;
 type StoredGrantCache = HashMap<PrincipalId, Result<Rc<StoredGrantCheck>, RpcErr>>;
+type VisibilityCache = HashMap<PrincipalId, Result<Rc<VisibilityCheck>, RpcErr>>;
 
 thread_local! {
     static CURRENT_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
@@ -84,6 +85,33 @@ thread_local! {
     /// O(rows) DB lookups, while every decision still runs through
     /// `Core::authorize`.
     static STORED_GRANT_CACHE: RefCell<Option<StoredGrantCache>> = const { RefCell::new(None) };
+    /// Per-request hoisted `VisibilityCheck` cache, active ONLY while a
+    /// `VisibilityCacheGuard` is held across list-style read RPCs (`list`,
+    /// `petitions`, `fence_list`, `audit_export`, `epitaph_export`) so
+    /// principal liveness, org chains, and subtree membership are computed
+    /// once per request while every row decision still runs through
+    /// `Core::authorize(who, &Act::See { .. })`.
+    static VISIBILITY_CACHE: RefCell<Option<VisibilityCache>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct VisibilityCacheGuard {
+    prev: Option<VisibilityCache>,
+}
+
+impl VisibilityCacheGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = VISIBILITY_CACHE.with(|c| c.borrow_mut().replace(HashMap::new()));
+        Self { prev }
+    }
+}
+
+impl Drop for VisibilityCacheGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        VISIBILITY_CACHE.with(|c| {
+            *c.borrow_mut() = prev;
+        });
+    }
 }
 
 pub(crate) struct StoredGrantCacheGuard {
@@ -285,6 +313,10 @@ pub(crate) enum Act<'a> {
     Pact { name: &'a str },
     Attune { provider: &'a str },
     ReadPath { path: &'a Path },
+    /// Whether `who` may see a row belonging to `subject` (summon, epitaph,
+    /// fence, audit entry, or petition). When `petition` is true, principals
+    /// with `petition_decide` in scope also see petitions they may decide.
+    See { subject: &'a PrincipalId, petition: bool },
 }
 
 /// RPC methods an unsigned anonymous `Agent` (`caller: "agent"`, e.g. MCP)
@@ -359,6 +391,9 @@ impl Core {
         }
         if let Act::GrantStored { ritual, atoms } = act {
             return self.authorize_grant_stored(who, ritual, atoms);
+        }
+        if let Act::See { subject, petition } = act {
+            return self.authorize_see(who, subject, *petition);
         }
         match who {
             PrincipalId::Owner => Self::authorize_owner(act),
@@ -623,6 +658,7 @@ impl Core {
             Act::Grant { .. } => Err(deny("unsigned agent may not manage grants")),
             Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
+            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
             Act::Run { .. } | Act::Model { .. } | Act::Attune { .. } => Ok(()),
         }
     }
@@ -704,6 +740,7 @@ impl Core {
             }
             Act::Grant { .. } => Err(deny(format!("familiar `{name}` may not manage grants"))),
             Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
+            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
             Act::ReadPath { .. } => {
                 Err(deny(format!("familiar `{name}` may not read host paths")))
             }
@@ -816,6 +853,7 @@ impl Core {
             }
             Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
             Act::Op { .. } => unreachable!("Act::Op is handled in Core::authorize"),
+            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
             Act::Model { ritual, model } => {
                 if org_active {
                     self.authorize_org_model(&principal, ritual, model)
@@ -1102,6 +1140,7 @@ impl Core {
                 self.authorize(&agreer, &Act::Model { ritual, model })
             }
             Act::GrantStored { .. } => unreachable!("Act::GrantStored is handled in Core::authorize"),
+            Act::See { .. } => unreachable!("Act::See is handled in Core::authorize"),
             Act::Save { .. }
             | Act::Grant { .. }
             | Act::Pact { .. }
@@ -1489,6 +1528,321 @@ impl Core {
             }
         }
     }
+
+    /// Authorize `who` to run `def` and every child ritual in its call tree.
+    pub(crate) fn authorize_run_tree(
+        &self,
+        who: &PrincipalId,
+        def: &crate::ritual::Ritual,
+    ) -> Result<(), RpcErr> {
+        self.authorize(who, &Act::Run { ritual: &def.ritual })?;
+        for child in self.call_tree(def) {
+            self.authorize(who, &Act::Run { ritual: &child })?;
+        }
+        Ok(())
+    }
+
+    /// Whether `who` may see a summon/epitaph/fence belonging to `summon_principal`
+    /// (decided through `Core::authorize`).
+    pub(crate) fn visible_to(&self, who: &PrincipalId, summon_principal: &PrincipalId) -> bool {
+        self.authorize(
+            who,
+            &Act::See {
+                subject: summon_principal,
+                petition: false,
+            },
+        )
+        .is_ok()
+    }
+
+    /// Whether `who` may see a petition belonging to `summon_principal`
+    /// (decided through `Core::authorize`, also allowing reviewers with
+    /// `petition_decide` in scope).
+    pub(crate) fn petition_visible_to(
+        &self,
+        who: &PrincipalId,
+        summon_principal: &PrincipalId,
+    ) -> bool {
+        self.authorize(
+            who,
+            &Act::See {
+                subject: summon_principal,
+                petition: true,
+            },
+        )
+        .is_ok()
+    }
+
+    /// Fast-path check for whether `who` sees all rows (Owner or holds an
+    /// `audit_*` RPC), reusing `VisibilityCacheGuard` when active.
+    pub(crate) fn can_see_all(&self, who: &PrincipalId) -> bool {
+        matches!(
+            self.cached_visibility_check(who).as_deref(),
+            Ok(VisibilityCheck::SeeAll)
+        )
+    }
+
+    /// Fast-path check for whether `who` sees all petitions (Owner, holds an
+    /// `audit_*` RPC, or holds `petition_decide`), reusing
+    /// `VisibilityCacheGuard` when active.
+    pub(crate) fn can_see_all_petitions(&self, who: &PrincipalId) -> bool {
+        matches!(
+            self.cached_visibility_check(who).as_deref(),
+            Ok(VisibilityCheck::SeeAll | VisibilityCheck::Subset { all_petitions: true, .. })
+        )
+    }
+
+    fn cached_visibility_check(&self, who: &PrincipalId) -> Result<Rc<VisibilityCheck>, RpcErr> {
+        let cached: Option<Result<Rc<VisibilityCheck>, RpcErr>> = VISIBILITY_CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|map| map.get(who).cloned())
+        });
+        match cached {
+            Some(res) => res,
+            None => {
+                let computed = self.prepare_visibility_check(who).map(Rc::new);
+                VISIBILITY_CACHE.with(|c| {
+                    if let Some(map) = c.borrow_mut().as_mut() {
+                        map.insert(who.clone(), computed.clone());
+                    }
+                });
+                computed
+            }
+        }
+    }
+
+    fn authorize_see(
+        &self,
+        who: &PrincipalId,
+        subject: &PrincipalId,
+        petition: bool,
+    ) -> Result<(), RpcErr> {
+        let check = self.cached_visibility_check(who)?;
+        match check.as_ref() {
+            VisibilityCheck::SeeAll => Ok(()),
+            VisibilityCheck::Subset {
+                principals,
+                all_petitions,
+            } => {
+                if (petition && *all_petitions) || principals.contains(subject) {
+                    Ok(())
+                } else {
+                    Err(deny(format!(
+                        "`{who}` may not view rows belonging to `{subject}`"
+                    )))
+                }
+            }
+        }
+    }
+
+    fn prepare_visibility_check(&self, who: &PrincipalId) -> Result<VisibilityCheck, RpcErr> {
+        match who {
+            PrincipalId::Owner | PrincipalId::Agent => Ok(VisibilityCheck::SeeAll),
+            PrincipalId::Pact(name) => Ok(VisibilityCheck::Subset {
+                principals: HashSet::from([PrincipalId::Pact(name.clone())]),
+                all_petitions: false,
+            }),
+            PrincipalId::Familiar(name) => {
+                if self.familiar_allowed_by_name(name).is_none() {
+                    return Err(deny(format!("familiar `{name}` is not active")));
+                }
+                if self.org_active()? {
+                    let principal = format!("familiar:{name}");
+                    self.org_chain_live(&principal).map_err(deny)?;
+                }
+                Ok(VisibilityCheck::Subset {
+                    principals: HashSet::from([PrincipalId::Familiar(name.clone())]),
+                    all_petitions: false,
+                })
+            }
+            PrincipalId::Operator(name) => {
+                let Some(role) = self.operator_role_by_name(name) else {
+                    return Err(deny(format!("operator `{name}` is not active")));
+                };
+                let org_active = self.org_active()?;
+                let (see_all, all_petitions) = if org_active {
+                    let principal = format!("operator:{name}");
+                    let chain = {
+                        let db = self.db.lock().unwrap();
+                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
+                    };
+                    let allows_rpc = |m: &str| {
+                        (role == OperatorRole::Summoner || role.allows(m))
+                            && Self::org_scope_allows(&chain, OrgPerm::Rpc(m)).is_ok()
+                    };
+                    let has_audit = ["audit_list", "audit_verify", "audit_export", "audit_prune"]
+                        .iter()
+                        .any(|m| allows_rpc(m));
+                    (has_audit, allows_rpc("petition_decide"))
+                } else {
+                    let has_audit = matches!(
+                        role,
+                        OperatorRole::Admin | OperatorRole::Auditor | OperatorRole::SecurityAdmin
+                    );
+                    (has_audit, role.allows("petition_decide"))
+                };
+                if see_all {
+                    return Ok(VisibilityCheck::SeeAll);
+                }
+
+                // Collect `who` and its entire subtree via `operators.parent`,
+                // `familiars.owner`, and `pacts.agreed_by` in one DB lock.
+                let mut visible_ops: HashSet<String> = HashSet::from([name.clone()]);
+                let mut principals: HashSet<PrincipalId> =
+                    HashSet::from([PrincipalId::Operator(name.clone())]);
+                {
+                    let db = self.db.lock().unwrap();
+                    let op_edges: Vec<(String, String)> = db
+                        .prepare("SELECT name, parent FROM operators WHERE parent IS NOT NULL")
+                        .and_then(|mut st| {
+                            let rows = st.query_map([], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .unwrap_or_default();
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for (child, parent) in &op_edges {
+                            let p_name = parent.strip_prefix("operator:").unwrap_or(parent);
+                            if visible_ops.contains(p_name) && visible_ops.insert(child.clone()) {
+                                principals.insert(PrincipalId::Operator(child.clone()));
+                                changed = true;
+                            }
+                        }
+                    }
+                    let fam_edges: Vec<(String, String)> = db
+                        .prepare("SELECT name, owner FROM familiars WHERE owner IS NOT NULL")
+                        .and_then(|mut st| {
+                            let rows = st.query_map([], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .unwrap_or_default();
+                    for (fam, owner) in fam_edges {
+                        let o_name = owner.strip_prefix("operator:").unwrap_or(&owner);
+                        if visible_ops.contains(o_name) {
+                            principals.insert(PrincipalId::Familiar(fam));
+                        }
+                    }
+                    let pact_edges: Vec<(String, String)> = db
+                        .prepare("SELECT name, agreed_by FROM pacts WHERE agreed_by IS NOT NULL")
+                        .and_then(|mut st| {
+                            let rows = st.query_map([], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .unwrap_or_default();
+                    for (pact_name, agreed_by) in pact_edges {
+                        if let Some(agreer) = PrincipalId::parse(&agreed_by) {
+                            if principals.contains(&agreer) {
+                                principals.insert(PrincipalId::Pact(pact_name));
+                            }
+                        }
+                    }
+                }
+                Ok(VisibilityCheck::Subset {
+                    principals,
+                    all_petitions,
+                })
+            }
+        }
+    }
+
+    /// Resolve the canonical `PrincipalId` of a summon row, walking `parent`
+    /// links to the root if needed (bounded at 64 hops, like `owner_of`).
+    /// Falls back to `familiar` only when `principal_id` is `NULL` (e.g.,
+    /// pre-migration or raw test fixture rows); returns `None` if the summon
+    /// does not exist or its stored principal is unparseable.
+    pub(crate) fn summon_principal_of(&self, summon: &str) -> Option<PrincipalId> {
+        let db = self.db.lock().unwrap();
+        Self::summon_principal_in(&db, summon)
+    }
+
+    pub(crate) fn summon_principal_in(
+        db: &rusqlite::Connection,
+        summon: &str,
+    ) -> Option<PrincipalId> {
+        let mut cur = summon.to_string();
+        for _ in 0..64 {
+            let (parent, pid, fam): (Option<String>, Option<String>, Option<String>) = db
+                .query_row(
+                    "SELECT parent, principal_id, familiar FROM summons WHERE id=?1",
+                    params![cur],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()?;
+            if let Some(raw) = pid {
+                return PrincipalId::parse(&raw);
+            }
+            match parent.filter(|p| !p.is_empty()) {
+                Some(p) => cur = p,
+                None => {
+                    return match fam.as_deref() {
+                        None | Some("") => Some(PrincipalId::Owner),
+                        Some(raw) => PrincipalId::parse(&Core::normalize_actor_id(raw)),
+                    };
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `who` may see summon `summon_id` (routed through `Core::authorize`).
+    pub(crate) fn summon_visible_to(
+        &self,
+        who: &PrincipalId,
+        summon_id: &str,
+        petition: bool,
+    ) -> bool {
+        match self.summon_principal_of(summon_id) {
+            Some(subject) => self
+                .authorize(
+                    who,
+                    &Act::See {
+                        subject: &subject,
+                        petition,
+                    },
+                )
+                .is_ok(),
+            None => {
+                if petition {
+                    self.can_see_all_petitions(who)
+                } else {
+                    self.can_see_all(who)
+                }
+            }
+        }
+    }
+
+    /// Resolve canonical principals for a batch of summon IDs in one DB lock.
+    pub(crate) fn summon_principals_batch(
+        &self,
+        ids: &[&str],
+    ) -> HashMap<String, Option<PrincipalId>> {
+        let db = self.db.lock().unwrap();
+        let mut out = HashMap::with_capacity(ids.len());
+        for &id in ids {
+            if !out.contains_key(id) {
+                out.insert(id.to_string(), Self::summon_principal_in(&db, id));
+            }
+        }
+        out
+    }
+}
+
+enum VisibilityCheck {
+    SeeAll,
+    Subset {
+        principals: HashSet<PrincipalId>,
+        all_petitions: bool,
+    },
 }
 
 enum StoredGrantCheck {
