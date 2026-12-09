@@ -29,7 +29,7 @@ inputs:
 reagents:
   git: {select: [worktree_add, hash_paths, apply_patch, status]}
   cmd: {select: [write, read]}
-  data: {select: [assert, join, decode_result, inspect_patch, paths_outside, select, coalesce, arithmetic]}
+  data: {select: [assert, join, concat, decode_result, inspect_patch, paths_outside, select, coalesce, arithmetic]}
 requires:
   - {reagent: git, action: worktree_add, on: {repo: "${inputs.repo}"}}
   - {reagent: git, action: hash_paths, on: {repo: "${inputs.repo}"}}
@@ -146,10 +146,15 @@ steps:
                         arguments:
                           repo: "${inputs.repo}"
                           worktree: "${steps.wt.output.path}"
+                      - id: touched_paths
+                        operation: data.concat
+                        arguments:
+                          left: "${steps.apply.output.files}"
+                          right: "${steps.wt_status.output.changed}"
                       - id: oos
                         operation: data.paths_outside
                         arguments:
-                          paths: "${steps.wt_status.output.changed}"
+                          paths: "${steps.touched_paths.output}"
                           owned: "${inputs.owned}"
                       - if: steps.pin_after.output.digest != steps.pin_before.output.digest
                         then:

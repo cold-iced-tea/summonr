@@ -8,6 +8,13 @@
         TOOLS.iter().map(|t| reagent::need("git", t.name, &[], &[])).collect()
     }
 
+    fn git_available() -> bool {
+        matches!(
+            Command::new("git").arg("--version").output(),
+            Ok(out) if out.status.success()
+        )
+    }
+
     fn call(f: &Fixture, tool: &str, args: Value) -> Result<Value, Fail> {
         let grants = grants_all();
         let selected = Mutex::new(HashSet::new());
@@ -707,6 +714,9 @@
 
     #[test]
     fn apply_patch_is_idempotent_and_refuses_escapes_before_writing() {
+        if !git_available() {
+            return;
+        }
         let f = fixture();
         std::fs::write(f.feature().join("app.txt"), "old\n").unwrap();
         sh(&f.feature(), &["add", "app.txt"]);
@@ -739,6 +749,324 @@
         // Trunk branch is refused.
         let trunk_err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "master", "patch": good_patch})).unwrap_err();
         assert!(trunk_err.message().contains("trunk"));
+    }
+
+    #[test]
+    fn apply_patch_refuses_retargeting_existing_tracked_symlink() {
+        if !git_available() {
+            return;
+        }
+        let f = fixture();
+        std::fs::write(f.feature().join("target.txt"), "safe\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", f.feature().join("lnk")).unwrap();
+        sh(&f.feature(), &["add", "target.txt", "lnk"]);
+        sh(&f.feature(), &["commit", "-m", "add tracked symlink"]);
+
+        // Mode-less unified patches pass pure-text `inspect_patch`, because git inherits `120000`
+        // from the index. `apply_patch` must check the index/worktree and refuse before applying.
+        let patches = [
+            (
+                "standard git diff without mode lines",
+                "diff --git a/lnk b/lnk\n--- a/lnk\n+++ b/lnk\n@@ -1 +1 @@\n-target.txt\n\\ No newline at end of file\n+/etc/passwd\n\\ No newline at end of file\n",
+            ),
+            (
+                "traditional unified diff with space timestamp",
+                "--- a/lnk 2026-01-01 00:00:00\n+++ b/lnk 2026-01-01 00:00:00\n@@ -1 +1 @@\n-target.txt\n\\ No newline at end of file\n+/etc/passwd\n\\ No newline at end of file\n",
+            ),
+            (
+                "non-a/b -p1 prefix diff",
+                "diff --git c/lnk i/lnk\n--- c/lnk\n+++ i/lnk\n@@ -1 +1 @@\n-target.txt\n\\ No newline at end of file\n+/etc/passwd\n\\ No newline at end of file\n",
+            ),
+        ];
+
+        for (label, patch) in patches {
+            assert!(
+                crate::stdlib::inspect_patch(patch).safe,
+                "{label} is pure-text valid without index knowledge"
+            );
+            let err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": patch}))
+                .expect_err(&format!("{label} must be refused by apply_patch"));
+            assert!(
+                matches!(err, Fail::Denied(_)),
+                "{label} expected Denied, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read_link(f.feature().join("lnk")).unwrap(),
+                std::path::PathBuf::from("target.txt"),
+                "{label} must leave symlink target unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_patch_refuses_copy_and_rename_of_tracked_symlink() {
+        if !git_available() {
+            return;
+        }
+        let f = fixture();
+        std::fs::write(f.feature().join("target.txt"), "safe\n").unwrap();
+        std::fs::write(f.feature().join("decoy.txt"), "decoy\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", f.feature().join("lnk")).unwrap();
+        sh(&f.feature(), &["add", "target.txt", "decoy.txt", "lnk"]);
+        sh(&f.feature(), &["commit", "-m", "add tracked symlink and decoy"]);
+
+        let cases = [
+            (
+                "copy symlink",
+                "lnk_copy",
+                "diff --git a/lnk b/lnk_copy\nsimilarity index 100%\ncopy from lnk\ncopy to lnk_copy\n",
+            ),
+            (
+                "copy symlink with decoy diff --git and retargeting hunk",
+                "lnk_evil",
+                "diff --git a/decoy.txt b/decoy.txt\ncopy from lnk\ncopy to lnk_evil\n--- a/lnk\n+++ b/lnk_evil\n@@ -1 +1 @@\n-target.txt\n\\ No newline at end of file\n+/etc/passwd\n\\ No newline at end of file\n",
+            ),
+            (
+                "rename from/to symlink",
+                "lnk_moved",
+                "diff --git a/lnk b/lnk_moved\nsimilarity index 100%\nrename from lnk\nrename to lnk_moved\n",
+            ),
+            (
+                "rename old/new symlink with decoy diff --git",
+                "lnk_moved_legacy",
+                "diff --git a/decoy.txt b/decoy.txt\nsimilarity index 100%\nrename old lnk\nrename new lnk_moved_legacy\n",
+            ),
+        ];
+
+        for (label, dst, patch) in cases {
+            let err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": patch}))
+                .expect_err(&format!("{label} must be refused by apply_patch"));
+            assert!(
+                matches!(err, Fail::Denied(_)),
+                "{label} expected Denied, got {err:?}"
+            );
+            assert!(
+                std::fs::symlink_metadata(f.feature().join(dst)).is_err(),
+                "{label} must not create `{dst}`"
+            );
+            assert_eq!(
+                std::fs::read_link(f.feature().join("lnk")).unwrap(),
+                std::path::PathBuf::from("target.txt"),
+                "{label} must leave `lnk` intact"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_patch_refuses_index_gitlinks_and_on_disk_symlinks() {
+        if !git_available() {
+            return;
+        }
+        let f = fixture();
+        std::fs::create_dir_all(f.feature().join("sub")).unwrap();
+        std::fs::write(f.feature().join("sub/ok.txt"), "v1\n").unwrap();
+        std::os::unix::fs::symlink("ok.txt", f.feature().join("sub/untouched_lnk")).unwrap();
+        std::os::unix::fs::symlink("sub", f.feature().join("dir_lnk")).unwrap();
+        sh(&f.feature(), &["add", "sub/ok.txt", "sub/untouched_lnk"]);
+        sh(&f.feature(), &["commit", "-m", "add sub files"]);
+
+        // Stage a gitlink (`160000`) in the index.
+        sh(
+            &f.feature(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,0123456789abcdef0123456789abcdef01234567,submod",
+            ],
+        );
+
+        // Untracked file symlink and dangling symlink on disk (not in index).
+        std::os::unix::fs::symlink("sub/ok.txt", f.feature().join("disk_lnk")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", f.feature().join("dangling_lnk")).unwrap();
+
+        // Tracked symlink present ONLY in the index (removed from working tree on disk).
+        std::os::unix::fs::symlink("sub/ok.txt", f.feature().join("idx_only_lnk")).unwrap();
+        sh(&f.feature(), &["add", "idx_only_lnk"]);
+        std::fs::remove_file(f.feature().join("idx_only_lnk")).unwrap();
+
+        // Untracked nested git repository / gitlink checkout on disk (not in index).
+        std::fs::create_dir_all(f.feature().join("nested_repo/.git")).unwrap();
+
+        let refused = [
+            (
+                "retarget index gitlink without mode lines",
+                "diff --git a/submod b/submod\n--- a/submod\n+++ b/submod\n@@ -1 +1 @@\n-Subproject commit 0123456789abcdef0123456789abcdef01234567\n+Subproject commit fedcba9876543210fedcba9876543210fedcba98\n",
+            ),
+            (
+                "file under index gitlink",
+                "diff --git a/submod/inner.txt b/submod/inner.txt\nnew file mode 100644\n--- /dev/null\n+++ b/submod/inner.txt\n@@ -0,0 +1 @@\n+hi\n",
+            ),
+            (
+                "index-only tracked symlink missing on disk",
+                "diff --git a/idx_only_lnk b/idx_only_lnk\n--- a/idx_only_lnk\n+++ b/idx_only_lnk\n@@ -1 +1 @@\n-sub/ok.txt\n\\ No newline at end of file\n+/etc/passwd\n\\ No newline at end of file\n",
+            ),
+            (
+                "overwrite untracked symlink on disk",
+                "diff --git a/disk_lnk b/disk_lnk\nnew file mode 100644\n--- /dev/null\n+++ b/disk_lnk\n@@ -0,0 +1 @@\n+hi\n",
+            ),
+            (
+                "overwrite dangling symlink on disk",
+                "diff --git a/dangling_lnk b/dangling_lnk\nnew file mode 100644\n--- /dev/null\n+++ b/dangling_lnk\n@@ -0,0 +1 @@\n+hi\n",
+            ),
+            (
+                "write through symlinked parent directory on disk",
+                "diff --git a/dir_lnk/new.txt b/dir_lnk/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/dir_lnk/new.txt\n@@ -0,0 +1 @@\n+hi\n",
+            ),
+            (
+                "write inside untracked gitlink checkout on disk",
+                "diff --git a/nested_repo/new.txt b/nested_repo/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/nested_repo/new.txt\n@@ -0,0 +1 @@\n+hi\n",
+            ),
+        ];
+
+        for (label, patch) in refused {
+            let err = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": patch}))
+                .expect_err(&format!("{label} must be refused"));
+            assert!(
+                matches!(err, Fail::Denied(_)),
+                "{label} expected Denied, got {err:?}"
+            );
+        }
+
+        // A sibling regular file in `sub/` (which also contains `sub/untouched_lnk`) still applies cleanly.
+        let ok_patch = "diff --git a/sub/ok.txt b/sub/ok.txt\n--- a/sub/ok.txt\n+++ b/sub/ok.txt\n@@ -1 +1 @@\n-v1\n+v2\n";
+        let res = call(&f, "apply_patch", json!({"repo": "demo", "branch": "feature", "patch": ok_patch})).unwrap();
+        assert_eq!(res["applied"], true);
+        assert_eq!(std::fs::read_to_string(f.feature().join("sub/ok.txt")).unwrap(), "v2\n");
+    }
+
+    #[test]
+    fn apply_patch_refuses_reviewer_garbage_header_and_path_mismatches() {
+        if !git_available() {
+            return;
+        }
+        let f = fixture();
+        std::fs::write(f.feature().join("target.txt"), "safe\n").unwrap();
+        std::fs::write(f.feature().join("reg.txt"), "safe\n").unwrap();
+        std::os::unix::fs::symlink("target.txt", f.feature().join("lnk")).unwrap();
+        sh(&f.feature(), &["add", "target.txt", "reg.txt", "lnk"]);
+        sh(&f.feature(), &["commit", "-m", "add tracked symlink and regular file"]);
+
+        // Exact Critical reproduction from review: `GARBAGE` breaks `diff --git a/d b/d` in git,
+        // so git parses the following lines as a traditional patch, strips `2020-01-01`, and
+        // targets `lnk`.
+        let garbage_symlink_patch = "diff --git a/d b/d\nGARBAGE\n--- a/lnk 2020-01-01\n+++ b/lnk 2020-01-01\n@@ -1 +1 @@\n-target.txt\n\\ No newline at end of file\n+/etc/passwd\n\\ No newline at end of file\n";
+        let err = call(
+            &f,
+            "apply_patch",
+            json!({"repo": "demo", "branch": "feature", "patch": garbage_symlink_patch}),
+        )
+        .expect_err("reviewer GARBAGE symlink patch must be refused");
+        assert!(matches!(err, Fail::Denied(_)), "expected Denied, got {err:?}");
+        assert_eq!(
+            std::fs::read_link(f.feature().join("lnk")).unwrap(),
+            std::path::PathBuf::from("target.txt"),
+            "lnk target must remain untouched"
+        );
+
+        // Even when the target is a regular file, a decoy `diff --git a/d b/d` followed by
+        // `GARBAGE` causes git's path set (`["reg.txt"]`) to differ from `inspect_patch`'s
+        // `files` (`["d", "reg.txt"]`), so the cross-check refuses.
+        let garbage_reg_patch = "diff --git a/d b/d\nGARBAGE\n--- a/reg.txt 2020-01-01\n+++ b/reg.txt 2020-01-01\n@@ -1 +1 @@\n-safe\n+changed\n";
+        let reg_err = call(
+            &f,
+            "apply_patch",
+            json!({"repo": "demo", "branch": "feature", "patch": garbage_reg_patch}),
+        )
+        .expect_err("path-set mismatch between git and inspect_patch must be refused");
+        assert!(matches!(reg_err, Fail::Denied(_)), "expected Denied, got {reg_err:?}");
+        assert_eq!(std::fs::read_to_string(f.feature().join("reg.txt")).unwrap(), "safe\n");
+
+        // Non-patch garbage that `git apply --numstat` rejects must fail closed as Denied.
+        let only_garbage = "diff --git a/reg.txt b/reg.txt\nGARBAGE\n";
+        let garbage_err = call(
+            &f,
+            "apply_patch",
+            json!({"repo": "demo", "branch": "feature", "patch": only_garbage}),
+        )
+        .expect_err("unparseable patch must fail closed");
+        assert!(matches!(garbage_err, Fail::Denied(_)), "expected Denied, got {garbage_err:?}");
+    }
+
+    #[test]
+    fn apply_patch_refuses_symlink_rename_source_and_applies_multi_file_new_and_regular_rename() {
+        if !git_available() {
+            return;
+        }
+        let f = fixture();
+        std::fs::write(f.feature().join("m1.txt"), "one\n").unwrap();
+        std::fs::write(f.feature().join("m2.txt"), "two\n").unwrap();
+        std::fs::write(f.feature().join("ren_src.txt"), "move me\n").unwrap();
+        std::os::unix::fs::symlink("m1.txt", f.feature().join("sym_src")).unwrap();
+        sh(&f.feature(), &["add", "m1.txt", "m2.txt", "ren_src.txt", "sym_src"]);
+        sh(&f.feature(), &["commit", "-m", "seed files and symlink"]);
+
+        // 1. Rename whose source is a symlink (both plain and after a broken header) is refused
+        //    specifically because git's path list includes the rename source `sym_src`.
+        for sym_rename in [
+            "diff --git a/sym_src b/sym_dst\nsimilarity index 100%\nrename from sym_src\nrename to sym_dst\n",
+            "diff --git a/d b/d\nGARBAGE\ndiff --git a/sym_src b/sym_dst\nsimilarity index 100%\nrename from sym_src\nrename to sym_dst\n",
+        ] {
+            let err = call(
+                &f,
+                "apply_patch",
+                json!({"repo": "demo", "branch": "feature", "patch": sym_rename}),
+            )
+            .expect_err("rename of tracked symlink must be refused");
+            assert!(matches!(err, Fail::Denied(_)), "expected Denied, got {err:?}");
+            assert!(
+                err.message().contains("sym_src"),
+                "expected symlink source `sym_src` in refusal reason, got `{}`",
+                err.message()
+            );
+            assert!(std::fs::symlink_metadata(f.feature().join("sym_dst")).is_err());
+            assert_eq!(
+                std::fs::read_link(f.feature().join("sym_src")).unwrap(),
+                std::path::PathBuf::from("m1.txt")
+            );
+        }
+
+        // 2. Normal multi-file patch (including `diff.mnemonicPrefix` `i/` and `w/` headers) applies
+        //    and reports git's exact touched file list.
+        let multi_patch = concat!(
+            "diff --git i/m1.txt w/m1.txt\n--- i/m1.txt\n+++ w/m1.txt\n@@ -1 +1 @@\n-one\n+ONE\n",
+            "diff --git a/m2.txt b/m2.txt\n--- a/m2.txt\n+++ b/m2.txt\n@@ -1 +1 @@\n-two\n+TWO\n",
+        );
+        let multi_res = call(
+            &f,
+            "apply_patch",
+            json!({"repo": "demo", "branch": "feature", "patch": multi_patch}),
+        )
+        .unwrap();
+        assert_eq!(multi_res["applied"], true);
+        assert_eq!(multi_res["files"], json!(["m1.txt", "m2.txt"]));
+        assert_eq!(std::fs::read_to_string(f.feature().join("m1.txt")).unwrap(), "ONE\n");
+        assert_eq!(std::fs::read_to_string(f.feature().join("m2.txt")).unwrap(), "TWO\n");
+
+        // 3. New regular file applies cleanly.
+        let new_file_patch = "diff --git a/fresh.txt b/fresh.txt\nnew file mode 100644\n--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1 @@\n+created\n";
+        let new_res = call(
+            &f,
+            "apply_patch",
+            json!({"repo": "demo", "branch": "feature", "patch": new_file_patch}),
+        )
+        .unwrap();
+        assert_eq!(new_res["applied"], true);
+        assert_eq!(new_res["files"], json!(["fresh.txt"]));
+        assert_eq!(std::fs::read_to_string(f.feature().join("fresh.txt")).unwrap(), "created\n");
+
+        // 4. Regular-file rename applies cleanly and reports both source and destination.
+        let reg_rename_patch = "diff --git a/ren_src.txt b/ren_dst.txt\nsimilarity index 100%\nrename from ren_src.txt\nrename to ren_dst.txt\n";
+        let ren_res = call(
+            &f,
+            "apply_patch",
+            json!({"repo": "demo", "branch": "feature", "patch": reg_rename_patch}),
+        )
+        .unwrap();
+        assert_eq!(ren_res["applied"], true);
+        assert_eq!(ren_res["files"], json!(["ren_dst.txt", "ren_src.txt"]));
+        assert!(!f.feature().join("ren_src.txt").exists());
+        assert_eq!(std::fs::read_to_string(f.feature().join("ren_dst.txt")).unwrap(), "move me\n");
     }
 
     #[test]

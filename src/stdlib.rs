@@ -953,6 +953,10 @@ fn unquote_diff_path(raw: &str) -> Result<String, String> {
                 }
                 _ => return Err("unsupported escape in quoted patch path".into()),
             }
+        } else if bytes[i] == b'"' {
+            return Err(format!(
+                "unexpected trailing content after quoted path in patch: `{trimmed}`"
+            ));
         } else {
             out.push(bytes[i]);
             i += 1;
@@ -1030,8 +1034,108 @@ fn parse_two_diff_tokens(rest: &str) -> Result<(String, String), String> {
     Ok((lhs, rhs))
 }
 
-fn strip_ab<'a>(path: &'a str, prefix: &str) -> &'a str {
-    path.strip_prefix(prefix).unwrap_or(path)
+/// Record a `diff --git`, `--- `, or `+++ ` path after validating it and applying
+/// git's `-p1` leading-component stripping rule.
+fn record_p1_patch_path(
+    files: &mut std::collections::BTreeSet<String>,
+    path: &str,
+    require_slash: bool,
+) -> Result<(), String> {
+    let whole = validate_patch_rel_path(path)?;
+    match whole.split_once('/') {
+        Some((_, p1_stripped)) => {
+            files.insert(validate_patch_rel_path(p1_stripped)?);
+            Ok(())
+        }
+        None if require_slash => Err(format!(
+            "patch `diff --git` path `{path}` lacks leading prefix component"
+        )),
+        None => {
+            files.insert(whole);
+            Ok(())
+        }
+    }
+}
+
+/// Whether `ts` matches Git's `apply.c` `timestamp_regexp`:
+/// `^[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?)?( [-+][0-9]{2}:?[0-9]{2})?$`
+/// anchored to the end of the header line.
+fn is_trailing_epoch_timestamp(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    if b.len() < 10
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || b[4] != b'-'
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || b[7] != b'-'
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let mut i = 10;
+    // Optional ` HH:MM:SS` (+ optional `.fffffffff`)
+    if i + 9 <= b.len()
+        && b[i] == b' '
+        && b[i + 1..i + 3].iter().all(u8::is_ascii_digit)
+        && b[i + 3] == b':'
+        && b[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+        && b[i + 6] == b':'
+        && b[i + 7..i + 9].iter().all(u8::is_ascii_digit)
+    {
+        i += 9;
+        if i < b.len() && b[i] == b'.' {
+            let frac_start = i + 1;
+            let mut k = frac_start;
+            while k < b.len() && b[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k == frac_start {
+                return false;
+            }
+            i = k;
+        }
+    }
+    // Optional ` [-+]HH:?MM`
+    if i + 6 <= b.len()
+        && b[i] == b' '
+        && matches!(b[i + 1], b'+' | b'-')
+        && b[i + 2..i + 4].iter().all(u8::is_ascii_digit)
+    {
+        if b[i + 4] == b':' {
+            if i + 7 <= b.len() && b[i + 5..i + 7].iter().all(u8::is_ascii_digit) {
+                i += 7;
+            } else {
+                return false;
+            }
+        } else if b[i + 4..i + 6].iter().all(u8::is_ascii_digit) {
+            i += 6;
+        } else {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Git's `parse_traditional_patch` (`find_name_common` / `has_epoch_timestamp`)
+/// strips a trailing space-separated timestamp at the end of unquoted, tab-free
+/// `--- ` / `+++ ` headers when no `diff --git` header precedes them.
+fn strip_traditional_timestamp(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b' ' {
+            let mut j = i;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            if is_trailing_epoch_timestamp(&s[j..]) {
+                return &s[..i];
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    s
 }
 
 fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
@@ -1060,6 +1164,7 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
     };
     let mut old_rem: usize = 0;
     let mut new_rem: usize = 0;
+    let mut in_git_diff = false;
     for raw_line in patch.lines() {
         let line = raw_line.trim_end_matches('\r');
         if old_rem > 0 || new_rem > 0 {
@@ -1094,52 +1199,56 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
         if let Some((o, n)) = parse_hunk_counts(line) {
             old_rem = o;
             new_rem = n;
+            in_git_diff = false;
             continue;
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            in_git_diff = true;
             let (lhs, rhs) = match parse_two_diff_tokens(rest) {
                 Ok(pair) => pair,
                 Err(e) => return reject(e),
             };
-            let lp = strip_ab(&lhs, "a/");
-            let rp = strip_ab(&rhs, "b/");
-            match validate_patch_rel_path(lp) {
-                Ok(p) => { files.insert(p); }
-                Err(e) => return reject(e),
+            if let Err(e) = record_p1_patch_path(&mut files, &lhs, true) {
+                return reject(e);
             }
-            match validate_patch_rel_path(rp) {
-                Ok(p) => { files.insert(p); }
-                Err(e) => return reject(e),
+            if let Err(e) = record_p1_patch_path(&mut files, &rhs, true) {
+                return reject(e);
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            let token = rest.split('\t').next().unwrap_or(rest);
+            let token = match rest.split_once('\t') {
+                Some((before_tab, _)) => before_tab,
+                None if !in_git_diff && !rest.starts_with('"') => strip_traditional_timestamp(rest),
+                None => rest,
+            };
             let unquoted = match unquote_diff_path(token) {
                 Ok(u) => u,
                 Err(e) => return reject(e),
             };
             if unquoted != "/dev/null" {
-                let p = strip_ab(&unquoted, "a/");
-                match validate_patch_rel_path(p) {
-                    Ok(valid) => { files.insert(valid); }
-                    Err(e) => return reject(e),
+                if let Err(e) = record_p1_patch_path(&mut files, &unquoted, false) {
+                    return reject(e);
                 }
             }
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            let token = rest.split('\t').next().unwrap_or(rest);
+            let token = match rest.split_once('\t') {
+                Some((before_tab, _)) => before_tab,
+                None if !in_git_diff && !rest.starts_with('"') => strip_traditional_timestamp(rest),
+                None => rest,
+            };
             let unquoted = match unquote_diff_path(token) {
                 Ok(u) => u,
                 Err(e) => return reject(e),
             };
             if unquoted != "/dev/null" {
-                let p = strip_ab(&unquoted, "b/");
-                match validate_patch_rel_path(p) {
-                    Ok(valid) => { files.insert(valid); }
-                    Err(e) => return reject(e),
+                if let Err(e) = record_p1_patch_path(&mut files, &unquoted, false) {
+                    return reject(e);
                 }
             }
         } else if let Some(rest) = line
             .strip_prefix("rename from ")
             .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("rename old "))
+            .or_else(|| line.strip_prefix("rename new "))
             .or_else(|| line.strip_prefix("copy from "))
             .or_else(|| line.strip_prefix("copy to "))
         {
@@ -1164,6 +1273,13 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
             if let Err(e) = validate_patch_index_line(rest, line) {
                 return reject(e);
             }
+        } else if !line.starts_with("similarity index ")
+            && !line.starts_with("dissimilarity index ")
+        {
+            // Any line outside Git's `parse_git_diff_header` `op_table` ends the
+            // `diff --git` header block, so a following `--- ` / `+++ ` pair is
+            // parsed by git as a traditional patch.
+            in_git_diff = false;
         }
     }
     PatchInspection {
@@ -1998,6 +2114,235 @@ mod tests {
             assert!(!inspect_patch(&p).safe, "junk mode `{bad_mode}` must be refused");
             let check = git_apply(&temp, &["--check", "--index"], &p);
             assert!(!check.status.success());
+        }
+    }
+
+    #[test]
+    fn inspect_patch_lists_all_rename_and_copy_headers_matching_git_apply() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        match Command::new("git").arg("--version").output() {
+            Ok(out) if out.status.success() => {}
+            _ => return,
+        }
+
+        let temp = crate::store::test_support::TempDir::new("summonr-inspect-patch-renames");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed: {init:?}");
+
+        std::fs::create_dir_all(temp.join("owned")).unwrap();
+        std::fs::create_dir_all(temp.join("secret")).unwrap();
+        for rel in [
+            "owned/decoy.txt",
+            "secret/old_a.txt",
+            "secret/from_b.txt",
+            "secret/copy_c.txt",
+            "secret/quoted d.txt",
+        ] {
+            std::fs::write(temp.join(rel), "hello\n").unwrap();
+        }
+        let add = Command::new("git")
+            .args(["add", "."])
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+
+        let git_apply = |extra_args: &[&str], patch_text: &str| -> std::process::Output {
+            let mut child = Command::new("git")
+                .arg("apply")
+                .args(extra_args)
+                .arg("-")
+                .current_dir(&temp)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(patch_text.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        // Even when `diff --git` names only `owned/decoy.txt`, git apply uses the
+        // rename/copy headers (`rename old`/`rename new`, `rename from`/`rename to`,
+        // `copy from`/`copy to`) as the actual source and destination paths.
+        let cases = [
+            (
+                "rename old/new",
+                "secret/old_a.txt",
+                "owned/new_a.txt",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\nsimilarity index 100%\nrename old secret/old_a.txt\nrename new owned/new_a.txt\n",
+            ),
+            (
+                "rename from/to",
+                "secret/from_b.txt",
+                "owned/to_b.txt",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\nsimilarity index 100%\nrename from secret/from_b.txt\nrename to owned/to_b.txt\n",
+            ),
+            (
+                "copy from/to",
+                "secret/copy_c.txt",
+                "owned/copied_c.txt",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\nsimilarity index 100%\ncopy from secret/copy_c.txt\ncopy to owned/copied_c.txt\n",
+            ),
+            (
+                "quoted rename old/new",
+                "secret/quoted d.txt",
+                "owned/quoted moved.txt",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\nsimilarity index 100%\nrename old \"secret/quoted d.txt\"\nrename new \"owned/quoted moved.txt\"\n",
+            ),
+        ];
+
+        for (label, src, dst, patch) in cases {
+            let check = git_apply(&["--check", "--index"], patch);
+            assert!(
+                check.status.success(),
+                "git apply --check rejected `{label}`: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+
+            let insp = inspect_patch(patch);
+            assert!(insp.safe, "{label} should be safe: {:?}", insp.reason);
+            assert!(
+                insp.files.contains(&src.to_string()),
+                "{label}: inspect_patch files {:?} missing source `{src}`",
+                insp.files
+            );
+            assert!(
+                insp.files.contains(&dst.to_string()),
+                "{label}: inspect_patch files {:?} missing destination `{dst}`",
+                insp.files
+            );
+
+            // Scope check (`paths_outside`) must see the out-of-scope source path.
+            let outside = run(
+                "paths_outside",
+                json!({
+                    "paths": insp.files,
+                    "owned": ["owned/"],
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                outside,
+                json!([src]),
+                "{label}: paths_outside must flag `{src}`"
+            );
+
+            let apply = git_apply(&["--index"], patch);
+            assert!(apply.status.success(), "{label} git apply failed");
+            assert!(temp.join(dst).exists(), "{label} expected `{dst}` on disk");
+        }
+
+        // Unsafe paths in `rename old` / `rename new` and trailing-quote smuggling
+        // (which git's `unquote_c_style` ignores after the first closing quote) must be refused.
+        for (label, bad_patch) in [
+            (
+                "rename old parent traversal",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\nrename old ../outside.txt\nrename new owned/out.txt\n",
+            ),
+            (
+                "rename new dot-git",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\nrename old owned/decoy.txt\nrename new .git/hooks/pre-commit\n",
+            ),
+            (
+                "quoted rename from with trailing quote token",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\nrename from \"secret/copy_c.txt\" \"owned/innocent.txt\"\nrename to owned/sneak.txt\n",
+            ),
+            (
+                "quoted copy from with trailing quote token",
+                "diff --git a/owned/decoy.txt b/owned/decoy.txt\ncopy from \"secret/copy_c.txt\" \"owned/innocent.txt\"\ncopy to owned/sneak2.txt\n",
+            ),
+        ] {
+            let insp = inspect_patch(bad_patch);
+            assert!(!insp.safe, "{label} must be refused, got files {:?}", insp.files);
+        }
+    }
+
+    #[test]
+    fn inspect_patch_only_strips_trailing_timestamps_not_mid_path_dates() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        // Regression case from review: `+++ b/owned 2020-01-01/x` has a mid-path date, not a
+        // trailing timestamp, so it must NOT be truncated to `"owned"`.
+        let mid_path = "--- /dev/null\n+++ b/owned 2020-01-01/x\n@@ -0,0 +1 @@\n+hi\n";
+        let insp = inspect_patch(mid_path);
+        assert!(insp.safe, "{:?}", insp.reason);
+        assert_eq!(insp.files, vec!["owned 2020-01-01/x".to_string()]);
+        let outside = run(
+            "paths_outside",
+            json!({
+                "paths": insp.files,
+                "owned": ["owned/"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(outside, json!(["owned 2020-01-01/x"]));
+
+        match Command::new("git").arg("--version").output() {
+            Ok(out) if out.status.success() => {}
+            _ => return,
+        }
+        let temp = crate::store::test_support::TempDir::new("summonr-inspect-patch-timestamps");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+
+        for (hdr, expected) in [
+            ("+++ b/owned 2020-01-01/x", "owned 2020-01-01/x"),
+            ("+++ b/lnk 2020-01-01", "lnk"),
+            ("+++ b/lnk 2020-01-01 12:34:56", "lnk"),
+            ("+++ b/lnk 2020-01-01 12:34:56.123456789 -0700", "lnk"),
+            ("+++ b/lnk 2020-01-01 12:34:56 +05:30", "lnk"),
+            ("+++ b/lnk 2020-01-01 +0000", "lnk"),
+            ("+++ b/dir 2019-05-05/f 2020-01-01 08:00:00", "dir 2019-05-05/f"),
+            ("+++ b/lnk 2020-01-01 trailing", "lnk 2020-01-01 trailing"),
+            ("+++ b/lnk 2020-01-01T12:34:56Z", "lnk 2020-01-01T12:34:56Z"),
+            ("+++ b/lnk 2020-01-01\tnote", "lnk 2020-01-01"),
+        ] {
+            let patch = format!("--- /dev/null\n{hdr}\n@@ -0,0 +1 @@\n+hi\n");
+            let insp = inspect_patch(&patch);
+            assert!(insp.safe, "`{hdr}` should be safe: {:?}", insp.reason);
+            assert_eq!(insp.files, vec![expected.to_string()], "mismatch for `{hdr}`");
+
+            let mut child = Command::new("git")
+                .args(["apply", "--numstat", "-z", "--index", "-"])
+                .current_dir(&temp)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(patch.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git numstat failed for `{hdr}`");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let git_path = stdout
+                .trim_end_matches('\0')
+                .splitn(3, '\t')
+                .nth(2)
+                .unwrap();
+            assert_eq!(git_path, expected, "git numstat disagreed on `{hdr}`");
         }
     }
 
