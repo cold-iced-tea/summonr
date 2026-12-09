@@ -4085,3 +4085,235 @@ fn chain_dead_familiar_can_still_ping() {
     let opened = open_reply(&reply, &h.core.key.public(), &nonce).unwrap();
     assert!(opened.is_ok(), "chain-dead familiar ping must succeed: {opened:?}");
 }
+
+#[test]
+fn refused_auditor_never_consumes_owner_presence_challenge() {
+    use crate::presence::test_vectors::TestSkKey;
+    use crate::presence::{
+        write_policy_atomic, PolicySource, PresencePolicy, PRESENCE_NAMESPACE,
+        SSH_SK_USER_PRESENCE_REQD,
+    };
+
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+    let aud_key = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "aud-p", "role": "auditor", "key": aud_key.public().text()}),
+    )
+    .unwrap();
+
+    // Enroll owner presence key.
+    let sk = TestSkKey::from_seed([11u8; 32], "ssh:owner-sk");
+    let policy_path = h.root.join("presence-policy");
+    let policy = PresencePolicy {
+        version: 1,
+        core_ids: vec![h.core.key.public().id()],
+        keys: vec![sk.enrolled(false, true)],
+    };
+    write_policy_atomic(&policy_path, &policy).unwrap();
+    h.core
+        .set_presence_policy_source(PolicySource::for_test(policy_path, false));
+
+    let grant_params = json!({
+        "ritual": "r-ok",
+        "scopes": [{"reagent": "file", "select": ["read_text"]}],
+        "on": {"root": "/work/sub"}
+    });
+
+    // Owner requests a one-time challenge and signs it.
+    let ch = h
+        .call(
+            "presence_challenge",
+            json!({"method": "grant", "params": grant_params}),
+        )
+        .unwrap();
+    let sig = sk.sign(
+        PRESENCE_NAMESPACE,
+        ch["payload"].as_str().unwrap().as_bytes(),
+        SSH_SK_USER_PRESENCE_REQD,
+        1,
+    );
+    let proof = json!({"nonce": ch["nonce"], "signature": sig});
+
+    let mut with_proof = grant_params.clone();
+    with_proof["_presence"] = proof.clone();
+
+    // Auditor calls `grant` WITH the owner's signed proof attached:
+    // must get role refusal + rbac.denied audit, NO presence.verified row,
+    // and the owner's challenge must remain usable.
+    let err = h
+        .core
+        .dispatch_operator(
+            "aud-p",
+            super::operators::OperatorRole::Auditor,
+            "grant",
+            with_proof.clone(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "expected role refusal, got {err:?}");
+    assert!(
+        err.message.contains("auditor"),
+        "expected role refusal message, got {}",
+        err.message
+    );
+
+    let rbac_audit = h.call("audit_list", json!({"action": "rbac.denied"})).unwrap();
+    assert!(
+        rbac_audit.as_array().unwrap().iter().any(|e| {
+            e["actor"] == "operator:aud-p(auditor)" && e["target"] == "grant"
+        }),
+        "expected rbac.denied audit for auditor: {rbac_audit}"
+    );
+    let presence_audit = h
+        .call("audit_list", json!({"action": "presence.verified"}))
+        .unwrap();
+    assert!(
+        presence_audit.as_array().unwrap().is_empty(),
+        "refused auditor must not write presence.verified: {presence_audit}"
+    );
+
+    // The owner's challenge is still intact and usable by the owner.
+    let ok = h.call("grant", with_proof);
+    assert!(
+        ok.is_ok(),
+        "owner's pending challenge must still be usable after auditor refusal: {ok:?}"
+    );
+}
+
+#[test]
+fn refused_familiar_never_consumes_owner_presence_challenge() {
+    use crate::presence::test_vectors::TestSkKey;
+    use crate::presence::{
+        write_policy_atomic, PolicySource, PresencePolicy, PRESENCE_NAMESPACE,
+        SSH_SK_USER_PRESENCE_REQD,
+    };
+
+    let h = setup_mode_home(BaselineMode::SingleOwner);
+
+    // Enroll owner presence key.
+    let sk = TestSkKey::from_seed([12u8; 32], "ssh:owner-sk-fam");
+    let policy_path = h.root.join("presence-policy");
+    let policy = PresencePolicy {
+        version: 1,
+        core_ids: vec![h.core.key.public().id()],
+        keys: vec![sk.enrolled(false, true)],
+    };
+    write_policy_atomic(&policy_path, &policy).unwrap();
+    h.core
+        .set_presence_policy_source(PolicySource::for_test(policy_path, false));
+
+    let grant_params = json!({
+        "ritual": "r-ok",
+        "scopes": [{"reagent": "file", "select": ["read_text"]}],
+        "on": {"root": "/work/sub"}
+    });
+
+    let ch = h
+        .call(
+            "presence_challenge",
+            json!({"method": "grant", "params": grant_params}),
+        )
+        .unwrap();
+    let sig = sk.sign(
+        PRESENCE_NAMESPACE,
+        ch["payload"].as_str().unwrap().as_bytes(),
+        SSH_SK_USER_PRESENCE_REQD,
+        1,
+    );
+    let mut with_proof = grant_params.clone();
+    with_proof["_presence"] = json!({"nonce": ch["nonce"], "signature": sig});
+
+    // Familiar calls `grant` through dispatch_as with the owner's proof attached:
+    // must be refused with not_authorized, write NO presence.verified row,
+    // and leave the owner's challenge intact.
+    let err = h
+        .core
+        .dispatch_as("familiar:fam", &["r-ok".to_string()], "grant", with_proof.clone())
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "expected not_authorized, got {err:?}");
+
+    let presence_audit = h
+        .call("audit_list", json!({"action": "presence.verified"}))
+        .unwrap();
+    assert!(
+        presence_audit.as_array().unwrap().is_empty(),
+        "refused familiar must not write presence.verified: {presence_audit}"
+    );
+
+    // The owner's challenge is still intact and usable by the owner.
+    let ok = h.call("grant", with_proof);
+    assert!(
+        ok.is_ok(),
+        "owner's pending challenge must still be usable after familiar refusal: {ok:?}"
+    );
+}
+
+#[test]
+fn chain_dead_familiar_contract_rehearse_invoke_audit_target_is_method() {
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "r-audit",
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "s", "operation": "data.merge", "arguments": {"left": {}, "right": {"ok": true}}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let root = keys::generate();
+    let admin_key = keys::generate();
+    let fam_key = keys::generate();
+    h.call("org_init", json!({"root_key": root.public().text()}))
+        .unwrap();
+    let admin_c = make_charter(
+        &root,
+        &root,
+        "org-admin",
+        Kind::Summoner,
+        &admin_key,
+        Custody::Device,
+        "root",
+        None,
+        crate::scope::template("admin").unwrap(),
+        1,
+    );
+    h.call("org_admit", json!({"charter": admin_c})).unwrap();
+    h.call("org_activate", json!({})).unwrap();
+    h.call(
+        "familiar_add",
+        json!({"name": "dead-fam", "key": fam_key.public().text()}),
+    )
+    .unwrap();
+
+    for (method, params) in [
+        ("contract", json!({"name": "r-audit"})),
+        ("rehearse", json!({"target": "r-audit"})),
+        ("invoke", json!({"target": "r-audit"})),
+    ] {
+        let nonce = new_nonce();
+        let frame = seal_request(
+            &fam_key,
+            &h.core.key.public().id(),
+            method,
+            &params,
+            now_ms(),
+            &nonce,
+        );
+        let reply = h.core.handle_signed(&frame);
+        let opened = open_reply(&reply, &h.core.key.public(), &nonce).unwrap();
+        assert_eq!(opened.unwrap_err().code, "not_authorized");
+    }
+
+    let audit = h.call("audit_list", json!({"action": "org.denied"})).unwrap();
+    let entries = audit.as_array().unwrap();
+    for method in ["contract", "rehearse", "invoke"] {
+        assert!(
+            entries.iter().any(|e| {
+                e["actor"] == "familiar:dead-fam"
+                    && e["target"] == method
+                    && e["outcome"] == "denied"
+            }),
+            "chain-dead familiar `{method}` must audit with target == method: {audit}"
+        );
+    }
+}

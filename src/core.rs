@@ -1674,6 +1674,7 @@ impl Core {
             .lock()
             .unwrap()
             .push((method.to_string(), Some(who.clone())));
+        self.authorize_rpc(&who, method)?;
         let diagnostic_method = matches!(
             method,
             "shutdown" | "chain_verify" | "audit_verify" | "audit_list" | "presence_status"
@@ -1685,7 +1686,6 @@ impl Core {
         }
         let presence_proof = p.as_object_mut().and_then(|obj| obj.remove("_presence"));
         let presence_skipped = self.require_presence(method, &p, presence_proof)?;
-        self.authorize_rpc(&who, method)?;
         let result = match method {
             "job_create" => self.job_create(p),
             "job_work" => self.job_work(p),

@@ -246,12 +246,17 @@ impl Core {
                 let name = params["name"].as_str().unwrap_or("").to_string();
                 if org_active {
                     if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&name)) {
+                        let (audit_target, detail) = if self.org_chain_live(caller).is_err() {
+                            (method, json!({"ritual": &name, "reason": reason}))
+                        } else {
+                            (name.as_str(), json!({"method": method, "reason": reason}))
+                        };
                         self.record_audit_as(
                             caller,
                             "org.denied",
-                            &name,
+                            audit_target,
                             "denied",
-                            json!({"method": method, "reason": reason}),
+                            detail,
                         );
                         return Err(RpcErr::new("not_authorized", 4, reason));
                     }
@@ -316,12 +321,17 @@ impl Core {
                 Self::check_path_target(&target, caller)?;
                 if org_active {
                     if let Err(reason) = self.org_allows(caller, super::org::OrgPerm::Ritual(&target)) {
+                        let (audit_target, detail) = if self.org_chain_live(caller).is_err() {
+                            (method, json!({"ritual": &target, "reason": reason}))
+                        } else {
+                            (target.as_str(), json!({"method": method, "reason": reason}))
+                        };
                         self.record_audit_as(
                             caller,
                             "org.denied",
-                            &target,
+                            audit_target,
                             "denied",
-                            json!({"method": method, "reason": reason}),
+                            detail,
                         );
                         return Err(RpcErr::new("not_authorized", 4, reason));
                     }
