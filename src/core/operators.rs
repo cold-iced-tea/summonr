@@ -341,6 +341,17 @@ impl Core {
     }
 
     pub(super) fn operator_add(&self, p: Value) -> Result<Value, RpcErr> {
+        match self.org_mode() {
+            Ok(super::org::OrgMode::Off) => {}
+            Ok(super::org::OrgMode::Initialized | super::org::OrgMode::Active) => {
+                return Err(RpcErr::invalid(
+                    "operator add is disabled in org mode; summoners are admitted via a signed charter",
+                ));
+            }
+            Err(e) => {
+                return Err(RpcErr::new("storage_failed", 11, e));
+            }
+        }
         let AddOp { name, role, key } = parse(p)?;
         super::familiars::valid_name(&name)?;
         let role = OperatorRole::parse(&role)?;
@@ -361,6 +372,31 @@ impl Core {
         &self, tx: &rusqlite::Transaction, name: &str, role: OperatorRole,
         pubkey: &PublicKey, action: &str,
     ) -> Result<(), RpcErr> {
+        let key_id = pubkey.id();
+        let fam_key: i64 = tx
+            .query_row("SELECT COUNT(*) FROM familiars WHERE key_id=?1", params![key_id], |r| r.get(0))
+            .map_err(sql)?;
+        if fam_key > 0 {
+            return Err(RpcErr::conflict(
+                "that key is already registered as a familiar; one key cannot be both a familiar and an operator",
+            ));
+        }
+        let ward: i64 = tx
+            .query_row("SELECT COUNT(*) FROM wards WHERE key_id=?1", params![key_id], |r| r.get(0))
+            .map_err(sql)?;
+        if ward > 0 {
+            return Err(RpcErr::conflict(
+                "that key is a ward here; one key cannot be both a ward and an operator",
+            ));
+        }
+        let counterparty: i64 = tx
+            .query_row("SELECT COUNT(*) FROM counterparties WHERE key_id=?1", params![key_id], |r| r.get(0))
+            .map_err(sql)?;
+        if counterparty > 0 {
+            return Err(RpcErr::conflict(
+                "that key is a pact counterparty here; one key cannot be both a counterparty and an operator",
+            ));
+        }
         tx.execute(
             "INSERT INTO operators (name, role, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![name, role.as_str(), pubkey.text(), pubkey.id(), now_ms()],
@@ -444,10 +480,13 @@ impl Core {
             principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.to_string()));
         let actor = format!("operator:{name}({})", role.as_str());
         let _guard = super::audit::ActorGuard::enter(actor.clone());
-        // Stamp operator caller identity on `invoke` so separation-of-duties can check it.
-        if method == "invoke" {
-            if let Some(m) = params.as_object_mut() {
+        // Never trust client-supplied caller claims on any operator RPC: stamp
+        // the authenticated operator on run methods and strip it elsewhere.
+        if let Some(m) = params.as_object_mut() {
+            if matches!(method, "invoke" | "rehearse") {
                 m.insert("caller".into(), json!(format!("operator:{name}")));
+            } else {
+                m.remove("caller");
             }
         }
         self.dispatch(method, params)
@@ -587,5 +626,42 @@ mod tests {
         assert!(inv["summon"].is_string(), "expected summon id in {inv}");
 
         drop(core);
+    }
+
+    #[test]
+    fn operator_add_refuses_familiar_key_and_strips_spoofed_caller_on_non_invoke_rpcs() {
+        let (_temp, p) = test_paths("key-collision-and-caller");
+        let core = Core::open(p).unwrap();
+
+        let fam_key = keys::generate();
+        let admin_key = keys::generate();
+        {
+            let _owner = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Owner,
+            );
+            core.dispatch(
+                "familiar_add",
+                json!({"name": "scout", "key": fam_key.public().text()}),
+            )
+            .unwrap();
+        }
+        let collision = core
+            .operator_add(json!({
+                "name": "shadow",
+                "role": "admin",
+                "key": fam_key.public().text()
+            }))
+            .unwrap_err();
+        assert_eq!(collision.exit, 5);
+
+        core.operator_add(json!({
+            "name": "boss",
+            "role": "admin",
+            "key": admin_key.public().text()
+        }))
+        .unwrap();
+        // Passing spoofed `caller: "agent"` on pact_list must be stripped and succeed as admin.
+        let pacts = signed_call(&core, &admin_key, "pact_list", json!({"caller": "agent"})).unwrap();
+        assert!(pacts.is_array(), "expected pact list array: {pacts}");
     }
 }

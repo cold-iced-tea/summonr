@@ -1759,3 +1759,67 @@ fn org_grants_require_both_the_charter_scope_and_the_reviewed_hash() {
     assert_eq!(confirm(&replaced["hash"]).unwrap()["confirmed"].as_array().unwrap().len(), 1);
     assert_eq!(h.core.grants_for("reviewed", hash).unwrap().len(), 1);
 }
+
+#[test]
+fn org_mode_admin_summoner_can_export_audit_and_dataset_to_host_file() {
+    let h = Home::new("");
+    let root = keys::generate();
+    let admin = keys::generate();
+    let auditor = keys::generate();
+    h.call("org_init", json!({"root_key": root.public().text()})).unwrap();
+    admit_root_summoner(&h, &root, "admin", &admin, template("admin").unwrap(), 1);
+    admit_root_summoner(&h, &root, "auditor", &auditor, template("auditor").unwrap(), 1);
+    h.call("org_activate", json!({})).unwrap();
+
+    let audit_file = h.root.join("audit-out.json");
+    let dataset_file = h.root.join("dataset-out.jsonl");
+
+    // Org-mode admin summoner (whose operators.role is `summoner`, with rpc `*`) succeeds.
+    signed_call(&h.core, &admin, "audit_export", json!({"file": audit_file})).unwrap();
+    assert!(audit_file.exists());
+    signed_call(&h.core, &admin, "dataset_export", json!({"file": dataset_file})).unwrap();
+    assert!(dataset_file.exists());
+
+    // Org-mode non-admin auditor is still refused host file writes.
+    let audit_file_2 = h.root.join("audit-denied.json");
+    let err = signed_call(&h.core, &auditor, "audit_export", json!({"file": audit_file_2})).unwrap_err();
+    assert_eq!(err.exit, 4);
+    assert!(!audit_file_2.exists());
+}
+
+#[test]
+fn org_mode_refuses_operator_add_and_cross_table_summoner_key_collision() {
+    let h = Home::new("");
+    let root = keys::generate();
+    let admin = keys::generate();
+    let fam = keys::generate();
+    let extra = keys::generate();
+
+    // Register a familiar before org_init.
+    h.call("familiar_add", json!({"name": "scout", "key": fam.public().text()})).unwrap();
+
+    h.call("org_init", json!({"root_key": root.public().text()})).unwrap();
+    // operator_add is refused once org mode is Initialized.
+    let err = h
+        .call("operator_add", json!({"name": "rogue", "role": "admin", "key": extra.public().text()}))
+        .unwrap_err();
+    assert_eq!(err.exit, 2);
+
+    admit_root_summoner(&h, &root, "admin", &admin, template("admin").unwrap(), 1);
+
+    // Admitting a summoner charter with a familiar's key is refused (prevents operator shadowing).
+    let colliding = make_charter(
+        &root,
+        &root,
+        "hijack",
+        Kind::Summoner,
+        &fam,
+        Custody::Device,
+        "root",
+        None,
+        template("admin").unwrap(),
+        1,
+    );
+    let err2 = h.call("org_admit", json!({"charter": colliding})).unwrap_err();
+    assert_eq!(err2.exit, 5);
+}

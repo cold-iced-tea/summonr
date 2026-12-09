@@ -326,6 +326,15 @@ pub(crate) enum Act<'a> {
         #[allow(dead_code)] // Phase 1 is owner-only; per-path scopes arrive in phase 2.
         path: &'a Path,
     },
+    /// Core writes an export directly to a host filesystem path (`audit_export`,
+    /// `dataset_export`). Allowed for `Owner`, legacy `Admin` (and `SecurityAdmin`
+    /// for `audit_export`), and org-mode admin summoners whose live charter chain
+    /// grants wildcard RPC authority (`*`).
+    WritePath {
+        method: &'a str,
+        #[allow(dead_code)] // Per-path write scopes arrive in phase 2.
+        path: &'a Path,
+    },
     /// Whether `who` may see a row belonging to `subject` (summon, epitaph,
     /// fence, audit entry, or petition). When `petition` is true, principals
     /// with `petition_decide` in scope also see petitions they may decide.
@@ -666,6 +675,7 @@ impl Core {
                 }
             }
             Act::ReadPath { .. } => Err(deny("unsigned agent may not read host paths")),
+            Act::WritePath { .. } => Err(deny("unsigned agent may not write host paths")),
             Act::Pact { .. } => Err(deny("unsigned agent may not use pacts")),
             Act::Save { .. } => Err(deny("unsigned agent may not save rituals")),
             Act::Grant { .. } => Err(deny("unsigned agent may not manage grants")),
@@ -757,6 +767,9 @@ impl Core {
             Act::ReadPath { .. } => {
                 Err(deny(format!("familiar `{name}` may not read host paths")))
             }
+            Act::WritePath { .. } => {
+                Err(deny(format!("familiar `{name}` may not write host paths")))
+            }
         }
     }
 
@@ -772,6 +785,43 @@ impl Core {
         match act {
             Act::ReadPath { .. } => {
                 Err(deny(format!("operator `{name}` may not read host paths")))
+            }
+            Act::WritePath { method, .. } => {
+                if org_active {
+                    let chain = {
+                        let db = self.db.lock().unwrap();
+                        Self::org_chain_live_in(&db, &principal).map_err(deny)?
+                    };
+                    let is_org_admin = chain.iter().all(|c| {
+                        c.scope
+                            .rpc
+                            .iter()
+                            .any(|p| crate::scope::pattern_covers(p, "*"))
+                    });
+                    if is_org_admin {
+                        Ok(())
+                    } else {
+                        Err(deny(format!(
+                            "operator `{name}` may not write `{method}` output to host paths"
+                        )))
+                    }
+                } else {
+                    let allowed = match *method {
+                        "audit_export" => matches!(
+                            role,
+                            OperatorRole::Admin | OperatorRole::SecurityAdmin
+                        ),
+                        _ => matches!(role, OperatorRole::Admin),
+                    };
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err(deny(format!(
+                            "operator `{name}` with role `{}` may not write `{method}` output to host paths",
+                            role.as_str()
+                        )))
+                    }
+                }
             }
             Act::Rpc { method } => {
                 if !org_active && *method == "grant_confirm" {
@@ -1158,7 +1208,8 @@ impl Core {
             | Act::Grant { .. }
             | Act::Pact { .. }
             | Act::Attune { .. }
-            | Act::ReadPath { .. } => Err(deny(format!(
+            | Act::ReadPath { .. }
+            | Act::WritePath { .. } => Err(deny(format!(
                 "pact `{name}` is not authorized for this act"
             ))),
         }

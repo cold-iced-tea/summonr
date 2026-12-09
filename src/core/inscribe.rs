@@ -310,6 +310,7 @@ impl Core {
             json!({"version": version, "hash": hash}),
         )?;
         tx.commit().map_err(storage_error)?;
+        self.refresh_saved_ritual_warning_in(&db);
         Ok(json!({
             "ritual": def.ritual, "version": version, "hash": hash,
             "unchanged": false, "effects": effects, "warnings": warnings,
@@ -638,6 +639,7 @@ impl Core {
             json!({"removed": removed, "remaining": remaining, "grants_removed": grants_removed, "familiars": familiars}),
         )?;
         tx.commit().map_err(storage_error)?;
+        self.refresh_saved_ritual_warning_in(&db);
         Ok(json!({
             "ritual": name, "removed": removed, "remaining": remaining,
             "latest": remaining.last(), "grants_removed": grants_removed,

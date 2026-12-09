@@ -557,7 +557,7 @@ pub struct Core {
     pub stop: AtomicBool,
     _ownership: std::fs::File,
     storage_error: Mutex<Option<String>>,
-    saved_ritual_warning: Option<String>,
+    saved_ritual_warning: Mutex<Option<String>>,
     admission: Mutex<()>,
     event_subs: Mutex<Vec<EventSub>>,
     resolved_agents: Option<Arc<agent_socket::ResolvedAgents>>,
@@ -830,14 +830,7 @@ impl Core {
             )?)),
             None => None,
         };
-        let saved_ritual_warning = match Store::check_saved_rituals(&db, &cfg) {
-            Ok((_, invalid)) if invalid.is_empty() => None,
-            Ok((_, invalid)) => Some(format!(
-                "{} saved rituals no longer validate; run `summonr inscribe --check-all`",
-                invalid.len(),
-            )),
-            Err(error) => Some(format!("cannot check saved rituals: {}", error.message)),
-        };
+        let saved_ritual_warning = Self::compute_saved_ritual_warning(&db, &cfg);
         if let Some(warning) = &saved_ritual_warning {
             use std::io::Write;
             if crate::rpc::open_core_log(&paths)
@@ -862,7 +855,7 @@ impl Core {
             stop: AtomicBool::new(false),
             _ownership: ownership,
             storage_error: Mutex::new(None),
-            saved_ritual_warning,
+            saved_ritual_warning: Mutex::new(saved_ritual_warning),
             admission: Mutex::new(()),
             event_subs: Mutex::new(Vec::new()),
             resolved_agents,
@@ -962,6 +955,22 @@ impl Core {
         if fault.is_none() {
             *fault = Some(msg);
         }
+    }
+
+    fn compute_saved_ritual_warning(db: &Connection, cfg: &Config) -> Option<String> {
+        match Store::check_saved_rituals(db, cfg) {
+            Ok((_, invalid)) if invalid.is_empty() => None,
+            Ok((_, invalid)) => Some(format!(
+                "{} saved rituals no longer validate; run `summonr inscribe --check-all`",
+                invalid.len(),
+            )),
+            Err(error) => Some(format!("cannot check saved rituals: {}", error.message)),
+        }
+    }
+
+    pub(super) fn refresh_saved_ritual_warning_in(&self, db: &Connection) {
+        let warning = Self::compute_saved_ritual_warning(db, &self.cfg);
+        *self.saved_ritual_warning.lock().unwrap() = warning;
     }
 
     fn persisted(&self, result: rusqlite::Result<usize>) {
@@ -1838,7 +1847,7 @@ impl Core {
                     "config_loaded": config_path.is_file(),
                     "ollama_url": self.cfg.ollama_url(),
                     "resident": self.cfg.resident,
-                    "saved_ritual_warning": self.saved_ritual_warning,
+                    "saved_ritual_warning": self.saved_ritual_warning.lock().unwrap().clone(),
                     "supervisor": self.supervisor.lock().unwrap().as_ref().map(Supervisor::to_json),
                 }))
             }
