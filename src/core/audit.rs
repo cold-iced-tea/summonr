@@ -1048,6 +1048,11 @@ pub(crate) fn verify_evidence_bundle(
     }
 
     // Re-verify epitaph links, bodies, sequence/prev continuity, and Merkle root.
+    // Unlike `audit_log`, `audit_export` never windows `epitaphs`: epitaph links carry
+    // no timestamp (nor do pact epitaph bodies), and `epitaph_merkle_root`, peer
+    // `witnessings`, and RFC 3161 `timestamps` commit to the full chain from `seq 1`.
+    // Every non-empty `epitaphs` list must therefore start at `seq 1` with zero `prev`,
+    // whether `window.from_ms` is set or not.
     let Some(epitaphs) = body["epitaphs"].as_array() else {
         return Err(RpcErr::new(
             "verification_failed",
@@ -1080,18 +1085,11 @@ pub(crate) fn verify_evidence_bundle(
         let prev = link_val["prev"].as_str().unwrap_or("");
         match &expected_ep_prev {
             None => {
-                if unfiltered_start && (seq != 1 || prev != ZEROS) {
+                if seq != 1 || prev != ZEROS {
                     return Err(RpcErr::new(
                         "verification_failed",
                         15,
-                        format!("unfiltered epitaphs must start at seq 1 with zero prev (saw seq {seq})"),
-                    ));
-                }
-                if seq == 1 && prev != ZEROS {
-                    return Err(RpcErr::new(
-                        "verification_failed",
-                        15,
-                        "epitaph #1 must have zero prev",
+                        format!("epitaphs must start at seq 1 with zero prev (saw seq {seq})"),
                     ));
                 }
             }
@@ -1648,13 +1646,12 @@ mod tests {
         let err = write_and_verify("no-head.bundle.json", no_head).unwrap_err();
         assert_eq!(err.exit, 15);
         assert!(
-            err.message.contains("unfiltered epitaphs must start at seq 1"),
+            err.message.contains("must start at seq 1"),
             "got: {}",
             err.message
         );
 
-        // 2. Windowed bundle (`window.from_ms` set) starting at seq 2 with contiguous [2, 3, 4] passes,
-        //    as does a full windowed export from `audit_export` starting at seq 1.
+        // 2. Full windowed export from `audit_export` (`window.from_ms` set) keeps all epitaphs from seq 1 and passes.
         let win_full_file = dir.join("win-full.bundle.json");
         core.audit_export(json!({
             "file": win_full_file.to_str().unwrap(),
@@ -1664,26 +1661,14 @@ mod tests {
         let ok_full =
             verify_evidence_bundle(win_full_file.to_str().unwrap(), &core.key.public()).unwrap();
         assert_eq!(ok_full["ok"], true);
+        assert_eq!(ok_full["epitaphs"], 4);
 
-        let mut win_slice = orig_env.clone();
-        win_slice["bundle"]["window"]["from_ms"] = json!(1);
-        win_slice["bundle"]["epitaphs"]
-            .as_array_mut()
-            .unwrap()
-            .remove(0);
-        let ok_slice = write_and_verify("win-slice.bundle.json", win_slice.clone()).unwrap();
-        assert_eq!(ok_slice["ok"], true);
-        assert_eq!(ok_slice["epitaphs"], 3);
-
-        // 3. Windowed bundle still rejects an internal sequence gap ([2, 4]).
-        let mut win_gap = win_slice;
-        win_gap["bundle"]["epitaphs"]
-            .as_array_mut()
-            .unwrap()
-            .remove(1);
-        let err = write_and_verify("win-gap.bundle.json", win_gap).unwrap_err();
-        assert_eq!(err.exit, 15);
-        assert!(err.message.contains("sequence gap"), "got: {}", err.message);
+        // 3. Empty epitaphs list (with matching empty Merkle root) remains valid.
+        let mut empty_ep = orig_env.clone();
+        empty_ep["bundle"]["epitaphs"] = json!([]);
+        let ok_empty = write_and_verify("empty-ep.bundle.json", empty_ep).unwrap();
+        assert_eq!(ok_empty["ok"], true);
+        assert_eq!(ok_empty["epitaphs"], 0);
 
         // 4. Spliced epitaph #2 signed by the same core key with wrong `prev` hash fails.
         let mut spliced = orig_env.clone();
@@ -1720,6 +1705,67 @@ mod tests {
         let err = write_and_verify("bad-run-col.bundle.json", bad_run_col).unwrap_err();
         assert_eq!(err.exit, 15);
         assert!(err.message.contains("run column"), "got: {}", err.message);
+
+        drop(core);
+    }
+
+    #[test]
+    fn verify_evidence_bundle_rejects_windowed_bundle_with_dropped_leading_epitaphs() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+        let (_temp, p) = test_paths("bundle-ep-win-drop-head");
+        let core = Core::open(p.clone()).unwrap();
+        let dir = p.state.parent().unwrap().to_path_buf();
+
+        let rf = dir.join("pure.yaml");
+        std::fs::write(
+            &rf,
+            "ritual: pure-ep-win-head\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+        )
+        .unwrap();
+        core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        for _ in 0..3 {
+            let started = core
+                .invoke(json!({"target": "pure-ep-win-head", "cwd": "/"}))
+                .unwrap();
+            let sid = started["summon"].as_str().unwrap().to_string();
+            let ended = core.wait(json!({"summon": sid, "timeout_ms": 10_000})).unwrap();
+            assert_eq!(ended["outcome"], "returned");
+        }
+
+        let bundle_file = dir.join("win.bundle.json");
+        core.audit_export(json!({
+            "file": bundle_file.to_str().unwrap(),
+            "from_ms": 1
+        }))
+        .unwrap();
+
+        let mut env: Value =
+            serde_json::from_str(&std::fs::read_to_string(&bundle_file).unwrap()).unwrap();
+        assert!(!env["bundle"]["window"]["from_ms"].is_null());
+        let remaining_hashes: Vec<String> = {
+            let epitaphs = env["bundle"]["epitaphs"].as_array_mut().unwrap();
+            assert_eq!(epitaphs.len(), 3);
+            epitaphs.remove(0);
+            epitaphs
+                .iter()
+                .map(|e| e["hash"].as_str().unwrap().to_string())
+                .collect()
+        };
+        env["bundle"]["epitaph_merkle_root"] =
+            json!(crate::epitaph::merkle_root(&remaining_hashes));
+        resign_bundle_envelope(&mut env, &core.key);
+
+        let dropped_file = dir.join("win-dropped-head.bundle.json");
+        std::fs::write(&dropped_file, serde_json::to_string(&env).unwrap()).unwrap();
+        let err = verify_evidence_bundle(dropped_file.to_str().unwrap(), &core.key.public())
+            .expect_err("windowed bundle with dropped leading epitaphs must fail verification");
+        assert_eq!(err.code, "verification_failed", "{err:?}");
+        assert_eq!(err.exit, 15, "{err:?}");
+        assert!(
+            err.message.contains("must start at seq 1"),
+            "expected seq 1 start error, got: {}",
+            err.message
+        );
 
         drop(core);
     }
