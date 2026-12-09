@@ -54,10 +54,16 @@ impl Drop for StagedFile {
 
 impl Core {
     pub(super) fn dataset_export(&self, p: Value) -> Result<Value, RpcErr> {
-        let actor = audit::current_actor();
-        if !(actor.starts_with("local:")
-            || (actor.starts_with("operator:") && actor.ends_with("(admin)")))
-        {
+        let who = principal::require_principal()?;
+        let allowed_export = match &who {
+            principal::PrincipalId::Owner => true,
+            principal::PrincipalId::Operator(name) => matches!(
+                self.operator_role_by_name(name),
+                Some(super::operators::OperatorRole::Admin)
+            ),
+            _ => false,
+        };
+        if !allowed_export {
             return Err(RpcErr::new(
                 "not_authorized",
                 4,
@@ -118,6 +124,7 @@ impl Core {
         writer.get_ref().sync_all().map_err(io_error)?;
         drop(writer);
 
+        let actor = audit::current_actor();
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
         audit::append_audit_tx(
@@ -729,13 +736,41 @@ mod tests {
     #[test]
     fn admin_gate_is_checked_before_the_file_is_opened() {
         let h = fixture();
-        {
-            let _actor = audit::ActorGuard::enter("operator:reader(auditor)".into());
-            assert_eq!(export(&h, json!({})).unwrap_err().exit, 4);
-            assert!(!std::path::Path::new(&h.path("out.jsonl")).exists());
-        }
-        let _actor = audit::ActorGuard::enter("operator:owner(admin)".into());
-        assert_eq!(export(&h, json!({})).unwrap()["lines"], 8);
+        let reader_key = crate::keys::generate();
+        let admin_key = crate::keys::generate();
+        h.call(
+            "operator_add",
+            json!({"name": "reader", "role": "auditor", "key": reader_key.public().text()}),
+        )
+        .unwrap();
+        h.call(
+            "operator_add",
+            json!({"name": "owner-admin", "role": "admin", "key": admin_key.public().text()}),
+        )
+        .unwrap();
+        let out_path = h.path("out.jsonl");
+        let err = h
+            .core
+            .dispatch_operator(
+                "reader",
+                super::operators::OperatorRole::Auditor,
+                "dataset_export",
+                json!({"file": out_path}),
+            )
+            .unwrap_err();
+        assert_eq!(err.exit, 4);
+        assert!(!std::path::Path::new(&out_path).exists());
+
+        let ok = h
+            .core
+            .dispatch_operator(
+                "owner-admin",
+                super::operators::OperatorRole::Admin,
+                "dataset_export",
+                json!({"file": out_path}),
+            )
+            .unwrap();
+        assert_eq!(ok["lines"], 8);
     }
 
     /// A run decided by code rules: no model event, only its inputs, its

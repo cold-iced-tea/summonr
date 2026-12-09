@@ -2206,6 +2206,7 @@ mod tests {
 
     #[test]
     fn schema_free_step_runs_on_schema_none() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (_root, core, params) = attuned_text_ritual("attune-text-none", "{schema: none}");
         let preview = core.dispatch("rehearse", params.clone()).unwrap();
         assert_eq!(preview["attunement"], json!([{
@@ -2220,6 +2221,7 @@ mod tests {
 
     #[test]
     fn seed_on_ignored_provider_warns() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (_root, core, mut params) = attuned_text_ritual(
             "attune-seed-warning", "{seed: honored, models: {m: {seed: ignored}}}",
         );
@@ -2244,6 +2246,7 @@ mod tests {
 
     #[test]
     fn exec_evidence_records_attunement() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (url, seen) = recording_server("200 OK", Some(
             r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
         ));
@@ -2302,6 +2305,7 @@ return: {answer: '${steps.prompted.output}'}
 
     #[test]
     fn provider_output_cap_is_previewed_sent_and_recorded() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (url, seen) = recording_server("200 OK", Some(
             r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":125,"completion_tokens":75}}"#,
         ));
@@ -2499,6 +2503,7 @@ return: {answer: '${steps.second.output}'}
 
     #[test]
     fn ollama_context_window_learned_from_show_sent_as_num_ctx_and_refuses_oversize() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (url, chat_bodies, show_hits) = fake_ollama_server(
             r#"{"model_info":{"qwen3.context_length":4096},"parameters":"num_ctx 512\n"}"#,
         );
@@ -2617,6 +2622,7 @@ return: {answer: "${steps.ask.output}"}
 
     #[test]
     fn ollama_context_window_uses_model_info_context_length_when_no_num_ctx_parameter() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (url, chat_bodies, _) = fake_ollama_server(
             r#"{"model_info":{"llama.context_length":8192}}"#,
         );
@@ -2672,6 +2678,7 @@ return: {answer: "${steps.ask.output}"}
 
     #[test]
     fn non_ollama_provider_configured_context_window_is_shown_and_enforced() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (url, seen) = recording_server(
             "200 OK",
             Some(r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#),

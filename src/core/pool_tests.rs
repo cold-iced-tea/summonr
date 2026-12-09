@@ -53,6 +53,7 @@ fn run(c: &Arc<Core>, f: &std::path::Path) -> Value {
 
 #[test]
 fn a_pool_lowers_a_runs_cost_ceiling_below_its_own() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     // One request costs well over 100 µ$; the pool holds 50 µ$.
     let (_t, c, f) = core_with("pools:\n  tight:\n    cost: \"$0.00005\"\n    every: 30d\n    rituals: [pooled]\n");
     let ended = run(&c, &f);
@@ -65,6 +66,7 @@ fn a_pool_lowers_a_runs_cost_ceiling_below_its_own() {
 
 #[test]
 fn spending_across_runs_exhausts_the_pool() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     // At $10 per million tokens a run costs a few hundred µ$; the pool holds 1000.
     let (_t, c, f) = core_priced(10.0, "pools:\n  month:\n    cost: \"$0.001\"\n    every: 30d\n");
     let mut returned = 0;
@@ -95,6 +97,7 @@ fn spending_across_runs_exhausts_the_pool() {
 
 #[test]
 fn runs_outside_a_pools_selectors_do_not_draw() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, f) = core_with("pools:\n  other:\n    cost: \"$0\"\n    every: 1h\n    rituals: [something-else]\n    familiars: [nobody]\n");
     let ended = run(&c, &f);
     assert_eq!(ended["outcome"], "returned", "{ended}");
@@ -146,6 +149,7 @@ fn pool_windows_accept_days() {
 
 #[test]
 fn exploration_pool_separates_sweeps_from_production_pools() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, f) = core_priced(
         10.0,
         "pools:\n  prod:\n    cost: \"$1\"\n    every: 30d\n    rituals: [pooled]\n  rd:\n    cost: \"$1\"\n    every: 7d\n    kind: exploration\n    rituals: [exp-only]\n",
@@ -207,6 +211,7 @@ return:
 
 #[test]
 fn expired_and_killed_pools_stop_new_draws() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, f) = core_with(
         "pools:\n  old:\n    cost: \"$10\"\n    every: 30d\n    expires: \"2020-01-01\"\n    rituals: [pooled]\n",
     );
@@ -233,6 +238,7 @@ fn expired_and_killed_pools_stop_new_draws() {
 
 #[test]
 fn pool_draws_record_cadastral_metadata_and_epitaph_hash() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, f) = core_priced(
         10.0,
         "pools:\n  ops:\n    cost: \"$5\"\n    every: 30d\n    owner: team-ops\n    cost_center: cc-42\n",
@@ -256,6 +262,7 @@ fn pool_draws_record_cadastral_metadata_and_epitaph_hash() {
 
 #[test]
 fn shadow_costs_are_reported_not_charged_against_pool_budget() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, _f) = core_priced(
         10.0,
         "shadow_costs:\n  petition_review_usd: 0.50\n  retry_usd: 0.05\n  validation_failure_usd: 0.25\npools:\n  ops:\n    cost: \"$1.00\"\n    every: 30d\n",
@@ -320,6 +327,7 @@ return:
 
 #[test]
 fn epitaph_seals_realized_usage_and_catches_cost_tampering() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, f) = core_priced(10.0, "");
     let ended = run(&c, &f);
     assert_eq!(ended["outcome"], "returned", "{ended}");
@@ -350,6 +358,7 @@ fn epitaph_seals_realized_usage_and_catches_cost_tampering() {
 
 #[test]
 fn experiment_sweep_respects_max_cost_and_weighs_shadow_costs() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, f) = core_priced(
         10_000.0,
         "shadow_costs:\n  validation_failure_usd: 0.25\n",
@@ -386,6 +395,7 @@ fn experiment_sweep_respects_max_cost_and_weighs_shadow_costs() {
 
 #[test]
 fn watermarks_fire_once_per_window_in_events_audit_log_and_pool_list() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, f) = core_priced(
         10.0,
         "pools:\n  reqs:\n    requests: 4\n    every: 1h\n",
@@ -451,6 +461,7 @@ fn watermarks_fire_once_per_window_in_events_audit_log_and_pool_list() {
 
 #[test]
 fn token_request_and_time_pools_enforce_and_reserve_in_parallel() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     // 1. Parallel reservation for tokens and requests under one lock:
     let (_t, c, _f) = core_with(
         "pools:\n  cap:\n    tokens: 1000\n    requests: 3\n    time: 60s\n    every: 1h\n",
@@ -519,6 +530,7 @@ fn pool_config_rejects_empty_budgets_and_bad_warn_at() {
 
 #[test]
 fn long_running_open_reservation_survives_rolling_window() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, _f) = core_with(
         "pools:\n  tight:\n    cost: \"$0.01\"\n    tokens: 1000\n    requests: 2\n    time: 60s\n    every: 1h\n",
     );
@@ -625,6 +637,7 @@ fn long_running_open_reservation_survives_rolling_window() {
 
 #[test]
 fn pruning_settled_run_preserves_pool_remainder_and_next_ceiling() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_t, c, _f) = core_priced(
         10.0,
         "pools:\n  cap:\n    cost: \"$1\"\n    tokens: 10000\n    requests: 10\n    time: 60s\n    every: 1h\n",
@@ -701,6 +714,7 @@ return:
 
 #[test]
 fn crash_recovery_finalizes_pool_draw_with_epitaph_hash() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     std::fs::write(

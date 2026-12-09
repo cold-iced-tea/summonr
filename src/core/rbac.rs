@@ -852,6 +852,10 @@ mod tests {
 
         let core = Core::open(p).unwrap();
 
+        // Register `limited` as an active operator (with no write reagent grants).
+        core.operator_new(json!({"name": "limited", "role": "auditor"}))
+            .unwrap();
+
         // Create a narrow custom role that can ONLY call `mail.locate` (read), not `mail.move` (write).
         core.rbac_role_create(json!({
             "name": "mail-locator",
@@ -950,7 +954,8 @@ mod tests {
             io: Arc::new(crate::io::Live),
             models_used: Arc::new(Mutex::new(BTreeSet::new())),
             root_ritual: "move-mail".into(),
-            actor: Some(core.actor_context_for("operator:limited")),
+            principal: principal::PrincipalId::Operator("limited".into()),
+            on_behalf: None,
             done: 0,
             total: 0,
             finally_report: None,
@@ -1091,7 +1096,7 @@ mod tests {
                 json!({"ids": [&pid_revoked], "permit": true, "unbound": true}),
             )
             .unwrap();
-        assert_eq!(decided_revoked["decided"][0]["status"], "failed", "{decided_revoked}");
+        assert_eq!(decided_revoked["decided"][0]["status"], "stale", "{decided_revoked}");
         assert!(
             !out_dir.join("after-revoke.txt").exists(),
             "revoked operator's held write must not touch target file"
@@ -1153,6 +1158,19 @@ mod tests {
             .unwrap();
 
         // 1. Operator-started rite (`rite_start` calls `self.invoke` without an explicit caller).
+        home.inscribe_def(
+            json!({
+                "ritual": "rite-prep",
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "p",
+                    "operation": "data.merge",
+                    "arguments": {"left": {}, "right": {"ok": true}}
+                }],
+                "return": {"ok": true}
+            }),
+            false,
+        );
         let rite_file = home.root.join("held-rite.yaml");
         std::fs::write(
             &rite_file,
@@ -1161,13 +1179,19 @@ rite: held-rite
 inputs:
   name: {type: string}
 stages:
+  - id: s0
+    ritual: rite-prep
+    gate:
+      type: owner
   - id: s1
     ritual: held-note
+    after: [s0]
     inputs: {name: "${inputs.name}"}
 "#,
         )
         .unwrap();
-        let started = home
+        // Operators cannot read host paths via `rite_start FILE` (N15).
+        let err_read = home
             .core
             .dispatch_operator(
                 "riteop",
@@ -1175,8 +1199,31 @@ stages:
                 "rite_start",
                 json!({"file": rite_file.to_str().unwrap(), "args": {"name": "from-rite.txt"}}),
             )
+            .unwrap_err();
+        assert_eq!(err_read.exit, 4, "{err_read:?}");
+
+        // Owner starts the gated rite and opens the gate; `riteop` advances stage `s1`.
+        let owner_started = home
+            .call(
+                "rite_start",
+                json!({"file": rite_file.to_str().unwrap(), "args": {"name": "from-rite.txt"}}),
+            )
             .unwrap();
-        let rite_summon = started["stages"][0]["summon"].as_str().unwrap().to_string();
+        let rite_id = owner_started["id"].as_str().unwrap().to_string();
+        let gate_pets = home.call("petitions", json!({"status": "pending"})).unwrap();
+        let gate_pid = gate_pets[0]["id"].as_str().unwrap().to_string();
+        home.call("petition_decide", json!({"ids": [&gate_pid], "permit": true}))
+            .unwrap();
+        let started = home
+            .core
+            .dispatch_operator(
+                "riteop",
+                OperatorRole::AgentRunner,
+                "rite_advance",
+                json!({"rite": rite_id}),
+            )
+            .unwrap();
+        let rite_summon = started["stages"][1]["summon"].as_str().unwrap().to_string();
         assert_eq!(
             home.core.owner_of(&rite_summon),
             Some(Some("operator:riteop".to_string())),
@@ -1198,7 +1245,7 @@ stages:
                 json!({"ids": [&rite_pid], "permit": true, "unbound": true}),
             )
             .unwrap();
-        assert_eq!(decided_rite["decided"][0]["status"], "failed", "{decided_rite}");
+        assert_eq!(decided_rite["decided"][0]["status"], "stale", "{decided_rite}");
         assert!(!out_dir.join("from-rite.txt").exists());
 
         // 2. Operator-started job (`job_work` calls `make_run` without an explicit caller;
@@ -1261,7 +1308,7 @@ stages:
     }
 
     #[test]
-    fn owner_started_held_write_under_rbac_enforce_falls_back_to_local_owner() {
+    fn owner_started_held_write_under_rbac_enforce_authorizes_as_owner() {
         let home = super::test_home::Home::new("rbac:\n  enforce: true\n");
         let out_dir = home.root.join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
@@ -1322,9 +1369,10 @@ stages:
             "owner-ok"
         );
 
-        // Unbinding `local:owner` denies subsequent owner-started held writes under rbac.enforce.
+        // Under N2 (Task 5), `Owner` runs and applies authorize `PrincipalId::Owner`
+        // directly, so unbinding `local:owner` does not deny owner-started held writes.
         let started2 = home
-            .call("invoke", json!({"target": "owner-held", "args": {"name": "denied.txt"}}))
+            .call("invoke", json!({"target": "owner-held", "args": {"name": "still-allowed.txt"}}))
             .unwrap();
         let sid2 = started2["summon"].as_str().unwrap().to_string();
         home.call("wait", json!({"summon": sid2, "timeout_ms": 10_000}))
@@ -1342,8 +1390,11 @@ stages:
         let decided2 = home
             .call("petition_decide", json!({"ids": [&pid2], "permit": true, "unbound": true}))
             .unwrap();
-        assert_eq!(decided2["decided"][0]["status"], "failed", "{decided2}");
-        assert!(!out_dir.join("denied.txt").exists());
+        assert_eq!(decided2["decided"][0]["status"], "applied", "{decided2}");
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("still-allowed.txt")).unwrap(),
+            "owner-ok"
+        );
     }
 
     #[test]

@@ -308,41 +308,6 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn org_authorize_grants<'a>(
-        db: &Connection, actor: &str, method: &str, ritual: &str,
-        grants: impl IntoIterator<Item = &'a Grant>,
-    ) -> Result<(), RpcErr> {
-        match Self::org_mode_in(db) {
-            Ok(OrgMode::Off | OrgMode::Initialized) => return Ok(()),
-            Ok(OrgMode::Active) => {}
-            Err(e) => return Err(RpcErr::new("not_authorized", 4, format!("org state unavailable: {e}"))),
-        }
-        let deny = |reason| RpcErr::new("not_authorized", 4, reason);
-        let chain = Self::org_chain_live_in(db, actor).map_err(deny)?;
-        Self::org_scope_allows(&chain, OrgPerm::Rpc(method)).map_err(deny)?;
-        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual)).map_err(deny)?;
-        for need in grants {
-            Self::org_scope_allows(&chain, OrgPerm::Grant { ritual, need }).map_err(deny)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn org_limit_grants(
-        &self, actor: &str, ritual: &str, grants: &[Grant],
-    ) -> Result<Vec<Grant>, String> {
-        let db = self.db.lock().unwrap();
-        match Self::org_mode_in(&db) {
-            Ok(OrgMode::Off | OrgMode::Initialized) => return Ok(grants.to_vec()),
-            Ok(OrgMode::Active) => {}
-            Err(e) => return Err(format!("org state unavailable: {e}")),
-        }
-        let chain = Self::org_chain_live_in(&db, actor)?;
-        Self::org_scope_allows(&chain, OrgPerm::Ritual(ritual))?;
-        Ok(grants.iter().filter(|need| {
-            Self::org_scope_allows(&chain, OrgPerm::Grant { ritual, need }).is_ok()
-        }).cloned().collect())
-    }
-
     pub(super) fn org_init(&self, p: Value) -> Result<Value, RpcErr> {
         let OrgInit { root_key } = parse(p)?;
         let root_pub = PublicKey::parse(&root_key).map_err(RpcErr::invalid)?;
@@ -652,22 +617,35 @@ impl Core {
                         "this public key is already registered to another familiar",
                     ));
                 }
-                let allowed_json = serde_json::to_string(&charter.scope.rituals)
-                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
                 let fam_kind = if charter.custody == Custody::Hosted {
                     "local"
                 } else {
                     "remote"
                 };
-                let existing: Option<String> = tx
+                let existing: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT key_id FROM familiars WHERE name=?1",
+                        "SELECT key_id, allowed FROM familiars WHERE name=?1",
                         params![charter.name],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(sql)?;
-                if let Some(existing_key_id) = existing {
+                let mut merged_allowed = charter.scope.rituals.clone();
+                if let Some((_, ref prev_allowed_json)) = existing {
+                    if let Ok(prev_allowed) = serde_json::from_str::<Vec<String>>(prev_allowed_json)
+                    {
+                        for entry in prev_allowed {
+                            if (entry.starts_with("pact:") || entry.starts_with("attune:"))
+                                && !merged_allowed.contains(&entry)
+                            {
+                                merged_allowed.push(entry);
+                            }
+                        }
+                    }
+                }
+                let allowed_json = serde_json::to_string(&merged_allowed)
+                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                if let Some((existing_key_id, _)) = existing {
                     if is_first_charter && existing_key_id != principal_pub.id() {
                         return Err(RpcErr::conflict(format!(
                             "familiar `{}` already exists with a different key",

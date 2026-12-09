@@ -86,13 +86,24 @@ impl Core {
     /// Compile an inline definition. With `familiar` (its caller and allowed
     /// rituals), `ritual:` steps resolve only against those rituals, and any
     /// other name answers as missing, in the familiar's words.
-    pub(crate) fn compile_as(&self, p: Value, familiar: Option<(&str, &[String])>) -> Result<Value, RpcErr> {
+    pub(crate) fn compile_as(&self, p: Value, familiar: Option<&str>) -> Result<Value, RpcErr> {
         let p: requests::Compile = decode(p)?;
         let all = self.resolver();
+        let principal_who = if familiar.is_some() {
+            Some(principal::require_principal()?)
+        } else {
+            None
+        };
         let missing = std::cell::RefCell::new(None::<String>);
         let resolver = |n: &str, v: Option<u32>| {
-            let found = match familiar {
-                Some((_, names)) if !names.iter().any(|a| a == n) => None,
+            let found = match principal_who.as_ref() {
+                Some(p_who)
+                    if self
+                        .authorize(p_who, &principal::Act::Run { ritual: n })
+                        .is_err() =>
+                {
+                    None
+                }
                 _ => all(n, v),
             };
             if found.is_none() {
@@ -110,7 +121,7 @@ impl Core {
         };
         let InlineContract { def, effects, return_types, mut warnings } =
             self.prepare_inline(def, &resolver).map_err(|e| match (familiar, missing.borrow().as_deref()) {
-                (Some((caller, _)), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
+                (Some(caller), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
                 _ => e,
             })?;
         warnings.extend(ritual::lint(&def));
@@ -177,7 +188,11 @@ impl Core {
     /// Everything that can be decided before any work starts: the definition,
     /// typed inputs, effective model, authority, effects, and drift state.
     pub fn resolve(&self, spec: &Spec) -> Result<Resolved, RpcErr> {
+        let principal = principal::require_principal()?;
         Self::check_path_target(&spec.target, &spec.caller)?;
+        if is_path(&spec.target) {
+            self.authorize(&principal, &principal::Act::Run { ritual: &spec.target })?;
+        }
         let (def, version, hash) = if is_path(&spec.target) {
             let def = self.load_file(&PathBuf::from(&spec.cwd).join(&spec.target))?;
             let hash = ritual::content_hash(&def);
@@ -190,6 +205,7 @@ impl Core {
                 })?;
             (d, v, h)
         };
+        self.authorize_run_tree(&principal, &def)?;
         self.resolve_definition(spec, def, version, hash, true)
     }
 
@@ -201,6 +217,12 @@ impl Core {
         hash: String,
         standing_grants: bool,
     ) -> Result<Resolved, RpcErr> {
+        let principal = principal::require_principal()?;
+        if !standing_grants {
+            for child in self.call_tree(&def) {
+                self.authorize(&principal, &principal::Act::Run { ritual: &child })?;
+            }
+        }
         if spec.expected_hash.as_ref().is_some_and(|h| h != &hash) {
             return Err(RpcErr::conflict(
                 "ritual contract changed; describe it again before running",
@@ -363,6 +385,8 @@ impl Core {
         };
         Ok(Resolved {
             caller: spec.caller.clone(),
+            principal,
+            on_behalf: None,
             def,
             version,
             hash,
@@ -499,13 +523,13 @@ impl Core {
         } else {
             None
         };
-        if let Some(ref caller) = recorded_caller {
-            // Children are found through their root, which records who asked.
-            self.persisted(self.db.lock().unwrap().execute(
-                "UPDATE summons SET familiar=?2 WHERE id=?1",
-                params![id, caller],
-            ));
-        }
+        let principal_str = r.principal.to_string();
+        let on_behalf_str = r.on_behalf.as_ref().map(ToString::to_string);
+        // Children are found through their root, which records who asked.
+        self.persisted(self.db.lock().unwrap().execute(
+            "UPDATE summons SET principal_id=?2, on_behalf=?3, familiar=?4 WHERE id=?1",
+            params![id, principal_str, on_behalf_str, recorded_caller],
+        ));
         self.active
             .lock()
             .unwrap()
@@ -564,19 +588,6 @@ impl Core {
             self.emit(&id, "drift", w, json!({}));
         }
         let root_ritual = r.def.ritual.clone();
-        let org_active = !matches!(
-            self.org_mode(),
-            Ok(org::OrgMode::Off | org::OrgMode::Initialized)
-        );
-        let actor = if r.caller.starts_with("operator:") {
-            Some(self.actor_context_for(&Self::normalize_actor_id(&r.caller)))
-        } else if org_active && r.caller.starts_with("familiar:") {
-            Some(self.actor_context_for(&r.caller))
-        } else if cur_actor.starts_with("operator:") || self.cfg.rbac.enforce || org_active {
-            Some(self.actor_context_for(&Self::normalize_actor_id(&cur_actor)))
-        } else {
-            None
-        };
         let run = Run {
             pact_call: r.caller.starts_with("pact:"),
             job_claim: None,
@@ -596,7 +607,8 @@ impl Core {
             io: io.unwrap_or_else(|| Arc::new(crate::io::Live)),
             models_used: Arc::new(Mutex::new(BTreeSet::new())),
             root_ritual,
-            actor,
+            principal: r.principal,
+            on_behalf: r.on_behalf,
             done: 0,
             total: 0,
             finally_report: None,

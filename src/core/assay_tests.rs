@@ -304,7 +304,7 @@ fn assay_compare_paired_contingency_and_deltas() {
         {"case": "only_in_b1", "correct": false, "ms": 60, "tokens": 6},
         {"case": "only_in_b2", "correct": true, "ms": 70, "tokens": 7}
     ]);
-    let out = h.core.assay_compare(json!({"a": a, "b": b})).unwrap();
+    let out = h.call("assay_compare", json!({"a": a, "b": b})).unwrap();
     assert_eq!(out["matched"], 4);
     assert_eq!(out["unmatched_a"], 1);
     assert_eq!(out["unmatched_b"], 2);
@@ -330,7 +330,7 @@ fn assay_compare_mcnemar_threshold_and_zero_discordant() {
     let b6: Vec<Value> = (0..6)
         .map(|i| json!({"case": format!("c{i}"), "correct": true}))
         .collect();
-    let sig = h.core.assay_compare(json!({"a": a6, "b": b6})).unwrap();
+    let sig = h.call("assay_compare", json!({"a": a6, "b": b6})).unwrap();
     let chi2 = sig["mcnemar"]["chi2"].as_f64().unwrap();
     assert!((chi2 - 25.0 / 6.0).abs() < 1e-9, "chi2={chi2}");
     assert_eq!(sig["mcnemar"]["significant_at_05"], true);
@@ -342,20 +342,20 @@ fn assay_compare_mcnemar_threshold_and_zero_discordant() {
     let b5: Vec<Value> = (0..5)
         .map(|i| json!({"case": format!("c{i}"), "correct": true}))
         .collect();
-    let nonsig = h.core.assay_compare(json!({"a": a5, "b": b5})).unwrap();
+    let nonsig = h.call("assay_compare", json!({"a": a5, "b": b5})).unwrap();
     assert!((nonsig["mcnemar"]["chi2"].as_f64().unwrap() - 3.2).abs() < 1e-9);
     assert_eq!(nonsig["mcnemar"]["significant_at_05"], false);
 
     // 0 discordant pairs: chi2 = 0.0, significant_at_05 = false
     let same = json!([{"case": "c0", "correct": true}, {"case": "c1", "correct": false}]);
-    let zero = h.core.assay_compare(json!({"a": same, "b": same})).unwrap();
+    let zero = h.call("assay_compare", json!({"a": same, "b": same})).unwrap();
     assert_eq!(zero["mcnemar"]["chi2"], 0.0);
     assert_eq!(zero["mcnemar"]["significant_at_05"], false);
 
     // Equal discordant pairs (1 vs 1): Yates-corrected chi2 must be 0.0, not 0.5.
     let eq_a = json!([{"case": "c0", "correct": true}, {"case": "c1", "correct": false}]);
     let eq_b = json!([{"case": "c0", "correct": false}, {"case": "c1", "correct": true}]);
-    let tied = h.core.assay_compare(json!({"a": eq_a, "b": eq_b})).unwrap();
+    let tied = h.call("assay_compare", json!({"a": eq_a, "b": eq_b})).unwrap();
     assert_eq!(tied["mcnemar"]["chi2"], 0.0);
     assert_eq!(tied["mcnemar"]["significant_at_05"], false);
 }
@@ -370,8 +370,7 @@ fn assay_compare_accepts_saved_series_ids() {
     let out_a = assay_route_form(&h, set.clone()).unwrap();
     let out_b = assay_route_form(&h, set).unwrap();
     let cmp = h
-        .core
-        .assay_compare(json!({"a": out_a["series"], "b": out_b["series"]}))
+        .call("assay_compare", json!({"a": out_a["series"], "b": out_b["series"]}))
         .unwrap();
     assert_eq!(cmp["matched"], 2, "{cmp}");
     assert_eq!(cmp["both_correct"], 2, "{cmp}");

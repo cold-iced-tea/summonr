@@ -516,6 +516,15 @@ impl Core {
     /// containing the `audit_log`, `epitaphs` chain + Merkle root, peer witnessings,
     /// RFC 3161 timestamps, and active governance controls summary.
     pub(super) fn audit_export(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let _vis = principal::VisibilityCacheGuard::enter();
+        if !self.can_see_all(&who) {
+            return Err(RpcErr::new(
+                "not_authorized",
+                4,
+                "audit_export requires full audit visibility",
+            ));
+        }
         let args: AuditExportArgs = if p.is_object() && p.as_object().unwrap().is_empty() {
             AuditExportArgs::default()
         } else {
@@ -528,11 +537,19 @@ impl Core {
             )));
         }
         if args.file.is_some() {
-            let actor = current_actor();
-            if actor.starts_with("operator:")
-                && !actor.ends_with("(admin)")
-                && !actor.ends_with("(security_admin)")
-            {
+            let who = principal::require_principal()?;
+            let allowed_host_write = match &who {
+                principal::PrincipalId::Owner => true,
+                principal::PrincipalId::Operator(name) => matches!(
+                    self.operator_role_by_name(name),
+                    Some(
+                        super::operators::OperatorRole::Admin
+                            | super::operators::OperatorRole::SecurityAdmin
+                    )
+                ),
+                _ => false,
+            };
+            if !allowed_host_write {
                 self.record_audit(
                     "rbac.denied",
                     "audit_export.file",
@@ -1108,6 +1125,9 @@ mod tests {
             "ritual: r1\nmana: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
         )
         .unwrap();
+        let _owner = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Owner,
+        );
         core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
         core.grant(json!({"ritual": "r1", "scopes": [{"reagent": "mail", "select": ["locate"]}]})).unwrap();
         core.revoke(json!({"ritual": "r1", "scopes": [{"reagent": "mail", "select": ["locate"]}]})).unwrap();
@@ -1164,6 +1184,7 @@ mod tests {
         // Re-opening Core must detect the broken chain and fail closed on new RPCs,
         // while still allowing `audit_verify` to report the exact tampered seq.
         let core = Core::open(p.clone()).unwrap();
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let err = core.dispatch("rituals", json!({})).unwrap_err();
         assert_eq!(err.code, "storage_failed", "{err:?}");
         let av = core.dispatch("audit_verify", json!({})).unwrap();
@@ -1175,6 +1196,7 @@ mod tests {
 
     #[test]
     fn audit_export_verify_bundle_and_prune_preserve_chain() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("bundle-prune");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap();
@@ -1229,6 +1251,7 @@ mod tests {
 
     #[test]
     fn execution_record_chaining_siem_export_and_tamper_detection() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("siem-tamper");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();
@@ -1294,6 +1317,7 @@ mod tests {
 
     #[test]
     fn pre_anchoring_epitaphs_are_legacy_but_later_gaps_fail() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("legacy-anchors");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();
@@ -1347,6 +1371,7 @@ mod tests {
 
     #[test]
     fn verify_evidence_bundle_rejects_omitted_audit_entries() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let (_temp, p) = test_paths("bundle-gap");
         let core = Core::open(p.clone()).unwrap();
         let dir = p.state.parent().unwrap().to_path_buf();
@@ -1449,6 +1474,7 @@ mod tests {
     fn audit_verify_catches_tail_truncation_of_summon_finished() {
         let (_temp, p) = test_paths("audit-tail-trunc");
         let core = Core::open(p.clone()).unwrap();
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let yaml = "language_version: 1\nritual: echo\nsteps:\n  - id: a\n    operation: data.trim\n    arguments: {text: ' hi '}\nreturn: {v: '${steps.a.output}'}\n";
         let f = p.state.parent().unwrap().join("echo.yaml");
         std::fs::write(&f, yaml).unwrap();
@@ -1954,6 +1980,15 @@ mod tests {
             "grant",
             json!({
                 "ritual": "parent-caller",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": out_dir.to_str().unwrap()}
+            }),
+        )
+        .unwrap();
+        home.call(
+            "grant",
+            json!({
+                "ritual": "child-writer",
                 "scopes": [{"reagent": "file", "select": ["write_text"]}],
                 "on": {"root": out_dir.to_str().unwrap()}
             }),

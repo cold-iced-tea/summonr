@@ -425,6 +425,10 @@ pub struct Wait {
     #[serde(default)]
     #[allow(dead_code)]
     pub cancel_on_drop: bool,
+    /// Optional caller declaration (e.g. `"agent"`) on unsigned connections.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub caller: Option<String>,
 }
 impl Validate for Wait {
     fn validate(&self) -> Result<(), String> {

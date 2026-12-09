@@ -204,6 +204,8 @@ fn run(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr> {
     )
     .map_err(storage)?;
     let core = core::Core::open(paths).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+    let _principal =
+        core::principal::PrincipalGuard::enter(core::principal::PrincipalId::Owner);
 
     let mut ritual: serde_yaml::Value = serde_yaml::from_str(include_str!("release-notes.yaml"))
         .map_err(|e| failed(e.to_string()))?;

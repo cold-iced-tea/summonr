@@ -221,7 +221,7 @@ impl Core {
             ));
         };
         let actor = format!("agent:{os_user}/{familiar}");
-        let Some(allowed) = self.familiar_allowed_by_name(familiar) else {
+        let Some(_allowed) = self.familiar_allowed_by_name(familiar) else {
             self.record_audit_as(
                 &actor,
                 "agent_socket.refused",
@@ -236,6 +236,7 @@ impl Core {
             ));
         };
         let _guard = audit::ActorGuard::enter(actor.clone());
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(familiar.clone()));
         if req.get("signed").is_some() {
             self.record_audit_as(
                 &actor,
@@ -257,19 +258,16 @@ impl Core {
             who["user"] = json!(os_user);
             return Ok(who);
         }
-        if !signed::SIGNED_METHODS.contains(&method) {
+        let principal = principal::PrincipalId::Familiar(familiar.clone());
+        if let Err(err) = self.authorize_rpc(&principal, method) {
             self.record_audit_as(
                 &actor,
                 "agent_socket.refused",
                 method,
                 "denied",
-                json!({"uid": uid, "user": os_user, "familiar": familiar, "method": method}),
+                json!({"uid": uid, "user": os_user, "familiar": familiar, "method": method, "reason": &err.message}),
             );
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                format!("`{method}` belongs to the owner of this core and is refused on agent.sock"),
-            ));
+            return Err(err);
         }
         let mut params = req.get("params").cloned().unwrap_or_else(|| json!({}));
         if let Some(obj) = params.as_object_mut() {
@@ -277,7 +275,7 @@ impl Core {
             obj.remove("caller");
         }
         let caller = format!("familiar:{familiar}");
-        self.dispatch_as(&caller, &allowed, method, params)
+        self.dispatch_as(&caller, method, params)
     }
 
     pub(super) fn serve_agent_connection(

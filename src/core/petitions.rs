@@ -41,19 +41,36 @@ impl Core {
         } else {
             Some(serde_json::to_string(held_by).unwrap_or_default())
         };
+        let (principal_id, on_behalf): (Option<String>, Option<String>) = if summon.is_empty() {
+            (None, None)
+        } else {
+            self.db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+                    params![summon],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(storage_error)?
+                .unwrap_or((None, None))
+        };
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
-               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![id, summon, ritual, step, operation, effect, args.to_string(), check.map(|c| serde_json::to_string(c).unwrap_or_default()),
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
-                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json],
+                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf],
         ));
         self.storage_health()?;
         Ok(id)
     }
 
     pub(super) fn petitions(&self, p: &requests::Petitions) -> Result<Vec<Petition>, RpcErr> {
+        let who = principal::require_principal()?;
+        let _vis = principal::VisibilityCacheGuard::enter();
         let now = now_ms();
         self.expire_due(now);
         self.persisted(self.db.lock().unwrap().execute(
@@ -62,21 +79,60 @@ impl Core {
         ));
         let status = p.status.as_str();
         let resolved_summon = match p.summon.as_deref() {
-            Some(raw) => self.resolve_summon_filter(raw, None)?,
+            Some(raw) => self.resolve_summon_filter_visible(raw, &who, true)?,
             None => String::new(),
         };
         let summon = resolved_summon.as_str();
+        let sql_vis = self.sql_visibility(&who, true);
+        let (vis_clause, vis_params) = match &sql_vis {
+            principal::SqlVisibility::All => ("1=1".to_string(), Vec::new()),
+            principal::SqlVisibility::None => ("0=1".to_string(), Vec::new()),
+            principal::SqlVisibility::Principals {
+                familiar_name: Some(_),
+                ..
+            } => {
+                let (s_clause, s_params) = sql_vis.summon_sql_clause("s.", 3);
+                (
+                    format!("(p.principal_id = ?3 OR p.on_behalf = ?3 OR {s_clause})"),
+                    s_params,
+                )
+            }
+            principal::SqlVisibility::Principals {
+                ids,
+                familiar_name: None,
+            } => {
+                if ids.is_empty() {
+                    ("0=1".to_string(), Vec::new())
+                } else {
+                    let placeholders: Vec<String> =
+                        (0..ids.len()).map(|i| format!("?{}", 3 + i)).collect();
+                    let list = placeholders.join(", ");
+                    (
+                        format!(
+                            "(p.principal_id IN ({list}) OR (p.principal_id IS NULL AND (s.principal_id IN ({list}) OR (s.principal_id IS NULL AND s.familiar IN ({list})))))"
+                        ),
+                        ids.clone(),
+                    )
+                }
+            }
+        };
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare(
-                "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction, p.held_by
-                 FROM petitions p LEFT JOIN summons s ON s.id = p.summon
-                 WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
-                 ORDER BY p.created, p.rowid",
-            )
-            .map_err(storage_error)?;
+        let sql = format!(
+            "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction, p.held_by
+             FROM petitions p LEFT JOIN summons s ON s.id = p.summon
+             WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
+               AND {vis_clause}
+             ORDER BY p.created, p.rowid"
+        );
+        let mut st = db.prepare(&sql).map_err(storage_error)?;
+        let mut all_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + vis_params.len());
+        all_params.push(&status);
+        all_params.push(&summon);
+        for vp in &vis_params {
+            all_params.push(vp);
+        }
         let rows = st
-            .query_map(params![status, summon], |r| {
+            .query_map(rusqlite::params_from_iter(all_params), |r| {
                 let operation: String = r.get(4)?;
                 let digest: Option<String> = r.get(15)?;
                 let explicit: bool = r.get(16)?;
@@ -243,6 +299,38 @@ impl Core {
                 actor
             }
         };
+        if permit && !by_caller {
+            let decider = super::principal::require_principal()?;
+            let org_active = !matches!(
+                self.org_mode(),
+                Ok(org::OrgMode::Off | org::OrgMode::Initialized)
+            );
+            for pet in &chosen {
+                if pet.operation == "authority.grant" {
+                    if org_active {
+                        self.authorize(&decider, &super::principal::Act::Rpc { method: "grant" })?;
+                    }
+                    let reagent = pet.arguments["reagent"].as_str().unwrap_or("");
+                    let action = pet.arguments["action"].as_str().unwrap_or("");
+                    let on = pet.arguments.get("on").cloned().unwrap_or_else(|| json!({}));
+                    let into = pet.arguments.get("into").cloned().unwrap_or_else(|| json!({}));
+                    let grant_req: requests::Grant = decode(json!({
+                        "ritual": pet.ritual,
+                        "scopes": [{"reagent": reagent, "select": [action]}],
+                        "on": on,
+                        "into": into,
+                    }))?;
+                    let effective_atoms = self.compute_effective_grant_atoms(&grant_req)?;
+                    self.authorize(
+                        &decider,
+                        &super::principal::Act::Grant {
+                            ritual: &pet.ritual,
+                            atoms: &effective_atoms,
+                        },
+                    )?;
+                }
+            }
+        }
         let mut waiting = Vec::new();
         let mut ready = Vec::new();
         let mut relayed = Vec::new();
@@ -619,62 +707,74 @@ impl Core {
                 Fail::Denied("petition has no authority snapshot. Reconcile or deny it.".into())
             })?;
             let grants = ritual::intersect_grants(&current, snapshot);
-            let grants = match self.org_mode() {
-                Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {
-                    let owner = self.owner_of(&pet.summon).ok_or_else(|| {
-                        Fail::Denied("originating summon not found".into())
-                    })?;
-                    let actor = match owner.as_deref() {
-                        Some(caller)
-                            if caller.starts_with("operator:")
-                                || (self.cfg.rbac.enforce && caller.starts_with("familiar:")) =>
-                        {
-                            Some(self.actor_context_for(&Self::normalize_actor_id(caller)))
-                        }
-                        _ if self.cfg.rbac.enforce => {
-                            Some(self.actor_context_for("local:owner"))
-                        }
-                        _ => None,
-                    };
-                    let action = match pet.effect.as_str() {
-                        "pure" | "read" => super::rbac::PermissionAction::Read,
-                        _ => super::rbac::PermissionAction::Write,
-                    };
-                    if let super::rbac::RbacDecision::Deny { reason } =
-                        self.authorize_reagent(actor.as_ref(), &pet.operation, action)
-                    {
-                        let actor_id = actor
-                            .as_ref()
-                            .map(|a| a.actor_id.as_str())
-                            .unwrap_or("anonymous");
-                        self.record_audit_as(
-                            actor_id,
-                            "rbac.reagent_denied",
-                            &pet.operation,
-                            "denied",
-                            json!({
-                                "petition": pet.id,
-                                "summon": pet.summon,
-                                "ritual": pet.ritual,
-                                "step": pet.step,
-                                "effect": pet.effect,
-                                "reason": reason,
-                            }),
-                        );
-                        return Err(Fail::Denied(reason));
-                    }
-                    grants
-                }
-                Err(e) => return Err(Fail::Denied(format!("org state unavailable: {e}"))),
-                Ok(super::org::OrgMode::Active) => {
-                    let actor = self.owner_of(&pet.summon).flatten()
-                        .ok_or_else(|| Fail::Denied("this petition has no chartered originating principal".into()))?;
-                    let ritual: String = self.db.lock().unwrap().query_row(
-                        "SELECT ritual FROM summons WHERE id=?1", params![pet.summon], |row| row.get(0),
-                    ).map_err(|e| Fail::Failed(e.to_string()))?;
-                    self.org_limit_grants(&actor, &ritual, &grants).map_err(Fail::Denied)?
-                }
+            let (principal_raw, on_behalf_raw): (Option<String>, Option<String>) = self
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT principal_id, on_behalf FROM petitions WHERE id=?1",
+                    params![pet.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| Fail::Failed(e.to_string()))?;
+            let Some(principal) = principal_raw
+                .as_deref()
+                .and_then(principal::PrincipalId::parse)
+            else {
+                return Err(Fail::Stale {
+                    current: None,
+                    message: "petition has no recorded originating principal".into(),
+                });
             };
+            let on_behalf = match on_behalf_raw.as_deref() {
+                None => None,
+                Some(raw) => match principal::PrincipalId::parse(raw) {
+                    Some(p) => Some(p),
+                    None => {
+                        return Err(Fail::Stale {
+                            current: None,
+                            message: format!("petition has unparseable on_behalf principal `{raw}`"),
+                        });
+                    }
+                },
+            };
+            let step_ritual: String = self
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT ritual FROM summons WHERE id=?1",
+                    params![pet.summon],
+                    |row| row.get(0),
+                )
+                .map_err(|e| Fail::Failed(e.to_string()))?;
+            let (reagent_name, op_action) = pet
+                .operation
+                .split_once('.')
+                .ok_or_else(|| Fail::Failed(format!("bad operation `{}`", pet.operation)))?;
+            let audit = principal::OpAuditCtx {
+                summon: &pet.summon,
+                ritual: &pet.ritual,
+                step: &pet.step,
+                petition: Some(&pet.id),
+                emit_event: false,
+            };
+            let grants = self
+                .authorize_op_grants(
+                    &principal,
+                    on_behalf.as_ref(),
+                    &step_ritual,
+                    &pet.operation,
+                    reagent_name,
+                    op_action,
+                    &pet.effect,
+                    &grants,
+                    &audit,
+                )
+                .map_err(|(_, message)| Fail::Stale {
+                    current: None,
+                    message,
+                })?;
             let selected = Mutex::new(pet.selection.clone());
             let auth = reagent::Authority {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,
@@ -700,14 +800,20 @@ impl Core {
     }
 
     fn held_grants(&self, petition: &Petition) -> Result<Vec<Grant>, RpcErr> {
-        let root = self.root_of(&petition.summon)?;
-        let hash: Option<String> = self.db.lock().unwrap().query_row(
-            "SELECT hash FROM summons WHERE id=?1 AND ritual=?2",
-            params![root, petition.ritual],
-            |row| row.get(0),
-        ).optional().map_err(storage_error)?;
-        let hash = hash.ok_or_else(|| RpcErr::conflict("the petition has no originating ritual content hash"))?;
-        self.grants_for(&petition.ritual, &hash)
+        let row: Option<(String, String)> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT ritual, hash FROM summons WHERE id=?1",
+                params![petition.summon],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let (ritual, hash) =
+            row.ok_or_else(|| RpcErr::conflict("the petition has no originating ritual content hash"))?;
+        self.grants_for(&ritual, &hash)
     }
 
     fn propose_missing_grants(&self, ritual: &str, hash: &str, missing: &[Grant]) -> Result<Vec<String>, RpcErr> {

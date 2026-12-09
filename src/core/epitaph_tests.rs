@@ -502,7 +502,10 @@ fn chain_verification_can_finish_while_the_writer_connection_is_locked() {
     let c = h.core.clone();
     let hold = h.core.db.lock().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || tx.send(c.dispatch("chain_verify", json!({}))).unwrap());
+    let worker = std::thread::spawn(move || {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+        tx.send(c.dispatch("chain_verify", json!({}))).unwrap();
+    });
     let verified = rx.recv_timeout(Duration::from_secs(2));
     drop(hold);
     worker.join().unwrap();

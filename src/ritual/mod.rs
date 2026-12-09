@@ -324,19 +324,45 @@ pub fn narrow_grants(have: &[Grant], requirements: &[Requirement]) -> Vec<Grant>
 
 /// Reagents whose `root` scope is a directory, so a grant may name a
 /// directory it lies `under` instead of the root itself.
-fn has_directory_roots(reagent: &str) -> bool {
+pub(crate) fn has_directory_roots(reagent: &str) -> bool {
     matches!(reagent, "file" | "sight")
 }
 
+/// Normalize a lexical absolute directory path by collapsing repeated `/`
+/// separators and stripping trailing slashes (except for `"/"`). Relative
+/// paths, NUL-containing paths, and paths containing `.` or `..` segments are
+/// returned unchanged so `file_reagent::validate_root` still rejects them.
+pub(crate) fn normalize_grant_path(path: &str) -> String {
+    if !path.starts_with('/') || path.contains('\0') {
+        return path.to_string();
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return path.to_string();
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
 /// Whether directory `root` is `dir` or lies beneath it. Purely lexical:
-/// both must be absolute with no `.` or `..` parts, so the comparison is of
-/// path components and `/work-other` is not under `/work`. Symlinks are not
-/// resolved here; the file and sight reagents refuse any symlink along a
-/// root when they open it.
+/// both must be absolute with no `..` parts, so the comparison is of
+/// normalized path components and `/work-other` is not under `/work`. Symlinks
+/// are not resolved here; the file and sight reagents refuse any symlink along
+/// a root when they open it.
 pub fn root_is_under(root: &str, dir: &str) -> bool {
     let parts = |p: &str| -> Option<Vec<String>> {
-        crate::file_reagent::validate_root(p).ok()?;
-        Some(p.split('/').filter(|x| !x.is_empty()).map(String::from).collect())
+        let norm = normalize_grant_path(p);
+        crate::file_reagent::validate_root(&norm).ok()?;
+        Some(norm.split('/').filter(|x| !x.is_empty()).map(String::from).collect())
     };
     match (parts(root), parts(dir)) {
         (Some(r), Some(d)) => r.starts_with(&d),
@@ -355,6 +381,13 @@ fn meet_on(
     let mut a = a.clone();
     let mut b = b.clone();
     if has_directory_roots(reagent) {
+        for map in [&mut a, &mut b] {
+            for key in ["root", "under"] {
+                if let Some(val) = map.get_mut(key) {
+                    *val = normalize_grant_path(val);
+                }
+            }
+        }
         let dirs: Vec<String> = [a.remove("under"), b.remove("under")].into_iter().flatten().collect();
         match a.get("root").or(b.get("root")) {
             // A root (equal on both sides, checked below) under every directory.
@@ -387,17 +420,31 @@ pub fn intersect_grants(left: &[Grant], right: &[Grant]) -> Vec<Grant> {
             if a.reagent != b.reagent || a.action != b.action {
                 continue;
             }
-            let merge = |a: &BTreeMap<String, String>,
+            let merge = |reagent: &str,
+                         a: &BTreeMap<String, String>,
                          b: &BTreeMap<String, String>|
              -> Option<BTreeMap<String, String>> {
+                let mut a = a.clone();
+                let mut b = b.clone();
+                if has_directory_roots(reagent) {
+                    for map in [&mut a, &mut b] {
+                        for key in ["root", "under"] {
+                            if let Some(val) = map.get_mut(key) {
+                                *val = normalize_grant_path(val);
+                            }
+                        }
+                    }
+                }
                 if a.iter().any(|(k, v)| b.get(k).is_some_and(|w| w != v)) {
                     return None;
                 }
-                let mut result = a.clone();
-                result.extend(b.clone());
-                Some(result)
+                a.extend(b);
+                Some(a)
             };
-            if let (Some(on), Some(into)) = (meet_on(&a.reagent, &a.on, &b.on), merge(&a.into, &b.into)) {
+            if let (Some(on), Some(into)) = (
+                meet_on(&a.reagent, &a.on, &b.on),
+                merge(&a.reagent, &a.into, &b.into),
+            ) {
                 let g = Grant {
                     reagent: a.reagent.clone(),
                     action: a.action.clone(),
@@ -419,16 +466,29 @@ impl Grant {
     /// An empty scope on the grant means "any"; otherwise every key the grant
     /// names must match what is needed.
     ///
-    /// On file and sight grants, `under: DIR` covers a needed `root` that is
-    /// DIR or lies beneath it (see [`root_is_under`]).
+    /// On file and sight grants, `under: DIR` in `on` covers a needed `root`
+    /// in `on` that is DIR or lies beneath it (see [`root_is_under`]). Path
+    /// keys in `into` are compared by normalized equality only.
     pub fn covers(&self, need: &Grant) -> bool {
+        let dir_roots = has_directory_roots(&self.reagent);
         let scope_ok = |have: &BTreeMap<String, String>, want: &BTreeMap<String, String>| {
-            have.iter().all(|(k, v)| want.get(k) == Some(v))
+            have.iter().all(|(k, v)| {
+                if dir_roots && (k == "root" || k == "under") {
+                    want.get(k)
+                        .is_some_and(|nv| normalize_grant_path(nv) == normalize_grant_path(v))
+                } else {
+                    want.get(k) == Some(v)
+                }
+            })
         };
         let on_ok = || {
             self.on.iter().all(|(k, v)| {
-                if k == "under" && has_directory_roots(&self.reagent) {
+                if k == "under" && dir_roots {
                     want_under(need, v)
+                } else if k == "root" && dir_roots {
+                    need.on
+                        .get(k)
+                        .is_some_and(|nv| normalize_grant_path(nv) == normalize_grant_path(v))
                 } else {
                     need.on.get(k) == Some(v)
                 }
@@ -442,10 +502,26 @@ impl Grant {
 
     /// Whether two grants name the exact same scope, ignoring floor and open_targets.
     pub fn same_scope(&self, other: &Grant) -> bool {
-        self.reagent == other.reagent
-            && self.action == other.action
-            && self.on == other.on
-            && self.into == other.into
+        if self.reagent != other.reagent || self.action != other.action {
+            return false;
+        }
+        if has_directory_roots(&self.reagent) {
+            let norm = |m: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+                m.iter()
+                    .map(|(k, v)| {
+                        let v = if k == "root" || k == "under" {
+                            normalize_grant_path(v)
+                        } else {
+                            v.clone()
+                        };
+                        (k.clone(), v)
+                    })
+                    .collect()
+            };
+            norm(&self.on) == norm(&other.on) && norm(&self.into) == norm(&other.into)
+        } else {
+            self.on == other.on && self.into == other.into
+        }
     }
 
     pub fn describe(&self) -> String {

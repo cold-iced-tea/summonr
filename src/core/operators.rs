@@ -440,91 +440,16 @@ impl Core {
         method: &str,
         mut params: Value,
     ) -> Result<Value, RpcErr> {
+        let _principal =
+            principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.to_string()));
         let actor = format!("operator:{name}({})", role.as_str());
-        let org_active = match self.org_mode() {
-            Ok(super::org::OrgMode::Active) => true,
-            Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => false,
-            Err(e) => {
-                let reason = format!("org state unavailable: {e}");
-                self.record_audit_as(&actor, "org.denied", method, "denied", json!({"reason": reason}));
-                return Err(RpcErr::new("not_authorized", 4, reason));
-            }
-        };
-        if org_active {
-            let principal = format!("operator:{name}");
-            let mut denied: Option<String> = None;
-            if let Err(e) = self.org_chain_live(&principal) {
-                denied = Some(e);
-            } else if !OperatorRole::is_read_only(method) {
-                if let Err(e) = self.org_allows(&principal, super::org::OrgPerm::Rpc(method)) {
-                    denied = Some(e);
-                }
-            }
-            if denied.is_none()
-                && matches!(method, "invoke" | "simulate" | "rite_start" | "job_work")
-            {
-                let ritual_name: Option<String> = match method {
-                    "invoke" | "simulate" => params["target"]
-                        .as_str()
-                        .or_else(|| params["ritual"].as_str())
-                        .map(str::to_string),
-                    "rite_start" => params["ritual"]
-                        .as_str()
-                        .or_else(|| params["name"].as_str())
-                        .map(str::to_string),
-                    "job_work" => params["ritual"].as_str().map(str::to_string).or_else(|| {
-                        let job = params["job"].as_str()?;
-                        let db = self.db.lock().unwrap();
-                        jobs::spec(&db, job).ok().and_then(|s| {
-                            s["ritual"]
-                                .as_str()
-                                .or_else(|| s["target"].as_str())
-                                .map(str::to_string)
-                        })
-                    }),
-                    _ => None,
-                };
-                if let Some(ritual) = ritual_name {
-                    if let Err(e) = self.org_allows(&principal, super::org::OrgPerm::Ritual(&ritual))
-                    {
-                        denied = Some(e);
-                    }
-                }
-            }
-            if let Some(reason) = denied {
-                self.record_audit_as(
-                    &actor,
-                    "org.denied",
-                    method,
-                    "denied",
-                    json!({"reason": reason}),
-                );
-                return Err(RpcErr::new("not_authorized", 4, reason));
-            }
-        } else if !role.allows(method) {
-            self.record_audit_as(
-                &actor,
-                "rbac.denied",
-                method,
-                "denied",
-                json!({"role": role.as_str()}),
-            );
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                format!(
-                    "operator `{name}` with role `{}` is not authorized for `{method}`",
-                    role.as_str()
-                ),
-            ));
-        }
+        let _guard = super::audit::ActorGuard::enter(actor.clone());
         // Stamp operator caller identity on `invoke` so separation-of-duties can check it.
         if method == "invoke" {
             if let Some(m) = params.as_object_mut() {
                 m.insert("caller".into(), json!(format!("operator:{name}")));
             }
         }
-        let _guard = super::audit::ActorGuard::enter(actor);
         self.dispatch(method, params)
     }
 }
@@ -568,14 +493,22 @@ mod tests {
         core.operator_add(json!({"name": "bob", "role": "security_admin", "key": sec_key.public().text()})).unwrap();
         core.operator_add(json!({"name": "carol", "role": "auditor", "key": auditor_key.public().text()})).unwrap();
 
-        // Author can inscribe a ritual, but CANNOT grant authority.
+        // Host-file `inscribe` is owner-only (N15); author is refused it and
+        // also cannot grant authority.
         let rf = dir.join("r.yaml");
         std::fs::write(
             &rf,
             "ritual: r1\nmana: {requests: 0, time: 1m}\nrequires:\n  - reagent: mail\n    action: locate\nsteps:\n  - id: s\n    operation: mail.locate\n    arguments: {message: \"m1\"}\nreturn:\n  ok: true\n",
         )
         .unwrap();
-        signed_call(&core, &author_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap();
+        let err_read = signed_call(&core, &author_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap_err();
+        assert_eq!(err_read.code, "not_authorized");
+        {
+            let _owner = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Owner,
+            );
+            core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        }
         let err = signed_call(
             &core,
             &author_key,
@@ -632,8 +565,16 @@ mod tests {
         )
         .unwrap();
 
-        // policy_author can inscribe, but CANNOT invoke.
-        signed_call(&core, &pa_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap();
+        // Host-file `inscribe` is owner-only (N15); policy_author CANNOT read
+        // host paths or invoke.
+        let e_read = signed_call(&core, &pa_key, "inscribe", json!({"path": rf.to_str().unwrap()})).unwrap_err();
+        assert_eq!(e_read.code, "not_authorized");
+        {
+            let _owner = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Owner,
+            );
+            core.inscribe(json!({"path": rf.to_str().unwrap()})).unwrap();
+        }
         let e1 = signed_call(&core, &pa_key, "invoke", json!({"target": "r2", "args": {}})).unwrap_err();
         assert_eq!(e1.code, "not_authorized");
 

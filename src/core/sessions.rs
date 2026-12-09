@@ -44,16 +44,8 @@ struct SessionRow {
     cost_unknown: bool,
 }
 
-fn session_principal() -> String {
-    let actor = audit::current_actor();
-    if let Some((uid, _)) = actor.strip_prefix("local:uid=").and_then(|s| s.split_once(":pid=")) {
-        // The owner's CLI opens a fresh connection from a different PID for each command.
-        if uid.parse::<u32>() == Ok(unsafe { libc::geteuid() }) {
-            return "local:owner".into();
-        }
-        return format!("local:uid={uid}");
-    }
-    Core::normalize_actor_id(&actor)
+fn session_principal() -> Result<String, RpcErr> {
+    Ok(principal::require_principal()?.to_string())
 }
 
 fn tighten_limit<T>(
@@ -132,7 +124,13 @@ impl Core {
             .optional()
             .map_err(storage_error)?
             .ok_or_else(|| RpcErr::not_found(format!("no live summon session `{id}`")))?;
-        if row.14 != session_principal() {
+        let caller = session_principal()?;
+        let row_owner = if row.14 == "local:owner" {
+            "owner"
+        } else {
+            row.14.as_str()
+        };
+        if row_owner != caller {
             return Err(RpcErr::new("not_authorized", 4, "this session belongs to another principal"));
         }
         Ok(SessionRow {
@@ -192,7 +190,7 @@ impl Core {
     pub(super) fn session_open(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::SessionOpen = decode(p)?;
         let id = new_id("m");
-        let owner = session_principal();
+        let owner = session_principal()?;
         let model = p.model;
         let mut settings = BTreeMap::new();
         for (k, v) in p.settings {
@@ -223,12 +221,22 @@ impl Core {
 
     pub(super) fn session_list(&self, p: Value) -> Result<Value, RpcErr> {
         let _: requests::Empty = decode(p)?;
+        let caller = session_principal()?;
         let db = self.db.lock().unwrap();
-        let mut q = db
-            .prepare("SELECT id, name, model, status, used_requests, used_tokens, created, ended FROM sessions WHERE owner=?1 ORDER BY created DESC LIMIT 100")
-            .map_err(storage_error)?;
+        let (sql, bind): (&str, Vec<String>) = if caller == "owner" {
+            (
+                "SELECT id, name, model, status, used_requests, used_tokens, created, ended FROM sessions WHERE owner IN ('owner', 'local:owner') ORDER BY created DESC LIMIT 100",
+                Vec::new(),
+            )
+        } else {
+            (
+                "SELECT id, name, model, status, used_requests, used_tokens, created, ended FROM sessions WHERE owner=?1 ORDER BY created DESC LIMIT 100",
+                vec![caller],
+            )
+        };
+        let mut q = db.prepare(sql).map_err(storage_error)?;
         let rows = q
-            .query_map(params![session_principal()], |r| {
+            .query_map(rusqlite::params_from_iter(bind), |r| {
                 Ok(json!({
                     "session": r.get::<_, String>(0)?,
                     "name": r.get::<_, Option<String>>(1)?,
@@ -357,16 +365,34 @@ impl Core {
         let model = s.model.clone().ok_or_else(|| {
             RpcErr::invalid("session has no model; pass `--model` on `summon`")
         })?;
-        let actor = if s.owner.starts_with("operator:") || self.cfg.rbac.enforce {
-            Some(self.actor_context_for(&s.owner))
-        } else {
-            None
-        };
-        exec::check_model_authority(self, actor.as_ref(), None, &model, json!({"session":s.id}))
-            .map_err(|e| match e {
-                reagent::Fail::Denied(message) => RpcErr::new("not_authorized", 4, message),
-                other => RpcErr::new("failed", 11, other.message()),
-            })?;
+        let who = principal::require_principal()?;
+        backend::split_model(&model).map_err(|e| RpcErr::new("failed", 11, e))?;
+        if let Err(err) = self.authorize(
+            &who,
+            &principal::Act::Model {
+                ritual: "",
+                model: &model,
+            },
+        ) {
+            let action = match self.org_mode() {
+                Ok(super::org::OrgMode::Off | super::org::OrgMode::Initialized) => {
+                    "rbac.reagent_denied"
+                }
+                _ => "org.denied",
+            };
+            self.record_audit_as(
+                &who.to_string(),
+                action,
+                &format!("model:{model}"),
+                "denied",
+                json!({"model": model, "context": {"session": s.id}, "reason": err.message}),
+            );
+            return Err(RpcErr::new(
+                &err.code,
+                err.exit,
+                format!("not permitted to invoke `model.{model}`: {}", err.message),
+            ));
+        }
         let usage_capped = s.mana.tokens.is_some() || s.mana.cost.is_some();
         if (s.usage_unknown && usage_capped) || (s.cost_unknown && s.mana.cost.is_some()) {
             return Err(RpcErr::new("exhausted", 10, "session token/cost mana cannot be checked after unreported usage"));
@@ -670,6 +696,7 @@ impl Core {
     }
 
     pub(super) fn session_inscribe(&self, request: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let request: requests::SessionInscribe = decode(request)?;
         let session = self.load_session(&request.session)?;
         if session.turns.is_empty() {
@@ -712,9 +739,15 @@ impl Core {
         let effects =
             ritual::validate_with_cfg(&definition, &self.resolver(), &self.cfg, self.cfg.max_depth())
                 .map_err(|errs| RpcErr::invalid(errs.join("\n  ")))?;
-        let mut saved = self.save_ritual_version(&definition, request.replace, &effects, None)?;
-        saved["session"] = json!(session.id);
-        Ok(saved)
+        self.save_ritual_as(
+            &who,
+            inscribe::SaveSource::Session {
+                def: &definition,
+                replace: request.replace,
+                effects: &effects,
+                session_id: &session.id,
+            },
+        )
     }
 }
 
@@ -811,6 +844,10 @@ mod tests {
             "steps":[{"id":"ask","model":{"prompt":"Owner version"}}]
         }), false);
         let original = h.call("ritual_read", json!({"name":"reviewed"})).unwrap();
+        h.call(
+            "operator_add",
+            json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+        ).unwrap();
         h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"agent_runner"})).unwrap();
         let call = |method, args| h.core.dispatch_operator(
             "runner", operators::OperatorRole::AgentRunner, method, args,
@@ -861,11 +898,15 @@ mod tests {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         });
         let core = h.core.clone();
-        let first = std::thread::spawn(move || core.dispatch("session_bid", json!({"session":slow,"prompt":"slow"})));
+        let first = std::thread::spawn(move || {
+            let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+            core.dispatch("session_bid", json!({"session":slow,"prompt":"slow"}))
+        });
         accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let core = h.core.clone();
         let (done, done_rx) = mpsc::channel();
         let second = std::thread::spawn(move || {
+            let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
             let result = core.dispatch("session_bid", json!({"session":fast,"prompt":"fast"}));
             let _ = done.send(result);
         });
@@ -881,6 +922,11 @@ mod tests {
     fn session_bid_checks_reagent_and_model_grant() {
         let h = Home::new("");
         h.call("rbac_role_create", json!({"name":"limited"})).unwrap();
+        h.call(
+            "operator_add",
+            json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+        ).unwrap();
+        h.call("rbac_actor_unbind", json!({"actor_id":"operator:runner","role":"agent_runner"})).unwrap();
         h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"limited"})).unwrap();
         let call = |method, args| h.core.dispatch_operator(
             "runner", operators::OperatorRole::AgentRunner, method, args,
@@ -906,6 +952,12 @@ mod tests {
     #[test]
     fn other_principal_cannot_bid_on_session() {
         let h = Home::new("");
+        for name in ["alice", "bob"] {
+            h.call(
+                "operator_add",
+                json!({"name": name, "role": "admin", "key": crate::keys::generate().public().text()}),
+            ).unwrap();
+        }
         let call = |name, method, args| h.core.dispatch_operator(
             name, operators::OperatorRole::Admin, method, args,
         );
@@ -984,6 +1036,7 @@ mod tests {
 
     #[test]
     fn a_saved_ritual_runs_the_bids_its_session_kept() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let h = Home::new("");
         let c = &h.core;
 

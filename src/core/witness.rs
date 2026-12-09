@@ -131,6 +131,8 @@ impl Core {
 
     /// What a ward may ask: its witnessed head, and to extend it.
     pub(crate) fn dispatch_ward(&self, name: &str, key: &PublicKey, method: &str, params: Value) -> Result<Value, RpcErr> {
+        #[cfg(test)]
+        super::principal::record_ward_principal(super::principal::current_principal());
         match method {
             "witness_head" => {
                 let held: Option<(i64, String)> = self

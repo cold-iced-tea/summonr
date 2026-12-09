@@ -98,6 +98,7 @@ impl Home {
         )
         .unwrap();
         let h = Home::new(&format!("mail_root: \"{}\"\n", mailbox.display()));
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         h.inscribe(&repo("tests/fixtures/rituals/classify-message.yaml"), false);
         h.inscribe(&repo("tests/fixtures/rituals/inbox-triage.yaml"), false);
         h.core
@@ -116,6 +117,7 @@ impl Home {
     }
 
     pub(super) fn inscribe(&self, path: &Path, replace: bool) {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         self.core
             .dispatch(
                 "inscribe",
@@ -131,6 +133,7 @@ impl Home {
     }
 
     pub(super) fn run(&self, params: Value) -> Value {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let started = self.core.dispatch("invoke", params).unwrap();
         self.core
             .dispatch(
@@ -173,6 +176,7 @@ impl Home {
     }
 
     pub(super) fn call(&self, method: &str, params: Value) -> Result<Value, RpcErr> {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         self.core.dispatch(method, params)
     }
 

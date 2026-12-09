@@ -471,9 +471,9 @@ impl Core {
     }
 
     pub(super) fn reliquary_import(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: ImportArgs = parse(p)?;
-        let text = std::fs::read_to_string(&p.file)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
+        let text = self.read_host_file(&who, std::path::Path::new(&p.file))?;
         let pack: SignedPack = serde_json::from_str(&text)
             .map_err(|e| RpcErr::invalid(format!("invalid pack file {}: {e}", p.file)))?;
         let trusted = match (p.key.as_deref(), p.peer.as_deref()) {
@@ -498,13 +498,28 @@ impl Core {
         };
         reliquary::verify_pack(&pack, &trusted)
             .map_err(|e| RpcErr::new("verification_failed", 15, e))?;
-        self.inscribe_verified_pack(&pack, &trusted, p.replace)
+        self.save_ritual_as(
+            &who,
+            inscribe::SaveSource::ReliquaryImport {
+                pack: &pack,
+                trusted: &trusted,
+                replace: p.replace,
+            },
+        )
     }
 
     pub(super) fn reliquary_inscribe(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: InscribePackArgs = parse(p)?;
         let (pack, key) = self.fetch_verified_pack(p.peer.as_deref(), &p.name, p.version)?;
-        self.inscribe_verified_pack(&pack, &key, p.replace)
+        self.save_ritual_as(
+            &who,
+            inscribe::SaveSource::ReliquaryInscribe {
+                pack: &pack,
+                trusted: &key,
+                replace: p.replace,
+            },
+        )
     }
 
     /// Compute the static effect plan of a pack's root ritual using its bundled child closure.
@@ -541,7 +556,11 @@ impl Core {
 
     /// Inscribe a verified pack's full closure into the local grimoire.
     /// Never transfers grants; records author-claimed evidence separately from local baselines.
-    fn inscribe_verified_pack(
+    ///
+    /// **Caller invariant:** only `Core::save_ritual_as` (and unit tests) may
+    /// call this helper, after authorizing `Act::Save` for every ritual in the
+    /// pack. Do not call it directly from other handlers.
+    pub(super) fn inscribe_verified_pack(
         &self,
         pack: &SignedPack,
         trusted: &PublicKey,
@@ -684,6 +703,7 @@ mod tests {
 
     #[test]
     fn can_inscribe_bundled_ritual_named_hash() {
+        let _owner = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let tmp = tempfile_dir("reliquary-keyword-name");
         let core = test_core(&tmp);
         let file = tmp.join("root.yaml");
@@ -706,6 +726,7 @@ mod tests {
 
     #[test]
     fn publish_export_import_inscribes_closure_without_grants() {
+        let _owner = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let tmp = tempfile_dir("reliquary-closure");
         let a = test_core(&tmp.join("a"));
         let b = test_core(&tmp.join("b"));

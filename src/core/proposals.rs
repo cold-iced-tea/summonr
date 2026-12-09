@@ -89,12 +89,12 @@ impl Core {
     pub(super) fn propose_ritual_as(
         &self,
         params: Value,
-        familiar: Option<(&str, &[String])>,
+        familiar: Option<&str>,
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
         let Submit { definition } = decode(params)?;
         let actor = familiar
-            .map(|(caller, _)| caller.to_string())
+            .map(str::to_string)
             .unwrap_or_else(audit::current_actor);
         // Unsigned submissions share a namespace across local processes.
         let caller = if familiar.is_some() || actor.starts_with("operator:") {
@@ -108,14 +108,27 @@ impl Core {
         {
             return Ok(proposal.summary());
         }
-        if self.cfg.rbac.enforce {
+        if self.cfg.rbac.enforce
+            && self
+                .org_mode()
+                .map_err(|e| RpcErr::new("storage_failed", 11, e))?
+                != super::org::OrgMode::Active
+        {
             return Err(RpcErr::new("not_authorized", 4, REVIEW_UNAVAILABLE));
         }
 
         // A familiar's first unusable child name, answered in its words.
+        let principal_who = if familiar.is_some() {
+            Some(principal::require_principal()?)
+        } else {
+            None
+        };
         let missing = std::cell::RefCell::new(None::<String>);
         let resolve = |name: &str, version: Option<u32>| {
-            let found = if familiar.is_some_and(|(_, allowed)| !allowed.iter().any(|entry| entry == name)) {
+            let found = if principal_who.as_ref().is_some_and(|p_who| {
+                self.authorize(p_who, &principal::Act::Run { ritual: name })
+                    .is_err()
+            }) {
                 Ok(None)
             } else {
                 self.load_ritual(name, version)
@@ -126,7 +139,7 @@ impl Core {
             found
         };
         let for_familiar = |e: RpcErr| match (familiar, missing.borrow().as_deref()) {
-            (Some((caller, _)), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
+            (Some(caller), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
             _ => e,
         };
         let def = ritual::parse_file(&definition).map_err(RpcErr::invalid)?;
@@ -232,6 +245,20 @@ impl Core {
 
     pub(super) fn proposal_decide(&self, params: Value, accept: bool) -> Result<Value, RpcErr> {
         let Id { id } = decode(params)?;
+        if accept {
+            let who = principal::require_principal()?;
+            return self.save_ritual_as(&who, inscribe::SaveSource::Proposal { id: &id });
+        }
+        self.proposal_decide_inner(&id, false)
+    }
+
+    /// Execute a proposal decision inside an immediate transaction.
+    ///
+    /// **Caller invariant:** when `accept == true`, ONLY `Core::save_ritual_as`
+    /// may call this helper, after authorizing `Act::Save { ritual }`. Direct
+    /// callers may only pass `accept == false` (reject).
+    pub(super) fn proposal_decide_inner(&self, id: &str, accept: bool) -> Result<Value, RpcErr> {
+        let id = id.to_string();
         let status = if accept { "accepted" } else { "rejected" };
         let mut db = self.db.lock().unwrap();
         let tx = db
@@ -286,16 +313,52 @@ impl Core {
         }
 
         if accept {
-            let occupied: bool = tx.query_row(
+            let direct_occupied: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM rituals WHERE name=?1)
                      OR EXISTS (SELECT 1 FROM ritual_removals WHERE name=?1)
-                     OR EXISTS (SELECT 1 FROM grants WHERE ritual=?1)
-                     OR EXISTS (SELECT 1 FROM familiars, json_each(familiars.allowed) WHERE json_each.value=?1)
-                     OR EXISTS (SELECT 1 FROM rbac_role_permissions WHERE resource_type='ritual' AND resource_pattern=?1)",
+                     OR EXISTS (SELECT 1 FROM grants WHERE ritual=?1)",
                 [&name],
                 |row| row.get(0),
             ).map_err(storage_error)?;
-            if occupied {
+            let familiar_occupied = if direct_occupied {
+                true
+            } else {
+                let mut st = tx
+                    .prepare("SELECT json_each.value FROM familiars, json_each(familiars.allowed)")
+                    .map_err(storage_error)?;
+                let mut rows = st.query([]).map_err(storage_error)?;
+                let mut hit = false;
+                while let Some(row) = rows.next().map_err(storage_error)? {
+                    let pat: String = row.get(0).map_err(storage_error)?;
+                    if pat != "*"
+                        && !pat.starts_with("pact:")
+                        && !pat.starts_with("attune:")
+                        && crate::scope::pattern_covers(&pat, &name)
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            };
+            let rbac_occupied = if familiar_occupied {
+                true
+            } else {
+                let mut st = tx
+                    .prepare("SELECT resource_pattern FROM rbac_role_permissions WHERE resource_type='ritual'")
+                    .map_err(storage_error)?;
+                let mut rows = st.query([]).map_err(storage_error)?;
+                let mut hit = false;
+                while let Some(row) = rows.next().map_err(storage_error)? {
+                    let pat: String = row.get(0).map_err(storage_error)?;
+                    if pat != "*" && crate::scope::pattern_covers(&pat, &name) {
+                        hit = true;
+                        break;
+                    }
+                }
+                hit
+            };
+            if direct_occupied || familiar_occupied || rbac_occupied {
                 return Err(RpcErr::conflict(format!(
                     "cannot accept proposal for `{name}`: the name already has a saved ritual, an effaced one, or name-scoped authority"
                 )));

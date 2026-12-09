@@ -711,39 +711,45 @@ impl Core {
     /// Cadastral draw ledger: list recorded `pool_draws` with realized cost,
     /// shadow cost, cost center, owner, ritual hash, caller, and epitaph hash.
     pub(crate) fn pool_draws(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let args: PoolDrawsArgs =
             serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
         let limit = args.limit.unwrap_or(100).clamp(1, 1000);
+        let vis = self.sql_visibility(&who, false);
+        let (vis_clause, vis_params) = vis.summon_sql_clause("s.", 6);
         let db = self.db.lock().unwrap();
+        let sql = format!(
+            "SELECT d.summon, d.pool, d.reserved, d.at, d.cost_center, d.owner,
+                    d.ritual, d.ritual_hash, d.caller, d.epitaph_hash,
+                    d.shadow_cost_microusd,
+                    COALESCE(s.cost_microusd, CAST(json_extract(e.body, '$.usage.cost_microusd') AS INTEGER)),
+                    COALESCE(s.outcome, CAST(json_extract(e.body, '$.outcome') AS TEXT)),
+                    d.reserved_tokens, d.reserved_requests, d.reserved_time_ms,
+                    COALESCE(s.tokens, CAST(json_extract(e.body, '$.usage.tokens') AS INTEGER)),
+                    COALESCE(s.requests, CAST(json_extract(e.body, '$.usage.requests') AS INTEGER))
+             FROM pool_draws d
+             LEFT JOIN summons s ON s.id = d.summon
+             LEFT JOIN epitaphs e ON e.run = d.summon
+             WHERE (?1 IS NULL OR d.pool = ?1)
+               AND (?2 IS NULL OR d.cost_center = ?2)
+               AND (?3 IS NULL OR d.caller = ?3)
+               AND (?4 IS NULL OR d.ritual_hash = ?4)
+               AND ({vis_clause})
+             ORDER BY d.at DESC, d.rowid DESC LIMIT ?5"
+        );
         let mut st = db
-            .prepare(
-                "SELECT d.summon, d.pool, d.reserved, d.at, d.cost_center, d.owner,
-                        d.ritual, d.ritual_hash, d.caller, d.epitaph_hash,
-                        d.shadow_cost_microusd,
-                        COALESCE(s.cost_microusd, CAST(json_extract(e.body, '$.usage.cost_microusd') AS INTEGER)),
-                        COALESCE(s.outcome, CAST(json_extract(e.body, '$.outcome') AS TEXT)),
-                        d.reserved_tokens, d.reserved_requests, d.reserved_time_ms,
-                        COALESCE(s.tokens, CAST(json_extract(e.body, '$.usage.tokens') AS INTEGER)),
-                        COALESCE(s.requests, CAST(json_extract(e.body, '$.usage.requests') AS INTEGER))
-                 FROM pool_draws d
-                 LEFT JOIN summons s ON s.id = d.summon
-                 LEFT JOIN epitaphs e ON e.run = d.summon
-                 WHERE (?1 IS NULL OR d.pool = ?1)
-                   AND (?2 IS NULL OR d.cost_center = ?2)
-                   AND (?3 IS NULL OR d.caller = ?3)
-                   AND (?4 IS NULL OR d.ritual_hash = ?4)
-                 ORDER BY d.at DESC, d.rowid DESC LIMIT ?5",
-            )
+            .prepare(&sql)
             .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + vis_params.len());
+        bind.push(args.pool.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
+        bind.push(args.cost_center.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
+        bind.push(args.caller.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
+        bind.push(args.ritual_hash.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
+        bind.push(rusqlite::types::Value::Integer(limit));
+        bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
         let rows: Vec<Value> = st
             .query_map(
-                params![
-                    args.pool,
-                    args.cost_center,
-                    args.caller,
-                    args.ritual_hash,
-                    limit
-                ],
+                rusqlite::params_from_iter(bind),
                 |r| {
                     Ok(json!({
                         "summon": r.get::<_, String>(0)?,

@@ -281,6 +281,7 @@ mod tests {
         let root = std::env::temp_dir().join(new_id("summonr-listen"));
         let p = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
         let core = Core::open(p.clone()).unwrap();
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let ritual = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals/total-receipt.yaml");
         core.dispatch("inscribe", json!({"path": ritual.to_str().unwrap()})).unwrap();
         core.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
@@ -362,6 +363,7 @@ mod tests {
     #[test]
     fn http_link_round_trip_through_a_pinned_peer() {
         let (p, core, url) = serving();
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         // The same home pins its own core as a peer, as another device would.
         core.dispatch("peer_add", json!({"name": "self", "url": url, "key": core.key.public().text()})).unwrap();
         let mut link = crate::link::link_for(&p, Some("alpha"), Some("self")).unwrap();

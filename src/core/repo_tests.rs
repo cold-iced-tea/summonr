@@ -105,6 +105,11 @@ fn exec_effect_needs_write_grant() {
         "role":"trial-operator","resource_type":"reagent","resource_pattern":"trial.run","action":action
     })).unwrap();
     grant("read");
+    h.call(
+        "operator_add",
+        json!({"name": "limited", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+    ).unwrap();
+    h.call("rbac_actor_unbind", json!({"actor_id":"operator:limited","role":"agent_runner"})).unwrap();
     h.call("rbac_actor_bind", json!({"actor_id":"operator:limited","role":"trial-operator"})).unwrap();
     let run = || {
         let started = h.core.dispatch_operator(

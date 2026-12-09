@@ -151,6 +151,7 @@ fn replayed_data_map_is_metered_as_live() {
 
 #[test]
 fn an_idempotency_key_never_reuses_a_run_across_modes() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     h.inscribe_def(counting(json!([1]), 10), false);
     let first = h
@@ -194,6 +195,7 @@ fn an_idempotency_key_never_reuses_a_run_across_modes() {
 
 #[test]
 fn recording_refuses_to_replace_a_file_that_is_not_a_cassette() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     h.inscribe_def(counting(json!([1]), 10), false);
     let notes = h.path("notes.txt");
@@ -217,6 +219,7 @@ fn recording_refuses_to_replace_a_file_that_is_not_a_cassette() {
 
 #[test]
 fn missing_cassettes_are_not_found_and_bad_ones_invalid() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     h.inscribe_def(counting(json!([1]), 10), false);
     let missing = h
@@ -255,6 +258,7 @@ fn missing_cassettes_are_not_found_and_bad_ones_invalid() {
 
 #[test]
 fn an_agent_caller_cannot_use_arbitrary_host_cassette_paths_but_can_simulate_and_use_named_cassettes() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     h.inscribe_def(counting(json!([1]), 10), false);
     for mode in [
@@ -281,6 +285,7 @@ fn an_agent_caller_cannot_use_arbitrary_host_cassette_paths_but_can_simulate_and
 
 #[test]
 fn drills_respect_the_active_run_limit() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("max_active_runs: 1\n");
     h.inscribe(&repo("examples/04-route-form/route-form.yaml"), false);
     let against = repo("examples/04-route-form/route-form.drill.yaml");

@@ -429,17 +429,113 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck
 }
 
 impl Core {
+    /// Determine the canonical `PrincipalId` of an epitaph's `run` (summon,
+    /// `pact:<name>:<n>`, or `petition:<id>`), falling back to the epitaph body's
+    /// `caller` field if the summon row was pruned/effaced.
+    pub(super) fn epitaph_run_principal(
+        &self,
+        run: &str,
+        body: Option<&str>,
+    ) -> Option<principal::PrincipalId> {
+        if let Some(rest) = run.strip_prefix("pact:") {
+            let pact_name = rest.rsplit_once(':').map(|(n, _)| n).unwrap_or(rest);
+            return (!pact_name.is_empty()).then(|| principal::PrincipalId::Pact(pact_name.to_string()));
+        }
+        if let Some(pid) = run.strip_prefix("petition:") {
+            let db = self.db.lock().unwrap();
+            let row: Option<(Option<String>, String)> = db
+                .query_row(
+                    "SELECT principal_id, summon FROM petitions WHERE id=?1",
+                    params![pid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some((ppid, summon)) = row {
+                if let Some(p) = ppid.as_deref().and_then(principal::PrincipalId::parse) {
+                    return Some(p);
+                }
+                if !summon.is_empty() {
+                    return Self::summon_principal_in(&db, &summon);
+                }
+            }
+            return None;
+        }
+        if let Some(p) = self.summon_principal_of(run) {
+            return Some(p);
+        }
+        let body_str = match body {
+            Some(b) => Some(b.to_string()),
+            None => self
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT body FROM epitaphs WHERE run=?1", params![run], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+                .ok()
+                .flatten(),
+        };
+        let parsed: Value = serde_json::from_str(body_str.as_deref()?).ok()?;
+        match parsed.get("caller") {
+            Some(Value::Null) => Some(principal::PrincipalId::Owner),
+            Some(Value::String(s)) if s.is_empty() => Some(principal::PrincipalId::Owner),
+            Some(Value::String(s)) => {
+                principal::PrincipalId::parse(&Self::normalize_actor_id(s))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn epitaph_run_visible_to(
+        &self,
+        who: &principal::PrincipalId,
+        run: &str,
+        body: Option<&str>,
+    ) -> bool {
+        if self.can_see_all(who) {
+            return true;
+        }
+        if !run.starts_with("pact:")
+            && !run.starts_with("petition:")
+            && self.summon_visible_to(who, run, false)
+        {
+            return true;
+        }
+        self.epitaph_run_principal(run, body)
+            .as_ref()
+            .is_some_and(|subject| self.visible_to(who, subject))
+    }
+
     /// Resolve a full run ID or unique 8+ hex prefix (with or without `s-`)
     /// against the `epitaphs` table so `epitaph`, `epitaph reveal`, and
     /// `epitaph prove` work with prefixes even if the `summons` row was pruned.
-    fn resolve_epitaph_run(&self, raw: &str, not_found_msg: &str) -> Result<String, RpcErr> {
-        let db = self.db.lock().unwrap();
-        let exact: Option<String> = db
-            .query_row("SELECT run FROM epitaphs WHERE run=?1", params![raw], |r| r.get(0))
+    /// Hidden runs are indistinguishable from missing runs (`not_found_msg`).
+    fn resolve_epitaph_run(
+        &self,
+        raw: &str,
+        who: &principal::PrincipalId,
+        not_found_msg: &str,
+    ) -> Result<String, RpcErr> {
+        let _vis = principal::VisibilityCacheGuard::enter();
+        let exact: Option<(String, String)> = {
+            let db = self.db.lock().unwrap();
+            db.query_row(
+                "SELECT run, body FROM epitaphs WHERE run=?1",
+                params![raw],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()
-            .map_err(sql)?;
-        if let Some(id) = exact {
-            return Ok(id);
+            .map_err(sql)?
+        };
+        if let Some((id, body)) = exact {
+            return if self.epitaph_run_visible_to(who, &id, Some(&body)) {
+                Ok(id)
+            } else {
+                Err(RpcErr::not_found(not_found_msg))
+            };
         }
         let hex = raw.strip_prefix("s-").unwrap_or(raw);
         if !(8..=32).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -447,14 +543,23 @@ impl Core {
         }
         let prefix = format!("s-{}", hex.to_ascii_lowercase());
         let upper = format!("{prefix}\x7f");
-        let mut st = db
-            .prepare("SELECT run FROM epitaphs WHERE run >= ?1 AND run < ?2 ORDER BY run")
-            .map_err(sql)?;
-        let matches: Vec<String> = st
-            .query_map(params![prefix, upper], |r| r.get::<_, String>(0))
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
+        let candidates: Vec<(String, String)> = {
+            let db = self.db.lock().unwrap();
+            let mut st = db
+                .prepare("SELECT run, body FROM epitaphs WHERE run >= ?1 AND run < ?2 ORDER BY run")
+                .map_err(sql)?;
+            let rows = st
+                .query_map(params![prefix, upper], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        let matches: Vec<String> = candidates
+            .into_iter()
+            .filter(|(id, body)| self.epitaph_run_visible_to(who, id, Some(body)))
+            .map(|(id, _)| id)
+            .collect();
         match matches.len() {
             0 => Err(RpcErr::not_found(not_found_msg)),
             1 => Ok(matches.into_iter().next().unwrap()),
@@ -467,9 +572,11 @@ impl Core {
     }
 
     pub(super) fn epitaph_get(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let Run { run } = parse(p)?;
         let run = self.resolve_epitaph_run(
             &run,
+            &who,
             &format!("no epitaph for `{run}`; runs that ended before epitaphs existed have none"),
         )?;
         let db = self.db.lock().unwrap();
@@ -486,9 +593,11 @@ impl Core {
     }
 
     pub(super) fn epitaph_reveal(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let Reveal { run, part } = parse(p)?;
         let run = self.resolve_epitaph_run(
             &run,
+            &who,
             &format!("no epitaph for `{run}`; runs that ended before epitaphs existed have none"),
         )?;
         let epitaph = self.epitaph_get(json!({"run": run}))?;
@@ -529,12 +638,92 @@ impl Core {
     }
 
     pub(super) fn epitaph_export(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let _vis = principal::VisibilityCacheGuard::enter();
         let Range { from, to } = parse(p)?;
         if from < 1 || to < from {
             return Err(RpcErr::invalid("give a range FROM TO with 1 <= FROM <= TO"));
         }
-        let db = self.db.lock().unwrap();
-        let list: Vec<Value> = rows(&db, "WHERE seq BETWEEN ?1 AND ?2", &[&from, &to])?.iter().map(shown).collect();
+        let sql_vis = self.sql_visibility(&who, false);
+        let list: Vec<Value> = match &sql_vis {
+            principal::SqlVisibility::All => {
+                let db = self.db.lock().unwrap();
+                rows(&db, "WHERE seq BETWEEN ?1 AND ?2", &[&from, &to])?
+                    .iter()
+                    .map(shown)
+                    .collect()
+            }
+            principal::SqlVisibility::None => Vec::new(),
+            principal::SqlVisibility::Principals { .. } => {
+                // Single query joining `summons` and `petitions` (zero per-row DB lookups).
+                let (s_clause, s_params) = sql_vis.summon_sql_clause("s.", 3);
+                let raw_rows: Vec<(Row, Option<i64>, Option<String>)> = {
+                    let db = self.db.lock().unwrap();
+                    let sql_q = format!(
+                        "SELECT e.seq, e.run, e.link, e.body, e.sig, e.hash,
+                                CASE WHEN s.id IS NOT NULL THEN COALESCE(({s_clause}), 0) ELSE NULL END AS summon_vis,
+                                p.principal_id AS pet_pid
+                         FROM epitaphs e
+                         LEFT JOIN summons s ON s.id = e.run
+                         LEFT JOIN petitions p ON e.run = 'petition:' || p.id
+                         WHERE e.seq BETWEEN ?1 AND ?2
+                         ORDER BY e.seq"
+                    );
+                    let mut st = db.prepare(&sql_q).map_err(sql)?;
+                    let mut all_params: Vec<&dyn rusqlite::ToSql> =
+                        Vec::with_capacity(2 + s_params.len());
+                    all_params.push(&from);
+                    all_params.push(&to);
+                    for sp in &s_params {
+                        all_params.push(sp);
+                    }
+                    let mapped = st
+                        .query_map(rusqlite::params_from_iter(all_params), |r| {
+                            let row = Row {
+                                seq: r.get(0)?,
+                                run: r.get(1)?,
+                                link: r.get(2)?,
+                                body: r.get(3)?,
+                                sig: r.get(4)?,
+                                hash: r.get(5)?,
+                            };
+                            let summon_vis: Option<i64> = r.get(6)?;
+                            let pet_pid: Option<String> = r.get(7)?;
+                            Ok((row, summon_vis, pet_pid))
+                        })
+                        .map_err(sql)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(sql)?
+                };
+                raw_rows
+                    .into_iter()
+                    .filter(|(row, summon_vis, pet_pid)| match summon_vis {
+                        Some(1) => true,
+                        Some(_) => false,
+                        None => {
+                            // Pact, petition, or pruned summon: decide in-memory from
+                            // the already-fetched row without any extra DB lookup.
+                            let subject = if let Some(rest) = row.run.strip_prefix("pact:") {
+                                let name = rest.rsplit_once(':').map(|(n, _)| n).unwrap_or(rest);
+                                (!name.is_empty()).then(|| principal::PrincipalId::Pact(name.to_string()))
+                            } else if row.run.starts_with("petition:") {
+                                pet_pid.as_deref().and_then(principal::PrincipalId::parse)
+                            } else {
+                                serde_json::from_str::<Value>(&row.body)
+                                    .ok()
+                                    .and_then(|v| match v.get("caller") {
+                                        Some(Value::Null) => Some(principal::PrincipalId::Owner),
+                                        Some(Value::String(s)) if s.is_empty() => Some(principal::PrincipalId::Owner),
+                                        Some(Value::String(s)) => principal::PrincipalId::parse(&Self::normalize_actor_id(s)),
+                                        _ => None,
+                                    })
+                            };
+                            subject.as_ref().is_some_and(|s| self.visible_to(&who, s))
+                        }
+                    })
+                    .map(|(r, _, _)| shown(&r))
+                    .collect()
+            }
+        };
         Ok(json!({"core_key": self.key.public().text(), "epitaphs": list}))
     }
 
@@ -560,8 +749,9 @@ impl Core {
 
     /// Generate a short Merkle inclusion proof for `run` against the current chain's Merkle root.
     pub(super) fn epitaph_prove(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let Run { run } = parse(p)?;
-        let run = self.resolve_epitaph_run(&run, &format!("no epitaph for `{run}`"))?;
+        let run = self.resolve_epitaph_run(&run, &who, &format!("no epitaph for `{run}`"))?;
         let db = self.db.lock().unwrap();
         let all = rows(&db, "", &[])?;
         let idx = all

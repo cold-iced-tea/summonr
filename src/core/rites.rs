@@ -72,14 +72,31 @@ impl Core {
         ritual::resolve_inputs(&shell, &supplied).map_err(RpcErr::invalid)
     }
 
-    fn no_rite_err_in(db: &Connection, id_or_name: &str) -> RpcErr {
-        let names: Vec<String> = db
-            .prepare("SELECT DISTINCT name FROM rites UNION SELECT id FROM rites ORDER BY 1")
-            .and_then(|mut st| {
-                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-                rows.collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default();
+    fn no_rite_err_for(&self, id_or_name: &str, who: Option<&principal::PrincipalId>) -> RpcErr {
+        let names: Vec<String> = match who {
+            Some(w) => {
+                let vis = self.sql_visibility(w, false);
+                let (vis_clause, vis_params) = vis.principal_column_clause("starter", 1);
+                let sql_q = format!(
+                    "SELECT DISTINCT name FROM rites WHERE {vis_clause} \
+                     UNION SELECT id FROM rites WHERE {vis_clause} ORDER BY 1"
+                );
+                let bind: Vec<rusqlite::types::Value> = vis_params
+                    .into_iter()
+                    .map(rusqlite::types::Value::Text)
+                    .collect();
+                let db = self.db.lock().unwrap();
+                db.prepare(&sql_q)
+                    .and_then(|mut st| {
+                        let rows = st.query_map(rusqlite::params_from_iter(bind), |r| {
+                            r.get::<_, String>(0)
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         if let Some(near) = crate::util::did_you_mean(id_or_name, names.iter().map(String::as_str)) {
             return RpcErr::not_found(format!(
                 "no rite (workflow) `{id_or_name}`; did you mean `{near}`?"
@@ -90,38 +107,26 @@ impl Core {
         ))
     }
 
-    fn load_rite_row(&self, id: &str) -> Result<(RiteDef, Value, String), RpcErr> {
-        let db = self.db.lock().unwrap();
-        let row: Option<(String, String, String)> = db
-            .query_row(
-                "SELECT def_json, inputs_json, status FROM rites WHERE id=?1 OR name=?1 ORDER BY created DESC LIMIT 1",
+    fn load_rite_row(&self, id: &str) -> Result<(RiteDef, Value, String, Option<String>), RpcErr> {
+        let row: Option<(String, String, String, Option<String>)> = {
+            let db = self.db.lock().unwrap();
+            db.query_row(
+                "SELECT def_json, inputs_json, status, starter FROM rites WHERE id=?1 OR name=?1 ORDER BY created DESC LIMIT 1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
-            .map_err(sql)?;
-        let Some((def_s, inp_s, status)) = row else {
-            return Err(Self::no_rite_err_in(&db, id));
+            .map_err(sql)?
+        };
+        let Some((def_s, inp_s, status, starter)) = row else {
+            return Err(self.no_rite_err_for(id, principal::current_principal().as_ref()));
         };
         let def: RiteDef = serde_json::from_str(&def_s)
             .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite: {e}")))?;
         let inputs: Value = serde_json::from_str(&inp_s)
             .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite inputs: {e}")))?;
-        Ok((def, inputs, status))
+        Ok((def, inputs, status, starter))
     }
-
-    fn resolve_rite_id(&self, id_or_name: &str) -> Result<String, RpcErr> {
-        let db = self.db.lock().unwrap();
-        db.query_row(
-            "SELECT id FROM rites WHERE id=?1 OR name=?1 ORDER BY created DESC LIMIT 1",
-            params![id_or_name],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(sql)?
-        .ok_or_else(|| Self::no_rite_err_in(&db, id_or_name))
-    }
-
     fn record_rite_event(&self, rite: &str, kind: &str, detail: Value) {
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO rite_events (rite, ts, kind, detail_json) VALUES (?1, ?2, ?3, ?4)",
@@ -130,9 +135,9 @@ impl Core {
     }
 
     pub(super) fn rite_rehearse(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: RiteStartArgs = parse(p)?;
-        let text = std::fs::read_to_string(&p.file)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
+        let text = self.read_host_file(&who, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
         let plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
             .map_err(|es| RpcErr::invalid(es.join("; ")))?;
@@ -166,9 +171,9 @@ impl Core {
     }
 
     pub(super) fn rite_start(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let starter = principal::require_principal()?;
         let p: RiteStartArgs = parse(p)?;
-        let text = std::fs::read_to_string(&p.file)
-            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", p.file)))?;
+        let text = self.read_host_file(&starter, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
         let _plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
             .map_err(|es| RpcErr::invalid(es.join("; ")))?;
@@ -176,20 +181,22 @@ impl Core {
         let hash = rite::rite_hash(&def);
         let id = new_id("rite");
         let now = now_ms();
+        let starter_str = starter.to_string();
 
         {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
             tx.execute(
-                "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6)",
+                "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated, starter)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, ?7)",
                 params![
                     id,
                     def.rite,
                     hash,
                     serde_json::to_string(&def).unwrap_or_default(),
                     inputs.to_string(),
-                    now
+                    now,
+                    starter_str
                 ],
             )
             .map_err(sql)?;
@@ -222,9 +229,20 @@ impl Core {
     }
 
     pub(super) fn rite_advance(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let advancer = principal::require_principal()?;
         let p: RiteIdArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
-        let (def, inputs, _) = self.load_rite_row(&id)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &advancer)?;
+        let (def, inputs, _, starter_raw) = self.load_rite_row(&id)?;
+        let starter: Option<principal::PrincipalId> = match starter_raw.as_deref() {
+            Some(raw) => Some(principal::PrincipalId::parse(raw).ok_or_else(|| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("rite `{id}` has unparseable starter `{raw}`"),
+                )
+            })?),
+            None => None,
+        };
         let order = rite::topo_order(&def.stages).map_err(RpcErr::invalid)?;
 
         let mut progressed = true;
@@ -282,14 +300,17 @@ impl Core {
                 ));
                 self.record_rite_event(&id, "stage_started", json!({"stage": sid, "ritual": st_decl.ritual}));
 
-                // Run the pinned stage ritual through the normal summon executor.
-                let started = match self.invoke(json!({
-                    "target": st_decl.ritual,
-                    "version": st_decl.version,
-                    "expected_hash": st_decl.hash,
-                    "args": rendered_args,
-                    "cwd": "/",
-                })) {
+                // Run the pinned stage ritual through the normal summon executor,
+                // recording `on_behalf` = `rites.starter` and authorizing both principals.
+                let stage_spec = Spec {
+                    target: st_decl.ritual.clone(),
+                    version: st_decl.version,
+                    expected_hash: st_decl.hash.clone(),
+                    args: rendered_args,
+                    cwd: "/".to_string(),
+                    ..Default::default()
+                };
+                let started = match self.invoke_spec(stage_spec, None, starter.clone()) {
                     Ok(started) => started,
                     Err(error) => {
                         self.persisted(self.db.lock().unwrap().execute(
@@ -380,14 +401,17 @@ impl Core {
                     Some(GateKind::Touchstone) => {
                         let gate = st_decl.gate.as_ref().unwrap();
                         let tr = gate.ritual.as_deref().unwrap_or("");
-                        let ts_args = json!({"output": output});
-                        let ts_start = self.invoke(json!({
-                            "target": tr,
-                            "version": gate.version,
-                            "expected_hash": gate.hash,
-                            "args": ts_args,
-                            "cwd": "/",
-                        }))?;
+                        let mut ts_args = Map::new();
+                        ts_args.insert("output".to_string(), output);
+                        let ts_spec = Spec {
+                            target: tr.to_string(),
+                            version: gate.version,
+                            expected_hash: gate.hash.clone(),
+                            args: ts_args,
+                            cwd: "/".to_string(),
+                            ..Default::default()
+                        };
+                        let ts_start = self.invoke_spec(ts_spec, None, starter.clone())?;
                         let ts_id = ts_start["summon"].as_str().unwrap_or("").to_string();
                         let ts_end = self.wait(json!({"summon": ts_id, "timeout_ms": 60_000}))?;
                         let ts_ok = ts_end["outcome"] == "returned"
@@ -418,6 +442,13 @@ impl Core {
                     }
                     Some(GateKind::Assay) => {
                         let gate = st_decl.gate.as_ref().unwrap();
+                        if let Some(ref starter_p) = starter {
+                            if let Some((_, _, stage_def)) =
+                                self.load_ritual(&st_decl.ritual, st_decl.version)?
+                            {
+                                self.authorize_run_tree(starter_p, &stage_def)?;
+                            }
+                        }
                         let assay_res = self.assay(json!({
                             "ritual": st_decl.ritual,
                             "version": st_decl.version,
@@ -448,7 +479,7 @@ impl Core {
 
         // Update overall rite status.
         self.refresh_rite_status(&id)?;
-        self.rite_show(json!({"rite": id}))
+        self.rite_show_by_id(&id)
     }
 
     /// Called by `petition_decide_as` when the owner permits or denies a `rite.gate` petition.
@@ -499,9 +530,10 @@ impl Core {
     }
 
     pub(super) fn rite_falsify(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: AssumptionChangeArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
-        let (def, _, _) = self.load_rite_row(&id)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
+        let (def, _, _, _) = self.load_rite_row(&id)?;
         if !def.assumptions.iter().any(|a| a.id == p.assumption) {
             return Err(RpcErr::not_found(format!(
                 "rite `{id}` has no assumption `{}`",
@@ -571,8 +603,9 @@ impl Core {
     }
 
     pub(super) fn rite_assert(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: AssumptionChangeArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let now = now_ms();
         let n = self
             .db
@@ -602,13 +635,43 @@ impl Core {
         }))
     }
 
+    fn resolve_rite_id_visible(
+        &self,
+        id_or_name: &str,
+        who: &principal::PrincipalId,
+    ) -> Result<String, RpcErr> {
+        let vis = self.sql_visibility(who, false);
+        let (vis_clause, vis_params) = vis.principal_column_clause("starter", 2);
+        let sql_q = format!(
+            "SELECT id FROM rites WHERE (id=?1 OR name=?1) AND ({vis_clause}) ORDER BY created DESC LIMIT 1"
+        );
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + vis_params.len());
+        bind.push(rusqlite::types::Value::Text(id_or_name.to_string()));
+        bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
+        let found: Option<String> = {
+            let db = self.db.lock().unwrap();
+            db.query_row(&sql_q, rusqlite::params_from_iter(bind), |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(sql)?
+        };
+        found.ok_or_else(|| self.no_rite_err_for(id_or_name, Some(who)))
+    }
+
     pub(super) fn rite_list(&self) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let vis = self.sql_visibility(&who, false);
+        let (vis_clause, vis_params) = vis.principal_column_clause("starter", 1);
+        let sql_q = format!(
+            "SELECT id, name, hash, status, created, updated FROM rites WHERE {vis_clause} ORDER BY created DESC"
+        );
+        let bind: Vec<rusqlite::types::Value> =
+            vis_params.into_iter().map(rusqlite::types::Value::Text).collect();
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare("SELECT id, name, hash, status, created, updated FROM rites ORDER BY created DESC")
-            .map_err(sql)?;
+        let mut st = db.prepare(&sql_q).map_err(sql)?;
         let items: Vec<Value> = st
-            .query_map([], |r| {
+            .query_map(rusqlite::params_from_iter(bind), |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
@@ -625,9 +688,14 @@ impl Core {
     }
 
     pub(super) fn rite_show(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: RiteIdArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
-        let (def, inputs, status) = self.load_rite_row(&id)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
+        self.rite_show_by_id(&id)
+    }
+
+    fn rite_show_by_id(&self, id: &str) -> Result<Value, RpcErr> {
+        let (def, inputs, status, _) = self.load_rite_row(id)?;
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
@@ -706,8 +774,9 @@ impl Core {
     }
 
     pub(super) fn rite_events(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: RiteIdArgs = parse(p)?;
-        let id = self.resolve_rite_id(&p.rite)?;
+        let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare("SELECT id, ts, kind, detail_json FROM rite_events WHERE rite=?1 ORDER BY id")
@@ -865,6 +934,7 @@ stages:
             .unwrap();
         assert!(setup.success());
         let core = test_core(&home);
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         for (name, effect) in [
             ("court-probe", "write"),
             ("court-hearing", "write"),
@@ -908,6 +978,7 @@ stages:
 
     #[test]
     fn rite_gates_and_assumption_reopening() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let tmp = crate::store::test_support::TempDir::new("summonr-rite-test");
         std::fs::create_dir_all(&tmp).unwrap();
         let core = test_core(&tmp.join("home"));
@@ -1007,6 +1078,7 @@ stages:
 
     #[test]
     fn rite_gate_rejects_double_decision_and_decision_after_falsify() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let tmp = crate::store::test_support::TempDir::new("summonr-rite-gate-race");
         std::fs::create_dir_all(&tmp).unwrap();
         let core = test_core(&tmp.join("home"));

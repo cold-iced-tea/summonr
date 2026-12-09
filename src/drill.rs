@@ -311,12 +311,18 @@ mod tests {
         }
 
         fn inscribe(&self, path: &Path) {
+            let _principal = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Owner,
+            );
             self.core
                 .dispatch("inscribe", json!({"path": path.to_str().unwrap()}))
                 .unwrap();
         }
 
         fn drill(&self, ritual: &str, text: &str) -> Result<Value, RpcErr> {
+            let _principal = crate::core::principal::PrincipalGuard::enter(
+                crate::core::principal::PrincipalId::Owner,
+            );
             let file = self.root.join(format!("{}.drill.yaml", new_id("d")));
             std::fs::write(&file, text).unwrap();
             self.core.dispatch(
@@ -506,6 +512,9 @@ cases:
         let want = h.root.join("tapes/none.json");
         assert!(tape.message.contains(want.to_str().unwrap()), "{tape:?}");
         // A drill file that is not there is not found; one that does not parse is invalid.
+        let _principal = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Owner,
+        );
         let gone = h
             .core
             .dispatch(
@@ -554,6 +563,9 @@ cases:
 ";
 
     fn grant_triage(h: &Home) {
+        let _principal = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Owner,
+        );
         h.core
             .dispatch(
                 "grant",
@@ -857,6 +869,9 @@ return: {from_form: "${steps.f.output.category}"}
         let h = touchstone_home();
         let text = std::fs::read_to_string(repo("examples/04-route-form/route-form.touchstone-drill.yaml")).unwrap();
         let out = h.drill("route-form", &text).unwrap();
+        let _principal = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Owner,
+        );
         let entry = h
             .core
             .dispatch("contract", json!({"name": "route-form-touchstone"}))
@@ -911,6 +926,9 @@ return: {from_form: "${steps.f.output.category}"}
             "drill: d\nritual: route-form\ncases:\n  - id: overridden\n    inputs: {}\n    model: {judged: [{category: press}]}\n    expect: {outcome: returned, result: {from_model: press}, model_calls: 1}\n",
         )
         .unwrap();
+        let _principal = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Owner,
+        );
         let out = h
             .core
             .dispatch(

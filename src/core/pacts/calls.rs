@@ -170,13 +170,21 @@ impl Core {
                 return Err(RpcErr::invalid(format!("input `{k}` is not one this pact lets a call give (it allows {:?})", t.inputs)));
             }
         }
+        let caller_principal = super::principal::require_principal()?;
+        let asked_by = if !caller.is_empty() {
+            caller.to_string()
+        } else if matches!(caller_principal, super::principal::PrincipalId::Owner) {
+            String::new()
+        } else {
+            caller_principal.to_string()
+        };
         let _one = CALLING.lock().unwrap();
         if let Some(key) = &idempotency_key {
             let prior: Option<i64> = self
                 .db
                 .lock()
                 .unwrap()
-                .query_row("SELECT call FROM pact_calls WHERE pact=?1 AND asked_by=?2 AND idem=?3", params![row.id, caller, key], |r| r.get(0))
+                .query_row("SELECT call FROM pact_calls WHERE pact=?1 AND asked_by=?2 AND idem=?3", params![row.id, asked_by, key], |r| r.get(0))
                 .optional()
                 .map_err(sql)?;
             if let Some(call) = prior {
@@ -192,12 +200,12 @@ impl Core {
             let deadline = now_ms().saturating_add(crate::util::parse_duration(&t.ceilings.deadline).unwrap_or(0).min(i64::MAX as u64) as i64);
             db.execute(
                 "INSERT INTO pact_calls (pact, call, state, asked_by, deadline, idem) VALUES (?1, ?2, 'sent', ?3, ?4, ?5)",
-                params![row.id, call, caller, deadline, idempotency_key],
+                params![row.id, call, asked_by, deadline, idempotency_key],
             )
             .map_err(sql)?;
             call
         };
-        let data = json!({"inputs": args, "idempotency_key": idempotency_key, "asked_by": caller});
+        let data = json!({"inputs": args, "idempotency_key": idempotency_key, "asked_by": asked_by});
         match self.caller_append(&row, Kind::Call, Some(call), data) {
             Ok(_) => Ok(json!({"pact": row.name, "call": call, "state": "sent"})),
             Err(e) if e.exit == 8 => Ok(json!({"pact": row.name, "call": call, "state": "queued", "note": e.message})),
@@ -208,8 +216,9 @@ impl Core {
         }
     }
 
-    /// A call's state and its entries; a familiar sees only its own calls.
-    pub(in crate::core) fn pact_call_status(self: &Arc<Self>, caller: &str, p: Value) -> Result<Value, RpcErr> {
+    /// A call's state and its entries; visibility is scoped via `Act::See`.
+    pub(in crate::core) fn pact_call_status(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = super::principal::require_principal()?;
         let CallRef { pact, call, wait_ms } = parse(p)?;
         let row = self.pact_row(&pact)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(0).min(300_000));
@@ -224,7 +233,15 @@ impl Core {
                 .query_row("SELECT state, asked_by, run FROM pact_calls WHERE pact=?1 AND call=?2", params![row.id, call], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()
                 .map_err(sql)?;
-            let Some((state, asked_by, run)) = status.filter(|(_, by, _)| caller.is_empty() || by.as_deref() == Some(caller)) else {
+            let Some((state, asked_by, run)) = status.filter(|(_, by, _)| {
+                if self.can_see_all(&who) {
+                    true
+                } else if row.side == "callee" {
+                    self.principal_visible_to(&who, row.agreed_by.as_deref(), false)
+                } else {
+                    self.principal_visible_to(&who, by.as_deref(), true)
+                }
+            }) else {
                 return Err(RpcErr::not_found(format!("no call {call} under `{}`", row.name)));
             };
             let final_state = matches!(state.as_str(), "accepted" | "rejected" | "closed");
@@ -288,13 +305,13 @@ impl Core {
     pub(super) fn start_call(self: &Arc<Self>, pact: &str, e: &Entry) -> Result<(), RpcErr> {
         let call = e.call.ok_or_else(|| RpcErr::invalid("a call entry needs a call number"))?;
         let row = self.pact_row(pact)?;
-        let (t, limits) = {
+        let (t, limits, agreed_by) = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(sql)?;
             let t = terms_of(&tx, pact)?;
-            let (state, raw_limits) = tx.query_row(
-                "SELECT state, local_limits FROM pacts WHERE id=?1",
-                [pact], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            let (state, raw_limits, agreed_by) = tx.query_row(
+                "SELECT state, local_limits, agreed_by FROM pacts WHERE id=?1",
+                [pact], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
             ).map_err(sql)?;
             let so_far = used(&tx, pact)?;
             let in_flight = limited_totals(&t.ceilings.total) && tx.query_row(
@@ -340,11 +357,21 @@ impl Core {
             if inserted == 0 {
                 return Ok(());
             }
-            (t, limits)
+            (t, limits, agreed_by)
         };
         let limits = match limits {
             Ok(limits) => limits,
             Err(why) => return self.deliver(pact, call, json!({"outcome":"refused","error":why})),
+        };
+        let agreer = match agreed_by.as_deref().and_then(super::principal::PrincipalId::parse) {
+            Some(p) if !matches!(p, super::principal::PrincipalId::Pact(_)) => p,
+            _ => {
+                return self.deliver(
+                    pact,
+                    call,
+                    json!({"outcome": "refused", "error": "the pact has no valid recorded agreer", "usage": {}}),
+                );
+            }
         };
         let version: Option<u32> = self
             .db
@@ -358,14 +385,23 @@ impl Core {
         };
         let mut args = t.fixed.clone();
         args.extend(e.data["inputs"].as_object().cloned().unwrap_or_default());
-        let spec = json!({
-            "target": t.ritual.name, "version": version, "args": args, "caller": format!("pact:{}", row.name),
-            "expected_hash": t.ritual.hash, "limits": limits, "cwd": "/",
+        let spec = Spec {
+            target: t.ritual.name.clone(),
+            version: Some(version),
+            args,
+            caller: format!("pact:{}", row.name),
+            expected_hash: Some(t.ritual.hash.clone()),
+            limits,
+            cwd: "/".into(),
             // Ties the run to this call before it starts, so a hold inside it
             // can find its pact; also makes a repeated call entry start nothing new.
-            "idempotency_key": format!("pact:{pact}:{call}"),
-        });
-        match self.invoke(spec) {
+            idempotency_key: Some(format!("pact:{pact}:{call}")),
+            ..Spec::default()
+        };
+        let _principal = super::principal::PrincipalGuard::enter(
+            super::principal::PrincipalId::Pact(row.name.clone()),
+        );
+        match self.invoke_spec(spec, None, Some(agreer)) {
             Ok(out) => {
                 self.db
                     .lock()
@@ -870,7 +906,8 @@ impl Core {
     }
 
     /// Run the caller's acceptance ritual from the source in the terms.
-    pub(super) fn run_acceptance(self: &Arc<Self>, t: &Terms, result: &Value) -> Result<(bool, String), String> {
+    pub(in crate::core) fn run_acceptance(self: &Arc<Self>, t: &Terms, result: &Value) -> Result<(bool, String), String> {
+        let principal = super::principal::require_principal().map_err(|e| e.message)?;
         let r = t.checks.ritual.as_ref().ok_or("no acceptance ritual")?;
         let def = crate::ritual::parse_file(&r.source)?;
         if crate::ritual::content_hash(&def) != r.hash {
@@ -880,17 +917,21 @@ impl Core {
             return Err("the delivered result is not an object".into());
         }
         let def = self.prepare_inline(def, &self.resolver()).map_err(|e| e.message)?.def;
+        let caller = match &principal {
+            super::principal::PrincipalId::Owner => String::new(),
+            other => other.to_string(),
+        };
         let spec = Spec {
             target: def.ritual.clone(),
             args: Map::from_iter([("delivery".into(), result.clone())]),
-            caller: format!("pact:{}", t.pact),
+            caller,
             expected_hash: Some(r.hash.clone()),
             ..Spec::default()
         };
         let started = self
-            .invoke_spec(spec, Some(def))
+            .invoke_spec(spec, Some(def), None)
             .map_err(|e| e.message)?;
-        let done = self.dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 120_000})).map_err(|e| e.message)?;
+        let done = self.wait(json!({"summon": started["summon"], "timeout_ms": 120_000})).map_err(|e| e.message)?;
         if done["outcome"] != "returned" {
             return Err(format!("it ended {}: {}", done["outcome"], done["error"]));
         }
@@ -900,7 +941,7 @@ impl Core {
     }
 
     /// Caller: a delivery is settled; judge it, or ask the owner to.
-    pub(super) fn maybe_accept(self: &Arc<Self>, pact: &str, call: i64) -> Result<(), RpcErr> {
+    pub(in crate::core) fn maybe_accept(self: &Arc<Self>, pact: &str, call: i64) -> Result<(), RpcErr> {
         let row = self.pact_row(pact)?;
         let (t, thread) = {
             let db = self.db.lock().unwrap();
@@ -921,6 +962,25 @@ impl Core {
         let Some((delivery, _)) = thread.iter().find(|(e, _)| e.kind == Kind::Deliver && e.call == Some(call)) else { return Ok(()) };
         let schema = thread.iter().find_map(|(e, _)| e.data["rehearsal"]["output_schema"].as_object().map(|o| Value::Object(o.clone())));
         let result = delivery.data["result"].clone();
+        let asked_by: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT asked_by FROM pact_calls WHERE pact=?1 AND call=?2",
+                params![pact, call],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?
+            .flatten();
+        let caller_principal = match asked_by.as_deref() {
+            Some("" | "owner") => super::principal::PrincipalId::Owner,
+            Some(raw) => super::principal::PrincipalId::parse(raw)
+                .ok_or_else(|| RpcErr::new("not_authorized", 4, format!("unparseable call principal `{raw}`")))?,
+            None => return Err(RpcErr::new("not_authorized", 4, "pact call has no recorded principal")),
+        };
+        let _principal = super::principal::PrincipalGuard::enter(caller_principal);
         let checks = self.acceptance_checks(&t, schema.as_ref(), &result);
         match t.accept {
             pact::AcceptMode::Checks => {

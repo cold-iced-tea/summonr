@@ -14,6 +14,7 @@ mod petitions;
 mod possessions;
 mod pools;
 mod presence;
+pub(crate) mod principal;
 mod proposals;
 mod epitaphs;
 mod familiars;
@@ -542,6 +543,8 @@ pub struct Core {
     pub(crate) key: crate::keys::Keypair,
     /// Why the last signed request was refused (the caller sees a generic error).
     pub(crate) last_refusal: Mutex<Option<String>>,
+    #[cfg(test)]
+    pub(super) dispatch_principals: Mutex<Vec<(String, Option<principal::PrincipalId>)>>,
     /// One witness submission at a time from this core, so two never race.
     pub(crate) witnessing: Mutex<()>,
     attuning: Mutex<()>,
@@ -567,7 +570,11 @@ pub use requests::Invoke as Spec;
 
 pub struct Resolved {
     /// Who asked: empty for the owner, `agent`, or `familiar:NAME`.
+    /// Retained for display and cassettes; authority uses `principal`.
     pub caller: String,
+    pub(crate) principal: principal::PrincipalId,
+    /// Original run's recorded principal for `revive`/`recast`, if any.
+    pub(crate) on_behalf: Option<principal::PrincipalId>,
     pub def: Ritual,
     pub version: u32,
     pub hash: String,
@@ -843,6 +850,8 @@ impl Core {
         let core = Arc::new(Core {
             key,
             last_refusal: Mutex::new(None),
+            #[cfg(test)]
+            dispatch_principals: Mutex::new(Vec::new()),
             witnessing: Mutex::new(()),
             attuning: Mutex::new(()),
             session_locks: Mutex::new(HashMap::new()),
@@ -987,9 +996,59 @@ impl Core {
         Ok(())
     }
 
+    /// Resolve the original summon's canonical principal for `revive` / `recast`.
+    /// Preserves `on_behalf` when present (so job creators, rite starters, and
+    /// multi-hop revives keep the originating principal), then `principal_id`,
+    /// falling back to `familiar` only when both are `NULL` and `familiar` is
+    /// non-empty. Refuses when missing or unparseable (never defaults to `Owner`).
+    fn resolve_original_principal(
+        old_id: &str,
+        old_on_behalf: Option<&str>,
+        old_principal_id: Option<&str>,
+        familiar: Option<&str>,
+    ) -> Result<principal::PrincipalId, RpcErr> {
+        if let Some(raw) = old_on_behalf.or(old_principal_id) {
+            return principal::PrincipalId::parse(raw).ok_or_else(|| {
+                RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!("summon `{old_id}` has unparseable principal `{raw}`"),
+                )
+            });
+        }
+        match familiar.filter(|f| !f.is_empty()) {
+            Some(raw) => principal::PrincipalId::parse(&Self::normalize_actor_id(raw)).ok_or_else(
+                || {
+                    RpcErr::new(
+                        "not_authorized",
+                        4,
+                        format!("summon `{old_id}` has unparseable caller `{raw}`"),
+                    )
+                },
+            ),
+            None => Err(RpcErr::new(
+                "not_authorized",
+                4,
+                format!("summon `{old_id}` has no recorded principal"),
+            )),
+        }
+    }
+
+    /// Authorize `Act::ReadPath` and read a host file to string.
+    pub(super) fn read_host_file(
+        &self,
+        who: &principal::PrincipalId,
+        path: &Path,
+    ) -> Result<String, RpcErr> {
+        self.authorize(who, &principal::Act::ReadPath { path })?;
+        std::fs::read_to_string(path)
+            .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))
+    }
+
     fn revive(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let req: requests::Summon = decode(p)?;
-        let old_id = self.resolve_summon_id(&req.summon, None)?;
+        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
         let _admission = self.admission.lock().unwrap();
         self.storage_health()?;
         #[allow(clippy::type_complexity)]
@@ -1003,12 +1062,14 @@ impl Core {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
         )> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT parent, ritual, version, hash, inputs, status, outcome, essence, familiar FROM summons WHERE id=?1",
+                "SELECT parent, ritual, version, hash, inputs, status, outcome, essence, familiar, principal_id, on_behalf FROM summons WHERE id=?1",
                 params![old_id],
                 |r| {
                     Ok((
@@ -1021,12 +1082,14 @@ impl Core {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar) =
+        let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar, old_principal_id, old_on_behalf) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be revived"));
@@ -1053,6 +1116,12 @@ impl Core {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
         let (orig_model_override, orig_settings) = self.load_start_overrides(&old_id);
+        let original = Self::resolve_original_principal(
+            &old_id,
+            old_on_behalf.as_deref(),
+            old_principal_id.as_deref(),
+            familiar.as_deref(),
+        )?;
         let spec = Spec {
             target: ritual,
             version: Some(version as u32),
@@ -1064,7 +1133,9 @@ impl Core {
             caller: familiar.unwrap_or_default(),
             ..Default::default()
         };
-        let r = self.resolve(&spec)?;
+        let mut r = self.resolve(&spec)?;
+        self.authorize_run_tree(&original, &r.def)?;
+        r.on_behalf = Some(original);
         Self::check_authority(&r)?;
         self.admit()?;
         let (id, run, _cancel) = self.make_run(r, orig_model_override, None, None);
@@ -1084,16 +1155,19 @@ impl Core {
         );
         let core = self.clone();
         let spawn_actor = audit::current_actor();
+        let spawn_principal = principal::current_principal();
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
+            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
             core.complete(run, false);
         });
         Ok(json!({"summon": id, "revived_from": old_id}))
     }
 
     fn recast(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let req: requests::Recast = decode(p)?;
-        let old_id = self.resolve_summon_id(&req.summon, None)?;
+        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
         let _admission = self.admission.lock().unwrap();
         self.storage_health()?;
         #[allow(clippy::type_complexity)]
@@ -1106,12 +1180,14 @@ impl Core {
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<String>,
         )> = self
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT parent, ritual, version, hash, inputs, status, essence, familiar FROM summons WHERE id=?1",
+                "SELECT parent, ritual, version, hash, inputs, status, essence, familiar, principal_id, on_behalf FROM summons WHERE id=?1",
                 params![old_id],
                 |r| {
                     Ok((
@@ -1123,12 +1199,14 @@ impl Core {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
             .optional()
             .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar) =
+        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar, old_principal_id, old_on_behalf) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
             return Err(RpcErr::invalid("only a root summon can be recast"));
@@ -1147,6 +1225,12 @@ impl Core {
             .unwrap_or_default();
         let (orig_model_override, orig_settings) = self.load_start_overrides(&old_id);
         let chosen_model = req.model.or(orig_model_override);
+        let original = Self::resolve_original_principal(
+            &old_id,
+            old_on_behalf.as_deref(),
+            old_principal_id.as_deref(),
+            familiar.as_deref(),
+        )?;
         let spec = Spec {
             target: ritual,
             version: Some(version as u32),
@@ -1158,7 +1242,9 @@ impl Core {
             caller: familiar.unwrap_or_default(),
             ..Default::default()
         };
-        let r = self.resolve(&spec)?;
+        let mut r = self.resolve(&spec)?;
+        self.authorize_run_tree(&original, &r.def)?;
+        r.on_behalf = Some(original);
         let step_idx = r
             .def
             .steps
@@ -1224,8 +1310,10 @@ impl Core {
         );
         let core = self.clone();
         let spawn_actor = audit::current_actor();
+        let spawn_principal = principal::current_principal();
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
+            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
             core.complete(run, false);
         });
         Ok(json!({"summon": id, "recast_from": old_id, "from_step": req.from_step}))
@@ -1234,12 +1322,17 @@ impl Core {
     fn invoke(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let spec: Spec = decode(p)?;
         Self::check_path_target(&spec.target, &spec.caller)?;
-        self.invoke_spec(spec, None)
+        self.invoke_spec(spec, None, None)
     }
 
     /// An embedded definition is passed only by the core's pact acceptance
     /// path. RPC callers resolve a target and can never supply this value.
-    fn invoke_spec(self: &Arc<Self>, spec: Spec, embedded: Option<Ritual>) -> Result<Value, RpcErr> {
+    fn invoke_spec(
+        self: &Arc<Self>,
+        spec: Spec,
+        embedded: Option<Ritual>,
+        on_behalf: Option<principal::PrincipalId>,
+    ) -> Result<Value, RpcErr> {
         if signed::is_agent(&spec.caller) && (spec.record.is_some() || spec.replay.is_some())
         {
             return Err(RpcErr::new(
@@ -1300,12 +1393,16 @@ impl Core {
             }
         }
         self.admit()?;
-        let r = if let Some(def) = embedded {
+        let mut r = if let Some(def) = embedded {
             let hash = ritual::content_hash(&def);
             self.resolve_definition(&spec, def, 0, hash, false)?
         } else {
             self.resolve(&spec)?
         };
+        if let Some(behalf) = on_behalf {
+            self.authorize_run_tree(&behalf, &r.def)?;
+            r.on_behalf = Some(behalf);
+        }
         if let Err(mut e) = Self::check_authority(&r) {
             if spec.petition_missing && !r.missing.is_empty() {
                 let pids = self.propose_missing_authority(&r)?;
@@ -1380,9 +1477,11 @@ impl Core {
         }
         let core = self.clone();
         let spawn_actor = audit::current_actor();
+        let spawn_principal = principal::current_principal();
         let replay_strict = spec.strict;
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
+            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
             core.complete_with_replay(run, false, replay_handle, replay_strict);
         });
         let mut out = out;
@@ -1527,8 +1626,9 @@ impl Core {
     }
 
     fn wait(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Wait = decode(p)?;
-        let id = self.resolve_summon_id(&p.summon, None)?;
+        let id = self.resolve_summon_id_visible(&p.summon, &who)?;
         let deadline = p
             .timeout_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -1550,8 +1650,9 @@ impl Core {
     }
 
     fn events(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Events = decode(p)?;
-        let resolved = self.resolve_summon_filter(&p.summon, None)?;
+        let resolved = self.resolve_summon_filter_visible(&p.summon, &who, false)?;
         let id = resolved.as_str();
         let after = p.after as i64;
         let limit = p.limit;
@@ -1617,8 +1718,9 @@ impl Core {
     }
 
     fn cancel(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: requests::Summon = decode(p)?;
-        let resolved = self.resolve_summon_id(&p.summon, None)?;
+        let resolved = self.resolve_summon_id_visible(&p.summon, &who)?;
         let id = resolved.as_str();
         let root = self.root_of(id)?;
         let flag = self.active.lock().unwrap().get(&root).cloned();
@@ -1647,6 +1749,13 @@ impl Core {
     }
 
     pub(crate) fn dispatch(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        #[cfg(test)]
+        self.dispatch_principals
+            .lock()
+            .unwrap()
+            .push((method.to_string(), Some(who.clone())));
+        self.authorize_rpc(&who, method)?;
         let diagnostic_method = matches!(
             method,
             "shutdown" | "chain_verify" | "audit_verify" | "audit_list" | "presence_status"
@@ -1663,14 +1772,35 @@ impl Core {
             "job_work" => self.job_work(p),
             "job_status" => {
                 let p: requests::JobStatus = decode(p)?;
+                let creator = {
+                    let db = self.db.lock().unwrap();
+                    jobs::creator(&db, &p.job)?
+                };
+                if !self.principal_visible_to(&who, creator.as_deref(), false) {
+                    return Err(RpcErr::not_found("no such job"));
+                }
                 jobs::status(&self.db.lock().unwrap(), &p.job, p.offset as usize)
             }
             "job_item" => {
                 let p: requests::JobItem = decode(p)?;
+                let creator = {
+                    let db = self.db.lock().unwrap();
+                    jobs::creator(&db, &p.job).map_err(|_| RpcErr::not_found("no such job item"))?
+                };
+                if !self.principal_visible_to(&who, creator.as_deref(), false) {
+                    return Err(RpcErr::not_found("no such job item"));
+                }
                 jobs::attempts(&self.db.lock().unwrap(), &p.job, &p.item)
             }
             "job_retry" => {
                 let p: requests::JobItem = decode(p)?;
+                let creator = {
+                    let db = self.db.lock().unwrap();
+                    jobs::creator(&db, &p.job).map_err(|_| RpcErr::not_found("no such job item"))?
+                };
+                if !self.principal_visible_to(&who, creator.as_deref(), false) {
+                    return Err(RpcErr::not_found("no such job item"));
+                }
                 jobs::retry(&self.db.lock().unwrap(), &p.job, &p.item)
             }
             "ping" => {
@@ -1771,7 +1901,7 @@ impl Core {
             "pact_show" => self.pact_show(p),
             "pact_poll" => self.pact_poll(),
             "pact_call" => self.pact_call_as("", p),
-            "pact_call_status" => self.pact_call_status("", p),
+            "pact_call_status" => self.pact_call_status(p),
             "pact_limit" => self.pact_limit(p),
             "pact_accept" => self.pact_decide_delivery(p, true),
             "pact_end" => self.pact_end(p),
@@ -1807,8 +1937,9 @@ impl Core {
             "rehearse" => self.rehearse(p),
             "wait" => self.wait(p),
             "get" => {
+                let who = principal::require_principal()?;
                 let p: requests::Summon = decode(p)?;
-                let id = self.resolve_summon_id(&p.summon, None)?;
+                let id = self.resolve_summon_id_visible(&p.summon, &who)?;
                 let s = self.summon(&id)?;
                 if p.brief {
                     self.brief(s)
@@ -1819,12 +1950,15 @@ impl Core {
             "events" => self.events(p),
             "cancel" => self.cancel(p),
             "list" => {
+                let who = principal::require_principal()?;
+                let _vis = principal::VisibilityCacheGuard::enter();
                 let p: requests::List = decode(p)?;
                 let limit = i64::from(p.limit);
-                Ok(Value::Array(match p.scope {
+                let sql_vis = self.sql_visibility(&who, false);
+                let rows = match p.scope {
                     requests::ListScope::Ended => {
                         if let Some(raw_before) = p.before.as_deref() {
-                            let before = self.resolve_summon_id(raw_before, None)?;
+                            let before = self.resolve_summon_id_visible(raw_before, &who)?;
                             let before = before.as_str();
                             let cursor: Option<(String, Option<i64>)> = self
                                 .db
@@ -1847,43 +1981,73 @@ impl Core {
                                     "summon `{before}` has not ended yet"
                                 )));
                             };
-                            self.db.summons_ended_before(before_ended, before, limit)
+                            let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 4);
+                            self.db.summons_ended_before_visible(
+                                before_ended,
+                                before,
+                                limit,
+                                &vis_clause,
+                                &vis_params,
+                            )
                         } else {
-                            self.summons(
-                                "status = 'ended' AND parent IS NULL AND ?1 = '' ORDER BY ended DESC, id DESC",
+                            let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                            self.db.summons_visible(
+                                "status = 'ended' AND parent IS NULL AND ?1 = ''",
+                                &vis_clause,
+                                "ended DESC, id DESC",
                                 "",
                                 limit,
-                                false,
+                                &vis_params,
                             )
                         }
                     }
                     requests::ListScope::Children if p.recursive => {
-                        let root = self.resolve_summon_filter(
+                        let root = self.resolve_summon_filter_visible(
                             p.summon.as_deref().expect("validated child scope"),
-                            None,
-                        )?;
-                        self.summons(
-                            "id IN (WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE parent = ?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent = t.id) SELECT id FROM tree) ORDER BY started",
-                            &root,
-                            limit,
+                            &who,
                             false,
-                        )
-                        .map(|rows| depth_first(&root, rows))
+                        )?;
+                        let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                        self.db
+                            .summons_visible(
+                                "id IN (WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE parent = ?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent = t.id) SELECT id FROM tree)",
+                                &vis_clause,
+                                "started",
+                                &root,
+                                limit,
+                                &vis_params,
+                            )
+                            .map(|rows| depth_first(&root, rows))
                     }
                     requests::ListScope::Children => {
-                        let parent = self.resolve_summon_filter(
+                        let parent = self.resolve_summon_filter_visible(
                             p.summon.as_deref().expect("validated child scope"),
-                            None,
+                            &who,
+                            false,
                         )?;
-                        self.summons("parent = ?1 ORDER BY started", &parent, limit, false)
+                        let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                        self.db.summons_visible(
+                            "parent = ?1",
+                            &vis_clause,
+                            "started",
+                            &parent,
+                            limit,
+                            &vis_params,
+                        )
                     }
-                    requests::ListScope::Active => self.summons(
-                        "status != 'ended' AND ?1 = '' ORDER BY started",
-                        "",
-                        limit,
-                        false,
-                    ),
-                }?))
+                    requests::ListScope::Active => {
+                        let (vis_clause, vis_params) = sql_vis.summon_sql_clause("", 3);
+                        self.db.summons_visible(
+                            "status != 'ended' AND ?1 = ''",
+                            &vis_clause,
+                            "started",
+                            "",
+                            limit,
+                            &vis_params,
+                        )
+                    }
+                }?;
+                Ok(Value::Array(rows))
             }
 
             "inscribe" => self.inscribe(p),
@@ -2080,7 +2244,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 16;
 
 fn migrate_schema(
     db: &mut Connection,
@@ -2130,7 +2294,364 @@ fn migrate_schema(
         }
         tx.commit().map_err(err)?;
     }
+    // Migrations 14..=15 are reserved for parallel branches; migration 16
+    // records canonical principal attribution on summons, jobs, rites, and pacts.
+    {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
+        if current < 16 {
+            record_run_principals(&tx)
+                .map_err(|e| startup_recovery(format!("state migration 16 failed: {e}")))?;
+            tx.pragma_update(None, "user_version", 16i64).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+    }
     Ok(())
+}
+
+/// Migration 16: record canonical principals on runs, jobs, rites, and pacts.
+///
+/// Adds `summons.principal_id`, `summons.on_behalf`, `jobs.creator`,
+/// `rites.starter`, and `pacts.agreed_by`.
+///
+/// Backfill:
+/// - Root `summons.principal_id` is populated from legacy `summons.familiar`:
+///   `NULL` or `""` becomes `"owner"`, legacy `operator:NAME(role)` values are
+///   normalized via `Core::normalize_actor_id` to `operator:NAME`, values that
+///   parse as a `PrincipalId` keep their canonical form, other values that are
+///   valid familiar names become `"familiar:<value>"`, and any remaining
+///   unparseable values stay `NULL` (counted in a startup log line).
+///   `summons.on_behalf` stays `NULL`.
+/// - Child `summons` and `petitions` walk `parent` to the root summon (like
+///   `Core::owner_of`) and inherit the root's `principal_id` and `on_behalf`
+///   (never `"owner"` for a child of a non-owner or orphaned run).
+/// - `pacts.agreed_by` is backfilled to `"owner"` for existing rows.
+/// - `jobs.creator` and `rites.starter` stay `NULL` for existing rows, where
+///   `NULL` means "recorded before principals".
+fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "summons", "principal_id", "TEXT")?;
+    add_column(tx, "summons", "on_behalf", "TEXT")?;
+    add_column(tx, "petitions", "principal_id", "TEXT")?;
+    add_column(tx, "petitions", "on_behalf", "TEXT")?;
+    add_column(tx, "jobs", "creator", "TEXT")?;
+    add_column(tx, "rites", "starter", "TEXT")?;
+    add_column(tx, "pacts", "agreed_by", "TEXT")?;
+    tx.execute(
+        "UPDATE pacts SET agreed_by=?1 WHERE agreed_by IS NULL",
+        params![principal::PrincipalId::Owner.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+
+    struct SummonRow {
+        parent: Option<String>,
+        familiar: Option<String>,
+        principal_id: Option<String>,
+        on_behalf: Option<String>,
+    }
+
+    let mut summons: HashMap<String, SummonRow> = {
+        let mut stmt = tx
+            .prepare("SELECT id, parent, familiar, principal_id, on_behalf FROM summons")
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    SummonRow {
+                        parent: r.get::<_, Option<String>>(1)?,
+                        familiar: r.get::<_, Option<String>>(2)?,
+                        principal_id: r.get::<_, Option<String>>(3)?,
+                        on_behalf: r.get::<_, Option<String>>(4)?,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<HashMap<_, _>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let mut unparsed: usize = 0;
+
+    // Pass 1: backfill root summons from their own `familiar` column,
+    // normalizing legacy `operator:NAME(role)` values via `normalize_actor_id`.
+    let root_ids: Vec<String> = summons
+        .iter()
+        .filter(|(_, row)| {
+            row.parent.as_deref().is_none_or(str::is_empty) && row.principal_id.is_none()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in root_ids {
+        let familiar = summons.get(&id).and_then(|r| r.familiar.clone());
+        let backfilled = match familiar.as_deref() {
+            None | Some("") => Some(principal::PrincipalId::Owner.to_string()),
+            Some(raw) => {
+                let normalized = Core::normalize_actor_id(raw);
+                if let Some(p) = principal::PrincipalId::parse(&normalized) {
+                    Some(p.to_string())
+                } else if familiars::valid_name(raw).is_ok() {
+                    Some(principal::PrincipalId::Familiar(raw.to_string()).to_string())
+                } else {
+                    unparsed += 1;
+                    None
+                }
+            }
+        };
+        if let Some(pid) = backfilled {
+            tx.execute(
+                "UPDATE summons SET principal_id=?2 WHERE id=?1",
+                params![id, pid],
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(row) = summons.get_mut(&id) {
+                row.principal_id = Some(pid);
+            }
+        }
+    }
+
+    // Helper: walk `parent` links to the root summon (bounded at 64 hops, like `owner_of`).
+    let root_principals = |start: &str, map: &HashMap<String, SummonRow>| -> Option<(Option<String>, Option<String>)> {
+        let mut cur = start;
+        for _ in 0..64 {
+            let row = map.get(cur)?;
+            match row.parent.as_deref().filter(|p| !p.is_empty()) {
+                Some(p) => cur = p,
+                None => return Some((row.principal_id.clone(), row.on_behalf.clone())),
+            }
+        }
+        None
+    };
+
+    // Pass 2: backfill child summons from their root summon (never defaulting
+    // to `"owner"` for a child of a non-owner or orphaned run).
+    let child_ids: Vec<String> = summons
+        .iter()
+        .filter(|(_, row)| {
+            row.parent.as_deref().is_some_and(|p| !p.is_empty()) && row.principal_id.is_none()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in child_ids {
+        let Some((pid, ob)) = root_principals(&id, &summons) else {
+            unparsed += 1;
+            continue;
+        };
+        if pid.is_none() {
+            unparsed += 1;
+        }
+        if pid.is_some() || ob.is_some() {
+            tx.execute(
+                "UPDATE summons SET principal_id=?2, on_behalf=?3 WHERE id=?1",
+                params![id, pid, ob],
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(row) = summons.get_mut(&id) {
+                row.principal_id = pid;
+                row.on_behalf = ob;
+            }
+        }
+    }
+
+    // Pass 3: backfill petitions from the root summon of `petitions.summon`.
+    let pet_rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, summon FROM petitions WHERE principal_id IS NULL AND summon != ''")
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    for (pet_id, summon_id) in pet_rows {
+        if let Some((pid, ob)) = root_principals(&summon_id, &summons) {
+            if pid.is_some() || ob.is_some() {
+                tx.execute(
+                    "UPDATE petitions SET principal_id=?2, on_behalf=?3 WHERE id=?1",
+                    params![pet_id, pid, ob],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // Pass 4 (Settled #7): single-owner familiars get the pinned children of
+    // their allowed rituals added to `familiars.allowed` so existing familiars
+    // keep running once run start checks the whole call tree.
+    let mut migrated_familiars: Vec<String> = Vec::new();
+    let mut org_read_err: Option<String> = None;
+    let is_single_owner = match Core::org_mode_in(tx) {
+        Ok(org::OrgMode::Off | org::OrgMode::Initialized) => true,
+        Ok(org::OrgMode::Active) => false,
+        Err(e) => {
+            org_read_err = Some(e);
+            false
+        }
+    };
+    if is_single_owner {
+        let fam_rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT name, allowed FROM familiars ORDER BY name")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        if !fam_rows.is_empty() {
+            let saved_rituals: Vec<(String, String, Ritual)> = {
+                let mut stmt = tx
+                    .prepare("SELECT name, hash, def FROM rituals ORDER BY name, version")
+                    .map_err(|e| e.to_string())?;
+                let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    let name: String = row.get(0).map_err(|e| e.to_string())?;
+                    let hash: String = row.get(1).map_err(|e| e.to_string())?;
+                    let raw: String = row.get(2).map_err(|e| e.to_string())?;
+                    if let Ok(def) = ritual::decode_stored(&raw) {
+                        out.push((name, hash, def));
+                    }
+                }
+                out
+            };
+
+            fn collect_pinned_children_tx(
+                tx: &rusqlite::Transaction<'_>,
+                steps: &[ritual::Step],
+                depth: u32,
+                visited: &mut HashSet<(String, String)>,
+                out: &mut Vec<String>,
+            ) {
+                for s in steps {
+                    if let Some(child_name) = &s.ritual {
+                        if !out.iter().any(|n| n == child_name) {
+                            out.push(child_name.clone());
+                        }
+                        if depth < 64 {
+                            if let Ok(Some((_, child_hash, child_def))) =
+                                Store::ritual_in(tx, child_name, s.version)
+                            {
+                                if visited.insert((child_name.clone(), child_hash)) {
+                                    collect_pinned_children_tx(
+                                        tx,
+                                        &child_def.steps,
+                                        depth + 1,
+                                        visited,
+                                        out,
+                                    );
+                                    collect_pinned_children_tx(
+                                        tx,
+                                        &child_def.finally,
+                                        depth + 1,
+                                        visited,
+                                        out,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback]
+                        .into_iter()
+                        .flatten()
+                    {
+                        collect_pinned_children_tx(tx, sub, depth, visited, out);
+                    }
+                }
+            }
+
+            for (fam_name, allowed_json) in fam_rows {
+                let mut allowed: Vec<String> =
+                    serde_json::from_str(&allowed_json).unwrap_or_default();
+                let ritual_pats: Vec<String> = allowed
+                    .iter()
+                    .filter(|a| !a.starts_with("pact:") && !a.starts_with("attune:"))
+                    .cloned()
+                    .collect();
+                if ritual_pats.is_empty() {
+                    continue;
+                }
+                let mut children = Vec::new();
+                let mut visited = HashSet::new();
+                for (r_name, r_hash, r_def) in &saved_rituals {
+                    if ritual_pats
+                        .iter()
+                        .any(|pat| crate::scope::pattern_covers(pat, r_name))
+                    {
+                        visited.insert((r_name.clone(), r_hash.clone()));
+                        collect_pinned_children_tx(tx, &r_def.steps, 0, &mut visited, &mut children);
+                        collect_pinned_children_tx(
+                            tx,
+                            &r_def.finally,
+                            0,
+                            &mut visited,
+                            &mut children,
+                        );
+                    }
+                }
+                let mut added: Vec<String> = children
+                    .into_iter()
+                    .filter(|c| {
+                        !ritual_pats
+                            .iter()
+                            .any(|pat| crate::scope::pattern_covers(pat, c))
+                    })
+                    .collect();
+                added.sort();
+                added.dedup();
+                if !added.is_empty() {
+                    allowed.extend(added.iter().cloned());
+                    allowed.sort();
+                    allowed.dedup();
+                    let updated =
+                        serde_json::to_string(&allowed).map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "UPDATE familiars SET allowed=?2 WHERE name=?1",
+                        params![fam_name, updated],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    migrated_familiars.push(format!("{fam_name}: +{}", added.join(", ")));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = None);
+
+    let mut log_lines: Vec<String> = Vec::new();
+    if unparsed > 0 {
+        log_lines.push(format!(
+            "summonr core: migration 16 left {unparsed} summon(s) with unparseable legacy familiar values as principal_id=NULL"
+        ));
+    }
+    if let Some(e) = org_read_err {
+        log_lines.push(format!(
+            "summonr core: migration 16 skipped familiar child backfill because org state could not be read: {e}"
+        ));
+    }
+    if !migrated_familiars.is_empty() {
+        log_lines.push(format!(
+            "summonr core: migration 16 added pinned child rituals to familiars: {}",
+            migrated_familiars.join("; ")
+        ));
+    }
+    if !log_lines.is_empty() {
+        for line in &log_lines {
+            eprintln!("{line}");
+        }
+        #[cfg(test)]
+        LAST_MIGRATION_16_LOG.with(|c| *c.borrow_mut() = Some(log_lines.join("\n")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_MIGRATION_16_LOG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn last_migration_16_log() -> Option<String> {
+    LAST_MIGRATION_16_LOG.with(|c| c.borrow().clone())
 }
 
 fn create_core_meta(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -2691,6 +3212,10 @@ mod witness_tests;
 mod pact_tests;
 #[cfg(test)]
 mod org_tests;
+#[cfg(test)]
+mod principal_tests;
+#[cfg(test)]
+mod authority_regression_tests;
 #[cfg(test)]
 pub(crate) mod repo_tests;
 

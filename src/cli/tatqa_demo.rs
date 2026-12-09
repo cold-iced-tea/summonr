@@ -234,6 +234,8 @@ fn run(op: &Op, configured_paths: &Paths, live: bool) -> Result<Value, RpcErr> {
     std::fs::write(paths.config.join("config.yaml"), temp_cfg.to_string()).map_err(storage)?;
 
     let core = core::Core::open(paths).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+    let _principal =
+        core::principal::PrincipalGuard::enter(core::principal::PrincipalId::Owner);
     let ritual_path = root.join("tatqa-demo.yaml");
     std::fs::write(&ritual_path, RITUAL_YAML).map_err(storage)?;
     core.dispatch("inscribe", json!({"path": ritual_path}))?;

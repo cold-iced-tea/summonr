@@ -114,8 +114,8 @@ fn b_cannot_get_wait_or_cancel_a_run() {
 #[test]
 fn petitions_are_scoped_to_owner() {
     let (h, _mail) = mock_triage();
-    let a = agent(&h, "alpha", &["inbox-triage"]);
-    let b = agent(&h, "beta", &["inbox-triage"]);
+    let a = agent(&h, "alpha", &["inbox-triage", "classify-message"]);
+    let b = agent(&h, "beta", &["inbox-triage", "classify-message"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
     signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
     assert_eq!(h.petitions(), 1);
@@ -129,7 +129,7 @@ fn petitions_are_scoped_to_owner() {
 #[test]
 fn petition_list_names_the_summons_familiar() {
     let (h, _mail) = mock_triage();
-    let a = agent(&h, "alpha", &["inbox-triage"]);
+    let a = agent(&h, "alpha", &["inbox-triage", "classify-message"]);
     let fam_run = signed(
         &h,
         &a,
@@ -317,6 +317,7 @@ fn replay_after_restart_refused() {
     let root = crate::store::test_support::TempDir::new("summonr-replay");
     let paths = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
     let c = Core::open(paths.clone()).unwrap();
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     c.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
     let key = crate::keys::load(&paths.config.join("familiars/alpha.key")).unwrap();
     let nonce = new_nonce();
@@ -354,7 +355,7 @@ fn revoked_familiar_refused_next_request() {
 #[test]
 fn no_private_key_material_outside_key_files() {
     let (h, _mail) = mock_triage();
-    let a = agent(&h, "alpha", &["inbox-triage"]);
+    let a = agent(&h, "alpha", &["inbox-triage", "classify-message"]);
     let started = signed(&h, &a, "invoke", json!({"target":"inbox-triage","args":{"count":1,"apply":true}})).unwrap();
     signed(&h, &a, "wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
     let _ = signed(&h, &Agent { key: crate::keys::generate() }, "rituals", json!({}));
@@ -818,7 +819,7 @@ fn restricted_caller_suggestions_never_leak_foreign_summons_or_rituals() {
         .core
         .drill_inline_as(
             json!({"ritual": "total-receip", "cases": {"drill": "d", "ritual": "total-receip", "cases": []}}),
-            Some(("familiar:alpha", &[])),
+            Some("familiar:alpha"),
         )
         .err()
         .unwrap();
@@ -827,22 +828,30 @@ fn restricted_caller_suggestions_never_leak_foreign_summons_or_rituals() {
     assert!(!agent_drill.message.contains("total-receipt"), "{agent_drill:?}");
 
     // Named-caller path in resolve never leaks saved ritual names (with or without version).
-    for version in [None, Some(2)] {
-        let spec = crate::core::Spec {
-            target: "total-receip".into(),
-            version,
-            cwd: h.core.paths.config.display().to_string(),
-            caller: "familiar:alpha".into(),
-            ..Default::default()
-        };
-        let err = h.core.resolve(&spec).err().unwrap();
-        assert_eq!(err.code, "not_found");
-        assert!(!err.message.contains("did you mean"), "{err:?}");
-        assert!(!err.message.contains("total-receipt"), "{err:?}");
+    {
+        let _p = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Familiar("alpha".into()),
+        );
+        for version in [None, Some(2)] {
+            let spec = crate::core::Spec {
+                target: "total-receip".into(),
+                version,
+                cwd: h.core.paths.config.display().to_string(),
+                caller: "familiar:alpha".into(),
+                ..Default::default()
+            };
+            let err = h.core.resolve(&spec).err().unwrap();
+            assert_eq!(err.code, "not_found");
+            assert!(!err.message.contains("did you mean"), "{err:?}");
+            assert!(!err.message.contains("total-receipt"), "{err:?}");
+        }
     }
 
     // Unrestricted owner path in resolve suggests on missing ritual (even with version),
     // and reports missing version only when the ritual actually exists.
+    let _p = crate::core::principal::PrincipalGuard::enter(
+        crate::core::principal::PrincipalId::Owner,
+    );
     for version in [None, Some(2)] {
         let spec = crate::core::Spec {
             target: "total-receip".into(),
