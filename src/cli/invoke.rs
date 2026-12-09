@@ -498,6 +498,21 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
             None if p["unbound"] == true => out.push(format!("             {}", paint(Ink::Gold, "unbound by the ritual's explicit policy"))),
             None => {}
         }
+        if let Some(reasons) = p["held_by"].as_array().filter(|a| !a.is_empty()) {
+            let labels: Vec<&str> = reasons
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|r| match r {
+                    "floor" => "the owner's floor",
+                    "step" => "step hold",
+                    "pact_caller" => "pact caller",
+                    other => other,
+                })
+                .collect();
+            if !labels.is_empty() {
+                out.push(format!("             {}", paint(Ink::Dim, &format!("held by: {}", labels.join(", ")))));
+            }
+        }
         if !why.is_empty() {
             out.push(format!("             {}", paint(Ink::Dim, &why)));
         }

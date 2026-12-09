@@ -103,7 +103,7 @@ impl Home {
         h.core
             .dispatch(
                 "grant",
-                json!({"ritual":"inbox-triage","scopes":[{"reagent":"mail","all":true}],"on":{"folder":"Inbox"}}),
+                json!({"ritual":"inbox-triage","scopes":[{"reagent":"mail","all":true}],"on":{"folder":"Inbox"},"hold":"never"}),
             )
             .unwrap();
         h.core

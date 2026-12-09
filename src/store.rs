@@ -238,12 +238,33 @@ impl Store {
     pub fn grants(&self, ritual: &str, hash: &str) -> Result<Vec<Grant>, RpcErr> {
         let db = self.lock().unwrap();
         let mut q = db
-            .prepare("SELECT grant_json FROM grants WHERE ritual=?1 AND ritual_hash=?2 ORDER BY created, grant_json")
+            .prepare("SELECT grant_json, ritual_hash FROM grants WHERE ritual=?1 ORDER BY created, grant_json")
             .map_err(error)?;
         let rows = q
-            .query_map(params![ritual, hash], |r| r.get::<_, String>(0))
+            .query_map(params![ritual], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
             .map_err(error)?;
-        rows.map(|row| decode(&row.map_err(error)?)).collect()
+        let mut all: Vec<(Grant, Option<String>)> = Vec::new();
+        for row in rows {
+            let (raw, rhash) = row.map_err(error)?;
+            all.push((decode(&raw)?, rhash));
+        }
+        // Fail closed across revisions/rollbacks: each scope at `hash` takes
+        // the strictest floor it has at ANY hash of this ritual, and
+        // `open_targets` is true only if true at every hash that has the scope.
+        let mut out: Vec<Grant> = all
+            .iter()
+            .filter(|(_, rhash)| rhash.as_deref() == Some(hash))
+            .map(|(g, _)| g.clone())
+            .collect();
+        for g in &mut out {
+            for (other, _) in &all {
+                if other.same_scope(g) {
+                    g.hold = g.hold.max(other.hold);
+                    g.open_targets = g.open_targets && other.open_targets;
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn standing_grants(

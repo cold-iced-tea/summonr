@@ -731,7 +731,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: None, summon_id: None };
+            config: None, summon_id: None, floor: None };
         let out = Live
             .call(None, "data.count", &json!({"value":[1,2]}), &auth)
             .unwrap();
@@ -771,7 +771,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: None, summon_id: None };
+            config: None, summon_id: None, floor: None };
         let schema = json!({"type":"object"});
         let settings = BTreeMap::new();
         rec.chat(
@@ -847,7 +847,7 @@ mod tests {
             on_item: Some(&on_item),
             selected: &selected,
             expected_digest: None,
-            config: None, summon_id: None };
+            config: None, summon_id: None, floor: None };
         let map = json!({"values":[1,2,3],"operation":"data.arithmetic",
             "arguments":{"left":"${item}","right":2,"operator":"multiply"}});
         let r = replay.call(None, "data.map", &map, &auth);
@@ -878,7 +878,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: None, summon_id: None };
+            config: None, summon_id: None, floor: None };
         // An ungranted read is refused, and the refusal is recorded.
         match rec.call(
             None,
@@ -904,7 +904,7 @@ mod tests {
             on_item: None,
             selected,
             expected_digest: None,
-            config: None, summon_id: None }
+            config: None, summon_id: None, floor: None }
     }
 
     fn tool_entry(op: &str, args: Value, output: Value) -> Entry {
@@ -1139,6 +1139,7 @@ mod tests {
             action: "send".into(),
             on: Default::default(),
             into: Default::default(),
+            ..Default::default()
         }];
         let selected = Mutex::new(HashSet::new());
         let mut auth = auth_with(&grants, &selected);

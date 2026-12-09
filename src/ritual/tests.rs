@@ -176,6 +176,7 @@ return:
             action: "read_text".into(),
             on: on.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             into: BTreeMap::new(),
+            ..Default::default()
         };
         let under = g("file", &[("under", "/home/u/Work")]);
         for root in ["/home/u/Work", "/home/u/Work/a", "/home/u/Work/a/b/", "/home/u//Work/a"] {
@@ -741,6 +742,7 @@ return:
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            ..Default::default()
         };
         let need = g(&[("folder", "Inbox")], &[("folder", "Receipts")]);
         assert!(g(&[("folder", "Inbox")], &[("folder", "Receipts")]).covers(&need));
@@ -3881,5 +3883,108 @@ return:
             render_value(&def.ret["mixed"], &scope).unwrap(),
             json!("literal=${steps.a} live=hi")
         );
+    }
+
+    #[test]
+    fn floor_survives_intersection_strictest_wins() {
+        use crate::ritual::{Floor, Grant, intersect_grants};
+        use std::collections::BTreeMap;
+        let on: BTreeMap<String, String> = [("root".into(), "/a".into())].into();
+        let a = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: on.clone(),
+            into: BTreeMap::new(),
+            hold: Floor::Always,
+            open_targets: false,
+        };
+        let b = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on,
+            into: BTreeMap::new(),
+            hold: Floor::Never,
+            open_targets: false,
+        };
+        let out = intersect_grants(std::slice::from_ref(&a), std::slice::from_ref(&b));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].hold, Floor::Always);
+        let out_rev = intersect_grants(&[b], &[a]);
+        assert_eq!(out_rev.len(), 1);
+        assert_eq!(out_rev[0].hold, Floor::Always);
+    }
+
+    #[test]
+    fn open_targets_needs_both_sides() {
+        use crate::ritual::{Floor, Grant, Requirement, intersect_grants, narrow_grants};
+        use std::collections::BTreeMap;
+        let on: BTreeMap<String, String> = [("root".into(), "/a".into())].into();
+        let open = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: on.clone(),
+            into: BTreeMap::new(),
+            hold: Floor::Never,
+            open_targets: true,
+        };
+        let closed = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: on.clone(),
+            into: BTreeMap::new(),
+            hold: Floor::Never,
+            open_targets: false,
+        };
+        assert!(!intersect_grants(std::slice::from_ref(&open), std::slice::from_ref(&closed))[0].open_targets);
+        assert!(!intersect_grants(&[closed], std::slice::from_ref(&open))[0].open_targets);
+        assert!(intersect_grants(std::slice::from_ref(&open), std::slice::from_ref(&open))[0].open_targets);
+
+        // Narrowing to a Requirement preserves open_targets and hold.
+        let req = Requirement {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on,
+            into: BTreeMap::new(),
+        };
+        let narrowed = narrow_grants(&[open], &[req]);
+        assert_eq!(narrowed.len(), 1);
+        assert!(narrowed[0].open_targets);
+    }
+
+    #[test]
+    fn covers_ignores_floor() {
+        use crate::ritual::{Floor, Grant};
+        use std::collections::BTreeMap;
+        let on: BTreeMap<String, String> = [("root".into(), "/a".into())].into();
+        let have = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on: on.clone(),
+            into: BTreeMap::new(),
+            hold: Floor::Always,
+            open_targets: false,
+        };
+        let need = Grant {
+            reagent: "file".into(),
+            action: "write_text".into(),
+            on,
+            into: BTreeMap::new(),
+            hold: Floor::Never,
+            open_targets: false,
+        };
+        assert!(have.covers(&need));
+        assert!(need.covers(&have));
+        assert!(have.describe().contains("hold=always"));
+        assert!(!need.describe().contains("hold=always"));
+    }
+
+    #[test]
+    fn legacy_grant_json_round_trips_identically() {
+        use crate::ritual::{Floor, Grant};
+        let old = r#"{"reagent":"file","action":"write_text","on":{"root":"/a"},"into":{}}"#;
+        let parsed: Grant = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.hold, Floor::Never);
+        assert!(!parsed.open_targets);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), old);
     }
 }

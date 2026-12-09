@@ -671,7 +671,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: Some(&cfg), summon_id: None };
+            config: Some(&cfg), summon_id: None, floor: None };
         for bad in ["Host", "host", "Authorization", "Cookie", "Proxy-Authorization", "Content-Length", "Transfer-Encoding", "X-Api-Key", "x-api-key"] {
             let r = Http.authorize(
                 None,
@@ -788,7 +788,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: Some(&cfg), summon_id: None };
+            config: Some(&cfg), summon_id: None, floor: None };
         let err = reagent::call(
             None,
             "http",

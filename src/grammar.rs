@@ -34,6 +34,10 @@ pub struct Op {
     pub replace: bool,
     pub check_all: bool,
     pub confirm: bool,
+    /// Approval floor on a grant (`warded FLOOR` / `--hold FLOOR`).
+    pub hold: Option<crate::ritual::Floor>,
+    /// Whether a grant allows model-chosen targets (`targets open|closed` / `--targets open|closed`).
+    pub open_targets: Option<bool>,
     /// Show the full definition diff on `allow --confirm` even when long (`diff` / `--diff`).
     pub diff: bool,
     pub unbound: bool,
@@ -757,6 +761,8 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ),
     ("url U", "--url U", "A peer core's URL for peer add"),
     ("pact P", "--pact P", "With familiar allow: a pact the familiar may call under"),
+    ("warded FLOOR", "--hold FLOOR", "With allow: approval floor for writes (always or never)"),
+    ("targets MODE", "--targets MODE", "With allow: allow model-chosen write targets (open or closed)"),
     ("attuning PROVIDER", "--attune PROVIDER", "With familiar allow or withdraw: a provider the familiar may probe"),
     ("because TEXT", "--reason TEXT", "With pact decline, reject or end: the reason"),
     (
@@ -909,7 +915,7 @@ impl<'a> Cur<'a> {
 
     fn allows_scoped_clause(&self, tok: &str) -> bool {
         match self.verb {
-            "grant" => matches!(tok, "confirm" | "hash" | "diff"),
+            "grant" => matches!(tok, "confirm" | "hash" | "diff" | "warded" | "targets"),
             "fence" => tok == "pending",
             "graveyard" => matches!(tok, "limit" | "before"),
             "invoke" | "rehearse" => tok == "strict",
@@ -1287,6 +1293,8 @@ fn validate_command_constraints(
         positionals: op.positionals.clone(),
         json: op.json,
         confirm: true,
+        hold: op.hold,
+        open_targets: op.open_targets,
         diff: op.diff,
         expected_hash: op.expected_hash.clone(),
         presence: op.presence.clone(),
@@ -1312,6 +1320,12 @@ fn validate_command_constraints(
         && (verb != "grant" || (!op.confirm && op.scopes.is_empty()))
     {
         return Err(cur.err(cur.clause_index("hash"), "hash requires an allow scope or confirm", ""));
+    }
+    if op.hold.is_some() && verb != "grant" {
+        return Err(cur.err(cur.clause_index("warded"), "hold is valid only with allow", "allow RITUAL --from file --select write_text --hold always"));
+    }
+    if op.open_targets.is_some() && verb != "grant" {
+        return Err(cur.err(cur.clause_index("targets"), "targets is valid only with allow", "allow RITUAL --from file --select write_text --targets open"));
     }
     if op.unbound && !(verb == "petition" && op.positionals.first().is_some_and(|s| s == "permit")) {
         return Err(cur.err(cur.clause_index("unbound"), "unbound is valid only with petition permit", ""));
@@ -1643,6 +1657,7 @@ fn parse_clauses(
                 "schema" => "schema",
                 "session" => "session",
                 "format" => "format",
+                "hold" if cur.verb == "grant" => "warded",
                 name if cur.allows_scoped_clause(name) => name,
                 _ => {
                     return Err(cur.err(pos, "unknown flag", "summonr help"));
@@ -1726,6 +1741,24 @@ fn parse_clauses(
                     return Err(cur.err(pos, "limit must be between 1 and 1000", "limit 40"));
                 }
                 set_once(&mut op.limit, n, cur, pos, "the limit")?;
+            }
+            "warded" => {
+                let v = value(cur, pos, attached, is_flag, "--hold always")?;
+                let floor = match v.as_str() {
+                    "always" => crate::ritual::Floor::Always,
+                    "never" => crate::ritual::Floor::Never,
+                    _ => return Err(cur.err(pos, "hold must be `always` or `never`", "--hold always")),
+                };
+                set_once(&mut op.hold, floor, cur, pos, "the approval floor")?;
+            }
+            "targets" => {
+                let v = value(cur, pos, attached, is_flag, "--targets open")?;
+                let open = match v.as_str() {
+                    "open" => true,
+                    "closed" => false,
+                    _ => return Err(cur.err(pos, "targets must be `open` or `closed`", "--targets open")),
+                };
+                set_once(&mut op.open_targets, open, cur, pos, "the targets policy")?;
             }
             "from" | "selecting" | "all" | "version" => {
                 parse_scope_clause(
@@ -2881,5 +2914,42 @@ mod tests {
         let j = p("reliquary publish my-ritual").unwrap();
         assert_eq!(i, j);
         assert_eq!(i.positionals, ["publish", "my-ritual"]);
+    }
+
+    #[test]
+    fn allow_hold_pairs() {
+        for (kw, fl, expected) in [
+            (
+                "grant inbox-triage from mail selecting move on folder=Inbox warded always",
+                "allow inbox-triage --from mail --select move --on folder=Inbox --hold always",
+                Some(crate::ritual::Floor::Always),
+            ),
+            (
+                "grant inbox-triage from mail selecting move on folder=Inbox warded never",
+                "allow inbox-triage --from mail --select move --on folder=Inbox --hold never",
+                Some(crate::ritual::Floor::Never),
+            ),
+        ] {
+            let a = p(kw).unwrap();
+            let b = p(fl).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(a.hold, expected);
+        }
+        let open_kw = p("grant r from file selecting write_text targets open").unwrap();
+        let open_fl = p("allow r --from file --select write_text --targets open").unwrap();
+        assert_eq!(open_kw, open_fl);
+        assert_eq!(open_kw.open_targets, Some(true));
+        let closed_kw = p("grant r from file selecting write_text targets closed").unwrap();
+        let closed_fl = p("allow r --from file --select write_text --targets closed").unwrap();
+        assert_eq!(closed_kw, closed_fl);
+        assert_eq!(closed_kw.open_targets, Some(false));
+    }
+
+    #[test]
+    fn allow_hold_rejects_unknown_value() {
+        assert!(p("allow r --from file --select write_text --hold maybe").is_err());
+        assert!(p("grant r from file selecting write_text warded model").is_err());
+        assert!(p("allow r --from file --select write_text --targets maybe").is_err());
+        assert!(p("run r --hold always").is_err());
     }
 }

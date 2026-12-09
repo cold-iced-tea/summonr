@@ -88,12 +88,14 @@ impl GrantPattern {
             action: child.action.clone(),
             on: self.on.clone(),
             into: self.into.clone(),
+            ..Default::default()
         };
         let want = ritual::Grant {
             reagent: child.reagent.clone(),
             action: child.action.clone(),
             on: child.on.clone(),
             into: child.into.clone(),
+            ..Default::default()
         };
         have.covers(&want)
     }
@@ -114,6 +116,7 @@ impl GrantPattern {
             action: need.action.clone(),
             on: self.on.clone(),
             into: self.into.clone(),
+            ..Default::default()
         };
         have.covers(need)
     }
@@ -289,12 +292,14 @@ mod tests {
             action: "move".into(),
             on: BTreeMap::from([("folder".into(), "Inbox".into())]),
             into: BTreeMap::from([("folder".into(), "Receipts".into())]),
+            ..Default::default()
         };
         let need_bad = ritual::Grant {
             reagent: "mail".into(),
             action: "move".into(),
             on: BTreeMap::from([("folder".into(), "Sent".into())]),
             into: BTreeMap::from([("folder".into(), "Receipts".into())]),
+            ..Default::default()
         };
         assert!(parent.allows_grant("inbox-triage", &need_ok));
         assert!(!parent.allows_grant("inbox-triage", &need_bad));

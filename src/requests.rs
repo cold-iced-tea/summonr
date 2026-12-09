@@ -609,6 +609,10 @@ pub struct Grant {
     #[serde(default)]
     pub into: BTreeMap<String, String>,
     #[serde(default)]
+    pub hold: Option<crate::ritual::Floor>,
+    #[serde(default)]
+    pub open_targets: Option<bool>,
+    #[serde(default)]
     pub confirm: bool,
 }
 

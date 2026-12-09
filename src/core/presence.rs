@@ -136,15 +136,15 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("inscribe", RpcGate::Open),
     ("rituals", RpcGate::Open),
     ("ritual_read", RpcGate::Open),
-    // Effacing a saved ritual withdraws capability like `revoke`: its grants
-    // go with it and run history is untouched.
-    ("ritual_remove", RpcGate::Open),
-    // Grants: creation/confirmation are gated; check/list/revoke are open
-    ("grant", RpcGate::Gated),
+    // Effacing a saved ritual is conditional: removing an `always` grant while
+    // another grant still covers the operation requires presence.
+    ("ritual_remove", RpcGate::Conditional),
+    // Grants: creation/confirmation/revoke are conditional or gated; check/list are open
+    ("grant", RpcGate::Conditional),
     ("grant_confirm", RpcGate::Gated),
     ("grant_check", RpcGate::Open),
     ("grant_list", RpcGate::Open),
-    ("revoke", RpcGate::Open),
+    ("revoke", RpcGate::Conditional),
     // Testing, assays, proposals, sessions, experiments
     ("assay", RpcGate::Open),
     ("assay_compare", RpcGate::Open),
@@ -205,6 +205,8 @@ pub(crate) fn method_requires_presence(method: &str, params: &Value) -> bool {
         Some(RpcGate::Conditional) => match method {
             "petition_decide" => params["permit"].as_bool().unwrap_or(true),
             "fence_resolve" => params["action"].as_str() == Some("clear"),
+            // `grant` falls through here (fail-closed); `Core::require_presence`
+            // exempts only pure floor raises of existing same-scope current-hash atoms.
             _ => true,
         },
     }
@@ -558,6 +560,21 @@ impl Core {
                 let name = params["name"].as_str().unwrap_or("");
                 (format!("Authorize `{method}` for `{name}`"), params.clone())
             }
+            "revoke" => {
+                let ritual = params["ritual"].as_str().unwrap_or("");
+                (
+                    format!("Revoke grants on ritual `{ritual}`"),
+                    params.clone(),
+                )
+            }
+            "ritual_remove" => {
+                let name = params["name"].as_str().unwrap_or("");
+                let ver = params["version"].as_u64().map(|v| format!(" v{v}")).unwrap_or_default();
+                (
+                    format!("Remove ritual `{name}`{ver}"),
+                    params.clone(),
+                )
+            }
             "presence_remove" => {
                 let key_id = params["key_id"].as_str().unwrap_or("");
                 (
@@ -753,20 +770,129 @@ impl Core {
         }))
     }
 
+    /// True only when a `grant` call strictly raises the approval floor of
+    /// existing same-scope atom(s) at the ritual's current hash (no new atoms,
+    /// no `confirm`, no floor lowering, no `open_targets: true`).
+    fn grant_is_pure_floor_raise(&self, params: &Value) -> bool {
+        let Ok(p) = decode::<requests::Grant>(params.clone()) else {
+            return false;
+        };
+        if p.confirm || p.open_targets == Some(true) || p.hold != Some(ritual::Floor::Always) {
+            return false;
+        }
+        let Ok(atoms) = self.grant_atoms(&p) else {
+            return false;
+        };
+        if atoms.is_empty() {
+            return false;
+        }
+        let db = self.db.lock().unwrap();
+        let Ok(Some((_, hash, _))) = Store::ritual_in(&db, &p.ritual, None) else {
+            return false;
+        };
+        let Ok(bindings) = Store::grant_bindings(&db, &p.ritual) else {
+            return false;
+        };
+        let existing: Vec<Grant> = bindings
+            .into_iter()
+            .filter(|(_, bound)| bound.as_deref() == Some(hash.as_str()))
+            .map(|(grant, _)| grant)
+            .collect();
+        atoms.iter().all(|g| {
+            existing
+                .iter()
+                .find(|old| old.same_scope(g))
+                .is_some_and(|old| g.hold >= old.hold)
+        })
+    }
+
+    fn revoke_lowers_floor(&self, params: &Value) -> bool {
+        let Ok(p) = decode::<requests::Grant>(params.clone()) else {
+            return true;
+        };
+        if p.expected_hash.is_some() {
+            return false;
+        }
+        let Ok(atoms) = self.grant_atoms(&p) else {
+            return true;
+        };
+        let db = self.db.lock().unwrap();
+        let Ok(existing) = Store::grant_bindings(&db, &p.ritual) else {
+            return true;
+        };
+        let (removed, remaining) = grants::partition_revoked(&existing, &atoms);
+        grants::removal_lowers_floor(&self.cfg, &removed, &remaining)
+    }
+
+    fn ritual_remove_lowers_floor(&self, params: &Value) -> bool {
+        let Ok(p) = decode::<requests::RitualRemove>(params.clone()) else {
+            return true;
+        };
+        let db = self.db.lock().unwrap();
+        let Ok(rows) = (|| -> Result<Vec<(u32, String)>, rusqlite::Error> {
+            let mut q = db.prepare("SELECT version, hash FROM rituals WHERE name=?1 ORDER BY version")?;
+            let iter = q.query_map([&p.name], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            iter.collect()
+        })() else {
+            return true;
+        };
+        if rows.is_empty() {
+            return false;
+        }
+        let (targets, kept): (Vec<_>, Vec<_>) = match p.version {
+            Some(v) => rows.into_iter().partition(|(ver, _)| *ver == v),
+            None => (rows, Vec::new()),
+        };
+        if targets.is_empty() {
+            return false;
+        }
+        let hashes: BTreeSet<&str> = targets.iter().map(|(_, h)| h.as_str()).collect();
+        let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
+        let Ok(bindings) = Store::grant_bindings(&db, &p.name) else {
+            return true;
+        };
+        let mut removed = Vec::new();
+        let mut remaining = Vec::new();
+        for (grant, hash) in bindings {
+            let is_removed = match hash.as_deref() {
+                Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
+                None => kept.is_empty(),
+            };
+            if is_removed {
+                removed.push(grant);
+            } else {
+                remaining.push(grant);
+            }
+        }
+        grants::removal_lowers_floor(&self.cfg, &removed, &remaining)
+    }
+
     /// Enforce owner presence at the mutation gate for `method` with `params`.
+    /// Returns `Ok(true)` when presence is enrolled and was skipped only
+    /// because of a DB-checked attenuation condition (so the handler must
+    /// re-verify that condition inside its write transaction).
     pub(super) fn require_presence(
         &self,
         method: &str,
         params: &Value,
         proof: Option<Value>,
-    ) -> Result<(), RpcErr> {
+    ) -> Result<bool, RpcErr> {
         if !method_requires_presence(method, params) {
-            return Ok(());
+            return Ok(false);
         }
         let policy = match self.effective_presence_policy()? {
-            EffectivePolicy::NotEnrolled => return Ok(()),
+            EffectivePolicy::NotEnrolled => return Ok(false),
             EffectivePolicy::Enrolled(p) => p,
         };
+        let skip_if_open = match method {
+            "grant" => self.grant_is_pure_floor_raise(params),
+            "revoke" => !self.revoke_lowers_floor(params),
+            "ritual_remove" => !self.ritual_remove_lowers_floor(params),
+            _ => false,
+        };
+        if skip_if_open && proof.is_none() {
+            return Ok(true);
+        }
 
         // Batch approval (`permit all`) must never apply gated petitions once
         // owner presence is enrolled: each gated petition needs an explicit ID.
@@ -878,7 +1004,7 @@ impl Core {
             }),
         )?;
         tx.commit().map_err(storage_error)?;
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1438,5 +1564,399 @@ mod tests {
             cli_line(fence_summary),
             "presence required — Clear fence `deploy:prod` — touch your key..."
         );
+    }
+
+    #[test]
+    fn lowering_floor_is_presence_gated_raising_is_not() {
+        let h = Home::new("");
+        let dir = h.root.join("floor-pres");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        h.inscribe_def(
+            json!({
+                "ritual": "floor-rit",
+                "reagents": {"file": {"select": ["read_text", "write_text"]}},
+                "requires": [
+                    {"reagent": "file", "action": "read_text", "on": {"root": root}},
+                    {"reagent": "file", "action": "write_text", "on": {"root": root}}
+                ],
+                "steps": [
+                    {"id": "r", "operation": "file.read_text",
+                     "arguments": {"root": root, "path": "in.txt"}},
+                    {"id": "w", "operation": "file.write_text",
+                     "arguments": {"root": root, "path": "out.txt", "text": "ok"}}
+                ]
+            }),
+            false,
+        );
+
+        let key = TestSkKey::from_seed([33u8; 32], "ssh:summonr");
+        enroll_test_key(&h, &key);
+
+        let base = json!({
+            "ritual": "floor-rit",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        });
+        let read_grant = json!({
+            "ritual": "floor-rit",
+            "scopes": [{"reagent": "file", "select": ["read_text"]}],
+            "on": {"root": root}
+        });
+
+        // 1. Adding a NEW read grant without presence is refused.
+        let err = h.call("grant", read_grant).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 2. Adding a NEW write grant (even with hold=always) without presence is refused.
+        let err = h.call("grant", base.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+        let mut new_always = base.clone();
+        new_always["hold"] = json!("always");
+        let err = h.call("grant", new_always).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 3. Adding the new write grant WITH presence succeeds (defaults to always).
+        let proof0 = sign_act(&h, &key, "grant", &base, SSH_SK_USER_PRESENCE_REQD, 1);
+        let mut base_signed = base.clone();
+        base_signed["_presence"] = proof0;
+        let added = h.call("grant", base_signed).unwrap();
+        assert_eq!(added["granted"][0]["hold"], "always", "{added}");
+
+        // 4. Lowering to never without presence is refused.
+        let mut lower = base.clone();
+        lower["hold"] = json!("never");
+        let err = h.call("grant", lower.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 5. Lowering to never with presence succeeds.
+        let proof1 = sign_act(&h, &key, "grant", &lower, SSH_SK_USER_PRESENCE_REQD, 2);
+        let mut lower_signed = lower.clone();
+        lower_signed["_presence"] = proof1;
+        h.call("grant", lower_signed).unwrap();
+
+        // 6. Raising an EXISTING atom back to always needs NO presence!
+        let mut raise = base.clone();
+        raise["hold"] = json!("always");
+        let raised = h.call("grant", raise.clone()).unwrap();
+        assert_eq!(raised["granted"][0]["hold"], "always", "{raised}");
+
+        // 7. Raising with `confirm: true` is still gated.
+        let mut raise_confirm = raise;
+        raise_confirm["confirm"] = json!(true);
+        let err = h.call("grant", raise_confirm).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 8. Setting open_targets: true without presence is refused.
+        let mut open = base.clone();
+        open["open_targets"] = json!(true);
+        let err = h.call("grant", open.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 9. Setting open_targets: true with presence succeeds.
+        let proof2 = sign_act(&h, &key, "grant", &open, SSH_SK_USER_PRESENCE_REQD, 3);
+        let mut open_signed = open;
+        open_signed["_presence"] = proof2;
+        let opened = h.call("grant", open_signed).unwrap();
+        assert_eq!(opened["granted"][0]["open_targets"], true, "{opened}");
+    }
+
+    #[test]
+    fn revoke_and_ritual_remove_lowering_floor_require_presence_and_local_owner() {
+        let h = Home::new("");
+        let dir = h.root.join("rev-pres");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+
+        h.inscribe_def(
+            json!({
+                "ritual": "mail-r",
+                "reagents": {"mail": {"select": ["move"]}},
+                "requires": [{"reagent": "mail", "action": "move", "on": {"folder": "Inbox"}, "into": {"folder": "Receipts"}}],
+                "steps": [{"id": "m", "operation": "mail.move", "arguments": {"message": "1", "folder": "Receipts"}}]
+            }),
+            false,
+        );
+        h.inscribe_def(
+            json!({
+                "ritual": "solo-r",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "a.txt", "text": "v1"}}]
+            }),
+            false,
+        );
+        // Grant broad `never` + narrower `always` on `mail-r`, and lone `always` on `solo-r`.
+        h.call("grant", json!({
+            "ritual": "mail-r",
+            "scopes": [{"reagent": "mail", "select": ["move"]}],
+            "on": {"folder": "Inbox"},
+            "hold": "never"
+        })).unwrap();
+        h.call("grant", json!({
+            "ritual": "mail-r",
+            "scopes": [{"reagent": "mail", "select": ["move"]}],
+            "on": {"folder": "Inbox"},
+            "into": {"folder": "Receipts"},
+            "hold": "always"
+        })).unwrap();
+        h.call("grant", json!({
+            "ritual": "solo-r",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "always"
+        })).unwrap();
+
+        // Also set up a 2-version ritual where v1 has `never` and v2 has `always` (on v2's hash only).
+        let ver_def = |txt: &str| json!({
+            "ritual": "ver-r",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "b.txt", "text": txt}}]
+        });
+        h.inscribe_def(ver_def("v1"), false);
+        let (_, h1, _) = h.core.load_ritual("ver-r", Some(1)).unwrap().unwrap();
+        h.inscribe_def(ver_def("v2"), true);
+        let (_, h2, _) = h.core.load_ritual("ver-r", Some(2)).unwrap().unwrap();
+        {
+            let g_never = crate::ritual::Grant {
+                reagent: "file".into(),
+                action: "write_text".into(),
+                on: [("root".into(), root.into())].into(),
+                into: BTreeMap::new(),
+                hold: crate::ritual::Floor::Never,
+                open_targets: false,
+            };
+            let mut g_always = g_never.clone();
+            g_always.hold = crate::ritual::Floor::Always;
+            let db = h.core.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('ver-r', ?1, 1, ?2)",
+                params![serde_json::to_string(&g_never).unwrap(), h1],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('ver-r', ?1, 2, ?2)",
+                params![serde_json::to_string(&g_always).unwrap(), h2],
+            ).unwrap();
+        }
+
+        let key = TestSkKey::from_seed([44u8; 32], "ssh:summonr");
+        enroll_test_key(&h, &key);
+
+        // 1. Revoking narrower `always` atom leaving broad `never` atom -> refused without presence.
+        let rev_narrow = json!({
+            "ritual": "mail-r",
+            "scopes": [{"reagent": "mail", "select": ["move"]}],
+            "on": {"folder": "Inbox"},
+            "into": {"folder": "Receipts"}
+        });
+        let err = h.call("revoke", rev_narrow.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 2. Non-local operator cannot do it even with presence_skipped=false.
+        {
+            let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let err = h.core.revoke_checked(rev_narrow.clone(), false).unwrap_err();
+            assert_eq!(err.exit, 4, "{err:?}");
+            assert!(err.message.contains("local unsigned socket"), "{err:?}");
+        }
+
+        // 3. With presence, revoking narrower `always` succeeds.
+        let p1 = sign_act(&h, &key, "revoke", &rev_narrow, SSH_SK_USER_PRESENCE_REQD, 1);
+        let mut rev_signed = rev_narrow;
+        rev_signed["_presence"] = p1;
+        h.call("revoke", rev_signed).unwrap();
+
+        // 4. Revoking lone `always` atom (nothing else covers it) stays Open!
+        h.call("revoke", json!({
+            "ritual": "solo-r",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root}
+        })).unwrap();
+
+        // 5. Removing v2 (whose `always` grant protects v1's `never` grant) -> refused without presence.
+        let rm_v2 = json!({"name": "ver-r", "version": 2});
+        let err = h.call("ritual_remove", rm_v2.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 6. Non-local operator cannot remove v2 when it lowers the floor.
+        {
+            let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let err = h.core.ritual_remove_checked(rm_v2.clone(), false).unwrap_err();
+            assert_eq!(err.exit, 4, "{err:?}");
+            assert!(err.message.contains("local unsigned socket"), "{err:?}");
+        }
+
+        // 7. With presence, removing v2 succeeds.
+        let p2 = sign_act(&h, &key, "ritual_remove", &rm_v2, SSH_SK_USER_PRESENCE_REQD, 2);
+        let mut rm_v2_signed = rm_v2;
+        rm_v2_signed["_presence"] = p2;
+        h.call("ritual_remove", rm_v2_signed).unwrap();
+
+        // 8. Removing v1 (now `never` / last version) stays Open!
+        h.call("ritual_remove", json!({"name": "ver-r", "version": 1})).unwrap();
+    }
+
+    #[test]
+    fn revoke_and_ritual_remove_opening_targets_require_presence_and_local_owner() {
+        let h = Home::new("");
+        let dir = h.root.join("open-rem-pres");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+
+        h.inscribe_def(
+            json!({
+                "ritual": "mail-open",
+                "reagents": {"mail": {"select": ["move"]}},
+                "requires": [{"reagent": "mail", "action": "move", "on": {"folder": "Inbox"}, "into": {"folder": "Receipts"}}],
+                "steps": [{"id": "m", "operation": "mail.move", "arguments": {"message": "1", "folder": "Receipts"}}]
+            }),
+            false,
+        );
+        // Broad atom is open_targets=true (hold=never); narrower atom is open_targets=false (hold=never).
+        h.call("grant", json!({
+            "ritual": "mail-open",
+            "scopes": [{"reagent": "mail", "select": ["move"]}],
+            "on": {"folder": "Inbox"},
+            "hold": "never",
+            "open_targets": true
+        })).unwrap();
+        h.call("grant", json!({
+            "ritual": "mail-open",
+            "scopes": [{"reagent": "mail", "select": ["move"]}],
+            "on": {"folder": "Inbox"},
+            "into": {"folder": "Receipts"},
+            "hold": "never",
+            "open_targets": false
+        })).unwrap();
+
+        // Two-version ritual where v1 has open_targets=true and v2 has open_targets=false (both hold=never).
+        let ver_def = |txt: &str| json!({
+            "ritual": "ver-open",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "a.txt", "text": txt}}]
+        });
+        h.inscribe_def(ver_def("v1"), false);
+        let (_, h1, _) = h.core.load_ritual("ver-open", Some(1)).unwrap().unwrap();
+        h.inscribe_def(ver_def("v2"), true);
+        let (_, h2, _) = h.core.load_ritual("ver-open", Some(2)).unwrap().unwrap();
+        {
+            let g_open = crate::ritual::Grant {
+                reagent: "file".into(),
+                action: "write_text".into(),
+                on: [("root".into(), root.into())].into(),
+                into: BTreeMap::new(),
+                hold: crate::ritual::Floor::Never,
+                open_targets: true,
+            };
+            let g_closed = crate::ritual::Grant {
+                open_targets: false,
+                ..g_open.clone()
+            };
+            let db = h.core.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('ver-open', ?1, 1, ?2)",
+                params![serde_json::to_string(&g_open).unwrap(), h1],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('ver-open', ?1, 2, ?2)",
+                params![serde_json::to_string(&g_closed).unwrap(), h2],
+            ).unwrap();
+        }
+
+        let key = TestSkKey::from_seed([55u8; 32], "ssh:summonr");
+        enroll_test_key(&h, &key);
+
+        // 1. Revoking the closed atom while an intersecting open atom remains -> refused without presence.
+        let rev_closed = json!({
+            "ritual": "mail-open",
+            "scopes": [{"reagent": "mail", "select": ["move"]}],
+            "on": {"folder": "Inbox"},
+            "into": {"folder": "Receipts"}
+        });
+        let err = h.call("revoke", rev_closed.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 2. Chartered operator is refused.
+        {
+            let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let err = h.core.revoke_checked(rev_closed.clone(), false).unwrap_err();
+            assert_eq!(err.exit, 4, "{err:?}");
+            assert!(err.message.contains("local unsigned socket"), "{err:?}");
+        }
+
+        // 3. With presence, revoke succeeds.
+        let p1 = sign_act(&h, &key, "revoke", &rev_closed, SSH_SK_USER_PRESENCE_REQD, 1);
+        let mut rev_signed = rev_closed;
+        rev_signed["_presence"] = p1;
+        h.call("revoke", rev_signed).unwrap();
+
+        // 4. Removing v2 (the only closed same-scope row, leaving v1 open) -> refused without presence.
+        let rm_v2 = json!({"name": "ver-open", "version": 2});
+        let err = h.call("ritual_remove", rm_v2.clone()).unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+        assert!(err.message.contains(PRESENCE_HINT), "{err:?}");
+
+        // 5. Chartered operator is refused.
+        {
+            let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+            let err = h.core.ritual_remove_checked(rm_v2.clone(), false).unwrap_err();
+            assert_eq!(err.exit, 4, "{err:?}");
+            assert!(err.message.contains("local unsigned socket"), "{err:?}");
+        }
+
+        // 6. With presence, removing v2 succeeds.
+        let p2 = sign_act(&h, &key, "ritual_remove", &rm_v2, SSH_SK_USER_PRESENCE_REQD, 2);
+        let mut rm_signed = rm_v2;
+        rm_signed["_presence"] = p2;
+        h.call("ritual_remove", rm_signed).unwrap();
+    }
+
+    #[test]
+    fn all_scope_floor_raise_skips_read_tools_and_presence() {
+        let h = Home::new("");
+        let dir = h.root.join("all-raise");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        h.inscribe_def(
+            json!({
+                "ritual": "all-file",
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "a.txt", "text": "x"}}]
+            }),
+            false,
+        );
+        // Grant all file tools with hold=never before enrolling presence.
+        h.call("grant", json!({
+            "ritual": "all-file",
+            "scopes": [{"reagent": "file", "all": true}],
+            "on": {"root": root},
+            "hold": "never"
+        })).unwrap();
+
+        let key = TestSkKey::from_seed([66u8; 32], "ssh:summonr");
+        enroll_test_key(&h, &key);
+
+        // Raising via `--from file --all --hold always` must skip read tools and need no presence.
+        let raised = h.call("grant", json!({
+            "ritual": "all-file",
+            "scopes": [{"reagent": "file", "all": true}],
+            "on": {"root": root},
+            "hold": "always"
+        })).unwrap();
+        let granted = raised["granted"].as_array().unwrap();
+        assert!(granted.iter().any(|g| g["action"] == "write_text" && g["hold"] == "always"), "{raised}");
+        assert!(granted.iter().any(|g| g["action"] == "read_text" && g.get("hold").is_none()), "{raised}");
     }
 }

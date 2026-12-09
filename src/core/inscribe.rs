@@ -254,7 +254,7 @@ impl Core {
     /// epitaphs and the audit log are never touched: past runs keep their
     /// own copy of what ran, so they still read and verify. A tombstone per
     /// version keeps version numbers from ever being reused.
-    pub(super) fn ritual_remove(&self, p: Value) -> Result<Value, RpcErr> {
+    pub(super) fn ritual_remove_checked(&self, p: Value, presence_skipped: bool) -> Result<Value, RpcErr> {
         let p: requests::RitualRemove = decode(p)?;
         let name = p.name.as_str();
         let mut db = self.db.lock().unwrap();
@@ -385,15 +385,37 @@ impl Core {
 
         // Grants bound to content no remaining version has.
         let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
-        let removed_grants: Vec<(Grant, Option<String>)> = Store::grant_bindings(&tx, name)?
-            .into_iter()
-            .filter(|(_, hash)| match hash.as_deref() {
+        let all_bindings = Store::grant_bindings(&tx, name)?;
+        let mut removed_grants: Vec<(Grant, Option<String>)> = Vec::new();
+        let mut remaining_grants: Vec<Grant> = Vec::new();
+        for (grant, hash) in all_bindings {
+            let is_removed = match hash.as_deref() {
                 Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
                 None => kept.is_empty(),
-            })
-            .collect();
+            };
+            if is_removed {
+                removed_grants.push((grant, hash));
+            } else {
+                remaining_grants.push(grant);
+            }
+        }
+        let actor = audit::current_actor();
+        let removed_only: Vec<Grant> = removed_grants.iter().map(|(g, _)| g.clone()).collect();
+        if grants::removal_lowers_floor(&self.cfg, &removed_only, &remaining_grants) {
+            if !actor.starts_with("local:") {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    "removing a version whose approval floor still protects another grant requires the owner on the local unsigned socket",
+                ));
+            }
+            if presence_skipped {
+                return Err(RpcErr::new("not_authorized", 4, crate::presence::PRESENCE_HINT)
+                    .with(json!({"presence_required": true, "method": "ritual_remove"})));
+            }
+        }
         Self::org_authorize_grants(
-            &tx, &audit::current_actor(), "ritual_remove", name, removed_grants.iter().map(|(g, _)| g),
+            &tx, &actor, "ritual_remove", name, removed_grants.iter().map(|(g, _)| g),
         )?;
         for (grant, hash) in &removed_grants {
             tx.execute(

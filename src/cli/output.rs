@@ -66,6 +66,12 @@ pub(crate) fn grant_scope(grant: &Value) -> String {
             scope.push_str(&format!(" {clause} {key}={}", shell_word(&literal)));
         }
     }
+    if grant["hold"].as_str() == Some("always") {
+        scope.push_str(" hold=always");
+    }
+    if grant["open_targets"].as_bool() == Some(true) {
+        scope.push_str(" targets=open");
+    }
     scope
 }
 

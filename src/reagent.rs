@@ -721,6 +721,17 @@ pub fn tool_meta(
         targets,
     })
 }
+pub fn is_write_effect(
+    cfg: Option<&crate::util::Config>,
+    reagent_name: &str,
+    tool_name: &str,
+) -> bool {
+    !matches!(
+        tool_meta(cfg, reagent_name, tool_name).map(|m| m.effect),
+        Some("read" | "pure")
+    )
+}
+
 pub fn tools_of(name: &str) -> Vec<&'static str> {
     reagent(name)
         .map(|r| r.tools().iter().map(|t| t.name).collect())
@@ -834,6 +845,41 @@ fn validate_data_arguments(tool: &str, arguments: &Value, limit: usize) -> Resul
     crate::schema::check(&schema, arguments, "arguments")
 }
 
+/// Approval floor and open-target permission collected across every covering
+/// grant atom for an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorSeen {
+    pub hold: crate::ritual::Floor,
+    pub all_open: bool,
+    pub any: bool,
+    /// When true, `require` / `authorize_mcp` / `authorize_wasm` refuse
+    /// immediately if any covering grant has `hold == Floor::Always`.
+    pub refuse_always: bool,
+}
+
+impl Default for FloorSeen {
+    fn default() -> Self {
+        Self {
+            hold: crate::ritual::Floor::Never,
+            all_open: true,
+            any: false,
+            refuse_always: false,
+        }
+    }
+}
+
+impl FloorSeen {
+    pub fn record(&mut self, g: &Grant) {
+        self.hold = self.hold.max(g.hold);
+        self.all_open = self.all_open && g.open_targets;
+        self.any = true;
+    }
+
+    pub fn allows_open_target(&self) -> bool {
+        self.any && self.all_open
+    }
+}
+
 pub struct Authority<'a> {
     pub grants: &'a [Grant],
     pub deadline: Option<std::time::Instant>,
@@ -850,6 +896,9 @@ pub struct Authority<'a> {
     /// The current summon/run ID, used to bind recorded draws (`lot.draw`) to
     /// the run.
     pub summon_id: Option<&'a str>,
+    /// Optional collector recording the strictest floor and `open_targets`
+    /// across every grant atom covering each need checked by `authorize`.
+    pub floor: Option<&'a std::sync::Mutex<FloorSeen>>,
 }
 
 pub(crate) fn need(
@@ -868,16 +917,56 @@ pub(crate) fn need(
         action: action.into(),
         on: m(on),
         into: m(into),
+        ..Default::default()
     }
 }
 
-/// Refuse unless some grant covers `n`.
+/// Refuse unless some grant covers `n`. Records every covering grant in
+/// `auth.floor` when a collector is attached.
 pub(crate) fn require(auth: &Authority, n: Grant) -> Result<(), Fail> {
-    if auth.grants.iter().any(|g| g.covers(&n)) {
+    let mut matched = false;
+    for g in auth.grants {
+        if g.covers(&n) {
+            matched = true;
+            if let Some(collector) = auth.floor {
+                let mut seen = collector.lock().unwrap();
+                seen.record(g);
+                if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
+                    return Err(Fail::Denied(
+                        "operation matched a grant with hold=always during unheld execution".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if matched {
         Ok(())
     } else {
         Err(Fail::Denied(format!("no grant covers {}", n.describe())))
     }
+}
+
+/// Run `authorize` with a fresh collector and return the strictest floor and
+/// open-targets permission across every covering grant atom.
+pub fn floor_for(
+    mail_root: Option<&str>,
+    operation: &str,
+    args: &Value,
+    auth: &Authority,
+) -> Result<FloorSeen, Fail> {
+    let seen = std::sync::Mutex::new(FloorSeen::default());
+    let probe = Authority {
+        grants: auth.grants,
+        deadline: auth.deadline,
+        on_item: auth.on_item,
+        selected: auth.selected,
+        expected_digest: auth.expected_digest,
+        config: auth.config,
+        summon_id: auth.summon_id,
+        floor: Some(&seen),
+    };
+    authorize(mail_root, operation, args, &probe)?;
+    Ok(seen.into_inner().unwrap())
 }
 
 fn safe_name(s: &str, what: &str) -> Result<(), Fail> {
@@ -1160,7 +1249,22 @@ fn authorize_mcp(
     // A scope on an MCP tool is never checked against its arguments, so a
     // scoped grant (stored before scopes were refused, or narrowed from a
     // ritual's `requires`) authorizes nothing rather than everything.
-    if !matching.any(|g| g.on.is_empty() && g.into.is_empty()) {
+    let mut matched_unscoped = false;
+    for g in matching {
+        if g.on.is_empty() && g.into.is_empty() {
+            matched_unscoped = true;
+            if let Some(collector) = auth.floor {
+                let mut seen = collector.lock().unwrap();
+                seen.record(g);
+                if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
+                    return Err(Fail::Denied(
+                        "operation matched a grant with hold=always during unheld execution".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if !matched_unscoped {
         return Err(Fail::Denied(format!(
             "{reagent}.{tool} is only granted with a scope, and MCP grants cannot be scoped; \
              grant it without on/into"
@@ -1280,7 +1384,22 @@ fn authorize_wasm(
             "{reagent}.{tool} is not authorized by any grant"
         )));
     }
-    if !matching.any(|g| g.on.is_empty() && g.into.is_empty()) {
+    let mut matched_unscoped = false;
+    for g in matching {
+        if g.on.is_empty() && g.into.is_empty() {
+            matched_unscoped = true;
+            if let Some(collector) = auth.floor {
+                let mut seen = collector.lock().unwrap();
+                seen.record(g);
+                if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
+                    return Err(Fail::Denied(
+                        "operation matched a grant with hold=always during unheld execution".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if !matched_unscoped {
         return Err(Fail::Denied(format!(
             "{reagent}.{tool} is only granted with a scope, and wasm grants cannot be scoped; grant it without on/into"
         )));
@@ -1679,7 +1798,7 @@ mod tests {
             on_item: None,
             selected,
             expected_digest: None,
-            config: None, summon_id: None }
+            config: None, summon_id: None, floor: None }
     }
 
     #[test]
@@ -1862,7 +1981,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: None, summon_id: None };
+            config: None, summon_id: None, floor: None };
 
         // Nothing is readable before a search selects it.
         assert!(matches!(
@@ -1945,7 +2064,7 @@ mod tests {
             on_item: None,
             selected: &selected,
             expected_digest: None,
-            config: None, summon_id: None };
+            config: None, summon_id: None, floor: None };
         let check = |folder: &str| Check {
             observe: "mail.locate".into(),
             arguments: json!({"message": "002"}),
@@ -2001,7 +2120,7 @@ mod tests {
         let selected = Mutex::new(HashSet::from(["001".to_string()]));
         let args = json!({"message": "001", "folder": "Receipts"});
         let wrong = "0".repeat(64);
-        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: Some(&wrong), config: None , summon_id: None };
+        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: Some(&wrong), config: None, summon_id: None, floor: None };
         assert!(matches!(perform(r, "mail.move", &args, None, &auth, &crate::io::Live), Err(Fail::Stale { .. })));
         assert!(root.join("Inbox/001.eml").exists(), "a mismatched digest must not move");
         let right = target_digest(r, "mail.move", &args).unwrap().unwrap();
@@ -2037,6 +2156,7 @@ mod tests {
             expected_digest: None,
             config: Some(&cfg),
             summon_id: None,
+            floor: None,
         };
         let chunk = "a".repeat(40_000);
         let args = json!({"values": [chunk, chunk], "separator": ""});

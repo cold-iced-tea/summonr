@@ -195,6 +195,8 @@ impl Env {
             "worktree_add,hash_paths,apply_patch,status",
             "--on",
             "repo=demo",
+            "--hold",
+            "never",
             "--json",
         ]);
         self.ok_json(&[
@@ -206,6 +208,8 @@ impl Env {
             "write",
             "--on",
             "command=colab-worker",
+            "--hold",
+            "never",
             "--json",
         ]);
         self.ok_json(&[

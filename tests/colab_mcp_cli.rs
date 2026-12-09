@@ -487,8 +487,8 @@ impl Env {
         let (code, _, err) = env.summonr(&["inscribe", ritual_path.to_str().unwrap()]);
         assert_eq!(code, 0, "inscribe failed: {err}");
         for grant_args in [
-            vec!["allow", "colab-job", "--from", "colab_mcp", "--all"],
-            vec!["allow", "colab-job", "--from", "colab", "--all"],
+            vec!["allow", "colab-job", "--from", "colab_mcp", "--all", "--hold", "never"],
+            vec!["allow", "colab-job", "--from", "colab", "--all", "--hold", "never"],
             vec!["allow", "colab-job", "--from", "cmd", "--select", "read", "--on", "command=colab-bundle"],
         ] {
             let (code, _, err) = env.summonr(&grant_args);
@@ -771,7 +771,7 @@ fn colab_mcp_generic_tool_scrubs_connection_info_token() {
             .unwrap()
     };
     assert!(run_cmd(&["inscribe", ritual.to_str().unwrap()]).status.success());
-    assert!(run_cmd(&["allow", "scrub-test", "--from", "colab_mcp", "--all"]).status.success());
+    assert!(run_cmd(&["allow", "scrub-test", "--from", "colab_mcp", "--all", "--hold", "never"]).status.success());
 
     let cassette = root.join("scrub.cassette.json");
     let run_out = run_cmd(&["run", "scrub-test", "--record", cassette.to_str().unwrap(), "--wait", "--json"]);

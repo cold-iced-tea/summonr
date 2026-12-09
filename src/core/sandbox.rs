@@ -636,6 +636,7 @@ mod tests {
             expected_digest: None,
             config: Some(&sb_cfg),
             summon_id: None,
+            floor: None,
         };
         let io = crate::io::Sandboxed::new(std::sync::Arc::new(crate::io::Live));
         let out = crate::io::Io::call(

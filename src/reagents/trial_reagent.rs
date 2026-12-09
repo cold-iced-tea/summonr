@@ -111,7 +111,7 @@ mod tests {
         cfg.repos.get_mut("demo").unwrap().test = test.map(String::from);
         let grants = vec![reagent::need("trial", "run", &[], &[])];
         let selected = Mutex::new(HashSet::new());
-        let auth = Authority { grants: &grants, deadline, on_item: None, selected: &selected, expected_digest: None, config: Some(&cfg) , summon_id: None };
+        let auth = Authority { grants: &grants, deadline, on_item: None, selected: &selected, expected_digest: None, config: Some(&cfg) , summon_id: None, floor: None };
         Trial.call(None, "run", &json!({"repo": "demo"}), &auth)
     }
 
@@ -223,7 +223,7 @@ mod tests {
         demo.test_env = vec!["SSH_AUTH_SOCK".into()];
         let grants = vec![reagent::need("trial", "run", &[], &[])];
         let selected = Mutex::new(HashSet::new());
-        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(&cfg) , summon_id: None };
+        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(&cfg) , summon_id: None, floor: None };
         let out2 = Trial.call(None, "run", &json!({"repo": "demo"}), &auth).unwrap();
         let tail2 = out2["tail"].as_str().unwrap();
         assert_eq!(tail2, "GH=|AWS=|SSH=/tmp/fake-ssh-agent.sock", "allowlisted var missing: {tail2}");

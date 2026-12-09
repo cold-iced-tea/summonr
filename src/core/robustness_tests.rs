@@ -286,6 +286,7 @@ fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
         true,
         None,
         None,
+        &[],
     ).unwrap();
     assert!(c
         .petition_decide(json!({"ids":[id,id],"permit":true}))
@@ -336,6 +337,7 @@ fn concurrent_decisions_claim_once() {
         true,
         None,
         None,
+        &[],
     ).unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(3));
     let handles: Vec<_> = (0..2)
@@ -1024,7 +1026,7 @@ return: {{out: "${{steps.append.output}}"}}
         .unwrap();
     c.dispatch(
         "grant",
-        json!({"ritual": "append-fenced", "scopes": [{"reagent": "file", "select": ["append_jsonl", "read_text"]}], "on": {"root": root_s}}),
+        json!({"ritual": "append-fenced", "scopes": [{"reagent": "file", "select": ["append_jsonl", "read_text"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
@@ -1075,7 +1077,7 @@ return: {{out: "${{steps.append.output}}"}}
         .unwrap();
     c.dispatch(
         "grant",
-        json!({"ritual": "append-plain", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}}),
+        json!({"ritual": "append-plain", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
     let id2 = "s-interrupted-fence";
@@ -1154,7 +1156,7 @@ return: {{out: "${{steps.save.output}}"}}
         .unwrap();
     c.dispatch(
         "grant",
-        json!({"ritual": "idem-write", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root_s}}),
+        json!({"ritual": "idem-write", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
@@ -1266,7 +1268,7 @@ return: {{out: "${{steps.w.output}}"}}
     assert_eq!(pids.len(), 1);
     let pid = pids[0].as_str().unwrap().to_string();
 
-    // Permitting the authority petition grants the scope so invocation now succeeds.
+    // Permitting the authority petition grants the scope (with default floor `always`).
     c.dispatch("petition_decide", json!({"permit": true, "ids": [pid]}))
         .unwrap();
     let id = c.dispatch("invoke", json!({"target": "auth-pet"})).unwrap()["summon"]
@@ -1275,6 +1277,11 @@ return: {{out: "${{steps.w.output}}"}}
         .to_string();
     let done = c.dispatch("wait", json!({"summon": id, "timeout_ms": 5000})).unwrap();
     assert_eq!(done["outcome"], "returned", "{done}");
+    let write_pets = c.dispatch("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(write_pets.as_array().unwrap().len(), 1, "{write_pets}");
+    let wp = write_pets[0]["id"].as_str().unwrap().to_string();
+    c.dispatch("petition_decide", json!({"permit": true, "ids": [wp]}))
+        .unwrap();
     assert_eq!(std::fs::read_to_string(root.join("hi.txt")).unwrap(), "ok");
 
     drop(c);
@@ -1326,6 +1333,7 @@ fn operator_fence_reconciliation_and_petition_ttl_expiry() {
         true,
         None,
         None,
+        &[],
     ).unwrap();
     {
         let db = c.db.lock().unwrap();
@@ -1427,7 +1435,7 @@ return: {{ok: true}}
     c.dispatch("inscribe", json!({"path": dad_path.to_str().unwrap()})).unwrap();
     c.dispatch(
         "grant",
-        json!({"ritual": "dad", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}}),
+        json!({"ritual": "dad", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
@@ -1499,7 +1507,7 @@ return: {{ok: true}}
     c.dispatch("inscribe", json!({"path": r_path.to_str().unwrap()})).unwrap();
     c.dispatch(
         "grant",
-        json!({"ritual": "ticks", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}}),
+        json!({"ritual": "ticks", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
@@ -2212,8 +2220,8 @@ return: {{passed: "${{steps.t.output.passed}}", path: "${{steps.wt.output.path}}
     let rpath = h.root.join("write-path.yaml");
     std::fs::write(&rpath, ritual).unwrap();
     h.inscribe(&rpath, false);
-    h.call("grant", json!({"ritual": "write-path", "scopes": [{"reagent": "git", "select": ["worktree_add"]}, {"reagent": "trial", "select": ["run"]}]})).unwrap();
-    h.call("grant", json!({"ritual": "write-path", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": wt}})).unwrap();
+    h.call("grant", json!({"ritual": "write-path", "scopes": [{"reagent": "git", "select": ["worktree_add"]}, {"reagent": "trial", "select": ["run"]}], "hold": "never"})).unwrap();
+    h.call("grant", json!({"ritual": "write-path", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": wt}, "hold": "never"})).unwrap();
     let drill = |sandbox: &str| {
         let d = h.root.join(format!("d{}.yaml", sandbox.len()));
         std::fs::write(&d, format!("drill: wp\nritual: write-path\n{sandbox}cases:\n  - id: writes-and-tests\n    inputs: {{branch: drill/one}}\n    expect: {{result: {{passed: true}}}}\n")).unwrap();
@@ -2261,7 +2269,7 @@ return: {path: "${steps.wt.output.path}"}
     let rpath = h.root.join("leaves-no-worktree.yaml");
     std::fs::write(&rpath, ritual).unwrap();
     h.inscribe(&rpath, false);
-    h.call("grant", json!({"ritual": "leaves-no-worktree", "scopes": [{"reagent": "git", "select": ["worktree_add", "remove_worktree"]}]})).unwrap();
+    h.call("grant", json!({"ritual": "leaves-no-worktree", "scopes": [{"reagent": "git", "select": ["worktree_add", "remove_worktree"]}], "hold": "never"})).unwrap();
     let rec = h.run(json!({"target": "leaves-no-worktree", "args": {"branch": "tidy/one"}}));
     assert_eq!(rec["outcome"], "invalid", "the main failure stands: {rec}");
     assert!(rec["error"].as_str().unwrap().contains("already exists"));

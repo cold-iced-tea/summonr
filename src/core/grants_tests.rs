@@ -1303,3 +1303,1160 @@ steps:
         "{err:?}"
     );
 }
+
+#[test]
+fn new_write_grant_defaults_to_always() {
+    let home = Home::new("");
+    let dir = home.root.join("w-default");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(
+        json!({
+            "ritual": "writer",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "a.txt", "text": "hi"}}]
+        }),
+        false,
+    );
+    let resp = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "writer",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root}
+            }),
+        )
+        .unwrap();
+    assert_eq!(resp["granted"][0]["hold"], "always", "{resp}");
+    let listed = home.call("grant_list", json!({"ritual": "writer"})).unwrap();
+    assert_eq!(listed["grants"][0]["hold"], "always", "{listed}");
+}
+
+#[test]
+fn read_grant_refuses_a_floor() {
+    let home = Home::new("");
+    home.inscribe_def(definition("s"), false);
+    let err = home
+        .call(
+            "grant",
+            json!({
+                "ritual": NAME,
+                "scopes": [{"reagent": "mail", "select": ["search"]}],
+                "on": {"folder": "Inbox"},
+                "hold": "always"
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.exit, 2, "{err:?}");
+    assert!(err.message.contains("read") || err.message.contains("floor"), "{err:?}");
+}
+
+#[test]
+fn regrant_with_new_floor_replaces_row() {
+    let home = Home::new("");
+    let dir = home.root.join("regrant");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(
+        json!({
+            "ritual": "writer",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "a.txt", "text": "hi"}}]
+        }),
+        false,
+    );
+    let base = json!({
+        "ritual": "writer",
+        "scopes": [{"reagent": "file", "select": ["write_text"]}],
+        "on": {"root": root}
+    });
+    // Initial grant defaults to always.
+    home.call("grant", base.clone()).unwrap();
+    // Lower to never.
+    let mut lower = base.clone();
+    lower["hold"] = json!("never");
+    home.call("grant", lower).unwrap();
+
+    let rows: i64 = home
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM grants WHERE ritual='writer'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "re-granting with a new floor must replace the existing row");
+
+    let listed = home.call("grant_list", json!({"ritual": "writer"})).unwrap();
+    assert_eq!(listed["grants"].as_array().unwrap().len(), 1);
+    assert!(listed["grants"][0].get("hold").is_none() || listed["grants"][0]["hold"] == "never", "{listed}");
+
+    let floor_audit = home
+        .call("audit_list", json!({"action": "grant.floor"}))
+        .unwrap();
+    let entries = floor_audit.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{floor_audit}");
+    assert_eq!(entries[0]["detail"]["from"], "always", "{entries:?}");
+    assert_eq!(entries[0]["detail"]["to"], "never", "{entries:?}");
+
+    // Raise back to always.
+    let mut raise = base;
+    raise["hold"] = json!("always");
+    home.call("grant", raise).unwrap();
+    let rows_after: i64 = home
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM grants WHERE ritual='writer'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows_after, 1);
+}
+
+#[test]
+fn confirm_after_revision_keeps_floors_and_open_targets() {
+    let home = Home::new("");
+    let dir = home.root.join("confirm-floor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let def = |text: &str| {
+        json!({
+            "ritual": "rev-writer",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "a.txt", "text": text}}]
+        })
+    };
+    home.inscribe_def(def("v1"), false);
+    home.call(
+        "grant",
+        json!({
+            "ritual": "rev-writer",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "always",
+            "open_targets": true
+        }),
+    )
+    .unwrap();
+
+    // Revise the ritual.
+    home.inscribe_def(def("v2"), true);
+    let preview = home.call("grant_confirm", json!({"ritual": "rev-writer"})).unwrap();
+    assert_eq!(preview["pending"][0]["hold"], "always", "{preview}");
+    assert_eq!(preview["pending"][0]["open_targets"], true, "{preview}");
+    let new_hash = preview["hash"].as_str().unwrap().to_string();
+
+    let confirmed = home
+        .call("grant_confirm", json!({"ritual": "rev-writer", "expected_hash": new_hash}))
+        .unwrap();
+    assert_eq!(confirmed["approved"], true, "{confirmed}");
+    assert_eq!(confirmed["confirmed"][0]["hold"], "always", "{confirmed}");
+    assert_eq!(confirmed["confirmed"][0]["open_targets"], true, "{confirmed}");
+}
+
+#[test]
+fn familiar_cannot_lower_floor() {
+    let home = Home::new("");
+    let dir = home.root.join("fam-floor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(
+        json!({
+            "ritual": "writer",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "a.txt", "text": "hi"}}]
+        }),
+        false,
+    );
+    home.call(
+        "grant",
+        json!({
+            "ritual": "writer",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+
+    let err = home
+        .core
+        .dispatch_as(
+            "familiar:scribe",
+            &["writer".to_string()],
+            "grant",
+            json!({
+                "ritual": "writer",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root},
+                "hold": "never"
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.exit, 4, "{err:?}");
+}
+
+fn insert_legacy_grant(core: &Core, ritual: &str, hash: &str, g: &Grant) {
+    // Legacy v12 grant JSON has no `hold` or `open_targets` fields.
+    let mut legacy = g.clone();
+    legacy.hold = ritual::Floor::Never;
+    legacy.open_targets = false;
+    let raw = serde_json::to_string(&legacy).unwrap();
+    core.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, 100, ?3)",
+            params![ritual, raw, hash],
+        )
+        .unwrap();
+}
+
+fn run_migration_13(core: &Core) {
+    let mut db = core.db.lock().unwrap();
+    let tx = db.transaction().unwrap();
+    crate::core::add_grant_floors(&tx, &core.key, &core.cfg).unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn migration_learns_always_when_all_uses_held() {
+    let home = Home::new("");
+    let dir = home.root.join("mig-held");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    home.inscribe_def(
+        json!({
+            "ritual": "held-child",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                       "arguments": {"root": root, "path": "c.txt", "text": "x"}}]
+        }),
+        false,
+    );
+    home.inscribe_def(
+        json!({
+            "ritual": "held-parent",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "w1", "operation": "file.write_text", "hold": true,
+                 "arguments": {"root": root, "path": "p.txt", "text": "y"}},
+                {"id": "sub", "ritual": "held-child", "version": 1, "arguments": {}}
+            ]
+        }),
+        false,
+    );
+    let (_, hash, _) = home.core.load_ritual("held-parent", None).unwrap().unwrap();
+    let g = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    insert_legacy_grant(&home.core, "held-parent", &hash, &g);
+
+    run_migration_13(&home.core);
+
+    let grants = home.core.grants_for("held-parent", &hash).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].hold, ritual::Floor::Always);
+
+    let migrated = home.call("audit_list", json!({"action": "grant.floor_migrated"})).unwrap();
+    assert_eq!(migrated.as_array().unwrap().len(), 1, "{migrated}");
+    assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+}
+
+#[test]
+fn migration_leaves_never_when_mixed_and_reports_it() {
+    let home = Home::new("");
+    let dir = home.root.join("mig-mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // Mixed: one held write, one unheld write.
+    home.inscribe_def(
+        json!({
+            "ritual": "mixed-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "w1", "operation": "file.write_text", "hold": true,
+                 "arguments": {"root": root, "path": "a.txt", "text": "1"}},
+                {"id": "w2", "operation": "file.write_text",
+                 "arguments": {"root": root, "path": "b.txt", "text": "2"}}
+            ]
+        }),
+        false,
+    );
+    // Conditional hold.
+    home.inscribe_def(
+        json!({
+            "ritual": "cond-w",
+            "inputs": {"careful": {"type": "boolean"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "w", "operation": "file.write_text", "hold": "${inputs.careful}",
+                 "arguments": {"root": root, "path": "c.txt", "text": "3"}}
+            ]
+        }),
+        false,
+    );
+
+    let g = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    let (_, h_mix, _) = home.core.load_ritual("mixed-w", None).unwrap().unwrap();
+    let (_, h_cond, _) = home.core.load_ritual("cond-w", None).unwrap().unwrap();
+    insert_legacy_grant(&home.core, "mixed-w", &h_mix, &g);
+    insert_legacy_grant(&home.core, "cond-w", &h_cond, &g);
+
+    run_migration_13(&home.core);
+
+    assert_eq!(home.core.grants_for("mixed-w", &h_mix).unwrap()[0].hold, ritual::Floor::Never);
+    assert_eq!(home.core.grants_for("cond-w", &h_cond).unwrap()[0].hold, ritual::Floor::Never);
+
+    let reports = home.call("audit_list", json!({"action": "migration.report"})).unwrap();
+    let entries = reports.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{reports}");
+    let left_never = entries[0]["detail"]["left_never"].as_array().unwrap();
+    assert_eq!(left_never.len(), 2, "{reports}");
+    assert!(left_never.iter().any(|x| x["ritual"] == "mixed-w" && x["reason"] == "mixed_held_and_unheld"));
+    assert!(left_never.iter().any(|x| x["ritual"] == "cond-w" && x["reason"] == "conditional_hold"));
+    assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+}
+
+#[test]
+fn migration_uses_current_hash_only() {
+    let home = Home::new("");
+    let dir = home.root.join("mig-hash");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // v1 is held, v2 is unheld. Grant is on v1's hash only (suspended) + v2's hash.
+    home.inscribe_def(
+        json!({
+            "ritual": "evolved",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                       "arguments": {"root": root, "path": "a.txt", "text": "v1"}}]
+        }),
+        false,
+    );
+    let (_, h_v1, _) = home.core.load_ritual("evolved", Some(1)).unwrap().unwrap();
+    home.inscribe_def(
+        json!({
+            "ritual": "evolved",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                       "arguments": {"root": root, "path": "a.txt", "text": "v2"}}]
+        }),
+        true,
+    );
+    let (_, h_v2, _) = home.core.load_ritual("evolved", Some(2)).unwrap().unwrap();
+
+    let g = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    insert_legacy_grant(&home.core, "evolved", &h_v1, &g);
+    insert_legacy_grant(&home.core, "evolved", &h_v2, &g);
+
+    run_migration_13(&home.core);
+
+    // Only current hash (v2) row was rewritten in storage; old hash (v1) row stayed untouched.
+    let raw_v1: String = home
+        .core
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT grant_json FROM grants WHERE ritual='evolved' AND ritual_hash=?1",
+            params![h_v1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored_v1: Grant = serde_json::from_str(&raw_v1).unwrap();
+    assert_eq!(stored_v1.hold, ritual::Floor::Never);
+    assert_eq!(home.core.grants_for("evolved", &h_v2).unwrap()[0].hold, ritual::Floor::Always);
+    // And on the read side, B1 fail-closed merges the strictest floor across hashes.
+    assert_eq!(home.core.grants_for("evolved", &h_v1).unwrap()[0].hold, ritual::Floor::Always);
+}
+
+#[test]
+fn migration_sets_open_targets_for_confirmed_open_target_rituals() {
+    let home = Home::new("");
+    let dir = home.root.join("mig-open");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    home.inscribe_def(
+        json!({
+            "ritual": "open-r",
+            "model": "mock/keyword",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "ask", "model": {"prompt": "p", "schema": {"type": "object", "properties": {"p": {"type": "string"}}, "required": ["p"]}}},
+                {"id": "w", "operation": "file.write_text", "open_target": true,
+                 "arguments": {"root": root, "path": "f.txt", "text": "${steps.ask.output.p}"}}
+            ]
+        }),
+        false,
+    );
+    let (_, hash, _) = home.core.load_ritual("open-r", None).unwrap().unwrap();
+    let g = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    insert_legacy_grant(&home.core, "open-r", &hash, &g);
+
+    run_migration_13(&home.core);
+
+    let grants = home.core.grants_for("open-r", &hash).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert!(grants[0].open_targets, "confirmed open_target ritual must gain open_targets: true");
+    assert_eq!(grants[0].hold, ritual::Floor::Never);
+
+    // Running it succeeds without refusal.
+    let run = home.run(json!({"target": "open-r"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+}
+
+#[test]
+fn migration_is_idempotent() {
+    let home = Home::new("");
+    let dir = home.root.join("mig-idem");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    home.inscribe_def(
+        json!({
+            "ritual": "held-r",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                       "arguments": {"root": root, "path": "a.txt", "text": "x"}}]
+        }),
+        false,
+    );
+    home.inscribe_def(
+        json!({
+            "ritual": "mixed-r",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "w1", "operation": "file.write_text", "hold": true,
+                 "arguments": {"root": root, "path": "a.txt", "text": "1"}},
+                {"id": "w2", "operation": "file.write_text",
+                 "arguments": {"root": root, "path": "b.txt", "text": "2"}}
+            ]
+        }),
+        false,
+    );
+    let g = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    let (_, h1, _) = home.core.load_ritual("held-r", None).unwrap().unwrap();
+    let (_, h2, _) = home.core.load_ritual("mixed-r", None).unwrap().unwrap();
+    insert_legacy_grant(&home.core, "held-r", &h1, &g);
+    insert_legacy_grant(&home.core, "mixed-r", &h2, &g);
+
+    run_migration_13(&home.core);
+    let migrated_1 = home.call("audit_list", json!({"action": "grant.floor_migrated"})).unwrap();
+    let report_1 = home.call("audit_list", json!({"action": "migration.report"})).unwrap();
+
+    // Run migration 13 a second time: no duplicate rows, no duplicate audit entries.
+    run_migration_13(&home.core);
+    let migrated_2 = home.call("audit_list", json!({"action": "grant.floor_migrated"})).unwrap();
+    let report_2 = home.call("audit_list", json!({"action": "migration.report"})).unwrap();
+
+    assert_eq!(migrated_1, migrated_2);
+    assert_eq!(report_1, report_2);
+    assert_eq!(home.core.grants_for("held-r", &h1).unwrap().len(), 1);
+    assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+}
+
+#[test]
+fn behaviour_unchanged_after_migration() {
+    let home = Home::new("");
+    let dir = home.root.join("mig-behav");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    home.inscribe_def(
+        json!({
+            "ritual": "f-held",
+            "inputs": {"name": {"type": "string"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                       "arguments": {"root": root, "path": "${inputs.name}", "text": "h"}}]
+        }),
+        false,
+    );
+    home.inscribe_def(
+        json!({
+            "ritual": "f-unheld",
+            "inputs": {"name": {"type": "string"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "${inputs.name}", "text": "u"}}]
+        }),
+        false,
+    );
+    home.inscribe_def(
+        json!({
+            "ritual": "f-mixed",
+            "inputs": {"p1": {"type": "string"}, "p2": {"type": "string"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "w1", "operation": "file.write_text", "hold": true,
+                 "arguments": {"root": root, "path": "${inputs.p1}", "text": "m1"}},
+                {"id": "w2", "operation": "file.write_text",
+                 "arguments": {"root": root, "path": "${inputs.p2}", "text": "m2"}}
+            ]
+        }),
+        false,
+    );
+
+    let g = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    for name in ["f-held", "f-unheld", "f-mixed"] {
+        let (_, hash, _) = home.core.load_ritual(name, None).unwrap().unwrap();
+        insert_legacy_grant(&home.core, name, &hash, &g);
+    }
+
+    let snapshot = |tag: &str| {
+        let before_pets = home.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap().len();
+        home.run(json!({"target": "f-held", "args": {"name": format!("held-{tag}.txt")}}));
+        let held_wrote = dir.join(format!("held-{tag}.txt")).exists();
+        let after_held = home.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap().len();
+
+        home.run(json!({"target": "f-unheld", "args": {"name": format!("unheld-{tag}.txt")}}));
+        let unheld_wrote = dir.join(format!("unheld-{tag}.txt")).exists();
+        let after_unheld = home.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap().len();
+
+        home.run(json!({"target": "f-mixed", "args": {"p1": format!("mix1-{tag}.txt"), "p2": format!("mix2-{tag}.txt")}}));
+        let mix1_wrote = dir.join(format!("mix1-{tag}.txt")).exists();
+        let mix2_wrote = dir.join(format!("mix2-{tag}.txt")).exists();
+        let after_mixed = home.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap().len();
+
+        (
+            held_wrote,
+            after_held - before_pets,
+            unheld_wrote,
+            after_unheld - after_held,
+            mix1_wrote,
+            mix2_wrote,
+            after_mixed - after_unheld,
+        )
+    };
+
+    let before = snapshot("before");
+    run_migration_13(&home.core);
+    let after = snapshot("after");
+
+    assert_eq!(before, (false, 1, true, 0, false, true, 1));
+    assert_eq!(before, after, "migration 13 must not change held/unheld behaviour");
+}
+
+#[test]
+fn raised_floor_survives_version_rollback_and_read_side_strictest_across_hashes() {
+    let home = Home::new("");
+    let dir = home.root.join("rollback-floor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    let def = |text: &str| {
+        json!({
+            "ritual": "rb-writer",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "out.txt", "text": text}}]
+        })
+    };
+    home.inscribe_def(def("v1"), false);
+    let (_, h1, _) = home.core.load_ritual("rb-writer", Some(1)).unwrap().unwrap();
+    home.call(
+        "grant",
+        json!({
+            "ritual": "rb-writer",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never",
+            "open_targets": true
+        }),
+    )
+    .unwrap();
+
+    // Revise to v2 and confirm grants.
+    home.inscribe_def(def("v2"), true);
+    let preview = home.call("grant_confirm", json!({"ritual": "rb-writer"})).unwrap();
+    let h2 = preview["hash"].as_str().unwrap().to_string();
+    home.call("grant_confirm", json!({"ritual": "rb-writer", "expected_hash": h2}))
+        .unwrap();
+
+    // Raise floor to always and close open_targets on v2.
+    home.call(
+        "grant",
+        json!({
+            "ritual": "rb-writer",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "always",
+            "open_targets": false
+        }),
+    )
+    .unwrap();
+
+    // Remove v2 (rolling back to v1).
+    home.call("ritual_remove", json!({"name": "rb-writer", "version": 2}))
+        .unwrap();
+
+    // Effective grants for v1 must still have hold=always and open_targets=false.
+    let g_v1 = home.core.grants_for("rb-writer", &h1).unwrap();
+    assert_eq!(g_v1.len(), 1);
+    assert_eq!(g_v1[0].hold, ritual::Floor::Always);
+    assert!(!g_v1[0].open_targets);
+
+    // Running v1 must hold the write instead of executing it.
+    home.run(json!({"target": "rb-writer"}));
+    assert!(!dir.join("out.txt").exists(), "rollback must not lower raised floor");
+    let pets = home.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+
+    // Even if a stale hash row in storage has hold=never and open_targets=true
+    // alongside another hash row with hold=always and open_targets=false, read-side
+    // resolution takes the strictest floor and ANDs open_targets.
+    let stale_open = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        hold: ritual::Floor::Never,
+        open_targets: true,
+    };
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('rb-writer', ?1, 50, 'stale-hash')",
+            params![serde_json::to_string(&stale_open).unwrap()],
+        )
+        .unwrap();
+    let g_stale = home.core.grants_for("rb-writer", "stale-hash").unwrap();
+    assert_eq!(g_stale[0].hold, ritual::Floor::Always);
+    assert!(!g_stale[0].open_targets);
+}
+
+#[test]
+fn regrant_without_hold_keeps_prior_floor() {
+    let home = Home::new("");
+    let dir = home.root.join("keep-floor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(
+        json!({
+            "ritual": "keep-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "a.txt", "text": "ok"}}]
+        }),
+        false,
+    );
+    home.call(
+        "grant",
+        json!({
+            "ritual": "keep-w",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    // Re-grant with open_targets: true and NO `hold` field -> floor must stay `never`.
+    let resp = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "keep-w",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root},
+                "open_targets": true
+            }),
+        )
+        .unwrap();
+    assert!(resp["granted"][0].get("hold").is_none(), "omitting hold must preserve never: {resp}");
+    assert_eq!(resp["granted"][0]["open_targets"], true, "{resp}");
+}
+
+#[test]
+fn migration_unresolved_child_learns_nothing_and_mcp_read_stays_unfloored() {
+    let home = Home::new(
+        "mcp_reagents:\n  ext:\n    command: ['true']\n    tools:\n      fetch: {effect: read}\n",
+    );
+    let dir = home.root.join("mig-unres");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // 1. Ritual referencing a missing child ritual (inserted directly in storage).
+    let parent_def = crate::ritual::parse_file(&format!(
+        r#"
+ritual: orphan-parent
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root}"}}}}
+steps:
+  - id: w
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: "a.txt", text: "x"}}
+  - id: missing
+    ritual: vanished-child
+    version: 1
+    arguments: {{}}
+"#
+    ))
+    .unwrap();
+    let parent_json = crate::ritual::canonical_json(&parent_def);
+    let parent_hash = crate::util::sha256_hex(parent_json.as_bytes());
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES ('orphan-parent', 1, ?1, ?2, 1)",
+            params![parent_hash, parent_json],
+        )
+        .unwrap();
+    let g_write = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    insert_legacy_grant(&home.core, "orphan-parent", &parent_hash, &g_write);
+
+    // 2. Ritual with an MCP read tool marked hold: true.
+    let mcp_def = crate::ritual::parse_file(
+        r#"
+ritual: mcp-reader
+reagents:
+  ext: {select: [fetch]}
+requires:
+  - {reagent: ext, action: fetch}
+steps:
+  - id: f
+    operation: ext.fetch
+    hold: true
+    arguments: {}
+"#,
+    )
+    .unwrap();
+    let mcp_json = crate::ritual::canonical_json(&mcp_def);
+    let mcp_hash = crate::util::sha256_hex(mcp_json.as_bytes());
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO rituals (name, version, hash, def, created) VALUES ('mcp-reader', 1, ?1, ?2, 1)",
+            params![mcp_hash, mcp_json],
+        )
+        .unwrap();
+    let g_mcp = Grant {
+        reagent: "ext".into(),
+        action: "fetch".into(),
+        on: BTreeMap::new(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    insert_legacy_grant(&home.core, "mcp-reader", &mcp_hash, &g_mcp);
+
+    run_migration_13(&home.core);
+
+    // Unresolved child -> learned nothing (still never) and reported.
+    assert_eq!(
+        home.core.grants_for("orphan-parent", &parent_hash).unwrap()[0].hold,
+        ritual::Floor::Never
+    );
+    // MCP read tool classified via config -> never gets a floor.
+    assert_eq!(
+        home.core.grants_for("mcp-reader", &mcp_hash).unwrap()[0].hold,
+        ritual::Floor::Never
+    );
+    let reports = home.call("audit_list", json!({"action": "migration.report"})).unwrap();
+    let left_never = reports[0]["detail"]["left_never"].as_array().unwrap();
+    assert!(
+        left_never
+            .iter()
+            .any(|x| x["ritual"] == "orphan-parent" && x["reason"] == "unresolved_child"),
+        "{reports}"
+    );
+}
+
+#[test]
+fn grant_uses_cross_hash_effective_floor_and_rewrites_all_hashes() {
+    let home = Home::new("");
+    let dir = home.root.join("cross-hash");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    let def = |txt: &str| {
+        json!({
+            "ritual": "xh-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "a.txt", "text": txt}}]
+        })
+    };
+    home.inscribe_def(def("v1"), false);
+    let (_, h1, _) = home.core.load_ritual("xh-w", Some(1)).unwrap().unwrap();
+    home.inscribe_def(def("v2"), true);
+    let (_, h2, _) = home.core.load_ritual("xh-w", Some(2)).unwrap().unwrap();
+
+    // Inject h1 with hold=always and h2 with hold=never.
+    let g_always = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        hold: ritual::Floor::Always,
+        open_targets: false,
+    };
+    let g_never = Grant {
+        hold: ritual::Floor::Never,
+        ..g_always.clone()
+    };
+    {
+        let db = home.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('xh-w', ?1, 1, ?2)",
+            params![serde_json::to_string(&g_always).unwrap(), h1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('xh-w', ?1, 2, ?2)",
+            params![serde_json::to_string(&g_never).unwrap(), h2],
+        )
+        .unwrap();
+    }
+
+    // Re-granting h2 with open_targets: true (no --hold) must keep cross-hash `always`,
+    // never copy h2's stale `never` over h1's `always`.
+    let resp = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "xh-w",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root},
+                "open_targets": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(resp["granted"][0]["hold"], "always", "{resp}");
+    assert_eq!(resp["granted"][0]["open_targets"], true, "{resp}");
+    assert_eq!(home.core.grants_for("xh-w", &h1).unwrap()[0].hold, ritual::Floor::Always);
+    assert_eq!(home.core.grants_for("xh-w", &h2).unwrap()[0].hold, ritual::Floor::Always);
+
+    // None branch: remove h2's row (leaving only h1=always), then add h2 with hold=never.
+    // Non-local actor must be refused because cross-hash lowers_floor is true.
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM grants WHERE ritual='xh-w' AND ritual_hash=?1", params![h2])
+        .unwrap();
+    // To avoid pending_bindings conflict, test on a fresh v3 hash with no pending bindings?
+    // Actually pending_bindings sees h1, so re-granting on h1 after inserting a stale h_old=always:
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM grants WHERE ritual='xh-w'", [])
+        .unwrap();
+    home.core
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('xh-w', ?1, 1, NULL)",
+            params![serde_json::to_string(&g_always).unwrap()],
+        )
+        .unwrap();
+    {
+        let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+        let err = home
+            .call(
+                "grant",
+                json!({
+                    "ritual": "xh-w",
+                    "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                    "on": {"root": root},
+                    "hold": "never"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.exit, 4, "{err:?}");
+    }
+    // Local owner lowering in the None branch rewrites the other hash row too.
+    home.call(
+        "grant",
+        json!({
+            "ritual": "xh-w",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    assert_eq!(home.core.grants_for("xh-w", &h2).unwrap()[0].hold, ritual::Floor::Never);
+}
+
+#[test]
+fn grant_transaction_rechecks_pure_raise_when_presence_skipped() {
+    let home = Home::new("");
+    let dir = home.root.join("tx-recheck");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(
+        json!({
+            "ritual": "tx-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "a.txt", "text": "x"}}]
+        }),
+        false,
+    );
+    let raise_params = json!({
+        "ritual": "tx-w",
+        "scopes": [{"reagent": "file", "select": ["write_text"]}],
+        "on": {"root": root},
+        "hold": "always"
+    });
+    // No prior row at current hash -> presence_skipped=true MUST be refused inside the tx.
+    let err = home
+        .core
+        .grant_for_hash_checked(raise_params.clone(), None, true)
+        .unwrap_err();
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(err.message.contains(crate::presence::PRESENCE_HINT), "{err:?}");
+
+    // Now grant with hold=never; raising with presence_skipped=true succeeds.
+    home.call(
+        "grant",
+        json!({
+            "ritual": "tx-w",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    let ok = home
+        .core
+        .grant_for_hash_checked(raise_params, None, true)
+        .unwrap();
+    assert_eq!(ok["granted"][0]["hold"], "always", "{ok}");
+}
+
+#[test]
+fn raising_floor_on_open_target_ritual_needs_no_confirm() {
+    let home = Home::new("");
+    let dir = home.root.join("open-raise");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    home.inscribe_def(
+        json!({
+            "ritual": "open-raise-r",
+            "model": "mock/keyword",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "ask", "model": {"prompt": "p", "schema": {"type": "object", "properties": {"p": {"type": "string"}}, "required": ["p"]}}},
+                {"id": "w", "operation": "file.write_text", "open_target": true,
+                 "arguments": {"root": root, "path": "f.txt", "text": "${steps.ask.output.p}"}}
+            ]
+        }),
+        false,
+    );
+    // Initial grant requires confirm: true.
+    home.call(
+        "grant",
+        json!({
+            "ritual": "open-raise-r",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never",
+            "confirm": true
+        }),
+    )
+    .unwrap();
+    // Raising the floor on the existing atom must NOT require confirm: true!
+    let raised = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "open-raise-r",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root},
+                "hold": "always"
+            }),
+        )
+        .unwrap();
+    assert_eq!(raised["granted"][0]["hold"], "always", "{raised}");
+}
+
+#[test]
+fn migration_open_targets_propagates_across_two_versions_preserving_behaviour() {
+    let home = Home::new("");
+    let dir = home.root.join("mig-open-2v");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    let def = |tag: &str| {
+        json!({
+            "ritual": "open-2v",
+            "model": "mock/keyword",
+            "inputs": {"fname": {"type": "string"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "ask", "model": {"prompt": tag, "schema": {"type": "object", "properties": {"p": {"type": "string"}}, "required": ["p"]}}},
+                {"id": "w", "operation": "file.write_text", "open_target": true,
+                 "arguments": {"root": root, "path": "${inputs.fname}", "text": "${steps.ask.output.p}"}}
+            ]
+        })
+    };
+    home.inscribe_def(def("v1"), false);
+    let (_, h1, _) = home.core.load_ritual("open-2v", Some(1)).unwrap().unwrap();
+    home.inscribe_def(def("v2"), true);
+    let (_, h2, _) = home.core.load_ritual("open-2v", Some(2)).unwrap().unwrap();
+
+    let g = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        ..Default::default()
+    };
+    // Legacy grant rows exist on BOTH v1 and v2 hashes (neither has open_targets set yet).
+    insert_legacy_grant(&home.core, "open-2v", &h1, &g);
+    insert_legacy_grant(&home.core, "open-2v", &h2, &g);
+
+    run_migration_13(&home.core);
+
+    let effective = home.core.grants_for("open-2v", &h2).unwrap();
+    assert_eq!(effective.len(), 1);
+    assert!(effective[0].open_targets, "cross-hash AND must keep open_targets true after migration");
+    assert_eq!(effective[0].hold, ritual::Floor::Never);
+
+    // Running v2 succeeds unheld (writes file, zero petitions), identical to pre-migration.
+    let run = home.run(json!({"target": "open-2v", "args": {"fname": "after.txt"}}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    assert!(dir.join("after.txt").exists(), "open_target step must run unheld after migration");
+    assert!(home.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap().is_empty());
+}
+
+#[test]
+fn operator_cannot_lower_when_current_hash_is_never_and_other_hash_is_always() {
+    let home = Home::new("");
+    let dir = home.root.join("op-cross-lower");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    let def = |txt: &str| {
+        json!({
+            "ritual": "op-xh",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "a.txt", "text": txt}}]
+        })
+    };
+    home.inscribe_def(def("v1"), false);
+    let (_, h1, _) = home.core.load_ritual("op-xh", Some(1)).unwrap().unwrap();
+    home.inscribe_def(def("v2"), true);
+    let (_, h2, _) = home.core.load_ritual("op-xh", Some(2)).unwrap().unwrap();
+
+    let g_always = Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: BTreeMap::new(),
+        hold: ritual::Floor::Always,
+        open_targets: false,
+    };
+    let g_never = Grant {
+        hold: ritual::Floor::Never,
+        ..g_always.clone()
+    };
+    {
+        let db = home.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('op-xh', ?1, 1, ?2)",
+            params![serde_json::to_string(&g_always).unwrap(), h1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES ('op-xh', ?1, 2, ?2)",
+            params![serde_json::to_string(&g_never).unwrap(), h2],
+        )
+        .unwrap();
+    }
+
+    let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+    let err = home
+        .call(
+            "grant",
+            json!({
+                "ritual": "op-xh",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root},
+                "hold": "never"
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(err.message.contains("local unsigned socket"), "{err:?}");
+}

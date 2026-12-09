@@ -347,6 +347,7 @@ impl Core {
                             false,
                             None,
                             None,
+                            &[],
                         )?;
                         self.persisted(self.db.lock().unwrap().execute(
                             "UPDATE rite_stages SET gate_status='pending_owner', petition_id=?3, accepted=0 WHERE rite=?1 AND stage=?2",
@@ -853,7 +854,7 @@ stages:
             ("report-verify", "write"),
         ] {
             core.dispatch("inscribe", json!({"path":example.join("rituals").join(format!("{name}.yaml"))})).unwrap();
-            core.dispatch("grant", json!({"ritual":name,"scopes":[{"reagent":"cmd","select":[effect]}]})).unwrap();
+            core.dispatch("grant", json!({"ritual":name,"scopes":[{"reagent":"cmd","select":[effect]}],"hold":"never"})).unwrap();
         }
         for (rite, expected, count) in [
             ("flake-court", "order_sensitivity_on_both_revisions", 8),

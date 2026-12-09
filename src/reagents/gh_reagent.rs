@@ -226,6 +226,7 @@ fn pr_checks_wait(auth: &Authority, main: &Path, args: &Value) -> Result<Value, 
         expected_digest: auth.expected_digest,
         config: auth.config,
         summon_id: auth.summon_id,
+        floor: auth.floor,
     };
     let mut last_head = String::new();
     let mut last_checks = json!([]);
@@ -702,7 +703,7 @@ mod tests {
     fn call(cfg: &crate::util::Config, tool: &str, args: Value) -> Result<Value, Fail> {
         let grants: Vec<_> = TOOLS.iter().map(|t| reagent::need("gh", t.name, &[], &[])).collect();
         let selected = Mutex::new(HashSet::new());
-        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(cfg) , summon_id: None };
+        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(cfg) , summon_id: None, floor: None };
         Gh.call(None, tool, &args, &auth)
     }
 
