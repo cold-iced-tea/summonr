@@ -34,5 +34,8 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | Org mode: requests & review routing (Phase 3) | Out-of-scope calls in org mode are refused rather than routed as approval requests; digest-signed approvals and `org requests` are not built yet. |
 | Org mode: offline verification & revocation (Phase 4) | `signed_acts`, `org verify`, `org export`, signed revocations (`org revoke`), and `org recharter` are not built yet. |
 | Org mode: attestation, signed settings, UI, IdP (Phase 5) | Hardware-token custody attestation, admin-signed `config.yaml`, desktop org screens, and OIDC/SCIM issuance are not built yet. |
+| Binary `file.copy`, `file.move`, `file.write_bytes`, and `file.mkdir` | The `file` reagent writes bounded UTF-8 text (`file.write_text`, `file.append_jsonl`) and requires parent directories to exist beforehand. Binary file copies/moves and directory creation are not built yet. |
+| `data.parse_yaml` | `data` includes `data.parse_json`, but not a pure YAML parser. |
+| Native PDF text extraction and binary MIME-attachment parsing | `file.read_text` reads UTF-8 text and `sight.read_image` reads PNG/JPEG/WebP handles; extracting text from binary PDFs or base64 `.eml` attachments is not built yet. |
 
 One deliberate architectural choice: the core uses OS threads and blocking I/O rather than an async runtime. The socket protocol does not depend on it.

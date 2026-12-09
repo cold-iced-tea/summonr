@@ -1,0 +1,132 @@
+language_version: 1
+ritual: intake-digest
+description: Build one daily intake digest summarizing filed items, pending petitions, and items needing human triage, held for review before writing.
+window: {title: Intake digest, accent: "#2c5f6e"}
+inputs:
+  out: {type: string}
+  date: {type: string}
+  filed: {type: array, default: []}
+  waiting: {type: array, default: []}
+  needs_human: {type: array, default: []}
+  hold: {type: boolean, default: true, user_only: true}
+requires:
+  - {reagent: file, action: write_text, on: {root: "${inputs.out}"}}
+  - {reagent: file, action: stat, on: {root: "${inputs.out}"}}
+mana: {requests: 0, tool_calls: 25, time: 1m}
+steps:
+  - id: safe_date
+    operation: data.name_segment
+    arguments: {text: "${inputs.date}"}
+
+  - id: filed_count
+    operation: data.count
+    arguments: {value: "${inputs.filed}"}
+
+  - id: waiting_count
+    operation: data.count
+    arguments: {value: "${inputs.waiting}"}
+
+  - id: human_count
+    operation: data.count
+    arguments: {value: "${inputs.needs_human}"}
+
+  - id: has_filed
+    operation: data.compare
+    arguments: {operator: gt, left: "${steps.filed_count.output}", right: 0}
+
+  - id: has_waiting
+    operation: data.compare
+    arguments: {operator: gt, left: "${steps.waiting_count.output}", right: 0}
+
+  - id: has_human
+    operation: data.compare
+    arguments: {operator: gt, left: "${steps.human_count.output}", right: 0}
+
+  - id: filed_lines
+    operation: data.join
+    arguments: {values: "${inputs.filed}", separator: "\n- "}
+
+  - id: waiting_lines
+    operation: data.join
+    arguments: {values: "${inputs.waiting}", separator: "\n- "}
+
+  - id: human_lines
+    operation: data.join
+    arguments: {values: "${inputs.needs_human}", separator: "\n- "}
+
+  - id: filed_block
+    operation: data.select
+    arguments:
+      condition: "${steps.has_filed.output}"
+      then: "- ${steps.filed_lines.output}"
+      else: "_None._"
+
+  - id: waiting_block
+    operation: data.select
+    arguments:
+      condition: "${steps.has_waiting.output}"
+      then: "- ${steps.waiting_lines.output}"
+      else: "_None._"
+
+  - id: human_block
+    operation: data.select
+    arguments:
+      condition: "${steps.has_human.output}"
+      then: "- ${steps.human_lines.output}"
+      else: "_None._"
+
+  - id: body
+    operation: data.select
+    arguments:
+      condition: true
+      then: |-
+        # Hale & Ostrander — Daily Intake Digest (${steps.safe_date.output})
+
+        - **Filed:** ${steps.filed_count.output}
+        - **Waiting for approval:** ${steps.waiting_count.output}
+        - **Needs a human:** ${steps.human_count.output}
+
+        ## Filed
+        ${steps.filed_block.output}
+
+        ## Waiting for approval
+        ${steps.waiting_block.output}
+
+        ## Needs a human
+        ${steps.human_block.output}
+      else: ""
+
+  - id: digest_sha256
+    operation: data.sha256
+    arguments: {text: "${steps.body.output}"}
+
+  - id: write_digest
+    operation: file.write_text
+    hold: "${inputs.hold}"
+    arguments:
+      root: "${inputs.out}"
+      path: "digest-${steps.safe_date.output}.md"
+      text: "${steps.body.output}"
+    verify:
+      observe: file.stat
+      arguments:
+        root: "${inputs.out}"
+        path: "digest-${steps.safe_date.output}.md"
+      expect: {exists: true, sha256: "${steps.digest_sha256.output}"}
+
+  - id: digest_held
+    operation: data.get
+    arguments: {value: "${steps.write_digest.output}", path: "/held", default: null}
+
+  - id: digest_petition
+    operation: data.get
+    arguments: {value: "${steps.write_digest.output}", path: "/petition", default: null}
+
+return:
+  date: "${steps.safe_date.output}"
+  path: "digest-${steps.safe_date.output}.md"
+  filed_count: "${steps.filed_count.output}"
+  waiting_count: "${steps.waiting_count.output}"
+  needs_human_count: "${steps.human_count.output}"
+  held: "${steps.digest_held.output}"
+  petition: "${steps.digest_petition.output}"

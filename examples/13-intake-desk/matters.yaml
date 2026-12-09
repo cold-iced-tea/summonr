@@ -1,0 +1,40 @@
+# Synthetic matters registry for Hale & Ostrander (fictional law office).
+# All clients, parties, addresses, and matter IDs are invented for this example.
+firm: "Hale & Ostrander LLP"
+matters:
+  - id: ho-2026-014-kestrel-lease
+    client: "Kestrel Roastery LLC"
+    parties:
+      - "Kestrel Roastery LLC"
+      - "Aldergate Properties LP"
+    keywords:
+      - "commercial lease"
+      - "412 Alder St"
+      - "HVAC"
+      - "rent abatement"
+      - "security deposit"
+
+  - id: ho-2026-021-bramble-estate
+    client: "Estate of Thomas Bramble"
+    parties:
+      - "Miriam Bramble"
+      - "Owen Bramble"
+      - "Redwing Trust Co."
+    keywords:
+      - "probate"
+      - "codicil"
+      - "Cedar Creek parcel"
+      - "letters testamentary"
+      - "appraisal"
+
+  - id: ho-2026-033-veridian-supply
+    client: "Veridian Cold Chain Inc."
+    parties:
+      - "Veridian Cold Chain Inc."
+      - "Northstar Refrigeration Systems"
+    keywords:
+      - "PO-88412"
+      - "compressor warranty"
+      - "spoilage claim"
+      - "temperature excursion"
+      - "cold storage"

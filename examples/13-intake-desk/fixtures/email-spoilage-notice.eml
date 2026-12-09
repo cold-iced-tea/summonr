@@ -1,0 +1,29 @@
+From: Marcus Chen <mchen@veridiancoldchain.example>
+To: intake@haleostrander.example
+Date: Tue, 05 May 2026 14:32:10 -0700
+Subject: PO-88412 compressor failure and spoilage claim
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY-VERIDIAN-02"
+
+--BOUNDARY-VERIDIAN-02
+Content-Type: text/plain; charset="utf-8"
+
+Counsel,
+
+Unit #4 supplied by Northstar Refrigeration Systems under PO-88412 tripped
+at 02:15 UTC on May 3, causing a 6-hour temperature excursion in bay B.
+We are documenting a $18,450 spoilage claim under the compressor warranty.
+Temperature log attached.
+
+Marcus Chen
+Operations, Veridian Cold Chain Inc.
+
+--BOUNDARY-VERIDIAN-02
+Content-Type: text/csv; name="temp-log.csv"
+Content-Disposition: attachment; filename="temp-log.csv"
+
+timestamp_utc,bay,temp_c,threshold_c
+2026-05-03T02:00Z,B,-18.2,-15.0
+2026-05-03T04:00Z,B,-6.4,-15.0
+2026-05-03T08:00Z,B,-2.1,-15.0
+--BOUNDARY-VERIDIAN-02--
