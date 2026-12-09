@@ -886,11 +886,13 @@ impl Core {
                 tx.execute("DELETE FROM summons WHERE id=?1", params![id])
                     .map_err(storage_error)?;
             }
+            let mut pruned_ids = victims.clone();
+            pruned_ids.sort();
             self.audit_mutation(
                 &tx,
                 "elegy.pruned",
                 "summons",
-                json!({"days": args.days, "cutoff_ms": cutoff_ms, "pruned": victims.len()}),
+                json!({"days": args.days, "cutoff_ms": cutoff_ms, "pruned": victims.len(), "runs": pruned_ids}),
             )?;
             tx.commit().map_err(storage_error)?;
             victims
@@ -972,6 +974,10 @@ pub(crate) fn verify_evidence_bundle(
     // canonical SHA-256 hash, and Ed25519 signature.
     let audit_entries = body["audit_log"].as_array().cloned().unwrap_or_default();
     let unfiltered_start = body["window"]["from_ms"].is_null();
+    let unfiltered_end = body["window"]["to_ms"].is_null();
+    let mut audit_hashes: HashMap<i64, String> = HashMap::with_capacity(audit_entries.len());
+    let mut min_audit_seq: Option<i64> = None;
+    let mut max_audit_seq: Option<i64> = None;
     let mut expected_prev: Option<(i64, String)> = None;
     for entry in &audit_entries {
         let seq = entry["seq"].as_i64().unwrap_or(0);
@@ -1042,6 +1048,9 @@ pub(crate) fn verify_evidence_bundle(
                 format!("audit entry #{seq} signature verification failed"),
             ));
         }
+        audit_hashes.insert(seq, hash.to_string());
+        min_audit_seq = Some(min_audit_seq.map_or(seq, |m| m.min(seq)));
+        max_audit_seq = Some(max_audit_seq.map_or(seq, |m| m.max(seq)));
         expected_prev = Some((seq, hash.to_string()));
     }
 
@@ -1060,6 +1069,7 @@ pub(crate) fn verify_evidence_bundle(
     };
     let mut hashes = Vec::with_capacity(epitaphs.len());
     let mut expected_ep_prev: Option<(i64, String)> = None;
+    let mut prev_ep_audit_seq: Option<i64> = None;
     for ep in epitaphs {
         let link = ep["link"].as_str().unwrap_or("");
         let sig = ep["sig"].as_str().unwrap_or("");
@@ -1123,6 +1133,62 @@ pub(crate) fn verify_evidence_bundle(
                 15,
                 format!("epitaph #{seq} run column does not match signed body"),
             ));
+        }
+        // W-07: check anchored `audit_head` against verified `audit_log` entries.
+        if let Some(ah) = body_val.get("audit_head") {
+            let Some(aseq) = ah["seq"].as_i64().filter(|&s| s >= 0) else {
+                return Err(RpcErr::new(
+                    "verification_failed",
+                    15,
+                    format!("epitaph #{seq} audit_head has invalid seq"),
+                ));
+            };
+            let Some(ahash) = ah["hash"].as_str() else {
+                return Err(RpcErr::new(
+                    "verification_failed",
+                    15,
+                    format!("epitaph #{seq} audit_head has invalid hash"),
+                ));
+            };
+            if prev_ep_audit_seq.is_some_and(|p| aseq < p) {
+                return Err(RpcErr::new(
+                    "verification_failed",
+                    15,
+                    format!("epitaph #{seq} audit_head seq {aseq} regressed"),
+                ));
+            }
+            if aseq == 0 {
+                if ahash != ZEROS {
+                    return Err(RpcErr::new(
+                        "verification_failed",
+                        15,
+                        format!("epitaph #{seq} audit_head seq 0 must carry zero hash"),
+                    ));
+                }
+            } else {
+                let in_window = (unfiltered_start || min_audit_seq.is_some_and(|m| aseq >= m))
+                    && (unfiltered_end || max_audit_seq.is_some_and(|m| aseq <= m));
+                if let Some(stored) = audit_hashes.get(&aseq) {
+                    if stored != ahash {
+                        return Err(RpcErr::new(
+                            "verification_failed",
+                            15,
+                            format!(
+                                "epitaph #{seq} audit_head #{aseq} hash does not match bundle audit_log"
+                            ),
+                        ));
+                    }
+                } else if in_window {
+                    return Err(RpcErr::new(
+                        "verification_failed",
+                        15,
+                        format!(
+                            "epitaph #{seq} anchors audit_log #{aseq}, which is missing from bundle audit_log"
+                        ),
+                    ));
+                }
+            }
+            prev_ep_audit_seq = Some(aseq);
         }
         if crate::epitaph::hash(link) != hash {
             return Err(RpcErr::new(
