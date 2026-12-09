@@ -77,8 +77,8 @@ pub const CANONICAL_DAEMONS: [CanonicalDaemon; 7] = [
     },
     CanonicalDaemon {
         key: 3,
-        slug: "marbas",
-        name: "Marbas",
+        slug: "haagenti",
+        name: "Haagenti",
         role: "runs the forge",
         motif: ["  ╱^╲  ", " ▄███▄ ", "  ▀█▀  "],
         orbit: Orbit::ellipse(460.0, 410.0, -0.44, 2.20),
