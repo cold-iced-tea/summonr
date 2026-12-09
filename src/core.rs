@@ -774,7 +774,8 @@ impl Core {
             .map_err(|e| format!("cannot open the state database: {e}"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| startup_recovery(format!("cannot initialize state database: {e}")))?;
-        migrate_schema(&mut db)?;
+        let key = load_or_create_core_key(&paths)?;
+        migrate_schema(&mut db, &key, &cfg)?;
         db.execute(
             "INSERT INTO core_meta (key, value) VALUES ('last_written_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -813,7 +814,6 @@ impl Core {
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
-        let key = load_or_create_core_key(&paths)?;
         let resolved_agents = match &cfg.agents {
             Some(agents_cfg) => Some(Arc::new(agent_socket::ResolvedAgents::resolve(
                 agents_cfg,
@@ -1471,10 +1471,22 @@ impl Core {
         }
         let pinned_work = self.latest_pinned_work(&r.def.ritual, r.version)?;
         warnings.extend(pinned_work_warnings(&pinned_work));
+        let step_scopes = grants::step_scopes_for(&r.def, &self.resolver(), r.inputs.as_object(), self.cfg.max_depth());
+        let effects_json: Vec<Value> = r
+            .effects
+            .iter()
+            .map(|e| {
+                let mut obj = json!(e);
+                if let Some(floor) = grants::effect_floor(&r.grants, &e.step, &e.what, &e.effect, &step_scopes) {
+                    obj["floor"] = json!(floor);
+                }
+                obj
+            })
+            .collect();
         Ok(json!({
             "ritual": r.def.ritual, "version": r.version, "hash": r.hash,
             "inputs": r.inputs, "model": r.model, "settings": r.settings,
-            "bindings": bindings, "mana": r.def.mana, "effects": r.effects,
+            "bindings": bindings, "mana": r.def.mana, "effects": effects_json,
             "generation_caps": generation_caps,
             "context_windows": context_windows,
             "attunement": attunement,
@@ -1645,7 +1657,7 @@ impl Core {
             })?;
         }
         let presence_proof = p.as_object_mut().and_then(|obj| obj.remove("_presence"));
-        self.require_presence(method, &p, presence_proof)?;
+        let presence_skipped = self.require_presence(method, &p, presence_proof)?;
         let result = match method {
             "job_create" => self.job_create(p),
             "job_work" => self.job_work(p),
@@ -1879,12 +1891,12 @@ impl Core {
                 self.rituals()
             }
             "ritual_read" => self.ritual_read(p),
-            "ritual_remove" => self.ritual_remove(p),
-            "grant" => self.grant(p),
+            "ritual_remove" => self.ritual_remove_checked(p, presence_skipped),
+            "grant" => self.grant_for_hash_checked(p, None, presence_skipped),
             "grant_confirm" => self.grant_confirm(p),
             "grant_check" => self.grant_check(p),
             "grant_list" => self.grant_list(p),
-            "revoke" => self.revoke(p),
+            "revoke" => self.revoke_checked(p, presence_skipped),
             "assay" => self.assay(p),
             "assay_compare" => self.assay_compare(p),
             "compile" => self.compile(p),
@@ -2067,9 +2079,13 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
-fn migrate_schema(db: &mut Connection) -> Result<(), String> {
+fn migrate_schema(
+    db: &mut Connection,
+    key: &crate::keys::Keypair,
+    cfg: &Config,
+) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
     for (version, migrate) in [
         (1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
@@ -2099,6 +2115,17 @@ fn migrate_schema(db: &mut Connection) -> Result<(), String> {
         if current < version {
             migrate(&tx).map_err(|e| startup_recovery(format!("state migration {version} failed: {e}")))?;
             tx.pragma_update(None, "user_version", version).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+    }
+    // Migration 13 needs the core signing key (chained audit entries) and config (MCP/Wasm tool effects).
+    {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
+        if current < 13 {
+            add_grant_floors(&tx, key, cfg)
+                .map_err(|e| startup_recovery(format!("state migration 13 failed: {e}")))?;
+            tx.pragma_update(None, "user_version", 13i64).map_err(err)?;
         }
         tx.commit().map_err(err)?;
     }
@@ -2194,6 +2221,275 @@ fn create_ritual_removals_table(tx: &rusqlite::Transaction<'_>) -> Result<(), St
 /// An owner's correction of a denied petition: `{step, fields, by, at}`.
 fn record_petition_corrections(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "petitions", "correction", "TEXT")
+}
+
+#[derive(Default)]
+struct MigrationStepUsage {
+    unconditional_holds: usize,
+    conditional_holds: usize,
+    unheld: usize,
+    open_targets: usize,
+}
+
+fn collect_migration_usage(
+    tx: &rusqlite::Transaction<'_>,
+    steps: &[ritual::Step],
+    depth: u32,
+    visiting: &mut HashSet<(String, Option<u32>)>,
+    out: &mut std::collections::BTreeMap<(String, String), MigrationStepUsage>,
+    unresolved_child: &mut bool,
+) -> Result<(), String> {
+    const MAX_MIGRATION_DEPTH: u32 = 32;
+    for s in steps {
+        if let Some(op) = &s.operation {
+            if let Some((r, a)) = op.split_once('.') {
+                let entry = out.entry((r.to_string(), a.to_string())).or_default();
+                match &s.hold {
+                    Some(Value::Bool(true)) => entry.unconditional_holds += 1,
+                    None | Some(Value::Bool(false)) => entry.unheld += 1,
+                    Some(_) => entry.conditional_holds += 1,
+                }
+                if s.open_target {
+                    entry.open_targets += 1;
+                }
+            }
+        }
+        if let Some(v) = &s.verify {
+            if let Some((r, a)) = v.observe.split_once('.') {
+                out.entry((r.to_string(), a.to_string())).or_default().unheld += 1;
+            }
+        }
+        if let Some(child_name) = &s.ritual {
+            let key = (child_name.clone(), s.version);
+            if depth >= MAX_MIGRATION_DEPTH || visiting.contains(&key) {
+                *unresolved_child = true;
+            } else {
+                match Store::ritual_in(tx, child_name, s.version) {
+                    Ok(Some((_, _, child_def))) => {
+                        visiting.insert(key.clone());
+                        collect_migration_usage(
+                            tx,
+                            &child_def.steps,
+                            depth + 1,
+                            visiting,
+                            out,
+                            unresolved_child,
+                        )?;
+                        collect_migration_usage(
+                            tx,
+                            &child_def.finally,
+                            depth + 1,
+                            visiting,
+                            out,
+                            unresolved_child,
+                        )?;
+                        visiting.remove(&key);
+                    }
+                    Ok(None) | Err(_) => {
+                        *unresolved_child = true;
+                    }
+                }
+            }
+        }
+        for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+            collect_migration_usage(tx, sub, depth, visiting, out, unresolved_child)?;
+        }
+    }
+    Ok(())
+}
+
+/// Migration 13: record why petitions were held (`held_by`) and learn approval
+/// floors and `open_targets` on existing current-hash standing grants without
+/// changing behaviour.
+pub(crate) fn add_grant_floors(
+    tx: &rusqlite::Transaction<'_>,
+    key: &crate::keys::Keypair,
+    cfg: &Config,
+) -> Result<(), String> {
+    add_column(tx, "petitions", "held_by", "TEXT")?;
+
+    let latest_rituals: Vec<(String, String, String)> = {
+        let mut st = tx
+            .prepare(
+                "SELECT r.name, r.hash, r.def FROM rituals r
+                 WHERE r.version = (SELECT MAX(version) FROM rituals WHERE name = r.name)
+                 ORDER BY r.name",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+
+    let mut report_items: Vec<Value> = Vec::new();
+
+    for (ritual_name, current_hash, def_json) in latest_rituals {
+        let current_rows: Vec<(String, i64)> = {
+            let mut st = tx
+                .prepare(
+                    "SELECT grant_json, created FROM grants
+                     WHERE ritual = ?1 AND ritual_hash = ?2
+                     ORDER BY rowid",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = st
+                .query_map(params![ritual_name, current_hash], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        if current_rows.is_empty() {
+            continue;
+        }
+        let Ok(def) = serde_json::from_str::<Ritual>(&def_json) else {
+            continue;
+        };
+        let mut usage: std::collections::BTreeMap<(String, String), MigrationStepUsage> =
+            std::collections::BTreeMap::new();
+        let mut visiting = HashSet::new();
+        let mut unresolved_child = false;
+        collect_migration_usage(tx, &def.steps, 0, &mut visiting, &mut usage, &mut unresolved_child)?;
+        collect_migration_usage(tx, &def.finally, 0, &mut visiting, &mut usage, &mut unresolved_child)?;
+
+        if unresolved_child {
+            for (raw_json, _) in &current_rows {
+                if let Ok(grant) = serde_json::from_str::<Grant>(raw_json) {
+                    if reagent::is_write_effect(Some(cfg), &grant.reagent, &grant.action) {
+                        report_items.push(json!({
+                            "ritual": ritual_name,
+                            "hash": current_hash,
+                            "grant": grant.describe(),
+                            "reason": "unresolved_child",
+                        }));
+                    }
+                }
+            }
+            continue;
+        }
+
+        for (raw_json, created) in current_rows {
+            let Ok(grant) = serde_json::from_str::<Grant>(&raw_json) else {
+                continue;
+            };
+            if !reagent::is_write_effect(Some(cfg), &grant.reagent, &grant.action) {
+                continue;
+            }
+            let Some(u) = usage.get(&(grant.reagent.clone(), grant.action.clone())) else {
+                continue;
+            };
+            let mut updated = grant.clone();
+            if u.unconditional_holds > 0 && u.conditional_holds == 0 && u.unheld == 0 {
+                updated.hold = ritual::Floor::Always;
+            } else if u.unconditional_holds > 0 || u.conditional_holds > 0 {
+                let reason = if u.conditional_holds > 0 {
+                    "conditional_hold"
+                } else {
+                    "mixed_held_and_unheld"
+                };
+                report_items.push(json!({
+                    "ritual": ritual_name,
+                    "hash": current_hash,
+                    "grant": grant.describe(),
+                    "reason": reason,
+                }));
+            }
+            if u.open_targets > 0 {
+                updated.open_targets = true;
+                // Propagate `open_targets: true` to same-scope rows at every
+                // hash of this ritual so the cross-hash read-side AND does not
+                // cancel the confirmed open_target permission after upgrade.
+                let other_rows: Vec<(String, Option<String>, i64)> = {
+                    let mut st = tx
+                        .prepare(
+                            "SELECT grant_json, ritual_hash, created FROM grants
+                             WHERE ritual = ?1 AND ritual_hash IS NOT ?2",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = st
+                        .query_map(params![ritual_name, current_hash], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+                };
+                for (other_raw, other_hash, other_created) in other_rows {
+                    let Ok(mut other_grant) = serde_json::from_str::<Grant>(&other_raw) else {
+                        continue;
+                    };
+                    if other_grant.same_scope(&grant) && !other_grant.open_targets {
+                        other_grant.open_targets = true;
+                        let other_new =
+                            serde_json::to_string(&other_grant).map_err(|e| e.to_string())?;
+                        tx.execute(
+                            "DELETE FROM grants WHERE ritual = ?1 AND ritual_hash IS ?2 AND grant_json = ?3",
+                            params![ritual_name, other_hash, other_raw],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
+                            params![ritual_name, other_new, other_created, other_hash],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            if updated != grant {
+                let new_json = serde_json::to_string(&updated).map_err(|e| e.to_string())?;
+                tx.execute(
+                    "DELETE FROM grants WHERE ritual = ?1 AND ritual_hash = ?2 AND grant_json = ?3",
+                    params![ritual_name, current_hash, raw_json],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
+                    params![ritual_name, new_json, created, current_hash],
+                )
+                .map_err(|e| e.to_string())?;
+                audit::append_audit_tx(
+                    tx,
+                    key,
+                    "system:migration",
+                    "grant.floor_migrated",
+                    &ritual_name,
+                    "ok",
+                    &json!({
+                        "hash": current_hash,
+                        "from": grant,
+                        "to": updated,
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    if !report_items.is_empty() {
+        let already_reported: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_log WHERE action = 'migration.report' AND target = 'migration:13')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !already_reported {
+            audit::append_audit_tx(
+                tx,
+                key,
+                "system:migration",
+                "migration.report",
+                "migration:13",
+                "ok",
+                &json!({
+                    "migration": 13,
+                    "left_never": report_items,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {

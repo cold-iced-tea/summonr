@@ -538,6 +538,7 @@ impl Core {
             action: op_action.to_string(),
             on: BTreeMap::new(),
             into: BTreeMap::new(),
+            ..Default::default()
         };
         match self.org_allows(
             &ctx.actor_id,

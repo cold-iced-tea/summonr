@@ -11,7 +11,7 @@
     fn call(f: &Fixture, tool: &str, args: Value) -> Result<Value, Fail> {
         let grants = grants_all();
         let selected = Mutex::new(HashSet::new());
-        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(&f.cfg) , summon_id: None };
+        let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: None, config: Some(&f.cfg) , summon_id: None, floor: None };
         Git.call(None, tool, &args, &auth)
     }
 

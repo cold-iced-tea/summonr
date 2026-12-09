@@ -15,7 +15,7 @@ fn home(f: &Fixture, test: &str, extra: &str) -> Home {
     }
     for r in RITUALS {
         for reagent in ["git", "gh", "trial", "data"] {
-            let _ = h.call("grant", json!({"ritual": r, "scopes": [{"reagent": reagent, "all": true}]}));
+            let _ = h.call("grant", json!({"ritual": r, "scopes": [{"reagent": reagent, "all": true}], "hold": "never"}));
         }
     }
     h
@@ -43,7 +43,7 @@ fn trial_home(f: &Fixture) -> Home {
         "return": {"passed":"${steps.test.output.passed}"}
     }), false);
     h.call("grant", json!({
-        "ritual":"run-trial", "scopes":[{"reagent":"trial","select":["run"]}], "on":{"repo":"demo"}
+        "ritual":"run-trial", "scopes":[{"reagent":"trial","select":["run"]}], "on":{"repo":"demo"}, "hold":"never"
     })).unwrap();
     h
 }
@@ -89,7 +89,7 @@ fn replay_refuses_trial_even_with_recorded_success() {
     let selected = Mutex::new(HashSet::new());
     let auth = reagent::Authority {
         grants: &grants, deadline: None, on_item: None, selected: &selected,
-        expected_digest: None, config: Some(&h.core.cfg), summon_id: None };
+        expected_digest: None, config: Some(&h.core.cfg), summon_id: None, floor: None };
     let replay = crate::io::Replay::load(&cassette).unwrap();
     let refusal = crate::io::Io::call(&replay, None, "trial.run", &json!({"repo":"demo"}), &auth).unwrap_err();
     assert_eq!(refusal.message(), "not simulated: exec effect");

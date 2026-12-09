@@ -30,13 +30,14 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **invoke** (`run`) | Start a summon. |
 | **rehearse** | Resolve inputs, print declared effects, mana, and missing grants without running anything (`summonr rehearse`). |
 | **abstain** | A model step explicitly declining to decide; blocks downstream writes in its scope without failing the run. |
-| **petition** (`approval`) | A write step marked `hold: true` that pauses for the owner's explicit decision before executing. |
+| **petition** (`approval`) | A write step paused for the owner's explicit decision before executing, whether held by a grant's approval floor, the step's `hold:`, or a pact caller hold. |
+| **ward** (`approval floor`) | The owner's approval floor on a write grant atom (`warded always \| never` / `--hold always \| never`). Ritual text, revisions, and child rituals can never lower a floor. |
 | **permit** / **deny** | Approve or reject a pending petition; permitting re-checks grants and resource digests before running the write. |
 | **emend** (`correct`) | Deny a pending petition and record what the model's answer should have been; sealed with the denial and exported as a label. |
 | **verify** (command) | Check this core's epitaph chain, a chain mark, an exported receipt file, or a pact thread (`summonr verify`). |
 | **read-back check** (`verify:` step key) | A deterministic read-back after a write step that checks whether external state matches what was expected. |
 | **fence** | An external-effect write guard that prevents conflicting concurrent writes across overlapping runs. |
-| **unwarded_target** (`open_target`) | A step-level opt-out (`unwarded_target: true` / `open_target: true`) placing a write step's target outside the compile-time ward that normally keeps raw model output off write targets; shown in `preview` and `proposal show`, and requires `--confirm` on `allow`. |
+| **unwarded_target** (`open_target`) | A step-level opt-out (`unwarded_target: true` / `open_target: true`) placing a write step's target outside the compile-time ward that normally keeps raw model output off write targets; shown in `preview` and `proposal show`, requires `--confirm` on `allow`, and requires `--targets open` on every covering grant atom. |
 | **witness** | A peer core or RFC 3161 Time-Stamping Authority that externally anchors your epitaph chain head against rollback or truncation. |
 | **soul** / **bid** / **lethe** / **imbue** | Live session commands: system prompt (`soul`), bounded turn (`bid`/`ask`), trim history (`lethe`/`forget`), and mid-session setting/mana update (`imbue`). |
 | **elegy** (`record`) | The complete local record of a finished summon: inputs, model payloads, usage, effects, warnings, and result. |

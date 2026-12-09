@@ -210,9 +210,9 @@ sys.exit(1)
         let ritual_path = repo_root().join("rituals/repo/land.yaml");
         let (code, _, err) = env.summonr(&["inscribe", ritual_path.to_str().unwrap()]);
         assert_eq!(code, 0, "inscribe failed: {err}");
-        let (code, _, err) = env.summonr(&["allow", "land", "--from", "git", "--all"]);
+        let (code, _, err) = env.summonr(&["allow", "land", "--from", "git", "--all", "--hold", "never"]);
         assert_eq!(code, 0, "allow git failed: {err}");
-        let (code, _, err) = env.summonr(&["allow", "land", "--from", "gh", "--all"]);
+        let (code, _, err) = env.summonr(&["allow", "land", "--from", "gh", "--all", "--hold", "never"]);
         assert_eq!(code, 0, "allow gh failed: {err}");
         env
     }

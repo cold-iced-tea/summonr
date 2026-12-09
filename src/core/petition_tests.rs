@@ -675,3 +675,667 @@ fn permit_all_requires_snapshot_and_refuses_newer_petitions() {
     assert!(dir.join("one.txt").exists());
     assert!(dir.join("two.txt").exists());
 }
+
+#[test]
+fn floor_holds_unheld_step() {
+    let h = Home::new("");
+    let dir = h.root.join("floor-unheld");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "w-unheld",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "out.txt", "text": "hello"}}],
+            "return": {"v": "${steps.w.output}"}
+        }),
+        false,
+    );
+    // Default write grant has hold: always.
+    h.call(
+        "grant",
+        json!({"ritual": "w-unheld", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}}),
+    )
+    .unwrap();
+    let s = h.run(json!({"target": "w-unheld"}));
+    assert_eq!(s["outcome"], "returned", "{s}");
+    assert!(!dir.join("out.txt").exists(), "write must be held by floor");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]), "{pets}");
+    let pid = pets[0]["id"].as_str().unwrap().to_string();
+    permit(&h, &pid);
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt")).unwrap(), "hello");
+}
+
+#[test]
+fn floor_holds_after_revision_drops_step_hold() {
+    let h = Home::new("");
+    let dir = h.root.join("floor-rev");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "rev-drop",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                       "arguments": {"root": root, "path": "a.txt", "text": "v1"}}]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "rev-drop", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "always"}),
+    )
+    .unwrap();
+    // Revision drops `hold: true` completely.
+    h.inscribe_def(
+        json!({
+            "ritual": "rev-drop",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "a.txt", "text": "v2"}}]
+        }),
+        true,
+    );
+    let preview = h.call("grant_confirm", json!({"ritual": "rev-drop"})).unwrap();
+    let hash = preview["hash"].as_str().unwrap();
+    h.call("grant_confirm", json!({"ritual": "rev-drop", "expected_hash": hash})).unwrap();
+
+    h.run(json!({"target": "rev-drop"}));
+    assert!(!dir.join("a.txt").exists(), "floor must still hold after revision drops step hold");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]), "{pets}");
+}
+
+#[test]
+fn floor_holds_write_moved_into_child() {
+    let h = Home::new("");
+    let dir = h.root.join("floor-child");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "child-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "c.txt", "text": "from-child"}}]
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "parent-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "sub", "ritual": "child-w", "version": 1, "arguments": {}}]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "parent-w", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "always"}),
+    )
+    .unwrap();
+    h.run(json!({"target": "parent-w"}));
+    assert!(!dir.join("c.txt").exists(), "write moved into child must be held by parent's floor");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]), "{pets}");
+}
+
+#[test]
+fn same_child_two_parents_two_floors() {
+    let h = Home::new("");
+    let dir = h.root.join("two-parents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "shared-child",
+            "inputs": {"name": {"type": "string"}},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "${inputs.name}", "text": "ok"}}]
+        }),
+        false,
+    );
+    for parent in ["parent-strict", "parent-open"] {
+        h.inscribe_def(
+            json!({
+                "ritual": parent,
+                "inputs": {"name": {"type": "string"}},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [{"id": "sub", "ritual": "shared-child", "version": 1,
+                           "arguments": {"name": "${inputs.name}"}}]
+            }),
+            false,
+        );
+    }
+    h.call(
+        "grant",
+        json!({"ritual": "parent-strict", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "always"}),
+    )
+    .unwrap();
+    h.call(
+        "grant",
+        json!({"ritual": "parent-open", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "never"}),
+    )
+    .unwrap();
+
+    h.run(json!({"target": "parent-strict", "args": {"name": "strict.txt"}}));
+    assert!(!dir.join("strict.txt").exists(), "strict parent must hold child write");
+    assert_eq!(h.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap().len(), 1);
+
+    h.run(json!({"target": "parent-open", "args": {"name": "open.txt"}}));
+    assert_eq!(std::fs::read_to_string(dir.join("open.txt")).unwrap(), "ok");
+    assert_eq!(h.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn under_scope_atom_floor_applies() {
+    let h = Home::new("");
+    let parent_dir = h.root.join("workspace");
+    let sub_dir = parent_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let under = parent_dir.to_str().unwrap();
+    let root = sub_dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "under-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "x.txt", "text": "hi"}}]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "under-w", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"under": under}, "hold": "always"}),
+    )
+    .unwrap();
+    h.run(json!({"target": "under-w"}));
+    assert!(!sub_dir.join("x.txt").exists(), "under-scoped grant floor must hold");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]));
+}
+
+#[test]
+fn mcp_tool_floor_applies() {
+    let h = Home::new(
+        "mcp_reagents:\n  ext:\n    command: ['true']\n    tools:\n      send: {effect: write}\n",
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "mcp-w",
+            "reagents": {"ext": {"select": ["send"]}},
+            "requires": [{"reagent": "ext", "action": "send"}],
+            "steps": [{"id": "s", "operation": "ext.send", "arguments": {"to": "a@b"}}]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "mcp-w", "scopes": [{"reagent": "ext", "select": ["send"]}], "hold": "always"}),
+    )
+    .unwrap();
+    let run = h.run(json!({"target": "mcp-w"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["operation"], "ext.send");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]));
+}
+
+#[test]
+fn wasm_tool_floor_applies() {
+    let h = Home::new(
+        "wasm_reagents:\n  wmod:\n    module: /nonexistent.wasm\n    sha256: '0000000000000000000000000000000000000000000000000000000000000000'\n    tools:\n      act: {effect: write}\n",
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "wasm-w",
+            "reagents": {"wmod": {"select": ["act"]}},
+            "requires": [{"reagent": "wmod", "action": "act"}],
+            "steps": [{"id": "s", "operation": "wmod.act", "arguments": {"x": 1}}]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "wasm-w", "scopes": [{"reagent": "wmod", "select": ["act"]}], "hold": "always"}),
+    )
+    .unwrap();
+    let run = h.run(json!({"target": "wasm-w"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["operation"], "wmod.act");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]));
+}
+
+#[test]
+fn strictest_of_two_covering_atoms() {
+    let h = Home::new("");
+    let parent_dir = h.root.join("strictest");
+    let sub_dir = parent_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let under = parent_dir.to_str().unwrap();
+    let root = sub_dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "two-atoms",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "z.txt", "text": "hi"}}]
+        }),
+        false,
+    );
+    // Exact root has hold: never, broader `under` has hold: always. Strictest wins!
+    h.call(
+        "grant",
+        json!({"ritual": "two-atoms", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "never"}),
+    )
+    .unwrap();
+    h.call(
+        "grant",
+        json!({"ritual": "two-atoms", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"under": under}, "hold": "always"}),
+    )
+    .unwrap();
+    h.run(json!({"target": "two-atoms"}));
+    assert!(!sub_dir.join("z.txt").exists(), "strictest covering atom must hold");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]));
+}
+
+#[test]
+fn floor_on_undigestable_op_files_unbound_petition() {
+    let h = Home::new(
+        "mcp_reagents:\n  ext:\n    command: ['true']\n    tools:\n      fire: {effect: write}\n",
+    );
+    // Notice: no `unbound: true` in the ritual.
+    h.inscribe_def(
+        json!({
+            "ritual": "undigestable",
+            "reagents": {"ext": {"select": ["fire"]}},
+            "requires": [{"reagent": "ext", "action": "fire"}],
+            "steps": [{"id": "s", "operation": "ext.fire", "arguments": {"x": 1}}]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "undigestable", "scopes": [{"reagent": "ext", "select": ["fire"]}], "hold": "always"}),
+    )
+    .unwrap();
+    let run = h.run(json!({"target": "undigestable"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
+    assert_eq!(pets[0]["unbound"], true, "{pets}");
+    assert_eq!(pets[0]["requires_unbound"], true, "{pets}");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]), "{pets}");
+}
+
+#[test]
+fn simulated_floored_step_would_hold_no_petition() {
+    let h = Home::new("");
+    let dir = h.root.join("sim-floor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "sim-w",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "sim.txt", "text": "nope"}}]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "sim-w", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "always"}),
+    )
+    .unwrap();
+    let run = h.run(json!({"target": "sim-w", "simulate": true}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    assert!(!dir.join("sim.txt").exists());
+    let pets = h.call("petitions", json!({"status": "all"})).unwrap();
+    assert!(pets.as_array().unwrap().is_empty(), "simulated floored step must file no petition: {pets}");
+    let events = h.call("events", json!({"summon": run["id"]})).unwrap();
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "op" && e["data"]["would_hold"] == true),
+        "{events}"
+    );
+}
+
+#[test]
+fn open_target_step_refused_without_open_atom() {
+    let h = Home::new("");
+    let dir = h.root.join("open-tgt");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "open-w",
+            "model": "mock/keyword",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "ask", "model": {"prompt": "p", "schema": {"type": "object", "properties": {"p": {"type": "string"}}, "required": ["p"]}}},
+                {"id": "w", "operation": "file.write_text", "open_target": true,
+                 "arguments": {"root": root, "path": "fixed.txt", "text": "${steps.ask.output.p}"}}
+            ]
+        }),
+        false,
+    );
+    // Granted with confirm (for #77) and hold: never, but WITHOUT open_targets: true.
+    h.call(
+        "grant",
+        json!({
+            "ritual": "open-w",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never",
+            "confirm": true
+        }),
+    )
+    .unwrap();
+    let denied = h.run(json!({"target": "open-w"}));
+    assert_eq!(denied["outcome"], "failed", "{denied}");
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("this grant doesn't let a model choose the target; set targets open on the grant"),
+        "{denied}"
+    );
+    assert!(!dir.join("fixed.txt").exists());
+
+    // Now set open_targets: true -> allowed.
+    h.call(
+        "grant",
+        json!({
+            "ritual": "open-w",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never",
+            "open_targets": true,
+            "confirm": true
+        }),
+    )
+    .unwrap();
+    let ok = h.run(json!({"target": "open-w"}));
+    assert_eq!(ok["outcome"], "returned", "{ok}");
+    assert!(dir.join("fixed.txt").exists());
+}
+
+#[test]
+fn petition_records_held_by() {
+    let h = Home::new("");
+    let dir = h.root.join("held-by");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "both-hold",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text", "hold": true,
+                       "arguments": {"root": root, "path": "a.txt", "text": "x"}}]
+        }),
+        false,
+    );
+    // Both floor (always) and step (hold: true).
+    h.call(
+        "grant",
+        json!({"ritual": "both-hold", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "always"}),
+    )
+    .unwrap();
+    h.run(json!({"target": "both-hold"}));
+    let pets1 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets1[0]["held_by"], json!(["floor", "step"]), "{pets1}");
+
+    // Lower floor to never -> step only.
+    h.call(
+        "grant",
+        json!({"ritual": "both-hold", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "never"}),
+    )
+    .unwrap();
+    h.run(json!({"target": "both-hold"}));
+    let pets2 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets2[1]["held_by"], json!(["step"]), "{pets2}");
+}
+
+#[test]
+fn describe_shows_floor_per_effect_step() {
+    let h = Home::new("");
+    let dir = h.root.join("desc-floor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    h.inscribe_def(
+        json!({
+            "ritual": "desc-r",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": root}}
+            ],
+            "steps": [
+                {"id": "r", "operation": "file.read_text", "arguments": {"root": root, "path": "in.txt"}},
+                {"id": "w", "operation": "file.write_text", "arguments": {"root": root, "path": "out.txt", "text": "ok"}}
+            ]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "desc-r", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": root}}),
+    )
+    .unwrap();
+    let c = h.call("contract", json!({"name": "desc-r"})).unwrap();
+    let effs = c["effects"].as_array().unwrap();
+    let read_eff = effs.iter().find(|e| e["step"] == "r").unwrap();
+    let write_eff = effs.iter().find(|e| e["step"] == "w").unwrap();
+    assert!(read_eff.get("floor").is_none(), "read step has no floor: {read_eff}");
+    assert_eq!(write_eff["floor"], "always", "{write_eff}");
+
+    let p = h.call("rehearse", json!({"target": "desc-r"})).unwrap();
+    let p_write = p["effects"].as_array().unwrap().iter().find(|e| e["step"] == "w").unwrap();
+    assert_eq!(p_write["floor"], "always", "{p_write}");
+
+    // Lower floor to never -> describe shows "never".
+    h.call(
+        "grant",
+        json!({"ritual": "desc-r", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}, "hold": "never"}),
+    )
+    .unwrap();
+    let c2 = h.call("contract", json!({"name": "desc-r"})).unwrap();
+    let write_eff2 = c2["effects"].as_array().unwrap().iter().find(|e| e["step"] == "w").unwrap();
+    assert_eq!(write_eff2["floor"], "never", "{write_eff2}");
+}
+
+#[test]
+fn describe_floor_is_scoped_per_step() {
+    let h = Home::new("");
+    let dir_a = h.root.join("scope-a");
+    let dir_b = h.root.join("scope-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let root_a = dir_a.to_str().unwrap();
+    let root_b = dir_b.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "two-scopes",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "write_text", "on": {"root": root_a}},
+                {"reagent": "file", "action": "write_text", "on": {"root": root_b}}
+            ],
+            "steps": [
+                {"id": "wa", "operation": "file.write_text", "arguments": {"root": root_a, "path": "a.txt", "text": "1"}},
+                {"id": "wb", "operation": "file.write_text", "arguments": {"root": root_b, "path": "b.txt", "text": "2"}}
+            ]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "two-scopes", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root_a}, "hold": "always"}),
+    )
+    .unwrap();
+    h.call(
+        "grant",
+        json!({"ritual": "two-scopes", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root_b}, "hold": "never"}),
+    )
+    .unwrap();
+
+    for resp in [
+        h.call("contract", json!({"name": "two-scopes"})).unwrap(),
+        h.call("rehearse", json!({"target": "two-scopes"})).unwrap(),
+    ] {
+        let effs = resp["effects"].as_array().unwrap();
+        let wa = effs.iter().find(|e| e["step"] == "wa").unwrap();
+        let wb = effs.iter().find(|e| e["step"] == "wb").unwrap();
+        assert_eq!(wa["floor"], "always", "{resp}");
+        assert_eq!(wb["floor"], "never", "{resp}");
+    }
+}
+
+#[test]
+fn mail_move_noop_fails_closed_and_live_auth_refuses_always_during_unheld_call() {
+    // 1. mail.move when src == dest skips require() in mail_authorize, so
+    //    floor_for sees any == false. Run::operation must fail closed and hold it.
+    let (h, mail) = Home::triage();
+    h.inscribe_def(
+        json!({
+            "ritual": "move-same",
+            "reagents": {"mail": {"select": ["search", "move"]}},
+            "requires": [
+                {"reagent": "mail", "action": "search", "on": {"folder": "Inbox"}},
+                {"reagent": "mail", "action": "move", "on": {"folder": "Inbox"}, "into": {"folder": "Inbox"}}
+            ],
+            "steps": [
+                {"id": "s", "operation": "mail.search", "arguments": {"folder": "Inbox"}},
+                {"id": "m", "operation": "mail.move", "arguments": {"message": "001", "folder": "Inbox"}}
+            ]
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "move-same", "scopes": [{"reagent": "mail", "select": ["search"]}], "on": {"folder": "Inbox"}}),
+    )
+    .unwrap();
+    h.call(
+        "grant",
+        json!({"ritual": "move-same", "scopes": [{"reagent": "mail", "select": ["move"]}], "on": {"folder": "Inbox"}, "into": {"folder": "Inbox"}, "hold": "never"}),
+    )
+    .unwrap();
+    let run = h.run(json!({"target": "move-same"}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+    let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1, "any==false write must fail closed as held: {pets}");
+    assert_eq!(pets[0]["held_by"], json!(["floor"]), "{pets}");
+    drop(mail);
+
+    // 2. Live auth guard: calling reagent::call with refuse_always=true against a
+    //    hold=always grant must refuse before writing to disk.
+    let dir = h.root.join("live-guard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let grants = vec![crate::ritual::Grant {
+        reagent: "file".into(),
+        action: "write_text".into(),
+        on: [("root".into(), root.into())].into(),
+        into: std::collections::BTreeMap::new(),
+        hold: crate::ritual::Floor::Always,
+        open_targets: false,
+    }];
+    let selected = std::sync::Mutex::new(std::collections::HashSet::new());
+    let live_floor = std::sync::Mutex::new(crate::reagent::FloorSeen {
+        refuse_always: true,
+        ..crate::reagent::FloorSeen::default()
+    });
+    let auth = crate::reagent::Authority {
+        grants: &grants,
+        deadline: None,
+        on_item: None,
+        selected: &selected,
+        expected_digest: None,
+        config: None,
+        summon_id: None,
+        floor: Some(&live_floor),
+    };
+    let res = crate::reagent::call(
+        None,
+        "file",
+        "write_text",
+        &json!({"root": root, "path": "raced.txt", "text": "nope"}),
+        &auth,
+    );
+    assert!(matches!(res, Err(crate::reagent::Fail::Denied(_))), "{res:?}");
+    assert!(!dir.join("raced.txt").exists(), "live guard must stop write before touching disk");
+}
+
+#[test]
+fn simulated_open_target_without_grant_keeps_io_refusal() {
+    let h = Home::new("");
+    let dir = h.root.join("sim-open-nogrant");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let draft = json!({
+        "ritual": "open-draft",
+        "model": "mock/keyword",
+        "reagents": {"file": {"select": ["write_text"]}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "steps": [
+            {"id": "ask", "model": {"prompt": "p", "schema": {"type": "object", "properties": {"p": {"type": "string"}}, "required": ["p"]}}},
+            {"id": "w", "operation": "file.write_text", "open_target": true,
+             "arguments": {"root": root, "path": "x.txt", "text": "${steps.ask.output.p}"}}
+        ],
+        "return": {"ok": true}
+    });
+    let drill = json!({
+        "drill": "d",
+        "ritual": "open-draft",
+        "cases": [{
+            "id": "c1",
+            "inputs": {},
+            "model": {"ask": [{"p": "hi"}]},
+            "expect": {"outcome": "returned"}
+        }]
+    });
+    let out = h
+        .call(
+            "drill_draft",
+            json!({
+                "definition": serde_json::to_string(&draft).unwrap(),
+                "cases": serde_json::to_string(&drill).unwrap(),
+            }),
+        )
+        .unwrap();
+    let err = out["cases"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("file.write_text") && err.contains("refused") && !err.contains("set targets open"),
+        "draft drill must keep its own IO refusal rather than open-target error: {out}"
+    );
+}

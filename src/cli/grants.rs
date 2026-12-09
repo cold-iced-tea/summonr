@@ -180,6 +180,14 @@ pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 
                 if op.verb == "grant" && op.confirm {
                     body["confirm"] = json!(true);
                 }
+                if op.verb == "grant" {
+                    if let Some(hold) = op.hold {
+                        body["hold"] = json!(hold);
+                    }
+                    if let Some(open) = op.open_targets {
+                        body["open_targets"] = json!(open);
+                    }
+                }
                 client.call(&op.verb, body)
             });
             finish(res, json_out, |d| {
@@ -199,6 +207,15 @@ pub(crate) fn grant_or_revoke_command(op: &Op, client: &mut rpc::Client) -> i32 
                         s(g, "reagent"),
                         s(g, "action"),
                         paint(Ink::Dim, &cli::output::grant_scope(g))
+                    );
+                }
+                if op.verb == "grant" && items.iter().any(|g| g["hold"].as_str() == Some("always")) {
+                    println!(
+                        "  {}",
+                        paint(
+                            Ink::Dim,
+                            &format!("lower with: summonr allow {} … --hold never (needs presence)", s(d, "ritual"))
+                        )
                     );
                 }
                 if let Some(open) = d["open_target_steps"].as_array().filter(|a| !a.is_empty()) {

@@ -867,6 +867,7 @@ impl Run {
                             expected_digest: None,
                             config: Some(&self.core.cfg),
                             summon_id: Some(&self.id),
+                            floor: None,
                         };
                         reagent::adopt(&op.operation, &scope.frames[0].steps[&id].output, &auth);
                     }
@@ -1053,7 +1054,7 @@ impl Run {
             }),
             None => None,
         };
-        let hold = match &s.hold {
+        let step_hold = match &s.hold {
             None => false,
             Some(h) => match render(h.clone(), scope)? {
                 Value::Bool(b) => b,
@@ -1080,15 +1081,63 @@ impl Run {
                 }
             },
         };
-        let tag = pact.filter(|_| hold || caller_hold).map(|(tag, _)| (tag, hold, caller_hold));
-        let hold = hold || caller_hold;
+        let is_write = !matches!(effect, "read" | "pure");
+        let simulated_io = self.io.simulates(op, Some(&self.core.cfg));
+        let (floor_seen, floor_denied_in_sim) = if is_write {
+            let probe_auth = Authority {
+                grants: &grants,
+                deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
+                on_item: None,
+                selected: &self.selected,
+                expected_digest: None,
+                config: Some(&self.core.cfg),
+                summon_id: Some(&self.id),
+                floor: None,
+            };
+            match reagent::floor_for(self.core.cfg.mail_root.as_deref(), op, &args, &probe_auth) {
+                Ok(seen) => (seen, false),
+                // Under simulated/draft IO, let the IO layer produce its own
+                // refusal (e.g. draft-drill refusal) when no grant covers the op.
+                Err(Fail::Denied(_)) if simulated_io => (reagent::FloorSeen::default(), true),
+                Err(e) => return Err(e),
+            }
+        } else {
+            (reagent::FloorSeen::default(), false)
+        };
+        if is_write && !floor_denied_in_sim && s.open_target && !floor_seen.allows_open_target() {
+            return Err(Fail::Denied(
+                "this grant doesn't let a model choose the target; set targets open on the grant"
+                    .into(),
+            ));
+        }
+        // Fail closed: a write whose floor probe recorded no covering grant
+        // (`!any`) is held rather than treated as `never`.
+        let floor_hold = is_write
+            && !floor_denied_in_sim
+            && (floor_seen.hold == crate::ritual::Floor::Always || !floor_seen.any);
+        let mut held_by: Vec<&'static str> = Vec::new();
+        if floor_hold {
+            held_by.push("floor");
+        }
+        if step_hold {
+            held_by.push("step");
+        }
+        if caller_hold {
+            held_by.push("pact_caller");
+        }
+        let callee_hold = step_hold || floor_hold;
+        let tag = pact
+            .filter(|_| callee_hold || caller_hold)
+            .map(|(tag, _)| (tag, callee_hold, caller_hold));
+        let hold = callee_hold || caller_hold;
         // A simulated run never files a petition: the held write is
         // authorized and recorded as simulated, with `would_hold`.
-        let would_hold = hold && self.io.simulates(op, Some(&self.core.cfg));
+        let would_hold = hold && simulated_io;
         if hold && !would_hold {
             return self.hold_operation(
                 s, sid, op, effect, &args, check.as_ref(), &grants,
                 tag.as_ref().map(|(t, callee, caller)| (t, *callee, *caller)),
+                &held_by,
                 scope,
             );
         }
@@ -1102,6 +1151,10 @@ impl Run {
             }
             Ok(())
         };
+        let live_floor = std::sync::Mutex::new(reagent::FloorSeen {
+            refuse_always: is_write && !hold && !simulated_io,
+            ..reagent::FloorSeen::default()
+        });
         let auth = Authority {
             grants: &grants,
             deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
@@ -1110,9 +1163,13 @@ impl Run {
             expected_digest: None,
             config: Some(&self.core.cfg),
             summon_id: Some(&self.id),
+            floor: if is_write && !hold && !simulated_io {
+                Some(&live_floor)
+            } else {
+                None
+            },
         };
         self.check_live()?;
-        let is_write = !matches!(effect, "read" | "pure");
         let fence_key = if is_write && !self.io.simulates(op, Some(&self.core.cfg)) {
             reagent::authorize(self.core.cfg.mail_root.as_deref(), op, &args, &auth)?;
             self.check_live()?;
@@ -1196,6 +1253,7 @@ impl Run {
         check: Option<&reagent::Check>,
         grants: &[Grant],
         tag: Option<(&crate::core::pacts::PactTag, bool, bool)>,
+        held_by: &[&str],
         scope: &mut Scope,
     ) -> Result<Value, Fail> {
         let deadline = self.meters.iter().filter_map(|m| m.deadline).min();
@@ -1211,6 +1269,7 @@ impl Run {
                 expected_digest: None,
                 config: Some(&self.core.cfg),
                 summon_id: Some(&self.id),
+                floor: None,
             },
         )?;
         self.check_live()?;
@@ -1230,7 +1289,8 @@ impl Run {
             )),
         })?;
         let unbound = digest.is_none();
-        if unbound && !s.unbound {
+        let floor_held = held_by.contains(&"floor");
+        if unbound && !s.unbound && !floor_held {
             return Err(Fail::Invalid(format!(
                 "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
             )));
@@ -1258,15 +1318,16 @@ impl Run {
                 &Value::Object(because),
                 grants,
                 digest.as_deref(),
-                unbound,
+                s.unbound,
                 tag,
                 s.petition_ttl,
+                held_by,
             )
             .map_err(|e| Fail::Failed(e.message))?;
         self.emit(
             "held",
             format!("{op} {} held as petition {pid}", brief(args)),
-            json!({"step": sid, "petition": pid, "operation": op, "arguments": args, "state": "held", "unbound": unbound}),
+            json!({"step": sid, "petition": pid, "operation": op, "arguments": args, "state": "held", "unbound": unbound, "held_by": held_by}),
         );
         scope
             .frames
@@ -1507,6 +1568,7 @@ impl Run {
                 expected_digest: None,
                 config: Some(&self.core.cfg),
                 summon_id: Some(&self.id),
+                floor: None,
             };
             reagent::authorize(
                 self.core.cfg.mail_root.as_deref(),

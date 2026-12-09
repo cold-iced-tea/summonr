@@ -224,8 +224,9 @@ fn only_the_owner_may_remove() {
     assert_eq!(err.exit, 4, "{err:?}");
     assert_eq!(versions(&h, RECEIPT), [1]);
 
-    // Classified with the other power-reducing owner acts.
-    assert!(!super::presence::method_requires_presence("ritual_remove", &json!({"name": RECEIPT})));
+    // Both `ritual_remove` and `revoke` are Conditional (fail-closed without DB;
+    // open at runtime when they do not lower any approval floor).
+    assert!(super::presence::method_requires_presence("ritual_remove", &json!({"name": RECEIPT})));
     assert_eq!(
         super::presence::method_requires_presence("ritual_remove", &json!({})),
         super::presence::method_requires_presence("revoke", &json!({})),

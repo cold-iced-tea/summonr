@@ -323,7 +323,7 @@ pub(super) fn callee_home_with(source: &str) -> Home {
     let file = h.root.join("move-one.yaml");
     std::fs::write(&file, source).unwrap();
     h.inscribe(&file, false);
-    h.call("grant", json!({"ritual": "move-one", "scopes": [{"reagent": "mail", "all": true}], "on": {"folder": "Inbox"}})).unwrap();
+    h.call("grant", json!({"ritual": "move-one", "scopes": [{"reagent": "mail", "all": true}], "on": {"folder": "Inbox"}, "hold": "never"})).unwrap();
     h.call("grant", json!({"ritual": "move-one", "scopes": [{"reagent": "mail", "select": ["locate"]}]})).unwrap();
     h
 }

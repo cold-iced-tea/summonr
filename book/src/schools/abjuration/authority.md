@@ -28,12 +28,34 @@ summonr allow tidy-note --confirm --hash <NEW_HASH>
 
 Removing a saved ritual with `summonr unsave NAME` (`efface`) withdraws its grants with it: all of them when every version goes, or those bound to the removed version's hash when one version goes and no other version shares that content. See [Removing saved rituals](../../cli-mcp/cli.md#removing-saved-rituals).
 
+## Approval floors (`--hold` / `warded`)
+
+Every write grant atom carries an **approval floor** (`hold: always | never`, themed spelling `warded always | never`) and an `open_targets` flag (`--targets open | closed`):
+
+- **Default for new write grants:** `always`. Issuing a write grant without `--hold` (via `summonr allow`, permitting an `authority.grant` petition, or in org mode) starts with `hold: always`, so every write is held for approval until the owner lowers the floor.
+- **Read and pure operations** cannot take a floor (`--hold always` is refused).
+- **Strictest wins:** when multiple grant atoms cover an operation (including `under:` directory grants) or across grant intersections and child ritual calls, `always` beats `never`. No ritual text, revision, child ritual, or argument can lower a floor.
+- **Changing floors:** raising the floor (`never` → `always`) of an existing grant atom is an attenuation and requires no owner presence (and chartered operators may raise floors in org mode). Adding any new grant (read or write), confirming `open_target` grants, lowering a floor (`always` → `never`), and setting `--targets open` all require owner presence (and the local owner in org mode), are refused to familiars, and floor changes write a `grant.floor` audit entry. Omitting `--hold` when re-granting an existing atom keeps its prior floor.
+- **Revisions:** `summonr allow NAME --confirm` carries every grant's floor and `open_targets` over unchanged.
+
+```bash
+summonr allow tidy-note --from file --select write_text --on root=/home/me/notes                # defaults to hold=always
+summonr allow tidy-note --from file --select write_text --on root=/home/me/notes --hold never   # lowers floor (needs presence)
+summonr grant tidy-note from file selecting write_text on root=/home/me/notes warded always     # themed spelling
+```
+
 ## Held writes (petitions) and target digests
 
-Standing grants authorize a ritual to *attempt* a write; marking a write step `hold: true` pauses that write as a **petition** (an approval request waiting for the owner).
+Standing grants authorize a ritual to *attempt* a write; a write step is paused as a **petition** (an approval request waiting for the owner) whenever **any** of the following holds:
 
-- Writes **without** `hold: true` execute immediately once granted.
-- When a held write is filed, Summonr records the exact operation, full JSON arguments, and a target digest (such as the file's SHA-256 or `missing`, or the Git `HEAD` and staged tree).
+1. A covering grant atom's **approval floor** is `always` (`held_by: ["floor"]`).
+2. The step's own `hold:` evaluates to `true` (`held_by: ["step"]`).
+3. A pact caller's hold condition evaluates to `true` (`held_by: ["pact_caller"]`).
+
+- Writes with `hold: never` on every covering grant, no step `hold: true`, and no pact caller hold execute immediately once granted.
+- When a held write is filed, Summonr records the exact operation, full JSON arguments, why it was held (`held_by`), and a target digest (such as the file's SHA-256 or `missing`, or the Git `HEAD` and staged tree).
+- A floored step on an operation that cannot record a target digest files an **unbound** petition regardless of the ritual's `unbound:` text.
+- In a simulated run (`--simulate`), a floored step is recorded as `would_hold` and files no petition.
 - Running `summonr petition permit ID` re-checks both current grants and the target digest right before executing. If the target changed since review, approval is refused as **stale** (exit `5`).
 - Running `summonr petition deny ID` discards the action permanently. Both `applied`, `stale`, and `denied` outcomes seal onto the receipt chain.
 
@@ -60,7 +82,7 @@ A standing grant bounds *which root, repo, or origin* a ritual may touch, but in
 
 - **Endorsing a choice:** restrict the model's field to a literal `enum` in its output schema, pick from a literal list or map with `data.choose`, or validate a single lowercase filename segment with `data.name_segment` (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`). Endorsed values may fill write targets, but still cannot drive `hold`.
 - **Payload arguments:** content fields (`text`, `body`, `title`, `record`, `message`) are not targets and accept model output freely. `git.apply_patch`'s `patch` argument *is* a target because its file headers choose which files are modified, so a model-written patch requires `open_target: true` (`unwarded_target: true`) plus owner confirmation on `allow`. For HTTP writes (`post`, `put`, `patch`, `delete`), `url`, `auth`, and `headers` are targets and only `body` is payload. For config-declared MCP, Wasm, and `commands:` writes, omitting `targets:` treats every argument as a target by default; set `targets: [...]` (or `targets: []`) in `config.yaml` to identify target arguments. Note that MCP and Wasm tool schemas live outside `config.yaml`, so a typo in `targets:` (e.g. `targets: [pth]` instead of `path`) would silently treat the real target argument as payload; Summonr warns at compile/preview/proposal time if a configured target name is not among a step's arguments, and you should double-check `targets:` names against the tool's schema.
-- **Explicit opt-out:** a step that genuinely requires a model-written target sets `open_target: true` (themed spelling `unwarded_target: true`). It is flagged in `preview` and `proposal show`, and `summonr allow` refuses without `--confirm`.
+- **Explicit opt-out:** a step that genuinely requires a model-written target sets `open_target: true` (themed spelling `unwarded_target: true`). It is flagged in `preview` and `proposal show`, `summonr allow` refuses without `--confirm`, and at run time every grant atom covering the write must carry `--targets open` (`open_targets: true`, presence-gated and local-owner-only).
 
 ## Fences and composition bounds
 

@@ -236,6 +236,9 @@ pub struct Petition {
     /// `{step, fields, by, at}`. Absent on every other petition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correction: Option<serde_json::Value>,
+    /// Why this petition was held: any subset of `["floor", "step", "pact_caller"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_by: Vec<String>,
 }
 
 #[cfg(test)]

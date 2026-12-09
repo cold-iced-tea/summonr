@@ -263,18 +263,62 @@ pub struct Requirement {
     pub into: BTreeMap<String, Value>,
 }
 
+/// The owner's approval floor on a grant atom.
+/// Variant order matters: `Always > Never` so `max` picks the strictest floor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Floor {
+    #[default]
+    Never,
+    Always,
+}
+
+impl Floor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Floor::Never => "never",
+            Floor::Always => "always",
+        }
+    }
+}
+
+impl std::fmt::Display for Floor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn is_never(f: &Floor) -> bool {
+    *f == Floor::Never
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// One indivisible permission: a tool, a resource scope, a destination scope.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Grant {
     pub reagent: String,
     pub action: String,
     pub on: BTreeMap<String, String>,
     pub into: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_never")]
+    pub hold: Floor,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open_targets: bool,
 }
 
 /// Narrow available grants to the declared requirements. Conflicting scopes never overlap.
 pub fn narrow_grants(have: &[Grant], requirements: &[Requirement]) -> Vec<Grant> {
-    let needs: Vec<Grant> = requirements.iter().flat_map(Requirement::atoms).collect();
+    let needs: Vec<Grant> = requirements
+        .iter()
+        .flat_map(Requirement::atoms)
+        .map(|mut g| {
+            g.open_targets = true;
+            g
+        })
+        .collect();
     intersect_grants(have, &needs)
 }
 
@@ -359,6 +403,8 @@ pub fn intersect_grants(left: &[Grant], right: &[Grant]) -> Vec<Grant> {
                     action: a.action.clone(),
                     on,
                     into,
+                    hold: a.hold.max(b.hold),
+                    open_targets: a.open_targets && b.open_targets,
                 };
                 if !out.contains(&g) {
                     out.push(g);
@@ -394,6 +440,14 @@ impl Grant {
             && scope_ok(&self.into, &need.into)
     }
 
+    /// Whether two grants name the exact same scope, ignoring floor and open_targets.
+    pub fn same_scope(&self, other: &Grant) -> bool {
+        self.reagent == other.reagent
+            && self.action == other.action
+            && self.on == other.on
+            && self.into == other.into
+    }
+
     pub fn describe(&self) -> String {
         let mut s = format!("{}.{}", self.reagent, self.action);
         for (k, v) in &self.on {
@@ -401,6 +455,12 @@ impl Grant {
         }
         for (k, v) in &self.into {
             s.push_str(&format!(" into {k}={v}"));
+        }
+        if self.hold == Floor::Always {
+            s.push_str(" hold=always");
+        }
+        if self.open_targets {
+            s.push_str(" targets=open");
         }
         s
     }
@@ -422,6 +482,7 @@ impl Requirement {
             action: self.action.clone(),
             on: self.on.clone(),
             into: BTreeMap::new(),
+            ..Default::default()
         }];
         for (k, v) in &self.into {
             let values: Vec<String> = match v {

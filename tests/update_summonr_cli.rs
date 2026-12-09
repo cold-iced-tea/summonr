@@ -292,6 +292,8 @@ sys.exit(2)
             "write",
             "--on",
             "command=update-summonr-install",
+            "--hold",
+            "never",
             "--json",
         ]);
         assert_eq!(code, 0, "allow install failed: {v}");

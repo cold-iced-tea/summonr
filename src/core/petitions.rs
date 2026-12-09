@@ -26,6 +26,7 @@ impl Core {
         unbound: bool,
         pact: Option<(&super::pacts::PactTag, bool, bool)>,
         step_ttl: Option<u64>,
+        held_by: &[&str],
     ) -> Result<String, RpcErr> {
         let id = new_id("p");
         let (tag, needs_callee, needs_caller) = match pact {
@@ -35,13 +36,18 @@ impl Core {
         let now = now_ms();
         let default_expires = self.cfg.petition_expires_for(now, step_ttl).map_err(RpcErr::invalid)?;
         let expires = tag.map(|t| t.expires).or(default_expires);
+        let held_by_json = if held_by.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(held_by).unwrap_or_default())
+        };
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
-               pact, pact_call, needs_callee, needs_caller, expires, unbound)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![id, summon, ritual, step, operation, effect, args.to_string(), check.map(|c| serde_json::to_string(c).unwrap_or_default()),
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
-                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound],
+                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json],
         ));
         self.storage_health()?;
         Ok(id)
@@ -63,7 +69,7 @@ impl Core {
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
-                "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction
+                "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction, p.held_by
                  FROM petitions p LEFT JOIN summons s ON s.id = p.summon
                  WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
                  ORDER BY p.created, p.rowid",
@@ -76,6 +82,10 @@ impl Core {
                 let explicit: bool = r.get(16)?;
                 let familiar: Option<String> = r.get(17)?;
                 let correction = parse_json(r.get::<_, Option<String>>(18)?)?;
+                let held_by: Vec<String> = match r.get::<_, Option<String>>(19)? {
+                    Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
                 let relayed = operation == "pact.decide";
                 let digest = digest.or_else(|| {
@@ -97,6 +107,7 @@ impl Core {
                     "digest": digest, "unbound": unbound, "requires_unbound": requires_unbound,
                     "familiar": familiar,
                     "correction": (!correction.is_null()).then_some(correction),
+                    "held_by": held_by,
                 })).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))
             })
             .map_err(storage_error)?;
@@ -667,7 +678,7 @@ impl Core {
             let selected = Mutex::new(pet.selection.clone());
             let auth = reagent::Authority {
                 deadline: Some(deadline), on_item: None, grants: &grants, selected: &selected,
-                expected_digest: pet.digest.as_deref(), config: Some(&self.cfg), summon_id: None };
+                expected_digest: pet.digest.as_deref(), config: Some(&self.cfg), summon_id: None, floor: None };
             let root = self.cfg.mail_root.as_deref();
             reagent::authorize(root, &pet.operation, &pet.arguments, &auth)?;
             if pet.digest.is_some() && !reagent::can_bind(Some(&self.cfg), &pet.operation, &pet.arguments) {
@@ -738,6 +749,7 @@ impl Core {
                     false,
                     None,
                     None,
+                    &[],
                 )?,
             };
             pids.push(pid);

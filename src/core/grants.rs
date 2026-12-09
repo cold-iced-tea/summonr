@@ -69,6 +69,207 @@ impl OpenTargetWalk<'_> {
     }
 }
 
+pub(super) type StepScopeMap = HashMap<String, (BTreeMap<String, String>, BTreeMap<String, String>)>;
+
+fn resolve_scope_str(val: Option<&Value>, inputs: Option<&Map<String, Value>>) -> Option<String> {
+    let raw = val?.as_str()?;
+    if !raw.contains("${") {
+        return Some(raw.to_string());
+    }
+    let inputs = inputs?;
+    let key = raw.strip_prefix("${inputs.")?.strip_suffix('}')?;
+    inputs.get(key)?.as_str().map(String::from)
+}
+
+fn step_scope_for_args(
+    op: &str,
+    args: Option<&BTreeMap<String, Value>>,
+    inputs: Option<&Map<String, Value>>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut on = BTreeMap::new();
+    let mut into = BTreeMap::new();
+    let Some((reagent, action)) = op.split_once('.') else {
+        return (on, into);
+    };
+    let Some(args) = args else {
+        return (on, into);
+    };
+    match reagent {
+        "file" | "sight" => {
+            if let Some(root) = resolve_scope_str(args.get("root"), inputs) {
+                on.insert("root".into(), root);
+            }
+        }
+        "git" | "gh" | "trial" => {
+            if let Some(repo) = resolve_scope_str(args.get("repo"), inputs) {
+                on.insert("repo".into(), repo);
+            }
+        }
+        "cmd" => {
+            if let Some(cmd) = resolve_scope_str(args.get("command"), inputs) {
+                on.insert("command".into(), cmd);
+            }
+        }
+        "http" => {
+            if let Some(raw_url) = resolve_scope_str(args.get("url"), inputs) {
+                if let Ok(u) = url::Url::parse(&raw_url) {
+                    on.insert("origin".into(), u.origin().ascii_serialization());
+                }
+            }
+        }
+        "mail" => {
+            if let Some(folder) = resolve_scope_str(args.get("folder"), inputs) {
+                if action == "move" {
+                    into.insert("folder".into(), folder);
+                } else {
+                    on.insert("folder".into(), folder);
+                }
+            }
+        }
+        _ => {}
+    }
+    (on, into)
+}
+
+fn collect_step_scopes(
+    steps: &[ritual::Step],
+    prefix: &str,
+    resolver: ritual::Resolver<'_>,
+    inputs: Option<&Map<String, Value>>,
+    depth: u32,
+    max_depth: u32,
+    out: &mut StepScopeMap,
+) {
+    for (idx, s) in steps.iter().enumerate() {
+        let step_name = s.id.clone().unwrap_or_else(|| format!("#{}", idx + 1));
+        let at = if prefix.is_empty() {
+            step_name
+        } else {
+            format!("{prefix}{step_name}")
+        };
+        if let Some(op) = &s.operation {
+            out.insert(at.clone(), step_scope_for_args(op, s.arguments.as_ref(), inputs));
+        }
+        if let Some(child_name) = &s.ritual {
+            if depth < max_depth {
+                if let Some((ver, _, child_def)) = resolver(child_name, s.version) {
+                    let child_prefix = format!("{at} > {child_name} v{ver} / ");
+                    collect_step_scopes(&child_def.steps, &child_prefix, resolver, None, depth + 1, max_depth, out);
+                    let fin_prefix = format!("{child_prefix}finally/");
+                    collect_step_scopes(&child_def.finally, &fin_prefix, resolver, None, depth + 1, max_depth, out);
+                }
+            }
+        }
+        for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+            collect_step_scopes(sub, prefix, resolver, inputs, depth, max_depth, out);
+        }
+    }
+}
+
+pub(super) fn step_scopes_for(
+    def: &ritual::Ritual,
+    resolver: ritual::Resolver<'_>,
+    inputs: Option<&Map<String, Value>>,
+    max_depth: u32,
+) -> StepScopeMap {
+    let mut out = HashMap::new();
+    collect_step_scopes(&def.steps, "", resolver, inputs, 0, max_depth, &mut out);
+    collect_step_scopes(&def.finally, "finally/", resolver, inputs, 0, max_depth, &mut out);
+    out
+}
+
+fn grant_matches_step_scope(
+    g: &Grant,
+    step_on: &BTreeMap<String, String>,
+    step_into: &BTreeMap<String, String>,
+) -> bool {
+    let on_ok = g.on.iter().all(|(k, v)| {
+        if k == "under" && matches!(g.reagent.as_str(), "file" | "sight") {
+            match step_on.get("root") {
+                Some(r) => ritual::root_is_under(r, v),
+                None => true,
+            }
+        } else {
+            match step_on.get(k) {
+                Some(sv) => sv == v,
+                None => true,
+            }
+        }
+    });
+    let into_ok = g.into.iter().all(|(k, v)| match step_into.get(k) {
+        Some(sv) => sv == v,
+        None => true,
+    });
+    on_ok && into_ok
+}
+
+pub(super) fn effect_floor(
+    grants: &[Grant],
+    step: &str,
+    what: &str,
+    effect: &str,
+    step_scopes: &StepScopeMap,
+) -> Option<ritual::Floor> {
+    if matches!(effect, "read" | "pure") {
+        return None;
+    }
+    let (reagent, action) = what.split_once('.')?;
+    let empty = (BTreeMap::new(), BTreeMap::new());
+    let (step_on, step_into) = step_scopes.get(step).unwrap_or(&empty);
+    grants
+        .iter()
+        .filter(|g| g.reagent == reagent && g.action == action && grant_matches_step_scope(g, step_on, step_into))
+        .map(|g| g.hold)
+        .max()
+}
+
+/// Whether removing `removed` while `remaining` stay in place would lower the
+/// effective approval floor or widen `open_targets` for any write operation
+/// still covered by `remaining`.
+pub(super) fn removal_lowers_floor(
+    cfg: &Config,
+    removed: &[Grant],
+    remaining: &[Grant],
+) -> bool {
+    removed.iter().any(|r| {
+        reagent::is_write_effect(Some(cfg), &r.reagent, &r.action)
+            && remaining.iter().any(|k| {
+                let lowers_hold = r.hold == ritual::Floor::Always && k.hold < ritual::Floor::Always;
+                let opens_targets = !r.open_targets && k.open_targets;
+                (lowers_hold || opens_targets)
+                    && !ritual::intersect_grants(
+                        std::slice::from_ref(k),
+                        std::slice::from_ref(r),
+                    )
+                    .is_empty()
+            })
+    })
+}
+
+pub(super) fn partition_revoked(
+    existing: &[(Grant, Option<String>)],
+    atoms: &[Grant],
+) -> (Vec<Grant>, Vec<Grant>) {
+    let matches_revoke = |g: &Grant| {
+        atoms.iter().any(|a| {
+            a.reagent == g.reagent
+                && a.action == g.action
+                && (a.on.is_empty() || a.on == g.on)
+                && (a.into.is_empty() || a.into == g.into)
+        })
+    };
+    let mut removed = Vec::new();
+    let mut remaining = Vec::new();
+    for (g, _) in existing {
+        if matches_revoke(g) {
+            removed.push(g.clone());
+        } else {
+            remaining.push(g.clone());
+        }
+    }
+    (removed, remaining)
+}
+
 pub(super) fn open_target_steps(db: &Connection, def: &ritual::Ritual, max_depth: u32) -> Result<Vec<String>, RpcErr> {
     let mut walk = OpenTargetWalk {
         db,
@@ -111,29 +312,69 @@ impl Core {
                         "reagent `{reagent}` has no tool `{t}`"
                     )));
                 }
+                let is_write = reagent::is_write_effect(Some(&self.cfg), &reagent, &t);
+                if !is_write && p.hold == Some(ritual::Floor::Always) && !s.all {
+                    return Err(RpcErr::invalid(format!(
+                        "read or pure operation `{reagent}.{t}` cannot take an approval floor"
+                    )));
+                }
+                if !is_write && p.open_targets == Some(true) && !s.all {
+                    return Err(RpcErr::invalid(format!(
+                        "read or pure operation `{reagent}.{t}` cannot take open targets"
+                    )));
+                }
+                let hold = if is_write {
+                    p.hold.unwrap_or(ritual::Floor::Always)
+                } else {
+                    ritual::Floor::Never
+                };
+                let open_targets = if is_write {
+                    p.open_targets.unwrap_or(false)
+                } else {
+                    false
+                };
                 out.push(Grant {
                     reagent: reagent.clone(),
                     action: t,
                     on: p.on.clone(),
                     into: p.into.clone(),
+                    hold,
+                    open_targets,
                 });
             }
         }
         Ok(out)
     }
 
+    #[cfg(test)]
     pub(super) fn grant(&self, p: Value) -> Result<Value, RpcErr> {
-        self.grant_for_hash(p, None)
+        self.grant_for_hash_checked(p, None, false)
     }
 
     pub(super) fn grant_for_hash(&self, p: Value, expected_hash: Option<&str>) -> Result<Value, RpcErr> {
+        self.grant_for_hash_checked(p, expected_hash, false)
+    }
+
+    pub(super) fn grant_for_hash_checked(
+        &self,
+        p: Value,
+        expected_hash: Option<&str>,
+        presence_skipped: bool,
+    ) -> Result<Value, RpcErr> {
         let p: requests::Grant = decode(p)?;
         let ritual = p.ritual.as_str();
-        let atoms = self.grant_atoms(&p)?;
+        let mut atoms = self.grant_atoms(&p)?;
         let (hash, open_steps) = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(storage_error)?;
             let actor = audit::current_actor();
+            if actor.starts_with("familiar:") {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    "familiars cannot grant authority or change approval floors",
+                ));
+            }
             Self::org_authorize_grants(&tx, &actor, "grant", ritual, &atoms)?;
             let (_, hash, def) = Store::ritual_in(&tx, ritual, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;
@@ -143,8 +384,98 @@ impl Core {
                     "grants suspended after a change. Review with `allow {ritual} --confirm`."
                 )).with(json!({"current_hash": hash})));
             }
+            // Load every row for this ritual across all hashes so floor and
+            // open_targets comparisons use the cross-hash effective values
+            // (matching Store::grants) and stay consistent across hashes.
+            let all_rows: Vec<(String, Grant, Option<String>, i64)> = {
+                let mut st = tx
+                    .prepare("SELECT grant_json, ritual_hash, created FROM grants WHERE ritual=?1")
+                    .map_err(storage_error)?;
+                let rows = st
+                    .query_map(params![ritual], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(storage_error)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (raw, rhash, created) = row.map_err(storage_error)?;
+                    if let Ok(parsed) = serde_json::from_str::<Grant>(&raw) {
+                        out.push((raw, parsed, rhash, created));
+                    }
+                }
+                out
+            };
+            let current_existing: Vec<&Grant> = all_rows
+                .iter()
+                .filter(|(_, _, rhash, _)| rhash.as_deref() == Some(hash.as_str()))
+                .map(|(_, parsed, _, _)| parsed)
+                .collect();
+
+            let mut effective_priors: Vec<Option<(ritual::Floor, bool)>> = Vec::with_capacity(atoms.len());
+            let mut all_have_current_row = !atoms.is_empty();
+            let mut any_lowers_or_opens = false;
+            for g in &mut atoms {
+                let has_current = current_existing.iter().any(|e| e.same_scope(g));
+                if !has_current {
+                    all_have_current_row = false;
+                }
+                let same_scope_rows: Vec<&Grant> = all_rows
+                    .iter()
+                    .map(|(_, parsed, _, _)| parsed)
+                    .filter(|parsed| parsed.same_scope(g))
+                    .collect();
+                let eff_prior = if same_scope_rows.is_empty() {
+                    None
+                } else {
+                    let max_hold = same_scope_rows
+                        .iter()
+                        .map(|r| r.hold)
+                        .max()
+                        .unwrap_or(ritual::Floor::Never);
+                    let all_open = same_scope_rows.iter().all(|r| r.open_targets);
+                    Some((max_hold, all_open))
+                };
+                if let Some((eff_hold, eff_open)) = eff_prior {
+                    if p.hold.is_none() && has_current {
+                        g.hold = eff_hold;
+                    }
+                    if p.open_targets.is_none() {
+                        g.open_targets = eff_open;
+                    }
+                }
+                let is_write = reagent::is_write_effect(Some(&self.cfg), &g.reagent, &g.action);
+                let lowers_floor = match eff_prior {
+                    Some((eff_hold, _)) => eff_hold > g.hold,
+                    None => is_write && g.hold == ritual::Floor::Never,
+                };
+                let opens_targets = g.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
+                if lowers_floor || opens_targets {
+                    any_lowers_or_opens = true;
+                    if !actor.starts_with("local:") {
+                        return Err(RpcErr::new(
+                            "not_authorized",
+                            4,
+                            "lowering an approval floor or opening write targets requires the owner on the local unsigned socket",
+                        ));
+                    }
+                }
+                effective_priors.push(eff_prior);
+            }
+            let is_pure_raise = all_have_current_row
+                && !p.confirm
+                && p.open_targets != Some(true)
+                && p.hold == Some(ritual::Floor::Always)
+                && !any_lowers_or_opens;
+            if presence_skipped && !is_pure_raise {
+                return Err(RpcErr::new("not_authorized", 4, crate::presence::PRESENCE_HINT)
+                    .with(json!({"presence_required": true, "method": "grant"})));
+            }
             let open_steps = open_target_steps(&tx, &def, self.cfg.max_depth())?;
-            if !open_steps.is_empty() {
+            if !open_steps.is_empty() && !is_pure_raise {
                 if !p.confirm {
                     return Err(RpcErr::conflict(format!(
                         "ritual `{ritual}` has unwarded write targets (`open_target: true` / `unwarded_target: true`) on step(s): {}. Pass `--confirm` (or `confirm`) to grant it.",
@@ -159,16 +490,48 @@ impl Core {
                     ));
                 }
             }
-            for g in &atoms {
-                tx.execute(
-                    "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        ritual,
-                        serde_json::to_string(g).unwrap_or_default(),
-                        now_ms(),
-                        hash,
-                    ],
-                ).map_err(storage_error)?;
+            for (g, eff_prior) in atoms.iter().zip(effective_priors) {
+                let new_json = serde_json::to_string(g).unwrap_or_default();
+                // Rewrite every mismatched same-scope row across all hashes,
+                // whether or not a row already exists at the current hash.
+                for (raw, parsed, rhash, created) in &all_rows {
+                    if parsed.same_scope(g)
+                        && (parsed.hold != g.hold || parsed.open_targets != g.open_targets)
+                    {
+                        tx.execute(
+                            "DELETE FROM grants WHERE ritual=?1 AND ritual_hash IS ?2 AND grant_json=?3",
+                            params![ritual, rhash, raw],
+                        )
+                        .map_err(storage_error)?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
+                            params![ritual, new_json, created, rhash],
+                        )
+                        .map_err(storage_error)?;
+                    }
+                }
+                if !current_existing.iter().any(|e| e.same_scope(g)) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
+                        params![ritual, new_json, now_ms(), hash],
+                    )
+                    .map_err(storage_error)?;
+                }
+                if let Some((eff_hold, _)) = eff_prior {
+                    if eff_hold != g.hold {
+                        self.audit_mutation(
+                            &tx,
+                            "grant.floor",
+                            ritual,
+                            json!({
+                                "grant": g,
+                                "from": eff_hold,
+                                "to": g.hold,
+                                "hash": hash,
+                            }),
+                        )?;
+                    }
+                }
             }
             self.audit_mutation(&tx, "grant.add", ritual, json!({"granted": atoms, "hash": hash, "open_target_steps": open_steps}))?;
             tx.commit().map_err(storage_error)?;
@@ -192,14 +555,15 @@ impl Core {
 
     pub(super) fn pending_bindings(db: &Connection, ritual: &str, hash: &str) -> Result<Vec<(Grant, String)>, RpcErr> {
         let bindings = Store::grant_bindings(db, ritual)?;
+        let scope_key = |g: &Grant| (g.reagent.clone(), g.action.clone(), g.on.clone(), g.into.clone());
         let mut seen: HashSet<_> = bindings.iter()
             .filter(|(_, bound)| bound.as_deref() == Some(hash))
-            .map(|(grant, _)| grant.clone())
+            .map(|(grant, _)| scope_key(grant))
             .collect();
         // Each atom is reviewed against its most recently granted content.
         Ok(bindings.into_iter().rev().filter_map(|(grant, old)| {
             let old = old?;
-            seen.insert(grant.clone()).then_some((grant, old))
+            seen.insert(scope_key(&grant)).then_some((grant, old))
         }).collect())
     }
 
@@ -418,7 +782,12 @@ impl Core {
         Ok(json!({"rituals": report, "ready": ready}))
     }
 
+    #[cfg(test)]
     pub(super) fn revoke(&self, p: Value) -> Result<Value, RpcErr> {
+        self.revoke_checked(p, false)
+    }
+
+    pub(super) fn revoke_checked(&self, p: Value, presence_skipped: bool) -> Result<Value, RpcErr> {
         let p: requests::Grant = decode(p)?;
         if p.expected_hash.is_some() {
             return Err(RpcErr::invalid("a revoke applies across ritual hashes"));
@@ -427,22 +796,29 @@ impl Core {
         let atoms = self.grant_atoms(&p)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
+        let actor = audit::current_actor();
         let existing = Store::grant_bindings(&tx, ritual)?;
+        let (removed_all, remaining) = partition_revoked(&existing, &atoms);
+        if removal_lowers_floor(&self.cfg, &removed_all, &remaining) {
+            if !actor.starts_with("local:") {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    "revoking an approval floor while another grant still covers the operation requires the owner on the local unsigned socket",
+                ));
+            }
+            if presence_skipped {
+                return Err(RpcErr::new("not_authorized", 4, crate::presence::PRESENCE_HINT)
+                    .with(json!({"presence_required": true, "method": "revoke"})));
+            }
+        }
         // An omitted scope withdraws the capability broadly.
         let mut seen = HashSet::new();
-        let hit: Vec<&Grant> = existing
+        let hit: Vec<&Grant> = removed_all
             .iter()
-            .map(|(grant, _)| grant)
-            .filter(|g| {
-                seen.insert(*g) && atoms.iter().any(|a| {
-                    a.reagent == g.reagent
-                        && a.action == g.action
-                        && (a.on.is_empty() || a.on == g.on)
-                        && (a.into.is_empty() || a.into == g.into)
-                })
-            })
+            .filter(|g| seen.insert(*g))
             .collect();
-        Self::org_authorize_grants(&tx, &audit::current_actor(), "revoke", ritual, hit.iter().copied())?;
+        Self::org_authorize_grants(&tx, &actor, "revoke", ritual, hit.iter().copied())?;
         for g in &hit {
             tx.execute(
                 "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2",
@@ -487,10 +863,17 @@ impl Core {
                 ));
             }
         }
+        let step_scopes = step_scopes_for(&def, &self.resolver(), None, self.cfg.max_depth());
         Ok(json!({
             "ritual": name, "version": version, "hash": hash, "description": def.description,
             "language_version": def.language_version, "inputs": def.inputs, "returns": def.ret.keys().collect::<Vec<_>>(), "return_types": return_types, "output_schema": def.output_schema, "mana": def.mana,
-            "effects": effects.iter().map(|e| json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism":e.determinism, "unbound":e.unbound, "open_target":e.open_target, "notes": e.notes})).collect::<Vec<_>>(),
+            "effects": effects.iter().map(|e| {
+                let mut obj = json!({"step": e.step, "what": e.what, "effect": e.effect, "determinism": e.determinism, "unbound": e.unbound, "open_target": e.open_target, "notes": e.notes});
+                if let Some(floor) = effect_floor(&grants, &e.step, &e.what, &e.effect, &step_scopes) {
+                    obj["floor"] = json!(floor);
+                }
+                obj
+            }).collect::<Vec<_>>(),
             "model_sites": effects.iter().filter(|e| e.kind == "model").map(|e| {
                 let mut site = json!({"step": e.step, "model": e.what});
                 if let Some(w) = crate::backend::resolve_context_window(
