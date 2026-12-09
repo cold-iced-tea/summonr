@@ -154,7 +154,11 @@ pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     "events",
                     json!({"summon": resolved, "slim": !json_out, "limit": 5000}),
                 )?;
-                d["children"] = client.call("list", json!({"scope": "children", "summon": resolved}))?;
+                d["children"] = match client.call("list", json!({"scope": "children", "summon": resolved})) {
+                    Ok(v) => v,
+                    Err(e) if e.code == "not_authorized" => json!([]),
+                    Err(e) => return Err(e),
+                };
                 d["petitions"] =
                     client.call("petitions", json!({"status": "all", "summon": resolved}))?;
                 Ok(d)

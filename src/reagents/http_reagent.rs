@@ -361,6 +361,16 @@ impl Reagent for Http {
         // The same parse `authorize` just accepted; the request uses it.
         let u = request_url(args)?;
         let pinned_addrs = resolve_egress(auth.config, &u)?;
+        let is_write = matches!(name, "post" | "put" | "patch" | "delete");
+        if is_write {
+            if let Some(want) = auth.expected_digest {
+                reagent::verify_digest(
+                    want,
+                    target_digest(auth.config, args, auth.deadline),
+                    "HTTP resource changed after this petition was filed",
+                )?;
+            }
+        }
         let mut timeout = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000));
         if let Some(d) = auth.deadline {
             timeout = timeout.min(d.saturating_duration_since(Instant::now()));
@@ -377,13 +387,6 @@ impl Reagent for Http {
             builder = builder.resolver(PinnedResolver(addrs));
         }
         let agent = builder.build();
-        let is_write = matches!(name, "post" | "put" | "patch" | "delete");
-        if is_write {
-            if let Some(want) = auth.expected_digest {
-                reagent::verify_digest(want, target_digest(auth.config, args),
-                    "HTTP resource changed after this petition was filed")?;
-            }
-        }
         let mut req = match name {
             "get_text" | "get_json" => agent
                 .get(u.as_str())
@@ -479,13 +482,29 @@ impl Reagent for Http {
     }
 }
 
-pub fn target_digest(cfg: Option<&crate::util::Config>, args: &Value) -> Result<Option<String>, Fail> {
+pub fn target_digest(
+    cfg: Option<&crate::util::Config>,
+    args: &Value,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, Fail> {
     let u = request_url(args)?;
     let pinned_addrs = resolve_egress(cfg, &u)?;
+    let mut timeout = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000));
+    let mut clamped_by_deadline = false;
+    if let Some(d) = deadline {
+        let remaining = d.saturating_duration_since(Instant::now());
+        if remaining < timeout {
+            timeout = remaining;
+            clamped_by_deadline = true;
+        }
+    }
+    if timeout.is_zero() {
+        return Err(Fail::Exhausted("HTTP deadline".into()));
+    }
     let mut builder = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
-        .timeout(Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000)));
+        .timeout(timeout);
     if let Some(addrs) = pinned_addrs {
         builder = builder.resolver(PinnedResolver(addrs));
     }
@@ -517,7 +536,24 @@ pub fn target_digest(cfg: Option<&crate::util::Config>, args: &Value) -> Result<
             buf.extend_from_slice(&data);
             Ok(Some(crate::util::sha256_hex(&buf)))
         }
-        Err(e) => Err(Fail::Failed(format!("HTTP digest probe failed: {e}"))),
+        Err(e) => {
+            let timed_out = matches!(&e, ureq::Error::Transport(t) if {
+                std::error::Error::source(t)
+                    .and_then(|s| s.downcast_ref::<std::io::Error>())
+                    .is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        )
+                    })
+                    || e.to_string().contains("timed out")
+            });
+            if deadline.is_some_and(|d| Instant::now() >= d) || (clamped_by_deadline && timed_out) {
+                Err(Fail::Exhausted("HTTP deadline".into()))
+            } else {
+                Err(Fail::Failed(format!("HTTP digest probe failed: {e}")))
+            }
+        }
     }
 }
 
@@ -764,7 +800,7 @@ mod tests {
         assert!(matches!(err, Fail::Denied(_)), "{err:?}");
 
         // 2. Digest precondition + auth + idempotency key succeed.
-        let digest = target_digest(Some(&cfg), &json!({"url": url, "auth": "api"}))
+        let digest = target_digest(Some(&cfg), &json!({"url": url, "auth": "api"}), None)
             .unwrap()
             .unwrap();
         let auth_dig = Authority {
@@ -782,5 +818,35 @@ mod tests {
         assert!(server_errors.lock().unwrap().is_empty(), "{:?}", server_errors.lock().unwrap());
         assert_eq!(res["status"], 200);
         assert_eq!(res["json"]["ok"], true);
+    }
+
+    #[test]
+    fn target_digest_honors_mana_deadline_on_blackholed_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let url = format!("http://{addr}/item");
+        let cfg = crate::util::Config::default();
+        let started = Instant::now();
+        let err = reagent::target_digest_with_config(
+            None,
+            Some(&cfg),
+            "http.put",
+            &json!({"url": url, "timeout_ms": 5000}),
+            Some(Instant::now() + Duration::from_millis(150)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Fail::Exhausted(_)), "expected Exhausted, got {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "target_digest ignored deadline: took {:?}",
+            started.elapsed()
+        );
+        drop(server);
     }
 }

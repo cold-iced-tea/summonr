@@ -272,7 +272,7 @@ fn prepare_command<'a>(
     for tpl in &cmd_cfg.args {
         let mut out = String::new();
         let mut rest = tpl.as_str();
-        let starts_with_placeholder = rest.starts_with("${");
+        let mut leading_dash_allowed = false;
         while let Some(start) = rest.find("${") {
             let after = &rest[start + 2..];
             let end = after.find('}').unwrap();
@@ -282,16 +282,19 @@ fn prepare_command<'a>(
                 .params
                 .get(pname)
                 .is_some_and(|s| s.allow_leading_dash);
-            if start == 0 && starts_with_placeholder && val.starts_with('-') && !allow_dash {
-                return Err(Fail::Denied(format!(
-                    "parameter `{pname}` may not start with `-` when used at the start of an argument"
-                )));
-            }
             out.push_str(&rest[..start]);
+            if out.is_empty() && val.starts_with('-') && allow_dash {
+                leading_dash_allowed = true;
+            }
             out.push_str(val);
             rest = &after[end + 1..];
         }
         out.push_str(rest);
+        if out.starts_with('-') && !tpl.starts_with('-') && !leading_dash_allowed {
+            return Err(Fail::Denied(format!(
+                "rendered argument `{out}` from `{tpl}` may not start with `-`"
+            )));
+        }
         rendered_args.push(out);
     }
 
@@ -865,5 +868,37 @@ mod tests {
             config: Some(&slow_cfg), summon_id: None };
         let res = Cmd.call(None, "read", &json!({"command": "slow"}), &auth);
         assert!(matches!(res, Err(Fail::Exhausted(_))), "{res:?}");
+    }
+
+    #[test]
+    fn cmd_leading_dash_checks_rendered_argument() {
+        // Empty prefix before literal `-v` must be denied as flag injection.
+        let yaml = r#"
+program: printf
+args: ["%s", "${prefix}-v"]
+cwd: CWD
+effect: read
+"#;
+        let denied = run_one(yaml, json!({"prefix": ""}));
+        assert!(matches!(denied, Err(Fail::Denied(_))), "{denied:?}");
+
+        // Compound `${a}${b}` where `a` is non-empty and `b` starts with `-` renders to
+        // `foo-bar` (does not start with `-`), so it must be allowed.
+        let compound_yaml = r#"
+program: printf
+args: ["%s", "${a}${b}"]
+cwd: CWD
+effect: read
+"#;
+        let ok = run_one(compound_yaml, json!({"a": "foo", "b": "-bar"})).unwrap();
+        assert_eq!(ok["stdout"], "foo-bar");
+
+        // Compound `${a}${b}` where `a` is empty and `b` starts with `-` renders to `-bar`,
+        // which must be denied unless `b` has `allow_leading_dash: true`.
+        let denied_second = run_one(compound_yaml, json!({"a": "", "b": "-bar"}));
+        assert!(
+            matches!(denied_second, Err(Fail::Denied(_))),
+            "{denied_second:?}"
+        );
     }
 }

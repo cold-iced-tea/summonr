@@ -74,7 +74,7 @@ pub(super) fn coerce(name: &str, decl: &InputDecl, raw: &Value) -> Result<Value,
         check_schema(schema, &v, &format!("input `{name}`"))?;
     }
     if let Some(options) = &decl.options {
-        if !options.contains(&v) {
+        if !options.iter().any(|o| values_equal(o, &v)) {
             return Err(format!(
                 "input `{name}` must be one of {}",
                 Value::Array(options.clone())

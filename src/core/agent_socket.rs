@@ -746,4 +746,74 @@ mod tests {
             .unwrap_err();
         assert_eq!(denied.exit, 3);
     }
+
+    #[test]
+    fn possessed_cli_elegy_and_grimoire_read_succeed_over_agent_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let (h, resolved) = setup_home();
+        let started = h
+            .core
+            .handle_agent_request_as_uid(
+                &resolved,
+                1001,
+                &json!({"method": "invoke", "params": {"target": "allowed-ritual"}}),
+            )
+            .unwrap();
+        let sid = started["summon"].as_str().unwrap().to_string();
+        let waited = h
+            .core
+            .handle_agent_request_as_uid(
+                &resolved,
+                1001,
+                &json!({"method": "wait", "params": {"summon": sid}}),
+            )
+            .unwrap();
+        assert_eq!(waited["outcome"], "returned");
+
+        let sock = h.core.paths.runtime.join("test-agent.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let core = h.core.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Ok(Some(req)) = read_frame(&mut stream) {
+                let id = req["id"].clone();
+                let reply = match core.handle_agent_request_as_uid(&resolved, 1001, &req) {
+                    Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": e.message,
+                            "data": {"code": e.code, "exit": e.exit, "detail": e.data}
+                        }
+                    }),
+                };
+                if write_frame(&mut stream, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut client = crate::rpc::Client::connect_socket(&sock).unwrap();
+        let elegy_op = crate::grammar::parse(&["record".into(), sid, "--json".into()]).unwrap();
+        assert_eq!(crate::cli::runs::elegy_command(&elegy_op, &mut client), 0);
+
+        let read_op = crate::grammar::parse(&[
+            "grimoire".into(),
+            "read".into(),
+            "allowed-ritual".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            crate::cli::grimoire::grimoire_command(&read_op, &mut client),
+            0
+        );
+
+        drop(client);
+        server.join().unwrap();
+    }
 }

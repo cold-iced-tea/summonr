@@ -48,7 +48,7 @@ pub fn call_with_limit(name: &str, args: &Value, limit: usize) -> Result<Value, 
             if let Some(schema) = args.get("schema") {
                 crate::schema::check(schema, &result, "parsed")?;
             }
-            result
+            crate::stdlib::bounded_with_limit(result, limit)?
         }
         "project" => {
             let mut out = serde_json::Map::new();
@@ -128,5 +128,15 @@ mod tests {
             assert!(call("parse_json", &json!({"text":text})).is_err());
         }
         assert!(call("parse_json", &json!({"text":"{}","schema":{"oneOf":[]}})).is_err());
+
+        // Parsed arrays exceeding the 10,000-item stdlib cap must be rejected.
+        let big = format!("[{}]", vec!["0"; 10_001].join(","));
+        let err = call("parse_json", &json!({"text": big})).unwrap_err();
+        assert!(err.contains("array exceeds 10000 items"), "{err}");
+
+        // Nested arrays exceeding the cap are rejected too.
+        let big_nested = format!(r#"{{"items":[{}]}}"#, vec!["0"; 10_001].join(","));
+        let err_nested = call("parse_json", &json!({"text": big_nested})).unwrap_err();
+        assert!(err_nested.contains("array exceeds 10000 items"), "{err_nested}");
     }
 }

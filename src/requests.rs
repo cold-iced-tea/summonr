@@ -181,6 +181,8 @@ pub struct DrillInline {
     pub ritual: String,
     pub version: Option<u32>,
     pub cases: Value,
+    #[serde(default)]
+    pub caller: Option<String>,
 }
 impl Validate for DrillInline {
     fn validate(&self) -> Result<(), String> {

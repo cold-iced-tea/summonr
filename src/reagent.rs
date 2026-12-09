@@ -448,7 +448,7 @@ const DATA_TOOLS: &[ToolSpec] = &[
         name: "paths_outside",
         effect: "pure",
         determinism: "deterministic",
-        description: "Return paths not matching or nested beneath any owned path boundary",
+        description: "Return paths not matching or nested beneath any owned path boundary (lexical, symlinks not resolved)",
         targets: &[],
     },
     ToolSpec {
@@ -970,7 +970,7 @@ pub fn target_digest_with_config(
             crate::file_reagent::target_digest(args)
         }
         "http.post" | "http.put" | "http.patch" | "http.delete" => {
-            crate::http_reagent::target_digest(cfg, args)
+            crate::http_reagent::target_digest(cfg, args, deadline)
         }
         _ => Ok(None),
     }

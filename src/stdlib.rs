@@ -153,14 +153,32 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
     };
     Some(json!({"type":"object","properties":p,"required":r,"additionalProperties":false}))
 }
+fn check_array_cap(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Array(a) => {
+            if a.len() > 10000 {
+                return Err("array exceeds 10000 items".into());
+            }
+            for item in a {
+                check_array_cap(item)?;
+            }
+        }
+        Value::Object(m) => {
+            for item in m.values() {
+                check_array_cap(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn bounded_with_limit(value: Value, limit: usize) -> Result<Value, String> {
     let len = serde_json::to_vec(&value).map_err(|e| e.to_string())?.len();
     if len > limit {
         return Err(data_limit_error("data value", len, limit));
     }
-    if value.as_array().is_some_and(|a| a.len() > 10000) {
-        return Err("array exceeds 10000 items".into());
-    }
+    check_array_cap(&value)?;
     Ok(value)
 }
 // serde_json equality treats floating negative zero as equal to positive zero.
@@ -1163,24 +1181,49 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
     }
 }
 
+fn normalize_rel_components(raw: &str) -> Option<Vec<&str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts)
+}
+
 fn paths_outside_scope(paths: &[Value], owned: &[Value]) -> Vec<String> {
-    let owned_norm: Vec<&str> = owned
+    let owned_norm: Vec<Vec<&str>> = owned
         .iter()
         .filter_map(Value::as_str)
-        .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
+        .filter_map(normalize_rel_components)
         .collect();
     let mut out = std::collections::BTreeSet::new();
     for p in paths.iter().filter_map(Value::as_str) {
-        let norm = p.trim().trim_start_matches("./").trim_end_matches('/');
-        if norm.is_empty() {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let inside = owned_norm.iter().any(|o| {
-            norm == *o || (norm.starts_with(o) && norm.as_bytes().get(o.len()) == Some(&b'/'))
-        });
-        if !inside {
-            out.insert(norm.to_string());
+        match normalize_rel_components(trimmed) {
+            Some(parts) => {
+                let inside = owned_norm
+                    .iter()
+                    .any(|o| parts.len() >= o.len() && parts[..o.len()] == o[..]);
+                if !inside {
+                    out.insert(parts.join("/"));
+                }
+            }
+            None => {
+                out.insert(trimmed.to_string());
+            }
         }
     }
     out.into_iter().collect()
@@ -1660,6 +1703,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, json!(["README.md", "src2/lib.rs"]));
+
+        // Any `..` segment (fail-closed), root, dot, and escaping paths must be reported as outside.
+        let escaped = run(
+            "paths_outside",
+            json!({
+                "paths": ["src/../.env", "/", "./", ".", "../secret", "src/..", "src/sub/../ok.rs"],
+                "owned": ["src/"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            escaped,
+            json!([".", "../secret", "./", "/", "src/..", "src/../.env", "src/sub/../ok.rs"])
+        );
     }
 
     #[test]

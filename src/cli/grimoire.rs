@@ -102,11 +102,24 @@ pub(crate) fn grimoire_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     .cloned()
                     .ok_or_else(|| syntax_at(1, "name the ritual: grimoire read NAME"))
                     .and_then(|name| {
-                        client.call("ritual_read", json!({"name": name, "version": op.version}))
+                        match client.call("ritual_read", json!({"name": name, "version": op.version})) {
+                            Ok(v) => Ok(v),
+                            Err(e) if e.code == "not_authorized" && op.version.is_none() => {
+                                client.call("contract", json!({"name": name}))
+                            }
+                            Err(e) => Err(e),
+                        }
                     });
                 finish(res, json_out, |d| {
                     rubric(&format!("{} · version {}", s(d, "ritual"), d["version"]));
                     row("hash", s(d, "hash"));
+                    if d["definition"].is_null() {
+                        println!(
+                            "{}",
+                            serde_yaml::to_string(d).unwrap_or_default()
+                        );
+                        return;
+                    }
                     let grants = d["grants"].as_array().map(Vec::as_slice).unwrap_or_default();
                     if grants.is_empty() {
                         row("grants", "none");

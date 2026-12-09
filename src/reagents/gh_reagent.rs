@@ -218,16 +218,44 @@ fn pr_checks_wait(auth: &Authority, main: &Path, args: &Value) -> Result<Value, 
         Some(d) if d < wait_deadline => d,
         _ => wait_deadline,
     };
+    let scoped_auth = Authority {
+        grants: auth.grants,
+        deadline: Some(effective_deadline),
+        on_item: auth.on_item,
+        selected: auth.selected,
+        expected_digest: auth.expected_digest,
+        config: auth.config,
+        summon_id: auth.summon_id,
+    };
+    let mut last_head = String::new();
+    let mut last_checks = json!([]);
 
     loop {
         if crate::cancel::requested() {
             return Err(Fail::Cancelled);
         }
-        let snap = pr_checks(auth, main, args)?;
+        let snap = match pr_checks(&scoped_auth, main, args) {
+            Ok(s) => s,
+            Err(Fail::Exhausted(msg)) => {
+                if auth.deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(Fail::Exhausted(msg));
+                }
+                return Ok(json!({
+                    "state": "timed_out",
+                    "head": last_head,
+                    "complete": false,
+                    "passed": false,
+                    "checks": last_checks,
+                }));
+            }
+            Err(e) => return Err(e),
+        };
         let head = snap["head"].as_str().unwrap_or("").to_string();
         let complete = snap["complete"].as_bool().unwrap_or(false);
         let passed = snap["passed"].as_bool().unwrap_or(false);
         let checks = snap["checks"].clone();
+        last_head = head.clone();
+        last_checks = checks.clone();
 
         if let Some(want) = expect_head {
             if head != want {
@@ -1088,6 +1116,31 @@ esac
         assert!(err.message().contains("head moved"), "{}", err.message());
         let logged = std::fs::read_to_string(log).unwrap();
         assert!(!logged.contains("merge"), "must not invoke gh pr merge when head moved: {logged}");
+    }
+
+    #[test]
+    fn pr_checks_wait_enforces_timeout_ms_on_stalled_gh_subprocess() {
+        let f = fixture();
+        let stall = f.root.join("gh-stall.sh");
+        crate::util::write_executable(&stall, "#!/bin/sh\nsleep 30\n");
+        let mut cfg = f.cfg.clone();
+        cfg.gh = Some(stall.to_string_lossy().into_owned());
+
+        let started = Instant::now();
+        let out = call(
+            &cfg,
+            "pr_checks_wait",
+            json!({"repo": "demo", "branch": "feature", "interval_ms": 10, "timeout_ms": 150}),
+        )
+        .unwrap();
+        assert_eq!(out["state"], "timed_out");
+        assert_eq!(out["complete"], false);
+        assert_eq!(out["passed"], false);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pr_checks_wait ignored timeout_ms: took {:?}",
+            started.elapsed()
+        );
     }
 
 }

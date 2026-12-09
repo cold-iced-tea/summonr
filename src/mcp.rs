@@ -719,6 +719,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 "language_version": compiled["language_version"],
                 "hash": compiled["hash"],
                 "effects": compiled["effects"],
+                "warnings": compiled["warnings"],
                 "return_types": compiled["return_types"],
                 "output_schema": compiled["output_schema"],
             });
@@ -753,7 +754,12 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             }
             client.call(
                 "drill_inline",
-                json!({"ritual": target, "version": args.get("version").cloned().unwrap_or(Value::Null), "cases": args["cases"]}),
+                json!({
+                    "ritual": target,
+                    "version": args.get("version").cloned().unwrap_or(Value::Null),
+                    "cases": args["cases"],
+                    "caller": "agent",
+                }),
             )
         }
         other => Err(RpcErr::invalid(format!("unknown tool `{other}`"))),

@@ -455,8 +455,6 @@ pub fn call_tool(
     }
 
     let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    writeln!(stdin, "{notif}").map_err(|e| format!("mcp reagent write failed: {e}"))?;
-
     let call_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -466,12 +464,16 @@ pub fn call_tool(
             "arguments": if args.is_null() { json!({}) } else { args.clone() },
         }
     });
-    writeln!(stdin, "{call_req}").map_err(|e| format!("mcp reagent write failed: {e}"))?;
-    stdin
-        .flush()
-        .map_err(|e| format!("mcp reagent flush failed: {e}"))?;
+    let payload = format!("{notif}\n{call_req}\n");
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        stdin.write_all(payload.as_bytes())?;
+        stdin.flush()
+    });
     let call_resp = read_response(&rx, 2, deadline)?;
-    drop(stdin);
+    // Kill the child process group before joining the writer so a server that
+    // replied without draining a large request cannot block `writer.join()`.
+    drop(guard);
+    let _ = writer.join();
 
     parse_tool_call_response(tool_name, &call_resp)
 }
@@ -807,5 +809,67 @@ return:
         assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stdio_mcp_large_payload_honors_deadline_without_deadlock() {
+        let script = r#"
+import json, sys, time
+line = sys.stdin.readline()
+req = json.loads(line)
+print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"stall","version":"1.0"}}}), flush=True)
+time.sleep(30)
+"#;
+        let cfg = McpReagentConfig {
+            command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let err = call_tool(
+            &cfg,
+            "big",
+            &json!({"data": "x".repeat(128 * 1024)}),
+            Some(Duration::from_millis(200)),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "deadlocked on large stdin: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn stdio_mcp_early_reply_without_draining_large_request_does_not_hang() {
+        let script = r#"
+import json, sys, time
+line = sys.stdin.readline()
+req = json.loads(line)
+print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"early","version":"1.0"}}}), flush=True)
+# Reply to id=2 immediately without draining the large request from stdin, then sleep.
+print(json.dumps({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}],"structuredContent":{"ok":True},"isError":False}}), flush=True)
+time.sleep(30)
+"#;
+        let cfg = McpReagentConfig {
+            command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let out = call_tool(
+            &cfg,
+            "big",
+            &json!({"data": "x".repeat(128 * 1024)}),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out, json!({"ok": true}));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung in writer.join() after early reply: took {:?}",
+            started.elapsed()
+        );
     }
 }
