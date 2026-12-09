@@ -67,9 +67,11 @@ impl Core {
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
-        let familiar: i64 = tx.query_row("SELECT COUNT(*) FROM familiars WHERE key_id=?1", params![key.id()], |r| r.get(0)).map_err(sql)?;
-        if familiar > 0 {
-            return Err(RpcErr::conflict("that key is a familiar here; one key cannot be both a familiar and a ward"));
+        let principal_conflict: i64 = tx
+            .query_row("SELECT COUNT(*) FROM principals WHERE key_id=?1", params![key.id()], |r| r.get(0))
+            .map_err(sql)?;
+        if principal_conflict > 0 {
+            return Err(RpcErr::conflict("that key is already registered to a principal here; one key cannot be both a principal and a ward"));
         }
         let n = tx
             .execute(

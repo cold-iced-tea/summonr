@@ -86,7 +86,10 @@ fn signed_invoke_records_familiar() {
     let a = agent(&h, "alpha", &["total-receipt"]);
     let started = receipt(&h, &a, json!({}));
     let id = started["summon"].as_str().unwrap();
-    assert_eq!(h.core.owner_of(id), Some(Some("familiar:alpha".to_string())));
+    assert_eq!(
+        h.core.summon_principal_of(id),
+        Some(crate::core::principal::PrincipalId::Familiar("alpha".into()))
+    );
     let got = signed(&h, &a, "get", json!({"summon": id})).unwrap();
     assert_eq!(got["result"]["total_minor"], 125, "{got}");
 }
@@ -213,7 +216,7 @@ fn owner_only_methods_refused() {
         let e = signed(&h, &a, method, json!({})).unwrap_err();
         assert_eq!(e.code, "not_authorized", "{method}");
     }
-    let operator = h.call("operator_new", json!({"name":"administrator","role":"admin"})).unwrap();
+    let operator = h.call("operator_new", json!({"name":"administrator","template":"admin"})).unwrap();
     let admin = Agent { key: crate::keys::load(Path::new(operator["key_file"].as_str().unwrap())).unwrap() };
     for actor in [&a, &admin] {
         for method in ["proposal_list", "proposal_show", "proposal_accept", "proposal_reject"] {
@@ -225,7 +228,7 @@ fn owner_only_methods_refused() {
 
 #[test]
 fn signed_only_mode_refuses_new_proposals_without_queuing_them() {
-    let h = Home::new("rbac:\n  enforce: true\n");
+    let h = Home::new("core:\n  owner_channel: key\n");
     let drafter = agent(&h, "drafter", &[]);
     let params = json!({
         "definition": "ritual: draft\nsteps:\n  - {id: trim, operation: data.trim, arguments: {text: sample}}\n"
@@ -281,7 +284,10 @@ fn smuggled_caller_ignored() {
     let h = home();
     let a = agent(&h, "alpha", &["total-receipt"]);
     let id = receipt(&h, &a, json!({"caller": ""}))["summon"].as_str().unwrap().to_string();
-    assert_eq!(h.core.owner_of(&id), Some(Some("familiar:alpha".to_string())));
+    assert_eq!(
+        h.core.summon_principal_of(&id),
+        Some(crate::core::principal::PrincipalId::Familiar("alpha".into()))
+    );
 }
 
 #[test]

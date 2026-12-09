@@ -555,6 +555,52 @@ impl Core {
             params![pact, state, agreed_by],
         ).map_err(sql)?;
         if changed != 0 {
+            if state == "agreed" {
+                let row_meta: Option<(String, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT name, side, agreed_by FROM pacts WHERE id=?1",
+                        params![pact],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(sql)?;
+                if let Some((pname, side, agreer)) = row_meta {
+                    if side == "callee" {
+                        if let Ok(t) = terms_of(tx, pact) {
+                            let parent = agreer.unwrap_or_else(|| "owner".to_string());
+                            let scope = crate::scope::Scope {
+                                rituals: vec![t.ritual.name.clone()],
+                                grants: Vec::new(),
+                                rpc: vec![
+                                    "pact_offer".into(),
+                                    "pact_offers".into(),
+                                    "pact_post".into(),
+                                    "pact_sync".into(),
+                                    "pact_rehearse".into(),
+                                ],
+                            };
+                            super::principal::principal_upsert_in(
+                                tx,
+                                &super::principal::PrincipalRow {
+                                    id: format!("pact:{pname}"),
+                                    kind: "pact".into(),
+                                    parent: Some(parent),
+                                    key: None,
+                                    key_id: None,
+                                    scope,
+                                    local_scope: crate::scope::LocalScope::default(),
+                                    template: None,
+                                    charter_name: None,
+                                    custody: None,
+                                    created: now_ms(),
+                                    expires: pact::expires_ms(&t.expires).ok(),
+                                    revoked: None,
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
             audit::append_audit_tx(tx, &self.key, actor, action, pact, "ok",
                 &json!({"state":state,"entry_hash":hash})).map_err(sql)?;
         }

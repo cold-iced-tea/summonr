@@ -517,7 +517,6 @@ impl Core {
     /// RFC 3161 timestamps, and active governance controls summary.
     pub(super) fn audit_export(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let _vis = principal::VisibilityCacheGuard::enter();
         if !self.can_see_all(&who) {
             return Err(RpcErr::new(
                 "not_authorized",
@@ -668,14 +667,14 @@ impl Core {
 
             let operators: i64 = db
                 .query_row(
-                    "SELECT COUNT(*) FROM operators WHERE revoked IS NULL",
+                    "SELECT COUNT(*) FROM principals WHERE kind='operator' AND revoked IS NULL",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
             let familiars: i64 = db
                 .query_row(
-                    "SELECT COUNT(*) FROM familiars WHERE revoked IS NULL",
+                    "SELECT COUNT(*) FROM principals WHERE kind='familiar' AND revoked IS NULL",
                     [],
                     |r| r.get(0),
                 )
@@ -687,8 +686,8 @@ impl Core {
                 .map(|b| sha256_hex(&b))
                 .unwrap_or_else(|_| sha256_hex(b""));
             let controls = json!({
-                "rbac_enforce": self.cfg.rbac.enforce,
-                "require_independent_reviewer": self.cfg.rbac.require_independent_reviewer,
+                "owner_channel": self.cfg.core.owner_channel.as_str(),
+                "independent_reviewer": self.cfg.petitions.independent_reviewer,
                 "active_operators": operators,
                 "active_familiars": familiars,
                 "active_grants": grants,
@@ -1363,7 +1362,7 @@ mod tests {
         // Tampering with the exported bundle must be caught offline.
         let mut bad: Value =
             serde_json::from_str(&std::fs::read_to_string(&bundle_file).unwrap()).unwrap();
-        bad["bundle"]["controls"]["rbac_enforce"] = json!(true);
+        bad["bundle"]["controls"]["owner_channel"] = json!("key");
         let bad_file = dir.join("bad.bundle.json");
         std::fs::write(&bad_file, serde_json::to_string(&bad).unwrap()).unwrap();
         let err = verify_evidence_bundle(bad_file.to_str().unwrap(), &core.key.public())
@@ -1853,7 +1852,7 @@ mod tests {
         let aud_key = crate::keys::generate();
         core.operator_add(json!({
             "name": "carol",
-            "role": "auditor",
+            "template": "auditor",
             "key": aud_key.public().text()
         }))
         .unwrap();
@@ -2070,7 +2069,16 @@ mod tests {
                 .unwrap()
         };
 
-        // 1. familiar_allow: audit failure rolls back allowed list
+        let scout_rituals = || -> Vec<String> {
+            home.core
+                .principal_row(&super::principal::PrincipalId::Familiar("scout".into()))
+                .unwrap()
+                .unwrap()
+                .scope
+                .rituals
+        };
+
+        // 1. familiar_allow: audit failure rolls back scope rituals
         sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='familiar.allow'
              BEGIN SELECT RAISE(FAIL, 'test: familiar allow audit failed'); END;");
         let err = home
@@ -2078,27 +2086,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "storage_failed", "{err:?}");
         sql("DROP TRIGGER fail_audit;");
-        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), Vec::<String>::new());
+        assert_eq!(scout_rituals(), Vec::<String>::new());
         assert_eq!(audit_count("familiar.allow"), 0);
 
-        // 2. familiar_allow reverse: familiars update failure leaves no audit row
-        sql("CREATE TRIGGER fail_fam BEFORE UPDATE ON familiars
+        // 2. familiar_allow reverse: principals update failure leaves no audit row
+        sql("CREATE TRIGGER fail_fam BEFORE UPDATE ON principals
              BEGIN SELECT RAISE(FAIL, 'test: familiar update failed'); END;");
         let err = home
             .call("familiar_allow", json!({"name": "scout", "rituals": ["echo"]}))
             .unwrap_err();
         assert_eq!(err.code, "storage_failed", "{err:?}");
         sql("DROP TRIGGER fail_fam;");
-        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), Vec::<String>::new());
+        assert_eq!(scout_rituals(), Vec::<String>::new());
         assert_eq!(audit_count("familiar.allow"), 0);
 
         // Normal allow succeeds
         home.call("familiar_allow", json!({"name": "scout", "rituals": ["echo"]}))
             .unwrap();
-        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), vec!["echo".to_string()]);
+        assert_eq!(scout_rituals(), vec!["echo".to_string()]);
         assert_eq!(audit_count("familiar.allow"), 1);
 
-        // 3. familiar_disallow: audit failure rolls back allowed list
+        // 3. familiar_disallow: audit failure rolls back scope rituals
         sql("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.action='familiar.disallow'
              BEGIN SELECT RAISE(FAIL, 'test: familiar disallow audit failed'); END;");
         let err = home
@@ -2106,24 +2114,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "storage_failed", "{err:?}");
         sql("DROP TRIGGER fail_audit;");
-        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), vec!["echo".to_string()]);
+        assert_eq!(scout_rituals(), vec!["echo".to_string()]);
         assert_eq!(audit_count("familiar.disallow"), 0);
 
-        // 4. familiar_disallow reverse: familiars update failure leaves no audit row
-        sql("CREATE TRIGGER fail_fam BEFORE UPDATE ON familiars
+        // 4. familiar_disallow reverse: principals update failure leaves no audit row
+        sql("CREATE TRIGGER fail_fam BEFORE UPDATE ON principals
              BEGIN SELECT RAISE(FAIL, 'test: familiar update failed'); END;");
         let err = home
             .call("familiar_disallow", json!({"name": "scout", "rituals": ["echo"]}))
             .unwrap_err();
         assert_eq!(err.code, "storage_failed", "{err:?}");
         sql("DROP TRIGGER fail_fam;");
-        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), vec!["echo".to_string()]);
+        assert_eq!(scout_rituals(), vec!["echo".to_string()]);
         assert_eq!(audit_count("familiar.disallow"), 0);
 
         // Normal disallow succeeds and verify passes
         home.call("familiar_disallow", json!({"name": "scout", "rituals": ["echo"]}))
             .unwrap();
-        assert_eq!(home.core.familiar_allowed_by_name("scout").unwrap(), Vec::<String>::new());
+        assert_eq!(scout_rituals(), Vec::<String>::new());
         assert_eq!(audit_count("familiar.disallow"), 1);
         assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
         assert_eq!(home.call("chain_verify", json!({})).unwrap()["ok"], true);

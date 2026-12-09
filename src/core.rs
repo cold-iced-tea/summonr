@@ -20,7 +20,6 @@ mod epitaphs;
 mod familiars;
 mod operators;
 pub(crate) mod org;
-pub(crate) mod rbac;
 mod signed;
 mod witness;
 pub(crate) mod pacts;
@@ -564,6 +563,7 @@ pub struct Core {
     presence_policy_source: Mutex<crate::presence::PolicySource>,
     presence_challenges: Mutex<HashMap<String, presence::PendingChallenge>>,
     supervisor: Mutex<Option<Supervisor>>,
+    principal_cache: Mutex<principal::PrincipalCache>,
 }
 
 pub use requests::Invoke as Spec;
@@ -862,6 +862,7 @@ impl Core {
             presence_policy_source: Mutex::new(crate::presence::PolicySource::system()),
             presence_challenges: Mutex::new(HashMap::new()),
             supervisor: Mutex::new(detect_supervisor()),
+            principal_cache: Mutex::new(principal::PrincipalCache::default()),
         });
         for id in lost {
             // The end event, the ended row and the epitaph commit together, so
@@ -937,7 +938,6 @@ impl Core {
             let _ = core.settle_if_pact(&id);
         }
         core.storage_health().map_err(|e| e.message)?;
-        core.seed_rbac()?;
         core.verify_integrity_on_startup();
         if core.storage_health().is_ok() {
             core.anchor_config_on_boot();
@@ -1889,12 +1889,9 @@ impl Core {
             "org_admit" => self.org_admit(p),
             "org_activate" => self.org_activate(p),
             "org_tree" => self.org_tree(),
-            "rbac_role_create" => self.rbac_role_create(p),
-            "rbac_permission_grant" => self.rbac_permission_grant(p),
-            "rbac_permission_revoke" => self.rbac_permission_revoke(p),
-            "rbac_actor_bind" => self.rbac_actor_bind(p),
-            "rbac_actor_unbind" => self.rbac_actor_unbind(p),
-            "rbac_list" => self.rbac_list(),
+            "scope_show" => self.scope_show(p),
+            "scope_set" => self.scope_set(p),
+            "owner_key_init" => self.owner_key_init(p),
             "peer_add" => self.peer_add(p),
             "pact_admit" => self.pact_admit(p),
             "pact_offer" => self.pact_offer(p),
@@ -1960,7 +1957,6 @@ impl Core {
             "cancel" => self.cancel(p),
             "list" => {
                 let who = principal::require_principal()?;
-                let _vis = principal::VisibilityCacheGuard::enter();
                 let p: requests::List = decode(p)?;
                 let limit = i64::from(p.limit);
                 let sql_vis = self.sql_visibility(&who, false);
@@ -2253,7 +2249,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 fn migrate_schema(
     db: &mut Connection,
@@ -2314,6 +2310,498 @@ fn migrate_schema(
             tx.pragma_update(None, "user_version", 16i64).map_err(err)?;
         }
         tx.commit().map_err(err)?;
+    }
+    // Migration 17: unify operators, familiars, RBAC bindings, and live callee
+    // pacts into a single `principals` table and drop legacy RBAC/role tables.
+    {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
+        if current < 17 {
+            unify_principals_store(&tx, key)
+                .map_err(|e| startup_recovery(format!("state migration 17 failed: {e}")))?;
+            tx.pragma_update(None, "user_version", 17i64).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+    }
+    Ok(())
+}
+
+fn table_exists(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<bool, String> {
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(count > 0)
+}
+
+/// Migration 17: create the unified `principals` table, backfill `owner`,
+/// `agent`, operators, familiars, and live callee pacts, report any skipped
+/// widening or non-operator RBAC rows to `audit_log`, and drop legacy tables.
+fn unify_principals_store(
+    tx: &rusqlite::Transaction<'_>,
+    key: &crate::keys::Keypair,
+) -> Result<(), String> {
+    tx.execute_batch(principal::PRINCIPALS_SCHEMA)
+        .map_err(|e| e.to_string())?;
+    let now = now_ms();
+
+    // 1. Seed `owner` (binding org root key if org_state is already initialized).
+    let org_root: Option<String> = if table_exists(tx, "org_state")? {
+        tx.query_row("SELECT root_key FROM org_state WHERE id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let owner_key_id = org_root
+        .as_deref()
+        .and_then(|k| crate::keys::PublicKey::parse(k).ok())
+        .map(|pk| pk.id());
+    principal::principal_upsert_in(
+        tx,
+        &principal::PrincipalRow {
+            id: "owner".into(),
+            kind: "owner".into(),
+            parent: None,
+            key: org_root,
+            key_id: owner_key_id,
+            scope: crate::scope::Scope::all(),
+            local_scope: crate::scope::LocalScope::all(),
+            template: None,
+            charter_name: None,
+            custody: None,
+            created: now,
+            expires: None,
+            revoked: None,
+        },
+    )
+    .map_err(|e| e.message)?;
+
+    // 2. Seed `agent` under `owner`.
+    let (agent_scope, agent_local) = crate::scope::agent_scope();
+    principal::principal_upsert_in(
+        tx,
+        &principal::PrincipalRow {
+            id: "agent".into(),
+            kind: "agent".into(),
+            parent: Some("owner".into()),
+            key: None,
+            key_id: None,
+            scope: agent_scope,
+            local_scope: agent_local,
+            template: None,
+            charter_name: None,
+            custody: None,
+            created: now,
+            expires: None,
+            revoked: None,
+        },
+    )
+    .map_err(|e| e.message)?;
+
+    // 3. Load latest admitted charters per name (if any).
+    let mut latest_charters: HashMap<String, crate::charter::Charter> = HashMap::new();
+    if table_exists(tx, "charters")? {
+        let mut st = tx
+            .prepare(
+                "SELECT c.name, c.payload, c.sig
+                 FROM charters c
+                 JOIN (SELECT name, MAX(seq) AS max_seq FROM charters GROUP BY name) latest
+                   ON c.name = latest.name AND c.seq = latest.max_seq",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (name, payload, sig) = row.map_err(|e| e.to_string())?;
+            if let Ok(mut val) = serde_json::from_str::<Value>(&payload) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("sig".into(), Value::String(sig));
+                    if let Ok(charter) = serde_json::from_value::<crate::charter::Charter>(val) {
+                        latest_charters.insert(name, charter);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Inspect legacy custom RBAC rows for reporting (never widening any principal).
+    let mut skipped_widening_rbac_rows: Vec<Value> = Vec::new();
+    let mut dropped_non_operator_rbac_bindings: Vec<Value> = Vec::new();
+    if table_exists(tx, "rbac_actor_roles")?
+        && table_exists(tx, "rbac_role_permissions")?
+        && table_exists(tx, "rbac_roles")?
+    {
+        let mut st = tx
+            .prepare(
+                "SELECT a.actor_id, a.role_name, r.builtin
+                 FROM rbac_actor_roles a
+                 JOIN rbac_roles r ON r.name = a.role_name
+                 WHERE a.revoked_at IS NULL
+                 ORDER BY a.actor_id, a.role_name",
+            )
+            .map_err(|e| e.to_string())?;
+        let bindings: Vec<(String, String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        for (actor_id, role_name, builtin) in bindings {
+            if !actor_id.starts_with("operator:") {
+                dropped_non_operator_rbac_bindings.push(json!({
+                    "actor_id": actor_id,
+                    "role": role_name,
+                }));
+                continue;
+            }
+            if builtin == 0 {
+                let mut pst = tx
+                    .prepare(
+                        "SELECT resource_type, resource_pattern, action
+                         FROM rbac_role_permissions WHERE role_name=?1
+                         ORDER BY resource_type, resource_pattern, action",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let perms: Vec<(String, String, String)> = pst
+                    .query_map(params![role_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?;
+                for (rtype, pat, act) in perms {
+                    skipped_widening_rbac_rows.push(json!({
+                        "actor_id": actor_id,
+                        "role": role_name,
+                        "resource_type": rtype,
+                        "resource_pattern": pat,
+                        "action": act,
+                    }));
+                }
+            }
+        }
+    }
+
+    // 5. Migrate operators.
+    let mut migrated_operators: usize = 0;
+    if table_exists(tx, "operators")? {
+        struct LegacyOperator {
+            name: String,
+            role: String,
+            key: String,
+            key_id: String,
+            created: i64,
+            revoked: Option<i64>,
+            parent: Option<String>,
+        }
+        let mut st = tx
+            .prepare("SELECT name, role, key, key_id, created, revoked, parent FROM operators ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<LegacyOperator> = st
+            .query_map([], |r| {
+                Ok(LegacyOperator {
+                    name: r.get(0)?,
+                    role: r.get(1)?,
+                    key: r.get(2)?,
+                    key_id: r.get(3)?,
+                    created: r.get(4)?,
+                    revoked: r.get(5)?,
+                    parent: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        for LegacyOperator {
+            name,
+            role,
+            key: key_text,
+            key_id,
+            created,
+            revoked,
+            parent: parent_col,
+        } in rows
+        {
+            let (parent, scope, local_scope, template, charter_name, expires) =
+                if let Some(c) = latest_charters
+                    .get(&name)
+                    .filter(|c| c.kind == crate::charter::Kind::Summoner)
+                {
+                    let p = if c.parent == "root" {
+                        "owner".to_string()
+                    } else {
+                        format!("operator:{}", c.parent)
+                    };
+                    let local = crate::scope::LocalScope {
+                        pacts: if c.scope.allows_rpc("pact_call") {
+                            vec!["*".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        providers: if c.scope.allows_rpc("attune.probe") {
+                            vec!["*".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        paths: Vec::new(),
+                        op_effect: None,
+                    };
+                    let tpl = (role != "summoner").then_some(role);
+                    (p, c.scope.clone(), local, tpl, Some(c.name.clone()), c.expires)
+                } else {
+                    let p = match parent_col.as_deref() {
+                        Some(s) if !s.is_empty() && s != "root" && s != "owner" => {
+                            if s.starts_with("operator:") {
+                                s.to_string()
+                            } else {
+                                format!("operator:{s}")
+                            }
+                        }
+                        _ => "owner".to_string(),
+                    };
+                    let (s, l) = crate::scope::template_bundle(&role).unwrap_or_default();
+                    (p, s, l, Some(role), None, None)
+                };
+            principal::principal_upsert_in(
+                tx,
+                &principal::PrincipalRow {
+                    id: format!("operator:{name}"),
+                    kind: "operator".into(),
+                    parent: Some(parent),
+                    key: Some(key_text),
+                    key_id: Some(key_id),
+                    scope,
+                    local_scope,
+                    template,
+                    charter_name,
+                    custody: None,
+                    created,
+                    expires,
+                    revoked,
+                },
+            )
+            .map_err(|e| e.message)?;
+            migrated_operators += 1;
+        }
+    }
+
+    // 6. Migrate familiars.
+    let mut migrated_familiars: usize = 0;
+    if table_exists(tx, "familiars")? {
+        struct LegacyFamiliar {
+            name: String,
+            kind: String,
+            key: String,
+            key_id: String,
+            created: i64,
+            revoked: Option<i64>,
+            allowed: String,
+            expires_at: Option<i64>,
+            owner: Option<String>,
+        }
+        let mut st = tx
+            .prepare(
+                "SELECT name, kind, key, key_id, created, revoked, allowed, expires_at, owner
+                 FROM familiars ORDER BY name",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<LegacyFamiliar> = st
+            .query_map([], |r| {
+                Ok(LegacyFamiliar {
+                    name: r.get(0)?,
+                    kind: r.get(1)?,
+                    key: r.get(2)?,
+                    key_id: r.get(3)?,
+                    created: r.get(4)?,
+                    revoked: r.get(5)?,
+                    allowed: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    owner: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        for LegacyFamiliar {
+            name,
+            kind: fam_kind,
+            key: key_text,
+            key_id,
+            created,
+            revoked,
+            allowed: allowed_json,
+            expires_at,
+            owner: owner_col,
+        } in rows
+        {
+            let allowed: Vec<String> = serde_json::from_str(&allowed_json).unwrap_or_default();
+            let mut rituals = Vec::new();
+            let mut pacts = Vec::new();
+            let mut providers = Vec::new();
+            for entry in allowed {
+                if let Some(p) = entry.strip_prefix("pact:") {
+                    if !pacts.iter().any(|x| x == p) {
+                        pacts.push(p.to_string());
+                    }
+                } else if let Some(pr) = entry.strip_prefix("attune:") {
+                    if !providers.iter().any(|x| x == pr) {
+                        providers.push(pr.to_string());
+                    }
+                } else if !rituals.iter().any(|x| x == &entry) {
+                    rituals.push(entry);
+                }
+            }
+            let (parent, scope, local_scope, charter_name, expires) =
+                if let Some(c) = latest_charters
+                    .get(&name)
+                    .filter(|c| c.kind == crate::charter::Kind::Familiar)
+                {
+                    (
+                        format!("operator:{}", c.parent),
+                        c.scope.clone(),
+                        crate::scope::LocalScope {
+                            pacts,
+                            providers,
+                            paths: Vec::new(),
+                            op_effect: None,
+                        },
+                        Some(c.name.clone()),
+                        c.expires.or(expires_at),
+                    )
+                } else {
+                    let p = match owner_col.as_deref() {
+                        Some(s) if !s.is_empty() && s != "root" && s != "owner" => {
+                            if s.starts_with("operator:") {
+                                s.to_string()
+                            } else {
+                                format!("operator:{s}")
+                            }
+                        }
+                        _ => "owner".to_string(),
+                    };
+                    let (s, l) = crate::scope::familiar_scope(rituals, pacts, providers);
+                    (p, s, l, None, expires_at)
+                };
+            principal::principal_upsert_in(
+                tx,
+                &principal::PrincipalRow {
+                    id: format!("familiar:{name}"),
+                    kind: "familiar".into(),
+                    parent: Some(parent),
+                    key: Some(key_text),
+                    key_id: Some(key_id),
+                    scope,
+                    local_scope,
+                    template: None,
+                    charter_name,
+                    custody: Some(fam_kind),
+                    created,
+                    expires,
+                    revoked,
+                },
+            )
+            .map_err(|e| e.message)?;
+            migrated_familiars += 1;
+        }
+    }
+
+    // 7. Migrate live callee pacts.
+    let mut migrated_pacts: usize = 0;
+    if table_exists(tx, "pacts")? {
+        let mut st = tx
+            .prepare(
+                "SELECT id, name, terms, created, agreed_by
+                 FROM pacts WHERE side='callee' AND state='agreed' ORDER BY name",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String, String, i64, Option<String>)> = st
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        for (_id, pname, terms_raw, created, agreed_by) in rows {
+            if let Ok(t) = serde_json::from_str::<crate::pact::Terms>(&terms_raw) {
+                let parent = agreed_by.unwrap_or_else(|| "owner".to_string());
+                principal::principal_upsert_in(
+                    tx,
+                    &principal::PrincipalRow {
+                        id: format!("pact:{pname}"),
+                        kind: "pact".into(),
+                        parent: Some(parent),
+                        key: None,
+                        key_id: None,
+                        scope: crate::scope::Scope {
+                            rituals: vec![t.ritual.name],
+                            grants: Vec::new(),
+                            rpc: vec![
+                                "pact_offer".into(),
+                                "pact_offers".into(),
+                                "pact_post".into(),
+                                "pact_sync".into(),
+                                "pact_rehearse".into(),
+                            ],
+                        },
+                        local_scope: crate::scope::LocalScope::default(),
+                        template: None,
+                        charter_name: None,
+                        custody: None,
+                        created,
+                        expires: crate::pact::expires_ms(&t.expires).ok(),
+                        revoked: None,
+                    },
+                )
+                .map_err(|e| e.message)?;
+                migrated_pacts += 1;
+            }
+        }
+    }
+
+    // 8. Drop legacy authority tables.
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS rbac_actor_roles;
+         DROP TABLE IF EXISTS rbac_role_permissions;
+         DROP TABLE IF EXISTS rbac_roles;
+         DROP TABLE IF EXISTS operators;
+         DROP TABLE IF EXISTS familiars;",
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 9. Record a migration.report audit entry when upgrading non-empty authority state.
+    if migrated_operators > 0
+        || migrated_familiars > 0
+        || migrated_pacts > 0
+        || !skipped_widening_rbac_rows.is_empty()
+        || !dropped_non_operator_rbac_bindings.is_empty()
+    {
+        audit::append_audit_tx(
+            tx,
+            key,
+            "system:migration",
+            "migration.report",
+            "schema:17",
+            "ok",
+            &json!({
+                "migration": 17,
+                "migrated_operators": migrated_operators,
+                "migrated_familiars": migrated_familiars,
+                "migrated_pacts": migrated_pacts,
+                "skipped_widening_rbac_rows": skipped_widening_rbac_rows,
+                "dropped_non_operator_rbac_bindings": dropped_non_operator_rbac_bindings,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -2495,7 +2983,7 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
             false
         }
     };
-    if is_single_owner {
+    if is_single_owner && table_exists(tx, "familiars")? {
         let fam_rows: Vec<(String, String)> = {
             let mut stmt = tx
                 .prepare("SELECT name, allowed FROM familiars ORDER BY name")
@@ -3098,6 +3586,18 @@ fn migrate_principals(db: &rusqlite::Transaction<'_>) -> Result<(), String> {
             .map_err(err)?
             > 0;
         if has_table {
+            // Skip the Phase 2 unified `principals` table (which has `scope_json`),
+            // while still migrating or failing cleanly on ancient pre-familiar tables.
+            if old == "principals" {
+                let has_scope_json: bool = {
+                    let mut q = db.prepare("PRAGMA table_info(principals)").map_err(err)?;
+                    let names = q.query_map([], |r| r.get::<_, String>(1)).map_err(err)?;
+                    names.collect::<Result<Vec<_>, _>>().map_err(err)?.iter().any(|c| c == "scope_json")
+                };
+                if has_scope_json {
+                    continue;
+                }
+            }
             db.execute_batch(&format!(
                 "INSERT OR IGNORE INTO familiars (name, kind, key, key_id, created, revoked, allowed)
                    SELECT name, kind, key, key_id, created, revoked, allowed FROM {old};

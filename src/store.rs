@@ -270,24 +270,47 @@ impl Store {
     pub(crate) fn standing_grants(
         db: &Connection, ritual: Option<&str>,
     ) -> Result<Vec<StandingGrant>, RpcErr> {
+        let now = crate::util::now_ms();
+        let active_familiars: Vec<(String, crate::scope::Scope)> = {
+            let mut q = db
+                .prepare(
+                    "SELECT id, scope_json FROM principals
+                     WHERE kind='familiar' AND revoked IS NULL
+                       AND (expires IS NULL OR expires > ?1)
+                     ORDER BY id",
+                )
+                .map_err(error)?;
+            let rows = q
+                .query_map(params![now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, raw) = row.map_err(error)?;
+                if let (Some(name), Ok(scope)) =
+                    (id.strip_prefix("familiar:"), serde_json::from_str::<crate::scope::Scope>(&raw))
+                {
+                    out.push((name.to_string(), scope));
+                }
+            }
+            out
+        };
         let mut query = db.prepare(
             "SELECT g.ritual, g.grant_json, g.ritual_hash,
-                    g.ritual_hash IS NULL OR g.ritual_hash IS NOT (SELECT hash FROM rituals WHERE name=g.ritual ORDER BY version DESC LIMIT 1),
-                    (SELECT json_group_array(name) FROM (
-                        SELECT f.name FROM familiars f WHERE f.revoked IS NULL
-                        AND (f.expires_at IS NULL OR f.expires_at >= ?2)
-                        AND EXISTS (SELECT 1 FROM json_each(f.allowed) WHERE value=g.ritual)
-                        ORDER BY f.name
-                    ))
+                    g.ritual_hash IS NULL OR g.ritual_hash IS NOT (SELECT hash FROM rituals WHERE name=g.ritual ORDER BY version DESC LIMIT 1)
              FROM grants g WHERE ?1 IS NULL OR g.ritual=?1
              ORDER BY g.ritual, g.grant_json, g.ritual_hash",
         ).map_err(error)?;
-        let rows = query.query_map(params![ritual, crate::util::now_ms()], |row| Ok((
-            row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?, row.get::<_, String>(4)?,
+        let rows = query.query_map(params![ritual], |row| Ok((
+            row.get(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get(3)?,
         ))).map_err(error)?;
         rows.map(|row| {
-            let (ritual, grant, hash, suspended, familiars) = row.map_err(error)?;
-            Ok(StandingGrant { ritual, grant: decode(&grant)?, hash, suspended, familiars: decode(&familiars)? })
+            let (ritual, grant, hash, suspended): (String, String, Option<String>, bool) = row.map_err(error)?;
+            let familiars: Vec<String> = active_familiars
+                .iter()
+                .filter(|(_, scope)| scope.allows_ritual(&ritual))
+                .map(|(name, _)| name.clone())
+                .collect();
+            Ok(StandingGrant { ritual, grant: decode(&grant)?, hash, suspended, familiars })
         }).collect()
     }
 

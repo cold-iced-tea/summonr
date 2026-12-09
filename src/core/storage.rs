@@ -438,7 +438,6 @@ impl Core {
         viewer: Option<(&principal::PrincipalId, bool)>,
     ) -> Result<String, RpcErr> {
         let not_found = || self.no_summon_err_for(raw, viewer);
-        let _vis = principal::VisibilityCacheGuard::enter();
         let visible = |id: &str| match viewer {
             None => true,
             Some((who, petition)) => self.summon_visible_to(who, id, petition),
@@ -892,7 +891,6 @@ impl Core {
 
     pub(super) fn fence_list(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let _vis = principal::VisibilityCacheGuard::enter();
         let mut req: requests::FenceList = decode(p)?;
         if let Some(raw) = req.summon.as_deref() {
             req.summon = Some(self.resolve_summon_filter_visible(raw, &who, false)?);

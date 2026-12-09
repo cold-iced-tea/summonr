@@ -80,7 +80,7 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("familiar_allow", RpcGate::Gated),
     ("familiar_disallow", RpcGate::Open),
     ("familiar_revoke", RpcGate::Open),
-    // Operators, org charters, and RBAC: adding/binding/activating is gated; revoking/unbinding/listing is open
+    // Operators, org charters, principal scopes, and owner key
     ("operator_new", RpcGate::Gated),
     ("operator_add", RpcGate::Gated),
     ("operator_list", RpcGate::Open),
@@ -89,12 +89,9 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("org_admit", RpcGate::Gated),
     ("org_activate", RpcGate::Gated),
     ("org_tree", RpcGate::Open),
-    ("rbac_role_create", RpcGate::Gated),
-    ("rbac_permission_grant", RpcGate::Gated),
-    ("rbac_permission_revoke", RpcGate::Open),
-    ("rbac_actor_bind", RpcGate::Gated),
-    ("rbac_actor_unbind", RpcGate::Open),
-    ("rbac_list", RpcGate::Open),
+    ("scope_show", RpcGate::Open),
+    ("scope_set", RpcGate::Conditional),
+    ("owner_key_init", RpcGate::Gated),
     // Pacts: agreement & delivery acceptance (both paths) are gated; decline/reject/end/unadmit/read/call are open
     ("pact_admit", RpcGate::Gated),
     ("pact_offer", RpcGate::Open),
@@ -888,6 +885,7 @@ impl Core {
             "grant" => self.grant_is_pure_floor_raise(params),
             "revoke" => !self.revoke_lowers_floor(params),
             "ritual_remove" => !self.ritual_remove_lowers_floor(params),
+            "scope_set" => !self.scope_set_is_widening(params),
             _ => false,
         };
         if skip_if_open && proof.is_none() {
@@ -1763,7 +1761,7 @@ mod tests {
         // 2. Non-local operator cannot do it even with presence_skipped=false.
         let op_key = crate::keys::generate();
         h.core
-            .operator_add(json!({"name": "chartered", "role": "security_admin", "key": op_key.public().text()}))
+            .operator_add(json!({"name": "chartered", "template": "security_admin", "key": op_key.public().text()}))
             .unwrap();
         {
             let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
@@ -1900,7 +1898,7 @@ mod tests {
         // 2. Chartered operator is refused.
         let op_key = crate::keys::generate();
         h.core
-            .operator_add(json!({"name": "chartered", "role": "security_admin", "key": op_key.public().text()}))
+            .operator_add(json!({"name": "chartered", "template": "security_admin", "key": op_key.public().text()}))
             .unwrap();
         {
             let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());

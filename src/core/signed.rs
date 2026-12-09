@@ -45,19 +45,24 @@ impl Core {
         let now = now_ms();
         // One lookup: the familiar the signature was checked against is the
         // one that acts, even if it is revoked a moment later.
-        let found: std::cell::RefCell<Option<(String, String, Vec<String>)>> = std::cell::RefCell::new(None);
-        let operator: std::cell::RefCell<Option<(String, super::operators::OperatorRole, crate::keys::PublicKey)>> =
+        let owner: std::cell::RefCell<Option<crate::keys::PublicKey>> = std::cell::RefCell::new(None);
+        let found: std::cell::RefCell<Option<(String, String)>> = std::cell::RefCell::new(None);
+        let operator: std::cell::RefCell<Option<(String, Option<String>, crate::keys::PublicKey)>> =
             std::cell::RefCell::new(None);
         let ward: std::cell::RefCell<Option<(String, crate::keys::PublicKey)>> = std::cell::RefCell::new(None);
         let party: std::cell::RefCell<Option<(String, crate::keys::PublicKey)>> = std::cell::RefCell::new(None);
         let peer: std::cell::RefCell<Option<(String, crate::keys::PublicKey)>> = std::cell::RefCell::new(None);
         let lookup = |id: &str| {
-            if let Some((name, role, key)) = self.operator_by_key(id) {
-                *operator.borrow_mut() = Some((name, role, key));
+            if let Some(key) = self.owner_by_key(id) {
+                *owner.borrow_mut() = Some(key);
                 return Some(key);
             }
-            if let Some((name, key, allowed)) = self.familiar_by_key(id) {
-                *found.borrow_mut() = Some((key.id(), name, allowed));
+            if let Some((name, template, key)) = self.operator_by_key(id) {
+                *operator.borrow_mut() = Some((name, template, key));
+                return Some(key);
+            }
+            if let Some((name, key)) = self.familiar_by_key(id) {
+                *found.borrow_mut() = Some((key.id(), name));
                 return Some(key);
             }
             // A core this core witnesses, a pact counterparty, or a pinned peer,
@@ -78,9 +83,15 @@ impl Core {
         let mut seen = |key: &str, nonce: &str, _ts: i64| self.nonce_seen(key, nonce, now);
         let outcome = match envelope::open_request(frame, &lookup, &audience, now, &mut seen) {
             Ok(opened) => {
-                if let Some((name, role, _)) = operator.into_inner().filter(|(_, _, k)| k.id() == opened.key) {
+                if owner.into_inner().is_some_and(|k| k.id() == opened.key) {
+                    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+                    let _actor = audit::ActorGuard::enter("owner".to_string());
+                    let result = self.dispatch(&opened.method, opened.params);
+                    return envelope::seal_reply(&self.key, &opened.nonce, &result);
+                }
+                if let Some((name, template, _)) = operator.into_inner().filter(|(_, _, k)| k.id() == opened.key) {
                     let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.clone()));
-                    let result = self.dispatch_operator(&name, role, &opened.method, opened.params);
+                    let result = self.dispatch_operator(&name, template.as_deref(), &opened.method, opened.params);
                     return envelope::seal_reply(&self.key, &opened.nonce, &result);
                 }
                 let party = party.into_inner().filter(|(_, k)| k.id() == opened.key);
@@ -100,7 +111,7 @@ impl Core {
                     let result = self.dispatch_ward(&name, &key, &opened.method, opened.params);
                     return envelope::seal_reply(&self.key, &opened.nonce, &result);
                 }
-                let Some((key_id, name, _allowed)) = found.into_inner().filter(|(k, _, _)| *k == opened.key) else {
+                let Some((key_id, name)) = found.into_inner().filter(|(k, _)| *k == opened.key) else {
                     // Unreachable unless the lookup and the signature disagree; refuse.
                     self.refused(&Refusal::UnknownKey, &opened.key);
                     let generic = RpcErr::new("not_authenticated", 4, "request not authenticated");
@@ -154,28 +165,6 @@ impl Core {
             // Already present, or storage failed: never accept on doubt.
             _ => true,
         }
-    }
-
-    /// The caller that started the run this summon belongs to: `None` if no
-    /// such summon, `Some(None)` if the owner started it.
-    /// Retained for legacy regression tests only; production code uses
-    /// `summon_principal_of`.
-    #[cfg(test)]
-    pub(crate) fn owner_of(&self, summon: &str) -> Option<Option<String>> {
-        let db = self.db.lock().unwrap();
-        let mut id = summon.to_string();
-        for _ in 0..64 {
-            let (parent, familiar): (Option<String>, Option<String>) = db
-                .query_row("SELECT parent, familiar FROM summons WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-                .ok()
-                .flatten()?;
-            match parent {
-                Some(p) => id = p,
-                None => return Some(familiar.filter(|p| !p.is_empty())),
-            }
-        }
-        None
     }
 
     pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, method: &str, mut params: Value) -> Result<Value, RpcErr> {

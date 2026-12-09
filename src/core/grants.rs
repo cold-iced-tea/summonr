@@ -652,7 +652,6 @@ impl Core {
         let who = principal::require_principal()?;
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
-        let _stored_cache = principal::StoredGrantCacheGuard::enter();
         self.authorize(&who, &principal::Act::GrantStored { ritual: name, atoms: &[] })?;
         let ((version, hash, current), pending, open_steps) = {
             let db = self.db.lock().unwrap();
@@ -778,7 +777,6 @@ impl Core {
     pub(super) fn grant_list(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let p: requests::GrantList = decode(p)?;
-        let _stored_cache = principal::StoredGrantCacheGuard::enter();
         if let Some(ritual) = p.ritual.as_deref() {
             self.authorize(&who, &principal::Act::GrantStored { ritual, atoms: &[] })?;
         }

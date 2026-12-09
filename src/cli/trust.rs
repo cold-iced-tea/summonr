@@ -802,13 +802,38 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
 pub(crate) fn operator_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
     let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
-    let usage = "use: operator list | new NAME ROLE | add NAME ROLE key K | revoke NAME\n  roles: admin, policy_author, agent_runner, security_admin, reviewer, auditor, author";
+    let usage = "use: operator list | new NAME --template T [--parent P] | add NAME --template T --key K [--parent P] | revoke NAME\n  templates: admin, author, policy_author, agent_runner, security_admin, reviewer, auditor, summoner, member";
     let res = match (p.first().map(String::as_str), p.len()) {
         (None | Some("list"), 0 | 1) => client.call("operator_list", json!({})),
-        (Some("new"), 3) => client.call("operator_new", json!({"name": arg(1), "role": arg(2)})),
-        (Some("add"), 3) => match &op.key {
-            Some(k) => client.call("operator_add", json!({"name": arg(1), "role": arg(2), "key": k})),
-            None => Err(crate::syntax_at(1, "give the operator's public key: operator add NAME ROLE key ed25519:…")),
+        (Some("new"), 2) => match &op.template {
+            Some(tpl) => {
+                let mut req = json!({"name": arg(1), "template": tpl});
+                if let Some(parent) = &op.parent {
+                    req["parent"] = json!(parent);
+                }
+                client.call("operator_new", req)
+            }
+            None => Err(crate::syntax_at(
+                1,
+                "give a template: operator new NAME --template T [--parent P]",
+            )),
+        },
+        (Some("add"), 2) => match (&op.template, &op.key) {
+            (Some(tpl), Some(k)) => {
+                let mut req = json!({"name": arg(1), "template": tpl, "key": k});
+                if let Some(parent) = &op.parent {
+                    req["parent"] = json!(parent);
+                }
+                client.call("operator_add", req)
+            }
+            (None, _) => Err(crate::syntax_at(
+                1,
+                "give a template: operator add NAME --template T --key ed25519:…",
+            )),
+            (_, None) => Err(crate::syntax_at(
+                1,
+                "give the operator's public key: operator add NAME --template T --key ed25519:…",
+            )),
         },
         (Some("revoke"), 2) => client.call("operator_revoke", json!({"name": arg(1)})),
         _ => Err(RpcErr::syntax(usage)),
@@ -818,7 +843,13 @@ pub(crate) fn operator_command(op: &Op, client: &mut Client) -> i32 {
         "list" => {
             let items = d.as_array().cloned().unwrap_or_default();
             if items.is_empty() {
-                println!("{}", paint(Ink::Dim, "No operators registered. To create one, run `summonr operator new alice author`."));
+                println!(
+                    "{}",
+                    paint(
+                        Ink::Dim,
+                        "No operators registered. To create one, run `summonr operator new alice --template author`."
+                    )
+                );
             }
             for o in items {
                 let state = if o["revoked"].is_i64() {
@@ -829,14 +860,15 @@ pub(crate) fn operator_command(op: &Op, client: &mut Client) -> i32 {
                 println!(
                     "  {} [{}] {} {}",
                     bold(Ink::Bone, s(&o, "name")),
-                    paint(Ink::Gold, s(&o, "role")),
+                    paint(Ink::Gold, s(&o, "template")),
                     state,
                     paint(Ink::Dim, &short(s(&o, "id")))
                 );
             }
         }
         "new" => {
-            rubric(&format!("OPERATOR · {} ({})", s(d, "name"), s(d, "role")));
+            rubric(&format!("OPERATOR · {} ({})", s(d, "name"), s(d, "template")));
+            row("parent", s(d, "parent"));
             row("key file", s(d, "key_file"));
             row("public key", s(d, "key"));
             row("id", s(d, "id"));
@@ -845,77 +877,132 @@ pub(crate) fn operator_command(op: &Op, client: &mut Client) -> i32 {
     })
 }
 
-pub(crate) fn rbac_command(op: &Op, client: &mut Client) -> i32 {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeFileDoc {
+    #[serde(default)]
+    rituals: Option<Vec<String>>,
+    #[serde(default)]
+    grants: Option<Vec<crate::scope::GrantPattern>>,
+    #[serde(default)]
+    rpc: Option<Vec<String>>,
+    #[serde(default)]
+    pacts: Option<Vec<String>>,
+    #[serde(default)]
+    providers: Option<Vec<String>>,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+    #[serde(default)]
+    op_effect: Option<String>,
+    #[serde(default)]
+    scope: Option<crate::scope::Scope>,
+    #[serde(default)]
+    local_scope: Option<crate::scope::LocalScope>,
+}
+
+pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
-    let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
-    let usage = "use: rbac list | role-create NAME [DESC] | grant ROLE TYPE PATTERN ACTION | revoke ROLE TYPE PATTERN ACTION | bind ACTOR_ID ROLE | unbind ACTOR_ID ROLE";
+    let usage = "use: scope show PRINCIPAL [--effective] | scope set PRINCIPAL FILE";
     let res = match (p.first().map(String::as_str), p.len()) {
-        (None | Some("list"), 0 | 1) => client.call("rbac_list", json!({})),
-        (Some("role-create"), 2) => {
-            client.call("rbac_role_create", json!({"name": arg(1), "description": ""}))
-        }
-        (Some("role-create"), 3) => {
-            client.call("rbac_role_create", json!({"name": arg(1), "description": arg(2)}))
-        }
-        (Some("grant"), 5) => client.call(
-            "rbac_permission_grant",
-            json!({
-                "role": arg(1),
-                "resource_type": arg(2),
-                "resource_pattern": arg(3),
-                "action": arg(4),
-            }),
+        (Some("show"), 2) => client.call(
+            "scope_show",
+            json!({"principal": p[1], "effective": op.effective}),
         ),
-        (Some("revoke"), 5) => client.call(
-            "rbac_permission_revoke",
-            json!({
-                "role": arg(1),
-                "resource_type": arg(2),
-                "resource_pattern": arg(3),
-                "action": arg(4),
-            }),
-        ),
-        (Some("bind"), 3) => client.call(
-            "rbac_actor_bind",
-            json!({"actor_id": arg(1), "role": arg(2)}),
-        ),
-        (Some("unbind"), 3) => client.call(
-            "rbac_actor_unbind",
-            json!({"actor_id": arg(1), "role": arg(2)}),
-        ),
+        (Some("set"), 3) => (|| -> Result<Value, RpcErr> {
+            let raw = std::fs::read_to_string(&p[2])
+                .map_err(|e| RpcErr::invalid(format!("cannot read {}: {e}", p[2])))?;
+            let doc: ScopeFileDoc = serde_yaml::from_str(&raw)
+                .map_err(|e| RpcErr::invalid(format!("invalid scope file {}: {e}", p[2])))?;
+            let scope = if let Some(s) = doc.scope {
+                Some(s)
+            } else if doc.rituals.is_some() || doc.grants.is_some() || doc.rpc.is_some() {
+                Some(crate::scope::Scope {
+                    rituals: doc.rituals.unwrap_or_default(),
+                    grants: doc.grants.unwrap_or_default(),
+                    rpc: doc.rpc.unwrap_or_default(),
+                })
+            } else {
+                None
+            };
+            let local_scope = if let Some(l) = doc.local_scope {
+                Some(l)
+            } else if doc.pacts.is_some()
+                || doc.providers.is_some()
+                || doc.paths.is_some()
+                || doc.op_effect.is_some()
+            {
+                Some(crate::scope::LocalScope {
+                    pacts: doc.pacts.unwrap_or_default(),
+                    providers: doc.providers.unwrap_or_default(),
+                    paths: doc.paths.unwrap_or_default(),
+                    op_effect: doc.op_effect,
+                })
+            } else {
+                None
+            };
+            let mut req = json!({"principal": p[1]});
+            if let Some(s) = scope {
+                req["scope"] = serde_json::to_value(s).map_err(|e| RpcErr::invalid(e.to_string()))?;
+            }
+            if let Some(l) = local_scope {
+                req["local_scope"] =
+                    serde_json::to_value(l).map_err(|e| RpcErr::invalid(e.to_string()))?;
+            }
+            client.call("scope_set", req)
+        })(),
         _ => Err(RpcErr::syntax(usage)),
     };
-    let verb = p.first().cloned().unwrap_or_else(|| "list".into());
-    finish(res, op.json, |d| match verb.as_str() {
-        "list" => {
-            rubric("RBAC ROLES");
-            for r in d["roles"].as_array().cloned().unwrap_or_default() {
-                let tag = if r["builtin"] == true { "builtin" } else { "custom" };
-                println!(
-                    "  {} [{}] {}",
-                    bold(Ink::Bone, s(&r, "name")),
-                    paint(Ink::Dim, tag),
-                    s(&r, "description")
-                );
-            }
-            let bindings = d["bindings"].as_array().cloned().unwrap_or_default();
-            if !bindings.is_empty() {
-                rubric("ACTOR BINDINGS");
-                for b in bindings {
-                    let state = if b["revoked_at"].is_i64() {
-                        paint(Ink::Rubric, "revoked")
-                    } else {
-                        paint(Ink::Verdigris, "active")
-                    };
-                    println!(
-                        "  {} → {} ({})",
-                        bold(Ink::Bone, s(&b, "actor_id")),
-                        paint(Ink::Gold, s(&b, "role")),
-                        state
-                    );
+    finish(res, op.json, |d| {
+        println!("{}", serde_json::to_string_pretty(d).unwrap_or_default());
+    })
+}
+
+pub(crate) fn owner_command(op: &Op, paths: &crate::util::Paths, client: &mut Client) -> i32 {
+    let p = &op.positionals;
+    let usage = "use: owner key init [--key ed25519:…]";
+    let res = match (
+        p.first().map(String::as_str),
+        p.get(1).map(String::as_str),
+        p.len(),
+    ) {
+        (Some("key"), Some("init"), 2) => {
+            if let Some(k) = &op.key {
+                client.call("owner_key_init", json!({"key": k}))
+            } else {
+                let key_file = paths.config.join("owner.key");
+                if key_file.exists() {
+                    Err(RpcErr::conflict(format!(
+                        "{} already exists; pass `--key` with its public key or move it first",
+                        key_file.display()
+                    )))
+                } else {
+                    let kp = keys::generate();
+                    let pubkey = kp.public();
+                    match keys::save_new(&key_file, &kp) {
+                        Err(e) => Err(RpcErr::new("storage_failed", 11, e)),
+                        Ok(()) => match client.call("owner_key_init", json!({"key": pubkey.text()}))
+                        {
+                            Ok(mut v) => {
+                                v["key_file"] = json!(key_file);
+                                Ok(v)
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&key_file);
+                                Err(e)
+                            }
+                        },
+                    }
                 }
             }
         }
-        _ => println!("{}", serde_json::to_string_pretty(d).unwrap_or_default()),
+        _ => Err(RpcErr::syntax(usage)),
+    };
+    finish(res, op.json, |d| {
+        rubric("OWNER KEY");
+        if d["key_file"].is_string() {
+            row("key file", s(d, "key_file"));
+        }
+        row("public key", s(d, "key"));
+        show_fingerprint(s(d, "id"));
     })
 }

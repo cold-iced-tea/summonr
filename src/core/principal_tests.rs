@@ -352,7 +352,7 @@ fn signed_familiar_and_agent_socket_resolve_same_principal() {
 #[test]
 fn signed_operator_sets_operator_principal() {
     let h = Home::new("");
-    h.call("operator_new", json!({"name": "alice", "role": "auditor"}))
+    h.call("operator_new", json!({"name": "alice", "template": "auditor"}))
         .unwrap();
     let key_file = h.core.paths.config.join("operators/alice.key");
     let key = crate::keys::load(&key_file).unwrap();
@@ -763,7 +763,7 @@ pub(super) fn insert_agreed_pact(
 /// - agreed callee pact `p-ok` pinning `r-ok` with standing `file.read` grant on `/work`
 pub(super) fn setup_mode_home(mode: BaselineMode) -> Home {
     let cfg = match mode {
-        BaselineMode::Rbac => "rbac:\n  enforce: true\n",
+        BaselineMode::Rbac => "core:\n  owner_channel: key\n",
         BaselineMode::SingleOwner | BaselineMode::Org => "",
     };
     let h = Home::new(cfg);
@@ -888,29 +888,37 @@ pub(super) fn setup_mode_home(mode: BaselineMode) -> Home {
             1,
         );
         h.call("org_admit", json!({"charter": fam_c})).unwrap();
-        // Keep pact: and attune: entries on the familiar row (N6).
-        h.core
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE familiars SET allowed=?1 WHERE name='fam'",
-                params![r#"["r-ok","pact:p-ok","attune:mock"]"#],
+        // Keep pact: and attune: entries on the familiar principal (N6).
+        {
+            let db = h.core.db.lock().unwrap();
+            let mut row = super::principal::principal_row_in(&db, "familiar:fam").unwrap().unwrap();
+            row.local_scope.pacts = vec!["p-ok".into()];
+            row.local_scope.providers = vec!["mock".into()];
+            db.execute(
+                "UPDATE principals SET local_scope_json=?1 WHERE id='familiar:fam'",
+                params![serde_json::to_string(&row.local_scope).unwrap()],
             )
             .unwrap();
+        }
         h.call("org_activate", json!({})).unwrap();
     } else {
         h.call("familiar_new", json!({"name": "fam"})).unwrap();
-        h.core
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE familiars SET allowed=?1 WHERE name='fam'",
-                params![r#"["r-ok","pact:p-ok","attune:mock"]"#],
+        {
+            let db = h.core.db.lock().unwrap();
+            let mut row = super::principal::principal_row_in(&db, "familiar:fam").unwrap().unwrap();
+            row.scope.rituals = vec!["r-ok".into()];
+            row.local_scope.pacts = vec!["p-ok".into()];
+            row.local_scope.providers = vec!["mock".into()];
+            db.execute(
+                "UPDATE principals SET scope_json=?1, local_scope_json=?2 WHERE id='familiar:fam'",
+                params![
+                    serde_json::to_string(&row.scope).unwrap(),
+                    serde_json::to_string(&row.local_scope).unwrap(),
+                ],
             )
             .unwrap();
-        h.call("operator_new", json!({"name": "op", "role": "author"}))
+        }
+        h.call("operator_new", json!({"name": "op", "template": "author"}))
             .unwrap();
     }
 
@@ -1145,7 +1153,7 @@ fn pure_op_needs_no_principal_check_in_any_mode() {
     // with empty allowed list are allowed to run pure ops.
     for mode in [BaselineMode::SingleOwner, BaselineMode::Rbac] {
         let h = setup_mode_home(mode);
-        h.call("operator_new", json!({"name": "aud", "role": "auditor"}))
+        h.call("operator_new", json!({"name": "aud", "template": "auditor"}))
             .unwrap();
         h.call("familiar_new", json!({"name": "empty-fam"}))
             .unwrap();
@@ -1254,7 +1262,7 @@ fn operator_cannot_read_host_path() {
         let who = if mode == BaselineMode::Org {
             PrincipalId::Operator("org-admin".into())
         } else {
-            h.call("operator_new", json!({"name": "adm", "role": "admin"}))
+            h.call("operator_new", json!({"name": "adm", "template": "admin"}))
                 .unwrap();
             PrincipalId::Operator("adm".into())
         };
@@ -1269,15 +1277,16 @@ fn operator_cannot_read_host_path() {
 fn familiar_pattern_allowed_matches_children() {
     let h = Home::new("");
     h.call("familiar_new", json!({"name": "deployer"})).unwrap();
-    h.core
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE familiars SET allowed=?1 WHERE name='deployer'",
-            params![r#"["deploy*"]"#],
+    {
+        let db = h.core.db.lock().unwrap();
+        let mut row = super::principal::principal_row_in(&db, "familiar:deployer").unwrap().unwrap();
+        row.scope.rituals = vec!["deploy*".into()];
+        db.execute(
+            "UPDATE principals SET scope_json=?1 WHERE id='familiar:deployer'",
+            params![serde_json::to_string(&row.scope).unwrap()],
         )
         .unwrap();
+    }
 
     let who = PrincipalId::Familiar("deployer".into());
     assert!(h.core.authorize(&who, &Act::Run { ritual: "deploy-x" }).is_ok());
@@ -1384,7 +1393,7 @@ fn revoked_or_expired_familiar_denied_everything() {
         .db
         .lock()
         .unwrap()
-        .execute("UPDATE familiars SET expires_at=1 WHERE name='fam'", [])
+        .execute("UPDATE principals SET expires=1 WHERE id='familiar:fam'", [])
         .unwrap();
     check_all_denied(&h_exp, &PrincipalId::Familiar("fam".into()), "expired familiar");
 }
@@ -1484,7 +1493,7 @@ fn operator_refused_proposals_outside_org_and_owner_only_grants() {
         let admin = if mode == BaselineMode::Org {
             PrincipalId::Operator("org-admin".into())
         } else {
-            h.call("operator_new", json!({"name": "adm", "role": "admin"}))
+            h.call("operator_new", json!({"name": "adm", "template": "admin"}))
                 .unwrap();
             PrincipalId::Operator("adm".into())
         };
@@ -2081,9 +2090,9 @@ fn operator_grant_act_outside_org_preserves_auditor_and_reviewer_flows() {
     // floor/open-target check so auditor's grant_list is not emptied and
     // reviewer can permit an authority.grant petition.
     let h = setup_mode_home(BaselineMode::Rbac);
-    h.call("operator_new", json!({"name": "aud", "role": "auditor"}))
+    h.call("operator_new", json!({"name": "aud", "template": "auditor"}))
         .unwrap();
-    h.call("operator_new", json!({"name": "rev", "role": "reviewer"}))
+    h.call("operator_new", json!({"name": "rev", "template": "reviewer"}))
         .unwrap();
 
     // Existing grant with hold: Never and open_targets: true (granted by owner)
@@ -2386,50 +2395,33 @@ fn grant_path_normalization_consistent_across_floors_and_non_file_reagents() {
 
 #[test]
 fn authorize_matrix_all_operator_roles_and_rpcs() {
-    // Item 9: cover every OperatorRole and every RPC method named in operators.rs
-    // (plus proposal_* and grant_confirm).
-    use super::operators::OperatorRole;
-
-    let h = Home::new("rbac:\n  enforce: true\n");
-    let roles = [
-        ("r-admin", OperatorRole::Admin),
-        ("r-auditor", OperatorRole::Auditor),
-        ("r-pa", OperatorRole::PolicyAuthor),
-        ("r-runner", OperatorRole::AgentRunner),
-        ("r-author", OperatorRole::Author),
-        ("r-sec", OperatorRole::SecurityAdmin),
-        ("r-rev", OperatorRole::Reviewer),
-        ("r-sum", OperatorRole::Summoner),
+    // Cover every named operator template and every RPC method (plus proposal_* and grant_confirm).
+    let h = Home::new("core:\n  owner_channel: key\n");
+    let templates = [
+        ("r-admin", "admin"),
+        ("r-auditor", "auditor"),
+        ("r-pa", "policy_author"),
+        ("r-runner", "agent_runner"),
+        ("r-author", "author"),
+        ("r-sec", "security_admin"),
+        ("r-rev", "reviewer"),
+        ("r-sum", "summoner"),
+        ("r-member", "member"),
     ];
-    for (name, role) in roles {
-        if role == OperatorRole::Summoner {
-            let k = keys::generate();
-            h.core
-                .db
-                .lock()
-                .unwrap()
-                .execute(
-                    "INSERT INTO operators (name, role, key, key_id, created) VALUES (?1, 'summoner', ?2, ?3, ?4)",
-                    params![name, k.public().text(), k.public().id(), now_ms()],
-                )
-                .unwrap();
-        } else {
-            h.call("operator_new", json!({"name": name, "role": role.as_str()}))
-                .unwrap();
-        }
+    for (name, tpl) in templates {
+        h.call("operator_new", json!({"name": name, "template": tpl}))
+            .unwrap();
     }
 
     let all_methods = [
-        // Read-only methods (operators.rs:50-94)
         "ping", "identity", "rituals", "ritual_read", "contract", "tools", "get", "wait",
         "events", "list", "petitions", "fence_list", "familiar_list", "peer_list", "pool_list",
-        "pool_draws", "operator_list", "org_tree", "rbac_list", "pact_list", "pact_show",
+        "pool_draws", "operator_list", "org_tree", "scope_show", "pact_list", "pact_show",
         "pact_history", "pact_call_status", "reliquary_list", "reliquary_show", "rite_list",
         "rite_show", "rite_events", "epitaph_get", "epitaph_export", "epitaph_prove",
         "chain_head", "chain_verify", "audit_list", "audit_verify", "audit_export",
         "witness_list", "witness_compare", "job_status", "job_item", "session_list",
         "session_get",
-        // Write/role methods (operators.rs:102-238)
         "grant_list", "inscribe", "compile", "rehearse", "drill", "drill_inline", "drill_draft",
         "assay", "assay_compare", "glean", "experiment_sweep", "experiment_judge",
         "experiment_weigh", "reliquary_publish", "reliquary_retract", "reliquary_export",
@@ -2439,32 +2431,30 @@ fn authorize_matrix_all_operator_roles_and_rpcs() {
         "job_retry", "grant", "revoke", "ritual_remove", "familiar_new", "familiar_add",
         "familiar_register_grant", "familiar_allow", "familiar_disallow", "familiar_revoke",
         "peer_add", "peer_remove", "operator_new", "operator_add", "operator_revoke",
-        "rbac_role_create", "rbac_permission_grant", "rbac_permission_revoke",
-        "rbac_actor_bind", "rbac_actor_unbind", "pact_admit", "pact_unadmit", "pact_limit",
+        "scope_set", "pact_admit", "pact_unadmit", "pact_limit",
         "reliquary_add_peer", "reliquary_remove_peer", "reliquary_inscribe", "reliquary_import",
         "witness_accept", "witness_drop", "witness_to", "witness_tsa", "fence_resolve",
         "audit_prune", "petition_decide", "pact_agree", "pact_decline", "pact_accept",
         "pact_reject", "pact_end", "rite_falsify", "rite_assert",
-        // Owner-only outside Active org / always owner-only
         "proposal_list", "proposal_show", "proposal_accept", "proposal_reject",
         "grant_confirm", "pact_call", "attune.probe",
     ];
 
-    for (name, role) in roles {
+    for (name, tpl) in templates {
         let who = PrincipalId::Operator(name.into());
+        let expected_scope = crate::scope::template(tpl).unwrap();
         for method in all_methods {
             let owner_only = method == "grant_confirm"
                 || matches!(
                     method,
                     "proposal_list" | "proposal_show" | "proposal_accept" | "proposal_reject"
                 );
-            let want = !owner_only && role.allows(method);
+            let want = !owner_only && expected_scope.allows_rpc(method);
             let got = h.core.authorize(&who, &Act::Rpc { method });
             assert_eq!(
                 got.is_ok(),
                 want,
-                "role={} method={method}: expected {want}, got {got:?}",
-                role.as_str()
+                "template={tpl} method={method}: expected {want}, got {got:?}"
             );
         }
     }
@@ -2512,20 +2502,26 @@ fn org_operator_run_rehearse_or_revive_needs_charter_ritual() {
 }
 
 #[test]
-fn org_operator_non_summoner_role_still_needs_role_allows() {
-    // Item 9: an operator row in org mode whose stored role is not `summoner`
-    // (e.g. `auditor`) must satisfy BOTH `role.allows(method)` and `OrgPerm::Rpc`.
+fn org_operator_effective_scope_meets_ancestor_chain() {
+    // Narrowing a parent summoner's scope in `principals` immediately restricts
+    // its child summoner's effective scope via the chain meet.
     let h = setup_mode_home(BaselineMode::Org);
-    h.core
-        .db
-        .lock()
-        .unwrap()
-        .execute("UPDATE operators SET role='auditor' WHERE name='op'", [])
-        .unwrap();
     let who = PrincipalId::Operator("op".into());
-    // `rituals` is allowed by both `auditor` and `op`'s charter.
+    assert!(h.core.authorize(&who, &Act::Rpc { method: "invoke" }).is_ok());
+    // Narrow parent `org-admin`'s rpc scope to `["rituals"]` only.
+    {
+        let db = h.core.db.lock().unwrap();
+        let mut parent = super::principal::principal_row_in(&db, "operator:org-admin")
+            .unwrap()
+            .unwrap();
+        parent.scope.rpc = vec!["rituals".into()];
+        db.execute(
+            "UPDATE principals SET scope_json=?1 WHERE id='operator:org-admin'",
+            params![serde_json::to_string(&parent.scope).unwrap()],
+        )
+        .unwrap();
+    }
     assert!(h.core.authorize(&who, &Act::Rpc { method: "rituals" }).is_ok());
-    // `invoke` is in `op`'s charter, but NOT allowed by `OperatorRole::Auditor`.
     let err = h
         .core
         .authorize(&who, &Act::Rpc { method: "invoke" })
@@ -2882,18 +2878,19 @@ fn pact_peer_check_is_key_based_not_name_based() {
 fn path_target_run_is_owner_only() {
     // Item 3: Act::Run with a file-path target is refused for every principal except Owner.
     let h = setup_mode_home(BaselineMode::SingleOwner);
-    h.call("operator_new", json!({"name": "adm", "role": "admin"}))
+    h.call("operator_new", json!({"name": "adm", "template": "admin"}))
         .unwrap();
     h.call("familiar_new", json!({"name": "wild-fam"})).unwrap();
-    h.core
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE familiars SET allowed='[\"*\"]' WHERE name='wild-fam'",
-            [],
+    {
+        let db = h.core.db.lock().unwrap();
+        let mut row = super::principal::principal_row_in(&db, "familiar:wild-fam").unwrap().unwrap();
+        row.scope.rituals = vec!["*".into()];
+        db.execute(
+            "UPDATE principals SET scope_json=?1 WHERE id='familiar:wild-fam'",
+            params![serde_json::to_string(&row.scope).unwrap()],
         )
         .unwrap();
+    }
 
     for target in ["/tmp/ritual.yaml", "./ritual.yaml", "ritual.yaml", "dir/r"] {
         let act = Act::Run { ritual: target };
@@ -2951,7 +2948,7 @@ fn operator_regrant_with_defaulted_effective_atom_not_falsely_refused() {
     // explicit --hold (handler defaults the effective atom's hold and open_targets
     // from eff_prior per grants.rs:442-455) must not be falsely refused.
     let h = setup_mode_home(BaselineMode::Rbac);
-    h.call("operator_new", json!({"name": "sec", "role": "security_admin"}))
+    h.call("operator_new", json!({"name": "sec", "template": "security_admin"}))
         .unwrap();
     let hash: String = h
         .core
@@ -3132,7 +3129,7 @@ fn migration_backfills_run_principals() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 16, "schema should migrate to version 16");
+    assert_eq!(version, super::SCHEMA_VERSION, "schema should migrate to current version");
 
     let expected: &[(&str, Option<&str>)] = &[
         ("s-fam", Some("familiar:a")),
@@ -3327,7 +3324,7 @@ fn job_and_rite_record_principal_and_refuse_without_principal() {
 
 #[test]
 fn pact_run_under_rbac_enforce_does_not_inherit_local_owner_roles() {
-    let h = Home::new("rbac:\n  enforce: true\n");
+    let h = Home::new("core:\n  owner_channel: key\n");
     let out_dir = h.root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
 
@@ -3353,11 +3350,6 @@ fn pact_run_under_rbac_enforce_does_not_inherit_local_owner_roles() {
             "scopes": [{"reagent": "file", "select": ["write_text"]}],
             "on": {"root": out_dir.to_str().unwrap()}
         }),
-    )
-    .unwrap();
-    h.call(
-        "rbac_actor_bind",
-        json!({"actor_id": "local:owner", "role": "admin"}),
     )
     .unwrap();
 
@@ -3403,7 +3395,7 @@ fn pact_run_under_rbac_enforce_does_not_inherit_local_owner_roles() {
 
 #[test]
 fn familiar_run_under_rbac_enforce_org_off_records_familiar_principal() {
-    let h = Home::new("rbac:\n  enforce: true\n");
+    let h = Home::new("core:\n  owner_channel: key\n");
     h.inscribe_def(
         json!({
             "ritual": "fam-rbac",
@@ -3433,7 +3425,7 @@ fn familiar_run_under_rbac_enforce_org_off_records_familiar_principal() {
 
 #[test]
 fn revive_records_reviver_and_on_behalf_and_keeps_original_rbac_context() {
-    let h = Home::new("rbac:\n  enforce: true\n");
+    let h = Home::new("core:\n  owner_channel: key\n");
     let out_dir = h.root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
 
@@ -3463,13 +3455,8 @@ fn revive_records_reviver_and_on_behalf_and_keeps_original_rbac_context() {
     )
     .unwrap();
     // Only operator:bob has admin; local:owner has no RBAC roles.
-    h.call("operator_new", json!({"name": "bob", "role": "agent_runner"}))
+    h.call("operator_new", json!({"name": "bob", "template": "agent_runner"}))
         .unwrap();
-    h.call(
-        "rbac_actor_bind",
-        json!({"actor_id": "operator:bob", "role": "admin"}),
-    )
-    .unwrap();
 
     let (_, hash, _) = h.core.load_ritual("bob-write", Some(1)).unwrap().unwrap();
     h.core
@@ -3542,15 +3529,16 @@ fn dispatch_checks_every_method_once() {
     let aud_key = keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "aud", "role": "auditor", "key": aud_key.public().text()}),
+        json!({"name": "aud", "template": "auditor", "key": aud_key.public().text()}),
     )
     .unwrap();
 
+    let auditor_scope = crate::scope::template("auditor").unwrap();
     for &(method, _) in super::presence::RPC_GATES {
         reset_authorize_calls();
         let _principal = PrincipalGuard::enter(PrincipalId::Operator("aud".into()));
         let res = h.core.dispatch(method, json!({}));
-        if !super::operators::OperatorRole::Auditor.allows(method) {
+        if !auditor_scope.allows_rpc(method) {
             let err = res.expect_err(&format!(
                 "auditor calling write method `{method}` must be refused by the gate"
             ));
@@ -3572,16 +3560,16 @@ fn dispatch_checks_every_method_once() {
 fn operator_rpc_rule_is_identical_on_every_path() {
     let h = Home::new("");
     let roles = [
-        ("op-auditor", super::operators::OperatorRole::Auditor),
-        ("op-author", super::operators::OperatorRole::Author),
-        ("op-sec", super::operators::OperatorRole::SecurityAdmin),
-        ("op-admin", super::operators::OperatorRole::Admin),
+        ("op-auditor", "auditor"),
+        ("op-author", "author"),
+        ("op-sec", "security_admin"),
+        ("op-admin", "admin"),
     ];
-    for (name, role) in roles {
+    for (name, tpl) in roles {
         let key = keys::generate();
         h.call(
             "operator_add",
-            json!({"name": name, "role": role.as_str(), "key": key.public().text()}),
+            json!({"name": name, "template": tpl, "key": key.public().text()}),
         )
         .unwrap();
     }
@@ -3597,11 +3585,11 @@ fn operator_rpc_rule_is_identical_on_every_path() {
         "proposal_list",
         "shutdown",
     ];
-    for (name, role) in roles {
+    for (name, tpl) in roles {
         for method in methods {
             let via_op = h
                 .core
-                .dispatch_operator(name, role, method, json!({}));
+                .dispatch_operator(name, Some(tpl), method, json!({}));
             let via_direct = {
                 let _p = PrincipalGuard::enter(PrincipalId::Operator(name.into()));
                 h.core.dispatch(method, json!({}))
@@ -3610,8 +3598,7 @@ fn operator_rpc_rule_is_identical_on_every_path() {
             let direct_denied = matches!(&via_direct, Err(e) if e.code == "not_authorized");
             assert_eq!(
                 op_denied, direct_denied,
-                "operator `{name}` ({}) on `{method}`: dispatch_operator={via_op:?} vs dispatch={via_direct:?}",
-                role.as_str()
+                "operator `{name}` ({tpl}) on `{method}`: dispatch_operator={via_op:?} vs dispatch={via_direct:?}"
             );
         }
     }
@@ -3752,12 +3739,12 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
     let sec_key = keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "g-author", "role": "author", "key": author_key.public().text()}),
+        json!({"name": "g-author", "template": "author", "key": author_key.public().text()}),
     )
     .unwrap();
     h.call(
         "operator_add",
-        json!({"name": "g-sec", "role": "security_admin", "key": sec_key.public().text()}),
+        json!({"name": "g-sec", "template": "security_admin", "key": sec_key.public().text()}),
     )
     .unwrap();
 
@@ -3774,7 +3761,7 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
         .core
         .dispatch_operator(
             "g-author",
-            super::operators::OperatorRole::Author,
+            Some("author"),
             "grant",
             grant_params.clone(),
         )
@@ -3786,7 +3773,7 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
         audit.as_array().unwrap().iter().any(|e| {
             e["actor"] == "operator:g-author(author)"
                 && e["target"] == "grant"
-                && e["detail"]["role"] == "author"
+                && e["detail"]["template"] == "author"
         }),
         "expected rbac.denied with role detail: {audit}"
     );
@@ -3797,7 +3784,7 @@ fn grant_issuing_rpc_passes_through_act_rpc_gate() {
         .core
         .dispatch_operator(
             "g-sec",
-            super::operators::OperatorRole::SecurityAdmin,
+            Some("security_admin"),
             "grant",
             grant_params,
         );
@@ -4140,7 +4127,7 @@ fn refused_auditor_never_consumes_owner_presence_challenge() {
     let aud_key = keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "aud-p", "role": "auditor", "key": aud_key.public().text()}),
+        json!({"name": "aud-p", "template": "auditor", "key": aud_key.public().text()}),
     )
     .unwrap();
 
@@ -4187,7 +4174,7 @@ fn refused_auditor_never_consumes_owner_presence_challenge() {
         .core
         .dispatch_operator(
             "aud-p",
-            super::operators::OperatorRole::Auditor,
+            Some("auditor"),
             "grant",
             with_proof.clone(),
         )
@@ -4369,7 +4356,7 @@ fn familiar_same_decision_on_both_channels() {
     // Review Focus 1 + N2: a familiar reaching the core over a signed frame
     // and over agent.sock in RBAC mode gets identical decisions, with NO RBAC
     // role bound to any `local:` or `agent:` actor string.
-    let h = Home::new("rbac:\n  enforce: true\n");
+    let h = Home::new("core:\n  owner_channel: key\n");
     let out_dir = h.root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
     let root = out_dir.to_str().unwrap();
@@ -4729,7 +4716,7 @@ fn apply_refused_after_principal_revoked() {
 fn owner_run_and_apply_use_same_principal() {
     // N2 for the owner: under rbac.enforce with NO `local:owner` or `local:uid`
     // RBAC bindings, both the run and the held-write apply authorize `Owner`.
-    let h = Home::new("rbac:\n  enforce: true\n");
+    let h = Home::new("core:\n  owner_channel: key\n");
     let out_dir = h.root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
     let root = out_dir.to_str().unwrap();
@@ -5215,7 +5202,7 @@ fn on_behalf_revocation_stops_revived_run_and_apply() {
     // When the owner revives an operator's run, `on_behalf` is checked on
     // every runtime act and at held-write apply; revoking the operator stops
     // the owner's revived run at the next operation.
-    let h = Home::new("rbac:\n  enforce: true\n");
+    let h = Home::new("core:\n  owner_channel: key\n");
     let out_dir = h.root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
     let root = out_dir.to_str().unwrap();
@@ -5252,13 +5239,8 @@ fn on_behalf_revocation_stops_revived_run_and_apply() {
         }),
     )
     .unwrap();
-    h.call("operator_new", json!({"name": "alice", "role": "agent_runner"}))
+    h.call("operator_new", json!({"name": "alice", "template": "agent_runner"}))
         .unwrap();
-    h.call(
-        "rbac_actor_bind",
-        json!({"actor_id": "operator:alice", "role": "admin"}),
-    )
-    .unwrap();
 
     let core_for_cb = h.core.clone();
     let io = std::sync::Arc::new(HookAfterFirstOp {
@@ -5315,13 +5297,8 @@ fn on_behalf_revocation_stops_revived_run_and_apply() {
         }),
     )
     .unwrap();
-    h.call("operator_new", json!({"name": "bob", "role": "agent_runner"}))
+    h.call("operator_new", json!({"name": "bob", "template": "agent_runner"}))
         .unwrap();
-    h.call(
-        "rbac_actor_bind",
-        json!({"actor_id": "operator:bob", "role": "admin"}),
-    )
-    .unwrap();
 
     let held_spec: Spec = serde_json::from_value(json!({"target": "behalf-held"})).unwrap();
     let mut r_held = h.core.resolve(&held_spec).unwrap();
@@ -5374,7 +5351,7 @@ fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(&p.config).unwrap();
     let root = out_dir.to_str().unwrap().to_string();
-    std::fs::write(p.config.join("config.yaml"), "rbac:\n  enforce: true\n").unwrap();
+    std::fs::write(p.config.join("config.yaml"), "core:\n  owner_channel: key\n").unwrap();
 
     let (root_sid, child_sid, grandchild_sid, pet_id) = {
         let core = Core::open(p.clone()).unwrap();
@@ -5462,13 +5439,8 @@ fn migration_16_backfills_child_summon_and_petition_from_root_not_owner() {
             )
             .unwrap();
         }
-        core.dispatch("operator_new", json!({"name": "alice", "role": "agent_runner"}))
+        core.dispatch("operator_new", json!({"name": "alice", "template": "agent_runner"}))
             .unwrap();
-        core.dispatch(
-            "rbac_actor_bind",
-            json!({"actor_id": "operator:alice", "role": "admin"}),
-        )
-        .unwrap();
 
         let started = {
             let _actor = audit::ActorGuard::enter("operator:alice".into());
@@ -5608,7 +5580,7 @@ fn migration_16_normalizes_legacy_operator_with_role_suffix() {
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::create_dir_all(&p.config).unwrap();
     let root = out_dir.to_str().unwrap().to_string();
-    std::fs::write(p.config.join("config.yaml"), "rbac:\n  enforce: true\n").unwrap();
+    std::fs::write(p.config.join("config.yaml"), "core:\n  owner_channel: key\n").unwrap();
 
     let (sid, pet_id) = {
         let core = Core::open(p.clone()).unwrap();
@@ -5646,13 +5618,8 @@ fn migration_16_normalizes_legacy_operator_with_role_suffix() {
             }),
         )
         .unwrap();
-        core.dispatch("operator_new", json!({"name": "alice", "role": "agent_runner"}))
+        core.dispatch("operator_new", json!({"name": "alice", "template": "agent_runner"}))
             .unwrap();
-        core.dispatch(
-            "rbac_actor_bind",
-            json!({"actor_id": "operator:alice", "role": "admin"}),
-        )
-        .unwrap();
 
         let started = {
             let _actor = audit::ActorGuard::enter("operator:alice(agent_runner)".into());
@@ -6181,15 +6148,16 @@ fn every_save_path_checks_the_name() {
         .unwrap();
     assert_eq!(authorize_calls(), 1);
 
-    // Proposal `occupied` check uses `pattern_covers` (N1's ritual-row reader).
-    {
-        let db = h.core.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO rbac_role_permissions VALUES ('admin', 'ritual', 'occupied-*', 'invoke')",
-            [],
-        )
-        .unwrap();
-    }
+    // Proposal `occupied` check uses `pattern_covers` over `principals.scope_json`.
+    h.call("familiar_new", json!({"name": "occ-fam"})).unwrap();
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "familiar:occ-fam",
+            "scope": {"rituals": ["occupied-*"], "grants": [], "rpc": []}
+        }),
+    )
+    .unwrap();
     let occ_prop = h
         .call(
             "propose_ritual",
@@ -6664,7 +6632,7 @@ fn operator_inscribe_file_refused() {
     let op_key = crate::keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "alice", "role": "admin", "key": op_key.public().text()}),
+        json!({"name": "alice", "template": "admin", "key": op_key.public().text()}),
     )
     .unwrap();
 
@@ -6722,7 +6690,7 @@ fn grant_authorize_receives_effective_atoms() {
     let sec_key = crate::keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "sec", "role": "security_admin", "key": sec_key.public().text()}),
+        json!({"name": "sec", "template": "security_admin", "key": sec_key.public().text()}),
     )
     .unwrap();
     h.inscribe_def(
@@ -6783,7 +6751,7 @@ fn grant_authorize_receives_effective_atoms() {
     let rev_key = crate::keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "rev", "role": "reviewer", "key": rev_key.public().text()}),
+        json!({"name": "rev", "template": "reviewer", "key": rev_key.public().text()}),
     )
     .unwrap();
     let r_hash: String = h
@@ -7173,10 +7141,32 @@ fn migration_16_adds_pinned_children_to_single_owner_familiars_and_refuses_new_m
     )
     .unwrap();
 
-    // Simulate a pre-16 DB (drop v16 columns like sibling migration-16 tests
-    // and roll back user_version to 15), then restart Home to trigger migration 16.
+    // Simulate a pre-16 DB (recreate legacy `familiars` row, drop v16/v17 schema,
+    // and roll back user_version to 15), then restart Home to trigger migration 16 -> 17.
     {
         let db = h.core.db.lock().unwrap();
+        let legacy_row = super::principal::principal_row_in(&db, "familiar:legacy-fam")
+            .unwrap()
+            .unwrap();
+        db.execute_batch(
+            "DROP TABLE IF EXISTS principals;
+             CREATE TABLE familiars (
+               name TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL,
+               key_id TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, revoked INTEGER,
+               allowed TEXT NOT NULL DEFAULT '[]', expires_at INTEGER, owner TEXT
+             );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO familiars (name, kind, key, key_id, created, allowed)
+             VALUES ('legacy-fam', 'local', ?1, ?2, ?3, '[\"root-a\"]')",
+            params![
+                legacy_row.key.unwrap(),
+                legacy_row.key_id.unwrap(),
+                legacy_row.created
+            ],
+        )
+        .unwrap();
         for (table, col) in [
             ("summons", "principal_id"),
             ("summons", "on_behalf"),
@@ -7260,12 +7250,12 @@ fn stored_grant_ops_do_not_apply_floor_lowering_to_inconsistent_legacy_holds() {
     let aud_key = crate::keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "sec", "role": "security_admin", "key": sec_key.public().text()}),
+        json!({"name": "sec", "template": "security_admin", "key": sec_key.public().text()}),
     )
     .unwrap();
     h.call(
         "operator_add",
-        json!({"name": "aud", "role": "auditor", "key": aud_key.public().text()}),
+        json!({"name": "aud", "template": "auditor", "key": aud_key.public().text()}),
     )
     .unwrap();
 
@@ -7439,7 +7429,7 @@ fn non_owner_principal_recorded_on_rite_stage_summon() {
     let op_key = crate::keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "rite-adv", "role": "agent_runner", "key": op_key.public().text()}),
+        json!({"name": "rite-adv", "template": "agent_runner", "key": op_key.public().text()}),
     )
     .unwrap();
     h.inscribe_def(
@@ -7755,12 +7745,12 @@ fn revive_refused_when_original_revoked() {
     let b_key = crate::keys::generate();
     h.call(
         "operator_add",
-        json!({"name": "rev-orig", "role": "agent_runner", "key": a_key.public().text()}),
+        json!({"name": "rev-orig", "template": "agent_runner", "key": a_key.public().text()}),
     )
     .unwrap();
     h.call(
         "operator_add",
-        json!({"name": "rev-next", "role": "agent_runner", "key": b_key.public().text()}),
+        json!({"name": "rev-next", "template": "agent_runner", "key": b_key.public().text()}),
     )
     .unwrap();
     h.inscribe_def(
@@ -8542,7 +8532,7 @@ fn operator_sees_only_own_and_subtree_runs() {
     let non_org_op = crate::keys::generate();
     h_so.call(
         "operator_add",
-        json!({"name": "so-op", "role": "agent_runner", "key": non_org_op.public().text()}),
+        json!({"name": "so-op", "template": "agent_runner", "key": non_org_op.public().text()}),
     )
     .unwrap();
     assert!(h_so.core.visible_to(
@@ -8780,11 +8770,8 @@ fn familiar_sees_gen2_owner_revived_child_petitions_and_fences() {
         .unwrap();
     }
 
-    // Sanity: `owner_of` and `get` see the child.
-    assert_eq!(
-        h.core.owner_of(gen2_child),
-        Some(Some("familiar:pf".to_string()))
-    );
+    // Sanity: `summon_visible_to` and `get` see the child.
+    assert!(h.core.summon_visible_to(&PrincipalId::Familiar("pf".to_string()), gen2_child, false));
     assert_eq!(
         signed_op_call(&h, &f_key, "get", json!({"summon": gen2_child})).unwrap()["id"],
         gen2_child

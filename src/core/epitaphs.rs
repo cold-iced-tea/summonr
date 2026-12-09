@@ -540,7 +540,6 @@ impl Core {
         who: &principal::PrincipalId,
         not_found_msg: &str,
     ) -> Result<String, RpcErr> {
-        let _vis = principal::VisibilityCacheGuard::enter();
         let exact: Option<(String, String)> = {
             let db = self.db.lock().unwrap();
             db.query_row(
@@ -660,7 +659,6 @@ impl Core {
 
     pub(super) fn epitaph_export(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let _vis = principal::VisibilityCacheGuard::enter();
         let Range { from, to } = parse(p)?;
         if from < 1 || to < from {
             return Err(RpcErr::invalid("give a range FROM TO with 1 <= FROM <= TO"));

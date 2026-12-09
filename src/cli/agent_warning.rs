@@ -16,7 +16,7 @@ fn owner_command(op: &Op) -> bool {
     let action = op.positionals.first().map(String::as_str);
     match op.verb.as_str() {
         "grant" => action != Some("check") || op.confirm,
-        "revoke" | "efface" | "operator" | "rbac" | "key" | "exhume" => true,
+        "revoke" | "efface" | "operator" | "charter" | "owner" | "key" | "exhume" => true,
         "petition" => matches!(action, Some("permit" | "deny")),
         "offering" => action == Some("accept"),
         "familiar" => matches!(action, Some("new" | "allow" | "grant")),
@@ -140,7 +140,7 @@ mod tests {
             "familiar new claude",
             "familiar allow claude notes",
             "operator list",
-            "rbac list",
+            "scope show owner",
             "org activate",
             "key show",
             "exhume ./runs.jsonl",

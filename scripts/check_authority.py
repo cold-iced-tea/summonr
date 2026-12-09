@@ -20,15 +20,12 @@ LOW_LEVEL_DECISION_CALLS = {
 
 # (path, function, pattern, count, reason)
 ALLOWLIST = [
-    ("src/core/rbac.rs", "authorize_reagent_in_ritual", "org_allows", 3, "decision-path helper called by Core::authorize via authorize_reagent"),
     ("src/core/org_tests.rs", "expired_parent_charter_refuses_child", "org_allows", 2, "unit test of Core::org_allows charter expiry"),
     ("src/core/org_tests.rs", "org_state_read_error_fails_closed", "org_allows", 1, "unit test of Core::org_allows fail-closed on DB error"),
     ("src/core/org.rs", "org_chain_live", "org_chain_live_in", 1, "org decision helper: Core::org_chain_live delegates to org_chain_live_in under DB lock"),
     ("src/core/org.rs", "org_allows_in", "org_chain_live_in", 1, "org decision helper: Core::org_allows_in resolves live charter chain before org_scope_allows"),
     ("src/core/org.rs", "org_allows_in", "org_scope_allows", 1, "org decision helper: Core::org_allows_in checks OrgPerm against resolved charter chain"),
     ("src/core/signed.rs", "dispatch_as", "org_chain_live", 1, "post-denial audit detail: distinguish broken charter chain from out-of-scope ritual after Core::authorize denies"),
-    ("src/core/org_tests.rs", "role_bindings_grant_nothing_when_active", "authorize_reagent", 1, "unit test of Core::authorize_reagent ignoring RBAC bindings in active org mode"),
-    ("src/core/org_tests.rs", "org_state_read_error_fails_closed", "authorize_reagent", 1, "unit test of Core::authorize_reagent fail-closed on org_state DB error"),
     ("src/core/principal/mod.rs", "core_owner_uid", "geteuid", 1, "socket peer-UID binding: core.sock owner UID comparison"),
     ("src/core/agent_socket.rs", "owner_uid", "geteuid", 1, "socket peer-UID binding: prevent mapping owner UID onto agent.sock"),
     ("src/cli/possess.rs", "current_username", "geteuid", 1, "CLI helper: resolve invoking OS username for summonr possess"),
@@ -49,9 +46,7 @@ ALLOWLIST = [
     ("src/core/principal/authorize.rs", "authorize_rpc", "current_actor", 1, "audit attribution: org.denied / rbac.denied actor for revoked operator"),
     ("src/core/proposals.rs", "propose_ritual_as", "current_actor", 1, "sets ritual_proposals.caller replay namespace and submitter/proposal.submit audit attribution"),
     ("src/core/proposals.rs", "proposal_decide_inner", "current_actor", 1, "audit attribution: proposal.accept / proposal.reject audit_log actor"),
-    ("src/core/rbac.rs", "rbac_sync_operator_role", "current_actor", 1, "audit attribution: rbac_actor_roles.granted_by"),
-    ("src/core/rbac.rs", "rbac_actor_bind", "current_actor", 1, "audit attribution: rbac_actor_roles.granted_by"),
-    ("src/core/resolve.rs", "make_run", "current_actor", 1, "records summons.familiar for audit/pool caller attribution and feeds owner_of for N14 separation-of-duties (phase 2)"),
+    ("src/core/resolve.rs", "make_run", "current_actor", 1, "records summons.familiar for audit/pool caller attribution"),
     ("src/core/storage.rs", "finish_summon_with_tools", "current_actor", 1, "audit attribution: pool.watermark and summon.end audit_log actor"),
     ("src/core.rs", "revive", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
     ("src/core.rs", "recast", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
@@ -59,11 +54,7 @@ ALLOWLIST = [
     ("src/core/server.rs", "handle_unsigned_request", "current_actor", 1, "audit attribution: propagate ActorGuard into cancel-on-drop tether thread"),
     ("src/core/petitions.rs", "petition_decide_as", "current_actor", 1, "audit attribution: decided_by field on petition decision"),
     ("src/cli/work.rs", "job_command", "familiar_allowed", 1, "CLI flag validation: local allowed option-names slice, not familiars.allowed"),
-    ("src/core/agent_socket.rs", "handle_agent_request_as_uid", "familiar_allowed", 1, "socket peer-UID binding: check familiar liveness before binding PrincipalGuard"),
-    ("src/core/familiars.rs", "familiar_register_grant", "familiar_allowed", 2, "familiar store mutation: deduplicate initial allowed list on registration"),
-    ("src/core/familiars.rs", "familiar_allow", "familiar_allowed", 1, "familiar store mutation: load/update familiars.allowed on allow/disallow"),
-    ("src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into familiars.allowed"),
-    ("src/core/audit.rs", "familiar_allow_and_disallow_roll_back_on_audit_or_state_failure", "familiar_allowed", 6, "unit test: verify atomic rollback of familiars.allowed on audit failure"),
+    ("src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into legacy familiars.allowed"),
     ("src/core/audit.rs", "audit_export", "host_write", 1, "ruling 51, host writes, phase 2"),
     ("src/core/dataset.rs", "dataset_export", "host_write", 1, "ruling 51, host writes, phase 2"),
     ("src/core/reliquary.rs", "reliquary_export", "host_write", 1, "ruling 51, host writes, phase 2"),
@@ -239,7 +230,7 @@ def scan_source(rel, text):
             continue
         cur_fn = fn_stack[-1][0] if fn_stack else "<module>"
         in_test, in_principal = is_test_file or bool(test_depths), (rel == "src/core/principal.rs" or rel.startswith("src/core/principal/"))
-        in_decision_core = in_principal or rel == "src/core/rbac.rs"
+        in_decision_core = in_principal
         prev, nxt = tok(idx - 1)[:2], window[1]
 
         if val == "org_allows" and nxt == ("PUNCT", "(") and prev != ("IDENT", "fn") and not in_principal:
@@ -368,10 +359,8 @@ def run_self_test():
         assert not stale and not err and len(v) == 1 and v[0][:3] == (path, "handle", expected_pat), (expected_pat, v)
     assert evaluate([("src/core/h.rs", SELF_TEST_SAFE)], []) == ([], [], [])
     principal_ok = "impl Core { fn authorize_x(&self) { let _ = self.org_allows(p, perm); let _ = self.org_chain_live(p); let _ = self.authorize_reagent(c, o, a); let _ = self.familiar_allowed_by_name(n); } }"
-    assert evaluate([("src/core/principal.rs", principal_ok)], []) == ([], [], [])
-    rbac_ok = "impl Core { fn h(&self) { let _ = Self::org_chain_live_in(db, p); let _ = Self::org_scope_allows(c, perm); let _ = self.authorize_reagent_in_ritual(c, r, o, e, g, a); } }"
-    assert evaluate([("src/core/rbac.rs", rbac_ok)], []) == ([], [], [])
-    v, _, _ = evaluate([("src/core/principal.rs", 'fn authorize_x(a: &str) -> bool { a.ends_with("(admin)") }')], [])
+    assert evaluate([("src/core/principal/authorize.rs", principal_ok)], []) == ([], [], [])
+    v, _, _ = evaluate([("src/core/principal/authorize.rs", 'fn authorize_x(a: &str) -> bool { a.ends_with("(admin)") }')], [])
     assert len(v) == 1 and v[0][2] == "role_suffix", v
 
     # Exact count passes; extra banned call in an allowlisted function fails; count drop or disappearance fails as stale.

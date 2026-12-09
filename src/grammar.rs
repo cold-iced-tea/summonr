@@ -105,7 +105,7 @@ pub struct Op {
     pub schema: Option<String>,
     pub session: Option<String>,
     pub format: Option<String>,
-    /// Org charter clauses.
+    /// Org charter & operator/scope clauses.
     pub parent: Option<String>,
     pub scope: Option<String>,
     pub signing: Option<String>,
@@ -113,6 +113,8 @@ pub struct Op {
     pub template: Option<String>,
     pub expires: Option<String>,
     pub seq: Option<u64>,
+    /// With `scope show` (`charter show`): show effective chain-met scope.
+    pub effective: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,7 +286,7 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "operator",
         "",
         false,
-        "Manage RBAC operator keys and roles: new, add, list, revoke",
+        "Manage operator keys and scope templates: new, add, list, revoke",
     ),
     (
         "org",
@@ -293,10 +295,16 @@ pub const VERBS: &[(&str, &str, bool, &str)] = &[
         "Signed org tree: init, charter, admit, activate, tree, show",
     ),
     (
-        "rbac",
+        "charter",
+        "scope",
+        false,
+        "Inspect or set a principal's scope: show PRINCIPAL [effective], set PRINCIPAL FILE",
+    ),
+    (
+        "owner",
         "",
         false,
-        "Manage RBAC roles, reagent permissions, and actor bindings",
+        "Manage the core owner key channel: key init [key K]",
     ),
     ("await", "wait", true, "Block until a summon ends"),
     (
@@ -510,7 +518,8 @@ const ARITY: &[(&str, Arity)] = &[
     ("audit", Arity::Dispatcher),
     ("operator", Arity::Dispatcher),
     ("org", Arity::Dispatcher),
-    ("rbac", Arity::Dispatcher),
+    ("charter", Arity::Dispatcher),
+    ("owner", Arity::Dispatcher),
     ("await", Arity::Max(1, "takes one summon")),
     ("banish", Arity::Contextual),
     ("revive", Arity::Max(1, "takes one summon")),
@@ -848,13 +857,14 @@ pub const CLAUSES: &[(&str, &str, &str)] = &[
     ("check all", "--check-all", "Validate every saved ritual version without changing it"),
     ("format FMT", "--format FMT", "Output format (json or ndjson) for audit export"),
     ("to TASK", "--task TASK", "Prompt or task text for an interactive bid"),
-    ("parent P", "--parent P", "With org charter: parent principal name or `root`"),
+    ("parent P", "--parent P", "With org charter or operator new/add: parent principal name or `root`"),
     ("scope FILE", "--scope FILE", "With org charter: JSON/YAML scope file"),
     ("signing KEYFILE", "--signing KEYFILE", "With org charter: parent or root private key file"),
     ("custody C", "--custody C", "With org charter: key custody (device, token, hosted)"),
-    ("template T", "--template T", "With org charter: role template (admin, reviewer, auditor, member)"),
+    ("template T", "--template T", "With org charter or operator new/add: scope template"),
     ("expires DUR", "--expires DUR", "With org charter: charter lifetime duration (e.g. 30d)"),
     ("seq N", "--seq N", "With org charter: charter sequence number (default 1)"),
+    ("effective", "--effective", "With scope show (charter show): show effective chain-met scope"),
 ];
 
 const KEYWORDS: &[&str] = &[
@@ -920,7 +930,6 @@ const SUBCOMMAND_SUGGESTIONS: &[(&str, &str)] = &[
     ("accept", "summonr offering accept ID"),
     ("reject", "summonr offering reject ID"),
     ("enroll", "summonr presence enroll"),
-    ("charter", "summonr org charter"),
     ("admit", "summonr org admit"),
     ("activate", "summonr org activate"),
     ("tree", "summonr org tree"),
@@ -1010,6 +1019,8 @@ fn scoped_clauses_for(verb: &str, sub: Option<&str>) -> &'static [&'static str] 
         "demo" => &["yes", "repo", "since", "boundaries", "benchmark"],
         "exhume" => &["ritual", "since", "until", "outcome", "fingerprints-only"],
         "org" if sub == Some("charter") => ORG_CHARTER_KEYWORDS,
+        "operator" if matches!(sub, Some("new" | "add")) => &["template", "parent"],
+        "charter" if sub == Some("show") => &["effective"],
         _ => &[],
     }
 }
@@ -1068,6 +1079,8 @@ impl<'a> Cur<'a> {
             "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries" | "benchmark"),
             "exhume" => matches!(tok, "ritual" | "since" | "until" | "outcome" | "fingerprints-only"),
             "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
+            "operator" => matches!(self.subcommand(), Some("new" | "add")) && matches!(tok, "template" | "parent"),
+            "charter" => self.subcommand() == Some("show") && tok == "effective",
             _ => false,
         }
     }
@@ -1077,6 +1090,9 @@ impl<'a> Cur<'a> {
     }
 
     fn is_keyword(&self, tok: &str, pos: usize) -> bool {
+        if self.verb == "owner" && pos == 1 && tok == "key" {
+            return false;
+        }
         if KEYWORDS.contains(&tok) || self.is_ritual_check(tok, pos) {
             return true;
         }
@@ -1626,6 +1642,27 @@ fn validate_command_constraints(
                 ));
             }
         }
+    } else if verb == "operator" {
+        let sub = op.positionals.first().map(String::as_str);
+        if op.scope.is_some()
+            || op.signing.is_some()
+            || op.custody.is_some()
+            || op.expires.is_some()
+            || op.seq.is_some()
+        {
+            return Err(cur.err(
+                last,
+                "org charter clauses (`scope`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
+                "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
+            ));
+        }
+        if (op.template.is_some() || op.parent.is_some()) && !matches!(sub, Some("new" | "add")) {
+            return Err(cur.err(
+                last,
+                "`template` and `parent` are valid only with `operator new` or `operator add`",
+                "operator new NAME --template T [--parent P]",
+            ));
+        }
     } else if op.parent.is_some()
         || op.scope.is_some()
         || op.signing.is_some()
@@ -1636,8 +1673,15 @@ fn validate_command_constraints(
     {
         return Err(cur.err(
             last,
-            "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
+            "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter` (or `template`/`parent` with `operator new|add`)",
             "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
+        ));
+    }
+    if op.effective && !(verb == "charter" && op.positionals.first().map(String::as_str) == Some("show")) {
+        return Err(cur.err(
+            cur.clause_index("effective"),
+            "`effective` is valid only with `scope show` (`charter show`)",
+            "scope show PRINCIPAL --effective",
         ));
     }
     if verb == "attune" {
@@ -1686,8 +1730,8 @@ fn check_command_clauses(cur: &Cur, op: &Op) -> Result<(), ParseError> {
         ("replaying", verb == "invoke", "replaying is valid only with invoke"),
         ("simulating", verb == "invoke", "simulating is valid only with invoke"),
         ("tsa-ca", verb == "verify", "tsa-ca is valid only with verify"),
-        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org" | "presence"),
-            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, org, or presence"),
+        ("key", matches!(verb, "familiar" | "peer" | "verify" | "witness" | "pact" | "audit" | "operator" | "reliquary" | "org" | "presence" | "owner"),
+            "key is valid only with familiar, peer, verify, witness, pact, audit, operator, reliquary, org, presence, or owner"),
         ("via", verb == "mcp", "via is valid only with mcp"),
         ("socket", verb == "mcp", "socket is valid only with mcp"),
         ("url", verb == "peer", "url is valid only with peer add"),
@@ -2073,6 +2117,7 @@ fn parse_flag_clause(
         "recursive" => set_flag(&mut op.recursive, cur, pos, "recursive")?,
         "tethered" => set_flag(&mut op.cancel_on_drop, cur, pos, "tethered")?,
         "pending" => set_flag(&mut op.pending_fences, cur, pos, "pending")?,
+        "effective" => set_flag(&mut op.effective, cur, pos, "effective")?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -2280,6 +2325,9 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     pair(&mut out, "since", "since", &op.dataset_since);
     pair(&mut out, "until", "until", &op.dataset_until);
     pair(&mut out, "outcome", "outcome", &op.dataset_outcome);
+    if op.effective {
+        out.push(if kw { "effective".into() } else { "--effective".into() });
+    }
     if op.fingerprints_only {
         out.push(if kw { "fingerprints-only".into() } else { "--fingerprints-only".into() });
     }
@@ -3233,5 +3281,39 @@ mod tests {
         assert!(p("grant r from file selecting write_text warded model").is_err());
         assert!(p("allow r --from file --select write_text --targets maybe").is_err());
         assert!(p("run r --hold always").is_err());
+    }
+
+    #[test]
+    fn scope_operator_and_owner_have_paired_keyword_and_flag_spellings() {
+        let s_kw = p("scope show operator:alice effective").unwrap();
+        let s_fl = p("scope show operator:alice --effective").unwrap();
+        let c_fl = p("charter show operator:alice --effective").unwrap();
+        assert_eq!(s_kw, s_fl);
+        assert_eq!(s_kw, c_fl);
+        assert!(s_kw.effective);
+        assert_eq!(s_kw.verb, "charter");
+
+        let set_p = p("scope set operator:alice scope.yaml").unwrap();
+        let set_t = p("charter set operator:alice scope.yaml").unwrap();
+        assert_eq!(set_p, set_t);
+        assert!(p("scope set operator:alice scope.yaml --effective").is_err());
+
+        let op_new_kw = p("operator new alice template author parent boss").unwrap();
+        let op_new_fl = p("operator new alice --template author --parent boss").unwrap();
+        assert_eq!(op_new_kw, op_new_fl);
+        assert_eq!(op_new_kw.template.as_deref(), Some("author"));
+        assert_eq!(op_new_kw.parent.as_deref(), Some("boss"));
+
+        let op_add_kw = p("operator add alice template reviewer key ed25519:AAA parent boss").unwrap();
+        let op_add_fl = p("operator add alice --template reviewer --key ed25519:AAA --parent boss").unwrap();
+        assert_eq!(op_add_kw, op_add_fl);
+
+        let own_kw = p("owner key init key ed25519:AAA").unwrap();
+        let own_fl = p("owner key init --key ed25519:AAA").unwrap();
+        assert_eq!(own_kw, own_fl);
+        assert_eq!(own_kw.key.as_deref(), Some("ed25519:AAA"));
+
+        // Retired `rbac` verb is no longer accepted.
+        assert!(p("rbac list").is_err());
     }
 }

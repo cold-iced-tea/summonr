@@ -1,19 +1,19 @@
-//! Canonical principal identifiers and per-request principal identity.
+//! Canonical principal identifiers, per-request principal identity, and
+//! unified `principals`-backed authorization and visibility.
 //!
 //! Every request entering the core resolves to exactly one `PrincipalId`,
 //! carried on the handling thread by `PrincipalGuard` (next to
 //! `audit::ActorGuard`). Connection facts (uid, pid, socket) stay audit
 //! context and are never principal identity.
 use super::audit;
+use crate::core::Core;
 use crate::keys::PublicKey;
 use crate::ritual::{has_directory_roots, normalize_grant_path, Grant};
 use crate::rpc::RpcErr;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::rc::Rc;
 
 /// Canonical identity of an actor acting on the core.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -60,104 +60,22 @@ impl fmt::Display for PrincipalId {
     }
 }
 
-type OpCheckCache = HashMap<(PrincipalId, String, bool), Result<Rc<OpCheck>, RpcErr>>;
-type StoredGrantCache = HashMap<PrincipalId, Result<Rc<StoredGrantCheck>, RpcErr>>;
-type VisibilityCache = HashMap<PrincipalId, Result<Rc<VisibilityCheck>, RpcErr>>;
+impl Core {
+    /// Normalize an audit actor string such as `operator:alice(agent_runner)`
+    /// into its canonical actor id `operator:alice`.
+    pub(super) fn normalize_actor_id(raw: &str) -> String {
+        if raw.starts_with("operator:") {
+            if let Some(idx) = raw.find('(') {
+                return raw[..idx].to_string();
+            }
+        }
+        raw.to_string()
+    }
+}
 
 thread_local! {
     static CURRENT_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
     static CURRENT_COUNTERPARTY_KEY: RefCell<Option<PublicKey>> = const { RefCell::new(None) };
-    /// Per-operation hoisted `OpCheck` cache, active ONLY while an
-    /// `OpCheckCacheGuard` is held inside a single `authorize_op_grants` call
-    /// so `pinned_call_tree`, org chains, and RBAC contexts are not recomputed
-    /// per grant, while every new operation reads fresh state.
-    static OP_CHECK_CACHE: RefCell<Option<OpCheckCache>> = const { RefCell::new(None) };
-    /// Per-call hoisted `StoredGrantCheck` cache, active ONLY while a
-    /// `StoredGrantCacheGuard` is held (e.g., across `grant_list` rows or
-    /// `grant_confirm`'s two `Act::GrantStored` checks) so principal liveness,
-    /// org mode, and live org chains are computed once per call instead of
-    /// O(rows) DB lookups, while every decision still runs through
-    /// `Core::authorize`.
-    static STORED_GRANT_CACHE: RefCell<Option<StoredGrantCache>> = const { RefCell::new(None) };
-    /// Per-request hoisted `VisibilityCheck` cache, active ONLY while a
-    /// `VisibilityCacheGuard` is held across list-style read RPCs (`list`,
-    /// `petitions`, `fence_list`, `audit_export`, `epitaph_export`) so
-    /// principal liveness, org chains, and subtree membership are computed
-    /// once per request while every row decision still runs through
-    /// `Core::authorize(who, &Act::See { .. })`.
-    static VISIBILITY_CACHE: RefCell<Option<VisibilityCache>> = const { RefCell::new(None) };
-}
-
-pub(crate) struct VisibilityCacheGuard {
-    active: bool,
-}
-
-impl VisibilityCacheGuard {
-    /// Enter a per-request visibility cache scope, reusing an already-active
-    /// cache if one is open on this thread (so nested lookups inside `list` /
-    /// `petitions` do not recompute prepared invariants).
-    pub(crate) fn enter() -> Self {
-        let already = VISIBILITY_CACHE.with(|c| {
-            let mut slot = c.borrow_mut();
-            if slot.is_some() {
-                true
-            } else {
-                *slot = Some(HashMap::new());
-                false
-            }
-        });
-        Self { active: !already }
-    }
-}
-
-impl Drop for VisibilityCacheGuard {
-    fn drop(&mut self) {
-        if self.active {
-            VISIBILITY_CACHE.with(|c| {
-                *c.borrow_mut() = None;
-            });
-        }
-    }
-}
-
-pub(crate) struct StoredGrantCacheGuard {
-    prev: Option<StoredGrantCache>,
-}
-
-impl StoredGrantCacheGuard {
-    pub(crate) fn enter() -> Self {
-        let prev = STORED_GRANT_CACHE.with(|c| c.borrow_mut().replace(HashMap::new()));
-        Self { prev }
-    }
-}
-
-impl Drop for StoredGrantCacheGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        STORED_GRANT_CACHE.with(|c| {
-            *c.borrow_mut() = prev;
-        });
-    }
-}
-
-pub(super) struct OpCheckCacheGuard {
-    prev: Option<OpCheckCache>,
-}
-
-impl OpCheckCacheGuard {
-    pub(super) fn enter() -> Self {
-        let prev = OP_CHECK_CACHE.with(|c| c.borrow_mut().replace(HashMap::new()));
-        Self { prev }
-    }
-}
-
-impl Drop for OpCheckCacheGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        OP_CHECK_CACHE.with(|c| {
-            *c.borrow_mut() = prev;
-        });
-    }
 }
 
 /// RAII guard that records the authenticated counterparty's public key for the
@@ -317,55 +235,22 @@ pub(crate) enum Act<'a> {
     Model { ritual: &'a str, model: &'a str },
     Pact { name: &'a str },
     Attune { provider: &'a str },
-    ReadPath {
-        #[allow(dead_code)] // Phase 1 is owner-only; per-path scopes arrive in phase 2.
-        path: &'a Path,
-    },
+    ReadPath { path: &'a Path },
     /// Core writes an export directly to a host filesystem path (`audit_export`,
-    /// `dataset_export`). Allowed for `Owner`, legacy `Admin` (and `SecurityAdmin`
-    /// for `audit_export`), and org-mode admin summoners whose live charter chain
-    /// grants wildcard RPC authority (`*`).
-    WritePath {
-        method: &'a str,
-        #[allow(dead_code)] // Per-path write scopes arrive in phase 2.
-        path: &'a Path,
-    },
+    /// `dataset_export`).
+    WritePath { method: &'a str, path: &'a Path },
     /// Whether `who` may see a row belonging to `subject` (summon, epitaph,
     /// fence, audit entry, or petition). When `petition` is true, principals
     /// with `petition_decide` in scope also see petitions they may decide.
     See { subject: &'a PrincipalId, petition: bool },
 }
 
-/// RPC methods an unsigned anonymous `Agent` (`caller: "agent"`, e.g. MCP)
-/// may call today. Excludes owner-only management methods and `pact_*`
-/// (refused for anonymous agents in `core.rs`).
-pub(super) const AGENT_METHODS: &[&str] = &[
-    "ping",
-    "rituals",
-    "contract",
-    "rehearse",
-    "invoke",
-    "get",
-    "wait",
-    "events",
-    "cancel",
-    "petitions",
-    "fence_list",
-    "compile",
-    "drill_inline",
-    "drill_draft",
-    "propose_ritual",
-    "attune.probe",
-];
-
 pub(super) fn deny(msg: impl Into<String>) -> RpcErr {
     RpcErr::new("not_authorized", 4, msg)
 }
 
 /// Normalize path-valued scope keys (`root`, `under`) on directory-rooted
-/// reagents (`file`, `sight`) before coverage comparison (hunt #8). Non-file
-/// reagents are returned unchanged so `normalize_grant` and `Grant::covers`
-/// share the exact same per-reagent rule.
+/// reagents (`file`, `sight`) before coverage comparison (hunt #8).
 pub(super) fn normalize_grant(need: &Grant) -> Grant {
     let mut norm = need.clone();
     if has_directory_roots(&norm.reagent) {
@@ -380,7 +265,6 @@ pub(super) fn normalize_grant(need: &Grant) -> Grant {
     norm
 }
 
-
 /// Audit context for `Core::authorize_op_grants`.
 pub(crate) struct OpAuditCtx<'a> {
     pub(crate) summon: &'a str,
@@ -390,11 +274,12 @@ pub(crate) struct OpAuditCtx<'a> {
     pub(crate) emit_event: bool,
 }
 
-
 mod authorize;
+mod store;
 mod visibility;
 
-use authorize::{OpCheck, StoredGrantCheck};
-use visibility::VisibilityCheck;
-
+pub(crate) use store::{
+    key_conflict_in, principal_row_in, principal_upsert_in, PrincipalCache, PrincipalRow,
+    PRINCIPALS_SCHEMA,
+};
 pub(crate) use visibility::SqlVisibility;

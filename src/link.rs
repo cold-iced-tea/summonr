@@ -261,7 +261,10 @@ mod tests {
             .call("invoke", json!({"target": "total-receipt", "args": {"text": "{\"amounts_minor\":[100,25]}"}}))
             .unwrap();
         let id = started["summon"].as_str().unwrap();
-        assert_eq!(core.owner_of(id), Some(Some("familiar:alpha".to_string())));
+        assert_eq!(
+            core.summon_principal_of(id),
+            Some(crate::core::principal::PrincipalId::Familiar("alpha".into()))
+        );
         let ended = link.call("wait", json!({"summon": id, "timeout_ms": 10000})).unwrap();
         assert_eq!(ended["result"]["total_minor"], 125, "{ended}");
         // Errors come back signed too, and intact.

@@ -846,11 +846,10 @@ mod tests {
         let original = h.call("ritual_read", json!({"name":"reviewed"})).unwrap();
         h.call(
             "operator_add",
-            json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+            json!({"name": "runner", "template": "agent_runner", "key": crate::keys::generate().public().text()}),
         ).unwrap();
-        h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"agent_runner"})).unwrap();
         let call = |method, args| h.core.dispatch_operator(
-            "runner", operators::OperatorRole::AgentRunner, method, args,
+            "runner", Some("agent_runner"), method, args,
         );
         let open = call("session_open", json!({"model":"mock/keyword"})).unwrap();
         let sid = &open["session"];
@@ -921,31 +920,37 @@ mod tests {
     #[test]
     fn session_bid_checks_reagent_and_model_grant() {
         let h = Home::new("");
-        h.call("rbac_role_create", json!({"name":"limited"})).unwrap();
         h.call(
             "operator_add",
-            json!({"name": "runner", "role": "agent_runner", "key": crate::keys::generate().public().text()}),
+            json!({"name": "runner", "template": "agent_runner", "key": crate::keys::generate().public().text()}),
         ).unwrap();
-        h.call("rbac_actor_unbind", json!({"actor_id":"operator:runner","role":"agent_runner"})).unwrap();
-        h.call("rbac_actor_bind", json!({"actor_id":"operator:runner","role":"limited"})).unwrap();
+        let mut runner_scope = crate::scope::template("agent_runner").unwrap();
+        runner_scope.grants.clear();
+        h.call("scope_set", json!({"principal": "operator:runner", "scope": runner_scope})).unwrap();
         let call = |method, args| h.core.dispatch_operator(
-            "runner", operators::OperatorRole::AgentRunner, method, args,
+            "runner", Some("agent_runner"), method, args,
         );
         let opened = call("session_open", json!({"model":"mock/keyword"})).unwrap();
         let sid = &opened["session"];
         let bid = || call("session_bid", json!({"session":sid,"prompt":"receipt"}));
-        let permit = |pattern| h.call("rbac_permission_grant", json!({
-            "role":"limited","resource_type":"reagent","resource_pattern":pattern,"action":"write",
-        })).unwrap();
+        let permit = |action: &str| {
+            let mut s = h.core.principal_row(&principal::PrincipalId::Operator("runner".into())).unwrap().unwrap().scope;
+            s.grants.push(crate::scope::GrantPattern {
+                ritual: "*".into(),
+                reagent: "model".into(),
+                action: action.into(),
+                on: BTreeMap::new(),
+                into: BTreeMap::new(),
+            });
+            h.call("scope_set", json!({"principal": "operator:runner", "scope": s})).unwrap();
+        };
         let err = bid().unwrap_err();
         assert_eq!(err.exit, 4);
-        assert!(err.message.contains("model.call"), "{err:?}");
-        permit("model.call");
+        permit("call");
         let err = bid().unwrap_err();
         assert_eq!(err.exit, 4);
-        assert!(err.message.contains("model.mock/keyword"), "{err:?}");
         assert_eq!(call("session_get", json!({"session":sid})).unwrap()["used_requests"], 0);
-        permit("model.mock/keyword");
+        permit("mock/keyword");
         assert_eq!(bid().unwrap()["turn"], 1);
     }
 
@@ -955,11 +960,11 @@ mod tests {
         for name in ["alice", "bob"] {
             h.call(
                 "operator_add",
-                json!({"name": name, "role": "admin", "key": crate::keys::generate().public().text()}),
+                json!({"name": name, "template": "admin", "key": crate::keys::generate().public().text()}),
             ).unwrap();
         }
         let call = |name, method, args| h.core.dispatch_operator(
-            name, operators::OperatorRole::Admin, method, args,
+            name, Some("admin"), method, args,
         );
         let opened = call("alice", "session_open", json!({"model":"mock/keyword"})).unwrap();
         let sid = &opened["session"];
@@ -972,7 +977,6 @@ mod tests {
             assert_eq!(call("bob", method, args).unwrap_err().exit, 4);
         }
         assert!(call("bob", "session_list", json!({})).unwrap().as_array().unwrap().is_empty());
-        h.call("rbac_actor_bind", json!({"actor_id":"operator:alice","role":"admin"})).unwrap();
         assert_eq!(call("alice", "session_bid", json!({"session":sid,"prompt":"receipt"})).unwrap()["turn"], 1);
     }
 
