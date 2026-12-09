@@ -1049,7 +1049,8 @@ fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
 }
 
 /// Inspect a unified / git diff for unsafe target paths or modes.
-/// Refuses absolute paths, `..`, `.git`, symlink (`120000`) and submodule (`160000`) modes.
+/// Refuses absolute paths, `..`, `.git`, and any invalid or non-regular file mode
+/// (including symlink `0o120000` and submodule `0o160000` modes in any octal form).
 pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
     let mut files = std::collections::BTreeSet::new();
     let reject = |reason: String| PatchInspection {
@@ -1156,21 +1157,12 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
             .or_else(|| line.strip_prefix("old mode "))
             .or_else(|| line.strip_prefix("new mode "))
         {
-            let m = mode.trim();
-            if m == "120000" {
-                return reject("patch refuses symlink file mode 120000".into());
-            }
-            if m == "160000" {
-                return reject("patch refuses submodule file mode 160000".into());
+            if let Err(e) = validate_patch_mode(mode) {
+                return reject(e);
             }
         } else if let Some(rest) = line.strip_prefix("index ") {
-            if let Some(mode) = rest.split_whitespace().nth(1) {
-                if mode == "120000" {
-                    return reject("patch refuses symlink file mode 120000".into());
-                }
-                if mode == "160000" {
-                    return reject("patch refuses submodule file mode 160000".into());
-                }
+            if let Err(e) = validate_patch_index_line(rest, line) {
+                return reject(e);
             }
         }
     }
@@ -1178,6 +1170,54 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
         safe: true,
         files: files.into_iter().collect(),
         reason: None,
+    }
+}
+
+/// Parse and validate an octal file mode from a git diff header (`new file mode`,
+/// `deleted file mode`, `old mode`, `new mode`, or `index <old>..<new> <mode>`).
+///
+/// Git's `parse_mode_line` (`apply.c`) parses modes with `strtoul(line, &end, 8)`
+/// and `canonicalize_mode` masks file-type bits with `S_IFMT` (`0o170000`), so
+/// forms such as `0120000`, `120777`, `0160000`, and `160644` apply as symlinks
+/// (`0o120000`) or gitlinks (`0o160000`). Fail closed on any unparseable mode or
+/// any mode that is not a regular file (`0o100000` with permission bits in `0o7777`).
+fn validate_patch_mode(raw: &str) -> Result<(), String> {
+    let m = raw.trim_ascii();
+    if m.is_empty() || !m.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(format!("patch refuses invalid file mode `{m}`"));
+    }
+    let Ok(mode) = u32::from_str_radix(m, 8) else {
+        return Err(format!("patch refuses invalid file mode `{m}`"));
+    };
+    match mode & 0o170000 {
+        0o120000 => Err(format!("patch refuses symlink file mode {m}")),
+        0o160000 => Err(format!("patch refuses submodule file mode {m}")),
+        0o100000 if mode & !0o177777 == 0 => Ok(()),
+        _ => Err(format!("patch refuses non-regular file mode {m}")),
+    }
+}
+
+/// Validate a git `index <old>..<new>[ <mode>]` header line.
+fn validate_patch_index_line(rest: &str, line: &str) -> Result<(), String> {
+    let Some((lhs, after_dots)) = rest.split_once("..") else {
+        return Err(format!("patch refuses malformed index header `{line}`"));
+    };
+    if lhs.is_empty() || !lhs.bytes().all(|b| b.is_ascii_hexdigit() || b == b',') {
+        return Err(format!("patch refuses malformed index header `{line}`"));
+    }
+    match after_dots.split_once([' ', '\t', '\n', '\x0b', '\x0c', '\r']) {
+        None => {
+            if after_dots.is_empty() || !after_dots.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("patch refuses malformed index header `{line}`"));
+            }
+            Ok(())
+        }
+        Some((rhs, mode)) => {
+            if rhs.is_empty() || !rhs.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("patch refuses malformed index header `{line}`"));
+            }
+            validate_patch_mode(mode)
+        }
     }
 }
 
@@ -1689,6 +1729,275 @@ mod tests {
             let res = run("inspect_patch", json!({"patch": bad_patch})).unwrap();
             assert_eq!(res["safe"], false, "{label} should be rejected: {res}");
             assert!(res["reason"].is_string(), "{label} should include a reason");
+        }
+    }
+
+    #[test]
+    fn inspect_patch_parses_octal_modes_across_all_headers_and_fails_closed() {
+        // Proof test from the bug report: leading-zero symlink mode.
+        let patch = "diff --git a/l b/l\nnew file mode 0120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc/passwd\n";
+        assert!(!inspect_patch(patch).safe);
+
+        let build_mode_patch = |kind: &str, mode: &str| -> String {
+            match kind {
+                "new file mode" => format!(
+                    "diff --git a/f b/f\nnew file mode {mode}\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n"
+                ),
+                "deleted file mode" => format!(
+                    "diff --git a/f b/f\ndeleted file mode {mode}\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+                ),
+                "old mode" => format!(
+                    "diff --git a/f b/f\nold mode {mode}\nnew mode 100644\nindex ce01362..cc628cc\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n"
+                ),
+                "new mode" => format!(
+                    "diff --git a/f b/f\nold mode 100644\nnew mode {mode}\nindex ce01362..cc628cc\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n"
+                ),
+                "index" => format!(
+                    "diff --git a/f b/f\nindex ce01362..cc628cc {mode}\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n"
+                ),
+                other => unreachable!("unknown header kind {other}"),
+            }
+        };
+
+        let header_kinds = [
+            "new file mode",
+            "deleted file mode",
+            "old mode",
+            "new mode",
+            "index",
+        ];
+
+        // Regular file modes (including leading zeros and varied permission bits) remain safe.
+        for kind in header_kinds {
+            for safe_mode in ["100644", "100755", "0100644", "00100755", "100600", "100777"] {
+                let p = build_mode_patch(kind, safe_mode);
+                let insp = inspect_patch(&p);
+                assert!(insp.safe, "{kind} `{safe_mode}` should be safe: {:?}", insp.reason);
+                assert_eq!(insp.files, vec!["f".to_string()]);
+            }
+        }
+
+        // Index line without an explicit mode (as emitted alongside old/new mode headers) stays safe.
+        let idx_no_mode = "diff --git a/f b/f\nold mode 0100644\nnew mode 0100755\nindex ce01362..cc628cc\n";
+        assert!(inspect_patch(idx_no_mode).safe);
+
+        // Symlink, gitlink/submodule, non-regular file types, high bits, and unparseable junk
+        // are refused across every mode header kind.
+        let refused_modes = [
+            // Symlink variants (0o120000)
+            ("120000", "symlink"),
+            ("0120000", "symlink"),
+            ("00120000", "symlink"),
+            ("120777", "symlink"),
+            ("120644", "symlink"),
+            ("0120755", "symlink"),
+            ("200120000", "symlink"),
+            // Submodule / gitlink variants (0o160000)
+            ("160000", "submodule"),
+            ("0160000", "submodule"),
+            ("160644", "submodule"),
+            ("160777", "submodule"),
+            // Other non-regular file types & high-bit modes
+            ("040000", "non-regular"),
+            ("40000", "non-regular"),
+            ("040755", "non-regular"),
+            ("140000", "non-regular"),
+            ("060000", "non-regular"),
+            ("020000", "non-regular"),
+            ("010000", "non-regular"),
+            ("0", "non-regular"),
+            ("644", "non-regular"),
+            ("0644", "non-regular"),
+            ("755", "non-regular"),
+            ("200100644", "non-regular"),
+            // Junk / unparseable / 32-bit overflow modes
+            ("", "invalid"),
+            ("   ", "invalid"),
+            ("abc", "invalid"),
+            ("100648", "invalid"),
+            ("10064a", "invalid"),
+            ("+100644", "invalid"),
+            ("+120000", "invalid"),
+            ("-100644", "invalid"),
+            ("100644 trailing", "invalid"),
+            ("0120000 trailing", "invalid"),
+            ("40000120000", "invalid"),
+            ("40000100644", "invalid"),
+            ("999999999999", "invalid"),
+        ];
+
+        for kind in header_kinds {
+            for (bad_mode, expected_tag) in refused_modes {
+                let p = build_mode_patch(kind, bad_mode);
+                let insp = inspect_patch(&p);
+                assert!(
+                    !insp.safe,
+                    "{kind} `{bad_mode}` should be refused, got safe"
+                );
+                let reason = insp.reason.as_deref().unwrap_or("");
+                assert!(
+                    reason.contains(expected_tag),
+                    "{kind} `{bad_mode}` expected `{expected_tag}` in reason `{reason}`"
+                );
+            }
+        }
+
+        // Malformed `index` headers cannot smuggle modes past token splitting.
+        for bad_idx in [
+            "index ",
+            "index bogus",
+            "index ce01362..cc628cc ",
+            "index a ..b 120000",
+            "index  ce01362..cc628cc 120000",
+            "index ce01362..\t100644 120000",
+            "index ce01362..cc628cc\t100644 120000",
+            "index ce01362..cc628cc 100644 120000",
+        ] {
+            let p = format!("diff --git a/f b/f\n{bad_idx}\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n");
+            let insp = inspect_patch(&p);
+            assert!(!insp.safe, "`{bad_idx}` should be refused");
+            assert!(insp.reason.is_some());
+        }
+    }
+
+    #[test]
+    fn inspect_patch_matches_real_git_apply_mode_semantics() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        match Command::new("git").arg("--version").output() {
+            Ok(out) if out.status.success() => {}
+            _ => return,
+        }
+
+        let temp = crate::store::test_support::TempDir::new("summonr-inspect-patch-modes");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed: {init:?}");
+
+        let git_apply = |dir: &std::path::Path, extra_args: &[&str], patch_text: &str| -> std::process::Output {
+            let mut child = Command::new("git")
+                .arg("apply")
+                .args(extra_args)
+                .arg("-")
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(patch_text.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        // 1. Leading-zero and non-standard permission regular file modes are accepted by both
+        //    `git apply --check --index` and `inspect_patch`, and create regular files.
+        for (i, mode) in ["100644", "100755", "0100644", "00100755", "100777"].iter().enumerate() {
+            let name = format!("reg_{i}.txt");
+            let p = format!(
+                "diff --git a/{name} b/{name}\nnew file mode {mode}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+hello\n"
+            );
+            let insp = inspect_patch(&p);
+            assert!(insp.safe, "regular mode `{mode}` should be safe: {:?}", insp.reason);
+            let check = git_apply(&temp, &["--check", "--index"], &p);
+            assert!(
+                check.status.success(),
+                "git apply --check rejected `{mode}`: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            let apply = git_apply(&temp, &["--index"], &p);
+            assert!(apply.status.success());
+            let meta = std::fs::symlink_metadata(temp.join(&name)).unwrap();
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        }
+
+        // 2. Non-canonical symlink modes (`0120000`, `120777`, `+120000`, `0120000 trailing`,
+        //    32-bit wrap `40000120000`) pass `git apply --check --index` and create real symlinks
+        //    under `git apply --index`, and `inspect_patch` refuses every one of them.
+        for (i, mode) in ["120000", "0120000", "120777", "+120000", "0120000 trailing", "40000120000"]
+            .iter()
+            .enumerate()
+        {
+            let name = format!("sym_{i}");
+            let p = format!(
+                "diff --git a/{name} b/{name}\nnew file mode {mode}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+/etc/passwd\n"
+            );
+            let insp = inspect_patch(&p);
+            assert!(!insp.safe, "symlink mode `{mode}` must be refused by inspect_patch");
+
+            let check = git_apply(&temp, &["--check", "--index"], &p);
+            assert!(
+                check.status.success(),
+                "expected git apply --check to accept `{mode}`, stderr: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            let apply = git_apply(&temp, &["--index"], &p);
+            assert!(apply.status.success());
+            let meta = std::fs::symlink_metadata(temp.join(&name)).unwrap();
+            assert!(
+                meta.file_type().is_symlink(),
+                "expected git apply to create a symlink for `{mode}`"
+            );
+        }
+
+        // 3. Non-canonical gitlink/submodule modes (`0160000`, `160644`) pass
+        //    `git apply --check --index` and stage `160000` gitlinks, and `inspect_patch` refuses them.
+        for (i, mode) in ["160000", "0160000", "160644"].iter().enumerate() {
+            let name = format!("sub_{i}");
+            let p = format!(
+                "diff --git a/{name} b/{name}\nnew file mode {mode}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+Subproject commit 0123456789abcdef0123456789abcdef01234567\n"
+            );
+            let insp = inspect_patch(&p);
+            assert!(!insp.safe, "gitlink mode `{mode}` must be refused by inspect_patch");
+
+            let check = git_apply(&temp, &["--check", "--index"], &p);
+            assert!(
+                check.status.success(),
+                "expected git apply --check to accept gitlink `{mode}`, stderr: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            let apply = git_apply(&temp, &["--index"], &p);
+            assert!(apply.status.success());
+            let ls = Command::new("git")
+                .args(["ls-files", "-s", "--", &name])
+                .current_dir(&temp)
+                .output()
+                .unwrap();
+            let ls_out = String::from_utf8_lossy(&ls.stdout);
+            assert!(
+                ls_out.starts_with("160000 "),
+                "expected staged 160000 gitlink for `{mode}`, got `{ls_out}`"
+            );
+        }
+
+        // 4. Directory modes (`040000`, `40000`) are accepted by `git apply --check --index`
+        //    (staging nothing) and refused by `inspect_patch`; non-octal junk (`100648`, `abc`)
+        //    is refused by both.
+        for (i, dir_mode) in ["040000", "40000"].iter().enumerate() {
+            let name = format!("dir_{i}");
+            let p = format!(
+                "diff --git a/{name} b/{name}\nnew file mode {dir_mode}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+ignored\n"
+            );
+            assert!(!inspect_patch(&p).safe, "directory mode `{dir_mode}` must be refused");
+            let check = git_apply(&temp, &["--check", "--index"], &p);
+            assert!(check.status.success());
+        }
+        for bad_mode in ["100648", "abc"] {
+            let p = format!(
+                "diff --git a/junk b/junk\nnew file mode {bad_mode}\n--- /dev/null\n+++ b/junk\n@@ -0,0 +1 @@\n+x\n"
+            );
+            assert!(!inspect_patch(&p).safe, "junk mode `{bad_mode}` must be refused");
+            let check = git_apply(&temp, &["--check", "--index"], &p);
+            assert!(!check.status.success());
         }
     }
 
