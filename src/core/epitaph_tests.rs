@@ -598,3 +598,143 @@ fn epitaph_and_subscribe_accept_unique_prefix_and_refuse_ambiguity() {
     drop(client_end);
     sub_thread.join().unwrap();
 }
+
+#[test]
+fn w07_epitaphs_anchor_audit_log_head_and_detect_resigned_audit_deletion() {
+    let h = Home::new("");
+    let rf = h.root.join("pure.yaml");
+    std::fs::write(
+        &rf,
+        "ritual: pure-w07\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  hi  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+    )
+    .unwrap();
+    h.call("inscribe", json!({"path": rf})).unwrap();
+    // Run 1 seals epitaph #1 anchoring audit_log after inscribe.
+    let s1 = h.call("invoke", json!({"target": "pure-w07", "cwd": "/"})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.call("wait", json!({"summon": s1, "timeout_ms": 10_000})).unwrap();
+    // Add an audit mutation between runs (e.g., familiar_add), then run 2.
+    let fam = crate::keys::generate();
+    h.call("familiar_add", json!({"name": "scout", "key": fam.public().text()})).unwrap();
+    let s2 = h.call("invoke", json!({"target": "pure-w07", "cwd": "/"})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.call("wait", json!({"summon": s2, "timeout_ms": 10_000})).unwrap();
+
+    // Honest chain + offline evidence bundle verify cleanly.
+    let v_ok = h.call("chain_verify", json!({})).unwrap();
+    assert_eq!(v_ok["ok"], true, "{v_ok}");
+    let ep2 = h.call("epitaph_get", json!({"run": s2})).unwrap();
+    let ep2_body: Value = serde_json::from_str(ep2["body"].as_str().unwrap()).unwrap();
+    assert_eq!(ep2_body["v"], 2);
+    let anchored_seq = ep2_body["audit_head"]["seq"].as_i64().unwrap();
+    assert!(anchored_seq >= 2, "expected anchored audit seq >= 2, got {ep2_body}");
+
+    let bundle_path = h.root.join("w07.bundle.json");
+    h.call("audit_export", json!({"file": bundle_path})).unwrap();
+    let bv = super::audit::verify_evidence_bundle(
+        bundle_path.to_str().unwrap(),
+        &h.core.key.public(),
+    )
+    .unwrap();
+    assert_eq!(bv["ok"], true, "{bv}");
+
+    // Simulate a key-holding attacker deleting the middle `familiar.add` audit_log row
+    // and re-signing every remaining audit_log entry with the core's own Ed25519 key.
+    {
+        let db = h.core.db.lock().unwrap();
+        let rows: Vec<(i64, String, String, String, String, String)> = {
+            let mut st = db
+                .prepare("SELECT ts, actor, action, target, outcome, detail FROM audit_log WHERE action != 'familiar.add' ORDER BY seq")
+                .unwrap();
+            st.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        };
+        db.execute("DROP TRIGGER IF EXISTS audit_log_no_delete", []).unwrap();
+        db.execute("DELETE FROM audit_log", []).unwrap();
+        let mut prev = super::epitaphs::ZEROS.to_string();
+        for (i, (ts, actor, action, target, outcome, detail_s)) in rows.into_iter().enumerate() {
+            let seq = (i + 1) as i64;
+            let detail: Value = serde_json::from_str(&detail_s).unwrap_or(Value::Null);
+            let payload = crate::util::canonical_json(&json!({
+                "v": 1, "seq": seq, "prev": prev, "ts": ts,
+                "actor": actor, "action": action, "target": target,
+                "outcome": outcome, "detail": detail,
+            }));
+            let hash = crate::util::sha256_hex(payload.as_bytes());
+            let sig = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                h.core.key.sign(super::audit::AUDIT_DOMAIN, payload.as_bytes()),
+            );
+            db.execute(
+                "INSERT INTO audit_log (seq, ts, actor, action, target, outcome, detail, prev_hash, hash, sig)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![seq, ts, actor, action, target, outcome, detail_s, prev, hash, sig],
+            )
+            .unwrap();
+            prev = hash;
+        }
+    }
+
+    // audit_log alone looks self-consistent, but chain_verify catches the mismatch against epitaph #2!
+    assert_eq!(h.call("audit_verify", json!({})).unwrap()["ok"], true);
+    let v_bad = h.call("chain_verify", json!({})).unwrap();
+    assert_eq!(v_bad["ok"], false, "chain_verify must fail when anchored audit_log was rewritten: {v_bad}");
+    assert!(
+        v_bad["problem"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("audit_log"),
+        "{v_bad}"
+    );
+}
+
+#[test]
+fn w10_chain_verify_distinguishes_logged_prune_from_unexplained_deletion() {
+    let h = Home::new("");
+    let rf = h.root.join("pure.yaml");
+    std::fs::write(
+        &rf,
+        "ritual: pure-w10\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
+    )
+    .unwrap();
+    h.call("inscribe", json!({"path": rf})).unwrap();
+    let s1 = h.call("invoke", json!({"target": "pure-w10", "cwd": "/"})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.call("wait", json!({"summon": s1, "timeout_ms": 10_000})).unwrap();
+    let s2 = h.call("invoke", json!({"target": "pure-w10", "cwd": "/"})).unwrap()["summon"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.call("wait", json!({"summon": s2, "timeout_ms": 10_000})).unwrap();
+
+    // Push s1 back in time so days=1 prunes ONLY s1, leaving s2.
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute("UPDATE summons SET ended = 1000 WHERE id=?1", params![s1]).unwrap();
+    }
+    let pruned = h.call("audit_prune", json!({"days": 1})).unwrap();
+    assert_eq!(pruned["pruned"], 1, "{pruned}");
+
+    // Manually delete s2 without logging an elegy.pruned entry.
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute("DELETE FROM events WHERE summon=?1", params![s2]).unwrap();
+        db.execute("DELETE FROM summons WHERE id=?1", params![s2]).unwrap();
+    }
+
+    let cv = h.call("chain_verify", json!({})).unwrap();
+    assert_eq!(cv["ok"], true, "{cv}");
+    assert_eq!(cv["pruned"], json!([s1]), "{cv}");
+    assert_eq!(cv["unexplained_missing"], json!([s2]), "{cv}");
+    assert_eq!(cv["not_checkable"].as_array().unwrap().len(), 2, "{cv}");
+}

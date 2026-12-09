@@ -44,6 +44,22 @@ pub(super) fn root_caller(conn: &rusqlite::Connection, run: &str) -> rusqlite::R
     Ok(String::new())
 }
 
+/// Current head `(seq, hash)` of `audit_log` inside `tx`, or `(0, ZEROS)` if
+/// no audit entries exist yet. Sealed into every newly written epitaph body so
+/// external marks, witnesses, and RFC 3161 timestamps cover `audit_log` too
+/// (W-07).
+fn audit_head_in(tx: &rusqlite::Connection) -> rusqlite::Result<Value> {
+    let (seq, hash): (i64, String) = tx
+        .query_row(
+            "SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((0, ZEROS.to_string()));
+    Ok(json!({"seq": seq, "hash": hash}))
+}
+
 /// Seal `run`'s epitaph onto the chain. Call inside the transaction that
 /// records the run's end, after the end is written.
 pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keypair, run: &str) -> rusqlite::Result<()> {
@@ -87,12 +103,14 @@ pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keyp
     };
     // A child acts for whoever asked for its root run.
     let root = root_caller(tx, run)?;
+    let audit_head = audit_head_in(tx)?;
     let body = json!({
-        "v": 1, "run": run, "parent": parent,
+        "v": 2, "run": run, "parent": parent,
         "ritual": {"name": ritual, "version": version, "hash": hash},
         "caller": root, "started": started, "ended": ended, "outcome": outcome,
         "usage": {"requests": requests, "tokens": tokens, "cost_microusd": cost_microusd},
         "fingerprints": fingerprints, "children": children,
+        "audit_head": audit_head,
     });
     let (seq, prev): (i64, String) = tx
         .query_row("SELECT seq, hash FROM epitaphs ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -111,7 +129,8 @@ pub(super) fn write_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keyp
 pub(super) fn write_pact_epitaph(tx: &rusqlite::Transaction, core: &crate::keys::Keypair, pact: &str, n: i64, bytes: &[u8]) -> rusqlite::Result<()> {
     let run = format!("pact:{pact}:{n}");
     let fp = fingerprint_part(tx, &run, "entry", bytes)?;
-    let body = json!({"v": 1, "kind": "pact", "run": run, "pact": pact, "n": n, "fingerprint": fp});
+    let audit_head = audit_head_in(tx)?;
+    let body = json!({"v": 2, "kind": "pact", "run": run, "pact": pact, "n": n, "fingerprint": fp, "audit_head": audit_head});
     let (seq, prev): (i64, String) = tx
         .query_row("SELECT seq, hash FROM epitaphs ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
@@ -154,8 +173,9 @@ pub(super) fn write_petition_epitaph(
     }
     let payload = payload.to_string();
     let fp = fingerprint_part(tx, &run, "decision", payload.as_bytes())?;
+    let audit_head = audit_head_in(tx)?;
     let mut body = json!({
-        "v": 1,
+        "v": 2,
         "kind": "petition",
         "run": run,
         "petition": petition_id,
@@ -164,6 +184,7 @@ pub(super) fn write_petition_epitaph(
         "decided": decided,
         "decided_by": decided_by,
         "fingerprint": fp,
+        "audit_head": audit_head,
     });
     if correction.is_some() {
         body["corrected"] = json!(true);
@@ -780,8 +801,38 @@ impl Core {
             .map_err(sql)?;
         let db = reader.transaction().map_err(sql)?;
         let all = rows(&db, "", &[])?;
+        let audit_hashes: HashMap<i64, String> = {
+            let mut st = db
+                .prepare("SELECT seq, hash FROM audit_log")
+                .map_err(sql)?;
+            let mapped = st
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql)?;
+            mapped.collect::<rusqlite::Result<HashMap<_, _>>>().map_err(sql)?
+        };
+        let pruned_runs: HashSet<String> = {
+            let mut st = db
+                .prepare("SELECT detail FROM audit_log WHERE action='elegy.pruned'")
+                .map_err(sql)?;
+            let mapped = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sql)?;
+            let mut set = HashSet::new();
+            for row in mapped {
+                let raw = row.map_err(sql)?;
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(arr) = v["runs"].as_array() {
+                        for id in arr.iter().filter_map(Value::as_str) {
+                            set.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+            set
+        };
         let (mut prev, mut expected, mut problem, mut unchecked, mut hashes) =
             (ZEROS.to_string(), 1i64, None::<(i64, String)>, Vec::<String>::new(), HashMap::<i64, String>::new());
+        let mut prev_audit_seq: Option<i64> = None;
         for r in &all {
             let fail = |seq: i64, why: String| Some((seq, why));
             if r.seq != expected {
@@ -814,6 +865,52 @@ impl Core {
                 problem = fail(r.seq, "the stored run differs from the signed run".into());
                 break;
             }
+            // W-07: verify any anchored `audit_head` against the live `audit_log`.
+            if let Some(ah) = body.get("audit_head") {
+                let Some(aseq) = ah["seq"].as_i64().filter(|&s| s >= 0) else {
+                    problem = fail(r.seq, "epitaph audit_head has invalid seq".into());
+                    break;
+                };
+                let Some(ahash) = ah["hash"].as_str() else {
+                    problem = fail(r.seq, "epitaph audit_head has invalid hash".into());
+                    break;
+                };
+                if prev_audit_seq.is_some_and(|p| aseq < p) {
+                    problem = fail(
+                        r.seq,
+                        format!(
+                            "epitaph audit_head seq {aseq} regressed behind previous epitaph's audit_head seq {}",
+                            prev_audit_seq.unwrap()
+                        ),
+                    );
+                    break;
+                }
+                if aseq == 0 {
+                    if ahash != ZEROS {
+                        problem = fail(r.seq, "epitaph audit_head seq 0 must carry zero hash".into());
+                        break;
+                    }
+                } else {
+                    match audit_hashes.get(&aseq) {
+                        Some(stored) if stored == ahash => {}
+                        Some(_) => {
+                            problem = fail(
+                                r.seq,
+                                format!("audit_log entry #{aseq} hash no longer matches epitaph's anchored audit_head"),
+                            );
+                            break;
+                        }
+                        None => {
+                            problem = fail(
+                                r.seq,
+                                format!("audit_log entry #{aseq} anchored by epitaph is missing"),
+                            );
+                            break;
+                        }
+                    }
+                }
+                prev_audit_seq = Some(aseq);
+            }
             let again = match body["kind"].as_str() {
                 Some("pact") => recheck_pact(&db, &r.run, &body),
                 Some("petition") => recheck_petition(&db, &r.run, &body),
@@ -838,8 +935,19 @@ impl Core {
         let witnesses = self.witness_status(&db)?;
         let timestamps = self.timestamp_status(&db, args.tsa_ca.as_deref())?;
         db.commit().map_err(sql)?;
+        let pruned_missing: Vec<String> = unchecked
+            .iter()
+            .filter(|id| pruned_runs.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let unexplained_missing: Vec<String> = unchecked
+            .iter()
+            .filter(|id| !pruned_runs.contains(id.as_str()))
+            .cloned()
+            .collect();
         let mut out = json!({
             "ok": problem.is_none(), "checked": hashes.len(), "not_checkable": unchecked,
+            "pruned": pruned_missing, "unexplained_missing": unexplained_missing,
             "problem": problem.map(|(seq, reason)| json!({"seq": seq, "reason": reason})),
             "witnesses": witnesses, "timestamps": timestamps,
         });

@@ -4,12 +4,16 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Security & Integrity
+
+- **Audit log anchored into the epitaph chain (W-07).** Newly sealed epitaphs (`v: 2`, covering run, pact, and petition epitaphs) embed `audit_head: {seq, hash}` from `audit_log` inside the same transaction. `chain_verify` and offline `verify_evidence_bundle` verify every anchored `audit_head` against `audit_log` (including monotonic sequence progression), so external marks, witnesses, and RFC 3161 timestamps now protect `audit_log` grants and inscriptions against mid-log deletion or re-signing. Legacy `v: 1` epitaphs remain fully verifiable.
+- **Pruned runs distinguished from unexplained deletions (W-10).** `elegy.pruned` audit entries now record sorted pruned run IDs (`detail.runs`), and `chain_verify` reports `pruned` and `unexplained_missing` alongside `not_checkable`.
+
 ### Security & Fixes
 
 - **`summonr possess` (`launch`) keeps `agents.possession_env` values off `sudo` argv.** Forwarded environment variables are now staged via stdin into a private `0600` file owned by the target OS user and unlinked before `exec`, so credentials such as OAuth tokens never appear in `/proc/<pid>/cmdline` (`ps aux`).
 - **Graceful `SIGTERM` / `SIGINT` stop for `summonr core`.** When supervised by systemd (or stopped by signal), the core now stops accepting new connections, lets active summons drain cleanly, and cancels active summons if a second stop signal arrives.
 - **Authority & core hardening:** `operator_add` is now refused in org mode (matching `operator_new`); `insert_operator` and `org_admit` (summoner) refuse public keys already registered to familiars, wards, or counterparties; `dataset_export` and `audit_export --file` now authorize through `Core::authorize` (`Act::WritePath`) so org-mode admin summoners are no longer locked out; `dispatch_operator` sanitizes `params["caller"]` on every RPC (not only `invoke`); `dispatch_as` checks `storage_health()` on all arms; and `inscribe` / `efface` (`ritual_remove`) immediately refresh the core's `saved_ritual_warning`.
-
 ## [0.5.0] — 2026-12-09
 
 ### Breaking
