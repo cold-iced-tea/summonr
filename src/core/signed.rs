@@ -253,15 +253,18 @@ impl Core {
             }
             "compile" => {
                 self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
                 self.compile_as(params, Some(caller))
             }
             "propose_ritual" => {
                 self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
                 self.propose_ritual_as(params, Some(caller))
             }
             "fence_list" => self.dispatch("fence_list", params),
             "drill_inline" => {
                 self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
                 let name = params["ritual"].as_str().unwrap_or("").to_string();
                 authorize_ritual(&name, method)?;
                 self.drill_inline_as(params, Some(caller))
@@ -271,6 +274,7 @@ impl Core {
             // `Core::authorize`, and the drill is sealed (see `drill_draft_as`).
             "drill_draft" => {
                 self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
                 self.drill_draft_as(params, Some(caller))
             }
             "rehearse" | "invoke" => {
@@ -310,6 +314,7 @@ impl Core {
             }
             "attune.probe" => {
                 self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
                 let p: super::attune::AttuneProbe = decode(params)?;
                 let (provider, _) = backend::split_model(&p.model).map_err(RpcErr::invalid)?;
                 self.authorize(&who, &principal::Act::Attune { provider })?;
@@ -332,6 +337,7 @@ impl Core {
             }
             "pact_show" | "pact_call" | "pact_call_status" => {
                 self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
                 // Who is calling is what the signature says, never a param.
                 if let Some(m) = params.as_object_mut() {
                     m.remove("caller");

@@ -4,6 +4,7 @@ use crate::rpc::{Client, RpcErr};
 use crate::util::{Config, Paths};
 use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
+use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -22,6 +23,15 @@ pub(crate) trait Runner {
         argv: &[String],
         on_spawn: &mut dyn FnMut(u32) -> Result<(), RpcErr>,
     ) -> Result<RunOutcome, RpcErr>;
+
+    /// Stage forwarded `agents.possession_env` assignments into a private 0600
+    /// file owned by `target_user` via stdin so secret values never appear on
+    /// `sudo`/`env` command-line argv (`/proc/<pid>/cmdline`).
+    fn stage_env_file(&self, target_user: &str, script: &str) -> Result<String, RpcErr>;
+
+    /// Best-effort cleanup of a staged env file if launching the child fails
+    /// before the wrapper shell unlinks it.
+    fn cleanup_env_file(&self, target_user: &str, path: &str);
 }
 
 struct RealRunner;
@@ -61,6 +71,74 @@ impl Runner for RealRunner {
             stderr_hint: None,
         })
     }
+
+    fn stage_env_file(&self, target_user: &str, script: &str) -> Result<String, RpcErr> {
+        let mut child = Command::new("sudo")
+            .args([
+                "-n",
+                "-u",
+                target_user,
+                "--",
+                "/usr/bin/env",
+                "-i",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "/bin/sh",
+                "-c",
+                "umask 077 && f=$(mktemp /tmp/.summonr-env.XXXXXX) && cat > \"$f\" && printf '%s' \"$f\"",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| RpcErr::new("launch_failed", 11, format!("cannot spawn sudo env stager: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).map_err(|e| {
+                RpcErr::new("launch_failed", 11, format!("cannot write forwarded env: {e}"))
+            })?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| RpcErr::new("launch_failed", 11, format!("env stager wait failed: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("a password is required") {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!(
+                        "sudo requires a password (sudo -n refused). Add a NOPASSWD sudoers rule:\n  {}",
+                        sudo_rule_hint(&current_username(), target_user, "")
+                    ),
+                ));
+            }
+            return Err(RpcErr::new(
+                "launch_failed",
+                11,
+                format!("failed to stage forwarded environment for `{target_user}`: {}", stderr.trim()),
+            ));
+        }
+        let path = String::from_utf8(out.stdout)
+            .map_err(|_| RpcErr::new("launch_failed", 11, "env stager returned non-UTF-8 path"))?
+            .trim()
+            .to_string();
+        if path.is_empty() || !path.starts_with("/tmp/.summonr-env.") {
+            return Err(RpcErr::new(
+                "launch_failed",
+                11,
+                "env stager returned an unexpected path",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn cleanup_env_file(&self, target_user: &str, path: &str) {
+        let _ = Command::new("sudo")
+            .args(["-n", "-u", target_user, "--", "/usr/bin/env", "rm", "-f", "--", path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Seam for RPC calls so unit tests can run without a socket.
@@ -90,6 +168,61 @@ pub(crate) fn build_argv(user: &str, env: &[(String, String)], cmd: &[String]) -
     }
     out.extend(cmd.iter().cloned());
     out
+}
+
+/// Shell wrapper script that loads a private staged env file, immediately
+/// unlinks it, and `exec`s the possessed command without exposing forwarded
+/// secret values in `/proc/<pid>/cmdline`.
+const ENV_LOADER_SH: &str =
+    "f=$1; shift; . \"$f\"; rc=$?; rm -f -- \"$f\"; [ \"$rc\" -eq 0 ] && exec \"$@\" || exit \"$rc\"";
+
+/// Build the argv when forwarded `agents.possession_env` variables were staged
+/// into `env_file` (mode 0600, owned by `user`), keeping their values off argv.
+pub(crate) fn build_argv_with_env_file(
+    user: &str,
+    base_env: &[(String, String)],
+    env_file: &str,
+    cmd: &[String],
+) -> Vec<String> {
+    let mut wrapped = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        ENV_LOADER_SH.to_string(),
+        "_".to_string(),
+        env_file.to_string(),
+    ];
+    wrapped.extend(cmd.iter().cloned());
+    build_argv(user, base_env, &wrapped)
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Render forwarded environment assignments as a POSIX-shell script using
+/// single-quote escaping so values cannot trigger shell expansion.
+pub(crate) fn format_env_script(vars: &[(String, String)]) -> Result<String, RpcErr> {
+    let mut out = String::new();
+    for (k, v) in vars {
+        if !is_valid_env_name(k) {
+            return Err(RpcErr::invalid(format!(
+                "agents.possession_env: `{k}` is not a valid environment variable name"
+            )));
+        }
+        if v.contains('\0') {
+            return Err(RpcErr::invalid(format!(
+                "agents.possession_env: `{k}` contains a NUL byte"
+            )));
+        }
+        let escaped = v.replace('\'', "'\\''");
+        out.push_str(&format!("export {k}='{escaped}'\n"));
+    }
+    Ok(out)
 }
 
 /// Exact sudoers rule allowing `owner` to launch commands as `user` without a password prompt.
@@ -162,7 +295,54 @@ fn passwd_home(user: &str) -> Option<String> {
     }
 }
 
+pub(crate) type EnvPairs = Vec<(String, String)>;
+
 /// Build the cleared, allowlisted child environment for a possessed agent CLI.
+/// Returns `(base_env, forwarded_env)` where `base_env` holds standard non-secret
+/// process metadata and `forwarded_env` holds `agents.possession_env` values
+/// (which must be passed via a private staged file rather than `sudo` argv).
+pub(crate) fn build_env_parts(
+    target_user: &str,
+    target_home: &str,
+    socket_path: &Path,
+    cfg: &Config,
+    extra: &[String],
+) -> Result<(EnvPairs, EnvPairs), RpcErr> {
+    let mut base = Vec::new();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    base.push(("PATH".into(), path));
+    base.push(("HOME".into(), target_home.to_string()));
+    if let Ok(lang) = std::env::var("LANG") {
+        base.push(("LANG".into(), lang));
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        base.push(("TERM".into(), term));
+    }
+    base.push(("USER".into(), target_user.to_string()));
+    base.push((
+        "SUMMONR_SOCKET".into(),
+        socket_path.to_string_lossy().into_owned(),
+    ));
+    let mut forwarded = Vec::new();
+    for name in extra {
+        if !is_valid_env_name(name) {
+            return Err(RpcErr::invalid(format!(
+                "agents.possession_env: `{name}` is not a valid environment variable name"
+            )));
+        }
+        if crate::git_reagent::is_sensitive_env(name, Some(cfg)) {
+            return Err(RpcErr::invalid(format!(
+                "agents.possession_env: `{name}` is a Summonr sensitive variable and may not be passed to child processes"
+            )));
+        }
+        if let Ok(val) = std::env::var(name) {
+            forwarded.push((name.clone(), val));
+        }
+    }
+    Ok((base, forwarded))
+}
+
+#[cfg(test)]
 pub(crate) fn build_env(
     target_user: &str,
     target_home: &str,
@@ -170,32 +350,9 @@ pub(crate) fn build_env(
     cfg: &Config,
     extra: &[String],
 ) -> Result<Vec<(String, String)>, RpcErr> {
-    let mut env = Vec::new();
-    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-    env.push(("PATH".into(), path));
-    env.push(("HOME".into(), target_home.to_string()));
-    if let Ok(lang) = std::env::var("LANG") {
-        env.push(("LANG".into(), lang));
-    }
-    if let Ok(term) = std::env::var("TERM") {
-        env.push(("TERM".into(), term));
-    }
-    env.push(("USER".into(), target_user.to_string()));
-    env.push((
-        "SUMMONR_SOCKET".into(),
-        socket_path.to_string_lossy().into_owned(),
-    ));
-    for name in extra {
-        if crate::git_reagent::is_sensitive_env(name, Some(cfg)) {
-            return Err(RpcErr::invalid(format!(
-                "agents.possession_env: `{name}` is a Summonr sensitive variable and may not be passed to child processes"
-            )));
-        }
-        if let Ok(val) = std::env::var(name) {
-            env.push((name.clone(), val));
-        }
-    }
-    Ok(env)
+    let (mut base, forwarded) = build_env_parts(target_user, target_home, socket_path, cfg, extra)?;
+    base.extend(forwarded);
+    Ok(base)
 }
 
 fn resolve_familiar_user(cfg: &Config, paths: &Paths, familiar: &str) -> Result<(String, std::path::PathBuf, Vec<String>), RpcErr> {
@@ -252,12 +409,22 @@ pub(crate) fn run_possession(
             Some(h) => h.to_string(),
             None => passwd_home(&os_user).unwrap_or_else(|| format!("/home/{os_user}")),
         };
-        let env = build_env(&os_user, &target_home, &sock_path, cfg, &extra_env)?;
-        let argv = build_argv(&os_user, &env, cmd);
+        let (base_env, forwarded_env) =
+            build_env_parts(&os_user, &target_home, &sock_path, cfg, &extra_env)?;
+        let staged_env_file = if forwarded_env.is_empty() {
+            None
+        } else {
+            let script = format_env_script(&forwarded_env)?;
+            Some(runner.stage_env_file(&os_user, &script)?)
+        };
+        let argv = match staged_env_file.as_deref() {
+            Some(path) => build_argv_with_env_file(&os_user, &base_env, path, cmd),
+            None => build_argv(&os_user, &base_env, cmd),
+        };
         let cmd0 = cmd.first().map(String::as_str).unwrap_or("");
 
         let mut possession_id: Option<String> = None;
-        let outcome = runner.run(&argv, &mut |pid| {
+        let run_res = runner.run(&argv, &mut |pid| {
             let started = rpc.call(
                 "possession_start",
                 json!({
@@ -270,7 +437,13 @@ pub(crate) fn run_possession(
             )?;
             possession_id = started["id"].as_str().map(String::from);
             Ok(())
-        })?;
+        });
+        if let Some(ref path) = staged_env_file {
+            if run_res.is_err() {
+                runner.cleanup_env_file(&os_user, path);
+            }
+        }
+        let outcome = run_res?;
 
         if let Some(ref hint_err) = outcome.stderr_hint {
             if hint_err.contains("a password is required") {
@@ -560,12 +733,14 @@ mod tests {
     struct StubRunner {
         outcome: RunOutcome,
         seen_argv: RefCell<Vec<String>>,
+        staged_scripts: RefCell<Vec<(String, String)>>,
     }
     impl StubRunner {
         fn new(outcome: RunOutcome) -> Self {
             Self {
                 outcome,
                 seen_argv: RefCell::new(Vec::new()),
+                staged_scripts: RefCell::new(Vec::new()),
             }
         }
     }
@@ -581,6 +756,15 @@ mod tests {
             }
             Ok(self.outcome.clone())
         }
+
+        fn stage_env_file(&self, target_user: &str, script: &str) -> Result<String, RpcErr> {
+            self.staged_scripts
+                .borrow_mut()
+                .push((target_user.to_string(), script.to_string()));
+            Ok("/tmp/.summonr-env.stub01".to_string())
+        }
+
+        fn cleanup_env_file(&self, _target_user: &str, _path: &str) {}
     }
 
     #[test]
@@ -804,5 +988,75 @@ mod tests {
                 "-4321",
             ]
         );
+    }
+
+    #[test]
+    fn forwarded_possession_env_never_appears_in_argv() {
+        let mut cfg = sample_cfg();
+        cfg.agents.as_mut().unwrap().possession_env = vec!["POSSESS_TEST_SECRET_TOKEN".into()];
+        let secret = "tok-super'secret$(id)`uname`";
+        // SAFETY: test-local sentinel env var.
+        unsafe { std::env::set_var("POSSESS_TEST_SECRET_TOKEN", secret) };
+        let paths = sample_paths();
+        let mut rpc = StubRpc::new();
+        let runner = StubRunner::new(RunOutcome {
+            exit_code: Some(0),
+            signal: None,
+            stderr_hint: None,
+        });
+        let code = run_possession(
+            "lilith",
+            &["claude".into(), "--continue".into()],
+            &cfg,
+            &paths,
+            &mut rpc,
+            &runner,
+            "alice",
+            Some("/home/summonr-agent"),
+        )
+        .unwrap();
+        // SAFETY: clean up test-local sentinel env var.
+        unsafe { std::env::remove_var("POSSESS_TEST_SECRET_TOKEN") };
+        assert_eq!(code, 0);
+        let argv = runner.seen_argv.borrow();
+        assert!(
+            !argv.iter().any(|a| a.contains("tok-super") || a.contains("POSSESS_TEST_SECRET_TOKEN")),
+            "forwarded env secret must not appear in argv: {argv:?}"
+        );
+        assert!(
+            argv.contains(&"/tmp/.summonr-env.stub01".to_string()),
+            "expected staged env file path in argv: {argv:?}"
+        );
+        let staged = runner.staged_scripts.borrow();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].0, "summonr-agent");
+        assert_eq!(
+            staged[0].1,
+            "export POSSESS_TEST_SECRET_TOKEN='tok-super'\\''secret$(id)`uname`'\n"
+        );
+    }
+
+    #[test]
+    fn env_loader_sh_exports_special_chars_and_unlinks_file() {
+        let dir = crate::store::test_support::TempDir::new("summonr-possess-env-loader");
+        let file = dir.join("staged.env");
+        let val = "line1 'quoted' $(echo NO) `echo NO`\nline2";
+        let script = format_env_script(&[("SUMMONR_TEST_LOADED".into(), val.into())]).unwrap();
+        std::fs::write(&file, script).unwrap();
+        let out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                ENV_LOADER_SH,
+                "_",
+                file.to_str().unwrap(),
+                "/bin/sh",
+                "-c",
+                "printf '%s' \"$SUMMONR_TEST_LOADED\"",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), val);
+        assert!(!file.exists(), "staged env file should be unlinked before exec");
     }
 }

@@ -4,6 +4,12 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Security & Fixes
+
+- **`summonr possess` (`launch`) keeps `agents.possession_env` values off `sudo` argv.** Forwarded environment variables are now staged via stdin into a private `0600` file owned by the target OS user and unlinked before `exec`, so credentials such as OAuth tokens never appear in `/proc/<pid>/cmdline` (`ps aux`).
+- **Graceful `SIGTERM` / `SIGINT` stop for `summonr core`.** When supervised by systemd (or stopped by signal), the core now stops accepting new connections, lets active summons drain cleanly, and cancels active summons if a second stop signal arrives.
+- **Authority & core hardening:** `operator_add` is now refused in org mode (matching `operator_new`); `insert_operator` and `org_admit` (summoner) refuse public keys already registered to familiars, wards, or counterparties; `dataset_export` and `audit_export --file` now authorize through `Core::authorize` (`Act::WritePath`) so org-mode admin summoners are no longer locked out; `dispatch_operator` sanitizes `params["caller"]` on every RPC (not only `invoke`); `dispatch_as` checks `storage_health()` on all arms; and `inscribe` / `efface` (`ritual_remove`) immediately refresh the core's `saved_ritual_warning`.
+
 ## [0.5.0] — 2026-12-09
 
 ### Breaking

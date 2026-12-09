@@ -1,6 +1,27 @@
 //! Unix socket server loop and live event subscriptions.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
+
+static STOP_SIGNALS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    STOP_SIGNALS.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_stop_signal_handlers() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_stop_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    });
+}
 
 impl Core {
     /// Check the unsigned-socket front gate (peer UID, RBAC/org signed-only
@@ -257,12 +278,20 @@ impl Core {
         };
         let poller = self.clone();
         std::thread::spawn(move || poller.pact_poller());
+        #[cfg(unix)]
+        install_stop_signal_handlers();
+        let sig_base = STOP_SIGNALS.load(Ordering::SeqCst);
         eprintln!(
             "summonr core {} serving {}",
             env!("CARGO_PKG_VERSION"),
             sock.display()
         );
+        let mut stopped_by_signal = false;
         while !self.stop.load(Ordering::SeqCst) {
+            if STOP_SIGNALS.load(Ordering::SeqCst) > sig_base {
+                stopped_by_signal = true;
+                break;
+            }
             let mut accepted = false;
             if let Some((ref alistener, _, ref resolved)) = agent_listener {
                 match alistener.accept() {
@@ -327,10 +356,98 @@ impl Core {
                 }
             }
         }
-        if let Some((_, ref apath, _)) = agent_listener {
+        drop(listener);
+        if let Some((alistener, ref apath, _)) = agent_listener {
+            drop(alistener);
             let _ = std::fs::remove_file(apath);
         }
         let _ = std::fs::remove_file(&sock);
+        if stopped_by_signal {
+            self.drain_active_on_signal(&STOP_SIGNALS, sig_base);
+        }
+        self.stop.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn drain_active_on_signal(&self, signals: &AtomicUsize, sig_base: usize) {
+        let initial = self.active.lock().unwrap().len();
+        if initial == 0 {
+            eprintln!("summonr core: received stop signal with circle empty; stopping cleanly");
+            return;
+        }
+        eprintln!(
+            "summonr core: received stop signal; waiting for {initial} active summon(s) to finish (send again to cancel)"
+        );
+        let mut cancelled = false;
+        loop {
+            let remaining = self.active.lock().unwrap().len();
+            if remaining == 0 {
+                eprintln!("summonr core: active summons drained; stopping cleanly");
+                break;
+            }
+            if !cancelled && signals.load(Ordering::SeqCst) >= sig_base + 2 {
+                eprintln!(
+                    "summonr core: received second stop signal; cancelling {remaining} active summon(s)"
+                );
+                for flag in self.active.lock().unwrap().values() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                cancelled = true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+
+    #[test]
+    fn drain_active_on_signal_waits_for_active_summon_and_cancels_on_second_signal() {
+        let dir = crate::store::test_support::TempDir::new("summonr-sigterm-drain");
+        let paths = Paths {
+            config: dir.join("config"),
+            state: dir.join("state"),
+            runtime: dir.join("run"),
+        };
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+        let core = Core::open(paths).unwrap();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        core.active
+            .lock()
+            .unwrap()
+            .insert("s-drain1".to_string(), cancel_flag.clone());
+        let signals = Arc::new(AtomicUsize::new(1));
+
+        let c = core.clone();
+        let flag_watcher = cancel_flag.clone();
+        let sig_sender = signals.clone();
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(
+                !flag_watcher.load(Ordering::SeqCst),
+                "first stop signal must let active summon finish without cancelling"
+            );
+            // Simulate second stop signal triggering cancellation.
+            sig_sender.store(2, Ordering::SeqCst);
+            for _ in 0..40 {
+                if flag_watcher.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                flag_watcher.load(Ordering::SeqCst),
+                "second stop signal must set active summon cancel flag"
+            );
+            c.active.lock().unwrap().remove("s-drain1");
+        });
+
+        core.drain_active_on_signal(&signals, 0);
+        finisher.join().unwrap();
     }
 }

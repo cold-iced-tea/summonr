@@ -138,7 +138,7 @@ fn has_admin_summoner(
                 )
                 .optional()
                 .map_err(sql)?
-                .unwrap_or(false);
+                .unwrap_or(true);
             if revoked {
                 continue 'outer;
             }
@@ -525,6 +525,42 @@ impl Core {
                 if key_conflict > 0 {
                     return Err(RpcErr::conflict(
                         "this public key is already registered to another operator",
+                    ));
+                }
+                let fam_key: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM familiars WHERE key_id=?1",
+                        params![principal_pub.id()],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                if fam_key > 0 {
+                    return Err(RpcErr::conflict(
+                        "this public key is already registered as a familiar",
+                    ));
+                }
+                let ward_key: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM wards WHERE key_id=?1",
+                        params![principal_pub.id()],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                if ward_key > 0 {
+                    return Err(RpcErr::conflict(
+                        "this public key is already registered as a ward",
+                    ));
+                }
+                let cp_key: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM counterparties WHERE key_id=?1",
+                        params![principal_pub.id()],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                if cp_key > 0 {
+                    return Err(RpcErr::conflict(
+                        "this public key is already registered as a counterparty",
                     ));
                 }
                 let existing: Option<String> = tx

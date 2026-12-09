@@ -536,20 +536,18 @@ impl Core {
                 "unknown export format `{fmt}`; use `json` or `ndjson`"
             )));
         }
-        if args.file.is_some() {
+        if let Some(ref file) = args.file {
             let who = principal::require_principal()?;
-            let allowed_host_write = match &who {
-                principal::PrincipalId::Owner => true,
-                principal::PrincipalId::Operator(name) => matches!(
-                    self.operator_role_by_name(name),
-                    Some(
-                        super::operators::OperatorRole::Admin
-                            | super::operators::OperatorRole::SecurityAdmin
-                    )
-                ),
-                _ => false,
-            };
-            if !allowed_host_write {
+            if self
+                .authorize(
+                    &who,
+                    &principal::Act::WritePath {
+                        method: "audit_export",
+                        path: std::path::Path::new(file),
+                    },
+                )
+                .is_err()
+            {
                 self.record_audit(
                     "rbac.denied",
                     "audit_export.file",

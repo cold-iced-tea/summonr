@@ -2610,6 +2610,12 @@ fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
     let warning = "2 saved rituals no longer validate; run `summonr inscribe --check-all`";
     assert_eq!(status["saved_ritual_warning"], warning);
     assert!(std::fs::read_to_string(paths.state.join("core.log")).unwrap().contains(warning));
+
+    // Effacing the broken saved rituals refreshes `saved_ritual_warning` without restart.
+    core.dispatch("ritual_remove", json!({"name": "old", "version": 1})).unwrap();
+    core.dispatch("ritual_remove", json!({"name": "total-receipt", "version": 1})).unwrap();
+    let status_after = core.dispatch("ping", json!({})).unwrap();
+    assert_eq!(status_after["saved_ritual_warning"], Value::Null);
 }
 
 #[test]
