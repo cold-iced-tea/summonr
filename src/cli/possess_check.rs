@@ -420,7 +420,12 @@ fn check_user(
         Err(_) => results.push(CheckResult::skip("familiar", Some(user), "depends on: core")),
         Ok(fams) => match fams.iter().find(|(name, _)| name == familiar) {
             Some((_, false)) => results.push(CheckResult::ok("familiar", Some(user), format!("familiar `{familiar}` exists and is active"))),
-            Some((_, true)) => results.push(CheckResult::fail("familiar", Some(user), format!("familiar `{familiar}` is revoked"), format!("summonr familiar new {familiar}"))),
+            Some((_, true)) => results.push(CheckResult::fail(
+                "familiar",
+                Some(user),
+                format!("familiar `{familiar}` is revoked"),
+                format!("summonr familiar new <new-name> and update agents.users.{user}.familiar in config.yaml"),
+            )),
             None => results.push(CheckResult::fail("familiar", Some(user), format!("familiar `{familiar}` does not exist"), format!("summonr familiar new {familiar}"))),
         },
     }
@@ -1194,7 +1199,10 @@ mod tests {
         let fam = find(&results, "familiar");
         assert_eq!(fam.status, CheckStatus::Fail);
         assert!(fam.detail.contains("revoked"), "{fam:?}");
-        assert_eq!(fam.fix.as_deref(), Some("summonr familiar new builder"));
+        assert_eq!(
+            fam.fix.as_deref(),
+            Some("summonr familiar new <new-name> and update agents.users.summonr-agent.familiar in config.yaml")
+        );
     }
 
     #[test]

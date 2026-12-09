@@ -150,9 +150,6 @@ pub struct PetitionRequest {
     pub ritual: String,
     #[serde(default)]
     pub args: Map<String, Value>,
-    #[serde(default = "cwd")]
-    #[allow(dead_code)]
-    pub cwd: String,
 }
 impl Validate for PetitionRequest {}
 #[derive(Deserialize)]
@@ -701,6 +698,7 @@ pub enum PetitionFilter {
     Applied,
     Denied,
     Expired,
+    Stale,
     Unverified,
     Failed,
     All,
@@ -714,6 +712,7 @@ impl PetitionFilter {
             Self::Applied => "applied",
             Self::Denied => "denied",
             Self::Expired => "expired",
+            Self::Stale => "stale",
             Self::Unverified => "unverified",
             Self::Failed => "failed",
             Self::All => "all",
@@ -866,3 +865,23 @@ pub struct JobItem {
     pub item: String,
 }
 impl Validate for JobItem {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn petition_filter_accepts_stale_and_petition_request_rejects_cwd() {
+        let f: PetitionFilter = serde_json::from_value(json!("stale")).unwrap();
+        assert_eq!(f.as_str(), "stale");
+
+        let ok: Result<PetitionRequest, _> =
+            serde_json::from_value(json!({"ritual": "tidy", "args": {}}));
+        assert!(ok.is_ok());
+
+        let bad: Result<PetitionRequest, _> =
+            serde_json::from_value(json!({"ritual": "tidy", "args": {}, "cwd": "/tmp"}));
+        assert!(bad.is_err());
+    }
+}

@@ -325,7 +325,7 @@ impl Core {
             s.model = Some(m);
         }
         for (k, v) in p.settings {
-            if matches!(k.as_str(), "requests" | "tokens" | "time" | "tool_calls" | "items") {
+            if matches!(k.as_str(), "requests" | "tokens" | "cost" | "time" | "tool_calls" | "items") {
                 return Err(RpcErr::invalid(format!(
                     "`{k}` is a mana limit, not a model setting; pass it under `given {k}=...` (`--arg {k}=...`)"
                 )));
@@ -355,7 +355,7 @@ impl Core {
         let mut s = self.load_session(&p.session)?;
         Self::require_open(&s)?;
         let model = s.model.clone().ok_or_else(|| {
-            RpcErr::invalid("session has no model; pass `--model` on `summon` or configure `default_model`")
+            RpcErr::invalid("session has no model; pass `--model` on `summon`")
         })?;
         let actor = if s.owner.starts_with("operator:") || self.cfg.rbac.enforce {
             Some(self.actor_context_for(&s.owner))
@@ -1134,5 +1134,25 @@ mod tests {
 
         let shown = h.call("session_get", json!({"session": sid})).unwrap();
         assert_eq!(shown["turns"][0]["meter"], meter);
+    }
+
+    #[test]
+    fn session_imbue_guards_cost_and_bid_omits_default_model_hint() {
+        let h = Home::new("");
+        let opened = h.call("session_open", json!({})).unwrap();
+        let sid = opened["session"].as_str().unwrap().to_string();
+
+        let imbue_err = h
+            .call(
+                "session_imbue",
+                json!({"session": sid, "settings": {"cost": "$1.00"}}),
+            )
+            .unwrap_err();
+        assert!(imbue_err.message.contains("mana limit"), "{imbue_err:?}");
+
+        let bid_err = h
+            .call("session_bid", json!({"session": sid, "prompt": "hi"}))
+            .unwrap_err();
+        assert!(!bid_err.message.contains("default_model"), "{bid_err:?}");
     }
 }

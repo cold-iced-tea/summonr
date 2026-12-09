@@ -21,7 +21,8 @@ Summonr reads `$SUMMONR_HOME/config/config.yaml` (or `~/.config/summonr/config.y
 | `repos` | none | Repositories for `git`, `gh`, and `trial`: `NAME: {path, trunk, remote, test, test_env, disposable, worktree_root}` |
 | `mail_root` | none | Mailbox root required by the `mail` reagent |
 | `commands` | none | Named allowlisted programs for the `cmd` reagent (optional `timeout_ms` up to `14400000` / 4h; `env` required and `env_optional` pass-through variable names, see [`cmd`](../reagents/cmd.md#environment)) |
-| `mcp_reagents` | none | External stdio MCP servers configured as reagents |
+| `mcp_reagents` | none | External local stdio (`command`) and remote Streamable HTTP (`url`) MCP servers configured as reagents (see [`mcp`](../reagents/mcp.md)) |
+| `colab` | none | Scoped Google Colab runtime and file-transfer reagent (`{mcp, upload_root, download_root}`, see [`colab`](../reagents/colab.md)) |
 | `wasm_reagents` | none | SHA-256-pinned WebAssembly (WASI) reagents |
 | `git`, `gh`, `openssl` | on `PATH` | Explicit executable paths for `git`, `gh`, and RFC 3161 timestamps |
 | `git_env` | `[]` | Explicit environment variable names passed through to `git` (for example `["SSH_AUTH_SOCK"]` for passphrase-protected SSH keys); Summonr's own sensitive variables are refused |

@@ -117,7 +117,7 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
     let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
     let call_no = |i: usize| p.get(i).and_then(|c| c.parse::<i64>().ok());
     let abs = |f: &str| std::fs::canonicalize(f).map(|x| x.display().to_string()).unwrap_or_else(|_| f.to_string());
-    let usage = "use: pact list | offer PEER FILE [as NAME] | fetch PEER | show P | agree P | decline P [because T] | call P given k=v... [wait] | status P CALL | accept P CALL | reject P CALL [because T] | history P | export P FILE | admit NAME key K | unadmit NAME | limit P k=v... | end P [because T] | poll";
+    let usage = "use: pact list | offer PEER FILE [as NAME] | fetch PEER | show P | agree P | decline P [because T] | call P given k=v... [then return] | status P CALL | accept P CALL | reject P CALL [because T] | history P | export P FILE | admit NAME key K | unadmit NAME | limit P k=v... | end P [because T] | poll";
     let res = match (p.first().map(String::as_str), p.len()) {
         (None | Some("list"), 0 | 1) => client.call("pact_list", json!({})),
         (Some("offer"), 3) => client.call("pact_offer", json!({"peer": arg(1), "file": abs(&arg(2)), "name": op.name})),
@@ -234,7 +234,7 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
                 }
             })
     };
-    let usage = "use: reliquary list [PEER] | publish RITUAL [version N] | retract NAME [version N] [because T] | add PEER | remove PEER | show [PEER] NAME [version N] | inscribe [PEER] NAME [version N] [replace] | export NAME FILE [version N] | import FILE [key K] [replace]";
+    let usage = "use: reliquary list [PEER] | publish RITUAL [version N] | retract NAME [version N] [because T] | add PEER | remove PEER | show [PEER] NAME [version N] | inscribe [PEER] NAME [version N] [replacement] | export NAME FILE [version N] | import FILE [key K] [replacement]";
     let res = match (p.first().map(String::as_str), p.len()) {
         (None | Some("list"), 0 | 1) => client.call("reliquary_list", json!({})),
         (Some("list"), 2) => client.call("reliquary_list", json!({"peer": arg(1)})),

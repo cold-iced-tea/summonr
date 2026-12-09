@@ -14,12 +14,12 @@ fn parse_session_mana(op: &Op) -> Result<Value, RpcErr> {
                     .map_err(|_| RpcErr::invalid(format!("mana `{k}` must be a non-negative integer")))?;
                 ess.insert(k.clone(), json!(n));
             }
-            "time" => {
-                ess.insert("time".into(), json!(v));
+            "time" | "cost" => {
+                ess.insert(k.clone(), json!(v));
             }
             _ => {
                 return Err(RpcErr::invalid(format!(
-                    "unknown mana key `{k}`; expected requests, tokens, time, tool_calls, or items"
+                    "unknown mana key `{k}`; expected requests, tokens, cost, time, tool_calls, or items"
                 )));
             }
         }
@@ -207,14 +207,13 @@ pub(crate) fn session_lethe(op: &Op, client: &mut Client) -> i32 {
         let keep = if let Some(v) = op.version {
             Some(v as usize)
         } else if let Some(arg) = op.positionals.get(1) {
-            if arg == "all" {
-                None
-            } else {
-                Some(
-                    arg.parse::<usize>()
-                        .map_err(|_| RpcErr::invalid(format!("`{arg}` is not a turn count or `all`")))?,
-                )
-            }
+            Some(
+                arg.parse::<usize>().map_err(|_| {
+                    RpcErr::invalid(format!(
+                        "`{arg}` is not a turn count (omit it to forget all turns)"
+                    ))
+                })?,
+            )
         } else {
             None
         };
@@ -228,4 +227,22 @@ pub(crate) fn session_lethe(op: &Op, client: &mut Client) -> i32 {
             d["remaining_turns"]
         );
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_session_mana;
+    use crate::grammar;
+
+    #[test]
+    fn parse_session_mana_accepts_cost() {
+        let args: Vec<String> = ["summon", "--arg", "cost=$1.50", "--arg", "requests=5"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let op = grammar::parse(&args).unwrap();
+        let mana = parse_session_mana(&op).unwrap();
+        assert_eq!(mana["cost"], "$1.50");
+        assert_eq!(mana["requests"], 5);
+    }
 }

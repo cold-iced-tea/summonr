@@ -1146,7 +1146,7 @@ return:
         for (outcome, expected_substr) in [
             ("failed", "Run failed"),
             ("cancelled", "cancelled"),
-            ("rejected", "contract or verification"),
+            ("invalid", "contract or verification"),
         ] {
             let c = compact(&json!({
                 "id": "sum-1",

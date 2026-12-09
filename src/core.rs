@@ -1924,12 +1924,7 @@ impl Core {
             "presence_remove" => self.presence_remove(p),
             "glean" => self.glean(p),
             "contract" => self.contract(p),
-            "tools" => {
-                let _: requests::Empty = decode(p)?;
-                Ok(Value::Array(
-                reagent::all_tools().map(|t| json!({"reagent": t.reagent, "tool": t.name, "effect": t.effect, "determinism": t.determinism, "description": t.description, "provenance": "built-in implementation"})).collect(),
-            ))
-            }
+            "tools" => self.tools_list(p),
             "shutdown" => {
                 let p: requests::Shutdown = decode(p)?;
                 let mut warning = None;
@@ -1968,6 +1963,44 @@ impl Core {
             self.storage_health()?;
         }
         result
+    }
+
+    fn tools_list(&self, p: Value) -> Result<Value, RpcErr> {
+        let _: requests::Empty = decode(p)?;
+        let mut out: Vec<Value> = reagent::all_tools()
+            .map(|t| json!({"reagent": t.reagent, "tool": t.name, "effect": t.effect, "determinism": t.determinism, "description": t.description, "provenance": "built-in implementation"}))
+            .collect();
+        for (rname, mcp) in &self.cfg.mcp_reagents {
+            for (tname, t) in &mcp.tools {
+                let effect = if t.effect == "read" { "read" } else { "write" };
+                out.push(json!({
+                    "reagent": rname,
+                    "tool": tname,
+                    "effect": effect,
+                    "determinism": "external",
+                    "description": t.description.as_deref().unwrap_or(""),
+                    "provenance": "configured mcp reagent",
+                }));
+            }
+        }
+        for (rname, wasm) in &self.cfg.wasm_reagents {
+            for (tname, t) in &wasm.tools {
+                let (effect, determinism) = match t.effect.as_str() {
+                    "pure" => ("pure", "deterministic"),
+                    "read" => ("read", "deterministic over live state"),
+                    _ => ("write", "external"),
+                };
+                out.push(json!({
+                    "reagent": rname,
+                    "tool": tname,
+                    "effect": effect,
+                    "determinism": determinism,
+                    "description": t.description,
+                    "provenance": "configured wasm reagent",
+                }));
+            }
+        }
+        Ok(Value::Array(out))
     }
 
 }

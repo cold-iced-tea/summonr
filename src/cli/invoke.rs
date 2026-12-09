@@ -382,7 +382,7 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 .and_then(|ritual| {
                     client.call(
                         "petition_request",
-                        json!({"ritual": ritual, "args": op.args, "cwd": cwd()}),
+                        json!({"ritual": ritual, "args": op.args}),
                     )
                 });
             finish(res, op.json, |d| {
