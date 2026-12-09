@@ -56,7 +56,7 @@ ALLOWLIST = [
     ("src/core.rs", "revive", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
     ("src/core.rs", "recast", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
     ("src/core.rs", "invoke_spec", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
-    ("src/core/petitions.rs", "petition_decide_as", "current_actor", 2, "phase 2: N14 independent reviewer"),
+    ("src/core/petitions.rs", "petition_decide_as", "current_actor", 2, "phase 2: N14 independent reviewer (separation-of-duties check) and decided_by audit attribution"),
     ("src/cli/work.rs", "job_command", "familiar_allowed", 1, "CLI flag validation: local allowed option-names slice, not familiars.allowed"),
     ("src/core/agent_socket.rs", "handle_agent_request_as_uid", "familiar_allowed", 1, "socket peer-UID binding: check familiar liveness before binding PrincipalGuard"),
     ("src/core/familiars.rs", "familiar_register_grant", "familiar_allowed", 2, "familiar store mutation: deduplicate initial allowed list on registration"),
