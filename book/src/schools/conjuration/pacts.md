@@ -1,6 +1,6 @@
 # Pacts
 
-A **pact** (plain spelling: `contract`) is a standing agreement between two Summonr **cores** (daemons): a **caller** core sends bounded work to a **callee** core through a ritual both sides inspected and pinned in advance. Both sides hold the same signed hash-chained **thread** (`summonr-pact-v1`) of everything agreed, called, delivered, settled, and accepted, and either side can verify it offline.
+A **pact** (plain spelling: `contract`) is a standing agreement between two Summonr **cores**: a **caller** core sends bounded work to a **callee** core through a ritual both sides inspected and pinned in advance. Both sides hold the same signed hash-chained **thread** (`summonr-pact-v1`) of everything agreed, called, delivered, settled, and accepted, and either side can verify it offline.
 
 ## What both sides agree in the terms
 
