@@ -1042,16 +1042,22 @@ steps:
     let v2 = home.call("inscribe", json!({"path": path, "replace": true})).unwrap();
     let v2_hash = v2["hash"].as_str().unwrap();
 
-    // Even when an operator calls grant_confirm, a non-local actor cannot confirm
+    // Even when an operator calls grant_confirm, a non-owner principal cannot confirm
     // a version that has open_target steps.
-    let err = {
-        let _guard = super::audit::ActorGuard::enter("operator:admin".into());
-        home.call(
+    home.call(
+        "operator_add",
+        json!({"name": "admin", "role": "admin", "key": crate::keys::generate().public().text()}),
+    )
+    .unwrap();
+    let err = home
+        .core
+        .dispatch_operator(
+            "admin",
+            operators::OperatorRole::Admin,
             "grant_confirm",
             json!({"ritual": "upgraded", "expected_hash": v2_hash}),
         )
-    }
-    .unwrap_err();
+        .unwrap_err();
     assert_eq!(err.exit, 4, "{err:?}");
 
     // Local owner review & confirmation both list open_target_steps and succeed.
@@ -2230,10 +2236,17 @@ fn grant_uses_cross_hash_effective_floor_and_rewrites_all_hashes() {
             params![serde_json::to_string(&g_always).unwrap()],
         )
         .unwrap();
+    home.call(
+        "operator_add",
+        json!({"name": "chartered", "role": "admin", "key": crate::keys::generate().public().text()}),
+    )
+    .unwrap();
     {
-        let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
         let err = home
-            .call(
+            .core
+            .dispatch_operator(
+                "chartered",
+                operators::OperatorRole::Admin,
                 "grant",
                 json!({
                     "ritual": "xh-w",
@@ -2455,9 +2468,16 @@ fn operator_cannot_lower_when_current_hash_is_never_and_other_hash_is_always() {
         .unwrap();
     }
 
-    let _guard = crate::core::audit::ActorGuard::enter("operator:chartered".into());
+    home.call(
+        "operator_add",
+        json!({"name": "chartered", "role": "admin", "key": crate::keys::generate().public().text()}),
+    )
+    .unwrap();
     let err = home
-        .call(
+        .core
+        .dispatch_operator(
+            "chartered",
+            operators::OperatorRole::Admin,
             "grant",
             json!({
                 "ritual": "op-xh",
@@ -2468,5 +2488,5 @@ fn operator_cannot_lower_when_current_hash_is_never_and_other_hash_is_always() {
         )
         .unwrap_err();
     assert_eq!(err.exit, 4, "{err:?}");
-    assert!(err.message.contains("local unsigned socket"), "{err:?}");
+    assert!(err.message.contains("requires the owner"), "{err:?}");
 }

@@ -28,6 +28,10 @@ jobs:
         run: cargo build --locked
       - name: Offline integration & book links
         run: python3 -B scripts/check_offline.py
+      - name: Authority decision-path check
+        run: |
+          python3 -B scripts/check_authority.py --self-test
+          python3 -B scripts/check_authority.py
       - name: Shared jobs check
         run: python3 -B scripts/check_jobs.py
       - name: Standard library check

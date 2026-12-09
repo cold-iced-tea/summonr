@@ -403,7 +403,10 @@ impl Core {
     }
 
     pub(super) fn check_path_target(target: &str, caller: &str) -> Result<(), RpcErr> {
-        if is_path(target) && (!caller.is_empty() || !audit::current_actor().starts_with("local:")) {
+        if is_path(target)
+            && (!caller.is_empty()
+                || principal::current_principal() != Some(principal::PrincipalId::Owner))
+        {
             return Err(RpcErr::new(
                 "missing_permissions", 4,
                 "ritual file targets require the owner's local unsigned socket. Use a saved ritual name.",

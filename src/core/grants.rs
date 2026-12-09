@@ -487,7 +487,6 @@ impl Core {
         let (hash, open_steps) = {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction().map_err(storage_error)?;
-            let actor = audit::current_actor();
             let (_, hash, def) = Store::ritual_in(&tx, ritual, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;
             Self::check_grant_hash(expected_hash.or(p.expected_hash.as_deref()), &hash)?;
@@ -522,7 +521,7 @@ impl Core {
                 let opens_targets = g.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
                 if lowers_floor || opens_targets {
                     any_lowers_or_opens = true;
-                    if !actor.starts_with("local:") {
+                    if who != principal::PrincipalId::Owner {
                         return Err(RpcErr::new(
                             "not_authorized",
                             4,
@@ -548,7 +547,7 @@ impl Core {
                         open_steps.join(", ")
                     )).with(json!({"open_target_steps": open_steps, "current_hash": hash})));
                 }
-                if !actor.starts_with("local:") {
+                if who != principal::PrincipalId::Owner {
                     return Err(RpcErr::new(
                         "not_authorized",
                         4,
@@ -635,14 +634,13 @@ impl Core {
 
     pub(super) fn grant_confirm(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let actor = audit::current_actor();
         let p: requests::GrantConfirm = decode(p)?;
         let name = &p.ritual;
         let _stored_cache = principal::StoredGrantCacheGuard::enter();
         self.authorize(&who, &principal::Act::GrantStored { ritual: name, atoms: &[] })?;
         let ((version, hash, current), pending, open_steps) = {
             let db = self.db.lock().unwrap();
-            if !actor.starts_with("local:")
+            if who != principal::PrincipalId::Owner
                 && matches!(Self::org_mode_in(&db), Ok(org::OrgMode::Off | org::OrgMode::Initialized))
             {
                 return Err(RpcErr::new("not_authorized", 4, "confirm ritual grants on the owner's local unsigned socket"));
@@ -651,7 +649,7 @@ impl Core {
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
             Self::check_grant_hash(p.expected_hash.as_deref(), &current.1)?;
             let open_steps = open_target_steps(&db, &current.2, self.cfg.max_depth())?;
-            if !open_steps.is_empty() && !actor.starts_with("local:") {
+            if !open_steps.is_empty() && who != principal::PrincipalId::Owner {
                 return Err(RpcErr::new(
                     "not_authorized",
                     4,
@@ -726,7 +724,7 @@ impl Core {
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
         Self::check_grant_hash(Some(&hash), &latest_hash)?;
         let open_steps = open_target_steps(&tx, &latest_def, self.cfg.max_depth())?;
-        if !open_steps.is_empty() && !actor.starts_with("local:") {
+        if !open_steps.is_empty() && who != principal::PrincipalId::Owner {
             return Err(RpcErr::new(
                 "not_authorized",
                 4,
@@ -749,8 +747,7 @@ impl Core {
             "from_hashes": pending.iter().map(|(_, old)| old).collect::<BTreeSet<_>>(),
             "open_target_steps": open_steps,
         });
-        audit::append_audit_tx(&tx, &self.key, &actor, "grant.confirm", name, "ok", &detail)
-            .map_err(storage_error)?;
+        self.audit_mutation(&tx, "grant.confirm", name, detail)?;
         tx.commit().map_err(storage_error)?;
         let mut resp = json!({
             "ritual": name, "hash": hash, "version": version, "pending": [],
@@ -902,11 +899,10 @@ impl Core {
         )?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(storage_error)?;
-        let actor = audit::current_actor();
         let existing = Store::grant_bindings(&tx, ritual)?;
         let (removed_all, remaining) = partition_revoked(&existing, &atoms);
         if removal_lowers_floor(&self.cfg, &removed_all, &remaining) {
-            if !actor.starts_with("local:") {
+            if who != principal::PrincipalId::Owner {
                 return Err(RpcErr::new(
                     "not_authorized",
                     4,

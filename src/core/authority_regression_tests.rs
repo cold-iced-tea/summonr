@@ -3509,3 +3509,157 @@ fn rebase2_did_you_mean_suggestions_never_leak_hidden_rites() {
         "expected suggestion for alice's own rite: {alice_own:?}"
     );
 }
+
+#[test]
+fn owner_only_handler_checks_refuse_non_owner_principal_without_actor_guard() {
+    let (h, _root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    h.call("org_activate", json!({})).unwrap();
+
+    let dir = h.root.join("owner-only-direct");
+    let sub_dir = dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let sub = sub_dir.to_str().unwrap();
+
+    let open_def = |name: &str, tag: &str| {
+        json!({
+            "ritual": name,
+            "model": "mock/keyword",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {"id": "ask", "model": {"prompt": tag, "schema": {"type": "object", "properties": {"p": {"type": "string"}}, "required": ["p"]}}},
+                {"id": "w", "operation": "file.write_text", "open_target": true,
+                 "arguments": {"root": root, "path": "${steps.ask.output.p}", "text": "ok"}}
+            ]
+        })
+    };
+    let closed_def = |name: &str, txt: &str| {
+        json!({
+            "ritual": name,
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": "a.txt", "text": txt}}]
+        })
+    };
+
+    // Setup for 1 (`grant_for_hash_checked`): ritual with an `open_target` step.
+    h.inscribe_def(open_def("open-grant", "v1"), false);
+
+    // Setup for 2 (`grant_confirm`): v1 granted, replaced by v2 with `open_target`.
+    h.inscribe_def(closed_def("open-confirm", "v1"), false);
+    h.call(
+        "grant",
+        json!({
+            "ritual": "open-confirm",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+    h.inscribe_def(open_def("open-confirm", "v2"), true);
+
+    // Setup for 3 (`revoke_checked`): narrow `always` protecting broad `never`.
+    h.inscribe_def(closed_def("floor-rev", "v1"), false);
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-rev",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"under": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-rev",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": sub},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+
+    // Setup for 4 (`ritual_remove_checked`): v2's `always` protecting v1's `never`.
+    h.inscribe_def(closed_def("floor-rm", "v1"), false);
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-rm",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"under": root},
+            "hold": "never"
+        }),
+    )
+    .unwrap();
+    h.inscribe_def(closed_def("floor-rm", "v2"), true);
+    let rev = h.call("grant_confirm", json!({"ritual": "floor-rm"})).unwrap();
+    let v2_hash = rev["hash"].as_str().unwrap().to_string();
+    h.call(
+        "grant_confirm",
+        json!({"ritual": "floor-rm", "expected_hash": v2_hash}),
+    )
+    .unwrap();
+    h.call(
+        "grant",
+        json!({
+            "ritual": "floor-rm",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": sub},
+            "hold": "always"
+        }),
+    )
+    .unwrap();
+
+    // Bind a non-Owner principal and NO ActorGuard on this thread, then invoke all 5 handlers directly.
+    let _p = PrincipalGuard::enter(PrincipalId::Operator("org-admin".into()));
+
+    let e1 = h
+        .core
+        .grant_for_hash_checked(
+            json!({
+                "ritual": "open-grant",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": root},
+                "hold": "always",
+                "confirm": true
+            }),
+            None,
+            false,
+        )
+        .expect_err("grant_for_hash_checked must refuse non-Owner without ActorGuard");
+    assert_eq!(e1.exit, 4, "{e1:?}");
+
+    let e2 = h
+        .core
+        .grant_confirm(json!({"ritual": "open-confirm"}))
+        .expect_err("grant_confirm must refuse non-Owner without ActorGuard");
+    assert_eq!(e2.exit, 4, "{e2:?}");
+
+    let e3 = h
+        .core
+        .revoke_checked(
+            json!({
+                "ritual": "floor-rev",
+                "scopes": [{"reagent": "file", "select": ["write_text"]}],
+                "on": {"root": sub}
+            }),
+            false,
+        )
+        .expect_err("revoke_checked must refuse non-Owner without ActorGuard");
+    assert_eq!(e3.exit, 4, "{e3:?}");
+
+    let e4 = h
+        .core
+        .ritual_remove_checked(json!({"name": "floor-rm", "version": 2}), false)
+        .expect_err("ritual_remove_checked must refuse non-Owner without ActorGuard");
+    assert_eq!(e4.exit, 4, "{e4:?}");
+
+    let e5 = Core::check_path_target("./ritual.yaml", "")
+        .expect_err("check_path_target must refuse non-Owner without ActorGuard");
+    assert_eq!(e5.exit, 4, "{e5:?}");
+}

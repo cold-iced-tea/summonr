@@ -24,6 +24,8 @@ CI runs these offline checks against the freshly built binary:
 
 ```bash
 python3 -B scripts/check_offline.py
+python3 -B scripts/check_authority.py --self-test
+python3 -B scripts/check_authority.py
 python3 -B scripts/check_reference_ops.py
 python3 -B scripts/check_jobs.py
 python3 -B scripts/check_stdlib.py
@@ -37,6 +39,10 @@ When editing documentation under `book/src/`:
 ```bash
 mdbook build book
 ```
+
+## Authority decision-path rule
+
+Every authority decision goes through `Core::authorize` (`src/core/principal.rs`). `scripts/check_authority.py` enforces this in CI across `src/**/*.rs` (blocking handler-local `org_allows`, actor-string role-suffix tests, `audit::current_actor()` / `geteuid()` authority decisions, direct `familiars.allowed` checks, `check_model_authority` side gates, and unledgered core host-file writes); add an allowlist entry only with a ledgered reason.
 
 ## CLI grammar pairing rule
 
