@@ -188,11 +188,13 @@ class Installation:
     def grants(self):
         grants = [("cmd", "read", f"command={name}") for name in READ_COMMANDS]
         return grants + [
-            ("cmd", "write", "command=notify"),
+            # The brief and the notification write unheld; the update keeps the
+            # default `hold: always` floor on top of the ritual's own `hold: true`.
+            ("cmd", "write", "command=notify", "never"),
             ("cmd", "write", "command=run-update"),
             ("http", "get_text", "origin=https://archlinux.org"),
             ("http", "get_json", "origin=https://api.github.com"),
-            ("file", "write_text", f"root={self.briefs}"),
+            ("file", "write_text", f"root={self.briefs}", "never"),
         ]
 
     def dry_core_artifacts(self):
@@ -362,8 +364,11 @@ class Installation:
 
 
 def grant_args(verb, grant):
-    reagent, action, scope = grant
-    return (verb, RITUAL, "--from", reagent, "--select", action, "--on", scope)
+    reagent, action, scope, *hold = grant
+    args = (verb, RITUAL, "--from", reagent, "--select", action, "--on", scope)
+    if verb == "allow" and hold:
+        args += ("--hold", hold[0])
+    return args
 
 
 if __name__ == "__main__":

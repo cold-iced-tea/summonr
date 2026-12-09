@@ -130,12 +130,14 @@ class Scenario:
 
     def install_fixture_grants(self):
         self.cli("inscribe", RITUAL)
-        for op, commands in (("read", READ_COMMANDS), ("write", ("notify", "run-update"))):
-            for command in commands:
-                self.cli("allow", "update-watch", "--from", "cmd", "--select", op, "--on", f"command={command}")
+        for command in READ_COMMANDS:
+            self.cli("allow", "update-watch", "--from", "cmd", "--select", "read", "--on", f"command={command}")
+        # As install.sh grants them: the notification and the brief unheld, the update at the default floor.
+        self.cli("allow", "update-watch", "--from", "cmd", "--select", "write", "--on", "command=notify", "--hold", "never")
+        self.cli("allow", "update-watch", "--from", "cmd", "--select", "write", "--on", "command=run-update")
         for op, origin in self.origins.items():
             self.cli("allow", "update-watch", "--from", "http", "--select", op, "--on", f"origin={origin}")
-        self.cli("allow", "update-watch", "--from", "file", "--select", "write_text", "--on", f"root={self.briefs}")
+        self.cli("allow", "update-watch", "--from", "file", "--select", "write_text", "--on", f"root={self.briefs}", "--hold", "never")
 
     def run(self):
         record = self.cli("run", "update-watch", "--wait", *self.inputs)
