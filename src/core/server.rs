@@ -3,20 +3,23 @@
 use super::*;
 
 impl Core {
-    /// Check the unsigned-socket front gate (peer UID and RBAC/org signed-only
-    /// gate) and resolve the request's canonical principal.
-    pub(super) fn authorize_unsigned_entry(
+    /// Check the unsigned-socket front gate (peer UID, RBAC/org signed-only
+    /// gate, and `caller`) and resolve the request's canonical principal.
+    fn authorize_unsigned_entry(
         &self,
-        peer_uid: Option<u32>,
+        peer_is_owner: bool,
         method: &str,
         params: &Value,
     ) -> Result<principal::PrincipalId, RpcErr> {
-        if !principal::uid_is_core_owner(peer_uid) && method != "ping" {
+        if !peer_is_owner {
+            if method == "ping" {
+                return Ok(principal::PrincipalId::Agent);
+            }
             self.record_audit(
                 "socket.unsigned_refused",
                 method,
                 "denied",
-                json!({"peer_uid": peer_uid, "reason": "peer uid is not the core owner"}),
+                json!({"reason": "peer uid is not the core owner"}),
             );
             return Err(RpcErr::new(
                 "not_authorized",
@@ -48,27 +51,74 @@ impl Core {
             };
             return Err(RpcErr::new("not_authorized", 4, message));
         }
-        let who = if params["caller"].as_str() == Some("agent") {
-            principal::PrincipalId::Agent
-        } else {
-            principal::PrincipalId::Owner
+        let who = match params.get("caller") {
+            None | Some(Value::Null) => principal::PrincipalId::Owner,
+            Some(Value::String(s)) if s.is_empty() => principal::PrincipalId::Owner,
+            Some(Value::String(s)) if s == "agent" => principal::PrincipalId::Agent,
+            Some(other) => {
+                self.record_audit(
+                    "socket.unsigned_refused",
+                    method,
+                    "denied",
+                    json!({"caller": other, "reason": "unsigned caller cannot claim non-owner/agent identity"}),
+                );
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    "unsigned requests may only omit caller or declare `agent`",
+                ));
+            }
         };
         Ok(who)
     }
 
-    /// Handle one unsigned JSON-RPC request arriving on `core.sock` from a peer
-    /// with kernel UID `peer_uid`. Exposed for unit tests to inject peer UIDs.
-    #[cfg(test)]
-    pub(super) fn handle_unsigned_request_as_uid(
+    /// Handle one unsigned JSON-RPC request arriving on `core.sock`.
+    /// Checks peer UID, the RBAC/org signed-only gate, and `caller`, binds
+    /// `PrincipalGuard`, and dispatches (or hands `subscribe` to `stream`).
+    /// Returns `None` when `subscribe` consumed the connection stream.
+    pub(super) fn handle_unsigned_request(
         self: &Arc<Self>,
-        peer_uid: Option<u32>,
+        peer_is_owner: bool,
         req: &Value,
-    ) -> Result<Value, RpcErr> {
+        stream: Option<&mut std::os::unix::net::UnixStream>,
+    ) -> Option<Result<Value, RpcErr>> {
         let method = req["method"].as_str().unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-        let who = self.authorize_unsigned_entry(peer_uid, method, &params)?;
-        let _principal = principal::PrincipalGuard::enter(who);
-        self.dispatch(method, params)
+        let who = match self.authorize_unsigned_entry(peer_is_owner, method, &params) {
+            Ok(who) => who,
+            Err(e) => return Some(Err(e)),
+        };
+        let _principal = principal::PrincipalGuard::enter(who.clone());
+        if method == "subscribe" {
+            if let Some(stream) = stream {
+                self.serve_subscribe(stream, req["id"].clone(), &params);
+                return None;
+            }
+            return Some(Ok(json!({"subscribed": true})));
+        }
+        // `run --wait --cancel-on-drop`: a client killed mid-wait cancels its
+        // summon instead of leaving it running (and holding a model) unattended.
+        let done = Arc::new(AtomicBool::new(false));
+        let tether = stream
+            .filter(|_| method == "wait" && params["cancel_on_drop"] == true)
+            .and_then(|s| {
+                params["summon"].as_str().map(String::from).and_then(|summon| {
+                    let c = self.clone();
+                    let tether_principal = who.clone();
+                    watch_for_drop(s, done.clone(), move || {
+                        let _principal = principal::PrincipalGuard::enter(tether_principal);
+                        eprintln!("summonr core: the client waiting on {summon} went away; cancelling it");
+                        let _ = c.dispatch("cancel", json!({"summon": summon}));
+                    })
+                    .ok()
+                })
+            });
+        let result = self.dispatch(method, params);
+        done.store(true, Ordering::SeqCst);
+        if let Some(t) = tether {
+            let _ = t.join();
+        }
+        Some(result)
     }
 
     /// Stream stored backlog and live emitted events to a subscribed socket client.
@@ -229,7 +279,7 @@ impl Core {
                     stream.set_nonblocking(false).ok();
                     std::thread::spawn(move || {
                         let _actor = audit::ActorGuard::enter(audit::peer_cred_actor(&stream));
-                        let peer_uid = audit::peer_cred_uid(&stream);
+                        let peer_is_owner = principal::peer_is_core_owner(&stream);
                         while let Ok(Some(req)) = read_frame(&mut stream) {
                             let id = req["id"].clone();
                             if req.get("signed").is_some() {
@@ -240,47 +290,15 @@ impl Core {
                                 }
                                 continue;
                             }
-                            let method = req["method"].as_str().unwrap_or("").to_string();
-                            let who = match core.authorize_unsigned_entry(peer_uid, &method, &req["params"]) {
-                                Ok(who) => who,
-                                Err(e) => {
-                                    let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.message, "data": {"code": e.code, "exit": e.exit, "detail": e.data}}});
-                                    if write_frame(&mut stream, &reply).is_err() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                            };
-                            let _principal = principal::PrincipalGuard::enter(who);
-                            if method == "subscribe" {
-                                core.serve_subscribe(&mut stream, id, &req["params"]);
+                            let Some(outcome) = core.handle_unsigned_request(peer_is_owner, &req, Some(&mut stream)) else {
                                 break;
-                            }
-                            // `run --wait --cancel-on-drop`: a client killed
-                            // mid-wait cancels its summon instead of leaving
-                            // it running (and holding a model) unattended.
-                            let done = Arc::new(AtomicBool::new(false));
-                            let tether = (method == "wait" && req["params"]["cancel_on_drop"] == true)
-                                .then(|| req["params"]["summon"].as_str().map(String::from))
-                                .flatten()
-                                .and_then(|summon| {
-                                    let c = core.clone();
-                                    watch_for_drop(&stream, done.clone(), move || {
-                                        eprintln!("summonr core: the client waiting on {summon} went away; cancelling it");
-                                        let _ = c.dispatch("cancel", json!({"summon": summon}));
-                                    })
-                                    .ok()
-                                });
-                            let reply = match core.dispatch(&method, req["params"].clone()) {
+                            };
+                            let reply = match outcome {
                                 Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                                 Err(e) => {
                                     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.message, "data": {"code": e.code, "exit": e.exit, "detail": e.data}}})
                                 }
                             };
-                            done.store(true, Ordering::SeqCst);
-                            if let Some(t) = tether {
-                                let _ = t.join();
-                            }
                             if write_frame(&mut stream, &reply).is_err() {
                                 break;
                             }

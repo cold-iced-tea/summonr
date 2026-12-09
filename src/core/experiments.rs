@@ -409,6 +409,7 @@ return: {out: "${steps.sum.output}"}
 "#,
         )
         .unwrap();
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         h.core
             .dispatch("inscribe", json!({"path": r_path.to_str().unwrap()}))
             .unwrap();
@@ -487,6 +488,7 @@ return: {out: "${steps.ask.output}"}
 "#,
         )
         .unwrap();
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         h.core
             .dispatch("inscribe", json!({"path": r_path.to_str().unwrap()}))
             .unwrap();

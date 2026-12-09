@@ -317,6 +317,7 @@ fn replay_after_restart_refused() {
     let root = crate::store::test_support::TempDir::new("summonr-replay");
     let paths = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
     let c = Core::open(paths.clone()).unwrap();
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     c.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
     let key = crate::keys::load(&paths.config.join("familiars/alpha.key")).unwrap();
     let nonce = new_nonce();

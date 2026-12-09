@@ -70,6 +70,7 @@ fn make_charter(
 
 #[test]
 fn init_pins_root_and_is_pending() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     assert_eq!(h.core.org_mode().unwrap(), super::org::OrgMode::Off);
     let root = keys::generate();
@@ -85,6 +86,7 @@ fn init_pins_root_and_is_pending() {
 
 #[test]
 fn admit_top_level_summoner_signed_by_root() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -130,6 +132,7 @@ fn admit_top_level_summoner_signed_by_root() {
 
 #[test]
 fn admit_familiar_signed_by_its_summoner() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -201,6 +204,7 @@ fn admit_familiar_signed_by_its_summoner() {
 
 #[test]
 fn admit_attaches_charter_to_existing_familiar_with_same_key() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -266,6 +270,7 @@ fn admit_attaches_charter_to_existing_familiar_with_same_key() {
 
 #[test]
 fn admit_attaches_charter_to_existing_familiar_with_different_key_is_conflict() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -318,6 +323,7 @@ fn admit_attaches_charter_to_existing_familiar_with_different_key_is_conflict() 
 
 #[test]
 fn admit_refuses_wrong_signer() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -381,6 +387,7 @@ fn admit_refuses_wrong_signer() {
 
 #[test]
 fn admit_refuses_wider_scope() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let maria = keys::generate();
@@ -437,6 +444,7 @@ fn admit_refuses_wider_scope() {
 
 #[test]
 fn admit_refuses_stale_seq() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -489,6 +497,7 @@ fn admit_refuses_stale_seq() {
 
 #[test]
 fn admit_refuses_custody_hosted_for_summoner() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -517,6 +526,7 @@ fn admit_refuses_custody_hosted_for_summoner() {
 
 #[test]
 fn activate_refuses_unchartered_principals() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -580,6 +590,7 @@ fn activate_refuses_unchartered_principals() {
 
 #[test]
 fn operator_new_refused_once_initialized() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     h.core
@@ -595,6 +606,7 @@ fn operator_new_refused_once_initialized() {
 
 #[test]
 fn active_org_refuses_unsigned() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -643,6 +655,7 @@ fn active_org_refuses_unsigned() {
 
 #[test]
 fn summoner_rpc_outside_scope_refused_naming_ancestor() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -753,6 +766,7 @@ fn summoner_rpc_outside_scope_refused_naming_ancestor() {
 
 #[test]
 fn familiar_ritual_outside_charter_refused() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -832,6 +846,7 @@ fn familiar_ritual_outside_charter_refused() {
 
 #[test]
 fn reagent_grant_outside_chain_refused() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (h, _mail_temp) = Home::triage();
     let root = keys::generate();
     let kash = keys::generate();
@@ -931,6 +946,7 @@ fn reagent_grant_outside_chain_refused() {
 
 #[test]
 fn narrowed_parent_stops_running_familiar() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     struct NarrowAfterFirstCall {
         on_first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -1146,6 +1162,7 @@ fn narrowed_parent_stops_running_familiar() {
 
 #[test]
 fn pending_org_changes_nothing() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     h.core
@@ -1164,6 +1181,7 @@ fn pending_org_changes_nothing() {
 
 #[test]
 fn role_bindings_grant_nothing_when_active() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -1243,6 +1261,7 @@ fn role_bindings_grant_nothing_when_active() {
 
 #[test]
 fn expired_parent_charter_refuses_child() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -1357,6 +1376,7 @@ fn expired_parent_charter_refuses_child() {
 
 #[test]
 fn org_state_read_error_fails_closed() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();
@@ -1452,6 +1472,7 @@ fn org_state_read_error_fails_closed() {
 
 #[test]
 fn activate_refuses_without_admin_summoner() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let bob = keys::generate();
@@ -1519,6 +1540,7 @@ fn activate_refuses_without_admin_summoner() {
 
 #[test]
 fn admit_refuses_narrowing_last_admin() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let h = Home::new("");
     let root = keys::generate();
     let kash = keys::generate();

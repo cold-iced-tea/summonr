@@ -5,6 +5,7 @@
 //! `audit::ActorGuard`). Connection facts (uid, pid, socket) stay audit
 //! context and are never principal identity.
 use super::audit;
+use crate::rpc::RpcErr;
 use std::cell::RefCell;
 use std::fmt;
 use std::os::unix::net::UnixStream;
@@ -83,11 +84,22 @@ impl Drop for PrincipalGuard {
     }
 }
 
-/// Return the principal currently bound to this thread, defaulting to `Owner`
-/// when no guard is active (matches `audit::current_actor`).
-#[allow(dead_code)] // Consumed by Task 2+ and tests.
-pub(crate) fn current_principal() -> PrincipalId {
-    CURRENT_PRINCIPAL.with(|c| c.borrow().clone().unwrap_or(PrincipalId::Owner))
+/// Return the principal currently bound to this thread, or `None` when no
+/// `PrincipalGuard` is active (never fails open to `Owner`).
+pub(crate) fn current_principal() -> Option<PrincipalId> {
+    CURRENT_PRINCIPAL.with(|c| c.borrow().clone())
+}
+
+/// Require an active principal on the current thread, refusing with
+/// `not_authorized` (exit 4) if none is bound.
+pub(crate) fn require_principal() -> Result<PrincipalId, RpcErr> {
+    current_principal().ok_or_else(|| {
+        RpcErr::new(
+            "not_authorized",
+            4,
+            "request has no authenticated principal",
+        )
+    })
 }
 
 /// Effective UID of the core process.
@@ -97,38 +109,15 @@ pub(crate) fn core_owner_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// True when `uid` matches the core process's effective UID.
-pub(crate) fn uid_is_core_owner(uid: Option<u32>) -> bool {
-    uid == Some(core_owner_uid())
-}
-
 /// True when the peer connected to `stream` has the same UID (`SO_PEERCRED`)
 /// as the core process (`geteuid`).
-#[allow(dead_code)]
 pub(crate) fn peer_is_core_owner(stream: &UnixStream) -> bool {
-    uid_is_core_owner(audit::peer_cred_uid(stream))
+    audit::peer_cred_uid(stream) == Some(core_owner_uid())
 }
 
 #[cfg(test)]
 thread_local! {
-    static LAST_DISPATCH_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
     static LAST_ENTERED_PRINCIPAL: RefCell<Option<PrincipalId>> = const { RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn record_dispatch_principal() {
-    let p = current_principal();
-    LAST_DISPATCH_PRINCIPAL.with(|c| *c.borrow_mut() = Some(p));
-}
-
-#[cfg(test)]
-pub(crate) fn last_dispatch_principal() -> Option<PrincipalId> {
-    LAST_DISPATCH_PRINCIPAL.with(|c| c.borrow().clone())
-}
-
-#[cfg(test)]
-pub(crate) fn reset_last_dispatch_principal() {
-    LAST_DISPATCH_PRINCIPAL.with(|c| *c.borrow_mut() = None);
 }
 
 #[cfg(test)]

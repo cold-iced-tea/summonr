@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn attune_refuses_unpriced_with_cost_limit() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let core = Core::open(p).unwrap();
     let error = core
@@ -75,6 +76,7 @@ fn install_job_ritual(c: &Core, version: u32) {
 }
 #[test]
 fn concurrent_job_workers_execute_pinned_ritual_and_account_for_every_item() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install_job_ritual(&c, 1);
@@ -91,6 +93,7 @@ fn concurrent_job_workers_execute_pinned_ritual_and_account_for_every_item() {
             let c = c.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
+                let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
                 barrier.wait();
                 c.dispatch(
                     "job_work",
@@ -269,6 +272,7 @@ fn idempotent_submission_reuses_run_and_rejects_changed_inputs() {
 }
 #[test]
 fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let id = c.propose(
@@ -386,6 +390,7 @@ fn caller_hash_and_limits_are_checked_without_inference() {
 
 #[test]
 fn malformed_rpc_fields_never_default_into_actions() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let bad = vec![
@@ -450,6 +455,7 @@ fn malformed_rpc_fields_never_default_into_actions() {
 
 #[test]
 fn corrupt_storage_is_an_error_not_an_empty_result() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     install(&c);
@@ -480,6 +486,7 @@ fn corrupt_storage_is_an_error_not_an_empty_result() {
 
 #[test]
 fn cancellation_is_visible_until_terminal_outcome() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     c.insert_summon(
@@ -653,6 +660,7 @@ impl crate::io::Io for CannedChat {
 
 #[test]
 fn replaying_an_ollama_model_run_makes_no_backend_requests() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     // A listener that counts connections stands in for the model backend.
@@ -740,6 +748,7 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
 
 #[test]
 fn core_key_is_stable_across_reopen() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let first = c.dispatch("identity", json!({})).unwrap();
@@ -760,6 +769,7 @@ fn core_key_is_stable_across_reopen() {
 
 #[test]
 fn a_state_database_from_before_pools_gains_the_pool_draws_table() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     drop(Core::open(p.clone()).unwrap());
     {
@@ -777,6 +787,7 @@ fn a_state_database_from_before_pools_gains_the_pool_draws_table() {
 
 #[test]
 fn principals_from_an_earlier_build_become_familiars() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     drop(c);
@@ -806,6 +817,7 @@ fn principals_from_an_earlier_build_become_familiars() {
 
 #[test]
 fn patrons_from_an_earlier_build_become_familiars() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     drop(Core::open(p.clone()).unwrap());
     {
@@ -833,6 +845,7 @@ fn patrons_from_an_earlier_build_become_familiars() {
 
 #[test]
 fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_items() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let def_path = p.state.parent().unwrap().join("batch-inc.json");
@@ -909,6 +922,7 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
 
 #[test]
 fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let def_path = p.state.parent().unwrap().join("two-step.json");
@@ -986,6 +1000,7 @@ fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
 
 #[test]
 fn non_idempotent_write_is_fenced_on_retry_and_revive_while_recast_clears_fence() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
@@ -1125,6 +1140,7 @@ return: {{out: "${{steps.append.output}}"}}
 
 #[test]
 fn idempotent_write_returns_cached_result_on_revive_and_allows_redispatch() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
@@ -1230,6 +1246,7 @@ return: {{out: "${{steps.save.output}}"}}
 
 #[test]
 fn petition_for_missing_authority_grants_when_permitted() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
@@ -1289,6 +1306,7 @@ return: {{out: "${{steps.w.output}}"}}
 
 #[test]
 fn operator_fence_reconciliation_and_petition_ttl_expiry() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     std::fs::write(p.config.join("config.yaml"), "petition_ttl: \"10s\"\n").unwrap();
@@ -1380,6 +1398,7 @@ fn event_subscription_streams_backlog_and_live_events() {
 
 #[test]
 fn revive_does_not_repeat_non_idempotent_writes_inside_child_rituals() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
@@ -1466,6 +1485,7 @@ return: {{ok: true}}
 
 #[test]
 fn identical_writes_in_each_loop_and_idless_steps_all_execute() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let root = p.state.parent().unwrap().join("workspace");
@@ -1538,6 +1558,7 @@ return: {{ok: true}}
 
 #[test]
 fn revive_preserves_child_model_limits_and_caller() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let child_path = p.config.join("child-m.yaml");
@@ -1614,6 +1635,7 @@ return: {out: "${steps.call.output.out}"}
 
 #[test]
 fn session_bid_charges_tokens_even_when_schema_check_fails() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let sid = c
@@ -1787,6 +1809,7 @@ fn run_admission_checks_settings_on_resolved_model_sites() {
 
 #[test]
 fn cost_budget_fails_closed_on_unpriced_model_before_dispatch() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let dir = p.state.parent().unwrap();
@@ -1837,6 +1860,7 @@ return:
 
 #[test]
 fn cost_budget_charges_rate_card_and_exhausts_on_overrun() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     std::fs::write(
@@ -1884,6 +1908,7 @@ return:
 
 #[test]
 fn session_cost_budget_enforces_pricing_and_cap() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     std::fs::create_dir_all(&p.config).unwrap();
     std::fs::write(
@@ -2286,6 +2311,7 @@ return: {path: "${steps.wt.output.path}"}
 
 #[test]
 fn a_ritual_points_at_any_project_under_a_granted_directory_and_nowhere_else() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let base = p.state.parent().unwrap().join("work");
@@ -2384,6 +2410,7 @@ return: {direct: "${steps.direct.output.text}", child: "${steps.child.output.tex
 
 #[test]
 fn ping_names_the_home_config_and_backend_the_core_loaded() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, p) = paths();
     let c = Core::open(p.clone()).unwrap();
     let ping = c.dispatch("ping", json!({})).unwrap();
@@ -2409,6 +2436,7 @@ fn malformed_petition_ttl_is_refused() {
 
 #[test]
 fn version_zero_upgrade_is_atomic_and_runs_only_once() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, paths) = paths();
     drop(Core::open(paths.clone()).unwrap());
     let db = Connection::open(paths.db()).unwrap();
@@ -2441,6 +2469,7 @@ fn version_zero_upgrade_is_atomic_and_runs_only_once() {
 
 #[test]
 fn a_panic_with_the_database_lock_exits_and_reopens_cleanly() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     const CHILD_HOME: &str = "SUMMONR_TEST_DB_PANIC_HOME";
     if let Some(root) = std::env::var_os(CHILD_HOME) {
         let root = PathBuf::from(root);
@@ -2484,6 +2513,7 @@ fn fresh_core_creates_private_dirs_and_db_modes() {
 
 #[test]
 fn existing_loose_dirs_and_db_are_tightened_on_start() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     use std::os::unix::fs::PermissionsExt;
     let (_temp, p) = paths();
     let core = Core::open(p.clone()).unwrap();
@@ -2536,6 +2566,7 @@ fn mcp_cold_start_checks_the_recorded_database_writer() {
 
 #[test]
 fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (temp, paths) = paths();
     let source = temp.join("receipt.yaml");
     std::fs::write(&source, include_str!("../../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
@@ -2579,6 +2610,7 @@ fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
 
 #[test]
 fn pending_fences_find_old_unresolved_writes_and_skip_started_runs() {
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (_temp, paths) = paths();
     let c = Core::open(paths).unwrap();
     c.insert_summon("s-running", None, "a", 1, "h", None, &json!({}), &Mana::default(), None);

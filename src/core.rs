@@ -543,6 +543,8 @@ pub struct Core {
     pub(crate) key: crate::keys::Keypair,
     /// Why the last signed request was refused (the caller sees a generic error).
     pub(crate) last_refusal: Mutex<Option<String>>,
+    #[cfg(test)]
+    pub(super) dispatch_principals: Mutex<Vec<(String, Option<principal::PrincipalId>)>>,
     /// One witness submission at a time from this core, so two never race.
     pub(crate) witnessing: Mutex<()>,
     attuning: Mutex<()>,
@@ -844,6 +846,8 @@ impl Core {
         let core = Arc::new(Core {
             key,
             last_refusal: Mutex::new(None),
+            #[cfg(test)]
+            dispatch_principals: Mutex::new(Vec::new()),
             witnessing: Mutex::new(()),
             attuning: Mutex::new(()),
             session_locks: Mutex::new(HashMap::new()),
@@ -1085,8 +1089,10 @@ impl Core {
         );
         let core = self.clone();
         let spawn_actor = audit::current_actor();
+        let spawn_principal = principal::current_principal();
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
+            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
             core.complete(run, false);
         });
         Ok(json!({"summon": id, "revived_from": old_id}))
@@ -1225,8 +1231,10 @@ impl Core {
         );
         let core = self.clone();
         let spawn_actor = audit::current_actor();
+        let spawn_principal = principal::current_principal();
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
+            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
             core.complete(run, false);
         });
         Ok(json!({"summon": id, "recast_from": old_id, "from_step": req.from_step}))
@@ -1381,9 +1389,11 @@ impl Core {
         }
         let core = self.clone();
         let spawn_actor = audit::current_actor();
+        let spawn_principal = principal::current_principal();
         let replay_strict = spec.strict;
         std::thread::spawn(move || {
             let _actor = audit::ActorGuard::enter(spawn_actor);
+            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
             core.complete_with_replay(run, false, replay_handle, replay_strict);
         });
         let mut out = out;
@@ -1648,8 +1658,12 @@ impl Core {
     }
 
     pub(crate) fn dispatch(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value, RpcErr> {
+        let _who = principal::require_principal()?;
         #[cfg(test)]
-        principal::record_dispatch_principal();
+        self.dispatch_principals
+            .lock()
+            .unwrap()
+            .push((method.to_string(), Some(_who)));
         let diagnostic_method = matches!(
             method,
             "shutdown" | "chain_verify" | "audit_verify" | "audit_list" | "presence_status"

@@ -230,6 +230,7 @@ mod tests {
         let root = std::env::temp_dir().join(new_id("summonr-link"));
         let p = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
         let core = Core::open(p.clone()).unwrap();
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let ritual = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals/total-receipt.yaml");
         core.dispatch("inscribe", json!({"path": ritual.to_str().unwrap()})).unwrap();
         core.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();

@@ -169,6 +169,7 @@
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::write(p.config.join("config.yaml"), format!("ollama_url: \"http://127.0.0.1:{port}\"\n")).unwrap();
         let core = crate::core::Core::open(p.clone()).unwrap();
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let ritual = p.config.join("stall.yaml");
         std::fs::write(&ritual, "ritual: stall\nmodel: ollama/x\nsteps:\n  - id: say\n    model: {prompt: hi}\nreturn: {said: \"${steps.say.output}\"}\n").unwrap();
         core.dispatch("inscribe", json!({"path": ritual.to_str().unwrap()})).unwrap();
@@ -207,6 +208,7 @@
 
     #[test]
     fn stop_run_answers_while_run_ritual_waits() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, rx, core) = stalled();
         send(&mut w, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_ritual","arguments":{"name":"stall","inputs":{},"wait_seconds":30}}}));
         std::thread::sleep(Duration::from_millis(300));
@@ -223,6 +225,7 @@
 
     #[test]
     fn parse_error_reply_is_a_whole_line() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, rx, core) = stalled();
         send(&mut w, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_ritual","arguments":{"name":"stall","inputs":{},"wait_seconds":30}}}));
         std::thread::sleep(Duration::from_millis(200));
@@ -236,6 +239,7 @@
 
     #[test]
     fn calls_beyond_the_limit_are_refused_as_busy() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, rx, core) = stalled();
         for id in 0..MAX_CONCURRENT_CALLS as i64 {
             send(&mut w, json!({"jsonrpc":"2.0","id":100 + id,"method":"tools/call","params":{"name":"run_ritual","arguments":{"name":"stall","inputs":{},"wait_seconds":30}}}));
@@ -251,6 +255,7 @@
 
     #[test]
     fn id_less_tool_call_is_ignored_and_never_blocks() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, rx, core) = stalled();
         send(&mut w, json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"run_ritual","arguments":{"name":"stall","inputs":{},"wait_seconds":30}}}));
         send(&mut w, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_rituals","arguments":{}}}));
@@ -276,6 +281,7 @@
 
     #[test]
     fn mcp_as_familiar_lists_only_allowed_rituals() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         // A second ritual the familiar is not allowed to see.
@@ -312,6 +318,7 @@
 
     #[test]
     fn per_ritual_tools_project_schema_omit_user_only_and_execute_directly() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         let sum = p.config.join("sum-test.yaml");
@@ -434,6 +441,7 @@
 
     #[test]
     fn mcp_enforces_expected_hash_limits_and_exposes_return_types_and_record() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         let r_file = p.config.join("classify-conformance.yaml");
@@ -515,6 +523,7 @@
 
     #[test]
     fn mcp_get_record_has_no_image_bytes() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         use base64::Engine;
         use crate::reagents::sight_reagent::tests::PNG_1X1;
         let (p, mut w, _rx, core) = stalled();
@@ -688,6 +697,7 @@
         struct Direct(std::sync::Arc<crate::core::Core>);
         impl CoreLink for Direct {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcErr> {
+                let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
                 self.0.dispatch(method, params)
             }
         }
@@ -829,6 +839,7 @@
 
     #[test]
     fn mcp_compile_and_drill_inline_and_capability_handshake() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         let link = crate::link::factory(&p, None, None).unwrap();
@@ -958,6 +969,7 @@ return: {out: "${steps.inc.output}"}
 
     #[test]
     fn compile_ritual_and_drill_show_schema_order() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         let link = crate::link::factory(&p, None, None).unwrap();
@@ -1056,6 +1068,7 @@ return:
 
     #[test]
     fn mcp_fails_closed_on_unknown_controls_and_surfaces_idempotency_warnings() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         let r_path = p.config.join("idemp.yaml");
@@ -1289,6 +1302,7 @@ return:
 
     #[test]
     fn propose_ritual_signed_familiar_boundaries() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
 
@@ -1405,6 +1419,7 @@ return:
 
     #[test]
     fn mcp_get_record_and_check_run_accept_unique_prefix() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         let path = p.config.join("inc.yaml");
@@ -1433,6 +1448,7 @@ return:
 
     #[test]
     fn anonymous_mcp_drill_ritual_enforces_sandbox_version_and_user_only_guards() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         let p = paths();
         let core = crate::core::Core::open(p.clone()).unwrap();
         let sock_core = core.clone();

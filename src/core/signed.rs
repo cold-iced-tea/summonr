@@ -208,6 +208,10 @@ impl Core {
     }
 
     pub(super) fn dispatch_as(self: &Arc<Self>, caller: &str, allowed: &[String], method: &str, mut params: Value) -> Result<Value, RpcErr> {
+        let _principal = caller
+            .strip_prefix("familiar:")
+            .filter(|n| !n.is_empty())
+            .map(|n| principal::PrincipalGuard::enter(principal::PrincipalId::Familiar(n.to_string())));
         if method == "ping" {
             let _: requests::Empty = decode(params)?;
             return Ok(crate::rpc::core_version_info());

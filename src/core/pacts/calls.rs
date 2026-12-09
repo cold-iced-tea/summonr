@@ -871,6 +871,9 @@ impl Core {
 
     /// Run the caller's acceptance ritual from the source in the terms.
     pub(super) fn run_acceptance(self: &Arc<Self>, t: &Terms, result: &Value) -> Result<(bool, String), String> {
+        let _principal = super::principal::PrincipalGuard::enter(
+            super::principal::PrincipalId::Pact(t.pact.clone()),
+        );
         let r = t.checks.ritual.as_ref().ok_or("no acceptance ritual")?;
         let def = crate::ritual::parse_file(&r.source)?;
         if crate::ritual::content_hash(&def) != r.hash {

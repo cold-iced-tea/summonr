@@ -1164,6 +1164,7 @@ mod tests {
         // Re-opening Core must detect the broken chain and fail closed on new RPCs,
         // while still allowing `audit_verify` to report the exact tampered seq.
         let core = Core::open(p.clone()).unwrap();
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let err = core.dispatch("rituals", json!({})).unwrap_err();
         assert_eq!(err.code, "storage_failed", "{err:?}");
         let av = core.dispatch("audit_verify", json!({})).unwrap();
@@ -1449,6 +1450,7 @@ mod tests {
     fn audit_verify_catches_tail_truncation_of_summon_finished() {
         let (_temp, p) = test_paths("audit-tail-trunc");
         let core = Core::open(p.clone()).unwrap();
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let yaml = "language_version: 1\nritual: echo\nsteps:\n  - id: a\n    operation: data.trim\n    arguments: {text: ' hi '}\nreturn: {v: '${steps.a.output}'}\n";
         let f = p.state.parent().unwrap().join("echo.yaml");
         std::fs::write(&f, yaml).unwrap();

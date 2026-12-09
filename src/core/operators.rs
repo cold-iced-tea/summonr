@@ -440,6 +440,8 @@ impl Core {
         method: &str,
         mut params: Value,
     ) -> Result<Value, RpcErr> {
+        let _principal =
+            principal::PrincipalGuard::enter(principal::PrincipalId::Operator(name.to_string()));
         let actor = format!("operator:{name}({})", role.as_str());
         let org_active = match self.org_mode() {
             Ok(super::org::OrgMode::Active) => true,

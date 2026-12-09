@@ -567,6 +567,8 @@ fn setup_boundary_demo(
     std::fs::write(paths.config.join("config.yaml"), cfg).map_err(storage_err)?;
 
     let core = core::Core::open(paths).map_err(storage_err)?;
+    let _principal =
+        core::principal::PrincipalGuard::enter(core::principal::PrincipalId::Owner);
     let inscribe = |name: &str, yaml: &str| -> Result<(), RpcErr> {
         let path = root.join(format!("{name}.yaml"));
         std::fs::write(&path, yaml).map_err(storage_err)?;
@@ -687,6 +689,8 @@ fn run_boundary_demo(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr>
 
     let BoundaryDemo { worktree, incoming, core, link } =
         setup_boundary_demo(&root, &config, &model)?;
+    let _principal =
+        core::principal::PrincipalGuard::enter(core::principal::PrincipalId::Owner);
     let run = |name: &str, inputs: Value| -> Result<Value, RpcErr> {
         crate::mcp::handle(&link, &json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",

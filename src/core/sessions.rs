@@ -861,11 +861,15 @@ mod tests {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         });
         let core = h.core.clone();
-        let first = std::thread::spawn(move || core.dispatch("session_bid", json!({"session":slow,"prompt":"slow"})));
+        let first = std::thread::spawn(move || {
+            let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+            core.dispatch("session_bid", json!({"session":slow,"prompt":"slow"}))
+        });
         accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let core = h.core.clone();
         let (done, done_rx) = mpsc::channel();
         let second = std::thread::spawn(move || {
+            let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
             let result = core.dispatch("session_bid", json!({"session":fast,"prompt":"fast"}));
             let _ = done.send(result);
         });
@@ -984,6 +988,7 @@ mod tests {
 
     #[test]
     fn a_saved_ritual_runs_the_bids_its_session_kept() {
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let h = Home::new("");
         let c = &h.core;
 

@@ -865,6 +865,7 @@ stages:
             .unwrap();
         assert!(setup.success());
         let core = test_core(&home);
+        let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         for (name, effect) in [
             ("court-probe", "write"),
             ("court-hearing", "write"),
