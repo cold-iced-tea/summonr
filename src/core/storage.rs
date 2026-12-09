@@ -374,24 +374,38 @@ impl Core {
         raw: &str,
         viewer: Option<(&principal::PrincipalId, bool)>,
     ) -> RpcErr {
-        let ids: Vec<String> = {
-            let db = self.db.lock().unwrap();
-            db.prepare("SELECT id FROM summons ORDER BY started DESC LIMIT 200")
-                .and_then(|mut st| {
-                    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-                    rows.collect::<Result<Vec<_>, _>>()
-                })
-                .unwrap_or_default()
+        let ids: Vec<String> = match viewer {
+            None => {
+                let db = self.db.lock().unwrap();
+                db.prepare("SELECT id FROM summons ORDER BY started DESC LIMIT 200")
+                    .and_then(|mut st| {
+                        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap_or_default()
+            }
+            Some((who, petition)) => {
+                let vis = self.sql_visibility(who, petition);
+                let (vis_clause, vis_params) = vis.summon_sql_clause("", 1);
+                let sql_q = format!(
+                    "SELECT id FROM summons WHERE ({vis_clause}) ORDER BY started DESC LIMIT 200"
+                );
+                let bind: Vec<rusqlite::types::Value> = vis_params
+                    .into_iter()
+                    .map(rusqlite::types::Value::Text)
+                    .collect();
+                let db = self.db.lock().unwrap();
+                db.prepare(&sql_q)
+                    .and_then(|mut st| {
+                        let rows = st.query_map(rusqlite::params_from_iter(bind), |r| {
+                            r.get::<_, String>(0)
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap_or_default()
+            }
         };
-        let visible_ids: Vec<&str> = ids
-            .iter()
-            .filter(|id| match viewer {
-                None => true,
-                Some((who, petition)) => self.summon_visible_to(who, id, petition),
-            })
-            .map(String::as_str)
-            .collect();
-        if let Some(near) = crate::util::did_you_mean(raw, visible_ids.into_iter()) {
+        if let Some(near) = crate::util::did_you_mean(raw, ids.iter().map(String::as_str)) {
             return RpcErr::not_found(format!("no summon `{raw}`; did you mean `{near}`?"));
         }
         RpcErr::not_found(format!(

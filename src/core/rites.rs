@@ -72,14 +72,31 @@ impl Core {
         ritual::resolve_inputs(&shell, &supplied).map_err(RpcErr::invalid)
     }
 
-    fn no_rite_err_in(db: &Connection, id_or_name: &str) -> RpcErr {
-        let names: Vec<String> = db
-            .prepare("SELECT DISTINCT name FROM rites UNION SELECT id FROM rites ORDER BY 1")
-            .and_then(|mut st| {
-                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-                rows.collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default();
+    fn no_rite_err_for(&self, id_or_name: &str, who: Option<&principal::PrincipalId>) -> RpcErr {
+        let names: Vec<String> = match who {
+            Some(w) => {
+                let vis = self.sql_visibility(w, false);
+                let (vis_clause, vis_params) = vis.principal_column_clause("starter", 1);
+                let sql_q = format!(
+                    "SELECT DISTINCT name FROM rites WHERE {vis_clause} \
+                     UNION SELECT id FROM rites WHERE {vis_clause} ORDER BY 1"
+                );
+                let bind: Vec<rusqlite::types::Value> = vis_params
+                    .into_iter()
+                    .map(rusqlite::types::Value::Text)
+                    .collect();
+                let db = self.db.lock().unwrap();
+                db.prepare(&sql_q)
+                    .and_then(|mut st| {
+                        let rows = st.query_map(rusqlite::params_from_iter(bind), |r| {
+                            r.get::<_, String>(0)
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         if let Some(near) = crate::util::did_you_mean(id_or_name, names.iter().map(String::as_str)) {
             return RpcErr::not_found(format!(
                 "no rite (workflow) `{id_or_name}`; did you mean `{near}`?"
@@ -91,17 +108,18 @@ impl Core {
     }
 
     fn load_rite_row(&self, id: &str) -> Result<(RiteDef, Value, String, Option<String>), RpcErr> {
-        let db = self.db.lock().unwrap();
-        let row: Option<(String, String, String, Option<String>)> = db
-            .query_row(
+        let row: Option<(String, String, String, Option<String>)> = {
+            let db = self.db.lock().unwrap();
+            db.query_row(
                 "SELECT def_json, inputs_json, status, starter FROM rites WHERE id=?1 OR name=?1 ORDER BY created DESC LIMIT 1",
                 params![id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
-            .map_err(sql)?;
+            .map_err(sql)?
+        };
         let Some((def_s, inp_s, status, starter)) = row else {
-            return Err(Self::no_rite_err_in(&db, id));
+            return Err(self.no_rite_err_for(id, principal::current_principal().as_ref()));
         };
         let def: RiteDef = serde_json::from_str(&def_s)
             .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite: {e}")))?;
@@ -630,13 +648,15 @@ impl Core {
         let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + vis_params.len());
         bind.push(rusqlite::types::Value::Text(id_or_name.to_string()));
         bind.extend(vis_params.into_iter().map(rusqlite::types::Value::Text));
-        let db = self.db.lock().unwrap();
-        db.query_row(&sql_q, rusqlite::params_from_iter(bind), |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(sql)?
-        .ok_or_else(|| RpcErr::not_found(format!("no rite `{id_or_name}`")))
+        let found: Option<String> = {
+            let db = self.db.lock().unwrap();
+            db.query_row(&sql_q, rusqlite::params_from_iter(bind), |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(sql)?
+        };
+        found.ok_or_else(|| self.no_rite_err_for(id_or_name, Some(who)))
     }
 
     pub(super) fn rite_list(&self) -> Result<Value, RpcErr> {

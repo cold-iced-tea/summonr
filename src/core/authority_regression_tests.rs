@@ -3425,3 +3425,87 @@ fn minor1_resolve_summon_id_fails_closed_on_unparseable_owner() {
         .expect_err("unparseable owner must fail closed, never widen to unrestricted");
     assert_eq!(err.code, "not_found", "{err:?}");
 }
+
+#[test]
+fn rebase2_did_you_mean_suggestions_never_leak_hidden_rites() {
+    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    let alice_key = keys::generate();
+    let bob_key = keys::generate();
+    let scope = Scope {
+        rituals: vec![],
+        grants: vec![],
+        rpc: vec![
+            "rite_show".into(),
+            "rite_events".into(),
+            "rite_advance".into(),
+        ],
+    };
+    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
+        let c = make_charter(
+            &root,
+            &root,
+            name,
+            CharterKind::Summoner,
+            key,
+            Custody::Device,
+            "root",
+            None,
+            scope.clone(),
+            1,
+        );
+        h.call("org_admit", json!({"charter": c})).unwrap();
+    }
+    h.call("org_activate", json!({})).unwrap();
+
+    let now = now_ms();
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated, starter)
+             VALUES ('rite-alice-dx', 'deploy-x', 'rh1', '{\"rite\":\"deploy-x\",\"stages\":[]}', '{}', 'active', ?1, ?1, 'operator:alice')",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated, starter)
+             VALUES ('rite-bob-ax', 'alpha-x', 'rh2', '{\"rite\":\"alpha-x\",\"stages\":[]}', '{}', 'active', ?1, ?1, 'operator:bob')",
+            params![now],
+        )
+        .unwrap();
+    }
+
+    // Bob asks for `deploy-y`: must get not_found with NO mention of Alice's hidden `deploy-x`.
+    for method in ["rite_show", "rite_events", "rite_advance"] {
+        let err = h
+            .core
+            .dispatch_operator("bob", OperatorRole::Summoner, method, json!({"rite": "deploy-y"}))
+            .expect_err("hidden sibling rite must return not_found");
+        assert_eq!(err.code, "not_found", "{method}: {err:?}");
+        assert!(
+            !err.message.contains("deploy-x"),
+            "{method} suggestion leaked hidden sibling rite `deploy-x`: {err:?}"
+        );
+    }
+
+    // Bob asking for `alpha-y` DOES get a suggestion for his own visible `alpha-x`.
+    let bob_own = h
+        .core
+        .dispatch_operator("bob", OperatorRole::Summoner, "rite_show", json!({"rite": "alpha-y"}))
+        .unwrap_err();
+    assert_eq!(bob_own.code, "not_found");
+    assert!(
+        bob_own.message.contains("did you mean `alpha-x`?"),
+        "expected suggestion for bob's own rite: {bob_own:?}"
+    );
+
+    // Alice asking for `deploy-y` DOES get a suggestion for her own visible `deploy-x`.
+    let alice_own = h
+        .core
+        .dispatch_operator("alice", OperatorRole::Summoner, "rite_show", json!({"rite": "deploy-y"}))
+        .unwrap_err();
+    assert_eq!(alice_own.code, "not_found");
+    assert!(
+        alice_own.message.contains("did you mean `deploy-x`?"),
+        "expected suggestion for alice's own rite: {alice_own:?}"
+    );
+}

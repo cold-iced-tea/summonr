@@ -397,7 +397,7 @@ impl Core {
             rows.collect::<Result<_, _>>().map_err(storage_error)?
         };
         if saved.is_empty() {
-            return Err(Self::no_ritual_err_in(&tx, name, ""));
+            return Err(Self::no_ritual_err_in(db, name, ""));
         }
         let (targets, kept): (Vec<_>, Vec<_>) = saved
             .iter()

@@ -819,7 +819,7 @@ fn restricted_caller_suggestions_never_leak_foreign_summons_or_rituals() {
         .core
         .drill_inline_as(
             json!({"ritual": "total-receip", "cases": {"drill": "d", "ritual": "total-receip", "cases": []}}),
-            Some(("familiar:alpha", &[])),
+            Some("familiar:alpha"),
         )
         .err()
         .unwrap();
@@ -828,22 +828,30 @@ fn restricted_caller_suggestions_never_leak_foreign_summons_or_rituals() {
     assert!(!agent_drill.message.contains("total-receipt"), "{agent_drill:?}");
 
     // Named-caller path in resolve never leaks saved ritual names (with or without version).
-    for version in [None, Some(2)] {
-        let spec = crate::core::Spec {
-            target: "total-receip".into(),
-            version,
-            cwd: h.core.paths.config.display().to_string(),
-            caller: "familiar:alpha".into(),
-            ..Default::default()
-        };
-        let err = h.core.resolve(&spec).err().unwrap();
-        assert_eq!(err.code, "not_found");
-        assert!(!err.message.contains("did you mean"), "{err:?}");
-        assert!(!err.message.contains("total-receipt"), "{err:?}");
+    {
+        let _p = crate::core::principal::PrincipalGuard::enter(
+            crate::core::principal::PrincipalId::Familiar("alpha".into()),
+        );
+        for version in [None, Some(2)] {
+            let spec = crate::core::Spec {
+                target: "total-receip".into(),
+                version,
+                cwd: h.core.paths.config.display().to_string(),
+                caller: "familiar:alpha".into(),
+                ..Default::default()
+            };
+            let err = h.core.resolve(&spec).err().unwrap();
+            assert_eq!(err.code, "not_found");
+            assert!(!err.message.contains("did you mean"), "{err:?}");
+            assert!(!err.message.contains("total-receipt"), "{err:?}");
+        }
     }
 
     // Unrestricted owner path in resolve suggests on missing ritual (even with version),
     // and reports missing version only when the ritual actually exists.
+    let _p = crate::core::principal::PrincipalGuard::enter(
+        crate::core::principal::PrincipalId::Owner,
+    );
     for version in [None, Some(2)] {
         let spec = crate::core::Spec {
             target: "total-receip".into(),
