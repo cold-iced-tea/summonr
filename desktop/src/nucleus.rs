@@ -19,6 +19,7 @@ use gpui::{prelude::*, *};
 use gpui_component::Root;
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     f32::consts::TAU,
     path::PathBuf,
     rc::Rc,
@@ -43,6 +44,19 @@ pub const RUBRIC: u32 = 0xf49686;
 /// Dedicated colour for daemon/adversary twin text, kept distinct from every
 /// status-line colour so untrusted twins cannot imitate live status.
 pub const TWIN_COLOR: u32 = VIOLET_DEEP;
+
+/// Target `board_art::awakening` frames for a raised daemon's seal across its
+/// three wake states: asleep (quiet), possessed (awake at a middle level), and
+/// at work (fully lit).
+pub const WAKE_ASLEEP: u8 = 18;
+pub const WAKE_POSSESSED: u8 = 30;
+pub const WAKE_AT_WORK: u8 = board_art::AWAKE;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonPossession {
+    pub program: String,
+    pub started_ms: i64,
+}
 
 pub fn realm_title(realm: Option<&Realm>) -> &str {
     realm
@@ -160,6 +174,7 @@ pub struct DaemonNode {
     pub active_runs: Vec<NucleusRun>,
     pub ended_count: usize,
     pub pending_petitions: usize,
+    pub possession: Option<DaemonPossession>,
     pub orbit: Orbit,
     pub phase: f32,
 }
@@ -168,6 +183,18 @@ impl DaemonNode {
     pub fn position(&self, t: f32, reduced_motion: bool) -> Vec3 {
         let speed = if reduced_motion { 0.0 } else { 0.035 };
         self.orbit.point_at(self.phase + t * speed)
+    }
+
+    pub fn target_wake_frame(&self) -> u8 {
+        if !self.raised || self.revoked {
+            WAKE_ASLEEP
+        } else if !self.active_runs.is_empty() {
+            WAKE_AT_WORK
+        } else if self.possession.is_some() {
+            WAKE_POSSESSED
+        } else {
+            WAKE_ASLEEP
+        }
     }
 
     pub fn role_summary(&self) -> String {
@@ -210,6 +237,9 @@ impl DaemonNode {
         }
         if !self.active_runs.is_empty() {
             return (format!("● {} at work", self.active_runs.len()), VIOLET);
+        }
+        if let Some(possession) = &self.possession {
+            return (format!("◐ possessed · {}", possession.program), DIM);
         }
         ("at rest".to_owned(), INK)
     }
@@ -301,6 +331,34 @@ fn collect_familiar_activity(
     (active_runs, ended_count, pending_petitions)
 }
 
+fn collect_familiar_possession(
+    snapshot: &NucleusSnapshot,
+    slug: &str,
+) -> Option<DaemonPossession> {
+    snapshot
+        .possessions
+        .iter()
+        .filter(|p| {
+            strip_familiar_prefix(Some(p.familiar.as_str()))
+                .is_some_and(|n| n.eq_ignore_ascii_case(slug))
+        })
+        .max_by_key(|p| p.started_ms)
+        .map(|p| DaemonPossession {
+            program: p.program.clone(),
+            started_ms: p.started_ms,
+        })
+}
+
+fn step_wake_frame(current: u8, target: u8, reduced_motion: bool) -> u8 {
+    if reduced_motion || current == target {
+        target
+    } else if current < target {
+        current + 1
+    } else {
+        current - 1
+    }
+}
+
 fn build_adversary_node(
     index: usize,
     count: usize,
@@ -369,6 +427,7 @@ pub fn build_roster(
             let fam = find_familiar(&entry.familiar);
             let (active_runs, ended_count, pending_petitions) =
                 collect_familiar_activity(snapshot, &entry.familiar);
+            let possession = collect_familiar_possession(snapshot, &entry.familiar);
             daemons.push(DaemonNode {
                 key: None,
                 slug: entry.familiar.clone(),
@@ -382,6 +441,7 @@ pub fn build_roster(
                 active_runs,
                 ended_count,
                 pending_petitions,
+                possession,
                 orbit: Orbit::ellipse(390.0, 343.2, 0.34, 0.35),
                 phase: 0.32,
             });
@@ -411,6 +471,7 @@ pub fn build_roster(
         for fam in extras {
             let (active_runs, ended_count, pending_petitions) =
                 collect_familiar_activity(snapshot, &fam.name);
+            let possession = collect_familiar_possession(snapshot, &fam.name);
             daemons.push(DaemonNode {
                 key: None,
                 slug: fam.name.clone(),
@@ -424,6 +485,7 @@ pub fn build_roster(
                 active_runs,
                 ended_count,
                 pending_petitions,
+                possession,
                 orbit: Orbit::ellipse(390.0, 343.2, 0.34, 0.35),
                 phase: 0.32,
             });
@@ -434,6 +496,7 @@ pub fn build_roster(
         for fam in fams {
             let (active_runs, ended_count, pending_petitions) =
                 collect_familiar_activity(snapshot, &fam.name);
+            let possession = collect_familiar_possession(snapshot, &fam.name);
             daemons.push(DaemonNode {
                 key: None,
                 slug: fam.name.clone(),
@@ -447,6 +510,7 @@ pub fn build_roster(
                 active_runs,
                 ended_count,
                 pending_petitions,
+                possession,
                 orbit: Orbit::ellipse(390.0, 343.2, 0.34, 0.35),
                 phase: 0.32,
             });
@@ -558,6 +622,7 @@ enum SceneKind {
         node: DaemonNode,
         pos: Vec3,
         selected: bool,
+        wake_frame: u8,
     },
     Imp {
         pos: Vec3,
@@ -598,6 +663,7 @@ struct SceneFrame<'a> {
     demo: bool,
     selected: Option<&'a HitTarget>,
     torus_frame: u32,
+    wake_frames: &'a BTreeMap<String, u8>,
 }
 
 /// Build the full depth-sorted draw list for one frame. Pure and testable.
@@ -617,6 +683,7 @@ fn build_scene_items(
         demo,
         selected,
         torus_frame,
+        wake_frames,
     } = frame;
     let camera = &camera;
     let mut items = Vec::new();
@@ -687,12 +754,21 @@ fn build_scene_items(
         });
 
         let is_selected = selected == Some(&HitTarget::Daemon(d.slug.clone()));
+        let wake_frame = if reduced_motion {
+            d.target_wake_frame()
+        } else {
+            wake_frames
+                .get(&d.slug)
+                .copied()
+                .unwrap_or_else(|| d.target_wake_frame())
+        };
         items.push(SceneItem {
             sort_depth: proj.depth,
             kind: SceneKind::Daemon {
                 node: d.clone(),
                 pos,
                 selected: is_selected,
+                wake_frame,
             },
         });
         hits.push(HitCircle {
@@ -1200,6 +1276,7 @@ fn paint_scene(
                 node,
                 pos,
                 selected,
+                wake_frame,
             } => {
                 let q = proj(*pos);
                 let base_alpha = camera::depth_fade(q.depth)
@@ -1245,17 +1322,20 @@ fn paint_scene(
                     node.motif[2].as_str(),
                 ];
                 let lines = seal_lines(motif_refs);
+                let (plate_light, _) = board_art::awakening(*wake_frame);
                 let frame_color = if *selected {
                     VIOLET
                 } else if !node.raised {
                     FAINT
-                } else {
+                } else if node.revoked {
                     DIM
+                } else {
+                    board_art::lit_ink(DIM, plate_light)
                 };
                 let motif_color = if !node.raised || node.revoked {
                     MUTE
                 } else {
-                    INK
+                    board_art::lit_ink(INK, plate_light)
                 };
 
                 for (i, line) in lines.iter().enumerate() {
@@ -1602,6 +1682,7 @@ pub struct Nucleus {
     reduced_motion: bool,
     started_at: Instant,
     torus_frame: u32,
+    wake_frames: BTreeMap<String, u8>,
     selected: Option<HitTarget>,
     stub: Option<PanelStub>,
     message: String,
@@ -1715,6 +1796,19 @@ impl Nucleus {
                             {
                                 v.torus_frame = v.torus_frame.wrapping_add(1) % 32;
                             }
+                            let roster =
+                                build_roster(&v.snapshot, v.realm_load.realm.as_ref(), v.demo);
+                            for d in &roster.daemons {
+                                let target = d.target_wake_frame();
+                                let current =
+                                    *v.wake_frames.entry(d.slug.clone()).or_insert(target);
+                                v.wake_frames.insert(
+                                    d.slug.clone(),
+                                    step_wake_frame(current, target, false),
+                                );
+                            }
+                            v.wake_frames
+                                .retain(|slug, _| roster.daemons.iter().any(|d| d.slug == *slug));
                             cx.notify();
                         })
                         .is_err()
@@ -1737,6 +1831,7 @@ impl Nucleus {
             reduced_motion,
             started_at: Instant::now(),
             torus_frame: 0,
+            wake_frames: BTreeMap::new(),
             selected: None,
             stub: None,
             message: String::new(),
@@ -2195,6 +2290,7 @@ impl Render for Nucleus {
         let reduced_for_paint = self.reduced_motion;
         let demo_for_paint = self.demo;
         let torus_frame = self.torus_frame;
+        let wake_frames_for_paint = self.wake_frames.clone();
         let bounds_cell = self.canvas_bounds.clone();
         let hits_cell = self.hits.clone();
 
@@ -2329,6 +2425,7 @@ impl Render for Nucleus {
                                 demo: demo_for_paint,
                                 selected: selected_for_paint.as_ref(),
                                 torus_frame,
+                                wake_frames: &wake_frames_for_paint,
                             },
                         );
                         *hits_cell.borrow_mut() = hits;
@@ -3001,6 +3098,7 @@ mod tests {
             active_runs: vec![],
             ended_count: 0,
             pending_petitions: 0,
+            possession: None,
             orbit: Orbit::ellipse(440.0, 387.2, 0.28, 0.0),
             phase: 0.25,
         };
@@ -3012,6 +3110,14 @@ mod tests {
             DaemonNode {
                 raised: true,
                 active_runs: vec![NucleusRun::default()],
+                ..base.clone()
+            },
+            DaemonNode {
+                raised: true,
+                possession: Some(DaemonPossession {
+                    program: "agy".into(),
+                    started_ms: 1_700_000_000_000,
+                }),
                 ..base.clone()
             },
         ];
@@ -3145,6 +3251,7 @@ mod tests {
                         demo: false,
                         selected: None,
                         torus_frame: 0,
+                        wake_frames: &BTreeMap::new(),
                     },
                 );
                 let core_idx = items
@@ -3225,6 +3332,7 @@ mod tests {
                 demo: false,
                 selected: None,
                 torus_frame: 0,
+                wake_frames: &BTreeMap::new(),
             },
         );
         let lit_spoke = items.iter().find_map(|it| match it.kind {
@@ -3282,5 +3390,150 @@ mod tests {
             })
             .detach();
         });
+    }
+
+    #[::core::prelude::v1::test]
+    fn possessed_daemon_status_line_and_precedence() {
+        let realm = fixture_realm(2, 0);
+        let snap = NucleusSnapshot {
+            familiars: vec![
+                FamiliarRecord {
+                    name: "bram".into(),
+                    kind: "local".into(),
+                    created: 10,
+                    revoked: None,
+                    allowed: vec![],
+                },
+                FamiliarRecord {
+                    name: "cinder".into(),
+                    kind: "local".into(),
+                    created: 20,
+                    revoked: None,
+                    allowed: vec![],
+                },
+            ],
+            active: vec![NucleusRun {
+                id: "s-run".into(),
+                ritual: "hunt".into(),
+                familiar: Some("familiar:cinder".into()),
+                ..NucleusRun::default()
+            }],
+            possessions: vec![
+                client::NucleusPossession {
+                    familiar: "bram".into(),
+                    program: "agy".into(),
+                    started_ms: 1_700_000_000_000,
+                },
+                client::NucleusPossession {
+                    familiar: "cinder".into(),
+                    program: "claude".into(),
+                    started_ms: 1_700_000_000_100,
+                },
+            ],
+            ..NucleusSnapshot::default()
+        };
+        let roster = build_roster(&snap, Some(&realm), false);
+        let bram = roster.daemons.iter().find(|d| d.slug == "bram").unwrap();
+        let cinder = roster.daemons.iter().find(|d| d.slug == "cinder").unwrap();
+
+        // Live possession with no active runs -> "◐ possessed · agy".
+        assert_eq!(bram.status_line(), ("◐ possessed · agy".to_owned(), DIM));
+        assert_eq!(bram.target_wake_frame(), WAKE_POSSESSED);
+
+        // At work wins over possessed when both are true.
+        assert_eq!(cinder.status_line(), ("● 1 at work".to_owned(), VIOLET));
+        assert_eq!(cinder.target_wake_frame(), WAKE_AT_WORK);
+
+        // Seal light is strictly ordered: asleep < possessed < at work.
+        let asleep_light = board_art::awakening(WAKE_ASLEEP).0;
+        let possessed_light = board_art::awakening(WAKE_POSSESSED).0;
+        let at_work_light = board_art::awakening(WAKE_AT_WORK).0;
+        assert!(asleep_light < possessed_light);
+        assert!(possessed_light < at_work_light);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ended_or_unknown_possession_changes_nothing_and_returns_to_asleep() {
+        let realm = fixture_realm(1, 0);
+        let poll_with = |possessions_json: serde_json::Value| -> DaemonNode {
+            let snap = client::nucleus_with(|method, _| match method {
+                "ping" => Ok(serde_json::json!({"active": 0, "ended": 0, "petitions": 0})),
+                "familiar_list" => Ok(serde_json::json!([
+                    {"name": "bram", "kind": "local", "created": 10, "revoked": null, "allowed": []}
+                ])),
+                "chain_head" => Ok(serde_json::json!({"seq": 0, "count": 0, "hash": ""})),
+                "possession_list" => Ok(possessions_json.clone()),
+                _ => Ok(serde_json::json!([])),
+            })
+            .unwrap();
+            let roster = build_roster(&snap, Some(&realm), false);
+            roster
+                .daemons
+                .into_iter()
+                .find(|d| d.slug == "bram")
+                .unwrap()
+        };
+
+        // Live possession with full path + flags: only basename reaches the node.
+        let live = poll_with(serde_json::json!([
+            {
+                "id": "po-1",
+                "familiar": "bram",
+                "argv": ["/usr/bin/agy --continue"],
+                "pid": 9999,
+                "started_ms": 1_700_000_000_000i64,
+                "ended_ms": null
+            },
+            {
+                "id": "po-unknown",
+                "familiar": "nonexistent-familiar",
+                "argv": ["/usr/bin/claude", "-c"],
+                "pid": 8888,
+                "started_ms": 1_700_000_000_050i64,
+                "ended_ms": null
+            }
+        ]));
+        assert_eq!(
+            live.possession,
+            Some(DaemonPossession {
+                program: "agy".into(),
+                started_ms: 1_700_000_000_000,
+            })
+        );
+        assert_eq!(live.status_line(), ("◐ possessed · agy".to_owned(), DIM));
+
+        // Next poll: possession ended -> daemon returns to asleep with no stale state.
+        let ended = poll_with(serde_json::json!([
+            {
+                "id": "po-1",
+                "familiar": "bram",
+                "argv": ["/usr/bin/agy", "--continue"],
+                "pid": 9999,
+                "started_ms": 1_700_000_000_000i64,
+                "ended_ms": 1_700_000_005_000i64
+            },
+            {
+                "id": "po-unknown",
+                "familiar": "nonexistent-familiar",
+                "argv": ["/usr/bin/claude", "-c"],
+                "pid": 8888,
+                "started_ms": 1_700_000_000_050i64,
+                "ended_ms": null
+            }
+        ]));
+        assert_eq!(ended.possession, None);
+        assert_eq!(ended.status_line(), ("at rest".to_owned(), INK));
+        assert_eq!(ended.target_wake_frame(), WAKE_ASLEEP);
+
+        // Reduced motion jumps straight to target wake frame; normal motion steps one frame.
+        assert_eq!(step_wake_frame(WAKE_ASLEEP, WAKE_POSSESSED, true), WAKE_POSSESSED);
+        assert_eq!(
+            step_wake_frame(WAKE_ASLEEP, WAKE_POSSESSED, false),
+            WAKE_ASLEEP + 1
+        );
+        assert_eq!(
+            step_wake_frame(WAKE_POSSESSED, WAKE_ASLEEP, false),
+            WAKE_POSSESSED - 1
+        );
     }
 }
