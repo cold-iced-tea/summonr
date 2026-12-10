@@ -560,6 +560,17 @@ impl Core {
                     .unwrap_or_else(Instant::now),
             );
         }
+        // Every run ends: with no `mana.time` (or pool time), the owner's
+        // `limits.run_time` is its deadline. Pure work spends no other mana.
+        if meter.deadline.is_none() {
+            let ms = self.cfg.run_time_ms().unwrap_or(crate::util::DEFAULT_RUN_TIME_MS);
+            meter.deadline = Some(
+                Instant::now()
+                    .checked_add(Duration::from_millis(ms))
+                    .unwrap_or_else(Instant::now),
+            );
+            meter.deadline_is_default = true;
+        }
         let mut start = json!({
             "hash": r.hash,
             "inputs": r.inputs,

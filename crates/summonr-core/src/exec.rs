@@ -48,6 +48,9 @@ pub struct Meter {
     /// by step site with loop indices removed, so an exhausted run can say
     /// what used its budget.
     pub spent_by: Mutex<BTreeMap<(&'static str, String), u64>>,
+    /// The deadline is the owner's `limits.run_time`, not the ritual's own
+    /// `mana.time`.
+    pub deadline_is_default: bool,
 }
 
 #[cfg(test)]
@@ -89,6 +92,7 @@ impl Meter {
             cost_known: AtomicBool::new(true),
             impure: AtomicU64::new(0),
             spent_by: Mutex::default(),
+            deadline_is_default: false,
         }
     }
 
@@ -165,7 +169,11 @@ impl Meter {
 
     fn check_time(&self) -> Result<(), Fail> {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(Fail::Exhausted("time limit reached".into()));
+            return Err(Fail::Exhausted(if self.deadline_is_default {
+                "time limit reached (limits.run_time; the ritual sets no mana.time)".into()
+            } else {
+                "time limit reached".into()
+            }));
         }
         Ok(())
     }
@@ -1018,6 +1026,7 @@ impl Run {
             cost_known: AtomicBool::new(root.cost_known.load(Ordering::SeqCst)),
             impure: AtomicU64::new(start.3),
             spent_by: Mutex::default(),
+            deadline_is_default: false,
         });
         let meters = std::mem::replace(&mut self.meters, vec![cleanup.clone()]);
         let cancel = std::mem::replace(&mut self.cancel, Arc::new(AtomicBool::new(false)));
@@ -1454,7 +1463,12 @@ impl Run {
             self.admit_tools(calls, &fence_step)?;
         }
         let on_item = || {
-            self.check_live()?;
+            // Checked before every value, so a long collection stops within
+            // one value's work of its deadline, and says where.
+            self.check_live().map_err(|f| match f {
+                Fail::Exhausted(m) => Fail::Exhausted(format!("{m} in step {sid}")),
+                other => other,
+            })?;
             if !pure {
                 self.admit_item(&fence_step)?;
             }
@@ -2474,9 +2488,10 @@ impl Run {
         // that is not pure; a pure body is bounded by time and data instead.
         let loop_site = self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:each"));
         let pure_body = self.steps_pure(body, 0);
-        // Time bounds a pure loop when the run has a time ceiling; with
-        // none, what the loop records is bounded as data.
-        let bounded_as_data = pure_body && self.min_deadline().is_none();
+        // A pure loop is bounded by the ritual's own `mana.time`; with only
+        // the owner's `limits.run_time`, what it records is bounded as data too.
+        let bounded_as_data = pure_body
+            && self.meters.iter().all(|m| m.deadline.is_none() || m.deadline_is_default);
         if bounded_as_data {
             self.pure_loops.push(Arc::new(PureLoop {
                 site: spender_site(&loop_site),

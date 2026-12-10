@@ -228,3 +228,38 @@ fn a_priced_pure_operation_draws_nothing() {
     assert_eq!(run["outcome"], "returned", "{run}");
     assert!(run["cost_microusd"].is_null() || run["cost_microusd"] == 0, "{run}");
 }
+
+#[test]
+fn a_run_with_no_time_ends_at_the_owner_run_time_inside_a_slow_collection() {
+    // A filter whose predicate scans a big list per value: quadratic work,
+    // no loop records, no mana.time. limits.run_time still ends it.
+    // About 1 MiB each: 10,000 strings sharing a long prefix, so every
+    // comparison reads most of it, and no value is in the other list.
+    let h = Home::new("limits:\n  data_bytes: 4194304\n  run_time: 1s\n");
+    let prefix = "p".repeat(90);
+    let strings = |tag: &str| json!({"values": "${steps.nums.output}", "operation": "data.trim",
+        "arguments": {"text": format!("{prefix}-{tag}-${{item}}")}});
+    h.inscribe_def(
+        json!({
+            "ritual": "slow-filter",
+            "reagents": {"data": {"select": ["range", "map", "trim", "filter"]}},
+            "mana": {"requests": 0},
+            "steps": [
+                {"id": "nums", "operation": "data.range", "arguments": {"start": 0, "end": 10000}},
+                {"id": "values", "operation": "data.map", "arguments": strings("a")},
+                {"id": "big", "operation": "data.map", "arguments": strings("b")},
+                {"id": "slow", "operation": "data.filter", "arguments": {"values": "${steps.values.output}",
+                    "predicate": "item in params.big", "params": {"big": "${steps.big.output}"}}}
+            ],
+            "return": {"kept": "${steps.slow.output}"}
+        }),
+        false,
+    );
+    let started = std::time::Instant::now();
+    let run = h.run(json!({"target": "slow-filter"}));
+    let took = started.elapsed();
+    assert_eq!(run["outcome"], "exhausted", "{run}");
+    assert!(error(&run).contains("time limit reached (limits.run_time"), "{run}");
+    assert!(error(&run).contains("in step slow"), "{run}");
+    assert!(took < std::time::Duration::from_secs(10), "stopped {took:?} after starting");
+}

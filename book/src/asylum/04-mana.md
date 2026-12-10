@@ -46,7 +46,17 @@ An `each` iteration spends an item only when its body can do something that is n
                                          ↳ each iteration spends one item
 ```
 
-Pure work is still bounded. `mana.time` applies to everything, pure work included. With no `mana.time`, a loop with a pure body is bounded by what it records: its results, and those of every loop nested inside it, may not pass `limits.data_bytes` (1 MiB by default). Past that the run stops as `invalid` and says so; set `mana.time`, raise `limits.data_bytes` in `config.yaml`, or narrow the list first. Each `data.*` value is capped by `limits.data_bytes` too.
+Pure work is still bounded:
+
+- **Time.** `mana.time` applies to everything, pure work included. A ritual that sets no `mana.time` gets the owner's `limits.run_time` from `config.yaml` (default `10m`), so every run ends. Collections (`data.map`, `data.filter`, `data.fold`) check it before every value, so even a slow predicate stops within one value's work, and the message names the step: `mana exhausted: time limit reached (limits.run_time; the ritual sets no mana.time) in step slow`.
+- **Data.** Every `data.*` value is capped by `limits.data_bytes` (1 MiB by default), so no single value, and no single predicate evaluation over one, grows without bound. With no `mana.time` of its own, a loop with a pure body is also bounded by what it records: its results, and those of every loop nested inside it, may not pass `limits.data_bytes`. Past that the run stops as `invalid` and says so; set `mana.time`, raise `limits.data_bytes`, or narrow the list first.
+
+```yaml
+# config.yaml (owner only)
+limits:
+  data_bytes: 1048576
+  run_time: 10m
+```
 
 A Wasm tool counts as pure only in a sealed sandbox: the default `wasmtime` runner with no `preopen_dirs`. Declared `pure` with host access, it is treated as a write and spends like one.
 
