@@ -1,6 +1,11 @@
 //! A throwaway Summonr home for core tests, driven through the RPC dispatcher.
 use super::*;
+use crate::charter::{Charter, Custody, Kind};
+use crate::envelope::{new_nonce, open_reply, seal_request};
+use crate::keys::{self, Keypair};
+use crate::scope::{self, GrantPattern, Scope};
 use crate::store::test_support::TempDir;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Read one complete HTTP request before a loopback fixture sends its reply.
@@ -132,6 +137,12 @@ impl Home {
         self.inscribe(&path, replace);
     }
 
+    pub(super) fn inscribe_yaml(&self, yaml: &str) {
+        let path = self.root.join(format!("{}.yaml", new_id("r")));
+        std::fs::write(&path, yaml).unwrap();
+        self.inscribe(&path, false);
+    }
+
     pub(super) fn run(&self, params: Value) -> Value {
         let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
         let started = self.core.dispatch("invoke", params).unwrap();
@@ -180,6 +191,76 @@ impl Home {
         self.core.dispatch(method, params)
     }
 
+    pub(super) fn call_as(
+        &self,
+        who: principal::PrincipalId,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcErr> {
+        let _principal = principal::PrincipalGuard::enter(who);
+        self.core.dispatch(method, params)
+    }
+
+    pub(super) fn signed_call(
+        &self,
+        key: &Keypair,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcErr> {
+        self.signed_call_at(key, method, params, now_ms(), &new_nonce())
+    }
+
+    pub(super) fn signed_call_at(
+        &self,
+        key: &Keypair,
+        method: &str,
+        params: Value,
+        ts: i64,
+        nonce: &str,
+    ) -> Result<Value, RpcErr> {
+        signed_call_core_at(&self.core, key, method, params, ts, nonce)
+    }
+
+    pub(super) fn wait_run(&self, id: &str) -> Value {
+        self.call("wait", json!({"summon": id, "timeout_ms": 20000}))
+            .unwrap()
+    }
+
+    pub(super) fn summon_principals(&self, id: &str) -> (Option<String>, Option<String>) {
+        self.core
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    pub(super) fn inscribe_pure(&self, name: &str) {
+        self.inscribe_def(pure_ritual(name), false);
+    }
+
+    pub(super) fn inscribe_file_write(&self, name: &str, root: &str, path: &str) {
+        self.inscribe_def(
+            json!({
+                "ritual": name,
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "mana": {"requests": 0, "time": "1m"},
+                "steps": [{
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": path, "text": "ok"}
+                }],
+                "return": {"ok": true}
+            }),
+            false,
+        );
+    }
+
     pub(super) fn petitions(&self) -> i64 {
         self.core
             .db
@@ -202,4 +283,262 @@ impl Drop for Home {
 
 pub(super) fn repo(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
+}
+
+pub(super) fn signed_call_core(
+    core: &Arc<Core>,
+    key: &Keypair,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcErr> {
+    signed_call_core_at(core, key, method, params, now_ms(), &new_nonce())
+}
+
+pub(super) fn signed_call_core_at(
+    core: &Arc<Core>,
+    key: &Keypair,
+    method: &str,
+    params: Value,
+    ts: i64,
+    nonce: &str,
+) -> Result<Value, RpcErr> {
+    let frame = seal_request(key, &core.key.public().id(), method, &params, ts, nonce);
+    let reply = core.handle_signed(&frame);
+    open_reply(&reply, &core.key.public(), nonce)
+        .expect("replies are signed by the core and bound to the nonce")
+}
+
+pub(super) fn pure_ritual(name: &str) -> Value {
+    json!({
+        "ritual": name,
+        "reagents": {"data": {"select": ["merge"]}},
+        "mana": {"requests": 0, "time": "1m"},
+        "steps": [{
+            "id": "s",
+            "operation": "data.merge",
+            "arguments": {"left": {}, "right": {"ok": true}}
+        }],
+        "return": {"ok": true}
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_charter(
+    root: &Keypair,
+    signer: &Keypair,
+    name: &str,
+    kind: Kind,
+    key: &Keypair,
+    custody: Custody,
+    parent: &str,
+    parent_charter: Option<String>,
+    scope: Scope,
+    seq: u64,
+) -> Charter {
+    Charter::sign(
+        signer,
+        Charter {
+            v: 1,
+            org: root.public().id(),
+            name: name.into(),
+            kind,
+            key: key.public().text(),
+            custody,
+            parent: parent.into(),
+            parent_charter,
+            scope,
+            issued: now_ms(),
+            expires: None,
+            seq,
+            signer: String::new(),
+            sig: String::new(),
+        },
+    )
+}
+
+pub(super) fn scope(rituals: &[&str], rpc: &[&str], grants: Vec<GrantPattern>) -> Scope {
+    Scope {
+        rituals: rituals.iter().map(|s| (*s).into()).collect(),
+        grants,
+        rpc: rpc.iter().map(|s| (*s).into()).collect(),
+    }
+}
+
+pub(super) fn grant_pat(
+    ritual: &str,
+    reagent: &str,
+    action: &str,
+    on: &[(&str, &str)],
+) -> GrantPattern {
+    GrantPattern {
+        ritual: ritual.into(),
+        reagent: reagent.into(),
+        action: action.into(),
+        on: on.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+        into: BTreeMap::new(),
+    }
+}
+
+/// Org-mode test fixture with pinned root key and an admitted admin summoner.
+pub(super) struct OrgFixture {
+    pub(super) home: Home,
+    pub(super) root: Keypair,
+    pub(super) admin: Keypair,
+    pub(super) admin_hash: String,
+    admin_name: String,
+}
+
+impl OrgFixture {
+    pub(super) fn new(cfg: &str) -> Self {
+        Self::from_home_named(Home::new(cfg), "org-admin")
+    }
+
+    pub(super) fn new_named(cfg: &str, admin_name: &str) -> Self {
+        Self::from_home_named(Home::new(cfg), admin_name)
+    }
+
+    pub(super) fn from_home(home: Home) -> Self {
+        Self::from_home_named(home, "org-admin")
+    }
+
+    pub(super) fn from_home_named(home: Home, admin_name: &str) -> Self {
+        let root = keys::generate();
+        let admin = keys::generate();
+        home.call("org_init", json!({"root_key": root.public().text()}))
+            .unwrap();
+        let admin_c = make_charter(
+            &root,
+            &root,
+            admin_name,
+            Kind::Summoner,
+            &admin,
+            Custody::Device,
+            "root",
+            None,
+            scope::template("admin").unwrap(),
+            1,
+        );
+        let admin_hash = home.call("org_admit", json!({"charter": admin_c})).unwrap()["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        Self {
+            home,
+            root,
+            admin,
+            admin_hash,
+            admin_name: admin_name.into(),
+        }
+    }
+
+    pub(super) fn admit_charter(&self, charter: Charter) -> String {
+        self.home
+            .call("org_admit", json!({"charter": charter}))
+            .unwrap()["hash"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    pub(super) fn admit_summoner(&self, name: &str, scope: Scope) -> (Keypair, String) {
+        self.admit_summoner_under(&self.admin_name, &self.admin, &self.admin_hash, name, scope)
+    }
+
+    pub(super) fn admit_familiar(&self, name: &str, scope: Scope) -> (Keypair, String) {
+        self.admit_familiar_under(&self.admin_name, &self.admin, &self.admin_hash, name, scope)
+    }
+
+    pub(super) fn admit_summoner_under(
+        &self,
+        parent: &str,
+        parent_key: &Keypair,
+        parent_hash: &str,
+        name: &str,
+        scope: Scope,
+    ) -> (Keypair, String) {
+        let key = keys::generate();
+        let charter = make_charter(
+            &self.root,
+            parent_key,
+            name,
+            Kind::Summoner,
+            &key,
+            Custody::Device,
+            parent,
+            Some(parent_hash.into()),
+            scope,
+            1,
+        );
+        let hash = self.admit_charter(charter);
+        (key, hash)
+    }
+
+    pub(super) fn admit_familiar_under(
+        &self,
+        parent: &str,
+        parent_key: &Keypair,
+        parent_hash: &str,
+        name: &str,
+        scope: Scope,
+    ) -> (Keypair, String) {
+        let key = keys::generate();
+        let charter = make_charter(
+            &self.root,
+            parent_key,
+            name,
+            Kind::Familiar,
+            &key,
+            Custody::Device,
+            parent,
+            Some(parent_hash.into()),
+            scope,
+            1,
+        );
+        let hash = self.admit_charter(charter);
+        (key, hash)
+    }
+
+    pub(super) fn activate(&self) {
+        self.home.call("org_activate", json!({})).unwrap();
+    }
+}
+
+/// Test `Io` wrapper that runs a one-shot callback right after the first
+/// reagent operation succeeds (used for mid-run revocation/narrowing tests).
+pub(super) struct HookAfterFirstOp {
+    on_first: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HookAfterFirstOp {
+    pub(super) fn new(cb: impl FnOnce() + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            on_first: Mutex::new(Some(Box::new(cb))),
+        })
+    }
+}
+
+impl crate::io::Io for HookAfterFirstOp {
+    fn chat(
+        &self,
+        base_url: &str,
+        model: &str,
+        step: &str,
+        req: crate::backend::ChatReq,
+    ) -> Result<crate::backend::ChatResp, String> {
+        crate::io::Live.chat(base_url, model, step, req)
+    }
+
+    fn call(
+        &self,
+        mail_root: Option<&str>,
+        operation: &str,
+        args: &Value,
+        auth: &crate::reagent::Authority,
+    ) -> Result<Value, crate::reagent::Fail> {
+        let out = crate::io::Live.call(mail_root, operation, args, auth)?;
+        if let Some(cb) = self.on_first.lock().unwrap().take() {
+            cb();
+        }
+        Ok(out)
+    }
 }

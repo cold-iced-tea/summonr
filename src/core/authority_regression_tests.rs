@@ -28,61 +28,18 @@
 
 use super::principal::{Act, PrincipalGuard, PrincipalId};
 use super::principal_tests::{
-    data_pure_grant, file_read_grant, make_charter, setup_mode_home, BaselineMode,
-    BaselinePrincipal, BASELINE_AUTH_DECISIONS,
+    data_pure_grant, file_read_grant, setup_mode_home, BaselineMode, BaselinePrincipal,
+    BASELINE_AUTH_DECISIONS,
 };
-use super::test_home::{repo, Home};
+use super::test_home::{
+    grant_pat, make_charter, pure_ritual, repo, scope, Home, HookAfterFirstOp, OrgFixture,
+};
 use super::*;
 use crate::charter::{Custody, Kind as CharterKind};
-use crate::envelope::{new_nonce, open_reply, seal_request};
 use crate::keys;
 use crate::ritual::normalize_grant_path;
-use crate::scope::{GrantPattern, Scope};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
-
-fn wait_run(h: &Home, id: &str) {
-    h.call("wait", json!({"summon": id, "timeout_ms": 5000})).unwrap();
-}
-
-fn pure_ritual_def(name: &str) -> Value {
-    json!({
-        "ritual": name,
-        "reagents": {"data": {"select": ["merge"]}},
-        "mana": {"requests": 0, "time": "1m"},
-        "steps": [{
-            "id": "s",
-            "operation": "data.merge",
-            "arguments": {"left": {}, "right": {"ok": true}}
-        }],
-        "return": {"ok": true}
-    })
-}
-
-fn setup_org_home_with_admin() -> (Home, keys::Keypair, keys::Keypair, String) {
-    let h = Home::new("");
-    let root = keys::generate();
-    let admin_key = keys::generate();
-    h.call("org_init", json!({"root_key": root.public().text()}))
-        .unwrap();
-    let admin_c = make_charter(
-        &root,
-        &root,
-        "org-admin",
-        CharterKind::Summoner,
-        &admin_key,
-        Custody::Device,
-        "root",
-        None,
-        crate::scope::template("admin").unwrap(),
-        1,
-    );
-    let admin_hash = h.call("org_admit", json!({"charter": admin_c})).unwrap()["hash"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    (h, root, admin_key, admin_hash)
-}
 
 // ===========================================================================
 // Hunt items (#1, #2, #4, #5, #6, #7, #8, #16)
@@ -141,49 +98,38 @@ fn hunt1_no_wildcard_sentinel_in_op_check() {
 /// `principal_tests::every_save_path_checks_the_name`).
 #[test]
 fn hunt2_proposal_accept_checks_org_ritual_scope() {
-    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
-    let reviewer_key = keys::generate();
-    let reviewer_c = make_charter(
-        &root,
-        &admin_key,
+    let org = OrgFixture::new("");
+    org.admit_summoner(
         "rev-scoped",
-        CharterKind::Summoner,
-        &reviewer_key,
-        Custody::Device,
-        "org-admin",
-        Some(admin_hash),
-        Scope {
-            rituals: vec!["allowed-*".into()],
-            grants: vec![],
-            rpc: vec!["propose_ritual".into(), "proposal_accept".into(), "inscribe".into()],
-        },
-        1,
+        scope(&["allowed-*"], &["propose_ritual", "proposal_accept", "inscribe"], vec![]),
     );
-    h.call("org_admit", json!({"charter": reviewer_c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     // Propose a ritual outside `allowed-*` and one inside `allowed-*`.
-    let denied_prop = h
+    let denied_prop = org
+        .home
         .core
         .dispatch_operator(
             "rev-scoped",
             None,
             "propose_ritual",
-            json!({"definition": pure_ritual_def("other-ritual").to_string()}),
+            json!({"definition": pure_ritual("other-ritual").to_string()}),
         )
         .unwrap();
-    let allowed_prop = h
+    let allowed_prop = org
+        .home
         .core
         .dispatch_operator(
             "rev-scoped",
             None,
             "propose_ritual",
-            json!({"definition": pure_ritual_def("allowed-one").to_string()}),
+            json!({"definition": pure_ritual("allowed-one").to_string()}),
         )
         .unwrap();
 
     // Accepting `other-ritual` is refused by `Act::Save`.
-    let err = h
+    let err = org
+        .home
         .core
         .dispatch_operator(
             "rev-scoped",
@@ -195,7 +141,8 @@ fn hunt2_proposal_accept_checks_org_ritual_scope() {
     assert_eq!(err.code, "not_authorized", "{err:?}");
 
     // Accepting `allowed-one` succeeds.
-    let ok = h
+    let ok = org
+        .home
         .core
         .dispatch_operator(
             "rev-scoped",
@@ -213,37 +160,22 @@ fn hunt2_proposal_accept_checks_org_ritual_scope() {
 /// `principal_tests::apply_uses_step_ritual_for_grants_and_principal`.
 #[test]
 fn hunt4_held_write_apply_uses_step_ritual_for_grants_and_principal() {
-    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
-    let op_key = keys::generate();
+    let org = OrgFixture::new("");
     // Charter grants `child-step` file.write on `/work`, NOT `root-flow`.
-    let op_c = make_charter(
-        &root,
-        &admin_key,
+    org.admit_summoner(
         "op-child",
-        CharterKind::Summoner,
-        &op_key,
-        Custody::Device,
-        "org-admin",
-        Some(admin_hash),
-        Scope {
-            rituals: vec!["root-flow".into(), "child-step".into()],
-            grants: vec![GrantPattern {
-                ritual: "child-step".into(),
-                reagent: "file".into(),
-                action: "write_text".into(),
-                on: BTreeMap::from([("root".into(), "/work".into())]),
-                into: BTreeMap::new(),
-            }],
-            rpc: vec!["invoke".into()],
-        },
-        1,
+        scope(
+            &["root-flow", "child-step"],
+            &["invoke"],
+            vec![grant_pat("child-step", "file", "write_text", &[("root", "/work")])],
+        ),
     );
-    h.call("org_admit", json!({"charter": op_c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     let need = crate::reagent::need("file", "write_text", &[("root", "/work")], &[]);
     let op = PrincipalId::Operator("op-child".into());
-    h.core
+    org.home
+        .core
         .authorize(
             &op,
             &Act::Op {
@@ -253,7 +185,8 @@ fn hunt4_held_write_apply_uses_step_ritual_for_grants_and_principal() {
             },
         )
         .expect("step ritual `child-step` must be authorized");
-    let err = h
+    let err = org
+        .home
         .core
         .authorize(
             &op,
@@ -275,25 +208,11 @@ fn hunt5_familiar_bound_as_canonical_principal_under_rbac() {
     let h = setup_mode_home(BaselineMode::Rbac);
     let out = h
         .core
-        .dispatch_as(
-            "familiar:fam",
-            "invoke",
-            json!({"target": "r-ok"}),
-        )
+        .dispatch_as("familiar:fam", "invoke", json!({"target": "r-ok"}))
         .unwrap();
     let summon_id = out["summon"].as_str().unwrap();
-    wait_run(&h, summon_id);
-    let principal_id: Option<String> = h
-        .core
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT principal_id FROM summons WHERE id=?1",
-            params![summon_id],
-            |r| r.get(0),
-        )
-        .unwrap();
+    h.wait_run(summon_id);
+    let (principal_id, _) = h.summon_principals(summon_id);
     assert_eq!(principal_id.as_deref(), Some("familiar:fam"));
 }
 
@@ -303,7 +222,7 @@ fn hunt5_familiar_bound_as_canonical_principal_under_rbac() {
 #[test]
 fn hunt6_pattern_matcher_used_across_allowed_and_children() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("deploy-child"), false);
+    h.inscribe_pure("deploy-child");
     h.call("familiar_new", json!({"name": "pat-fam"})).unwrap();
     {
         let db = h.core.db.lock().unwrap();
@@ -371,60 +290,25 @@ fn hunt6_pattern_matcher_used_across_allowed_and_children() {
 /// when org mode is active; `propose_ritual` authorizes via `Act::Rpc`.
 #[test]
 fn hunt7_propose_ritual_allowed_under_rbac_and_org_via_act_rpc() {
-    let h = Home::new("core:\n  owner_channel: key\n");
-    let root = keys::generate();
-    let admin_key = keys::generate();
-    let fam_key = keys::generate();
-    h.call("org_init", json!({"root_key": root.public().text()}))
-        .unwrap();
-    let admin_c = make_charter(
-        &root,
-        &root,
-        "org-admin",
-        CharterKind::Summoner,
-        &admin_key,
-        Custody::Device,
-        "root",
-        None,
-        crate::scope::template("admin").unwrap(),
-        1,
-    );
-    let admin_hash = h.call("org_admit", json!({"charter": admin_c})).unwrap()["hash"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let fam_c = make_charter(
-        &root,
-        &admin_key,
-        "proposer",
-        CharterKind::Familiar,
-        &fam_key,
-        Custody::Hosted,
-        "org-admin",
-        Some(admin_hash),
-        Scope {
-            rituals: vec!["draft-*".into()],
-            grants: vec![],
-            rpc: vec!["propose_ritual".into()],
-        },
-        1,
-    );
-    h.call("org_admit", json!({"charter": fam_c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    let org = OrgFixture::new("core:\n  owner_channel: key\n");
+    org.admit_familiar("proposer", scope(&["draft-*"], &["propose_ritual"], vec![]));
+    org.activate();
 
     // Familiar submits a proposal in org Active mode with `rbac.enforce: true`.
-    let prop = h
+    let prop = org
+        .home
         .core
         .dispatch_as(
             "familiar:proposer",
             "propose_ritual",
-            json!({"definition": pure_ritual_def("new-proposal").to_string()}),
+            json!({"definition": pure_ritual("new-proposal").to_string()}),
         )
         .expect("propose_ritual must succeed in org Active mode even with rbac.enforce: true");
     assert!(prop["id"].as_str().is_some());
 
     // Admin summoner can accept it.
-    let accepted = h
+    let accepted = org
+        .home
         .core
         .dispatch_operator(
             "org-admin",
@@ -524,11 +408,7 @@ fn n1_rbac_rpc_and_ritual_rows_retired_in_phase_2() {
     }
     // Every `scope_set` ritual and rpc entry actually takes effect immediately.
     h.call("operator_new", json!({"name": "scoped", "template": "author"})).unwrap();
-    let narrow = Scope {
-        rituals: vec!["deploy-*".into()],
-        grants: vec![],
-        rpc: vec!["rituals".into(), "invoke".into()],
-    };
+    let narrow = scope(&["deploy-*"], &["rituals", "invoke"], vec![]);
     h.call("scope_set", json!({"principal": "operator:scoped", "scope": narrow}))
         .unwrap();
     let op = PrincipalId::Operator("scoped".into());
@@ -590,35 +470,21 @@ fn n3_pact_callee_runs_in_rbac_and_org_mode() {
 /// `principal_tests::org_operator_run_rehearse_or_revive_needs_charter_ritual`).
 #[test]
 fn n4_org_run_checks_rehearse_revive_recast_and_rite_start() {
-    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
-    h.inscribe_def(pure_ritual_def("secret-ritual"), false);
-    let op_key = keys::generate();
-    let op_c = make_charter(
-        &root,
-        &admin_key,
+    let org = OrgFixture::new("");
+    org.home.inscribe_pure("secret-ritual");
+    org.admit_summoner(
         "narrow-op",
-        CharterKind::Summoner,
-        &op_key,
-        Custody::Device,
-        "org-admin",
-        Some(admin_hash),
-        Scope {
-            rituals: vec!["other-only".into()],
-            grants: vec![],
-            rpc: vec![
-                "rehearse".into(),
-                "revive".into(),
-                "recast".into(),
-                "audit_list".into(),
-            ],
-        },
-        1,
+        scope(
+            &["other-only"],
+            &["rehearse", "revive", "recast", "audit_list"],
+            vec![],
+        ),
     );
-    h.call("org_admit", json!({"charter": op_c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     // `rehearse` on `secret-ritual` is refused by `Act::Run`.
-    let reh_err = h
+    let reh_err = org
+        .home
         .core
         .dispatch_operator(
             "narrow-op",
@@ -630,7 +496,8 @@ fn n4_org_run_checks_rehearse_revive_recast_and_rite_start() {
     assert_eq!(reh_err.code, "not_authorized", "{reh_err:?}");
 
     // Start a run as `org-admin`, then try `revive` and `recast` as `narrow-op`.
-    let run = h
+    let run = org
+        .home
         .core
         .dispatch_operator(
             "org-admin",
@@ -640,16 +507,18 @@ fn n4_org_run_checks_rehearse_revive_recast_and_rite_start() {
         )
         .unwrap();
     let summon_id = run["summon"].as_str().unwrap();
-    wait_run(&h, summon_id);
+    org.home.wait_run(summon_id);
     // Mark interrupted so `revive` is eligible by state and reaches the authority check.
-    h.core
+    org.home
+        .core
         .db
         .lock()
         .unwrap()
         .execute("UPDATE summons SET outcome='interrupted' WHERE id=?1", params![summon_id])
         .unwrap();
 
-    let rev_err = h
+    let rev_err = org
+        .home
         .core
         .dispatch_operator(
             "narrow-op",
@@ -660,7 +529,8 @@ fn n4_org_run_checks_rehearse_revive_recast_and_rite_start() {
         .expect_err("revive outside charter rituals must be refused");
     assert_eq!(rev_err.code, "not_authorized", "{rev_err:?}");
 
-    let rec_err = h
+    let rec_err = org
+        .home
         .core
         .dispatch_operator(
             "narrow-op",
@@ -698,29 +568,11 @@ fn n5_org_reads_charter_checked_and_row_visibility_enforced() {
 /// across re-chartering, and `Act::Pact`/`Act::Attune` honor them in org mode.
 #[test]
 fn n6_org_admit_preserves_familiar_pact_and_attune_entries() {
-    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
-    let fam_key = keys::generate();
-    let fam_scope = Scope {
-        rituals: vec!["r-one".into()],
-        grants: vec![],
-        rpc: vec!["pact_call".into(), "attune.probe".into()],
-    };
-    let c1 = make_charter(
-        &root,
-        &admin_key,
-        "fam-n6",
-        CharterKind::Familiar,
-        &fam_key,
-        Custody::Hosted,
-        "org-admin",
-        Some(admin_hash.clone()),
-        fam_scope,
-        1,
-    );
-    h.call("org_admit", json!({"charter": c1})).unwrap();
+    let org = OrgFixture::new("");
+    let (fam_key, _) = org.admit_familiar("fam-n6", scope(&["r-one"], &["pact_call", "attune.probe"], vec![]));
     // Grant local pact and provider entries.
     {
-        let db = h.core.db.lock().unwrap();
+        let db = org.home.core.db.lock().unwrap();
         let mut row = super::principal::principal_row_in(&db, "familiar:fam-n6")
             .unwrap()
             .unwrap();
@@ -735,36 +587,38 @@ fn n6_org_admit_preserves_familiar_pact_and_attune_entries() {
 
     // Re-charter fam-n6 with seq 2 (new ritual list `r-two`).
     let c2 = make_charter(
-        &root,
-        &admin_key,
+        &org.root,
+        &org.admin,
         "fam-n6",
         CharterKind::Familiar,
         &fam_key,
         Custody::Hosted,
         "org-admin",
-        Some(admin_hash),
-        Scope {
-            rituals: vec!["r-two".into()],
-            grants: vec![],
-            rpc: vec!["pact_call".into(), "attune.probe".into()],
-        },
+        Some(org.admin_hash.clone()),
+        scope(&["r-two"], &["pact_call", "attune.probe"], vec![]),
         2,
     );
-    h.call("org_admit", json!({"charter": c2})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    org.admit_charter(c2);
+    org.activate();
 
     let fam = PrincipalId::Familiar("fam-n6".into());
-    h.core
+    org.home
+        .core
         .authorize(&fam, &Act::Pact { name: "p-keep" })
         .expect("pact:p-keep must survive org_admit re-charter");
-    h.core
+    org.home
+        .core
         .authorize(&fam, &Act::Attune { provider: "mock" })
         .expect("attune:mock must survive org_admit re-charter");
-    h.core
+    org.home
+        .core
         .authorize(&fam, &Act::Run { ritual: "r-two" })
         .expect("new charter ritual r-two is allowed");
     assert!(
-        h.core.authorize(&fam, &Act::Run { ritual: "r-one" }).is_err(),
+        org.home
+            .core
+            .authorize(&fam, &Act::Run { ritual: "r-one" })
+            .is_err(),
         "old ritual r-one replaced by seq 2 charter"
     );
 }
@@ -776,7 +630,7 @@ fn n6_org_admit_preserves_familiar_pact_and_attune_entries() {
 #[test]
 fn n7_run_checks_pinned_call_tree_in_every_mode() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("child-r"), false);
+    h.inscribe_pure("child-r");
     h.inscribe_def(
         json!({
             "ritual": "parent-r",
@@ -841,8 +695,6 @@ fn n8_pure_op_needs_no_principal_check_in_any_mode() {
 /// owner-only `grant_confirm` and `open_targets` / floor-lowering grants.
 #[test]
 fn n9_grant_confirm_and_open_targets_under_owner_key_channel_phase_2() {
-    use crate::envelope::{new_nonce, open_reply, seal_request};
-
     let h = Home::new("core:\n  owner_channel: key\n");
     let root_dir = h.root.join("notes");
     std::fs::create_dir_all(&root_dir).unwrap();
@@ -881,19 +733,7 @@ fn n9_grant_confirm_and_open_targets_under_owner_key_channel_phase_2() {
         .unwrap_err();
     assert_eq!(second_init.code, "not_authorized");
 
-    let signed_owner = |method: &str, params: Value| -> Result<Value, RpcErr> {
-        let nonce = new_nonce();
-        let frame = seal_request(
-            &owner_key,
-            &h.core.key.public().id(),
-            method,
-            &params,
-            now_ms(),
-            &nonce,
-        );
-        let reply = h.core.handle_signed(&frame);
-        open_reply(&reply, &h.core.key.public(), &nonce).unwrap()
-    };
+    let signed_owner = |method: &str, params: Value| h.signed_call(&owner_key, method, params);
 
     // 3. Signed owner key can inscribe an open-target ritual, grant with confirm: true
     //    and hold: never, replace it, and run grant_confirm.
@@ -980,7 +820,7 @@ fn n11_revoked_familiar_refused_on_revive_recast_and_apply() {
         )
         .unwrap();
     let summon_id = run["summon"].as_str().unwrap();
-    wait_run(&h, summon_id);
+    h.wait_run(summon_id);
     h.core
         .db
         .lock()
@@ -1017,7 +857,7 @@ fn n12_revive_does_not_borrow_original_authority() {
         )
         .unwrap();
     let orig_id = run["summon"].as_str().unwrap();
-    wait_run(&h, orig_id);
+    h.wait_run(orig_id);
     h.core
         .db
         .lock()
@@ -1028,18 +868,8 @@ fn n12_revive_does_not_borrow_original_authority() {
     // Owner revives familiar's run: principal_id = owner, on_behalf = familiar:fam.
     let revived = h.call("revive", json!({"summon": orig_id})).unwrap();
     let rev_id = revived["summon"].as_str().unwrap();
-    wait_run(&h, rev_id);
-    let (principal_id, on_behalf): (Option<String>, Option<String>) = h
-        .core
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
-            params![rev_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
+    h.wait_run(rev_id);
+    let (principal_id, on_behalf) = h.summon_principals(rev_id);
     assert_eq!(principal_id.as_deref(), Some("owner"));
     assert_eq!(on_behalf.as_deref(), Some("familiar:fam"));
 }
@@ -1352,7 +1182,7 @@ fn n14_separation_of_duties_preserved_on_petition_decide() {
         )
         .unwrap();
     let summon_id = run["summon"].as_str().unwrap();
-    wait_run(&h, summon_id);
+    h.wait_run(summon_id);
     let _ = &out_file;
     let pets = h.call("petitions", json!({"summon": summon_id})).unwrap();
     let pet_id = pets.as_array().unwrap()[0]["id"].as_str().unwrap();
@@ -1432,8 +1262,7 @@ fn n15_operators_refused_host_path_reads_on_inscribe_rite_start_and_reliquary_im
     assert_eq!(rite_err.code, "not_authorized", "{rite_err:?}");
 
     // 3. `reliquary_import` from a host file path (Task 6 minor 8).
-    let def: crate::ritual::Ritual =
-        serde_json::from_value(pure_ritual_def("pack-r")).unwrap();
+    let def: crate::ritual::Ritual = serde_json::from_value(pure_ritual("pack-r")).unwrap();
     let hash = crate::ritual::content_hash(&def);
     let manifest = crate::reliquary::PackManifest {
         format: crate::reliquary::PACK_FORMAT_V1,
@@ -1563,7 +1392,6 @@ fn presence_refusal_audit_for_authorized_and_unauthorized_callers() {
 #[test]
 fn ward_and_reliquary_peer_frames_have_own_checks() {
     let h = Home::new("");
-    let aud = h.core.key.public().id();
 
     // 1. Ward frame: `witness_head` allowed, `rituals` refused.
     let ward_key = keys::generate();
@@ -1573,19 +1401,13 @@ fn ward_and_reliquary_peer_frames_have_own_checks() {
     )
     .unwrap();
 
-    let n1 = new_nonce();
-    let ok_frame = seal_request(&ward_key, &aud, "witness_head", &json!({}), now_ms(), &n1);
-    let ok_reply = h.core.handle_signed(&ok_frame);
     assert!(
-        open_reply(&ok_reply, &h.core.key.public(), &n1).unwrap().is_ok(),
+        h.signed_call(&ward_key, "witness_head", json!({})).is_ok(),
         "ward witness_head should succeed"
     );
 
-    let n2 = new_nonce();
-    let bad_frame = seal_request(&ward_key, &aud, "rituals", &json!({}), now_ms(), &n2);
-    let bad_reply = h.core.handle_signed(&bad_frame);
-    let bad_err = open_reply(&bad_reply, &h.core.key.public(), &n2)
-        .unwrap()
+    let bad_err = h
+        .signed_call(&ward_key, "rituals", json!({}))
         .expect_err("ward must be refused non-witness methods");
     assert_eq!(bad_err.code, "not_authorized", "{bad_err:?}");
 
@@ -1601,28 +1423,15 @@ fn ward_and_reliquary_peer_frames_have_own_checks() {
     )
     .unwrap();
 
-    let n3 = new_nonce();
-    let cat_frame = seal_request(
-        &peer_key,
-        &aud,
-        "reliquary_catalog",
-        &json!({}),
-        now_ms(),
-        &n3,
-    );
-    let cat_reply = h.core.handle_signed(&cat_frame);
     assert!(
-        open_reply(&cat_reply, &h.core.key.public(), &n3).unwrap().is_ok(),
+        h.signed_call(&peer_key, "reliquary_catalog", json!({})).is_ok(),
         "pinned peer reliquary_catalog should succeed"
     );
 
     // Non-reliquary method from a peer-only key is refused (neither operator,
     // familiar, counterparty, nor ward).
-    let n4 = new_nonce();
-    let peer_bad_frame = seal_request(&peer_key, &aud, "rituals", &json!({}), now_ms(), &n4);
-    let peer_bad_reply = h.core.handle_signed(&peer_bad_frame);
-    let peer_bad_err = open_reply(&peer_bad_reply, &h.core.key.public(), &n4)
-        .unwrap()
+    let peer_bad_err = h
+        .signed_call(&peer_key, "rituals", json!({}))
         .expect_err("peer-only key must be refused non-reliquary methods");
     assert_eq!(peer_bad_err.exit, 4, "{peer_bad_err:?}");
 }
@@ -1688,7 +1497,7 @@ fn owner_single_owner_flows_unchanged() {
         .call("invoke", json!({"target": "owner-flow"}))
         .unwrap();
     let summon_id = run["summon"].as_str().unwrap();
-    wait_run(&h, summon_id);
+    h.wait_run(summon_id);
 
     // 5. `permit` (`petition_decide`)
     let pets = h.call("petitions", json!({"summon": summon_id})).unwrap();
@@ -1707,7 +1516,7 @@ fn owner_single_owner_flows_unchanged() {
         .unwrap();
     let revived = h.call("revive", json!({"summon": summon_id})).unwrap();
     let rev_id = revived["summon"].as_str().unwrap();
-    wait_run(&h, rev_id);
+    h.wait_run(rev_id);
 
     // 7. `session_bid`
     let sess = h
@@ -1990,27 +1799,11 @@ fn evaluate_baseline_row(
         }
         "rpc:grant_confirm" if mode == BaselineMode::Org => {
             // Task 4 ruling 71: org operator with `grant_confirm` in charter is allowed.
-            let (h_gc, root, admin_key, admin_hash) = setup_org_home_with_admin();
-            let op_key = keys::generate();
-            let op_c = make_charter(
-                &root,
-                &admin_key,
-                "op-gc",
-                CharterKind::Summoner,
-                &op_key,
-                Custody::Device,
-                "org-admin",
-                Some(admin_hash),
-                Scope {
-                    rituals: vec!["r-ok".into()],
-                    grants: vec![],
-                    rpc: vec!["grant_confirm".into()],
-                },
-                1,
-            );
-            h_gc.call("org_admit", json!({"charter": op_c})).unwrap();
-            h_gc.call("org_activate", json!({})).unwrap();
-            h_gc.core
+            let org = OrgFixture::new("");
+            org.admit_summoner("op-gc", scope(&["r-ok"], &["grant_confirm"], vec![]));
+            org.activate();
+            org.home
+                .core
                 .authorize(
                     &PrincipalId::Operator("op-gc".into()),
                     &Act::Rpc {
@@ -2138,23 +1931,21 @@ fn evaluate_baseline_row(
                 }),
                 false,
             );
-            let _g = PrincipalGuard::enter(PrincipalId::Agent);
-            h_uo.core
-                .dispatch(
-                    "invoke",
-                    json!({"target": "uo-r", "caller": "agent", "args": {"x": "bad"}}),
-                )
-                .is_ok()
+            h_uo.call_as(
+                PrincipalId::Agent,
+                "invoke",
+                json!({"target": "uo-r", "caller": "agent", "args": {"x": "bad"}}),
+            )
+            .is_ok()
         }
         "cassette_record_or_replay" => {
             // Agent is refused cassette record/replay (`core.rs`).
-            let _g = PrincipalGuard::enter(PrincipalId::Agent);
-            h.core
-                .dispatch(
-                    "invoke",
-                    json!({"target": "r-ok", "caller": "agent", "record": "/tmp/c.json"}),
-                )
-                .is_ok()
+            h.call_as(
+                PrincipalId::Agent,
+                "invoke",
+                json!({"target": "r-ok", "caller": "agent", "record": "/tmp/c.json"}),
+            )
+            .is_ok()
         }
         "liveness:revoked_or_expired_familiar" => {
             let h_l = setup_mode_home(BaselineMode::SingleOwner);
@@ -2259,7 +2050,7 @@ fn no_principal_gains_an_act_on_upgrade() {
 #[test]
 fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("c1-r"), false);
+    h.inscribe_pure("c1-r");
     h.call("familiar_new", json!({"name": "fam-c1"})).unwrap();
     h.call(
         "familiar_allow",
@@ -2274,7 +2065,7 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_run(&h, &s1);
+    h.wait_run(&s1);
     h.core
         .db
         .lock()
@@ -2290,18 +2081,8 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_run(&h, &s2);
-    let (p2, ob2): (Option<String>, Option<String>) = h
-        .core
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT principal_id, on_behalf FROM summons WHERE id=?1",
-            params![s2],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
+    h.wait_run(&s2);
+    let (p2, ob2) = h.summon_principals(&s2);
     assert_eq!(p2.as_deref(), Some("owner"));
     assert_eq!(ob2.as_deref(), Some("familiar:fam-c1"));
 
@@ -2332,7 +2113,7 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_run(&h, &s_job);
+    h.wait_run(&s_job);
     h.core
         .db
         .lock()
@@ -2348,18 +2129,8 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_run(&h, &s_job2);
-    let job_ob: Option<String> = h
-        .core
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT on_behalf FROM summons WHERE id=?1",
-            params![s_job2],
-            |r| r.get(0),
-        )
-        .unwrap();
+    h.wait_run(&s_job2);
+    let (_, job_ob) = h.summon_principals(&s_job2);
     assert_eq!(
         job_ob.as_deref(),
         Some("operator:alice"),
@@ -2377,7 +2148,7 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_run(&h, &s_rite);
+    h.wait_run(&s_rite);
     h.core
         .db
         .lock()
@@ -2393,18 +2164,8 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
         .as_str()
         .unwrap()
         .to_string();
-    wait_run(&h, &s_rite2);
-    let rite_ob: Option<String> = h
-        .core
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT on_behalf FROM summons WHERE id=?1",
-            params![s_rite2],
-            |r| r.get(0),
-        )
-        .unwrap();
+    h.wait_run(&s_rite2);
+    let (_, rite_ob) = h.summon_principals(&s_rite2);
     assert_eq!(
         rite_ob.as_deref(),
         Some("operator:bob"),
@@ -2420,7 +2181,7 @@ fn c1_revive_and_recast_preserve_on_behalf_multi_hop_and_job_rite() {
 #[test]
 fn c3_operators_refused_host_path_reads_on_six_additional_rpcs() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("c3-r"), false);
+    h.inscribe_pure("c3-r");
     h.call(
         "operator_add",
         json!({"name": "adm", "template": "admin", "key": keys::generate().public().text()}),
@@ -2479,45 +2240,32 @@ fn c4_subscribe_gated_by_authorize_rpc_refuses_agent() {
 
 #[test]
 fn c5_i9_org_visibility_filters_glean_pool_draws_jobs_rites_pacts_and_assay_compare() {
-    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    h.inscribe_def(pure_ritual_def("vis-r"), false);
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_pure("vis-r");
 
-    let alice_key = keys::generate();
-    let bob_key = keys::generate();
-    let vis_scope = Scope {
-        rituals: vec!["vis-r".into()],
-        grants: vec![],
-        rpc: vec![
-            "glean".into(),
-            "pool_draws".into(),
-            "job_status".into(),
-            "job_item".into(),
-            "rite_list".into(),
-            "rite_show".into(),
-            "rite_events".into(),
-            "pact_call_status".into(),
-            "pact_show".into(),
-            "pact_history".into(),
-            "pact_export".into(),
-            "assay_compare".into(),
+    let vis_scope = scope(
+        &["vis-r"],
+        &[
+            "glean",
+            "pool_draws",
+            "job_status",
+            "job_item",
+            "rite_list",
+            "rite_show",
+            "rite_events",
+            "pact_call_status",
+            "pact_show",
+            "pact_history",
+            "pact_export",
+            "assay_compare",
         ],
-    };
-    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
-        let c = make_charter(
-            &root,
-            &root,
-            name,
-            CharterKind::Summoner,
-            key,
-            Custody::Device,
-            "root",
-            None,
-            vis_scope.clone(),
-            1,
-        );
-        h.call("org_admit", json!({"charter": c})).unwrap();
+        vec![],
+    );
+    for name in ["alice", "bob"] {
+        org.admit_summoner(name, vis_scope.clone());
     }
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     // Seed Alice's records directly in SQLite.
     let now = now_ms();
@@ -2793,22 +2541,9 @@ fn c5_i9_org_visibility_filters_glean_pool_draws_jobs_rites_pacts_and_assay_comp
 #[test]
 fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("deploy-a"), false);
-    h.inscribe_def(pure_ritual_def("other-r"), false);
-    h.inscribe_def(
-        json!({
-            "ritual": "deploy-ts",
-            "reagents": {"data": {"select": ["merge"]}},
-            "mana": {"requests": 0, "time": "1m"},
-            "steps": [{
-                "id": "s",
-                "operation": "data.merge",
-                "arguments": {"left": {}, "right": {"ok": true}}
-            }],
-            "return": {"ok": true}
-        }),
-        false,
-    );
+    h.inscribe_pure("deploy-a");
+    h.inscribe_pure("other-r");
+    h.inscribe_pure("deploy-ts");
     h.call("familiar_new", json!({"name": "wild-fam"})).unwrap();
     {
         let db = h.core.db.lock().unwrap();
@@ -2928,33 +2663,15 @@ fn i1_dispatch_as_and_drill_touchstone_use_authorize_wildcards() {
 
 #[test]
 fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
-    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
-    h.inscribe_def(pure_ritual_def("chartered-child"), false);
-    h.inscribe_def(pure_ritual_def("stale-child"), false);
-
-    let fam_key = keys::generate();
-    let fam_charter = make_charter(
-        &root,
-        &admin_key,
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_pure("chartered-child");
+    h.inscribe_pure("stale-child");
+    org.admit_familiar(
         "org-fam",
-        CharterKind::Familiar,
-        &fam_key,
-        Custody::Device,
-        "org-admin",
-        Some(admin_hash),
-        Scope {
-            rituals: vec!["chartered-child".into()],
-            grants: vec![],
-            rpc: vec![
-                "compile".into(),
-                "propose_ritual".into(),
-                "drill_draft".into(),
-            ],
-        },
-        1,
+        scope(&["chartered-child"], &["compile", "propose_ritual", "drill_draft"], vec![]),
     );
-    h.call("org_admit", json!({"charter": fam_charter})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     let draft_for = |child: &str| {
         json!({
@@ -3023,7 +2740,7 @@ fn i2_org_familiar_compile_propose_drill_draft_consult_charter() {
 #[test]
 fn i3_rite_touchstone_and_assay_gates_enforce_starter_authority() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("i3-stage"), false);
+    h.inscribe_pure("i3-stage");
     h.inscribe_def(
         json!({
             "ritual": "i3-ts",
@@ -3145,7 +2862,7 @@ fn i3_rite_touchstone_and_assay_gates_enforce_starter_authority() {
 #[test]
 fn i4_drill_inline_sandbox_refuses_non_owner_operators() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("i4-r"), false);
+    h.inscribe_pure("i4-r");
     h.call(
         "operator_add",
         json!({"name": "adm", "template": "admin", "key": keys::generate().public().text()}),
@@ -3178,46 +2895,20 @@ fn i4_drill_inline_sandbox_refuses_non_owner_operators() {
 
 #[test]
 fn i5_session_bid_routes_through_authorize_and_binds_principal_id() {
-    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    let op_key = keys::generate();
-    let op_scope = Scope {
-        rituals: vec!["*".into()],
-        grants: vec![
-            GrantPattern {
-                ritual: "*".into(),
-                reagent: "model".into(),
-                action: "call".into(),
-                on: BTreeMap::new(),
-                into: BTreeMap::new(),
-            },
-            GrantPattern {
-                ritual: "*".into(),
-                reagent: "model".into(),
-                action: "mock/keyword".into(),
-                on: BTreeMap::new(),
-                into: BTreeMap::new(),
-            },
-        ],
-        rpc: vec![
-            "session_open".into(),
-            "session_list".into(),
-            "session_bid".into(),
-        ],
-    };
-    let c = make_charter(
-        &root,
-        &root,
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    org.admit_summoner(
         "sess-op",
-        CharterKind::Summoner,
-        &op_key,
-        Custody::Device,
-        "root",
-        None,
-        op_scope,
-        1,
+        scope(
+            &["*"],
+            &["session_open", "session_list", "session_bid"],
+            vec![
+                grant_pat("*", "model", "call", &[]),
+                grant_pat("*", "model", "mock/keyword", &[]),
+            ],
+        ),
     );
-    h.call("org_admit", json!({"charter": c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     let opened = h
         .core
@@ -3256,51 +2947,15 @@ fn i5_session_bid_routes_through_authorize_and_binds_principal_id() {
 
 #[test]
 fn i6_dataset_export_and_audit_export_file_principal_keyed() {
-    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    let op_key = keys::generate();
+    let org = OrgFixture::new("");
+    let h = &org.home;
     // Charter grants ONLY dataset_export + audit_export (no audit_* see-all for dataset_export).
-    let ds_only_key = keys::generate();
-    let ds_only_c = make_charter(
-        &root,
-        &root,
-        "ds-only",
-        CharterKind::Summoner,
-        &ds_only_key,
-        Custody::Device,
-        "root",
-        None,
-        Scope {
-            rituals: vec![],
-            grants: vec![],
-            rpc: vec!["dataset_export".into()],
-        },
-        1,
-    );
-    h.call("org_admit", json!({"charter": ds_only_c})).unwrap();
-
-    let c = make_charter(
-        &root,
-        &root,
+    org.admit_summoner("ds-only", scope(&[], &["dataset_export"], vec![]));
+    org.admit_summoner(
         "exp-op",
-        CharterKind::Summoner,
-        &op_key,
-        Custody::Device,
-        "root",
-        None,
-        Scope {
-            rituals: vec![],
-            grants: vec![],
-            rpc: vec![
-                "dataset_export".into(),
-                "audit_export".into(),
-                "audit_verify".into(),
-                "chain_verify".into(),
-            ],
-        },
-        1,
+        scope(&[], &["dataset_export", "audit_export", "audit_verify", "chain_verify"], vec![]),
     );
-    h.call("org_admit", json!({"charter": c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     // I6a: chartered org summoner with only Rpc("dataset_export") (no Admin role)
     // is refused host-file dataset_export, restoring master's decision.
@@ -3341,37 +2996,19 @@ fn i6_dataset_export_and_audit_export_file_principal_keyed() {
 
 #[test]
 fn r_rite_write_methods_and_job_retry_enforce_visibility() {
-    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    h.inscribe_def(pure_ritual_def("rr-r"), false);
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_pure("rr-r");
 
-    let alice_key = keys::generate();
-    let bob_key = keys::generate();
-    let scope = Scope {
-        rituals: vec!["rr-r".into()],
-        grants: vec![],
-        rpc: vec![
-            "rite_advance".into(),
-            "rite_falsify".into(),
-            "rite_assert".into(),
-            "job_retry".into(),
-        ],
-    };
-    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
-        let c = make_charter(
-            &root,
-            &root,
-            name,
-            CharterKind::Summoner,
-            key,
-            Custody::Device,
-            "root",
-            None,
-            scope.clone(),
-            1,
-        );
-        h.call("org_admit", json!({"charter": c})).unwrap();
+    let s = scope(
+        &["rr-r"],
+        &["rite_advance", "rite_falsify", "rite_assert", "job_retry"],
+        vec![],
+    );
+    for name in ["alice", "bob"] {
+        org.admit_summoner(name, s.clone());
     }
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     let now = now_ms();
     {
@@ -3480,28 +3117,12 @@ fn r_rite_write_methods_and_job_retry_enforce_visibility() {
 
 #[test]
 fn i7_dispatch_operator_no_stale_org_allows_before_authorize_rpc() {
-    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    h.inscribe_def(pure_ritual_def("r-ok"), false);
-    h.inscribe_def(pure_ritual_def("r-denied"), false);
-    let op_key = keys::generate();
-    let c = make_charter(
-        &root,
-        &root,
-        "op-i7",
-        CharterKind::Summoner,
-        &op_key,
-        Custody::Device,
-        "root",
-        None,
-        Scope {
-            rituals: vec!["r-ok".into()],
-            grants: vec![],
-            rpc: vec!["invoke".into()],
-        },
-        1,
-    );
-    h.call("org_admit", json!({"charter": c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_pure("r-ok");
+    h.inscribe_pure("r-denied");
+    org.admit_summoner("op-i7", scope(&["r-ok"], &["invoke"], vec![]));
+    org.activate();
 
     let before = super::principal::authorize_calls();
     let err = h
@@ -3567,12 +3188,12 @@ fn i8_agent_socket_parity_allows_ping_and_routes_through_authorize_rpc() {
 #[test]
 fn minor1_resolve_summon_id_fails_closed_on_unparseable_owner() {
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("m1-r"), false);
+    h.inscribe_pure("m1-r");
     let sid = h.call("invoke", json!({"target": "m1-r"})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    wait_run(&h, &sid);
+    h.wait_run(&sid);
     let err = h
         .core
         .resolve_summon_id(&sid, Some("garbage:not-a-principal"))
@@ -3582,34 +3203,13 @@ fn minor1_resolve_summon_id_fails_closed_on_unparseable_owner() {
 
 #[test]
 fn rebase2_did_you_mean_suggestions_never_leak_hidden_rites() {
-    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    let alice_key = keys::generate();
-    let bob_key = keys::generate();
-    let scope = Scope {
-        rituals: vec![],
-        grants: vec![],
-        rpc: vec![
-            "rite_show".into(),
-            "rite_events".into(),
-            "rite_advance".into(),
-        ],
-    };
-    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
-        let c = make_charter(
-            &root,
-            &root,
-            name,
-            CharterKind::Summoner,
-            key,
-            Custody::Device,
-            "root",
-            None,
-            scope.clone(),
-            1,
-        );
-        h.call("org_admit", json!({"charter": c})).unwrap();
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    let s = scope(&[], &["rite_show", "rite_events", "rite_advance"], vec![]);
+    for name in ["alice", "bob"] {
+        org.admit_summoner(name, s.clone());
     }
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     let now = now_ms();
     {
@@ -3666,8 +3266,9 @@ fn rebase2_did_you_mean_suggestions_never_leak_hidden_rites() {
 
 #[test]
 fn owner_only_handler_checks_refuse_non_owner_principal_without_actor_guard() {
-    let (h, _root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    h.call("org_activate", json!({})).unwrap();
+    let org = OrgFixture::new("");
+    org.activate();
+    let h = &org.home;
 
     let dir = h.root.join("owner-only-direct");
     let sub_dir = dir.join("sub");
@@ -3882,29 +3483,12 @@ fn phase2_child_wider_than_parent_refused_and_ancestor_revoke_stops_descendant()
 
 #[test]
 fn phase2_chartered_signed_fields_protected_from_scope_set_and_familiar_allow() {
-    let (h, root, admin_key, admin_hash) = setup_org_home_with_admin();
-    h.inscribe_def(pure_ritual_def("r-one"), false);
-    h.inscribe_def(pure_ritual_def("r-two"), false);
-
-    let fam_key = keys::generate();
-    let fam_c = make_charter(
-        &root,
-        &admin_key,
-        "chartered-fam",
-        CharterKind::Familiar,
-        &fam_key,
-        Custody::Hosted,
-        "org-admin",
-        Some(admin_hash),
-        Scope {
-            rituals: vec!["r-one".into()],
-            grants: vec![],
-            rpc: vec![],
-        },
-        1,
-    );
-    h.call("org_admit", json!({"charter": fam_c})).unwrap();
-    h.call("org_activate", json!({})).unwrap();
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_pure("r-one");
+    h.inscribe_pure("r-two");
+    org.admit_familiar("chartered-fam", scope(&["r-one"], &[], vec![]));
+    org.activate();
 
     // 1. `scope_set` cannot touch signed fields (`rituals`, `grants`, `rpc`) on a chartered principal.
     let err_scope = h
@@ -3961,36 +3545,6 @@ fn phase2_chartered_signed_fields_protected_from_scope_set_and_familiar_allow() 
 
 #[test]
 fn phase2_mid_run_familiar_disallow_stops_in_flight_run_outside_org_mode() {
-    use crate::io::{Io, Live};
-
-    struct DisallowAfterFirstOp {
-        on_first: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    }
-    impl Io for DisallowAfterFirstOp {
-        fn chat(
-            &self,
-            base_url: &str,
-            model: &str,
-            step: &str,
-            req: crate::backend::ChatReq,
-        ) -> Result<crate::backend::ChatResp, String> {
-            Live.chat(base_url, model, step, req)
-        }
-        fn call(
-            &self,
-            root: Option<&str>,
-            operation: &str,
-            args: &Value,
-            auth: &crate::reagent::Authority,
-        ) -> Result<Value, crate::reagent::Fail> {
-            let res = Live.call(root, operation, args, auth);
-            if let Some(cb) = self.on_first.lock().unwrap().take() {
-                cb();
-            }
-            res
-        }
-    }
-
     let h = Home::new("");
     let out_dir = h.root.join("midrun-disallow");
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -4030,16 +3584,14 @@ fn phase2_mid_run_familiar_disallow_stops_in_flight_run_outside_org_mode() {
     .unwrap();
 
     let core_cb = h.core.clone();
-    let io = std::sync::Arc::new(DisallowAfterFirstOp {
-        on_first: std::sync::Mutex::new(Some(Box::new(move || {
-            let _owner = PrincipalGuard::enter(PrincipalId::Owner);
-            core_cb
-                .dispatch(
-                    "familiar_disallow",
-                    json!({"name": "runner-fam", "rituals": ["two-writes"]}),
-                )
-                .unwrap();
-        }))),
+    let io = HookAfterFirstOp::new(move || {
+        let _owner = PrincipalGuard::enter(PrincipalId::Owner);
+        core_cb
+            .dispatch(
+                "familiar_disallow",
+                json!({"name": "runner-fam", "rituals": ["two-writes"]}),
+            )
+            .unwrap();
     });
 
     let _fam = PrincipalGuard::enter(PrincipalId::Familiar("runner-fam".into()));
@@ -4183,7 +3735,7 @@ fn p0_1_reliquary_export_enforces_write_path_and_allows_inline() {
     use std::os::unix::fs::PermissionsExt;
 
     let h = Home::new("");
-    h.inscribe_def(pure_ritual_def("pack-r"), false);
+    h.inscribe_pure("pack-r");
     h.call("reliquary_publish", json!({"ritual": "pack-r"}))
         .unwrap();
 
@@ -4286,32 +3838,28 @@ fn p0_1_reliquary_export_enforces_write_path_and_allows_inline() {
 fn p0_1_pact_export_hidden_not_found_and_visible_enforces_write_path() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
-    h.inscribe_def(pure_ritual_def("pe-r"), false);
+    let org = OrgFixture::new("");
+    let h = &org.home;
+    h.inscribe_pure("pe-r");
 
-    let alice_key = keys::generate();
-    let bob_key = keys::generate();
-    let scope = Scope {
-        rituals: vec!["pe-r".into()],
-        grants: vec![],
-        rpc: vec!["pact_export".into(), "pact_show".into()],
-    };
-    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
+    let s = scope(&["pe-r"], &["pact_export", "pact_show"], vec![]);
+    for name in ["alice", "bob"] {
+        let key = keys::generate();
         let c = make_charter(
-            &root,
-            &root,
+            &org.root,
+            &org.root,
             name,
             CharterKind::Summoner,
-            key,
+            &key,
             Custody::Device,
             "root",
             None,
-            scope.clone(),
+            s.clone(),
             1,
         );
-        h.call("org_admit", json!({"charter": c})).unwrap();
+        org.admit_charter(c);
     }
-    h.call("org_activate", json!({})).unwrap();
+    org.activate();
 
     let now = now_ms();
     let peer_key = keys::generate();

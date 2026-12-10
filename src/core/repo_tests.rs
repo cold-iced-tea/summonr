@@ -113,7 +113,7 @@ fn exec_effect_needs_write_grant() {
         let started = h.core.dispatch_operator(
             "limited", Some("agent_runner"), "invoke", json!({"target":"run-trial"}),
         ).unwrap();
-        h.call("wait", json!({"summon":started["summon"],"timeout_ms":5000})).unwrap()
+        h.wait_run(started["summon"].as_str().unwrap())
     };
     let denied = run();
     assert!(!f.main().join("trial-marker").exists(), "read permission ran the configured command");
@@ -322,13 +322,12 @@ fn familiar_can_land_via_signed_call() {
     h.call("familiar_new", json!({"name": "claude"})).unwrap();
     h.call("familiar_allow", json!({"name": "claude", "rituals": ["land-branch"]})).unwrap();
     let key = crate::keys::load(&h.core.paths.config.join("familiars/claude.key")).unwrap();
-    let send = |method: &str, params: Value| {
-        let nonce = crate::envelope::new_nonce();
-        let frame = crate::envelope::seal_request(&key, &h.core.key.public().id(), method, &params, now_ms(), &nonce);
-        crate::envelope::open_reply(&h.core.handle_signed(&frame), &h.core.key.public(), &nonce).unwrap()
-    };
-    let started = send("invoke", json!({"target": "land-branch", "args": {"repo": "demo", "branch": "feature"}})).unwrap();
-    let done = send("wait", json!({"summon": started["summon"], "timeout_ms": 20000})).unwrap();
+    let started = h
+        .signed_call(&key, "invoke", json!({"target": "land-branch", "args": {"repo": "demo", "branch": "feature"}}))
+        .unwrap();
+    let done = h
+        .signed_call(&key, "wait", json!({"summon": started["summon"], "timeout_ms": 20000}))
+        .unwrap();
     assert_eq!(done["outcome"], "returned", "{done}");
     assert_eq!(sh(&f.origin(), &["rev-parse", "master"]), head(&f.feature(), "HEAD"));
 }
@@ -380,13 +379,12 @@ fn familiar_runs_the_whole_lifecycle() {
     h.call("familiar_allow", json!({"name": "claude", "rituals": ["start-branch", "commit-work", "land-branch", "clean-merged"]})).unwrap();
     let key = crate::keys::load(&h.core.paths.config.join("familiars/claude.key")).unwrap();
     let run = |ritual: &str, args: Value| {
-        let send = |method: &str, params: Value| {
-            let nonce = crate::envelope::new_nonce();
-            let frame = crate::envelope::seal_request(&key, &h.core.key.public().id(), method, &params, now_ms(), &nonce);
-            crate::envelope::open_reply(&h.core.handle_signed(&frame), &h.core.key.public(), &nonce).unwrap()
-        };
-        let started = send("invoke", json!({"target": ritual, "args": args})).unwrap();
-        let done = send("wait", json!({"summon": started["summon"], "timeout_ms": 20000})).unwrap();
+        let started = h
+            .signed_call(&key, "invoke", json!({"target": ritual, "args": args}))
+            .unwrap();
+        let done = h
+            .signed_call(&key, "wait", json!({"summon": started["summon"], "timeout_ms": 20000}))
+            .unwrap();
         assert_eq!(done["outcome"], "returned", "{ritual}: {done}");
         done
     };

@@ -1,11 +1,11 @@
 use super::*;
+use super::test_home::Home;
 
 #[test]
 fn attune_refuses_unpriced_with_cost_limit() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let core = Core::open(p).unwrap();
-    let error = core
+    let h = Home::new("");
+    let error = h
+        .core
         .attune_model(
             "openai/unpriced-attune-test",
             Mana {
@@ -19,14 +19,14 @@ fn attune_refuses_unpriced_with_cost_limit() {
         .unwrap_err();
     assert!(error.message.contains("pricing:"), "{error:?}");
     assert!(error.message.contains("cost limit"), "{error:?}");
-    assert_eq!(core.dispatch("ping", json!({})).unwrap()["ended"], 0);
+    assert_eq!(h.call("ping", json!({})).unwrap()["ended"], 0);
 }
 
 #[test]
 fn attune_rpc_refuses_familiars_before_dispatch() {
-    let (_temp, p) = paths();
-    let core = Core::open(p).unwrap();
-    let error = core
+    let h = Home::new("");
+    let error = h
+        .core
         .dispatch("attune.probe", json!({"model": "ollama/test", "familiar": "agent"}))
         .unwrap_err();
     assert_eq!(error.exit, 4, "{error:?}");
@@ -76,17 +76,16 @@ fn install_job_ritual(c: &Core, version: u32) {
 }
 #[test]
 fn concurrent_job_workers_execute_pinned_ritual_and_account_for_every_item() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    install_job_ritual(&c, 1);
+    let h = Home::new("");
+    let c = &h.core;
+    install_job_ritual(c, 1);
     let items:Vec<_>=(0..16).map(|i|json!({"id":format!("receipt-{i}"),"version":"snapshot-1","args":{"text":"{\"amounts_minor\":[100,25]}"}})).collect();
-    c.dispatch(
+    h.call(
         "job_create",
         json!({"job":"receipts","ritual":"total-receipt","items":items}),
     )
     .unwrap();
-    install_job_ritual(&c, 2);
+    install_job_ritual(c, 2);
     let barrier = Arc::new(std::sync::Barrier::new(3));
     let handles: Vec<_> = (0..2)
         .map(|_| {
@@ -104,15 +103,15 @@ fn concurrent_job_workers_execute_pinned_ritual_and_account_for_every_item() {
         })
         .collect();
     barrier.wait();
-    for h in handles {
-        let v = h.join().unwrap();
+    for th in handles {
+        let v = th.join().unwrap();
         assert_eq!(v["attempted"], 8);
         for item in v["items"].as_array().unwrap() {
             assert_eq!(item["committed"], true);
             assert_eq!(item["record"]["result"]["total_minor"], 125);
         }
     }
-    let status = c.dispatch("job_status", json!({"job":"receipts"})).unwrap();
+    let status = h.call("job_status", json!({"job":"receipts"})).unwrap();
     assert_eq!(status["counts"]["done"], 16);
     let db = c.db.lock().unwrap();
     let (n, requests): (i64, i64) = db
@@ -130,26 +129,25 @@ fn concurrent_job_workers_execute_pinned_ritual_and_account_for_every_item() {
         .unwrap();
     assert_eq!(attempts, 16);
     drop(db);
-    assert!(c
-        .dispatch(
+    assert!(h
+        .call(
             "job_create",
             json!({"job":"receipts","ritual":"total-receipt","items":items})
         )
         .is_err());
-    assert!(c
-        .dispatch(
+    assert!(h
+        .call(
             "job_work",
             json!({"job":"receipts","count":1,"owner":"fake"})
         )
         .is_err());
-    drop(c);
 }
 #[test]
 fn jobs_reject_writes_and_unbounded_inference() {
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    install(&c);
-    assert!(c
+    let h = Home::new("");
+    install(&h.core);
+    assert!(h
+        .core
         .dispatch(
             "job_create",
             json!({"job":"bad","ritual":"test","items":[{"id":"1","version":"1","args":{}}]})
@@ -158,7 +156,6 @@ fn jobs_reject_writes_and_unbounded_inference() {
     assert!(reagent::check_job_effect(true, "idempotent write").is_err());
     assert!(reagent::check_job_effect(true, "read").is_ok());
     assert!(reagent::check_job_effect(true, "pure").is_ok());
-    drop(c);
 }
 
 #[test]
@@ -185,12 +182,11 @@ fn second_core_cannot_recover_live_runs() {
 }
 #[test]
 fn storage_failure_blocks_new_execution() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    install(&c);
+    let h = Home::new("");
+    let c = &h.core;
+    install(c);
     c.db.lock().unwrap().execute_batch("CREATE TRIGGER no_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'injected disk failure'); END;").unwrap();
-    assert!(c.invoke(json!({"target":"test"})).is_err());
+    assert!(h.call("invoke", json!({"target":"test"})).is_err());
     assert!(c.storage_health().is_err());
     let n: i64 =
         c.db.lock()
@@ -200,12 +196,11 @@ fn storage_failure_blocks_new_execution() {
             })
             .unwrap();
     assert_eq!(n, 0);
-    drop(c);
 }
 #[test]
 fn terminal_event_and_state_commit_together() {
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
+    let h = Home::new("");
+    let c = &h.core;
     c.insert_summon(
         "live",
         None,
@@ -239,45 +234,38 @@ fn terminal_event_and_state_commit_together() {
             )
             .unwrap();
     assert_eq!(n, 0);
-    drop(c);
 }
 #[test]
 fn idempotent_submission_reuses_run_and_rejects_changed_inputs() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    install(&c);
+    let h = Home::new("");
+    install(&h.core);
     let request = json!({"target":"test","idempotency_key":"task-1"});
-    let first = c.invoke(request.clone()).unwrap();
-    let again = c.invoke(request.clone()).unwrap();
+    let first = h.call("invoke", request.clone()).unwrap();
+    let again = h.call("invoke", request.clone()).unwrap();
     assert_eq!(first["summon"], again["summon"]);
     assert_eq!(first["warnings"], again["warnings"]);
     assert_eq!(again["reused"], true);
-    assert!(c
-        .invoke(json!({"target":"test","idempotency_key":"task-1","args":{"new":1}}))
+    assert!(h
+        .call("invoke", json!({"target":"test","idempotency_key":"task-1","args":{"new":1}}))
         .is_err());
-    let id = first["summon"].as_str().unwrap();
-    c.wait(json!({"summon":id,"timeout_ms":2000})).unwrap();
-    drop(c);
-    let c = Core::open(p.clone()).unwrap();
-    assert_eq!(c.invoke(request).unwrap()["summon"], id);
+    let id = first["summon"].as_str().unwrap().to_string();
+    h.wait_run(&id);
+    let h = h.restart();
+    assert_eq!(h.call("invoke", request).unwrap()["summon"], id);
     // Repeated replay invocations also preserve the initial warnings from summon.start.
-    let c_path = p.state.join("empty-cassette.json");
+    let c_path = h.core.paths.state.join("empty-cassette.json");
     std::fs::write(&c_path, r#"{"cassette_version":1,"entries":[]}"#).unwrap();
     let rep_req = json!({"target":"test","idempotency_key":"task-replay","replay":c_path.to_str().unwrap()});
-    let r1 = c.invoke(rep_req.clone()).unwrap();
-    let r2 = c.invoke(rep_req).unwrap();
+    let r1 = h.call("invoke", rep_req.clone()).unwrap();
+    let r2 = h.call("invoke", rep_req).unwrap();
     assert_eq!(r1["warnings"], json!(["drift not checked during replay"]));
     assert_eq!(r2["warnings"], r1["warnings"]);
     assert_eq!(r2["reused"], true);
-    drop(c);
 }
 #[test]
 fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let id = c.propose(
+    let h = Home::new("");
+    let id = h.core.propose(
         "s",
         "r",
         "move",
@@ -294,40 +282,38 @@ fn duplicate_petitions_do_not_execute_and_claims_recover_unknown() {
         None,
         &[],
     ).unwrap();
-    assert!(c
-        .petition_decide(json!({"ids":[id,id],"permit":true}))
+    assert!(h
+        .call("petition_decide", json!({"ids":[id,id],"permit":true}))
         .is_err());
     assert_eq!(
-        c.dispatch("petitions", json!({}))
+        h.call("petitions", json!({}))
             .unwrap()
             .as_array()
             .unwrap()
             .len(),
         1
     );
-    c.db.lock()
+    h.core.db.lock()
         .unwrap()
         .execute("UPDATE petitions SET status='executing'", [])
         .unwrap();
-    drop(c);
-    let c = Core::open(p.clone()).unwrap();
+    let h = h.restart();
     assert_eq!(
-        c.dispatch("petitions", json!({"status":"unknown"}))
+        h.call("petitions", json!({"status":"unknown"}))
             .unwrap()
             .as_array()
             .unwrap()
             .len(),
         1
     );
-    assert!(c
-        .petition_decide(json!({"ids":[id],"permit":true}))
+    assert!(h
+        .call("petition_decide", json!({"ids":[id],"permit":true}))
         .is_err());
-    drop(c);
 }
 #[test]
 fn concurrent_decisions_claim_once() {
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
+    let h = Home::new("");
+    let c = &h.core;
     let id = c.propose(
         "s",
         "r",
@@ -368,14 +354,13 @@ fn concurrent_decisions_claim_once() {
             .count(),
         1
     );
-    drop(c);
 }
 #[test]
 fn caller_hash_and_limits_are_checked_without_inference() {
     let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    install(&c);
+    let h = Home::new("");
+    let c = &h.core;
+    install(c);
     assert!(c
         .resolve(&serde_json::from_value(json!({"target":"test","expected_hash":"wrong"})).unwrap())
         .is_err());
@@ -389,14 +374,11 @@ fn caller_hash_and_limits_are_checked_without_inference() {
         .unwrap();
     assert_eq!(r.def.mana.requests, Some(0));
     assert_eq!(r.def.mana.tokens, Some(10));
-    drop(c);
 }
 
 #[test]
 fn malformed_rpc_fields_never_default_into_actions() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
+    let h = Home::new("");
     let bad = vec![
         ("invoke", json!({"targte":"test"})),
         ("invoke", json!({"target":"test","typo":1})),
@@ -443,56 +425,51 @@ fn malformed_rpc_fields_never_default_into_actions() {
         ("shutdown", json!({"force":"yes"})),
     ];
     for (method, params) in bad {
-        let e = c.dispatch(method, params).unwrap_err();
+        let e = h.call(method, params).unwrap_err();
         assert_eq!(e.exit, 2, "{method}: {e:?}");
     }
-    assert!(!c.stop.load(Ordering::SeqCst));
+    assert!(!h.core.stop.load(Ordering::SeqCst));
     assert_eq!(
-        c.db.lock()
+        h.core.db.lock()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM summons", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         0
     );
-    drop(c);
 }
 
 #[test]
 fn corrupt_storage_is_an_error_not_an_empty_result() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    install(&c);
-    c.db.lock()
+    let h = Home::new("");
+    install(&h.core);
+    h.core.db.lock()
         .unwrap()
         .execute("UPDATE rituals SET def='not json'", [])
         .unwrap();
     assert_eq!(
-        c.dispatch("ritual_read", json!({"name":"test"}))
+        h.call("ritual_read", json!({"name":"test"}))
             .unwrap_err()
             .code,
         "storage_failed"
     );
-    c.db.lock()
+    h.core.db.lock()
         .unwrap()
         .execute("DROP TABLE summons", [])
         .unwrap();
     assert_eq!(
-        c.dispatch("list", json!({})).unwrap_err().code,
+        h.call("list", json!({})).unwrap_err().code,
         "storage_failed"
     );
     assert_eq!(
-        c.dispatch("ping", json!({})).unwrap_err().code,
+        h.call("ping", json!({})).unwrap_err().code,
         "storage_failed"
     );
-    drop(c);
 }
 
 #[test]
 fn cancellation_is_visible_until_terminal_outcome() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
+    let h = Home::new("");
+    let c = &h.core;
     c.insert_summon(
         "waiting",
         None,
@@ -512,7 +489,7 @@ fn cancellation_is_visible_until_terminal_outcome() {
         c.summon("waiting").unwrap()["cancellation_requested"],
         false
     );
-    c.dispatch("cancel", json!({"summon":"waiting"})).unwrap();
+    h.call("cancel", json!({"summon":"waiting"})).unwrap();
     let record = c.summon("waiting").unwrap();
     assert_eq!(record["cancellation_requested"], true);
     assert_ne!(record["status"], "ended");
@@ -527,7 +504,6 @@ fn cancellation_is_visible_until_terminal_outcome() {
         c.summon("waiting").unwrap()["cancellation_requested"],
         false
     );
-    drop(c);
 }
 
 #[test]
@@ -664,9 +640,6 @@ impl crate::io::Io for CannedChat {
 
 #[test]
 fn replaying_an_ollama_model_run_makes_no_backend_requests() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    std::fs::create_dir_all(&p.config).unwrap();
     // A listener that counts connections stands in for the model backend.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -687,12 +660,9 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
             );
         }
     });
-    std::fs::write(
-        p.config.join("config.yaml"),
-        format!("ollama_url: http://127.0.0.1:{port}\n"),
-    )
-    .unwrap();
-    let c = Core::open(p.clone()).unwrap();
+    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
+    let h = Home::new(&format!("ollama_url: http://127.0.0.1:{port}\n"));
+    let c = &h.core;
     let def: Ritual = serde_json::from_value(json!({"ritual":"talk","model":"ollama/qwen3:4b","steps":[{"id":"say","model":{"prompt":"hi"}}],"return":{"said":"${steps.say.output}"}})).unwrap();
     c.db.lock()
         .unwrap()
@@ -704,7 +674,7 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
             ],
         )
         .unwrap();
-    let cassette = p.config.join("talk.json");
+    let cassette = c.paths.config.join("talk.json");
     // Record against a canned Io (this live-style run may touch the listener).
     let spec: Spec = decode(json!({"target":"talk"})).unwrap();
     let rec = crate::io::Recording::new(Arc::new(CannedChat), cassette.clone()).unwrap();
@@ -722,8 +692,8 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
     let before = hits.load(Ordering::SeqCst);
     assert!(before > 0, "the recording run should have unloaded the model");
 
-    let started = c
-        .dispatch(
+    let started = h
+        .call(
             "invoke",
             json!({"target":"talk","replay":cassette.to_str().unwrap()}),
         )
@@ -733,9 +703,7 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
         .unwrap()
         .iter()
         .any(|w| w == "drift not checked during replay"));
-    let done = c
-        .dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 10000}))
-        .unwrap();
+    let done = h.wait_run(started["summon"].as_str().unwrap());
     assert_eq!(done["result"]["said"], "hello", "{done}");
     assert_eq!(
         done["cleanup"][0]["result"], "not applicable (replay)",
@@ -747,28 +715,23 @@ fn replaying_an_ollama_model_run_makes_no_backend_requests() {
         before,
         "replay opened a connection to the model backend"
     );
-    drop(c);
 }
 
 #[test]
 fn core_key_is_stable_across_reopen() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let first = c.dispatch("identity", json!({})).unwrap();
-    drop(c);
-    let c = Core::open(p.clone()).unwrap();
-    let again = c.dispatch("identity", json!({})).unwrap();
+    let h = Home::new("");
+    let first = h.call("identity", json!({})).unwrap();
+    let h = h.restart();
+    let again = h.call("identity", json!({})).unwrap();
     assert_eq!(first, again);
     assert!(first["key"].as_str().unwrap().starts_with("ed25519:"), "{first}");
     assert_eq!(first["id"].as_str().unwrap().len(), 64);
     assert!(first["certified_by"].is_null());
     assert!(!first.to_string().contains("PRIVATE"), "identity shows only public data");
     use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(p.config.join("core.key")).unwrap().permissions().mode() & 0o777;
+    let mode = std::fs::metadata(h.core.paths.config.join("core.key")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    assert_eq!(std::fs::read_to_string(p.config.join("core.pub")).unwrap().trim(), first["key"]);
-    drop(c);
+    assert_eq!(std::fs::read_to_string(h.core.paths.config.join("core.pub")).unwrap().trim(), first["key"]);
 }
 
 #[test]
@@ -856,12 +819,8 @@ fn patrons_from_an_earlier_build_become_familiars() {
 
 #[test]
 fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_items() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let def_path = p.state.parent().unwrap().join("batch-inc.json");
-    std::fs::write(
-        &def_path,
+    let h = Home::new("");
+    h.inscribe_def(
         json!({
             "ritual": "batch-inc",
             "reagents": {"data": {"select": ["arithmetic"]}},
@@ -876,31 +835,12 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
                 }]
             }],
             "return": {"items": "${steps.batch.output}"}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    c.dispatch(
-        "inscribe",
-        json!({
-            "path": def_path.to_string_lossy()
         }),
-    )
-    .unwrap();
+        false,
+    );
 
-    let wait_done = |id: &str| {
-        for _ in 0..200 {
-            let g = c.dispatch("get", json!({"summon": id})).unwrap();
-            if g["status"] == "ended" {
-                return g;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("summon {id} did not finish");
-    };
-    let first = c.dispatch("invoke", json!({"target": "batch-inc"})).unwrap();
-    let first_id = first["summon"].as_str().unwrap().to_string();
-    let first_done = wait_done(&first_id);
+    let first_done = h.run(json!({"target": "batch-inc"}));
+    let first_id = first_done["id"].as_str().unwrap().to_string();
     assert_eq!(first_done["outcome"], "exhausted", "{first_done}");
     assert_eq!(
         first_done["result"]["partial"]["batch"]["counts"]["returned"], 2,
@@ -908,10 +848,10 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
     );
 
     // Reviving resumes from the 2-item checkpoint, so only item 30 needs 1 tool call.
-    let revived = c.dispatch("revive", json!({"summon": first_id})).unwrap();
+    let revived = h.call("revive", json!({"summon": first_id})).unwrap();
     let revived_id = revived["summon"].as_str().unwrap().to_string();
     assert_eq!(revived["revived_from"], first_id);
-    let done = wait_done(&revived_id);
+    let done = h.wait_run(&revived_id);
     assert_eq!(done["outcome"], "returned", "{done}");
     let items = done["result"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 3, "{done}");
@@ -920,25 +860,19 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
     assert_eq!(items[2]["outputs"]["inc"], json!(31));
 
     // A returned summon cannot be revived.
-    let err = c
-        .dispatch("revive", json!({"summon": revived_id}))
+    let err = h
+        .call("revive", json!({"summon": revived_id}))
         .unwrap_err();
     assert_eq!(err.code, "state_conflict", "{err:?}");
 
-    let verified = c.dispatch("chain_verify", json!({})).unwrap();
+    let verified = h.call("chain_verify", json!({})).unwrap();
     assert_eq!(verified["ok"], true, "{verified}");
-
-    drop(c);
 }
 
 #[test]
 fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let def_path = p.state.parent().unwrap().join("two-step.json");
-    std::fs::write(
-        &def_path,
+    let h = Home::new("");
+    h.inscribe_def(
         json!({
             "language_version": 1,
             "ritual": "two-step",
@@ -957,74 +891,52 @@ fn recast_branches_from_earlier_step_reusing_prior_checkpoints() {
                 }
             ],
             "return": {"first": "${steps.first.output}", "second": "${steps.second.output}"}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": def_path.to_string_lossy()}))
-        .unwrap();
-
-    let wait_done = |id: &str| {
-        for _ in 0..200 {
-            let g = c.dispatch("get", json!({"summon": id})).unwrap();
-            if g["status"] == "ended" {
-                return g;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("summon {id} did not finish");
-    };
+        }),
+        false,
+    );
 
     // Steps that ran in a summon (pure steps are in its log, not its effects).
     let ops_run = |id: &str| {
-        let events = c.dispatch("events", json!({"summon": id})).unwrap();
+        let events = h.call("events", json!({"summon": id})).unwrap();
         events.as_array().unwrap().iter().filter(|e| e["kind"] == "op").count()
     };
-    let run1 = c.dispatch("invoke", json!({"target": "two-step"})).unwrap();
-    let id1 = run1["summon"].as_str().unwrap().to_string();
-    let done1 = wait_done(&id1);
+    let done1 = h.run(json!({"target": "two-step"}));
+    let id1 = done1["id"].as_str().unwrap().to_string();
     assert_eq!(done1["outcome"], "returned", "{done1}");
     assert_eq!(done1["result"]["second"], json!(45));
     assert_eq!(ops_run(&id1), 2, "{done1}");
 
     // Recast from `second`: keeps `first` checkpoint, only executes `second` (1 tool call).
-    let recast = c
-        .dispatch("recast", json!({"summon": id1, "from_step": "second"}))
+    let recast = h
+        .call("recast", json!({"summon": id1, "from_step": "second"}))
         .unwrap();
     let id2 = recast["summon"].as_str().unwrap().to_string();
     assert_eq!(recast["recast_from"], id1);
     assert_eq!(recast["from_step"], "second");
-    let done2 = wait_done(&id2);
+    let done2 = h.wait_run(&id2);
     assert_eq!(done2["outcome"], "returned", "{done2}");
     assert_eq!(done2["result"]["first"], json!(15));
     assert_eq!(done2["result"]["second"], json!(45));
     assert_eq!(ops_run(&id2), 1, "{done2}");
 
     // Invalid step name fails cleanly.
-    let err = c
-        .dispatch("recast", json!({"summon": id1, "from_step": "missing"}))
+    let err = h
+        .call("recast", json!({"summon": id1, "from_step": "missing"}))
         .unwrap_err();
     assert_eq!(err.code, "invalid_input", "{err:?}");
-
-    drop(c);
 }
 
 #[test]
 fn non_idempotent_write_is_fenced_on_retry_and_revive_while_recast_clears_fence() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let root = p.state.parent().unwrap().join("workspace");
+    let h = Home::new("");
+    let root = h.root.join("workspace");
     std::fs::create_dir_all(&root).unwrap();
     let root_s = root.to_str().unwrap();
     let log_file = root.join("log.jsonl");
     std::fs::write(&log_file, "{\"n\":0}\n").unwrap();
 
-    let r_path = p.config.join("append-fenced.yaml");
-    std::fs::write(
-        &r_path,
-        format!(
-            r#"
+    h.inscribe_yaml(&format!(
+        r#"
 ritual: append-fenced
 requires:
   - reagent: file
@@ -1045,24 +957,15 @@ steps:
       expect: {{text: "never-matches"}}
 return: {{out: "${{steps.append.output}}"}}
 "#
-        ),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": r_path.to_str().unwrap()}))
-        .unwrap();
-    c.dispatch(
+    ));
+    h.call(
         "grant",
         json!({"ritual": "append-fenced", "scopes": [{"reagent": "file", "select": ["append_jsonl", "read_text"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
-    let id1 = c
-        .dispatch("invoke", json!({"target": "append-fenced"}))
-        .unwrap()["summon"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let done1 = c.dispatch("wait", json!({"summon": id1, "timeout_ms": 5000})).unwrap();
+    let done1 = h.run(json!({"target": "append-fenced"}));
+    let id1 = done1["id"].as_str().unwrap().to_string();
     assert_eq!(done1["outcome"], "failed", "retry must be blocked by fence: {done1}");
     assert!(done1["error"].as_str().unwrap().contains("is fenced"), "{done1}");
     assert_eq!(
@@ -1070,7 +973,7 @@ return: {{out: "${{steps.append.output}}"}}
         "{\"n\":0}\n{\"n\":1}\n",
         "non-idempotent write must execute at most once across retry"
     );
-    let evs1 = c.dispatch("events", json!({"summon": id1})).unwrap();
+    let evs1 = h.call("events", json!({"summon": id1})).unwrap();
     assert!(
         evs1.as_array().unwrap().iter().any(|e| e["kind"] == "op.fenced" && e["data"]["state"] == "blocked"),
         "expected op.fenced blocked event: {evs1}"
@@ -1079,11 +982,8 @@ return: {{out: "${{steps.append.output}}"}}
 
     // Simulate an interrupted run with a dispatched non-idempotent fence:
     // `revive` must block re-dispatch, while `recast` from `append` clears the fence.
-    let r2_path = p.config.join("append-plain.yaml");
-    std::fs::write(
-        &r2_path,
-        format!(
-            r#"
+    h.inscribe_yaml(&format!(
+        r#"
 ritual: append-plain
 requires:
   - reagent: file
@@ -1096,18 +996,14 @@ steps:
     arguments: {{root: "{root_s}", path: "log.jsonl", record: {{n: 2}}}}
 return: {{out: "${{steps.append.output}}"}}
 "#
-        ),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": r2_path.to_str().unwrap()}))
-        .unwrap();
-    c.dispatch(
+    ));
+    h.call(
         "grant",
         json!({"ritual": "append-plain", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
     let id2 = "s-interrupted-fence";
-    let h2 = c.dispatch("contract", json!({"name": "append-plain"})).unwrap()["hash"]
+    let h2 = h.call("contract", json!({"name": "append-plain"})).unwrap()["hash"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1115,7 +1011,7 @@ return: {{out: "${{steps.append.output}}"}}
     let args_hash = crate::util::canonical_sha256(&args2);
     let fk2 = Core::compute_fence_key(id2, "append", "file.append_jsonl", &args_hash);
     {
-        let db = c.db.lock().unwrap();
+        let db = h.core.db.lock().unwrap();
         db.execute(
             "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, principal_id) VALUES (?1,'append-plain',1,?2,'{}','ended','interrupted',1,2,'owner')",
             rusqlite::params![id2, h2],
@@ -1126,44 +1022,37 @@ return: {{out: "${{steps.append.output}}"}}
         ).unwrap();
     }
 
-    let rev = c.dispatch("revive", json!({"summon": id2})).unwrap()["summon"]
+    let rev = h.call("revive", json!({"summon": id2})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    let rev_done = c.dispatch("wait", json!({"summon": rev, "timeout_ms": 5000})).unwrap();
+    let rev_done = h.wait_run(&rev);
     assert_eq!(rev_done["outcome"], "failed", "{rev_done}");
     assert!(rev_done["error"].as_str().unwrap().contains("is fenced"), "{rev_done}");
     assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "{\"n\":0}\n{\"n\":1}\n");
 
-    let rec = c.dispatch("recast", json!({"summon": id2, "from_step": "append"})).unwrap()["summon"]
+    let rec = h.call("recast", json!({"summon": id2, "from_step": "append"})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    let rec_done = c.dispatch("wait", json!({"summon": rec, "timeout_ms": 5000})).unwrap();
+    let rec_done = h.wait_run(&rec);
     assert_eq!(rec_done["outcome"], "returned", "{rec_done}");
     assert_eq!(
         std::fs::read_to_string(&log_file).unwrap(),
         "{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n"
     );
-
-    drop(c);
 }
 
 #[test]
 fn idempotent_write_returns_cached_result_on_revive_and_allows_redispatch() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let root = p.state.parent().unwrap().join("workspace");
+    let h = Home::new("");
+    let root = h.root.join("workspace");
     std::fs::create_dir_all(&root).unwrap();
     let root_s = root.to_str().unwrap();
     let out_file = root.join("out.txt");
 
-    let r_path = p.config.join("idem-write.yaml");
-    std::fs::write(
-        &r_path,
-        format!(
-            r#"
+    h.inscribe_yaml(&format!(
+        r#"
 ritual: idem-write
 requires:
   - reagent: file
@@ -1176,18 +1065,14 @@ steps:
     arguments: {{root: "{root_s}", path: "out.txt", text: "hello"}}
 return: {{out: "${{steps.save.output}}"}}
 "#
-        ),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": r_path.to_str().unwrap()}))
-        .unwrap();
-    c.dispatch(
+    ));
+    h.call(
         "grant",
         json!({"ritual": "idem-write", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
-    let h = c.dispatch("contract", json!({"name": "idem-write"})).unwrap()["hash"]
+    let hash = h.call("contract", json!({"name": "idem-write"})).unwrap()["hash"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1199,10 +1084,10 @@ return: {{out: "${{steps.save.output}}"}}
     let fk1 = Core::compute_fence_key(id_applied, "save", "file.write_text", &args_hash);
     std::fs::write(&out_file, "sentinel").unwrap();
     {
-        let db = c.db.lock().unwrap();
+        let db = h.core.db.lock().unwrap();
         db.execute(
             "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, principal_id) VALUES (?1,'idem-write',1,?2,'{}','ended','interrupted',1,2,'owner')",
-            rusqlite::params![id_applied, h],
+            rusqlite::params![id_applied, hash],
         ).unwrap();
         db.execute(
             "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, output, evidence, updated) VALUES (?1,?2,'save','file.write_text','idempotent write',?3,'applied',?4,?5,2)",
@@ -1217,11 +1102,11 @@ return: {{out: "${{steps.save.output}}"}}
             ],
         ).unwrap();
     }
-    let rev1 = c.dispatch("revive", json!({"summon": id_applied})).unwrap()["summon"]
+    let rev1 = h.call("revive", json!({"summon": id_applied})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    let done1 = c.dispatch("wait", json!({"summon": rev1, "timeout_ms": 5000})).unwrap();
+    let done1 = h.wait_run(&rev1);
     assert_eq!(done1["outcome"], "returned", "{done1}");
     assert_eq!(done1["result"]["out"]["bytes"], 5);
     assert_eq!(
@@ -1234,41 +1119,34 @@ return: {{out: "${{steps.save.output}}"}}
     let id_disp = "s-idem-dispatched";
     let fk2 = Core::compute_fence_key(id_disp, "save", "file.write_text", &args_hash);
     {
-        let db = c.db.lock().unwrap();
+        let db = h.core.db.lock().unwrap();
         db.execute(
             "INSERT INTO summons (id, ritual, version, hash, inputs, status, outcome, started, ended, principal_id) VALUES (?1,'idem-write',1,?2,'{}','ended','interrupted',1,2,'owner')",
-            rusqlite::params![id_disp, h],
+            rusqlite::params![id_disp, hash],
         ).unwrap();
         db.execute(
             "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, updated) VALUES (?1,?2,'save','file.write_text','idempotent write',?3,'dispatched',2)",
             rusqlite::params![fk2, id_disp, args_hash],
         ).unwrap();
     }
-    let rev2 = c.dispatch("revive", json!({"summon": id_disp})).unwrap()["summon"]
+    let rev2 = h.call("revive", json!({"summon": id_disp})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    let done2 = c.dispatch("wait", json!({"summon": rev2, "timeout_ms": 5000})).unwrap();
+    let done2 = h.wait_run(&rev2);
     assert_eq!(done2["outcome"], "returned", "{done2}");
     assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "hello");
-
-    drop(c);
 }
 
 #[test]
 fn petition_for_missing_authority_grants_when_permitted() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let root = p.state.parent().unwrap().join("workspace");
+    let h = Home::new("");
+    let root = h.root.join("workspace");
     std::fs::create_dir_all(&root).unwrap();
     let root_s = root.to_str().unwrap();
 
-    let r_path = p.config.join("auth-pet.yaml");
-    std::fs::write(
-        &r_path,
-        format!(
-            r#"
+    h.inscribe_yaml(&format!(
+        r#"
 ritual: auth-pet
 requires:
   - reagent: file
@@ -1281,15 +1159,11 @@ steps:
     arguments: {{root: "{root_s}", path: "hi.txt", text: "ok"}}
 return: {{out: "${{steps.w.output}}"}}
 "#
-        ),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": r_path.to_str().unwrap()}))
-        .unwrap();
+    ));
 
     // Invoking with petition_missing files an authority.grant petition and refuses.
-    let err = c
-        .dispatch("invoke", json!({"target": "auth-pet", "petition_missing": true}))
+    let err = h
+        .call("invoke", json!({"target": "auth-pet", "petition_missing": true}))
         .unwrap_err();
     assert_eq!(err.code, "not_authorized");
     let pids = err.data["petitions"].as_array().unwrap();
@@ -1297,57 +1171,47 @@ return: {{out: "${{steps.w.output}}"}}
     let pid = pids[0].as_str().unwrap().to_string();
 
     // Permitting the authority petition grants the scope (with default floor `always`).
-    c.dispatch("petition_decide", json!({"permit": true, "ids": [pid]}))
+    h.call("petition_decide", json!({"permit": true, "ids": [pid]}))
         .unwrap();
-    let id = c.dispatch("invoke", json!({"target": "auth-pet"})).unwrap()["summon"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let done = c.dispatch("wait", json!({"summon": id, "timeout_ms": 5000})).unwrap();
+    let done = h.run(json!({"target": "auth-pet"}));
     assert_eq!(done["outcome"], "returned", "{done}");
-    let write_pets = c.dispatch("petitions", json!({"status": "pending"})).unwrap();
+    let write_pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(write_pets.as_array().unwrap().len(), 1, "{write_pets}");
     let wp = write_pets[0]["id"].as_str().unwrap().to_string();
-    c.dispatch("petition_decide", json!({"permit": true, "ids": [wp]}))
+    h.call("petition_decide", json!({"permit": true, "ids": [wp]}))
         .unwrap();
     assert_eq!(std::fs::read_to_string(root.join("hi.txt")).unwrap(), "ok");
-
-    drop(c);
 }
 
 #[test]
 fn operator_fence_reconciliation_and_petition_ttl_expiry() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    std::fs::create_dir_all(&p.config).unwrap();
-    std::fs::write(p.config.join("config.yaml"), "petition_ttl: \"10s\"\n").unwrap();
-    let c = Core::open(p.clone()).unwrap();
+    let h = Home::new("petition_ttl: \"10s\"\n");
 
     // 1. Fence list & reconcile (apply / clear)
     let fk = Core::compute_fence_key("s-op", "step1", "file.append_jsonl", "abc");
     {
-        let db = c.db.lock().unwrap();
+        let db = h.core.db.lock().unwrap();
         db.execute(
             "INSERT INTO effect_fence (fence_key, summon, step, operation, effect, args_hash, state, updated) VALUES (?1,'s-op','step1','file.append_jsonl','write','abc','dispatched',1)",
             rusqlite::params![fk],
         ).unwrap();
     }
-    let list = c.dispatch("fence_list", json!({"summon": "s-op"})).unwrap();
+    let list = h.call("fence_list", json!({"summon": "s-op"})).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["state"], "dispatched");
 
-    let applied = c.dispatch("fence_resolve", json!({"fence_key": fk, "action": "applied"})).unwrap();
+    let applied = h.call("fence_resolve", json!({"fence_key": fk, "action": "applied"})).unwrap();
     assert_eq!(applied["state"], "applied");
-    let list2 = c.dispatch("fence_list", json!({"summon": "s-op"})).unwrap();
+    let list2 = h.call("fence_list", json!({"summon": "s-op"})).unwrap();
     assert_eq!(list2[0]["state"], "applied");
 
-    let cleared = c.dispatch("fence_resolve", json!({"fence_key": fk, "action": "clear"})).unwrap();
+    let cleared = h.call("fence_resolve", json!({"fence_key": fk, "action": "clear"})).unwrap();
     assert_eq!(cleared["state"], "cleared");
-    let list3 = c.dispatch("fence_list", json!({"summon": "s-op"})).unwrap();
+    let list3 = h.call("fence_list", json!({"summon": "s-op"})).unwrap();
     assert_eq!(list3.as_array().unwrap().len(), 0);
 
     // 2. Petition TTL expiry marks overdue petitions expired on list
-    let pid = c.propose(
+    let pid = h.core.propose(
         "s-ttl",
         "r-ttl",
         "step",
@@ -1365,16 +1229,14 @@ fn operator_fence_reconciliation_and_petition_ttl_expiry() {
         &[],
     ).unwrap();
     {
-        let db = c.db.lock().unwrap();
+        let db = h.core.db.lock().unwrap();
         db.execute("UPDATE petitions SET expires = 1 WHERE id=?1", rusqlite::params![pid]).unwrap();
     }
-    let pending = c.dispatch("petitions", json!({"status": "pending"})).unwrap();
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert!(pending.as_array().unwrap().is_empty(), "{pending}");
-    let expired = c.dispatch("petitions", json!({"status": "expired"})).unwrap();
+    let expired = h.call("petitions", json!({"status": "expired"})).unwrap();
     assert_eq!(expired.as_array().unwrap().len(), 1);
     assert_eq!(expired[0]["id"], pid);
-
-    drop(c);
 }
 
 #[test]
@@ -1409,19 +1271,14 @@ fn event_subscription_streams_backlog_and_live_events() {
 
 #[test]
 fn revive_does_not_repeat_non_idempotent_writes_inside_child_rituals() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let root = p.state.parent().unwrap().join("workspace");
+    let h = Home::new("");
+    let root = h.root.join("workspace");
     std::fs::create_dir_all(&root).unwrap();
     let root_s = root.to_str().unwrap();
     let log_file = root.join("child.jsonl");
 
-    let kid_path = p.config.join("kid.yaml");
-    std::fs::write(
-        &kid_path,
-        format!(
-            r#"
+    h.inscribe_yaml(&format!(
+        r#"
 ritual: kid
 requires:
   - reagent: file
@@ -1437,16 +1294,9 @@ steps:
     arguments: {{root: "{root_s}", path: "child.jsonl", record: {{step: "second"}}}}
 return: {{done: true}}
 "#
-        ),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": kid_path.to_str().unwrap()})).unwrap();
-
-    let dad_path = p.config.join("dad.yaml");
-    std::fs::write(
-        &dad_path,
-        format!(
-            r#"
+    ));
+    h.inscribe_yaml(&format!(
+        r#"
 ritual: dad
 requires:
   - reagent: file
@@ -1459,56 +1309,43 @@ steps:
     arguments: {{}}
 return: {{ok: true}}
 "#
-        ),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": dad_path.to_str().unwrap()})).unwrap();
-    c.dispatch(
+    ));
+    h.call(
         "grant",
         json!({"ritual": "dad", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
     // First run exhausts tool_calls=1 after `kid`'s first append.
-    let s1 = c.dispatch("invoke", json!({"target": "dad", "args": {}})).unwrap()["summon"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let d1 = c.dispatch("wait", json!({"summon": s1, "timeout_ms": 5000})).unwrap();
+    let d1 = h.run(json!({"target": "dad", "args": {}}));
+    let s1 = d1["id"].as_str().unwrap().to_string();
     assert_eq!(d1["outcome"], "exhausted", "{d1}");
     assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "{\"step\":\"first\"}\n");
 
     // Revive runs again; `kid.first` must hit the copied child fence and NOT append twice.
-    let s2 = c.dispatch("revive", json!({"summon": s1})).unwrap()["summon"]
+    let s2 = h.call("revive", json!({"summon": s1})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    let d2 = c.dispatch("wait", json!({"summon": s2, "timeout_ms": 5000})).unwrap();
+    let d2 = h.wait_run(&s2);
     assert_eq!(d2["outcome"], "exhausted", "{d2}");
     assert_eq!(
         std::fs::read_to_string(&log_file).unwrap(),
         "{\"step\":\"first\"}\n",
         "child write was repeated on revive"
     );
-
-    drop(c);
 }
 
 #[test]
 fn identical_writes_in_each_loop_and_idless_steps_all_execute() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let root = p.state.parent().unwrap().join("workspace");
+    let h = Home::new("");
+    let root = h.root.join("workspace");
     std::fs::create_dir_all(&root).unwrap();
     let root_s = root.to_str().unwrap();
     let log_file = root.join("ticks.jsonl");
 
-    let r_path = p.config.join("ticks.yaml");
-    std::fs::write(
-        &r_path,
-        format!(
-            r#"
+    h.inscribe_yaml(&format!(
+        r#"
 ritual: ticks
 inputs:
   items: {{type: array, default: [1, 2, 3]}}
@@ -1532,21 +1369,14 @@ steps:
     arguments: {{root: "{root_s}", path: "ticks.jsonl", record: {{tick: 2}}}}
 return: {{ok: true}}
 "#
-        ),
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": r_path.to_str().unwrap()})).unwrap();
-    c.dispatch(
+    ));
+    h.call(
         "grant",
         json!({"ritual": "ticks", "scopes": [{"reagent": "file", "select": ["append_jsonl"]}], "on": {"root": root_s}, "hold": "never"}),
     )
     .unwrap();
 
-    let s = c.dispatch("invoke", json!({"target": "ticks", "args": {}})).unwrap()["summon"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let d = c.dispatch("wait", json!({"summon": s, "timeout_ms": 5000})).unwrap();
+    let d = h.run(json!({"target": "ticks", "args": {}}));
     assert_eq!(d["outcome"], "returned", "{d}");
     let lines: Vec<String> = std::fs::read_to_string(&log_file)
         .unwrap()
@@ -1563,18 +1393,12 @@ return: {{ok: true}}
             "{\"tick\":2}",
         ]
     );
-
-    drop(c);
 }
 
 #[test]
 fn revive_preserves_child_model_limits_and_caller() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let child_path = p.config.join("child-m.yaml");
-    std::fs::write(
-        &child_path,
+    let h = Home::new("");
+    h.inscribe_yaml(
         r#"
 ritual: child-m
 model: mock/child-model
@@ -1585,13 +1409,8 @@ steps:
       prompt: "hello"
 return: {out: "${steps.ask.output}"}
 "#,
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": child_path.to_str().unwrap()})).unwrap();
-
-    let parent_path = p.config.join("parent-m.yaml");
-    std::fs::write(
-        &parent_path,
+    );
+    h.inscribe_yaml(
         r#"
 ritual: parent-m
 model: mock/parent-model
@@ -1602,34 +1421,25 @@ steps:
     arguments: {}
 return: {out: "${steps.call.output.out}"}
 "#,
-    )
-    .unwrap();
-    c.dispatch("inscribe", json!({"path": parent_path.to_str().unwrap()})).unwrap();
+    );
 
     // Invoke with tighter limit (requests: 0) and a familiar caller, NO model override.
-    let s1 = c
-        .dispatch(
-            "invoke",
-            json!({"target": "parent-m", "args": {}, "limits": {"requests": 0}, "caller": "familiar:alpha"}),
-        )
-        .unwrap()["summon"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let d1 = c.dispatch("wait", json!({"summon": s1, "timeout_ms": 5000})).unwrap();
+    let d1 = h.run(json!({"target": "parent-m", "args": {}, "limits": {"requests": 0}, "caller": "familiar:alpha"}));
+    let s1 = d1["id"].as_str().unwrap().to_string();
     assert_eq!(d1["outcome"], "exhausted", "{d1}");
     assert_eq!(d1["familiar"], "familiar:alpha");
 
     // Revive must preserve caller attribution, tighter requests: 0 limit, and
     // child's own `mock/child-model` (not overwritten by `mock/parent-model`).
-    let s2 = c.dispatch("revive", json!({"summon": s1})).unwrap()["summon"]
+    let s2 = h.call("revive", json!({"summon": s1})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    let d2 = c.dispatch("wait", json!({"summon": s2, "timeout_ms": 5000})).unwrap();
+    let d2 = h.wait_run(&s2);
     assert_eq!(d2["outcome"], "exhausted", "{d2}");
     assert_eq!(d2["familiar"], "familiar:alpha");
-    let child_model: String = c
+    let child_model: String = h
+        .core
         .db
         .lock()
         .unwrap()
@@ -1640,17 +1450,13 @@ return: {out: "${steps.call.output.out}"}
         )
         .unwrap();
     assert_eq!(child_model, "mock/child-model");
-
-    drop(c);
 }
 
 #[test]
 fn session_bid_charges_tokens_even_when_schema_check_fails() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let sid = c
-        .dispatch(
+    let h = Home::new("");
+    let sid = h
+        .call(
             "session_open",
             json!({"model": "mock/s", "mana": {"requests": 5, "tokens": 10000}}),
         )
@@ -1659,8 +1465,8 @@ fn session_bid_charges_tokens_even_when_schema_check_fails() {
         .unwrap()
         .to_string();
     // Mock returns `{"x": 0}`, which fails the `minimum: 5` schema check.
-    let err = c
-        .dispatch(
+    let err = h
+        .call(
             "session_bid",
             json!({
                 "session": sid,
@@ -1670,14 +1476,12 @@ fn session_bid_charges_tokens_even_when_schema_check_fails() {
         )
         .unwrap_err();
     assert_eq!(err.code, "invalid_input");
-    let state = c.dispatch("session_get", json!({"session": sid})).unwrap();
+    let state = h.call("session_get", json!({"session": sid})).unwrap();
     assert!(
         state["used_tokens"].as_u64().unwrap_or(0) > 0,
         "tokens must be charged even when schema validation fails: {state}"
     );
     assert_eq!(state["used_requests"], 1);
-
-    drop(c);
 }
 
 #[test]
@@ -1820,11 +1624,8 @@ fn run_admission_checks_settings_on_resolved_model_sites() {
 
 #[test]
 fn cost_budget_fails_closed_on_unpriced_model_before_dispatch() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let dir = p.state.parent().unwrap();
-    let f = dir.join("unpriced.yaml");
+    let h = Home::new("");
+    let f = h.root.join("unpriced.yaml");
     std::fs::write(
         &f,
         r#"
@@ -1841,8 +1642,8 @@ return:
 "#,
     )
     .unwrap();
-    let reh = c
-        .dispatch("rehearse", json!({"target": f.to_str().unwrap()}))
+    let reh = h
+        .call("rehearse", json!({"target": f.to_str().unwrap()}))
         .unwrap();
     assert_eq!(reh["pricing"]["openai/gpt-4.1-mini"], "unpriced");
     assert!(
@@ -1853,35 +1654,21 @@ return:
             .any(|w| w.as_str().unwrap_or("").contains("pricing:")),
         "rehearse should warn on unpriced model with mana.cost: {reh}"
     );
-    let started = c
-        .dispatch("invoke", json!({"target": f.to_str().unwrap()}))
-        .unwrap();
-    let ended = c
-        .dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
-        .unwrap();
+    let ended = h.run(json!({"target": f.to_str().unwrap()}));
     assert_eq!(ended["outcome"], "failed", "{ended}");
     assert_eq!(ended["requests"], 0, "must fail closed before dispatch: {ended}");
     assert!(
         ended["error"].as_str().unwrap_or("").contains("pricing:"),
         "{ended}"
     );
-
-    drop(c);
 }
 
 #[test]
 fn cost_budget_charges_rate_card_and_exhausts_on_overrun() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    std::fs::create_dir_all(&p.config).unwrap();
-    std::fs::write(
-        p.config.join("config.yaml"),
+    let h = Home::new(
         "pricing:\n  \"mock/keyword\":\n    input_per_mtok_usd: 10000.0\n    output_per_mtok_usd: 10000.0\n",
-    )
-    .unwrap();
-    let c = Core::open(p.clone()).unwrap();
-    let dir = p.state.parent().unwrap();
-    let f = dir.join("priced.yaml");
+    );
+    let f = h.root.join("priced.yaml");
     std::fs::write(
         &f,
         r#"
@@ -1902,53 +1689,38 @@ return:
 "#,
     )
     .unwrap();
-    let started = c
-        .dispatch("invoke", json!({"target": f.to_str().unwrap()}))
-        .unwrap();
-    let ended = c
-        .dispatch("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
-        .unwrap();
+    let ended = h.run(json!({"target": f.to_str().unwrap()}));
     assert_eq!(ended["outcome"], "exhausted", "{ended}");
     assert!(
         ended["cost_microusd"].as_u64().unwrap_or(0) > 100,
         "expected cost_microusd > 100: {ended}"
     );
-
-    drop(c);
 }
 
 #[test]
 fn session_cost_budget_enforces_pricing_and_cap() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    std::fs::create_dir_all(&p.config).unwrap();
-    std::fs::write(
-        p.config.join("config.yaml"),
+    let h = Home::new(
         "pricing:\n  \"mock/keyword\":\n    input_per_mtok_usd: 10000.0\n    output_per_mtok_usd: 10000.0\n",
-    )
-    .unwrap();
-    let c = Core::open(p.clone()).unwrap();
-    let opened = c
-        .dispatch(
+    );
+    let opened = h
+        .call(
             "session_open",
             json!({"model": "mock/keyword", "mana": {"requests": 5, "cost": "$0.0001"}}),
         )
         .unwrap();
     let sid = opened["session"].as_str().unwrap().to_string();
-    let err = c
-        .dispatch(
+    let err = h
+        .call(
             "session_bid",
             json!({"session": sid, "prompt": "hello world this exceeds budget"}),
         )
         .unwrap_err();
     assert_eq!(err.code, "exhausted", "{err:?}");
-    let state = c.dispatch("session_get", json!({"session": sid})).unwrap();
+    let state = h.call("session_get", json!({"session": sid})).unwrap();
     assert!(
         state["used_cost_microusd"].as_u64().unwrap_or(0) > 100,
         "expected used_cost_microusd > 100: {state}"
     );
-
-    drop(c);
 }
 
 #[test]
@@ -2322,11 +2094,9 @@ return: {path: "${steps.wt.output.path}"}
 
 #[test]
 fn a_ritual_points_at_any_project_under_a_granted_directory_and_nowhere_else() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, p) = paths();
-    let c = Core::open(p.clone()).unwrap();
-    let base = p.state.parent().unwrap().join("work");
-    let secret = p.state.parent().unwrap().join("secret");
+    let h = Home::new("");
+    let base = h.root.join("work");
+    let secret = h.root.join("secret");
     for d in ["alpha", "beta", "beta/deep"] {
         std::fs::create_dir_all(base.join(d)).unwrap();
     }
@@ -2370,29 +2140,26 @@ steps:
     arguments: {target: "${inputs.target}", path: "${inputs.path}"}
 return: {direct: "${steps.direct.output.text}", child: "${steps.child.output.text}"}
 "#;
-    for (name, text) in [("read-one", child), ("scan", parent)] {
-        let f = p.config.join(format!("{name}.yaml"));
-        std::fs::create_dir_all(&p.config).unwrap();
-        std::fs::write(&f, text).unwrap();
-        c.dispatch("inscribe", json!({"path": f.to_str().unwrap()})).unwrap();
+    for text in [child, parent] {
+        h.inscribe_yaml(text);
     }
     let base_s = base.to_str().unwrap().to_string();
     // A grant under a directory must name an absolute path without dot parts.
     for bad in ["relative/dir", "/tmp/../etc"] {
-        let err = c
-            .dispatch("grant", json!({"ritual": "scan", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"under": bad}}))
+        let err = h
+            .call("grant", json!({"ritual": "scan", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"under": bad}}))
             .unwrap_err();
         assert_eq!(err.code, "invalid_input", "{bad}: {err:?}");
     }
-    c.dispatch("grant", json!({"ritual": "scan", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"under": base_s}}))
+    h.call("grant", json!({"ritual": "scan", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"under": base_s}}))
         .unwrap();
 
     let run = |target: &str, path: &str| -> Result<Value, RpcErr> {
-        let id = c.dispatch("invoke", json!({"target": "scan", "args": {"target": target, "path": path}}))?["summon"]
+        let id = h.call("invoke", json!({"target": "scan", "args": {"target": target, "path": path}}))?["summon"]
             .as_str()
             .unwrap()
             .to_string();
-        c.dispatch("wait", json!({"summon": id, "timeout_ms": 5000}))
+        h.call("wait", json!({"summon": id, "timeout_ms": 5000}))
     };
     // Any project beneath the granted directory, with no new grant or inscription.
     for (dir, want) in [("alpha", "alpha"), ("beta", "beta"), ("beta/deep", "deep")] {
@@ -2416,7 +2183,6 @@ return: {direct: "${steps.direct.output.text}", child: "${steps.child.output.tex
         let error = done["error"].as_str().unwrap();
         assert!(error.contains("not authorized") && error.contains("symlink"), "{target}/{path}: {error}");
     }
-    drop(c);
 }
 
 #[test]
@@ -2631,11 +2397,9 @@ fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
 
 #[test]
 fn pending_fences_find_old_unresolved_writes_and_skip_started_runs() {
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    let (_temp, paths) = paths();
-    let c = Core::open(paths).unwrap();
-    c.insert_summon("s-running", None, "a", 1, "h", None, &json!({}), &Mana::default(), None);
-    c.db.lock().unwrap().execute_batch(
+    let h = Home::new("");
+    h.core.insert_summon("s-running", None, "a", 1, "h", None, &json!({}), &Mana::default(), None);
+    h.core.db.lock().unwrap().execute_batch(
         "INSERT INTO effect_fence (fence_key,summon,step,operation,effect,args_hash,state,updated) VALUES
            ('old','s-old','step','file.write_text','write','args','failed',1),
            ('new','s-new','step','file.write_text','write','args','dispatched',2),
@@ -2644,7 +2408,7 @@ fn pending_fences_find_old_unresolved_writes_and_skip_started_runs() {
          INSERT INTO effect_fence (fence_key,summon,step,operation,effect,args_hash,state,updated)
            SELECT 'applied-'||n,'s-old','step','file.write_text','write','args','applied',n FROM seq;",
     ).unwrap();
-    let list = |params| c.dispatch("fence_list", params).unwrap();
+    let list = |params| h.call("fence_list", params).unwrap();
     let history = list(json!({}));
     assert_eq!(history.as_array().unwrap().len(), 200);
     assert_eq!(history[0]["state"], "applied");
