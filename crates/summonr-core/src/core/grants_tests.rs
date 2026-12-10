@@ -3321,10 +3321,14 @@ fn abstention_leaves_child_writes_before_it_or_without_it_and_pure_children() {
     // Pure steps in a child still run after an abstention.
     let ended = abstain_flow_run(&home, "abstain-then-pure", root, json!({
         "steps": [abstain_ask(), abstain_call("pure-child", json!({}))],
-        "return": {"value": "${steps.sub.output.value}"}
+        "return": {"value": "${steps.sub.output.value}"},
+        // An abstained run returns no data, so cleanup shows the child ran.
+        "finally": [{"if": "steps.sub.output.value == 'fixed'",
+                     "then": [{"id": "seen", "operation": "data.trim", "arguments": {"text": "x"}}]}]
     }));
     assert_eq!(ended["outcome"], "abstained", "{ended}");
-    assert!(ended.to_string().contains("fixed"), "{ended}");
+    assert_eq!(ended["result"], json!({"withheld": true}), "{ended}");
+    assert!(ended["cleanup"].to_string().contains(r#""ran":["seen"]"#), "{ended}");
     assert_eq!(pending_petitions(&home), 0);
 }
 
@@ -3353,4 +3357,191 @@ fn abstention_denies_child_writes_after_revive() {
     assert!(!dir.join("revived.txt").exists(), "a restored abstention must still deny: {done}");
     assert_denied(&done, "revived");
     assert_eq!(pending_petitions(&home), 0);
+}
+
+/// A model step that abstains and whose reply has a recognisable field.
+fn withheld_ask() -> Value {
+    json!({"id": "ask", "model": {
+        "prompt": "x",
+        "schema": {"type": "object", "properties": {"category": {"type": "string"}}, "required": ["category"]},
+        "abstain_if": "true"
+    }})
+}
+
+fn withheld_write(root: &str, id: &str, path: &str) -> Value {
+    let mut w = floor_flow_write(root, path, "literal");
+    w["id"] = json!(id);
+    w
+}
+
+fn assert_no_abstained_output(ended: &Value, what: &str) {
+    let text = serde_json::to_string(&json!([ended["result"], ended["effects"], ended["petitions"]])).unwrap();
+    assert!(!text.contains("category"), "{what}: abstained output leaked: {text}");
+}
+
+#[test]
+fn abstained_run_withholds_its_result() {
+    let home = Home::new("");
+    let dir = home.root.join("withheld-result");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // The canonical shape: classify, abstain, return the step's output.
+    let ended = abstain_flow_run(&home, "returns-abstained", root, json!({
+        "steps": [withheld_ask()],
+        "return": {"answer": "${steps.ask.output}", "fixed": "not from a model"}
+    }));
+    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    assert_eq!(ended["result"], json!({"withheld": true}), "{ended}");
+    assert!(ended["error"].is_null(), "{ended}");
+
+    // A child that abstains hands its parent a status and nothing else.
+    home.inscribe_def(
+        json!({
+            "ritual": "abstaining-child",
+            "model": "mock/keyword",
+            "steps": [withheld_ask()],
+            "return": {"answer": "${steps.ask.output}"}
+        }),
+        false,
+    );
+    let ended = abstain_flow_run(&home, "calls-abstaining-child", root, json!({
+        "steps": [abstain_call("abstaining-child", json!({}))],
+        "return": {"status": "${steps.sub.status}"}
+    }));
+    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    assert_eq!(ended["result"], json!({"withheld": true}), "{ended}");
+
+    // An ordinary ritual may return the same JSON; it is not an abstention.
+    let ended = abstain_flow_run(&home, "returns-lookalike", root, json!({
+        "mana": {"requests": 0},
+        "steps": [{"id": "v", "operation": "data.trim", "arguments": {"text": " x "}}],
+        "return": {"withheld": true}
+    }));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+}
+
+#[test]
+fn abstained_loop_items_are_stripped_and_end_abstained() {
+    let home = Home::new("");
+    let dir = home.root.join("withheld-loop");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // The playtest shape: an item abstains; the loop's output is read after it.
+    let ended = abstain_flow_run(&home, "loop-then-return", root, json!({
+        "steps": [
+            {"id": "loop", "each": "t in [{\"id\": \"sender-chosen\"}, {\"id\": \"other\"}]", "steps": [
+                withheld_ask(),
+                // Reads the abstained output: the item stops here, abstained.
+                {"id": "after", "operation": "data.trim", "arguments": {"text": "${steps.ask.output.category}"},
+                 "fallback": [floor_flow_write(root, "item-fallback.txt", "literal")]},
+            ]},
+        ],
+        "return": {"items": "${steps.loop.output}", "values": "${steps.loop.values}",
+                   "abstained": "${steps.loop.counts.abstained}", "failed": "${steps.loop.counts.failed}"}
+    }));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_no_abstained_output(&ended, "loop output");
+    assert_eq!(ended["result"]["abstained"], 2, "{ended}");
+    assert_eq!(ended["result"]["failed"], 0, "{ended}");
+    assert_eq!(ended["result"]["values"], json!([]), "{ended}");
+    let items = ended["result"]["items"].as_array().unwrap();
+    assert_eq!(items[0]["status"], "abstained");
+    assert_eq!(items[0]["outputs"], json!({}), "{ended}");
+    assert_eq!(items[0]["item"], "0", "an abstained item is named by its index: {ended}");
+    assert!(items[0]["error"].is_null(), "{ended}");
+    assert!(!dir.join("item-fallback.txt").exists(), "a withheld read must not reach a fallback");
+}
+
+#[test]
+fn reading_withheld_output_stops_and_is_never_recovered() {
+    let home = Home::new("");
+    let dir = home.root.join("withheld-stop");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let abstaining_loop = json!({"id": "loop", "each": "t in [\"a\"]", "steps": [withheld_ask()]});
+
+    // After the loop no frame abstained: reading the stripped envelope fails
+    // the step, with no retry, no fallback, and nothing after it.
+    let ended = abstain_flow_run(&home, "read-after-loop", root, json!({
+        "steps": [
+            abstaining_loop.clone(),
+            {"id": "note", "operation": "data.trim", "retry": 2,
+             "arguments": {"text": "${steps.loop.output.0.outputs.ask.category}"},
+             "fallback": [withheld_write(root, "w1", "fallback.txt")]},
+            withheld_write(root, "w2", "later.txt"),
+        ]
+    }));
+    assert_eq!(ended["outcome"], "failed", "{ended}");
+    let error = ended["error"].as_str().unwrap_or_default();
+    assert!(error.contains("withheld") && error.contains("steps.loop.values"), "{ended}");
+    assert!(!dir.join("fallback.txt").exists(), "a withheld read must not reach a fallback");
+    assert!(!dir.join("later.txt").exists(), "nothing after a withheld read runs");
+
+    // The same read in a condition stops too: no branch is chosen.
+    let ended = abstain_flow_run(&home, "condition-after-loop", root, json!({
+        "steps": [
+            abstaining_loop,
+            {"if": "steps.loop.output.0.outputs.ask.category == 'x'",
+             "then": [withheld_write(root, "w1", "then.txt")],
+             "else": [withheld_write(root, "w2", "else.txt")]},
+        ]
+    }));
+    assert_eq!(ended["outcome"], "failed", "{ended}");
+    assert!(!dir.join("then.txt").exists() && !dir.join("else.txt").exists(), "{ended}");
+
+    // In the frame that abstained, the read ends the body as abstained.
+    let ended = abstain_flow_run(&home, "read-in-abstained-body", root, json!({
+        "steps": [
+            withheld_ask(),
+            {"id": "note", "operation": "data.trim", "arguments": {"text": "${steps.ask.output.category}"}},
+            {"id": "never", "operation": "data.trim", "arguments": {"text": " x "}},
+        ],
+        "return": {"note": "${steps.note.output}"}
+    }));
+    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    assert_eq!(ended["result"], json!({"withheld": true}), "{ended}");
+}
+
+#[test]
+fn abstaining_then_failing_still_denies_cleanup_writes() {
+    let home = Home::new("");
+    let dir = home.root.join("withheld-then-fail");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let fails = json!({"id": "bad", "operation": "data.parse_json", "arguments": {"text": "not json"}});
+
+    // A fallback that abstains and then fails.
+    let ended = abstain_flow_run(&home, "fallback-abstains-then-fails", root, json!({
+        "steps": [{"id": "parse", "operation": "data.parse_json", "arguments": {"text": "not json"},
+                   "fallback": [withheld_ask(), fails.clone()]}],
+        "finally": [floor_flow_write(root, "cleanup-fallback.txt", "literal")]
+    }));
+    assert_ne!(ended["outcome"], "returned", "{ended}");
+    assert!(!dir.join("cleanup-fallback.txt").exists(), "{ended}");
+
+    // A child that abstains and then fails.
+    home.inscribe_def(
+        json!({"ritual": "abstains-then-fails", "model": "mock/keyword", "steps": [withheld_ask(), fails]}),
+        false,
+    );
+    let ended = abstain_flow_run(&home, "child-abstains-then-fails", root, json!({
+        "steps": [abstain_call("abstains-then-fails", json!({}))],
+        "finally": [floor_flow_write(root, "cleanup-child.txt", "literal")]
+    }));
+    assert_ne!(ended["outcome"], "returned", "{ended}");
+    assert!(!dir.join("cleanup-child.txt").exists(), "{ended}");
+
+    // An operation whose fallback abstains is itself recorded as abstained.
+    let ended = abstain_flow_run(&home, "fallback-abstains", root, json!({
+        "steps": [
+            {"id": "parse", "operation": "data.parse_json", "arguments": {"text": "not json"},
+             "fallback": [withheld_ask()]},
+        ],
+        "finally": [{"if": "steps.parse.status == 'abstained'",
+                     "then": [{"id": "seen", "operation": "data.trim", "arguments": {"text": "x"}}]}]
+    }));
+    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    assert!(ended["cleanup"].to_string().contains(r#""ran":["seen"]"#), "{ended}");
 }

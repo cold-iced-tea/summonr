@@ -134,10 +134,18 @@ impl Core {
                 }
             };
             // An abstention the case expects is a correct answer; abstentions
-            // are still counted separately so their rate can be tracked.
+            // are still counted separately so their rate can be tracked. It
+            // is expected by outcome (`expect: {outcome: abstained}`): an
+            // abstained run returns no data to compare.
             let decided = matches!(fin.outcome, Outcome::Returned | Outcome::Abstained);
             let matches = decided
                 && expect.iter().all(|(k, want)| {
+                    if k == "outcome" {
+                        return want.as_str() == Some(fin.outcome.as_str());
+                    }
+                    if fin.outcome == Outcome::Abstained {
+                        return false;
+                    }
                     let path: Vec<String> = k.split('.').map(String::from).collect();
                     ritual::descend(fin.result.clone(), &path, &path)
                         .map(|got| &got == want)

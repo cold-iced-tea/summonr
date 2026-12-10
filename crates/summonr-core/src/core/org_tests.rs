@@ -643,6 +643,7 @@ fn narrowed_parent_stops_running_familiar() {
         step_work_mark: 0,
         steps_nesting: 0,
         output_model_tainted: false,
+        body_abstained: false,
     };
 
     let finished = run.execute();

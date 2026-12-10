@@ -441,6 +441,7 @@ impl Core {
             frames: vec![],
             input_tainted: HashSet::new(),
             caller_abstained: false,
+            withheld_read: Default::default(),
         };
         let mut out = Vec::with_capacity(requires.len());
         for req in requires {
@@ -638,6 +639,7 @@ impl Core {
             step_work_mark: 0,
             steps_nesting: 0,
             output_model_tainted: false,
+            body_abstained: false,
         };
         (id, run, cancel)
     }

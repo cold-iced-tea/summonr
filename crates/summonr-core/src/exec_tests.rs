@@ -90,6 +90,7 @@
                 step_work_mark: 0,
                 steps_nesting: 0,
                 output_model_tainted: false,
+                body_abstained: false,
             }
         }
 
