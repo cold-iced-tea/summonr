@@ -46,7 +46,7 @@ const TOOLS: &[ToolSpec] = &[
     .with_segments(&["path"])
     .bindable(),
 ];
-pub(crate) use summonr_proto::util::validate_root;
+pub use summonr_proto::util::validate_root;
 pub(crate) fn segments(path: &str) -> Result<Vec<&str>, Fail> {
     if path.contains('\0')
         || Path::new(path).is_absolute()
@@ -728,7 +728,7 @@ mod tests {
     use std::{collections::HashSet, sync::Mutex};
     #[test]
     fn directory_authority_and_descriptor_walk_fail_closed() {
-        let root = crate::store::test_support::TempDir::new("summonr-files");
+        let root = summonr_test_support::TempDir::new("summonr-files");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/a.txt"), "é🙂").unwrap();
         std::os::unix::fs::symlink("sub/a.txt", root.join("link")).unwrap();
@@ -841,7 +841,7 @@ mod tests {
         assert!(call_all("write_text", json!({"root":path,"path":"dir-link/x.txt","text":"nope"})).is_err());
         assert!(call_all("stat", json!({"root":path,"path":"link"})).is_err());
         // Writing to a hard-linked file is refused
-        let outside_dir = crate::store::test_support::TempDir::new("summonr-hl");
+        let outside_dir = summonr_test_support::TempDir::new("summonr-hl");
         let outside = outside_dir.join("target.txt");
         std::fs::write(&outside, "secret").unwrap();
         std::fs::hard_link(&outside, root.join("sub/hardlink.txt")).unwrap();

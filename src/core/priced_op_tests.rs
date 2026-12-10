@@ -110,7 +110,7 @@ fn malformed_costs_fail_config_load() {
         let p = Paths { runtime: dir.join("run"), state: dir.join("state"), config: dir.join("config") };
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::write(p.config.join("config.yaml"), bad).unwrap();
-        let err = Config::load(&p).unwrap_err();
+        let err = crate::util::load_config(&p).unwrap_err();
         assert!(err.contains("costs"), "{bad}: {err}");
     }
 }

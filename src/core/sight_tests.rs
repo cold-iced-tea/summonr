@@ -3,7 +3,7 @@
 use super::epitaph_tests::epitaphs;
 use super::test_home::Home;
 use super::*;
-use crate::reagents::sight_reagent::tests::PNG_1X1;
+use summonr_test_support::PNG_1X1;
 use base64::Engine;
 
 fn b64(data: &[u8]) -> String {

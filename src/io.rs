@@ -49,6 +49,46 @@ pub trait Io: Send + Sync {
     }
 }
 
+macro_rules! impl_tool_io {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl summonr_reagents::reagent::ToolIo for $ty {
+                fn call(
+                    &self,
+                    root: Option<&str>,
+                    operation: &str,
+                    args: &Value,
+                    auth: &reagent::Authority,
+                ) -> Result<Value, reagent::Fail> {
+                    Io::call(self, root, operation, args, auth)
+                }
+
+                fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
+                    Io::simulates(self, operation, cfg)
+                }
+            }
+        )+
+    };
+}
+
+impl_tool_io!(Live, Gated, Scripted, Recording, Replay);
+
+impl summonr_reagents::reagent::ToolIo for &dyn Io {
+    fn call(
+        &self,
+        root: Option<&str>,
+        operation: &str,
+        args: &Value,
+        auth: &reagent::Authority,
+    ) -> Result<Value, reagent::Fail> {
+        (**self).call(root, operation, args, auth)
+    }
+
+    fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
+        (**self).simulates(operation, cfg)
+    }
+}
+
 /// The real backends and reagents.
 pub struct Live;
 

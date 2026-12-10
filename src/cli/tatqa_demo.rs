@@ -178,7 +178,7 @@ pub(super) fn command(op: &Op, configured_paths: &Paths, live: bool) -> i32 {
 
 fn run(op: &Op, configured_paths: &Paths, live: bool) -> Result<Value, RpcErr> {
     let config =
-        util::Config::load(configured_paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
+        util::load_config(configured_paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
     let model = if live {
         super::work::demo_model(op.model.as_deref(), &config)?
     } else {

@@ -22,7 +22,7 @@ const MAX_CHUNK_METADATA: usize = 1 << 20;
 /// How often a blocked read wakes to look at the cancel flag.
 const SLICE: Duration = Duration::from_millis(100);
 
-pub(crate) enum Outcome {
+pub enum Outcome {
     Done(Result<Value, String>),
     Cancelled,
 }
@@ -90,7 +90,7 @@ pub(crate) fn request(
 /// Same as [`request`], but sends a pre-serialized JSON string verbatim so
 /// caller-controlled key order (such as ordered JSON Schemas) is preserved on
 /// the wire.
-pub(crate) fn request_raw(
+pub fn request_raw(
     method: &str,
     url: &str,
     body: Option<&str>,

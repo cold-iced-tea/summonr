@@ -1,16 +1,18 @@
 //! Reagents: tool capabilities whose authority the core enforces outside the
 //! model. Built-ins provide pure data, scoped file/HTTP reads, and fixture mail.
 
-use crate::records::Evidence;
-use crate::ritual::{closed_obj, nullable, Grant, Ty};
+use crate::ritual::{
+    closed_obj, nullable, validate_with_catalog, Grant, Resolver, Ritual, ToolCatalog, Ty,
+    ValidationReport,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) use summonr_proto::schema::object_schema;
 pub use summonr_proto::tool::{
-    default_write_target_values, external_tool_meta, Fail, ScopeKind, ToolMeta, ToolSpec,
-    EXEC_EFFECT,
+    default_write_target_values, external_tool_meta, Check, Evidence, Fail, ScopeKind, ToolMeta,
+    ToolSpec, EXEC_EFFECT,
 };
 #[allow(unused_imports)]
 pub use summonr_proto::tool::ToolTargets;
@@ -267,14 +269,14 @@ pub fn scope_kind(name: &str) -> Option<ScopeKind> {
     reagent(name).map(Reagent::scope_kind)
 }
 
-pub(crate) fn is_segment_target(operation: &str, arg_name: &str) -> bool {
+pub fn is_segment_target(operation: &str, arg_name: &str) -> bool {
     operation
         .split_once('.')
         .and_then(|(r, t)| tool(r, t))
         .is_some_and(|spec| spec.segment_targets.contains(&arg_name))
 }
 
-pub(crate) fn output_type(
+pub fn output_type(
     op: &str,
     args: Option<&BTreeMap<String, Value>>,
     arg_types: &BTreeMap<String, Ty>,
@@ -283,7 +285,7 @@ pub(crate) fn output_type(
     reagent(r)?.output_type(t, args, arg_types)
 }
 
-pub(crate) fn write_target_values<'a>(
+pub fn write_target_values<'a>(
     cfg: Option<&crate::util::Config>,
     op: &str,
     spec: &ToolMeta,
@@ -496,7 +498,7 @@ pub struct Authority<'a> {
     pub floor: Option<&'a std::sync::Mutex<FloorSeen>>,
 }
 
-pub(crate) fn need(
+pub fn need(
     reagent: &str,
     action: &str,
     on: &[(&str, &str)],
@@ -662,7 +664,7 @@ pub fn target_digest_with_config(
 
 /// Whether an operation has a binding adapter for these arguments. A command
 /// name supplied via a template is unknown until the step runs.
-pub(crate) fn can_bind(cfg: Option<&crate::util::Config>, operation: &str, args: &Value) -> bool {
+pub fn can_bind(cfg: Option<&crate::util::Config>, operation: &str, args: &Value) -> bool {
     let Some((r, t)) = operation.split_once('.') else {
         return false;
     };
@@ -710,13 +712,108 @@ fn message_digest(id: &str, folder: &str, path: &Path) -> Result<String, Fail> {
     Ok(crate::util::sha256_hex(&data))
 }
 
-/// A verification with its references already resolved, so it can travel
-/// with a held operation and run when that operation is approved.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct Check {
-    pub observe: String,
-    pub arguments: Value,
-    pub expect: Value,
+/// Minimal tool-invocation seam used by [`perform`] so `summonr-reagents`
+/// stays independent of the full model/cassette `Io` stack.
+pub trait ToolIo {
+    fn call(
+        &self,
+        root: Option<&str>,
+        operation: &str,
+        args: &Value,
+        auth: &Authority,
+    ) -> Result<Value, Fail>;
+
+    fn simulates(&self, _operation: &str, _cfg: Option<&crate::util::Config>) -> bool {
+        false
+    }
+}
+
+/// Direct live tool execution for [`perform`].
+pub struct LiveToolIo;
+
+impl ToolIo for LiveToolIo {
+    fn call(
+        &self,
+        root: Option<&str>,
+        operation: &str,
+        args: &Value,
+        auth: &Authority,
+    ) -> Result<Value, Fail> {
+        let (reagent, tool) = operation
+            .split_once('.')
+            .ok_or_else(|| Fail::Failed(format!("bad operation `{operation}`")))?;
+        call(root, reagent, tool, args, auth)
+    }
+}
+
+/// Host `ToolCatalog` backed by the built-in reagents and optional runtime `Config`.
+pub struct BuiltinCatalog<'a>(pub Option<&'a crate::util::Config>);
+
+impl ToolCatalog for BuiltinCatalog<'_> {
+    fn tool_meta(&self, reagent: &str, tool: &str) -> Option<ToolMeta> {
+        tool_meta(self.0, reagent, tool)
+    }
+
+    fn input_schema(&self, op: &str) -> Option<Value> {
+        input_schema(op)
+    }
+
+    fn validate_arguments(&self, op: &str, args: &Value, rendered: bool) -> Result<(), String> {
+        validate_arguments(op, args, rendered)
+    }
+
+    fn output_type(
+        &self,
+        op: &str,
+        args: Option<&BTreeMap<String, Value>>,
+        arg_types: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        output_type(op, args, arg_types)
+    }
+
+    fn is_segment_target(&self, op: &str, arg_name: &str) -> bool {
+        is_segment_target(op, arg_name)
+    }
+
+    fn write_target_values<'a>(
+        &self,
+        op: &str,
+        spec: &ToolMeta,
+        args: &'a Value,
+    ) -> Vec<(String, &'a Value, bool)> {
+        write_target_values(self.0, op, spec, args)
+    }
+
+    fn can_bind(&self, op: &str, args: &Value) -> bool {
+        can_bind(self.0, op, args)
+    }
+
+    fn is_external_reagent(&self, reagent: &str) -> bool {
+        self.0.is_some_and(|c| {
+            c.mcp_reagents.contains_key(reagent) || c.wasm_reagents.contains_key(reagent)
+        })
+    }
+
+    fn petition_ttl_ms(&self) -> Result<Option<u64>, String> {
+        self.0
+            .map(crate::util::Config::petition_ttl_ms)
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    fn petition_ttl_raw(&self) -> Option<&str> {
+        self.0.and_then(|c| c.petition_ttl.as_deref())
+    }
+}
+
+/// Validate a ritual definition against built-in reagents and optional runtime `Config`.
+pub fn validate_ritual(
+    def: &Ritual,
+    resolve: Resolver,
+    cfg: Option<&crate::util::Config>,
+    max_depth: u32,
+) -> Result<ValidationReport, Vec<String>> {
+    validate_with_catalog(def, resolve, &BuiltinCatalog(cfg), max_depth)
 }
 
 /// Perform an operation and, when a check is attached, read the state back.
@@ -727,7 +824,7 @@ pub fn perform(
     args: &Value,
     check: Option<&Check>,
     auth: &Authority,
-    io: &dyn crate::io::Io,
+    io: &dyn ToolIo,
 ) -> Result<(Value, Evidence), Fail> {
     let (reagent, _) = operation
         .split_once('.')
@@ -1352,7 +1449,27 @@ mod tests {
             arguments: json!({"message": "001"}),
             expect: json!({"folder": "Receipts"}),
         };
-        let io = crate::io::Gated::simulate(std::sync::Arc::new(crate::io::Live));
+        struct SimulatedWriteIo;
+        impl ToolIo for SimulatedWriteIo {
+            fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
+                let (r, t) = operation.split_once('.').unwrap();
+                is_write_effect(cfg, r, t)
+            }
+            fn call(
+                &self,
+                root: Option<&str>,
+                operation: &str,
+                args: &Value,
+                auth: &Authority,
+            ) -> Result<Value, Fail> {
+                if self.simulates(operation, auth.config) {
+                    authorize(root, operation, args, auth)?;
+                    return Ok(json!({"simulated": true, "operation": operation, "arguments": args}));
+                }
+                LiveToolIo.call(root, operation, args, auth)
+            }
+        }
+        let io = SimulatedWriteIo;
         let (out, evidence) = perform(
             root.to_str(),
             "mail.move",
@@ -1610,7 +1727,7 @@ mod tests {
             &json!({"message": "002", "folder": "Receipts"}),
             Some(&check("Receipts")),
             &auth,
-            &crate::io::Live,
+            &LiveToolIo,
         )
         .unwrap();
         assert_eq!(
@@ -1626,7 +1743,7 @@ mod tests {
                 &json!({"message": "002", "folder": "Receipts"}),
                 Some(&check("Action")),
                 &auth,
-                &crate::io::Live
+                &LiveToolIo
             ),
             Err(Fail::Unverified(_))
         ));
@@ -1636,7 +1753,7 @@ mod tests {
             &json!({"message": "002", "folder": "Receipts"}),
             None,
             &auth,
-            &crate::io::Live,
+            &LiveToolIo,
         )
         .unwrap();
         assert_eq!(
@@ -1655,11 +1772,11 @@ mod tests {
         let args = json!({"message": "001", "folder": "Receipts"});
         let wrong = "0".repeat(64);
         let auth = Authority { grants: &grants, deadline: None, on_item: None, selected: &selected, expected_digest: Some(&wrong), config: None, summon_id: None, floor: None };
-        assert!(matches!(perform(r, "mail.move", &args, None, &auth, &crate::io::Live), Err(Fail::Stale { .. })));
+        assert!(matches!(perform(r, "mail.move", &args, None, &auth, &LiveToolIo), Err(Fail::Stale { .. })));
         assert!(root.join("Inbox/001.eml").exists(), "a mismatched digest must not move");
         let right = target_digest(r, "mail.move", &args).unwrap().unwrap();
         let auth = Authority { expected_digest: Some(&right), ..auth };
-        perform(r, "mail.move", &args, None, &auth, &crate::io::Live).unwrap();
+        perform(r, "mail.move", &args, None, &auth, &LiveToolIo).unwrap();
         assert!(root.join("Receipts/001.eml").exists());
         std::fs::remove_dir_all(root).ok();
     }

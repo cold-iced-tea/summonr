@@ -645,7 +645,7 @@ struct RealProbe;
 
 impl CheckProbe for RealProbe {
     fn load_config(&self, paths: &Paths) -> Result<Config, String> {
-        Config::load(paths)
+        crate::util::load_config(paths)
     }
 
     fn owner_name(&self) -> String {

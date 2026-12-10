@@ -525,7 +525,7 @@
     fn mcp_get_record_has_no_image_bytes() {
         let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         use base64::Engine;
-        use crate::reagents::sight_reagent::tests::PNG_1X1;
+        use summonr_test_support::PNG_1X1;
         let (p, mut w, _rx, core) = stalled();
         drop(w.flush());
         let dir = p.config.join("scans");

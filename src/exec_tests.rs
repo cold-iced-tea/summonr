@@ -1309,7 +1309,8 @@ return: {kept: "${steps.kept.output}"}
 
     // ---------------------------------------------------------------- sight
 
-    use crate::reagents::sight_reagent::{issue_key, tests::{JPEG_1X1, PNG_1X1}};
+    use crate::reagents::sight_reagent::issue_key;
+    use summonr_test_support::{JPEG_1X1, PNG_1X1};
 
     /// A ritual whose `look` model step sees `images`, after the steps in
     /// `before` (default: read `a.png` beneath `root`).

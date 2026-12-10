@@ -131,7 +131,7 @@ pub(crate) fn stop_running_core_with_warning(paths: &Paths) -> Result<(bool, Opt
 }
 
 fn load_config(paths: &Paths) -> Result<Config, RpcErr> {
-    Config::load(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))
+    crate::util::load_config(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))
 }
 
 fn core_lock_held(paths: &Paths) -> bool {
@@ -377,7 +377,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             if std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
                 // What a core started now would load.
                 let config_path = paths.config.join("config.yaml");
-                let payload = match Config::load(paths) {
+                let payload = match crate::util::load_config(paths) {
                     Ok(cfg) => json!({
                         "running": false,
                         "home": paths.home(),

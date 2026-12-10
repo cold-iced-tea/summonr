@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_magic_and_sha256_mismatch() {
-        let dir = crate::store::test_support::TempDir::new("summonr-wasm-test");
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-test");
         std::fs::create_dir_all(&dir).unwrap();
 
         let bad_magic = dir.join("not.wasm");
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn verified_module_runs_with_scrubbed_env_and_json_stdio() {
-        let dir = crate::store::test_support::TempDir::new("summonr-wasm-run");
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-run");
         std::fs::create_dir_all(&dir).unwrap();
 
         let wasm_file = dir.join("calc.wasm");
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn rejects_dash_preopen_dir_and_handles_early_exit_cleanly() {
-        let dir = crate::store::test_support::TempDir::new("summonr-wasm-hard");
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-hard");
         std::fs::create_dir_all(&dir).unwrap();
 
         let wasm_file = dir.join("calc.wasm");
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn too_much_stderr_is_an_error_not_a_silent_success() {
-        let dir = crate::store::test_support::TempDir::new("summonr-wasm-stderr");
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-stderr");
         std::fs::create_dir_all(&dir).unwrap();
         let wasm_file = dir.join("calc.wasm");
         std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn large_stdin_payload_honors_timeout_without_deadlock() {
-        let dir = crate::store::test_support::TempDir::new("summonr-wasm-big-stdin");
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-big-stdin");
         std::fs::create_dir_all(&dir).unwrap();
         let wasm_file = dir.join("calc.wasm");
         std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn normal_exit_kills_background_descendants_and_does_not_hang_join() {
-        let dir = crate::store::test_support::TempDir::new("summonr-wasm-bg");
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-bg");
         std::fs::create_dir_all(&dir).unwrap();
         let wasm_file = dir.join("calc.wasm");
         std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn wasm_runner_detaches_session_and_clears_all_env() {
-        let dir = crate::store::test_support::TempDir::new("summonr-wasm-setsid");
+        let dir = summonr_test_support::TempDir::new("summonr-wasm-setsid");
         std::fs::create_dir_all(&dir).unwrap();
         let wasm_file = dir.join("calc.wasm");
         std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();

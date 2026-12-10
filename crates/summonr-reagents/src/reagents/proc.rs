@@ -44,7 +44,7 @@ pub(crate) const BASE_ENV_ALLOWLIST: &[&str] = &[
 
 /// Whether `name` is one of the variables Summonr keeps from every program
 /// it runs (its own and its providers' credentials, git config injection).
-pub(crate) fn is_sensitive_env(name: &str, cfg: Option<&Config>) -> bool {
+pub fn is_sensitive_env(name: &str, cfg: Option<&Config>) -> bool {
     if SENSITIVE_ENV.contains(&name)
         || name.starts_with("GIT_CONFIG_KEY_")
         || name.starts_with("GIT_CONFIG_VALUE_")
@@ -60,7 +60,7 @@ pub(crate) fn is_sensitive_env(name: &str, cfg: Option<&Config>) -> bool {
 
 /// Clear the child's environment and populate only the minimal non-secret
 /// baseline allowlist.
-pub(crate) fn apply_base_env(c: &mut Command, cfg: Option<&Config>) {
+pub fn apply_base_env(c: &mut Command, cfg: Option<&Config>) {
     c.env_clear();
     for var in BASE_ENV_ALLOWLIST {
         if !is_sensitive_env(var, cfg) {
@@ -110,7 +110,7 @@ pub(crate) fn no_prompts(c: &mut Command) {
 /// A command that cannot prompt, read input, inherit ambient secrets, or be
 /// redirected to another repository by inherited environment. `git` commands
 /// also get a fixed locale for parsing.
-pub(crate) fn command(prog: &str, git: bool, cfg: Option<&Config>) -> Command {
+pub fn command(prog: &str, git: bool, cfg: Option<&Config>) -> Command {
     let mut c = Command::new(prog);
     apply_base_env(&mut c, cfg);
     no_prompts(&mut c);
@@ -121,7 +121,7 @@ pub(crate) fn command(prog: &str, git: bool, cfg: Option<&Config>) -> Command {
 }
 
 /// How the child process's environment is constructed.
-pub(crate) enum EnvPolicy {
+pub enum EnvPolicy {
     /// Clear environment and populate only `BASE_ENV_ALLOWLIST` (excluding sensitive vars).
     Base,
     /// Clear environment and set only these explicit `(key, value)` pairs.
@@ -132,7 +132,7 @@ pub(crate) enum EnvPolicy {
 
 /// How stdout and stderr are bounded while a child process runs.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum OutputPolicy {
+pub enum OutputPolicy {
     /// Read all output until EOF (or grace period after exit).
     Unbounded,
     /// Keep only the last `usize` bytes of each stream, dropping earlier bytes.
@@ -166,7 +166,7 @@ impl Drop for PgidGuard {
 }
 
 /// Specification for one bounded subprocess invocation.
-pub(crate) struct ProcSpec<'a> {
+pub struct ProcSpec<'a> {
     pub prog: &'a str,
     pub args: &'a [&'a str],
     pub cwd: Option<&'a Path>,
@@ -183,7 +183,7 @@ pub(crate) struct ProcSpec<'a> {
 }
 
 /// Completed subprocess exit status and captured byte streams.
-pub(crate) struct ProcOutput {
+pub struct ProcOutput {
     pub status: ExitStatus,
     pub code: i32,
     pub stdout: Vec<u8>,
@@ -191,7 +191,7 @@ pub(crate) struct ProcOutput {
 }
 
 impl ProcOutput {
-    pub(crate) fn into_strings(self) -> (i32, String, String) {
+    pub fn into_strings(self) -> (i32, String, String) {
         (
             self.code,
             String::from_utf8_lossy(&self.stdout).into_owned(),
@@ -285,7 +285,7 @@ impl Drain {
 
 /// Run a program directly (never via a shell) with explicit env, output,
 /// process-group/session isolation, deadline, and cancellation handling.
-pub(crate) fn run_process(spec: &ProcSpec<'_>) -> Result<ProcOutput, Fail> {
+pub fn run_process(spec: &ProcSpec<'_>) -> Result<ProcOutput, Fail> {
     let mut cmd = Command::new(spec.prog);
     match &spec.env {
         EnvPolicy::Empty => {
@@ -405,7 +405,7 @@ pub(crate) fn run_process(spec: &ProcSpec<'_>) -> Result<ProcOutput, Fail> {
 /// How a configured command differs from the defaults: an exact
 /// environment (`Some`: only these variables) and text for its stdin.
 #[derive(Default)]
-pub(crate) struct Launch {
+pub struct Launch {
     pub env: Option<Vec<(String, String)>>,
     pub stdin: Option<String>,
 }
@@ -448,7 +448,7 @@ pub(crate) fn run_bounded_as(
 
 /// Run a program in its own process group, keeping only the last `keep` bytes
 /// of stdout and stderr, with an optional explicit environment and stdin.
-pub(crate) fn run_bounded_launch(
+pub fn run_bounded_launch(
     prog: &str,
     args: &[&str],
     cwd: &Path,

@@ -1370,7 +1370,7 @@ fn serve_connection_with_hosts(
 /// Streamable HTTP on `addr`, at a path that includes the secret token
 /// (or `/mcp` when `mcp_auth` OAuth 2.1 Bearer JWT verification is configured).
 pub fn http(paths: &Paths, addr: &str) -> i32 {
-    let cfg = match crate::util::Config::load(paths) {
+    let cfg = match crate::util::load_config(paths) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("summonr mcp: {e}");

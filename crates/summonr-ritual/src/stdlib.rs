@@ -4,9 +4,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use summonr_proto::tool::{Fail, ToolSpec};
 
-pub const DEFAULT_DATA_BYTES: usize = 1_048_576;
-pub const MIN_DATA_BYTES: usize = 65_536;
-pub const MAX_DATA_BYTES: usize = 16_777_216;
+pub use summonr_proto::config::{DEFAULT_DATA_BYTES, MAX_DATA_BYTES, MIN_DATA_BYTES};
 
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec::pure("data", "arithmetic", "Checked integer arithmetic"),

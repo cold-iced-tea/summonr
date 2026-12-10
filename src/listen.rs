@@ -4,7 +4,7 @@
 
 use crate::rpc::Client;
 use crate::tls::{load_server_config, NetStream};
-use crate::util::{Config, Paths};
+use crate::util::Paths;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -71,7 +71,7 @@ impl Drop for ConnectionPermit {
 }
 
 pub fn listen(paths: &Paths, addr: &str) -> i32 {
-    let cfg = match Config::load(paths) {
+    let cfg = match crate::util::load_config(paths) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("summonr listen: {e}");
