@@ -381,7 +381,7 @@ fn assay_compare_accepts_saved_series_ids() {
 #[test]
 fn laboratory_batch_gate_example_scores_the_two_cases() {
     let h = Home::new("{}");
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/10-bughunt");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("examples/10-bughunt");
     h.inscribe(&examples.join("batch-ready.yaml"), false);
     let report = h.call("assay", json!({
         "ritual": "bughunt-batch-ready",

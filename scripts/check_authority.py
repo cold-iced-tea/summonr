@@ -20,30 +20,30 @@ LOW_LEVEL_DECISION_CALLS = {
 
 # (path, function, pattern, count, reason)
 ALLOWLIST = [
-    ("src/core/principal/mod.rs", "core_owner_uid", "geteuid", 1, "socket peer-UID binding: core.sock owner UID comparison"),
-    ("src/core/agent_socket.rs", "owner_uid", "geteuid", 1, "socket peer-UID binding: prevent mapping owner UID onto agent.sock"),
+    ("crates/summonr-core/src/core/principal/mod.rs", "core_owner_uid", "geteuid", 1, "socket peer-UID binding: core.sock owner UID comparison"),
+    ("crates/summonr-core/src/core/agent_socket.rs", "owner_uid", "geteuid", 1, "socket peer-UID binding: prevent mapping owner UID onto agent.sock"),
     ("src/cli/possess.rs", "current_username", "geteuid", 1, "CLI helper: resolve invoking OS username for summonr possess"),
     ("src/cli/possess.rs", "is_alive_owned_by", "geteuid", 1, "CLI helper: process-group UID check for possessed child cleanup"),
     ("src/cli/possess_check.rs", "owner_uid", "geteuid", 1, "CLI helper: possess --check diagnostic probe of current OS UID"),
     ("src/cli/presence.rs", "reset_cmd", "geteuid", 1, "CLI helper: root-UID check before unlinking /etc/summonr/presence-policy"),
     ("src/cli/presence.rs", "write_policy_cmd", "geteuid", 1, "CLI helper: root-UID check before writing /etc/summonr/presence-policy"),
-    ("src/presence.rs", "policy_file_rejects_non_root_group_writable_and_symlinks", "geteuid", 1, "unit test: skip non-root policy rejection assertion when running as root"),
-    ("src/core/attune.rs", "attune_model", "current_actor", 1, "audit attribution: summon.start event actor field"),
-    ("src/core/audit.rs", "audit_mutation", "current_actor", 1, "audit attribution: append_audit_tx actor"),
-    ("src/core/audit.rs", "record_audit", "current_actor", 1, "audit attribution: record_audit_as actor"),
-    ("src/core/pacts/lifecycle.rs", "pact_agree", "current_actor", 1, "audit attribution: apply_pact_agreement audit_log actor"),
-    ("src/core/pacts/lifecycle.rs", "caller_append", "current_actor", 1, "audit attribution: pact_outbox actor saved for confirm_own audit_log"),
-    ("src/core/pools.rs", "pool_kill", "current_actor", 1, "audit attribution: pool_kills.killed_by and audit_log actor"),
-    ("src/core/principal/authorize.rs", "authorize_rpc", "current_actor", 1, "audit attribution: org.denied / rbac.denied actor for revoked operator"),
-    ("src/core/proposals.rs", "propose_ritual_as", "current_actor", 1, "sets ritual_proposals.caller replay namespace and submitter/proposal.submit audit attribution"),
-    ("src/core/resolve.rs", "make_run", "current_actor", 1, "records summons.familiar for audit/pool caller attribution"),
-    ("src/core/storage.rs", "finish_summon_with_tools", "current_actor", 1, "audit attribution: pool.watermark and summon.end audit_log actor"),
-    ("src/core.rs", "spawn_run", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
-    ("src/core/server.rs", "handle_unsigned_request", "current_actor", 1, "audit attribution: propagate ActorGuard into cancel-on-drop tether thread"),
-    ("src/core/petitions.rs", "petition_decide_as", "current_actor", 1, "audit attribution: decided_by field on petition decision"),
-    ("src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into legacy familiars.allowed"),
-    ("src/core/storage.rs", "write_host_export", "host_write", 1, "authorized atomic host-export primitive (Act::WritePath + 0o600 staging)"),
-    ("src/core/org.rs", "org_init", "host_write", 1, "core config/root.pub pin creation"),
+    ("crates/summonr-core/src/presence.rs", "policy_file_rejects_non_root_group_writable_and_symlinks", "geteuid", 1, "unit test: skip non-root policy rejection assertion when running as root"),
+    ("crates/summonr-core/src/core/attune.rs", "attune_model", "current_actor", 1, "audit attribution: summon.start event actor field"),
+    ("crates/summonr-core/src/core/audit.rs", "audit_mutation", "current_actor", 1, "audit attribution: append_audit_tx actor"),
+    ("crates/summonr-core/src/core/audit.rs", "record_audit", "current_actor", 1, "audit attribution: record_audit_as actor"),
+    ("crates/summonr-core/src/core/pacts/lifecycle.rs", "pact_agree", "current_actor", 1, "audit attribution: apply_pact_agreement audit_log actor"),
+    ("crates/summonr-core/src/core/pacts/lifecycle.rs", "caller_append", "current_actor", 1, "audit attribution: pact_outbox actor saved for confirm_own audit_log"),
+    ("crates/summonr-core/src/core/pools.rs", "pool_kill", "current_actor", 1, "audit attribution: pool_kills.killed_by and audit_log actor"),
+    ("crates/summonr-core/src/core/principal/authorize.rs", "authorize_rpc", "current_actor", 1, "audit attribution: org.denied / rbac.denied actor for revoked operator"),
+    ("crates/summonr-core/src/core/proposals.rs", "propose_ritual_as", "current_actor", 1, "sets ritual_proposals.caller replay namespace and submitter/proposal.submit audit attribution"),
+    ("crates/summonr-core/src/core/resolve.rs", "make_run", "current_actor", 1, "records summons.familiar for audit/pool caller attribution"),
+    ("crates/summonr-core/src/core/storage.rs", "finish_summon_with_tools", "current_actor", 1, "audit attribution: pool.watermark and summon.end audit_log actor"),
+    ("crates/summonr-core/src/core.rs", "spawn_run", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
+    ("crates/summonr-core/src/core/server.rs", "handle_unsigned_request", "current_actor", 1, "audit attribution: propagate ActorGuard into cancel-on-drop tether thread"),
+    ("crates/summonr-core/src/core/petitions.rs", "petition_decide_as", "current_actor", 1, "audit attribution: decided_by field on petition decision"),
+    ("crates/summonr-core/src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into legacy familiars.allowed"),
+    ("crates/summonr-core/src/core/storage.rs", "write_host_export", "host_write", 1, "authorized atomic host-export primitive (Act::WritePath + 0o600 staging)"),
+    ("crates/summonr-core/src/core/org.rs", "org_init", "host_write", 1, "core config/root.pub pin creation"),
 ]
 
 
@@ -217,6 +217,7 @@ def scan_source(rel, text):
         in_principal = (
             rel == "src/core/principal.rs"
             or rel.startswith("src/core/principal/")
+            or rel.startswith("crates/summonr-core/src/core/principal/")
             or rel.startswith("crates/summonr-core/src/principal/")
         )
         in_decision_core = in_principal or rel.startswith("crates/summonr-authority/src/")
@@ -241,7 +242,7 @@ def scan_source(rel, text):
             or (val in ("familiar_allowed_by_name", "allowed_of") and nxt == ("PUNCT", "(") and prev != ("IDENT", "fn"))
         ):
             hits.append((rel, cur_fn, "familiar_allowed", line))
-        elif not in_test and not in_principal and (rel.startswith("src/core/") or rel.startswith("crates/summonr-core/src/")) and (
+        elif not in_test and not in_principal and (rel.startswith("src/core/") or rel.startswith("crates/summonr-core/src/core/")) and (
             (val == "operator_role_by_name" and nxt == ("PUNCT", "(") and prev != ("IDENT", "fn"))
             or window[:5] in (
                 [("IDENT", "fs"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "write"), ("PUNCT", "(")],
@@ -357,10 +358,13 @@ def run_self_test():
     # Workspace crate enforcement: proto, core (including host_write), core/principal, and authority.
     v, stale, err = evaluate([("crates/summonr-proto/src/x.rs", SELF_TEST_BANNED[0][2])], [])
     assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-proto/src/x.rs", "handle", "org_allows"), v
-    v, stale, err = evaluate([("crates/summonr-core/src/h.rs", 'fn handle(p: &str) { let _ = std::fs::write(p, b"x"); }')], [])
-    assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-core/src/h.rs", "handle", "host_write"), v
-    v, stale, err = evaluate([("crates/summonr-core/src/h.rs", "impl Core { fn handle(&self) { let _ = self.operator_role_by_name(n); } }")], [])
-    assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-core/src/h.rs", "handle", "host_write"), v
+    v, stale, err = evaluate([("crates/summonr-core/src/core/h.rs", 'fn handle(p: &str) { let _ = std::fs::write(p, b"x"); }')], [])
+    assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-core/src/core/h.rs", "handle", "host_write"), v
+    v, stale, err = evaluate([("crates/summonr-core/src/core/h.rs", "impl Core { fn handle(&self) { let _ = self.operator_role_by_name(n); } }")], [])
+    assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-core/src/core/h.rs", "handle", "host_write"), v
+    assert evaluate([("crates/summonr-core/src/core/principal/authorize.rs", principal_ok)], []) == ([], [], [])
+    v, _, _ = evaluate([("crates/summonr-core/src/core/principal/authorize.rs", 'fn authorize_x(a: &str) -> bool { a.ends_with("(admin)") }')], [])
+    assert len(v) == 1 and v[0][2] == "role_suffix", v
     assert evaluate([("crates/summonr-core/src/principal/authorize.rs", principal_ok)], []) == ([], [], [])
     v, _, _ = evaluate([("crates/summonr-core/src/principal/authorize.rs", 'fn authorize_x(a: &str) -> bool { a.ends_with("(admin)") }')], [])
     assert len(v) == 1 and v[0][2] == "role_suffix", v

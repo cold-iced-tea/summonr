@@ -587,7 +587,7 @@ impl Core {
         (out_caps, draws)
     }
 
-    pub(crate) fn pool_list(&self) -> Result<Value, RpcErr> {
+    pub fn pool_list(&self) -> Result<Value, RpcErr> {
         let now = crate::util::now_ms();
         let db = self.db.lock().unwrap();
         let mut out = Vec::new();
@@ -680,7 +680,7 @@ impl Core {
     }
 
     /// Owner-gated kill switch: stops any new draws against `pool` immediately.
-    pub(crate) fn pool_kill(&self, p: Value) -> Result<Value, RpcErr> {
+    pub fn pool_kill(&self, p: Value) -> Result<Value, RpcErr> {
         let PoolKillArgs { pool } =
             serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
         if !self.cfg.pools.contains_key(&pool) {
@@ -704,7 +704,7 @@ impl Core {
 
     /// Cadastral draw ledger: list recorded `pool_draws` with realized cost,
     /// shadow cost, cost center, owner, ritual hash, caller, and epitaph hash.
-    pub(crate) fn pool_draws(&self, p: Value) -> Result<Value, RpcErr> {
+    pub fn pool_draws(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let args: PoolDrawsArgs =
             serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;

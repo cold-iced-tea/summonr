@@ -168,7 +168,7 @@ impl Core {
     }
 
     /// Register a remote familiar from an offline-root-signed [`keys::FamiliarGrant`].
-    pub(crate) fn familiar_register_grant(&self, params: Value) -> Result<Value, RpcErr> {
+    pub fn familiar_register_grant(&self, params: Value) -> Result<Value, RpcErr> {
         let RegisterGrant { grant, root_key } = requests::decode_raw(params)?;
         let pinned_path = self.paths.config.join("root.pub");
         let pinned_pub = if pinned_path.exists() {

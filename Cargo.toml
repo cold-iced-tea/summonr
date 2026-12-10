@@ -51,23 +51,19 @@ homepage = "https://github.com/cold-iced-tea/summonr#readme"
 [dependencies]
 summonr-authority = { path = "crates/summonr-authority" }
 summonr-backend = { path = "crates/summonr-backend" }
+summonr-core = { path = "crates/summonr-core" }
 summonr-proto = { path = "crates/summonr-proto" }
 summonr-reagents = { path = "crates/summonr-reagents" }
 summonr-ritual = { path = "crates/summonr-ritual" }
+base64.workspace = true
+libc.workspace = true
+rand_core.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
-rusqlite.workspace = true
-ureq.workspace = true
 unicode-width.workspace = true
-sha2.workspace = true
-libc.workspace = true
 url.workspace = true
-ed25519-dalek.workspace = true
-rand_core.workspace = true
-base64.workspace = true
-ring.workspace = true
-rustls.workspace = true
 
 [dev-dependencies]
 summonr-test-support = { path = "crates/summonr-test-support" }

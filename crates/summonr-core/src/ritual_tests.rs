@@ -2400,14 +2400,16 @@ return:
     fn existing_ritual_hashes_are_pinned_and_unchanged() {
         use crate::ritual::{content_hash, parse_file, prepare};
 
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
         // classify-message.yaml (with its bound rules.md prepared)
         let mut classify = parse_file(include_str!(
-            "../tests/fixtures/rituals/classify-message.yaml"
+            "../../../tests/fixtures/rituals/classify-message.yaml"
         ))
         .unwrap();
         prepare(
             &mut classify,
-            std::path::Path::new("tests/fixtures/rituals"),
+            &root.join("tests/fixtures/rituals"),
             &no_ritual,
         )
         .unwrap();
@@ -2418,7 +2420,7 @@ return:
 
         // total-receipt.yaml
         let total = parse_file(include_str!(
-            "../tests/fixtures/rituals/total-receipt.yaml"
+            "../../../tests/fixtures/rituals/total-receipt.yaml"
         ))
         .unwrap();
         assert_eq!(
@@ -2428,12 +2430,12 @@ return:
 
         // triage-ticket.yaml lists `team` before `reason` (non-alphabetical) without schema_order
         let mut triage = parse_file(include_str!(
-            "../examples/02-triage-ticket/triage-ticket.yaml"
+            "../../../examples/02-triage-ticket/triage-ticket.yaml"
         ))
         .unwrap();
         prepare(
             &mut triage,
-            std::path::Path::new("examples/02-triage-ticket"),
+            &root.join("examples/02-triage-ticket"),
             &no_ritual,
         )
         .unwrap();
@@ -2444,7 +2446,7 @@ return:
 
         // label-review.yaml
         let label = parse_file(include_str!(
-            "../examples/05-label-reviews/label-review.yaml"
+            "../../../examples/05-label-reviews/label-review.yaml"
         ))
         .unwrap();
         assert_eq!(

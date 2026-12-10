@@ -428,7 +428,7 @@ impl Core {
     }
 
     /// RPC `scope_show`: inspect a principal's stored or effective scope.
-    pub(crate) fn scope_show(&self, p: Value) -> Result<Value, RpcErr> {
+    pub fn scope_show(&self, p: Value) -> Result<Value, RpcErr> {
         let req: ScopeShowReq = decode_raw(p)?;
         let pid = PrincipalId::parse(&req.principal).ok_or_else(|| {
             RpcErr::invalid(format!(
@@ -511,7 +511,7 @@ impl Core {
     /// - Resulting `scope` and `local_scope` must be contained within the
     ///   parent's current effective scope and local scope (and the caller's
     ///   own effective scope if caller is not `owner`).
-    pub(crate) fn scope_set(&self, p: Value) -> Result<Value, RpcErr> {
+    pub fn scope_set(&self, p: Value) -> Result<Value, RpcErr> {
         let req: ScopeSetReq = decode_raw(p)?;
         if req.scope.is_none() && req.local_scope.is_none() {
             return Err(RpcErr::invalid(
@@ -605,7 +605,7 @@ impl Core {
 
     /// RPC `owner_key_init`: bind a public key to the `owner` principal for
     /// `core.owner_channel: key` deployments (Settled #1).
-    pub(crate) fn owner_key_init(&self, p: Value) -> Result<Value, RpcErr> {
+    pub fn owner_key_init(&self, p: Value) -> Result<Value, RpcErr> {
         let req: OwnerKeyInitReq = decode_raw(p)?;
         let pk = PublicKey::parse(&req.key).map_err(RpcErr::invalid)?;
         self.db.tx(|tx| {

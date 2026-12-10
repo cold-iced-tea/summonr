@@ -96,9 +96,20 @@ fn autostart_returns_the_migration_recovery_hint() {
     let home = CliHome::new("summonr-cli-errors");
     let state = home.join("state");
     std::fs::create_dir(&state).unwrap();
-    let db = rusqlite::Connection::open(state.join("summonr.db")).unwrap();
-    db.pragma_update(None, "user_version", i32::MAX).unwrap();
-    drop(db);
+    // Minimal valid 1-page SQLite3 database with `PRAGMA user_version = i32::MAX`
+    // and no `core_meta` table.
+    let mut sqlite_page = vec![0u8; 4096];
+    sqlite_page[0..16].copy_from_slice(b"SQLite format 3\0");
+    sqlite_page[16..24].copy_from_slice(&[0x10, 0x00, 1, 1, 0, 64, 32, 32]);
+    sqlite_page[24..28].copy_from_slice(&1u32.to_be_bytes());
+    sqlite_page[28..32].copy_from_slice(&1u32.to_be_bytes());
+    sqlite_page[56..60].copy_from_slice(&1u32.to_be_bytes());
+    sqlite_page[60..64].copy_from_slice(&i32::MAX.to_be_bytes());
+    sqlite_page[92..96].copy_from_slice(&1u32.to_be_bytes());
+    sqlite_page[96..100].copy_from_slice(&3_046_000u32.to_be_bytes());
+    sqlite_page[100] = 0x0d;
+    sqlite_page[105..107].copy_from_slice(&4096u16.to_be_bytes());
+    std::fs::write(state.join("summonr.db"), sqlite_page).unwrap();
 
     let (code, body) = home.run_json(&["grimoire", "--json"]);
     assert_eq!(code, 8, "{body}");

@@ -380,7 +380,7 @@ impl Core {
     /// Accepts optional `{"peers": ["p1", ...], "live": bool}`. When `live` is true,
     /// queries `witness_head` from each named pinned peer; otherwise compares the
     /// latest stored `witnessings` countersignatures and verifies each one.
-    pub(crate) fn witness_compare(&self, params: Value) -> Result<Value, RpcErr> {
+    pub fn witness_compare(&self, params: Value) -> Result<Value, RpcErr> {
         #[derive(Deserialize, Default)]
         #[serde(deny_unknown_fields)]
         struct WitnessCompareParams {

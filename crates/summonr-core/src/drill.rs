@@ -339,7 +339,7 @@ mod tests {
     }
 
     fn repo(rel: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
     }
 
     fn route_form() -> Home {

@@ -357,7 +357,7 @@ impl Core {
 
     /// Paired comparison between two assay runs (`a` and `b`), given either as
     /// saved `series` IDs in `summons` or inline trial arrays / assay outputs.
-    pub(crate) fn assay_compare(&self, params: Value) -> Result<Value, RpcErr> {
+    pub fn assay_compare(&self, params: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let a_spec = params
             .get("a")

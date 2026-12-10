@@ -40,7 +40,7 @@ pub(crate) fn is_agent(caller: &str) -> bool {
 
 impl Core {
     /// Verify a signed frame, act as its familiar, and sign the reply.
-    pub(crate) fn handle_signed(self: &Arc<Self>, frame: &Value) -> Value {
+    pub fn handle_signed(self: &Arc<Self>, frame: &Value) -> Value {
         let _clear_principal = principal::PrincipalGuard::clear();
         let audience = self.key.public().id();
         let now = now_ms();

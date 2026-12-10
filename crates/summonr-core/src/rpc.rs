@@ -68,8 +68,31 @@ pub struct Client {
     presence_key: Option<std::path::PathBuf>,
 }
 
-pub(crate) const VERSION_FIX: &str = "install the same binary everywhere, then `summonr core restart`";
-pub(crate) const MCP_AUTOSTART: &str = "SUMMONR_INTERNAL_MCP_AUTOSTART";
+pub const VERSION_FIX: &str = "install the same binary everywhere, then `summonr core restart`";
+pub const MCP_AUTOSTART: &str = "SUMMONR_INTERNAL_MCP_AUTOSTART";
+
+/// Warnings about the environment, added to every envelope (and stderr).
+static ENV_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_warning(warning: String, as_json: bool) {
+    if !as_json {
+        eprintln!("warning: {warning}");
+    }
+    ENV_WARNINGS.lock().unwrap().push(warning);
+}
+
+pub static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn note_version_warning(warning: String) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| note_warning(warning, JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)));
+}
+
+pub fn merged_warnings(own: Option<&Value>) -> Value {
+    let mut all = own.and_then(Value::as_array).cloned().unwrap_or_default();
+    all.extend(ENV_WARNINGS.lock().unwrap().iter().cloned().map(Value::String));
+    Value::Array(all)
+}
 
 pub(crate) fn binary_path() -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -113,14 +136,91 @@ pub(crate) fn version_warning(status: &Value) -> Option<String> {
     ))
 }
 
-pub(crate) fn report_core_version(status: &Value) {
+pub fn report_core_version(status: &Value) {
     if let Some(warning) = version_warning(status) {
-        crate::note_version_warning(warning);
+        note_version_warning(warning);
     }
 }
 
+fn core_lock_held(paths: &Paths) -> bool {
+    matches!(
+        crate::util::try_lock_file(&paths.state.join("core.lock"), false),
+        Ok(None)
+    )
+}
+
+/// Connect to the core, validating `config.yaml` once before autostart so
+/// config errors report `invalid_config` (exit 2) immediately, and waiting
+/// under one 5 s deadline when another core is already starting.
+pub fn connect_core(paths: &Paths) -> Result<Client, RpcErr> {
+    connect_core_inner(paths, false)
+}
+
+pub fn connect_mcp(paths: &Paths) -> Result<Client, RpcErr> {
+    connect_core_inner(paths, true)
+}
+
+fn connect_core_inner(paths: &Paths, mcp: bool) -> Result<Client, RpcErr> {
+    let client = if let Some(client) = Client::try_connect(paths) {
+        client
+    } else {
+        crate::util::load_config(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
+        connect_cold_with_timeout(paths, Duration::from_secs(5), mcp)?
+    };
+    Client::check_core_version(paths);
+    client.with_signer_from_env(paths)
+}
+
+pub fn connect_cold(paths: &Paths) -> Result<Client, RpcErr> {
+    connect_cold_with_timeout(paths, Duration::from_secs(5), false)
+}
+
+pub fn connect_cold_with_timeout(
+    paths: &Paths,
+    timeout: Duration,
+    mcp: bool,
+) -> Result<Client, RpcErr> {
+    let sock = paths.socket();
+    let deadline = Instant::now() + timeout;
+    let _ = crate::util::ensure_private_dir(&paths.state);
+    // `core.lock` is acquired by the spawned `summonr core` child only after
+    // exec, so a separate `core.start.lock` serializes cold-start callers
+    // during the spawn window without blocking the child from taking `core.lock`.
+    let start_lock = paths.state.join("core.start.lock");
+    let mut start_guard = None;
+    while Instant::now() < deadline {
+        if let Some(client) = Client::try_connect(paths) {
+            return Ok(client);
+        }
+        if start_guard.is_none() {
+            if let Ok(Some(g)) = crate::util::try_lock_file(&start_lock, true) {
+                start_guard = Some(g);
+            }
+        }
+        if start_guard.is_some() && !core_lock_held(paths) {
+            if mcp {
+                crate::core::check_mcp_start_version(paths, env!("CARGO_PKG_VERSION"))?;
+            }
+            return Client::spawn_and_connect(paths, deadline, mcp);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(client) = Client::try_connect(paths) {
+        return Ok(client);
+    }
+    Err(RpcErr::new(
+        "backend_unavailable",
+        8,
+        format!(
+            "the core did not answer on {}; see {}",
+            sock.display(),
+            paths.state.join("core.log").display()
+        ),
+    ))
+}
+
 impl Client {
-    pub(crate) fn check_core_version(paths: &Paths) {
+    pub fn check_core_version(paths: &Paths) {
         let Some(mut probe) = Self::try_connect(paths) else { return };
         let timeout = Some(Duration::from_secs(2));
         if probe.stream.set_read_timeout(timeout).is_err()
@@ -387,12 +487,12 @@ impl Client {
                 let summary = ch["summary"].as_str().unwrap_or(method);
                 eprintln!(
                     "presence required — {} — touch your key...",
-                    crate::cli::output::sanitize_terminal_strict(summary)
+                    summonr_proto::util::sanitize_terminal_strict(summary)
                 );
                 let payload = ch["payload"].as_str().ok_or_else(|| {
                     RpcErr::invalid("presence_challenge reply missing `payload`")
                 })?;
-                let sig = crate::cli::presence::sign_with_ssh_keygen(&key_path, payload)?;
+                let sig = crate::presence::sign_with_ssh_keygen(&key_path, payload)?;
                 let mut signed = params;
                 if let Some(obj) = signed.as_object_mut() {
                     obj.insert(

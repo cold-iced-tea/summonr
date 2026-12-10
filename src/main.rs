@@ -2,38 +2,16 @@
 //! capabilities. One binary: `summonr core` is the persistent core, and
 //! every other command is a thin client of its socket.
 
-pub(crate) use summonr_authority::{charter, scope};
-pub(crate) use summonr_backend::{attune, backend, cassette, command_backend, io, plan, records};
-pub(crate) use summonr_proto::{cancel, ipc_frame, outcome, schema, window_design};
-pub(crate) use summonr_reagents::{file_reagent, git_reagent, reagent, reagents, trial_reagent};
-pub(crate) use summonr_ritual::touchstone;
+pub(crate) use summonr_core::*;
 
 mod cli;
-mod core;
-mod drill;
-mod envelope;
-mod epitaph;
-mod exec;
 #[cfg(test)]
-pub(crate) use summonr_test_support::git_fixture;
+mod cli_core_tests;
 mod grammar;
-mod jobs;
-mod keys;
-mod link;
-mod listen;
 mod mcp;
-mod pact;
-mod presence;
-mod reliquary;
-mod requests;
-mod rite;
-mod ritual;
-mod rpc;
-mod store;
 mod theme;
-mod tls;
-mod tsa;
-mod util;
+
+pub(crate) use rpc::{merged_warnings, note_warning, JSON_OUTPUT};
 
 use grammar::{Op, Style};
 use rpc::RpcErr;
@@ -174,28 +152,6 @@ fn read_arg_files(op: &mut grammar::Op) -> Result<(), RpcErr> {
     Ok(())
 }
 
-/// Warnings about the environment, added to every envelope (and stderr).
-static ENV_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-fn note_warning(warning: String, as_json: bool) {
-    if !as_json {
-        eprintln!("warning: {warning}");
-    }
-    ENV_WARNINGS.lock().unwrap().push(warning);
-}
-
-static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn note_version_warning(warning: String) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| note_warning(warning, JSON_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)));
-}
-
-fn merged_warnings(own: Option<&Value>) -> Value {
-    let mut all = own.and_then(Value::as_array).cloned().unwrap_or_default();
-    all.extend(ENV_WARNINGS.lock().unwrap().iter().cloned().map(Value::String));
-    Value::Array(all)
-}
 
 /// A `config.yaml` written beside the config directory instead of inside it
 /// is silently ignored; say so.
@@ -317,12 +273,6 @@ pub(crate) fn cwd() -> String {
         .unwrap_or_else(|_| ".".into())
 }
 
-pub(crate) fn outcome_exit(outcome: &str) -> i32 {
-    outcome
-        .parse::<outcome::Outcome>()
-        .map(outcome::Outcome::exit_code)
-        .unwrap_or(11)
-}
 
 pub(crate) fn elegy_summary(d: &Value) {
     let outcome = d["outcome"].as_str().unwrap_or("?");
