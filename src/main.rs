@@ -617,14 +617,15 @@ steps:
     operation: file.list
     arguments: {root: \"${inputs.dir}\", path: \".\"}
   - id: classify
-    model: ollama/qwen3:4b
-    prompt: \"Summarize: ${steps.files.output.entries}\"
-    schema:
-      type: object
-      required: [summary]
-      additionalProperties: false
-      properties:
-        summary: {type: string}
+    model:
+      name: ollama/qwen3:4b
+      prompt: \"Summarize: ${steps.files.output.entries}\"
+      schema:
+        type: object
+        required: [summary]
+        additionalProperties: false
+        properties:
+          summary: {type: string}
 return:
   summary: \"${steps.classify.output.summary}\"
 ";
