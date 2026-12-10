@@ -97,6 +97,26 @@ pub fn render_scene(
                                 };
                                 paint_path(window, origin, points, *width, *dash, color);
                             }
+                            Drawing::HexPath {
+                                points,
+                                hex,
+                                alpha,
+                                width,
+                                dash,
+                            } => {
+                                paint_path(
+                                    window,
+                                    origin,
+                                    points,
+                                    *width,
+                                    *dash,
+                                    Rgba {
+                                        a: item.alpha * alpha,
+                                        ..rgb(*hex)
+                                    },
+                                );
+                            }
+                            Drawing::Keycap { .. } => {}
                             Drawing::Dot {
                                 at: [x, y],
                                 radius,
@@ -220,6 +240,86 @@ pub fn render_strand_scene(
                                     *dash,
                                     color(*ink, item.alpha * alpha),
                                 );
+                            }
+                            Drawing::HexPath {
+                                points,
+                                hex,
+                                alpha,
+                                width,
+                                dash,
+                            } => {
+                                paint_path(
+                                    window,
+                                    origin,
+                                    points,
+                                    *width,
+                                    *dash,
+                                    Rgba {
+                                        a: item.alpha * alpha,
+                                        ..rgb(*hex)
+                                    },
+                                );
+                            }
+                            Drawing::Keycap {
+                                at: [x, y],
+                                size: [w, h],
+                                plate_hex,
+                                border_hex,
+                                fg_hex,
+                                glyph,
+                                font_size,
+                            } => {
+                                let rect = Bounds::new(
+                                    origin + point(px(x - w * 0.5), px(y - h * 0.5)),
+                                    size(px(*w), px(*h)),
+                                );
+                                window.paint_quad(quad(
+                                    rect,
+                                    Corners::all(px(4.0)),
+                                    Rgba {
+                                        a: (0.96 * item.alpha).clamp(0.0, 1.0),
+                                        ..rgb(*plate_hex)
+                                    },
+                                    Edges::all(px(1.2)),
+                                    Rgba {
+                                        a: item.alpha.clamp(0.0, 1.0),
+                                        ..rgb(*border_hex)
+                                    },
+                                    BorderStyle::Solid,
+                                ));
+                                if !glyph.is_empty() {
+                                    let text = glyph.replace(['\n', '\r'], " ");
+                                    let run = TextRun {
+                                        len: text.len(),
+                                        font: font(fonts.font_for(Font::Mono)),
+                                        color: Rgba {
+                                            a: item.alpha.clamp(0.0, 1.0),
+                                            ..rgb(*fg_hex)
+                                        }
+                                        .into(),
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let line = window.text_system().shape_line(
+                                        text.into(),
+                                        px(*font_size),
+                                        &[run],
+                                        None,
+                                    );
+                                    let _ = line.paint(
+                                        origin
+                                            + point(
+                                                px(*x) - line.width / 2.0,
+                                                px(*y - font_size * 0.65),
+                                            ),
+                                        px(*font_size),
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
                             Drawing::Dot {
                                 at: [x, y],

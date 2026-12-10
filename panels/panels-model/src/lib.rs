@@ -1,4 +1,5 @@
 pub mod art;
+pub mod color;
 pub mod demo;
 pub mod nucleus;
 pub mod petitions;

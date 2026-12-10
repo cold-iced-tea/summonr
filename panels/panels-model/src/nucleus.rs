@@ -76,6 +76,22 @@ pub enum Drawing {
         width: f32,
         dash: Option<[f32; 2]>,
     },
+    HexPath {
+        points: Vec<[f32; 2]>,
+        hex: u32,
+        alpha: f32,
+        width: f32,
+        dash: Option<[f32; 2]>,
+    },
+    Keycap {
+        at: [f32; 2],
+        size: [f32; 2],
+        plate_hex: u32,
+        border_hex: u32,
+        fg_hex: u32,
+        glyph: String,
+        font_size: f32,
+    },
     Dot {
         at: [f32; 2],
         radius: f32,
