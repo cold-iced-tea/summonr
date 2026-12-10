@@ -153,6 +153,7 @@ pub(crate) const RPC_GATES: &[(&str, RpcGate)] = &[
     ("proposal_reject", RpcGate::Open),
     ("transmutation_candidates", RpcGate::Open),
     ("transmutation_propose_tightening", RpcGate::Open),
+    ("transmutation_propose_step_down", RpcGate::Open),
     ("cantrip_learn", RpcGate::Open),
     ("cantrip_list", RpcGate::Open),
     ("cantrip_cast", RpcGate::Open),

@@ -2026,6 +2026,7 @@ impl Core {
             "proposal_reject" => self.proposal_decide(p, false),
             "transmutation_candidates" => self.transmutation_candidates_as(p, None),
             "transmutation_propose_tightening" => self.transmutation_propose_tightening(p),
+            "transmutation_propose_step_down" => self.transmutation_propose_step_down(p),
             "cantrip_learn" => self.cantrip_learn_as(p, None),
             "cantrip_list" => self.cantrip_list_as(p, None),
             "cantrip_cast" => self.cantrip_cast_as(p, None),
