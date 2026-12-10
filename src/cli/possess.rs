@@ -314,7 +314,7 @@ pub(crate) fn build_env_parts(
                 "agents.possession_env: `{name}` is not a valid environment variable name"
             )));
         }
-        if crate::git_reagent::is_sensitive_env(name, Some(cfg)) {
+        if summonr_reagents::git_reagent::is_sensitive_env(name, Some(cfg)) {
             return Err(RpcErr::invalid(format!(
                 "agents.possession_env: `{name}` is a Summonr sensitive variable and may not be passed to child processes"
             )));

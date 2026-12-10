@@ -4,15 +4,11 @@
 //!
 //! This is the sole crate in the workspace that links `rusqlite`.
 
-pub use summonr_authority::{charter, scope};
-pub use summonr_backend::{attune, backend, cassette, command_backend, io, plan, records};
-pub use summonr_proto::{cancel, ipc_frame, outcome, schema, window_design};
-pub use summonr_reagents::{
-    cancellable_http, cmd_reagent, colab_reagent, file_reagent, gh_reagent, git_reagent,
-    http_reagent, lot_reagent, mcp_reagent, reagent, reagents, sight_reagent, trial_reagent,
-    wasm_reagent,
-};
-pub use summonr_ritual::{stdlib, touchstone};
+pub(crate) use summonr_authority::{charter, scope};
+pub(crate) use summonr_backend::{attune, backend, cassette, command_backend, io, plan, records};
+pub(crate) use summonr_proto::{cancel, ipc_frame, outcome, schema, window_design};
+pub(crate) use summonr_reagents::{file_reagent, git_reagent, reagent, reagents, trial_reagent};
+pub(crate) use summonr_ritual::touchstone;
 
 #[cfg(test)]
 pub(crate) use summonr_test_support::git_fixture;

@@ -844,7 +844,7 @@ struct ScopeFileDoc {
     #[serde(default)]
     rituals: Option<Vec<String>>,
     #[serde(default)]
-    grants: Option<Vec<crate::scope::GrantPattern>>,
+    grants: Option<Vec<summonr_authority::scope::GrantPattern>>,
     #[serde(default)]
     rpc: Option<Vec<String>>,
     #[serde(default)]
@@ -856,9 +856,9 @@ struct ScopeFileDoc {
     #[serde(default)]
     op_effect: Option<String>,
     #[serde(default)]
-    scope: Option<crate::scope::Scope>,
+    scope: Option<summonr_authority::scope::Scope>,
     #[serde(default)]
-    local_scope: Option<crate::scope::LocalScope>,
+    local_scope: Option<summonr_authority::scope::LocalScope>,
 }
 
 pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
@@ -877,7 +877,7 @@ pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
             let scope = if let Some(s) = doc.scope {
                 Some(s)
             } else if doc.rituals.is_some() || doc.grants.is_some() || doc.rpc.is_some() {
-                Some(crate::scope::Scope {
+                Some(summonr_authority::scope::Scope {
                     rituals: doc.rituals.unwrap_or_default(),
                     grants: doc.grants.unwrap_or_default(),
                     rpc: doc.rpc.unwrap_or_default(),
@@ -892,7 +892,7 @@ pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
                 || doc.paths.is_some()
                 || doc.op_effect.is_some()
             {
-                Some(crate::scope::LocalScope {
+                Some(summonr_authority::scope::LocalScope {
                     pacts: doc.pacts.unwrap_or_default(),
                     providers: doc.providers.unwrap_or_default(),
                     paths: doc.paths.unwrap_or_default(),

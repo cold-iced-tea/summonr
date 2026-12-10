@@ -220,7 +220,7 @@ fn run(op: &Op, configured_paths: &Paths, live: bool) -> Result<Value, RpcErr> {
         }
     });
     if live {
-        let (provider, _) = crate::backend::split_model(&model).map_err(RpcErr::invalid)?;
+        let (provider, _) = summonr_backend::backend::split_model(&model).map_err(RpcErr::invalid)?;
         let providers = config
             .providers
             .get_key_value(provider)
