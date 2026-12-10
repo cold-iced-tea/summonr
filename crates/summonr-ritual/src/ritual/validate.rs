@@ -2242,6 +2242,9 @@ fn validate_inner(
     }
     let final_ret = expected_out.unwrap_or(inferred_ret);
     if v.errors.is_empty() {
+        check_withheld_reads(def, v.context.resolve, &mut v.errors);
+    }
+    if v.errors.is_empty() {
         check_abstain_if_write_leaks(def, &v.effects, &mut v.warnings);
         Ok(Validated {
             effects: v.effects,
@@ -2284,6 +2287,154 @@ fn value_references_any(v: &Value, step_ids: &BTreeMap<String, String>) -> Optio
     }
 }
 
+/// What a step id names, for the rules on reading withheld output.
+#[derive(Clone, Copy, PartialEq)]
+enum Abstainer {
+    /// A step that can abstain: only its `status` is then readable.
+    Step,
+    /// A loop whose body can abstain: an abstained item has no `outputs`.
+    Each,
+}
+
+/// Whether a step can abstain: its own `abstain_if`, a fallback that can, or
+/// a child ritual that can. A child that cannot be resolved is assumed to.
+fn step_can_abstain(s: &Step, resolve: Resolver, depth: u32) -> bool {
+    if s.model.as_ref().is_some_and(|m| m.abstain_if.is_some()) {
+        return true;
+    }
+    if s.fallback.as_deref().is_some_and(|f| steps_can_abstain(f, resolve, depth)) {
+        return true;
+    }
+    match &s.ritual {
+        Some(name) if depth >= 8 => {
+            let _ = name;
+            true
+        }
+        Some(name) => match resolve(name, s.version) {
+            Some((_, _, child)) => steps_can_abstain(&child.steps, resolve, depth + 1),
+            None => true,
+        },
+        None => false,
+    }
+}
+
+/// Whether any step in a block can abstain, at any depth of branches,
+/// fallbacks and loops.
+fn steps_can_abstain(steps: &[Step], resolve: Resolver, depth: u32) -> bool {
+    steps.iter().any(|s| {
+        step_can_abstain(s, resolve, depth)
+            || [&s.steps, &s.then, &s.otherwise, &s.unknown]
+                .into_iter()
+                .flatten()
+                .any(|block| steps_can_abstain(block, resolve, depth))
+    })
+}
+
+/// Whether `path` reads something an abstention may withhold.
+fn may_read_withheld(path: &[String], scope: &BTreeMap<String, Abstainer>) -> Option<Abstainer> {
+    if path.first().map(String::as_str) != Some("steps") {
+        return None;
+    }
+    let kind = *scope.get(path.get(1)?)?;
+    let field = path.get(2).map(String::as_str);
+    match kind {
+        Abstainer::Step if !matches!(field, Some("status" | "kind")) => Some(kind),
+        Abstainer::Each if field == Some("output") && path.get(4).map(String::as_str) == Some("outputs") => Some(kind),
+        _ => None,
+    }
+}
+
+fn template_reads_withheld_item(v: &Value, scope: &BTreeMap<String, Abstainer>) -> Option<Vec<String>> {
+    match v {
+        Value::String(s) => super::template_refs(s)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| may_read_withheld(p, scope) == Some(Abstainer::Each)),
+        Value::Array(a) => a.iter().find_map(|x| template_reads_withheld_item(x, scope)),
+        Value::Object(m) => m.values().find_map(|x| template_reads_withheld_item(x, scope)),
+        _ => None,
+    }
+}
+
+/// The compile rules on reading output that an abstention withholds:
+///
+/// - an `if` whose condition can be `unknown` needs an `unknown:` branch, or
+///   `is_unknown(..)` / `if_unknown(.., fallback)` around the reference;
+/// - nothing outside a condition may read the `outputs` of one item of a
+///   loop whose body can abstain: `steps.<each>.values` holds the outputs of
+///   the items that returned.
+///
+/// At run time both are a withheld read, which stops the frame; these rules
+/// say so before the ritual is saved.
+fn check_withheld_reads(def: &Ritual, resolve: Resolver, errors: &mut Vec<String>) {
+    fn walk(steps: &[Step], scope: &mut BTreeMap<String, Abstainer>, resolve: Resolver, errors: &mut Vec<String>) {
+        for (i, s) in steps.iter().enumerate() {
+            let at = s.id.clone().unwrap_or_else(|| format!("#{}", i + 1));
+            // `- assert:` desugars to an `if` around one `data.assert`; an
+            // assertion that cannot be decided does not pass.
+            let is_assert = s.then.as_deref().is_some_and(|t| {
+                t.len() == 1 && t[0].id.as_deref().is_some_and(|id| id.starts_with("_assert_"))
+            });
+            if let (Some(cond), None, false) = (&s.cond, &s.unknown, is_assert) {
+                if let Ok(expr) = super::parse_expr(cond) {
+                    let mut refs = Vec::new();
+                    super::expr_refs_outside_unknown(&expr, &mut refs);
+                    if let Some(path) = refs.iter().find(|p| may_read_withheld(p, scope).is_some()) {
+                        let shown = path.join(".");
+                        let what = match may_read_withheld(path, scope) {
+                            Some(Abstainer::Each) => format!("an item of `{}` can abstain", path[1]),
+                            _ => format!("step `{}` can abstain", path[1]),
+                        };
+                        errors.push(format!(
+                            "step {at}: `if: {cond}` reads `{shown}`, and {what}, which withholds it: the condition is then neither true nor false\n  fix: add an `unknown:` branch beside `then:` and `else:` for that case,\n       or decide it in the condition: `if_unknown({cond}, false)` or `is_unknown(...)`"
+                        ));
+                    }
+                }
+            }
+            let mut data = vec![
+                s.arguments.as_ref().map(|a| Value::Object(a.clone().into_iter().collect())),
+                s.hold.clone(),
+                s.model.as_ref().and_then(|m| serde_json::to_value(m).ok()),
+                s.verify.as_ref().and_then(|v| serde_json::to_value(v).ok()),
+            ];
+            data.retain(Option::is_some);
+            if let Some(path) = data.iter().flatten().find_map(|v| template_reads_withheld_item(v, scope)) {
+                errors.push(format!(
+                    "step {at}: `{}` reads one item's outputs, and an item of `{}` can abstain, which withholds them\n  fix: read `steps.{}.values` (the outputs of the items that returned), or test `steps.{}.output.N.status` first in an `if`",
+                    path.join("."), path[1], path[1], path[1]
+                ));
+            }
+            // An `each` body and a fallback see the enclosing ids; what they
+            // add stays inside them. Branches share this scope.
+            for block in [&s.steps, &s.fallback].into_iter().flatten() {
+                walk(block, &mut scope.clone(), resolve, errors);
+            }
+            for block in [&s.then, &s.otherwise, &s.unknown].into_iter().flatten() {
+                walk(block, scope, resolve, errors);
+            }
+            if let Some(id) = &s.id {
+                if s.each.is_some() {
+                    if s.steps.as_deref().is_some_and(|b| steps_can_abstain(b, resolve, 0)) {
+                        scope.insert(id.clone(), Abstainer::Each);
+                    }
+                } else if step_can_abstain(s, resolve, 0) {
+                    scope.insert(id.clone(), Abstainer::Step);
+                }
+            }
+        }
+    }
+    let mut scope = BTreeMap::new();
+    walk(&def.steps, &mut scope, resolve, errors);
+    let ret = Value::Object(def.ret.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    if let Some(path) = template_reads_withheld_item(&ret, &scope) {
+        errors.push(format!(
+            "return: `{}` reads one item's outputs, and an item of `{}` can abstain, which withholds them\n  fix: return `steps.{}.values` (the outputs of the items that returned)",
+            path.join("."), path[1], path[1]
+        ));
+    }
+    walk(&def.finally, &mut scope, resolve, errors);
+}
+
 /// Warn when an `each` step containing a model step with `abstain_if` flows into
 /// a downstream write step without an intervening `data.filter` checking `status`.
 fn check_abstain_if_write_leaks(def: &Ritual, effects: &[Effect], warnings: &mut Vec<String>) {
@@ -2323,7 +2474,7 @@ fn check_abstain_if_write_leaks(def: &Ritual, effects: &[Effect], warnings: &mut
         }
         if write_steps.contains(sid) || s.hold.is_some() {
             warnings.push(format!(
-                "step {sid}: uses output from `each` step `{origin_each}` (which has `abstain_if`) without filtering by `status == \"returned\"`; abstained items stay in `steps.{origin_each}.output` and will be included in this write"
+                "step {sid}: uses output from `each` step `{origin_each}` (which has `abstain_if`) without filtering by `status == \"returned\"`; abstained items are in `steps.{origin_each}.output` with no outputs, and this write is held for the owner whenever one abstains. `steps.{origin_each}.values` has only the items that returned"
             ));
         } else if !sid.is_empty() {
             unfiltered.insert(sid.to_string(), origin_each);

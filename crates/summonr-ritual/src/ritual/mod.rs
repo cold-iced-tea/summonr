@@ -901,7 +901,7 @@ pub use diff::{
 };
 
 pub use expr::{
-    compare_values, descend, eval, eval_condition, eval_condition_with_limit, eval_truth, eval_truth_src, eval_with_limit, Truth,
+    compare_values, descend, eval, eval_condition, eval_condition_with_limit, eval_truth, eval_truth_src, eval_with_limit, expr_refs_outside_unknown, Truth,
     expr_refs, parse_expr, show, validate_distinct_by, values_equal, Env, Expr,
 };
 pub use inputs::{

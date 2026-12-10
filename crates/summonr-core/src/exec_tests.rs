@@ -1043,6 +1043,41 @@ return: {kept: "${steps.kept.output}"}
         assert_eq!(count, 0);
     }
 
+    /// A ritual saved before the compile rules on withheld output, run as
+    /// it is: the run-time rule alone must stop it.
+    #[test]
+    fn a_withheld_read_stops_a_ritual_the_compiler_would_now_refuse() {
+        let held = |id: &str| json!({"id": id, "operation": "mail.move", "hold": true,
+            "arguments": {"message": "001", "folder": "Inbox"}});
+        let abstaining_loop = json!({"id": "loop", "each": "t in [\"a\"]", "steps": [
+            {"id": "ask", "model": {"prompt": "x", "abstain_if": "true"}}]});
+
+        // Data: no retry, no fallback, and nothing after it.
+        let f = Fixture::new();
+        let def = definition(json!({"ritual": "read-after-loop", "model": "mock/keyword", "steps": [
+            abstaining_loop.clone(),
+            {"id": "note", "operation": "data.trim", "retry": 2,
+             "arguments": {"text": "${steps.loop.output.0.outputs.ask}"},
+             "fallback": [held("w1")]},
+            held("w2")]}));
+        let done = f.run(def, None).execute();
+        assert_eq!(done.outcome, Outcome::Failed);
+        let error = done.error.unwrap();
+        assert!(error.contains("withheld") && error.contains("steps.loop.values"), "{error}");
+        assert_eq!(petition_count(&f), 0, "a withheld read reached a fallback or a later step");
+
+        // A condition with no `unknown:` branch: neither branch, nothing after.
+        let f = Fixture::new();
+        let def = definition(json!({"ritual": "condition-after-loop", "model": "mock/keyword", "steps": [
+            abstaining_loop,
+            {"if": "steps.loop.output.0.outputs.ask != 'spam'", "then": [held("w1")], "else": [held("w2")]},
+            held("w3")]}));
+        let done = f.run(def, None).execute();
+        assert_eq!(done.outcome, Outcome::Failed);
+        assert!(done.error.unwrap().contains("unknown"));
+        assert_eq!(petition_count(&f), 0, "an undecided condition ran a branch or a later step");
+    }
+
     fn simulated_fixture(f: &mut Fixture, requires: Value) -> (Ritual, std::path::PathBuf) {
         let mailbox = f.root.join("mail");
         std::fs::create_dir_all(mailbox.join("Inbox")).unwrap();

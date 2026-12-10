@@ -3460,37 +3460,6 @@ fn reading_withheld_output_stops_and_is_never_recovered() {
     let dir = home.root.join("withheld-stop");
     std::fs::create_dir_all(&dir).unwrap();
     let root = dir.to_str().unwrap();
-    let abstaining_loop = json!({"id": "loop", "each": "t in [\"a\"]", "steps": [withheld_ask()]});
-
-    // After the loop no frame abstained: reading the stripped envelope fails
-    // the step, with no retry, no fallback, and nothing after it.
-    let ended = abstain_flow_run(&home, "read-after-loop", root, json!({
-        "steps": [
-            abstaining_loop.clone(),
-            {"id": "note", "operation": "data.trim", "retry": 2,
-             "arguments": {"text": "${steps.loop.output.0.outputs.ask.category}"},
-             "fallback": [withheld_write(root, "w1", "fallback.txt")]},
-            withheld_write(root, "w2", "later.txt"),
-        ]
-    }));
-    assert_eq!(ended["outcome"], "failed", "{ended}");
-    let error = ended["error"].as_str().unwrap_or_default();
-    assert!(error.contains("withheld") && error.contains("steps.loop.values"), "{ended}");
-    assert!(!dir.join("fallback.txt").exists(), "a withheld read must not reach a fallback");
-    assert!(!dir.join("later.txt").exists(), "nothing after a withheld read runs");
-
-    // The same read in a condition stops too: no branch is chosen.
-    let ended = abstain_flow_run(&home, "condition-after-loop", root, json!({
-        "steps": [
-            abstaining_loop,
-            {"if": "steps.loop.output.0.outputs.ask.category == 'x'",
-             "then": [withheld_write(root, "w1", "then.txt")],
-             "else": [withheld_write(root, "w2", "else.txt")]},
-        ]
-    }));
-    assert_eq!(ended["outcome"], "failed", "{ended}");
-    assert!(!dir.join("then.txt").exists() && !dir.join("else.txt").exists(), "{ended}");
-
     // In the frame that abstained, the read ends the body as abstained.
     let ended = abstain_flow_run(&home, "read-in-abstained-body", root, json!({
         "steps": [
@@ -3674,31 +3643,18 @@ fn unknown_branch_runs_and_its_write_is_held_not_denied() {
 }
 
 #[test]
-fn unknown_condition_without_a_branch_stops_the_frame() {
+fn a_decided_operand_settles_a_condition_that_reads_withheld_output() {
     let home = Home::new("");
     let dir = home.root.join("unknown-stop");
     std::fs::create_dir_all(&dir).unwrap();
     let root = dir.to_str().unwrap();
-    let ended = abstain_flow_run(&home, "no-unknown-branch", root, json!({
-        "steps": [
-            one_abstains_loop(),
-            {"if": "steps.loop.output.0.outputs.ask.category != 'spam'",
-             "then": [withheld_write(root, "w1", "then.txt")],
-             "else": [withheld_write(root, "w2", "else.txt")]},
-            withheld_write(root, "w3", "later.txt"),
-        ]
-    }));
-    assert_eq!(ended["outcome"], "failed", "{ended}");
-    assert!(ended["error"].as_str().unwrap().contains("unknown"), "{ended}");
-    for name in ["then.txt", "else.txt", "later.txt"] {
-        assert!(!dir.join(name).exists(), "{name}: {ended}");
-    }
     // Kleene: a decided operand settles it without the unknown one.
     let ended = abstain_flow_run(&home, "kleene-decided", root, json!({
         "steps": [
             one_abstains_loop(),
             {"if": "false and steps.loop.output.0.outputs.ask.category == 'x'",
-             "then": [], "else": [{"id": "ran", "operation": "data.trim", "arguments": {"text": " else "}}]},
+             "then": [], "else": [{"id": "ran", "operation": "data.trim", "arguments": {"text": " else "}}],
+             "unknown": []},
         ],
         "return": {"ran": "${steps.ran.output}"}
     }));
@@ -3825,4 +3781,63 @@ fn abstain_mark_survives_revive() {
     assert_eq!(done["outcome"], "returned", "{done}");
     assert!(!dir.join("revived.txt").exists(), "an abstain-dependent write applied after revive");
     assert_eq!(pending_held_by(&home), vec![json!(["unknown"])], "{done}");
+}
+
+#[test]
+fn compile_refuses_conditions_and_reads_an_abstention_can_withhold() {
+    let home = Home::new("");
+    let refused = |name: &str, steps: Value, ret: Value| -> String {
+        let path = home.root.join(format!("{name}.json"));
+        let def = json!({"ritual": name, "model": "mock/keyword", "steps": steps, "return": ret});
+        std::fs::write(&path, def.to_string()).unwrap();
+        match home.call("inscribe", json!({"path": path.to_str().unwrap(), "replace": false})) {
+            Ok(_) => String::new(),
+            Err(e) => e.message,
+        }
+    };
+    let note = |id: &str| json!({"id": id, "operation": "data.trim", "arguments": {"text": " x "}});
+
+    // A condition on a step that can abstain needs an `unknown:` branch.
+    let why = refused("c1-step", json!([withheld_ask(),
+        {"if": "steps.ask.output.category == 'x'", "then": [note("a")]}]), json!({}));
+    assert!(why.contains("unknown:") && why.contains("if_unknown("), "{why}");
+    // On one item of a loop whose body can abstain, likewise.
+    let why = refused("c1-each", json!([one_abstains_loop(),
+        {"if": "steps.loop.output.0.outputs.ask.category == 'x'", "then": [note("a")]}]), json!({}));
+    assert!(why.contains("an item of `loop` can abstain"), "{why}");
+    // Through a fallback that can abstain.
+    let why = refused("c1-fallback", json!([
+        {"id": "parse", "operation": "data.parse_json", "arguments": {"text": "{}"}, "fallback": [withheld_ask()]},
+        {"if": "steps.parse.output == 'x'", "then": [note("a")]}]), json!({}));
+    assert!(why.contains("step `parse` can abstain"), "{why}");
+
+    // Each of the fixes compiles, as does a test of the status or counts.
+    for (name, cond, unknown) in [
+        ("ok-branch", "steps.ask.output.category == 'x'", true),
+        ("ok-if-unknown", "if_unknown(steps.ask.output.category == 'x', false)", false),
+        ("ok-is-unknown", "not is_unknown(steps.ask.output.category == 'x')", false),
+        ("ok-status", "steps.ask.status != 'abstained'", false),
+    ] {
+        let mut branch = json!({"if": cond, "then": [note("a")]});
+        if unknown {
+            branch["unknown"] = json!([note("b")]);
+        }
+        assert_eq!(refused(name, json!([withheld_ask(), branch]), json!({})), "", "{name}");
+    }
+    assert_eq!(refused("ok-counts", json!([one_abstains_loop(),
+        {"if": "steps.loop.counts.abstained == 0", "then": [note("a")]}]), json!({"v": "${steps.loop.values}"})), "");
+    // `- assert:` is exempt: an assertion that cannot be decided does not pass.
+    assert_eq!(refused("ok-assert", json!([withheld_ask(),
+        {"assert": "steps.ask.output.category == 'x'"}]), json!({})), "");
+    // A step that cannot abstain is not affected.
+    assert_eq!(refused("ok-plain", json!([
+        {"id": "ask", "model": {"prompt": "x"}},
+        {"if": "steps.ask.output == 'x'", "then": [note("a")]}]), json!({})), "");
+
+    // Outside a condition, one item's outputs cannot be read at all.
+    let why = refused("c2-argument", json!([one_abstains_loop(),
+        {"id": "a", "operation": "data.trim", "arguments": {"text": "${steps.loop.output.0.outputs.ask.category}"}}]), json!({}));
+    assert!(why.contains("steps.loop.values"), "{why}");
+    let why = refused("c2-return", json!([one_abstains_loop()]), json!({"v": "${steps.loop.output.1.outputs.ask}"}));
+    assert!(why.contains("return:") && why.contains("steps.loop.values"), "{why}");
 }

@@ -429,6 +429,30 @@ pub fn expr_refs(e: &Expr, out: &mut Vec<Vec<String>>) {
     }
 }
 
+/// The references a condition can be `unknown` through: every reference
+/// except those under `is_unknown(..)` and the first argument of
+/// `if_unknown(.., fallback)`, which give a plain boolean.
+pub fn expr_refs_outside_unknown(e: &Expr, out: &mut Vec<Vec<String>>) {
+    match e {
+        Expr::Lit(_) => {}
+        Expr::Ref(p) => out.push(p.clone()),
+        Expr::Not(a) => expr_refs_outside_unknown(a, out),
+        Expr::Call(Func::IsUnknown, _) => {}
+        Expr::Call(Func::IfUnknown, args) => expr_refs_outside_unknown(&args[1], out),
+        Expr::Call(_, args) | Expr::List(args) => args.iter().for_each(|a| expr_refs_outside_unknown(a, out)),
+        Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Ne(a, b)
+        | Expr::In(a, b)
+        | Expr::Concat(a, b)
+        | Expr::Order(a, b, _) => {
+            expr_refs_outside_unknown(a, out);
+            expr_refs_outside_unknown(b, out);
+        }
+    }
+}
+
 pub trait Env {
     fn lookup(&self, path: &[String]) -> Result<Value, String>;
     /// Whether `path` reads output that an abstention withheld. A condition
