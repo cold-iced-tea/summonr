@@ -215,7 +215,18 @@ pub(crate) fn syntax_at(index: usize, message: impl Into<String>) -> RpcErr {
 /// other command, and a run not waited on, has `null`.
 fn envelope_outcome(verb: &str, data: &Value) -> Value {
     match verb {
-        "invoke" | "await" | "elegy" => data.get("outcome").filter(|o| o.is_string()).cloned().unwrap_or(Value::Null),
+        "invoke" | "await" | "elegy" => {
+            let base = data.get("outcome").and_then(Value::as_str);
+            let has_pending = data
+                .get("petitions")
+                .and_then(Value::as_array)
+                .is_some_and(|ps| ps.iter().any(|p| p.get("status").and_then(Value::as_str) == Some("pending")));
+            if base == Some("returned") && has_pending {
+                json!("held")
+            } else {
+                base.map(|s| json!(s)).unwrap_or(Value::Null)
+            }
+        }
         "drill" => match (data["failed"].as_u64(), data["touchstone_errors"].as_u64()) {
             (Some(0), Some(0) | None) => json!("passed"),
             (Some(_), _) => json!("failed"),

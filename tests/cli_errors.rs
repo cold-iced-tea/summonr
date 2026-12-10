@@ -1361,3 +1361,211 @@ return:
     let bad_verify_str = String::from_utf8_lossy(&bad_verify.stdout);
     assert!(bad_verify_str.contains("looks like a run or petition ID"), "{bad_verify_str}");
 }
+
+#[test]
+fn ax_p0_and_p3_held_outcome_receipts_abstain_guard_and_approval_ux() {
+    let home = CliHome::new("summonr-ax-p0-p3");
+    let out_dir = home.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.display().to_string();
+
+    // 1. P0-B: `abstain_if` inside `each` flowing unfiltered into a write warns at compile time.
+    let leaky = home.join("leaky.yaml");
+    std::fs::write(
+        &leaky,
+        format!(
+            r#"ritual: leaky
+language_version: 1
+inputs:
+  msgs: {{type: list}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 5, tool_calls: 10}}
+steps:
+  - id: triaged
+    each: msg in inputs.msgs
+    steps:
+      - id: classify
+        model:
+          name: mock/keyword
+          prompt: "${{msg}}"
+          schema:
+            type: object
+            required: [label]
+            additionalProperties: false
+            properties:
+              label: {{type: string}}
+          abstain_if: 'output.label == "spam"'
+    keep: [classify]
+  - id: json_out
+    operation: data.canonical_json
+    arguments: {{value: "${{steps.triaged.output}}"}}
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: out.json
+      text: "${{steps.json_out.output}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+    let leaky_compiled = home.ok_json(&["compile", leaky.to_str().unwrap(), "--json"]);
+    let warns = leaky_compiled["warnings"].as_array().unwrap();
+    assert!(
+        warns.iter().any(|w| w.as_str().unwrap_or("").contains("abstain_if") && w.as_str().unwrap_or("").contains("status")),
+        "expected abstain_if leak warning, got: {leaky_compiled}"
+    );
+
+    // Filtering by `status == "returned"` clears the warning.
+    let filtered = home.join("filtered.yaml");
+    std::fs::write(
+        &filtered,
+        format!(
+            r#"ritual: filtered
+language_version: 1
+inputs:
+  msgs: {{type: list}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 5, tool_calls: 10}}
+steps:
+  - id: triaged
+    each: msg in inputs.msgs
+    steps:
+      - id: classify
+        model:
+          name: mock/keyword
+          prompt: "${{msg}}"
+          schema:
+            type: object
+            required: [label]
+            additionalProperties: false
+            properties:
+              label: {{type: string}}
+          abstain_if: 'output.label == "spam"'
+    keep: [classify]
+  - id: clean
+    operation: data.filter
+    arguments:
+      values: "${{steps.triaged.output}}"
+      predicate: 'item.status == "returned"'
+  - id: json_out
+    operation: data.canonical_json
+    arguments: {{value: "${{steps.clean.output}}"}}
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: out.json
+      text: "${{steps.json_out.output}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+    let filtered_compiled = home.ok_json(&["compile", filtered.to_str().unwrap(), "--json"]);
+    assert!(
+        !filtered_compiled["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("abstain_if")),
+        "status filter should clear abstain_if leak warning: {filtered_compiled}"
+    );
+
+    // 2. P0-A + P0-C + P3-B: held run outcome, item counts, approval list UX, and linked petition receipts.
+    let batch = home.join("batch.yaml");
+    std::fs::write(
+        &batch,
+        format!(
+            r#"ritual: batch-write
+language_version: 1
+model: mock/keyword
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: items
+    each: x in ["a", "b"]
+    steps:
+      - id: trim
+        operation: data.trim
+        arguments: {{text: "${{x}}"}}
+    keep: [trim]
+  - id: file_count
+    operation: data.count
+    arguments: {{value: "${{steps.items.output}}"}}
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: batch.txt
+      text: "hello ${{steps.file_count.output}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", batch.to_str().unwrap(), "--json"]);
+    assert!(
+        home.cmd()
+            .args([
+                "allow",
+                "batch-write",
+                "--from",
+                "file",
+                "--select",
+                "write_text",
+                "--on",
+                &format!("root={root}"),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let run = home.ok_json(&["run", "batch-write", "--wait", "--json"]);
+    assert_eq!(run["outcome"], "held", "held run should surface outcome=held: {run}");
+    assert_eq!(run["data"]["items"], json!({"returned": 2, "abstained": 0, "failed": 0}), "{run}");
+    let run_id = run["data"]["id"].as_str().unwrap().to_string();
+    let pid = run["data"]["petitions"][0]["id"].as_str().unwrap().to_string();
+
+    // P3-B: `approval list` renders `file_count: 2` (not bare `2`) and `new file` (not `bound to missing`).
+    let list_out = home.cmd().args(["approval", "list"]).output().unwrap();
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_str.contains("file_count: 2"), "expected labeled because key: {list_str}");
+    assert!(list_str.contains("bound to new file"), "expected friendly new-file binding: {list_str}");
+
+    // Permit the held write and verify P0-C linked petition receipts.
+    assert!(home.cmd().args(["petition", "permit", &pid]).output().unwrap().status.success());
+
+    let receipt = home.ok_json(&["receipt", &run_id, "--json"]);
+    assert!(receipt["data"]["body_parsed"].is_object(), "expected body_parsed: {receipt}");
+    assert!(receipt["data"]["link_parsed"].is_object(), "expected link_parsed: {receipt}");
+    let pet_receipts = receipt["data"]["petition_receipts"].as_array().expect("expected linked petition_receipts");
+    assert_eq!(pet_receipts.len(), 1, "{receipt}");
+    assert_eq!(pet_receipts[0]["petition"], pid);
+    assert_eq!(pet_receipts[0]["status"], "applied");
+    assert_eq!(pet_receipts[0]["verifies"], true);
+    assert!(pet_receipts[0]["sha256"].is_string(), "{receipt}");
+
+    // Direct `receipt <p-id> --json` works too.
+    let pet_direct = home.ok_json(&["receipt", &pid, "--json"]);
+    assert_eq!(pet_direct["data"]["verifies"], true, "{pet_direct}");
+    assert_eq!(pet_direct["data"]["body_parsed"]["petition"], pid, "{pet_direct}");
+}

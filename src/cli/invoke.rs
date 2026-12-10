@@ -468,12 +468,32 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
         out.push(String::new());
     }
     for p in &list {
-        let why_raw = p["because"].as_object().and_then(|b| b.values().next()).map(|v| v["reason"].as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+        let why_raw = p["because"]
+            .as_object()
+            .map(|b| {
+                b.iter()
+                    .map(|(k, v)| {
+                        let rendered = v["reason"]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string());
+                        let clipped = if rendered.len() > 140 {
+                            format!("{}…", &rendered[..rendered.floor_char_boundary(140)])
+                        } else {
+                            rendered
+                        };
+                        format!("{k}: {clipped}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .unwrap_or_default();
         let why = super::output::sanitize_terminal(&why_raw);
         let ritual = super::output::sanitize_terminal(&p["ritual"].to_string());
         let operation = super::output::sanitize_terminal(s(p, "operation"));
         let arguments = &p["arguments"];
-        let args_safe = super::output::sanitize_terminal(&arguments.to_string());
+        let args_raw = format_petition_arguments(s(p, "operation"), arguments);
+        let args_safe = super::output::sanitize_terminal(&args_raw);
         out.push(format!("  {}  ·  {}", bold(Ink::Bone, &super::output::sanitize_terminal(s(p, "id"))), fmt_ago(p["created"].as_i64().unwrap_or(0))));
         match s(p, "operation") {
             "authority.grant" => {
@@ -495,7 +515,12 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
         }
         match p["digest"].as_str() {
             Some(d) => {
-                out.push(format!("             {}", paint(Ink::Dim, &format!("bound to {}", super::output::sanitize_terminal(d)))));
+                let bound_label = if d == "missing" {
+                    "bound to new file (target does not exist yet)".to_string()
+                } else {
+                    format!("bound to {}", super::output::sanitize_terminal(d))
+                };
+                out.push(format!("             {}", paint(Ink::Dim, &bound_label)));
                 // Seals are for a person at a terminal, never for parsing.
                 if theme::tty() {
                     for row in theme::seal(d).into_iter().flatten() {
@@ -541,6 +566,37 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
         &format!("\n  permit: summonr petition permit ID...   or   summonr petition permit all{snap}\n  deny:   summonr petition deny ID...     or   summonr petition deny all\n  emend:  summonr petition emend ID... FIELD=VALUE...   (deny, and record the right answer)"),
     ));
     out
+}
+
+fn format_petition_arguments(op: &str, args: &Value) -> String {
+    if matches!(op, "file.write_text" | "file.append_line") {
+        if let Some(obj) = args.as_object() {
+            let root = obj.get("root").and_then(Value::as_str).unwrap_or("");
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+            let body = obj
+                .get("text")
+                .or_else(|| obj.get("line"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let target = if root.is_empty() {
+                path.to_string()
+            } else {
+                format!("{}/{}", root.trim_end_matches('/'), path)
+            };
+            let preview = if body.len() > 160 {
+                format!("{}…", &body[..body.floor_char_boundary(160)])
+            } else {
+                body.to_string()
+            };
+            return format!("{target} ({} bytes): {}", body.len(), preview.replace('\n', " "));
+        }
+    }
+    let raw = args.to_string();
+    if raw.len() > 240 {
+        format!("{}… ({} bytes)", &raw[..raw.floor_char_boundary(240)], raw.len())
+    } else {
+        raw
+    }
 }
 
 fn petition_decision_lines(d: &Value) -> Vec<String> {

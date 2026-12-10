@@ -527,11 +527,16 @@ impl Core {
         who: &principal::PrincipalId,
         not_found_msg: &str,
     ) -> Result<String, RpcErr> {
+        let raw_norm = if raw.starts_with("p-") {
+            format!("petition:{raw}")
+        } else {
+            raw.to_string()
+        };
         let exact: Option<(String, String)> = {
             let db = self.db.lock().unwrap();
             db.query_row(
                 "SELECT run, body FROM epitaphs WHERE run=?1",
-                params![raw],
+                params![raw_norm],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
@@ -591,6 +596,66 @@ impl Core {
         out["hash"] = json!(epitaph::hash(&row.link));
         out["core_key"] = json!(key.text());
         out["verifies"] = json!(verifies);
+        if let Ok(parsed) = serde_json::from_str::<Value>(&row.body) {
+            out["body_parsed"] = parsed;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(&row.link) {
+            out["link_parsed"] = parsed;
+        }
+        if !run.starts_with("petition:") && !run.starts_with("pact:") {
+            let mut q = db.prepare(
+                "SELECT seq, run, link, body, sig, hash FROM epitaphs WHERE run LIKE 'petition:%' AND json_extract(body, '$.summon') = ?1 ORDER BY seq",
+            )?;
+            let pet_rows: Vec<Value> = q
+                .query_map(params![run], |r| {
+                    let seq: i64 = r.get(0)?;
+                    let prun: String = r.get(1)?;
+                    let link: String = r.get(2)?;
+                    let body: String = r.get(3)?;
+                    let sig: String = r.get(4)?;
+                    let hash: String = r.get(5)?;
+                    Ok((seq, prun, link, body, sig, hash))
+                })?
+                .filter_map(Result::ok)
+                .map(|(seq, prun, link, body, sig, hash)| {
+                    let ok = epitaph::check_link(&link, &sig, &key)
+                        .and_then(|l| epitaph::check_body(&l, &body))
+                        .is_ok();
+                    let body_v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let pid = body_v["petition"].as_str().unwrap_or("");
+                    let mut entry = json!({
+                        "seq": seq,
+                        "run": prun,
+                        "petition": pid,
+                        "status": body_v["status"],
+                        "decided_by": body_v["decided_by"],
+                        "hash": hash,
+                        "verifies": ok,
+                    });
+                    if let Ok(Some(res_raw)) = db
+                        .query_row(
+                            "SELECT result FROM petitions WHERE id=?1",
+                            params![pid],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                    {
+                        if let Some(res_v) = res_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                            if let Some(sha) = res_v.get("sha256").or_else(|| res_v.get("output").and_then(|o| o.get("sha256"))) {
+                                entry["sha256"] = sha.clone();
+                            }
+                            if let Some(bytes) = res_v.get("bytes").or_else(|| res_v.get("output").and_then(|o| o.get("bytes"))) {
+                                entry["bytes"] = bytes.clone();
+                            }
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            if !pet_rows.is_empty() {
+                out["petition_receipts"] = Value::Array(pet_rows);
+            }
+        }
         Ok(out)
     }
 
