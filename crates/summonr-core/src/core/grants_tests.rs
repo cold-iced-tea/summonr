@@ -3579,7 +3579,9 @@ fn pending_held_by(home: &Home) -> Vec<Value> {
 
 /// A loop over two items in which only the first abstains.
 fn one_abstains_loop() -> Value {
-    json!({"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
+    // It keeps going past failures, so the loop itself marks nothing after
+    // it: a later write is held only for what it reads or is chosen by.
+    json!({"id": "loop", "each": "t in [\"a\", \"b\"]", "on_failure": "continue", "steps": [
         {"id": "ask", "model": {
             "prompt": "${t}",
             "schema": {"type": "object", "properties": {"category": {"type": "string"}}, "required": ["category"]},

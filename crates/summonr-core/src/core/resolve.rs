@@ -707,7 +707,7 @@ impl Core {
     }
 
     /// Ids of the writes held and still pending anywhere in a run's tree.
-    pub(super) fn pending_held_writes(&self, id: &str) -> Vec<String> {
+    fn pending_held_writes(&self, id: &str) -> Vec<String> {
         let db = self.db.lock().unwrap();
         let Ok(mut query) = db.prepare(
             "WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE id=?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent=t.id) \

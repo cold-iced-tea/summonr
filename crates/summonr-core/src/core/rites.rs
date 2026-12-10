@@ -314,26 +314,38 @@ impl Core {
                 let ended = self.wait(json!({"summon": summon_id, "timeout_ms": 300_000}))?;
                 let outcome = ended["outcome"].as_str().unwrap_or("failed");
                 if outcome != "returned" {
-                    self.persisted(self.db.lock().unwrap().execute(
-                        "UPDATE rite_stages SET status='failed', summon_id=?3, gate_status='rejected', accepted=0 WHERE rite=?1 AND stage=?2",
-                        params![id, sid, summon_id],
-                    ));
                     // A stage that ends `held` fails like any other that did
-                    // not return. Its petitions end with it: none may apply
-                    // a write for a stage recorded as failed, or sit beside
+                    // not return, and so does one that held a write and then
+                    // failed. Its petitions end with it, in the one
+                    // transaction that records the failure: none may apply a
+                    // write for a stage recorded as failed, or sit beside
                     // the petition of a later run of the stage.
-                    let mut cancelled = Vec::new();
-                    // Also for a run that held a write and then failed.
-                    {
-                        let reason = json!({"reason": format!("rite `{id}` stage `{sid}` failed: its run ended {outcome}")}).to_string();
-                        for pid in self.pending_held_writes(&summon_id) {
-                            self.persisted(self.db.lock().unwrap().execute(
+                    let reason = json!({"reason": format!("rite `{id}` stage `{sid}` failed: its run ended {outcome}")}).to_string();
+                    let cancelled = self.db.tx(|tx| {
+                        tx.execute(
+                            "UPDATE rite_stages SET status='failed', summon_id=?3, gate_status='rejected', accepted=0 WHERE rite=?1 AND stage=?2",
+                            params![id, sid, summon_id],
+                        )?;
+                        let pending: Vec<String> = tx
+                            .prepare(
+                                "WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE id=?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent=t.id) \
+                                 SELECT p.id FROM tree t CROSS JOIN petitions p ON p.summon=t.id \
+                                 WHERE p.status='pending' AND p.effect NOT IN ('read','pure') ORDER BY p.created",
+                            )?
+                            .query_map(params![summon_id], |r| r.get::<_, String>(0))?
+                            .collect::<Result<_, _>>()?;
+                        let mut stale = Vec::new();
+                        for pid in pending {
+                            let changed = tx.execute(
                                 "UPDATE petitions SET status='stale', decided=?2, result=?3 WHERE id=?1 AND status='pending'",
                                 params![pid, now_ms(), reason],
-                            ));
-                            cancelled.push(pid);
+                            )?;
+                            if changed == 1 {
+                                stale.push(pid);
+                            }
                         }
-                    }
+                        Ok(stale)
+                    })?;
                     self.record_rite_event(
                         &id,
                         "stage_failed",

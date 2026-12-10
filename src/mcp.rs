@@ -374,17 +374,21 @@ fn slice_utf8(s: &str, offset: usize, limit: usize) -> (usize, usize, Option<usi
 /// A pact call's status with the writes its callee left waiting for the
 /// other side's owner: `held` lists their petition ids there.
 fn with_remote_holds(mut status: Value) -> Value {
+    // Once the call is settled or closed its holds were decided.
+    if matches!(status["state"].as_str(), Some("settled" | "accepted" | "rejected" | "closed")) {
+        return status;
+    }
     let held: Vec<Value> = status["entries"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|e| e["data"]["held"].as_array())
         .flatten()
-        .cloned()
+        .map(|h| if h["petition"].is_string() { h["petition"].clone() } else { h.clone() })
         .collect();
     if !held.is_empty() {
         status["held"] = json!(held);
-        status["next"] = json!("The callee's run left actions held for approval by its owner. Nothing held was applied; do not retry.");
+        status["next"] = json!("The callee's run left actions held for approval by its owner. Check again later; do not retry the call.");
     }
     status
 }

@@ -280,6 +280,13 @@ impl Frame {
         self.abstained = true;
         self.unknown_branch = false;
     }
+
+    /// A step with this id abstained. One without an id has a record no
+    /// condition can name, and the next such step replaces it.
+    fn note_step_abstained(&mut self, id: &str) {
+        self.note_abstained();
+        self.abstain_unrecorded |= id.is_empty();
+    }
 }
 
 #[derive(Clone)]
@@ -963,6 +970,10 @@ impl Run {
                             scope.frames[0].model_tainted_steps.insert(sid.clone());
                         }
                     }
+                    // An older checkpoint can say the frame abstained without
+                    // a step record that does.
+                    scope.frames[0].abstain_unrecorded = abstained
+                        && !steps.iter().any(|(sid, r)| !sid.is_empty() && r.status == StepStatus::Abstained);
                     scope.frames[0].steps = steps;
                     scope.frames[0].abstained = abstained;
                 }
@@ -1414,7 +1425,7 @@ impl Run {
                     }
                     let frame = scope.frames.last_mut().unwrap();
                     if abstained {
-                        frame.note_abstained();
+                        frame.note_step_abstained(&id);
                     }
                     if (step_tainted || fallback_tainted) && !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
@@ -1455,7 +1466,7 @@ impl Run {
                     }
                     let frame = scope.frames.last_mut().unwrap();
                     if abstained {
-                        frame.note_abstained();
+                        frame.note_step_abstained(&id);
                     }
                     if !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
@@ -1485,7 +1496,7 @@ impl Run {
                     let ctrl_tainted = scope.is_control_tainted();
                     let frame = scope.frames.last_mut().unwrap();
                     if abstained {
-                        frame.note_abstained();
+                        frame.note_step_abstained(&id);
                     }
                     if (child_tainted || ctrl_tainted) && !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
