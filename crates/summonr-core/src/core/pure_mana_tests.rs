@@ -235,7 +235,8 @@ fn a_run_with_no_time_ends_at_the_owner_run_time_inside_a_slow_collection() {
     // no loop records, no mana.time. limits.run_time still ends it.
     // About 1 MiB each: 10,000 strings sharing a long prefix, so every
     // comparison reads most of it, and no value is in the other list.
-    let h = Home::new("limits:\n  data_bytes: 4194304\n  run_time: 1s\n");
+    // The filter alone takes well over 20s; building the lists, well under 5s.
+    let h = Home::new("limits:\n  data_bytes: 4194304\n  run_time: 5s\n");
     let prefix = "p".repeat(90);
     let strings = |tag: &str| json!({"values": "${steps.nums.output}", "operation": "data.trim",
         "arguments": {"text": format!("{prefix}-{tag}-${{item}}")}});
@@ -249,7 +250,7 @@ fn a_run_with_no_time_ends_at_the_owner_run_time_inside_a_slow_collection() {
                 {"id": "values", "operation": "data.map", "arguments": strings("a")},
                 {"id": "big", "operation": "data.map", "arguments": strings("b")},
                 {"id": "slow", "operation": "data.filter", "arguments": {"values": "${steps.values.output}",
-                    "predicate": "item in params.big", "params": {"big": "${steps.big.output}"}}}
+                    "predicate": "item in params.big or item + \"-\" in params.big or item + \"+\" in params.big", "params": {"big": "${steps.big.output}"}}}
             ],
             "return": {"kept": "${steps.slow.output}"}
         }),
@@ -261,5 +262,5 @@ fn a_run_with_no_time_ends_at_the_owner_run_time_inside_a_slow_collection() {
     assert_eq!(run["outcome"], "exhausted", "{run}");
     assert!(error(&run).contains("time limit reached (limits.run_time"), "{run}");
     assert!(error(&run).contains("in step slow"), "{run}");
-    assert!(took < std::time::Duration::from_secs(10), "stopped {took:?} after starting");
+    assert!(took < std::time::Duration::from_secs(15), "stopped {took:?} after starting");
 }
