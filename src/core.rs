@@ -3521,6 +3521,8 @@ mod perf_bench;
 #[cfg(test)]
 mod assay_tests;
 #[cfg(test)]
+mod attune_tests;
+#[cfg(test)]
 mod petition_tests;
 #[cfg(test)]
 mod emend_tests;

@@ -50,6 +50,7 @@ homepage = "https://github.com/cold-iced-tea/summonr#readme"
 
 [dependencies]
 summonr-authority = { path = "crates/summonr-authority" }
+summonr-backend = { path = "crates/summonr-backend" }
 summonr-proto = { path = "crates/summonr-proto" }
 summonr-reagents = { path = "crates/summonr-reagents" }
 summonr-ritual = { path = "crates/summonr-ritual" }

@@ -35,7 +35,7 @@ pub enum ProbeErr {
 }
 
 impl ProbeErr {
-    pub(crate) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         match self {
             Self::Unreachable(message) | Self::Failed(message) => message,
             Self::Exhausted => "probe mana exhausted",
@@ -70,7 +70,7 @@ pub enum Verdict {
 }
 
 impl AttuneReport {
-    pub(crate) fn model_suggestion(&self, model: &str) -> String {
+    pub fn model_suggestion(&self, model: &str) -> String {
         suggestion_yaml(&self.capabilities, Some(model))
     }
 
@@ -97,7 +97,7 @@ impl AttuneReport {
     }
 }
 
-pub(crate) fn suite_hash() -> String {
+pub fn suite_hash() -> String {
     let suite = json!({
         "version": PROBE_SUITE_VERSION,
         "probes": [

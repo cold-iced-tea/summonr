@@ -3,16 +3,11 @@
 //! every other command is a thin client of its socket.
 
 pub(crate) use summonr_authority::{charter, scope};
+pub(crate) use summonr_backend::{attune, backend, cassette, command_backend, io, plan, records};
 pub(crate) use summonr_proto::{cancel, ipc_frame, outcome, schema, window_design};
-pub(crate) use summonr_reagents::{
-    cancellable_http, cmd_reagent, file_reagent, git_reagent, reagent, reagents, trial_reagent,
-};
+pub(crate) use summonr_reagents::{file_reagent, git_reagent, reagent, reagents, trial_reagent};
 pub(crate) use summonr_ritual::touchstone;
 
-mod attune;
-mod backend;
-mod command_backend;
-mod cassette;
 mod cli;
 mod core;
 mod drill;
@@ -22,7 +17,6 @@ mod exec;
 #[cfg(test)]
 pub(crate) use summonr_test_support::git_fixture;
 mod grammar;
-mod io;
 mod jobs;
 mod keys;
 mod link;
@@ -30,8 +24,6 @@ mod listen;
 mod mcp;
 mod pact;
 mod presence;
-mod plan;
-mod records;
 mod reliquary;
 mod requests;
 mod rite;
