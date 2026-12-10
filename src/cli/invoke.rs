@@ -26,10 +26,11 @@ pub(crate) fn wait_for(client: &mut Client, id: &str, op: &Op) -> Result<Value, 
         client.tether(id)?;
     }
     use std::io::{IsTerminal, Write};
-    // Progress goes to stderr, and only to a terminal, so stdout (and
-    // `--json`) carries nothing but the result.
-    if !std::io::stderr().is_terminal() {
-        return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": op.brief}));
+    let brief = op.brief || (op.json && !op.full);
+    // Progress goes to stderr, and only to a terminal when not emitting `--json`,
+    // so JSON output never mixes with `\r` spinner frames even under a PTY.
+    if op.json || !std::io::stderr().is_terminal() {
+        return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": brief}));
     }
     let clear = || {
         eprint!("\r\x1b[2K");
@@ -44,9 +45,9 @@ pub(crate) fn wait_for(client: &mut Client, id: &str, op: &Op) -> Result<Value, 
         if d["status"] == "ended" {
             clear();
             if op.json {
-                return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": op.brief}));
+                return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": brief}));
             }
-            if op.brief {
+            if brief {
                 return client.call("get", json!({"summon": id, "brief": true}));
             }
             return Ok(d);
@@ -375,9 +376,28 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 println!("{line}");
             }
         }),
+        Some("show") => {
+            let res = op
+                .positionals
+                .get(1)
+                .cloned()
+                .ok_or_else(|| crate::syntax_at(1, "name the petition ID: petition show ID"))
+                .and_then(|id| {
+                    let all = client.call("petitions", json!({"status": "all"}))?;
+                    all.as_array()
+                        .and_then(|list| list.iter().find(|p| s(p, "id") == id).cloned())
+                        .ok_or_else(|| RpcErr::not_found(format!("no petition `{id}`")))
+                });
+            finish(res, op.json, |d| {
+                for line in petition_list_lines(&json!([d])) {
+                    println!("{line}");
+                }
+            })
+        }
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
-            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound, "through": op.through}));
+            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound, "through": op.through}))
+                .map(|d| if op.json && !op.full { compact_petition_decision(d) } else { d });
             // A permitted action that failed or could not be verified is not a success;
             // a stale petition was refused because its resource changed (conflict).
             finish_with_exit(
@@ -416,7 +436,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 .filter_map(|w| w.split_once('='))
                 .map(|(k, v)| (k.to_string(), json!(v)))
                 .collect();
-            let res = client.call("petition_decide", json!({"permit": false, "ids": ids, "correction": fields}));
+            let res = client.call("petition_decide", json!({"permit": false, "ids": ids, "correction": fields}))
+                .map(|d| if op.json && !op.full { compact_petition_decision(d) } else { d });
             finish(res, op.json, |d| {
                 for line in petition_decision_lines(d) {
                     println!("{line}");
@@ -555,6 +576,44 @@ fn petition_decision_lines(d: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// Compact a `petition_decide` response for `--json` (unless `--full` is set),
+/// dropping full write `arguments` payloads while keeping id, status, digest,
+/// bytes, error, warning, and correction.
+fn compact_petition_decision(mut d: Value) -> Value {
+    if let Some(list) = d.get_mut("decided").and_then(Value::as_array_mut) {
+        for item in list.iter_mut() {
+            let mut out = serde_json::Map::new();
+            for k in ["id", "status", "operation", "decided_by"] {
+                if let Some(v) = item.get(k) {
+                    out.insert(k.to_string(), v.clone());
+                }
+            }
+            if let Some(res) = item.get("result") {
+                if let Some(sha) = res.get("sha256").or_else(|| res.get("output").and_then(|o| o.get("sha256"))) {
+                    out.insert("sha256".into(), sha.clone());
+                }
+                if let Some(bytes) = res.get("bytes").or_else(|| res.get("output").and_then(|o| o.get("bytes"))) {
+                    out.insert("bytes".into(), bytes.clone());
+                }
+                if let Some(err) = res.get("error") {
+                    out.insert("error".into(), err.clone());
+                }
+                if let Some(granted) = res.get("granted") {
+                    out.insert("granted".into(), granted.clone());
+                }
+            }
+            if let Some(w) = item.get("warning").filter(|v| !v.is_null()) {
+                out.insert("warning".into(), w.clone());
+            }
+            if let Some(c) = item.get("correction").filter(|v| !v.is_null()) {
+                out.insert("correction".into(), c.clone());
+            }
+            *item = Value::Object(out);
+        }
+    }
+    d
 }
 
 /// An owner's correction in words: `corrected by owner: classify.category="dining"`.

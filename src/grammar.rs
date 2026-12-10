@@ -94,6 +94,8 @@ pub struct Op {
     pub live: bool,
     /// Only the outcome, result, usage and child runs (`brief` / `--brief`).
     pub brief: bool,
+    /// Include full events, effects, inputs, and definitions (`full` / `--full`).
+    pub full: bool,
     /// Cancel the summon if this waiting client goes away
     /// (`tethered` / `--cancel-on-drop`).
     pub cancel_on_drop: bool,
@@ -308,7 +310,7 @@ pub const VERBS: &[VerbDef] = &[
     VerbDef::new("assay", "test", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Contextual, "Run an assay set; record a baseline or check drift"),
     VerbDef::new("drill", "cases", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(1, "takes one ritual name"), "Run scripted drill cases with optional input overrides for every case; writes are simulated"),
     VerbDef::new("attune", "probe", HelpGroup::Testing, TargetKind::Required("a <provider>/<model>"), Arity::Max(1, "takes one <provider>/<model>"), "Probe a model's declared provider capabilities"),
-    VerbDef::new("satchel", "tools", HelpGroup::WriteRituals, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "List available reagents and their tools").no_clauses(),
+    VerbDef::new("satchel", "tools", HelpGroup::WriteRituals, TargetKind::Optional, Arity::Max(1, "takes at most one reagent or reagent.tool filter"), "List available reagents and their tools (with input/output schemas when filtered)"),
     VerbDef::new("familiar", "agent", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Manage signing identities and their grants for rituals, pacts, and provider probes"),
     VerbDef::new("peer", "peers", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Pinned remote cores: add NAME url URL key K, list, remove NAME"),
     VerbDef::new("pool", "pools", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "takes `list`, `draws`, or `kill <name>`"), "Spending pools from config.yaml: list, draws, and kill"),
@@ -397,7 +399,9 @@ fn positional_limit(verb: &str, typed: &str, op: &Op) -> Option<(usize, String)>
                         Some((1, format!("{typed} takes IDs or `all`"))),
                     Some("permit" | "deny" | "emend") => None,
                     Some("request") => Some((2, format!("{typed} request takes one ritual name"))),
-                    _ => Some((1, format!("{typed} list takes no extra arguments"))),
+                    Some("show") => Some((2, format!("{typed} show takes one petition ID"))),
+                    Some("list") | None => Some((1, format!("{typed} list takes no extra arguments"))),
+                    Some(other) => Some((0, format!("unknown {typed} action `{other}`; use `{typed} list`, `show ID`, `permit`, `deny`, or `emend`"))),
                 },
                 _ => unreachable!("no positional rule for {verb}"),
             }
@@ -665,6 +669,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::value("recording", "recording", "record", ClauseScope::Global, |op| &op.record, |op| &mut op.record, "recording ./c.json", "the cassette path", "recording PATH", "--record PATH", "Record model and tool traffic to a cassette"),
     ClauseDef::bool_flag("simulating", Some("simulating"), "simulate", ClauseScope::Global, |op| op.simulate, |op| &mut op.simulate, "simulation", "simulating", "--simulate", "Answer writes with what they would do, changing nothing"),
     ClauseDef::bool_flag("brief", Some("brief"), "brief", ClauseScope::Global, |op| op.brief, |op| &mut op.brief, "brief", "brief", "--brief", "Show only outcome, result, usage and child runs (always fits one reply)"),
+    ClauseDef::bool_flag("full", Some("full"), "full", ClauseScope::Global, |op| op.full, |op| &mut op.full, "full", "full", "--full", "Include full events, effects, inputs, and definitions in output"),
     ClauseDef::bool_flag("tethered", Some("tethered"), "cancel-on-drop", ClauseScope::Global, |op| op.cancel_on_drop, |op| &mut op.cancel_on_drop, "tethered", "tethered", "--cancel-on-drop", "With run --wait: cancel the summon if this client is killed or stops waiting"),
     ClauseDef::value("key", "key", "key", ClauseScope::Global, |op| &op.key, |op| &mut op.key, "key ed25519:…", "the key", "key K", "--key K", "A public key (ed25519:…) for familiar add or peer add"),
     ClauseDef::value("presence", "presence", "presence", ClauseScope::Global, |op| &op.presence, |op| &mut op.presence, "presence ~/.ssh/id_ed25519_sk", "the presence key", "presence PATH", "--presence PATH", "Hardware-backed OpenSSH key for owner-presence-gated acts"),
@@ -2105,7 +2110,11 @@ mod tests {
         ("drill scan against ./d.yaml given root=/home/me/Work", "cases scan --against ./d.yaml --arg root=/home/me/Work"),
         ("invoke bench reading gold=./g.json", "run bench --arg-file gold=./g.json"),
         ("invoke bench then return json brief", "run bench --wait --json --brief"),
+        ("invoke bench then return json full", "run bench --wait --json --full"),
         ("elegy s-1 brief returning json", "record s-1 --brief --json"),
+        ("elegy s-1 full returning json", "record s-1 --full --json"),
+        ("satchel file.list returning json", "tools file.list --json"),
+        ("validate ./r.yaml full returning json", "compile ./r.yaml --full --json"),
         ("rite start ./r.yaml reading hunts=./h.json given n=2", "workflow start ./r.yaml --arg-file hunts=./h.json --arg n=2"),
         ("graveyard children s-1 returning json", "history --children s-1 --json"),
         ("grant check bughunt-bench", "allow check bughunt-bench"),

@@ -5,11 +5,67 @@ use super::inputs::coerce;
 use super::types::{closed_obj, coalesce_type, image_handle_type, list_of, nullable};
 use summonr_proto::tool::{default_write_target_values, ToolMeta, ToolTargets, EXEC_EFFECT};
 
+fn type_with_fields(ty: &Ty) -> String {
+    let inner = match ty {
+        Ty::Nullable(inner) => inner.as_ref(),
+        other => other,
+    };
+    if let Ty::Obj { fields, .. } = inner {
+        if !fields.is_empty() {
+            let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+            return format!("{} (known fields: {})", ty.label(), keys.join(", "));
+        }
+    }
+    ty.label()
+}
+
+fn suggest_tool<'a>(typed: &str, known: &'a [String]) -> Option<&'a str> {
+    if known.is_empty() {
+        return None;
+    }
+    // Common alias hints first, then substring/token overlap, then edit distance.
+    let typed_low = typed.to_ascii_lowercase();
+    if typed_low.contains("json") {
+        if let Some(m) = known.iter().find(|k| k.as_str() == "canonical_json") {
+            return Some(m.as_str());
+        }
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for cand in known {
+        let d = edit_distance(&typed_low, &cand.to_ascii_lowercase());
+        let max_d = (typed.len().max(cand.len()) / 2).max(2);
+        if d <= max_d && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cand.as_str(), d));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
 /// Read-only view of available tools and host configuration needed to
 /// statically validate a ritual definition without depending on live reagents,
 /// I/O, or runtime config types.
 pub trait ToolCatalog {
     fn tool_meta(&self, reagent: &str, tool: &str) -> Option<ToolMeta>;
+
+    fn reagent_tools(&self, _reagent: &str) -> Vec<String> {
+        Vec::new()
+    }
 
     fn input_schema(&self, _op: &str) -> Option<Value> {
         None
@@ -1076,7 +1132,7 @@ impl V<'_, '_> {
                 if !actual.compatible_with(&expected) {
                     self.errors.push(format!(
                         "{at}: argument `{key}` for `{op}` has type {}, expected {}",
-                        actual.label(),
+                        type_with_fields(&actual),
                         expected.label()
                     ));
                 }
@@ -1107,9 +1163,12 @@ impl V<'_, '_> {
             return Ty::Any;
         };
         let Some(decl) = self.def.reagents.get(reagent) else {
-            self.errors.push(format!(
-                "step {at}: reagent `{reagent}` is not bound under `reagents`"
-            ));
+            let suffix = format!(
+                "reagent `{reagent}` is not bound under `reagents`; declare it under `requires:` (or `reagents:`)"
+            );
+            if !self.errors.iter().any(|e| e.ends_with(&suffix)) {
+                self.errors.push(format!("step {at}: {suffix}"));
+            }
             return Ty::Any;
         };
         if !decl.select.iter().any(|t| t == tool) {
@@ -1118,8 +1177,12 @@ impl V<'_, '_> {
             ));
         }
         let Some(spec) = self.context.catalog.tool_meta(reagent, tool) else {
+            let known = self.context.catalog.reagent_tools(reagent);
+            let hint = suggest_tool(tool, &known)
+                .map(|s| format!("; did you mean `{reagent}.{s}`?"))
+                .unwrap_or_default();
             self.errors.push(format!(
-                "step {at}: reagent `{reagent}` has no tool `{tool}`"
+                "step {at}: reagent `{reagent}` has no tool `{tool}`{hint}"
             ));
             return Ty::Any;
         };
@@ -1828,7 +1891,7 @@ impl V<'_, '_> {
                 other => {
                     self.errors.push(format!(
                         "step {at}: `each` source `{source}` has type {}, expected a list",
-                        other.label()
+                        type_with_fields(&other)
                     ));
                     Ty::Any
                 }
@@ -1837,7 +1900,7 @@ impl V<'_, '_> {
             other => {
                 self.errors.push(format!(
                     "step {at}: `each` source `{source}` has type {}, expected a list",
-                    other.label()
+                    type_with_fields(&other)
                 ));
                 Ty::Any
             }

@@ -459,11 +459,13 @@ impl Core {
             .any(|need| r.paused_grants.iter().any(|g| g.covers(need)));
         if any_paused {
             let mut commands = vec![format!("summonr allow {} --confirm", r.def.ritual)];
-            for g in &r.missing {
-                if !r.paused_grants.iter().any(|p| p.covers(g)) {
-                    commands.push(allow_command(&r.def.ritual, g));
-                }
-            }
+            let unpaused: Vec<Grant> = r
+                .missing
+                .iter()
+                .filter(|g| !r.paused_grants.iter().any(|p| p.covers(g)))
+                .cloned()
+                .collect();
+            commands.extend(group_allow_commands(&r.def.ritual, &unpaused));
             return Err(RpcErr::new(
                 "not_authorized",
                 4,
@@ -475,7 +477,7 @@ impl Core {
             )
             .with(json!({"missing": r.missing, "paused": true, "grant_commands": commands})));
         }
-        let commands: Vec<String> = r.missing.iter().map(|g| allow_command(&r.def.ritual, g)).collect();
+        let commands = group_allow_commands(&r.def.ritual, &r.missing);
         Err(RpcErr::new(
             "not_authorized",
             4,

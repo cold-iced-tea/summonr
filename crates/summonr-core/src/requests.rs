@@ -614,6 +614,16 @@ pub struct Contract {
     pub name: String,
 }
 impl Validate for Contract {}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Tools {
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub schemas: bool,
+}
+impl Validate for Tools {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantScope {

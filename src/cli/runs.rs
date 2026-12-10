@@ -139,9 +139,10 @@ pub(crate) fn await_command(op: &Op, client: &mut rpc::Client) -> i32 {
 
 pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
+    let brief = op.brief || (json_out && !op.full);
             let res = target(op, "a summon ID").and_then(|id| {
                 let id = cli::invoke::resolve_run(client, &id)?;
-                if op.brief {
+                if brief {
                     return client.call("get", json!({"summon": id, "brief": true}));
                 }
                 let mut d = client.call("get", json!({"summon": id}))?;
@@ -192,22 +193,37 @@ pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     );
                 }
                 for p in d["petitions"].as_array().into_iter().flatten() {
-                    row(
-                        "petition",
-                        &format!(
-                            "{} {} {} ({})",
-                            s(p, "id"),
-                            s(p, "operation"),
-                            cli::output::sanitize_terminal(&p["arguments"].to_string()),
-                            s(p, "status")
-                        ),
-                    );
+                    let line = if p["arguments"].is_null() {
+                        format!("{} {} ({})", s(p, "id"), s(p, "operation"), s(p, "status"))
+                    } else {
+                        let raw = cli::output::sanitize_terminal(&p["arguments"].to_string());
+                        let clipped = if raw.len() > 120 {
+                            let end = raw.char_indices().take_while(|(i, _)| *i <= 120).last().map(|(i, _)| i).unwrap_or(0);
+                            format!("{}…", &raw[..end])
+                        } else {
+                            raw
+                        };
+                        format!("{} {} {} ({})", s(p, "id"), s(p, "operation"), clipped, s(p, "status"))
+                    };
+                    row("petition", &line);
                 }
-                rubric("LEDGER");
-                ledger(&d["events"], d["started"].as_i64().unwrap_or(0));
+                if !op.brief {
+                    rubric("LEDGER");
+                    ledger(&d["events"], d["started"].as_i64().unwrap_or(0));
+                }
                 if d["status"] == "ended" {
                     rubric("RESULT");
-                    print_result(d);
+                    if op.brief && !d["result"].is_null() {
+                        let raw = cli::output::sanitize_terminal(&d["result"].to_string());
+                        if raw.len() > 240 {
+                            let end = raw.char_indices().take_while(|(i, _)| *i <= 240).last().map(|(i, _)| i).unwrap_or(0);
+                            println!("{}… (use --full for complete output)", &raw[..end]);
+                        } else {
+                            print_result(d);
+                        }
+                    } else {
+                        print_result(d);
+                    }
                     elegy_summary(d);
                 }
                 println!(

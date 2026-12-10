@@ -87,6 +87,39 @@ impl Ty {
         }
     }
 
+    /// Convert this static type to a compact JSON Schema representation for CLI/tool introspection.
+    pub fn to_json_schema(&self) -> Value {
+        match self {
+            Ty::Any => json!({}),
+            Ty::Null => json!({"type": "null"}),
+            Ty::Bool => json!({"type": "boolean"}),
+            Ty::Int => json!({"type": "integer"}),
+            Ty::Num => json!({"type": "number"}),
+            Ty::Str => json!({"type": "string"}),
+            Ty::List(elem) => json!({
+                "type": "array",
+                "items": elem.to_json_schema(),
+            }),
+            Ty::Obj { fields, closed } => {
+                let mut props = serde_json::Map::new();
+                for (k, v) in fields {
+                    props.insert(k.clone(), v.to_json_schema());
+                }
+                let mut obj = json!({
+                    "type": "object",
+                    "properties": props,
+                });
+                if *closed {
+                    obj["additionalProperties"] = json!(false);
+                }
+                obj
+            }
+            Ty::Nullable(inner) => json!({
+                "anyOf": [inner.to_json_schema(), {"type": "null"}],
+            }),
+        }
+    }
+
     /// The static type of a declared input; an `object` or `list`/`array` with
     /// a schema is typed from that schema.
     pub fn from_decl(decl: &InputDecl) -> Ty {

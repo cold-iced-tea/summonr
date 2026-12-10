@@ -147,7 +147,7 @@ fn attune_cli_records_schema_drift_and_accounting() {
         json!({"requests": expected, "tokens": 140, "cost_microusd": 180})
     );
     let id = data["summon"].as_str().unwrap();
-    let (code, record) = home.run_json(&["elegy", id]);
+    let (code, record) = home.run_json(&["elegy", id, "--full"]);
     assert_eq!(code, 0, "{record}");
     assert_eq!(record["data"]["ritual"], "attune");
     assert_eq!(record["data"]["result"], *data);
@@ -273,7 +273,7 @@ fn familiar_with_attune_grant_probes() {
     assert_eq!(report["exit_code"], 12, "{report}");
     assert_eq!(report["cost"]["requests"], expected);
     let id = report["summon"].as_str().unwrap();
-    let (code, record) = home.run_json(&["elegy", id]);
+    let (code, record) = home.run_json(&["elegy", id, "--full"]);
     assert_eq!(code, 0, "{record}");
     assert_eq!(record["data"]["familiar"], "familiar:alpha");
     assert_eq!(record["data"]["result"], *report);
