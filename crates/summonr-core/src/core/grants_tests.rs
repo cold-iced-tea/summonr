@@ -3545,3 +3545,49 @@ fn abstaining_then_failing_still_denies_cleanup_writes() {
     assert_eq!(ended["outcome"], "abstained", "{ended}");
     assert!(ended["cleanup"].to_string().contains(r#""ran":["seen"]"#), "{ended}");
 }
+
+#[test]
+fn abstained_output_is_in_the_record_for_the_owner_only() {
+    let home = Home::new("");
+    let dir = home.root.join("withheld-record");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    // One item abstains and one returns, through the same model step.
+    let ended = abstain_flow_run(&home, "record-abstain", root, json!({
+        "steps": [{"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
+            {"id": "ask", "model": {
+                "prompt": "${t}",
+                "schema": {"type": "object", "properties": {"category": {"type": "string"}}, "required": ["category"]},
+                "abstain_if": "t == 'a'"
+            }},
+        ]}],
+        "return": {"counts": "${steps.loop.counts.abstained}"}
+    }));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(ended["result"]["counts"], 1, "{ended}");
+    let events_as = |who: principal::PrincipalId, slim: bool| {
+        home.call_as(who, "events", json!({"summon": ended["id"], "slim": slim})).unwrap()
+    };
+    let replies = |events: &Value| -> Vec<Value> {
+        events.as_array().unwrap().iter().filter(|e| e["kind"] == "model").map(|e| e["data"]["response"].clone()).collect()
+    };
+
+    let owner = events_as(principal::PrincipalId::Owner, false);
+    let said = owner.as_array().unwrap().iter().find(|e| e["kind"] == "abstain").expect("an abstain event");
+    assert_eq!(said["data"]["output"]["category"], "mock", "the owner keeps what was said: {said}");
+    assert!(replies(&owner).iter().all(Value::is_string), "{owner}");
+
+    for who in [principal::PrincipalId::Agent] {
+        let seen = events_as(who.clone(), false);
+        let said = seen.as_array().unwrap().iter().find(|e| e["kind"] == "abstain").expect("an abstain event");
+        assert_eq!(said["data"], json!({"withheld": true}), "{who:?}: {said}");
+        assert!(!said["text"].as_str().unwrap().contains("mock"), "{said}");
+        // Only the item that abstained loses its reply.
+        let replies = replies(&seen);
+        assert_eq!(replies.len(), 2, "{seen}");
+        assert_eq!(replies.iter().filter(|r| **r == json!({"withheld": true})).count(), 1, "{who:?}: {seen}");
+        assert_eq!(replies.iter().filter(|r| r.is_string()).count(), 1, "{who:?}: {seen}");
+        let slim = events_as(who, true).to_string();
+        assert_eq!(slim.matches("category").count(), 1, "only the item that returned shows its output: {slim}");
+    }
+}

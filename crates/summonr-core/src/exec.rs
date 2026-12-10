@@ -2194,7 +2194,7 @@ impl Run {
                 self.emit(
                     "abstain",
                     format!("{sid} abstained"),
-                    json!({"step": sid, "output": output}),
+                    json!({"step": sid, "site": site, "output": output}),
                 );
             }
         }
