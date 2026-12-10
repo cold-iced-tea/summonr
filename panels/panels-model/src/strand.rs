@@ -24,6 +24,16 @@ pub enum WeightMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldMode {
+    /// Open catenary for small runs (<= 14 beads), 3D protein-folded coils for large runs.
+    Auto,
+    /// Always use 3D protein-folded helical domains.
+    Folded,
+    /// Always unfold onto a single open catenary cord.
+    Extended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrandTarget {
     Bead(usize),
     Outpost(usize),
@@ -114,6 +124,7 @@ pub struct StrandFrame {
     pub t: f32,
     pub reduced_motion: bool,
     pub weight: WeightMode,
+    pub fold: FoldMode,
     /// `None` when no scan is active, or `Some(0.0..=1.0)` during a `Q` scan pulse.
     pub scan: Option<f32>,
 }
@@ -321,22 +332,38 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
             _ => BeadKind::Code,
         };
 
-        // Merge consecutive model.attempt retries on the same step into one bead.
-        if kind_str == "model.attempt" {
+        // Merge consecutive model.attempt / model events on the same step into one bead.
+        if matches!(kind_str, "model.attempt" | "model") {
             if let Some(last) = beads.last_mut() {
                 if last.kind == BeadKind::Model && last.step == step {
-                    last.retried += 1;
+                    if kind_str == "model.attempt" {
+                        last.retried += 1;
+                    }
                     last.duration_ms = last.duration_ms.saturating_add(duration_ms);
                     last.tokens = last.tokens.saturating_add(tokens);
                     last.failed = failed;
+                    if !data.is_null() {
+                        last.detail =
+                            serde_json::to_string_pretty(data).unwrap_or_else(|_| text.clone());
+                    }
                     continue;
                 }
             }
         }
 
-        // Collapse consecutive routine pure code/data ops into a single Bundle bead.
-        let has_outpost = infer_outpost_target(data).is_some();
-        if bead_kind == BeadKind::Code && !failed && !has_outpost {
+        // Only side-effecting ops (writes, sends, commits, holds) anchor outposts on the strand.
+        let is_write_effect = matches!(
+            data["effect"].as_str(),
+            Some("write" | "mutate" | "send" | "commit" | "hold")
+        ) || kind_str.starts_with("petition");
+        let outpost_info = if is_write_effect {
+            infer_outpost_target(data)
+        } else {
+            None
+        };
+
+        // Collapse consecutive routine pure code/read ops into a single Bundle bead.
+        if bead_kind == BeadKind::Code && !failed && outpost_info.is_none() {
             if let Some(last) = beads.last_mut() {
                 if matches!(last.kind, BeadKind::Code | BeadKind::Bundle)
                     && !last.failed
@@ -382,7 +409,7 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
         let waiting = bead_kind == BeadKind::Knot
             && data["status"].as_str().unwrap_or("pending") == "pending";
 
-        if let Some((okind, target)) = infer_outpost_target(data) {
+        if let Some((okind, target)) = outpost_info {
             let oid = *outpost_index.entry(target.clone()).or_insert_with(|| {
                 let idx = outposts.len();
                 outposts.push(Outpost {
@@ -822,7 +849,12 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
         drawings: shore_drawings,
     });
 
-    // 1. Place main-strand beads on a gentle 3D catenary curve (earlier further back in Z).
+    // 1. Place main-strand beads: open catenary for small runs, 3D protein-folded coils for large runs.
+    let use_fold = match frame.fold {
+        FoldMode::Auto => n_main > 14,
+        FoldMode::Folded => true,
+        FoldMode::Extended => false,
+    };
     let mut positions: HashMap<usize, [f32; 3]> = HashMap::new();
     for (idx, &bead_id) in main_ids.iter().enumerate() {
         let u = if n_main <= 1 {
@@ -830,18 +862,77 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
         } else {
             idx as f32 / (n_main - 1) as f32
         };
-        let x = (u - 0.5) * 1800.0;
-        let z = (0.5 - u) * 900.0;
-        // Catenary sag: deepest near the middle, slightly elevated at root & tip.
-        let catenary = -220.0 * (1.0 - (2.0 * u - 1.0).powi(2));
         let bead = &strand.beads[bead_id];
-        let knot_sag = if bead.waiting { -130.0 } else { 0.0 };
         let sway = if frame.reduced_motion || !strand.live {
             0.0
         } else {
-            14.0 * (frame.t * 1.4 + idx as f32 * 0.7).sin()
+            12.0 * (frame.t * 1.4 + idx as f32 * 0.7).sin()
         };
-        positions.insert(bead_id, [x, LOOK_Y + 80.0 + catenary + knot_sag + sway, z]);
+
+        if use_fold {
+            // Tertiary S-curve backbone keeping the whole protein compact inside the viewport.
+            let bx = (u - 0.5) * 1420.0 + 180.0 * (u * std::f32::consts::TAU).sin();
+            let by = LOOK_Y + 210.0 - u * 300.0 + 70.0 * (u * std::f32::consts::PI).sin();
+            let bz = (0.5 - u) * 760.0 + 190.0 * (u * std::f32::consts::TAU).cos();
+
+            // Secondary alpha-helix coil (~6.5 beads per turn); key beads project outward onto the surface.
+            let theta = idx as f32 * (std::f32::consts::TAU / 6.5);
+            let is_surface = bead.failed
+                || bead.waiting
+                || bead.outlier
+                || matches!(
+                    bead.kind,
+                    BeadKind::Model | BeadKind::Knot | BeadKind::Child | BeadKind::Root | BeadKind::Tip
+                );
+            let r = if matches!(bead.kind, BeadKind::Root | BeadKind::Tip) {
+                60.0
+            } else if is_surface {
+                310.0
+            } else {
+                165.0
+            };
+            let knot_sag = if bead.waiting { -110.0 } else { 0.0 };
+            let px = bx + r * 0.35 * theta.cos();
+            let py = by + r * theta.sin() + knot_sag + sway;
+            let pz = bz + r * theta.cos();
+            positions.insert(bead_id, [px, py, pz]);
+        } else {
+            let x = (u - 0.5) * 1800.0;
+            let z = (0.5 - u) * 900.0;
+            // Catenary sag: deepest near the middle, slightly elevated at root & tip.
+            let catenary = -220.0 * (1.0 - (2.0 * u - 1.0).powi(2));
+            let knot_sag = if bead.waiting { -130.0 } else { 0.0 };
+            positions.insert(bead_id, [x, LOOK_Y + 80.0 + catenary + knot_sag + sway, z]);
+        }
+    }
+
+    // 1b. In protein-folded mode, add subtle hydrogen-bond struts linking adjacent helical turns.
+    if use_fold && main_ids.len() > 7 {
+        let mut hbond_drawings = Vec::new();
+        for i in 0..main_ids.len().saturating_sub(6) {
+            if !i.is_multiple_of(2) {
+                continue;
+            }
+            let pa = positions[&main_ids[i]];
+            let pb = positions[&main_ids[i + 6]];
+            let p_a = project(camera, pa, frame.w, frame.h);
+            let p_b = project(camera, pb, frame.w, frame.h);
+            hbond_drawings.push(Drawing::Path {
+                points: vec![[p_a.x, p_a.y], [p_b.x, p_b.y]],
+                ink: Ink::Faint,
+                alpha: 0.35,
+                width: 0.9,
+                dash: Some([2.0, 5.0]),
+            });
+        }
+        items.push(StrandItem {
+            target: None,
+            depth: 5000.0,
+            alpha: if frame.scan.is_some() { 0.15 } else { 0.55 },
+            centre: [frame.w * 0.5, frame.h * 0.5],
+            hit_radius: 0.0,
+            drawings: hbond_drawings,
+        });
     }
 
     // 2. Place side-strand / popped-outlier beads braided off their parent bead.
@@ -899,7 +990,9 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
         };
 
         let sag = if a_bead.waiting || b_bead.waiting {
-            150.0 // Visible slack at a waiting knot
+            140.0 // Visible slack at a waiting knot
+        } else if use_fold {
+            18.0 // Tight coiled ribbon in protein-folded mode
         } else if a_bead.kind == BeadKind::Bundle || b_bead.kind == BeadKind::Bundle {
             12.0 // Taut under bundle load
         } else {
@@ -1222,14 +1315,21 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             centered: true,
         });
 
-        let show_label = n_main <= 14
-            || bead.failed
-            || bead.waiting
-            || bead.outlier
-            || matches!(
-                bead.kind,
-                BeadKind::Root | BeadKind::Tip | BeadKind::Model | BeadKind::Knot | BeadKind::Bundle
-            );
+        let show_label = if use_fold {
+            bead.failed
+                || bead.waiting
+                || bead.outlier
+                || matches!(bead.kind, BeadKind::Root | BeadKind::Tip | BeadKind::Model | BeadKind::Knot)
+        } else {
+            n_main <= 14
+                || bead.failed
+                || bead.waiting
+                || bead.outlier
+                || matches!(
+                    bead.kind,
+                    BeadKind::Root | BeadKind::Tip | BeadKind::Model | BeadKind::Knot | BeadKind::Bundle
+                )
+        };
         if show_label {
             let tag = if let Some(n) = bead.bundle_count {
                 format!("{} ×{n}", bead.step)

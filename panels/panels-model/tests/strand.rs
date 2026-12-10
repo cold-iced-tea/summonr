@@ -1,8 +1,8 @@
 use panels_model::nucleus::{Drawing, Ink};
 use panels_model::space::Camera;
 use panels_model::strand::{
-    build_strand, demo_strand, hit_strand, layout_strand, BeadKind, StrandFrame, StrandTarget,
-    WeightMode,
+    build_strand, demo_strand, hit_strand, layout_strand, BeadKind, FoldMode, StrandFrame,
+    StrandTarget, WeightMode,
 };
 use serde_json::json;
 
@@ -68,6 +68,7 @@ fn demo_strand_layouts_fray_catenary_scan_pulse_and_hit_testing() {
         t: 0.0,
         reduced_motion: true,
         weight: WeightMode::Time,
+        fold: FoldMode::Auto,
         scan: None,
     };
     let scene = layout_strand(&strand, &cam, &frame);
@@ -159,4 +160,46 @@ fn parses_nested_logs_events_skips_intents_and_bundles_code_ops() {
     assert_eq!(strand.beads.len(), 3); // Root + bundled code ops (x3) + Tip
     assert_eq!(strand.beads[1].kind, BeadKind::Bundle);
     assert_eq!(strand.beads[1].bundle_count, Some(3));
+}
+
+#[test]
+fn large_strand_auto_folds_into_helical_protein_with_hbond_struts() {
+    let mut events = vec![json!({ "seq": 1, "ts": 1000, "kind": "summon.start", "text": "start", "data": {} })];
+    for i in 0..20 {
+        events.push(json!({
+            "seq": (i * 2 + 2) as u64,
+            "ts": 1000 + (i * 200) as i64,
+            "kind": "model",
+            "text": format!("step {i}"),
+            "data": { "step": format!("judge_{i}"), "tokens": 200 }
+        }));
+        events.push(json!({
+            "seq": (i * 2 + 3) as u64,
+            "ts": 1000 + (i * 200 + 50) as i64,
+            "kind": "branch.then",
+            "text": "ok",
+            "data": { "step": format!("gate_{i}") }
+        }));
+    }
+    events.push(json!({ "seq": 100, "ts": 9000, "kind": "summon.end", "text": "done", "data": {} }));
+    let record = json!({ "ok": true, "data": { "id": "s-big", "ritual": "big-run", "status": "ended", "outcome": "returned" } });
+    let logs = json!({ "ok": true, "data": { "events": events } });
+
+    let strand = build_strand(&record, &logs);
+    assert!(strand.beads.len() > 14);
+    let scene = layout_strand(
+        &strand,
+        &Camera::default(),
+        &StrandFrame {
+            w: 1200.0,
+            h: 800.0,
+            t: 0.0,
+            reduced_motion: true,
+            weight: WeightMode::Time,
+            fold: FoldMode::Auto,
+            scan: None,
+        },
+    );
+    // Hydrogen-bond struts item is emitted in folded mode.
+    assert!(scene.items.iter().any(|it| it.depth == 5000.0 && !it.drawings.is_empty()));
 }

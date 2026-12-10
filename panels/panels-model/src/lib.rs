@@ -21,6 +21,6 @@ pub use snapshot::{
 };
 pub use strand::{
     build_strand, demo_strand, fetch_recent_runs, fetch_strand, hit_strand, layout_strand, Bead,
-    BeadKind, Outpost, RunListEntry, Strand, StrandFrame, StrandItem, StrandScene, StrandTarget,
-    Tether, WeightMode,
+    BeadKind, FoldMode, Outpost, RunListEntry, Strand, StrandFrame, StrandItem, StrandScene,
+    StrandTarget, Tether, WeightMode,
 };

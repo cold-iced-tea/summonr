@@ -3,7 +3,7 @@ use gpui::{prelude::*, *};
 use panels_model::nucleus::Ink;
 use panels_model::space::Camera;
 use panels_model::strand::{
-    demo_strand, fetch_recent_runs, fetch_strand, hit_strand, layout_strand, BeadKind,
+    demo_strand, fetch_recent_runs, fetch_strand, hit_strand, layout_strand, BeadKind, FoldMode,
     RunListEntry, Strand, StrandFrame, StrandScene, StrandTarget, WeightMode,
 };
 use panels_model::summonr_bin;
@@ -30,6 +30,7 @@ pub struct StrandView {
     pub reduced_motion: bool,
     pub flat_table: bool,
     pub weight: WeightMode,
+    pub fold: FoldMode,
     pub selected: Option<StrandTarget>,
     pub camera: Camera,
     pub scene: Rc<StrandScene>,
@@ -63,6 +64,7 @@ impl StrandView {
             reduced_motion,
             flat_table: false,
             weight: WeightMode::Time,
+            fold: FoldMode::Auto,
             selected,
             camera: Camera::default(),
             scene: Rc::new(StrandScene::default()),
@@ -232,6 +234,19 @@ impl StrandView {
         };
     }
 
+    pub fn toggle_fold(&mut self) {
+        let is_currently_folded = match self.fold {
+            FoldMode::Auto => self.strand.beads.len() > 14,
+            FoldMode::Folded => true,
+            FoldMode::Extended => false,
+        };
+        self.fold = if is_currently_folded {
+            FoldMode::Extended
+        } else {
+            FoldMode::Folded
+        };
+    }
+
     pub fn toggle_flat(&mut self) {
         self.flat_table = !self.flat_table;
     }
@@ -302,7 +317,20 @@ impl StrandView {
             WeightMode::Time => "weight: time",
             WeightMode::Tokens => "weight: tokens",
         };
-        let mode_label = if self.flat_table { "TABLE" } else { "3D CORD" };
+        let mode_label = if self.flat_table {
+            "TABLE"
+        } else {
+            let folded = match self.fold {
+                FoldMode::Auto => self.strand.beads.len() > 14,
+                FoldMode::Folded => true,
+                FoldMode::Extended => false,
+            };
+            if folded {
+                "FOLDED HELIX"
+            } else {
+                "3D CORD"
+            }
+        };
 
         div()
             .flex()
@@ -367,7 +395,7 @@ impl StrandView {
                     .font_family(fonts.mono.clone())
                     .text_size(px(11.0))
                     .text_color(rgb(Ink::Faint.hex()))
-                    .child("Space/Q scan · ←/→ walk · F fray · K knot · E effect · T weight · L table · P petitions · R reset · q quit"),
+                    .child("Space/Q scan · V fold · ←/→ walk · F fray · K knot · E effect · T weight · L table · P inbox · R reset · q quit"),
             )
     }
 
@@ -717,6 +745,7 @@ impl Render for StrandView {
             t: self.started_at.elapsed().as_secs_f32(),
             reduced_motion: self.reduced_motion,
             weight: self.weight,
+            fold: self.fold,
             scan: self.scan_progress(),
         };
         self.scene = Rc::new(layout_strand(&self.strand, &self.camera, &frame));
@@ -778,6 +807,10 @@ impl Render for StrandView {
                     }
                     "t" => {
                         this.toggle_weight();
+                        cx.notify();
+                    }
+                    "v" => {
+                        this.toggle_fold();
                         cx.notify();
                     }
                     "l" => {
