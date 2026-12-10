@@ -643,6 +643,12 @@ fn narrowed_parent_stops_running_familiar() {
         step_work_mark: 0,
         steps_nesting: 0,
         output_model_tainted: false,
+        body_abstained: false,
+        body_abstain_marked: false,
+        input_abstain: HashSet::new(),
+        abstain_control: false,
+        abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        abstain_step_mark: 0,
     };
 
     let finished = run.execute();

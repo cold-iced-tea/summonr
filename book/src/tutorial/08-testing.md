@@ -138,7 +138,7 @@ cases:
     expect: {priority: normal}
   - id: c3
     inputs: {note: "Remember the thing from Tuesday?"}
-    expect: {priority: abstain}
+    expect: {outcome: abstained}
 ```
 
 ## You do this yourself

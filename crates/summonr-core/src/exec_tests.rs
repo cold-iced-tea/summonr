@@ -90,6 +90,12 @@
                 step_work_mark: 0,
                 steps_nesting: 0,
                 output_model_tainted: false,
+                body_abstained: false,
+                body_abstain_marked: false,
+                input_abstain: HashSet::new(),
+                abstain_control: false,
+                abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                abstain_step_mark: 0,
             }
         }
 
@@ -1036,6 +1042,95 @@ return: {kept: "${steps.kept.output}"}
             .query_row("SELECT COUNT(*) FROM petitions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    /// A ritual saved before the compile rules on withheld output, run as
+    /// it is: the run-time rule alone must stop it.
+    #[test]
+    fn a_withheld_read_stops_a_ritual_the_compiler_would_now_refuse() {
+        let held = |id: &str| json!({"id": id, "operation": "mail.move", "hold": true,
+            "arguments": {"message": "001", "folder": "Inbox"}});
+        let abstaining_loop = json!({"id": "loop", "each": "t in [\"a\"]", "steps": [
+            {"id": "ask", "model": {"prompt": "x", "abstain_if": "true"}}]});
+
+        // Data: no retry, no fallback, and nothing after it.
+        let f = Fixture::new();
+        let def = definition(json!({"ritual": "read-after-loop", "model": "mock/keyword", "steps": [
+            abstaining_loop.clone(),
+            {"id": "note", "operation": "data.trim", "retry": 2,
+             "arguments": {"text": "${steps.loop.output.0.outputs.ask}"},
+             "fallback": [held("w1")]},
+            held("w2")]}));
+        let done = f.run(def, None).execute();
+        assert_eq!(done.outcome, Outcome::Failed);
+        let error = done.error.unwrap();
+        assert!(error.contains("withheld") && error.contains("steps.loop.values"), "{error}");
+        assert_eq!(petition_count(&f), 0, "a withheld read reached a fallback or a later step");
+
+        // A condition with no `unknown:` branch: neither branch, nothing after.
+        let f = Fixture::new();
+        let def = definition(json!({"ritual": "condition-after-loop", "model": "mock/keyword", "steps": [
+            abstaining_loop,
+            {"if": "steps.loop.output.0.outputs.ask != 'spam'", "then": [held("w1")], "else": [held("w2")]},
+            held("w3")]}));
+        let done = f.run(def, None).execute();
+        assert_eq!(done.outcome, Outcome::Failed);
+        assert!(done.error.unwrap().contains("unknown"));
+        assert_eq!(petition_count(&f), 0, "an undecided condition ran a branch or a later step");
+    }
+
+    #[test]
+    fn checkpoints_from_an_older_core_are_stripped_on_load() {
+        // An older core checkpointed an abstained step and item with what
+        // the model said.
+        let map: BTreeMap<String, Value> = BTreeMap::from([
+            ("top#ask".to_string(), json!({"status": "abstained", "kind": "model", "output": {"category": "injected"}})),
+            ("top#plain".to_string(), json!({"status": "returned", "kind": "pure", "output": "kept"})),
+            ("top#picked".to_string(), json!({"status": "returned", "kind": "pure", "output":
+                {"item": "sender-chosen", "status": "abstained", "error": null,
+                 "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},
+                 "effects": [], "interrupted": false}})),
+            ("top#done".to_string(), json!({"status": "returned", "kind": "each", "output": [
+                {"item": "sender-chosen", "status": "abstained", "error": null,
+                 "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},
+                 "effects": [], "interrupted": false}]})),
+            ("each:loop#00000000".to_string(), json!({
+                "item": "sender-chosen", "status": "abstained", "error": null,
+                "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},
+                "effects": [], "interrupted": false})),
+            ("each:loop#00000001".to_string(), json!({
+                "item": "1", "status": "returned", "error": null,
+                "outputs": {"ask": {"category": "kept"}}, "steps": {"ask": "returned"},
+                "effects": [], "interrupted": false})),
+        ]);
+        let (steps, abstained) = checkpointed_top(&map);
+        assert!(abstained);
+        assert_eq!(steps["ask"].output, Value::Null);
+        assert_eq!(steps["plain"].output, json!("kept"));
+        let items = checkpointed_items(&map, "loop");
+        assert_eq!(items.len(), 2);
+        assert!(items[0].outputs.is_empty());
+        assert_eq!(items[1].outputs["ask"]["category"], "kept");
+        assert_eq!(items[0].item, "0");
+        assert_eq!(steps["done"].output[0]["item"], "0");
+        let all = serde_json::to_string(&(&steps, &items)).unwrap();
+        assert!(!all.contains("injected") && !all.contains("sender-chosen"), "{all}");
+    }
+
+    #[test]
+    fn a_failed_run_keeps_no_abstained_output_in_its_partial_result() {
+        let f = Fixture::new();
+        let def = definition(json!({"ritual": "partial", "model": "mock/keyword", "steps": [
+            {"id": "loop", "each": "t in [\"a\"]", "steps": [
+                {"id": "ask", "model": {"prompt": "marker-in-prompt", "abstain_if": "true"}}]},
+            {"id": "sub", "model": {"prompt": "x", "abstain_if": "true"}},
+            {"id": "bad", "operation": "data.parse_json", "arguments": {"text": "not json"}}]}));
+        let done = f.run(def, None).execute();
+        assert_ne!(done.outcome, Outcome::Returned);
+        let partial = done.result.to_string();
+        assert!(partial.contains("partial"), "{partial}");
+        assert!(!partial.contains("mock"), "abstained output in the partial result: {partial}");
+        assert!(partial.contains("abstained"), "{partial}");
     }
 
     fn simulated_fixture(f: &mut Fixture, requires: Value) -> (Ritual, std::path::PathBuf) {

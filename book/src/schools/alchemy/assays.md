@@ -14,7 +14,7 @@ cases:
     expect: {priority: urgent}
   - id: c2
     inputs: {note: "Remember the thing from Tuesday?"}
-    expect: {priority: abstain}
+    expect: {outcome: abstained}
 ```
 
 | Field | Default | Meaning |
@@ -25,9 +25,9 @@ cases:
 | `tolerances.abstention_rise` | `0.10` | Maximum allowed rise in abstention rate before `drifted` |
 | `cases[].inputs` | required | Typed inputs for the ritual |
 | `touchstone` | none | Optional saved pure ritual (`mana.requests: 0`, pure `data` only, matching input schema) that computes each case's `expect` |
-| `cases[].expect` | required without `touchstone` | Dotted paths into the returned object; empty `expect` is refused |
+| `cases[].expect` | required without `touchstone` | Dotted paths into the returned object, or `outcome` for how the run should end; empty `expect` is refused |
 
-A case is correct when the run ends `returned` or `abstained` and every `expect` path matches. Writes are **simulated** by default so an assay measures without side effects; pass `--live` (`live`) to perform writes. Comparing a simulated run against a live baseline (or vice versa) is `inconclusive`.
+A case is correct when the run ends `returned` or `abstained` and every `expect` path matches. An abstained run returns no data (its result is `{"withheld": true}`), so a case that should abstain is written `expect: {outcome: abstained}`; any other path fails against an abstained run. Writes are **simulated** by default so an assay measures without side effects; pass `--live` (`live`) to perform writes. Comparing a simulated run against a live baseline (or vice versa) is `inconclusive`.
 
 ## Touchstones (computed expectations)
 

@@ -22,7 +22,7 @@ const RUN_DATA: &[(&str, &str)] = &[
     ("id", "the summon id (s-…)"),
     ("ritual", "the ritual's name"),
     ("status", "`running` or `ended`"),
-    ("outcome", "with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level"),
+    ("outcome", "with --wait: the run's verdict (returned, abstained, held, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level"),
     ("result", "the return value, or {partial: …} when the run did not return"),
     ("error", "why the run did not return, or null"),
     ("usage", "requests, tokens and time used"),
@@ -30,6 +30,7 @@ const RUN_DATA: &[(&str, &str)] = &[
 const RUN_EXITS: &[(i32, &str)] = &[
     (0, "returned or abstained (or accepted, without --wait)"),
     (4, "missing grants; `data.grant_commands` lists the `allow` commands"),
+    (6, "held: the run ended with a write waiting for approval (`data.held` lists the petitions); nothing failed"),
     (7, "--timeout passed; the summon is still running"),
     (10, "exhausted"),
     (11, "failed, invalid, cancelled, interrupted or unverified"),

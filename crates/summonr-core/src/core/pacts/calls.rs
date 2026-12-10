@@ -714,13 +714,17 @@ impl Core {
             "cost_microusd": cost_microusd.unwrap_or(0).max(reserved.cost_microusd.unwrap_or(0)),
         });
         let outcome = match outcome.as_deref() {
-            Some("returned" | "abstained") => "returned",
+            Some("returned") => "returned",
+            // Delivered as it was signed. An abstained run has no data to
+            // deliver, so nothing reaches the caller's acceptance checks.
+            Some("abstained") => "abstained",
             Some("exhausted") => "exhausted",
             _ => "failed",
         };
         let parse = |t: Option<String>| t.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+        let result = if outcome == "abstained" { Value::Null } else { parse(result) };
         self.deliver(pact, call, json!({
-            "outcome": outcome, "result": parse(result), "error": parse(error), "run": run, "usage": usage, "held": held,
+            "outcome": outcome, "result": result, "error": parse(error), "run": run, "usage": usage, "held": held,
             "epitaph": epitaph.map(|(link, body, sig)| json!({"link": link, "body": body, "sig": sig})),
         }))?;
         // Holds decided or expired while the run was still going settle now.

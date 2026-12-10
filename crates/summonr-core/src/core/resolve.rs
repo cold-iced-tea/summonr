@@ -441,6 +441,8 @@ impl Core {
             frames: vec![],
             input_tainted: HashSet::new(),
             caller_abstained: false,
+            input_abstain: HashSet::new(),
+                    withheld_read: Default::default(),
         };
         let mut out = Vec::with_capacity(requires.len());
         for req in requires {
@@ -638,6 +640,12 @@ impl Core {
             step_work_mark: 0,
             steps_nesting: 0,
             output_model_tainted: false,
+            body_abstained: false,
+            body_abstain_marked: false,
+            input_abstain: HashSet::new(),
+            abstain_control: false,
+            abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            abstain_step_mark: 0,
         };
         (id, run, cancel)
     }
@@ -698,6 +706,22 @@ impl Core {
         (model_override, settings_override)
     }
 
+    /// Ids of the writes held and still pending anywhere in a run's tree.
+    fn pending_held_writes(&self, id: &str) -> Vec<String> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut query) = db.prepare(
+            "WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE id=?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent=t.id) \
+             SELECT p.id FROM tree t CROSS JOIN petitions p ON p.summon=t.id \
+             WHERE p.status='pending' AND p.effect NOT IN ('read','pure') ORDER BY p.created",
+        ) else {
+            return Vec::new();
+        };
+        query
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
     /// Run to completion and record the end, releasing models unless another
     /// summon still needs them.
     pub(super) fn complete(self: &Arc<Self>, run: Run, hold_models: bool) -> Finished {
@@ -721,6 +745,22 @@ impl Core {
                     fin.outcome = Outcome::Drifted;
                     fin.error = Some(msg);
                 }
+            }
+        }
+        // A root run that ends with a write waiting for the owner says so:
+        // `held`, after any failure or drift and before `abstained` and
+        // `returned`. A pact callee keeps its outcome; its delivery already
+        // lists what is held. Fixed here, before the epitaph is signed.
+        if run.depth == 0 && !run.pact_call && matches!(fin.outcome, Outcome::Returned | Outcome::Abstained) {
+            let pending = self.pending_held_writes(&run.id);
+            if !pending.is_empty() {
+                self.emit(
+                    &run.id,
+                    "outcome.held",
+                    &format!("{} held write(s) wait for the owner; ended {} otherwise", pending.len(), fin.outcome),
+                    json!({"under": fin.outcome, "petitions": pending}),
+                );
+                fin.outcome = Outcome::Held;
             }
         }
         let others = {

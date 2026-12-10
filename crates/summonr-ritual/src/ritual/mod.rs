@@ -691,6 +691,10 @@ pub struct Step {
     pub cases: Option<BTreeMap<String, Vec<Step>>>,
     #[serde(rename = "else", default, skip_serializing_if = "Option::is_none")]
     pub otherwise: Option<Vec<Step>>,
+    /// `if` only: the branch run when the condition reads output that an
+    /// abstention withheld, so it is neither true nor false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<Vec<Step>>,
     // ergonomic shorthands (desugared by normalize)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail: Option<String>,
@@ -823,6 +827,9 @@ impl Step {
         if let Some(s) = self.otherwise.as_deref() {
             out.push(s);
         }
+        if let Some(s) = self.unknown.as_deref() {
+            out.push(s);
+        }
         if let Some(s) = self.fallback.as_deref() {
             out.push(s);
         }
@@ -845,6 +852,9 @@ impl Step {
             }
         }
         if let Some(s) = self.otherwise.as_deref_mut() {
+            out.push(s);
+        }
+        if let Some(s) = self.unknown.as_deref_mut() {
             out.push(s);
         }
         if let Some(s) = self.fallback.as_deref_mut() {
@@ -887,7 +897,7 @@ impl Step {
                         || self.keep.is_some()))
                 || (!matches!(k, Kind::Operation | Kind::Model)
                     && (self.retry.is_some() || self.fallback.is_some()))
-                || (k != Kind::If && self.then.is_some())
+                || (k != Kind::If && (self.then.is_some() || self.unknown.is_some()))
                 || (k != Kind::Match && self.cases.is_some())
                 || (!matches!(k, Kind::If | Kind::Match) && self.otherwise.is_some());
             if forbidden {
@@ -928,7 +938,7 @@ pub use diff::{
 };
 
 pub use expr::{
-    compare_values, descend, eval, eval_condition, eval_condition_with_limit, eval_with_limit,
+    compare_values, descend, eval, eval_condition, eval_condition_with_limit, eval_truth, eval_truth_src, eval_with_limit, expr_refs_outside_unknown, Truth,
     expr_refs, parse_expr, show, validate_distinct_by, values_equal, Env, Expr,
 };
 pub use inputs::{

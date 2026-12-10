@@ -47,7 +47,7 @@ cases = []
 for n, label, sender, subject, body in M:
     text = f"From: {sender}\nSubject: {subject}\nDate: 2026-11-{n} 09:00\n\n{body}\n"
     (box / "Inbox" / f"2026-11-{n}.eml").write_text(text)
-    cases.append({"id": f"2026-11-{n}", "inputs": {"text": text}, "expect": {"folder": label}})
+    cases.append({"id": f"2026-11-{n}", "inputs": {"text": text}, "expect": {"outcome": "abstained"} if label == "abstain" else {"folder": label}})
 
 # One case per line as a JSON mapping (valid YAML), so gleaned cases can be
 # appended under `cases:` without a YAML library.

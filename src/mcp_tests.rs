@@ -522,6 +522,54 @@
     }
 
     #[test]
+    fn mcp_get_record_withholds_what_an_abstained_step_said() {
+        let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
+        let (p, mut w, _rx, core) = stalled();
+        drop(w.flush());
+        let def = json!({
+            "ritual": "quiet", "model": "mock/keyword",
+            "steps": [{"id":"ask","model":{"prompt":"x","abstain_if":"true"}}]
+        });
+        let file = p.config.join("quiet.json");
+        std::fs::write(&file, def.to_string()).unwrap();
+        core.dispatch("inscribe", json!({"path": file.to_str().unwrap()})).unwrap();
+        let link = crate::link::factory(&p, None, None).unwrap();
+        let ran = handle(
+            &link,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_ritual","arguments":{"name":"quiet"}}}),
+        )
+        .unwrap();
+        assert_eq!(ran["result"]["structuredContent"]["state"], "abstained", "{ran}");
+        let run_id = ran["result"]["structuredContent"]["run_id"].as_str().unwrap();
+        // The owner's record has what the model said.
+        let owner = core.dispatch("events", json!({"summon": run_id})).unwrap();
+        let said = owner.as_array().unwrap().iter().find(|e| e["kind"] == "abstain").unwrap()["data"]["output"].clone();
+        assert!(!said.is_null(), "{owner}");
+        // The agent's does not.
+        let rec = handle(
+            &link,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_record","arguments":{"run_id":run_id}}}),
+        )
+        .unwrap();
+        assert_eq!(rec["result"]["isError"], false, "{rec}");
+        let events = rec["result"]["structuredContent"]["events"].as_array().unwrap().clone();
+        let abstain = events.iter().find(|e| e["kind"] == "abstain").unwrap();
+        assert_eq!(abstain["data"], json!({"withheld": true}), "{rec}");
+        for e in &events {
+            // A `model.attempt` payload is the request, which is not withheld.
+            let keys: &[&str] = if e["kind"] == "model.attempt" { &["response", "output"] } else { &["response", "payload", "output"] };
+            for key in keys {
+                let v = &e["data"][key];
+                assert!(v.is_null() || *v == json!({"withheld": true}), "{key} not withheld: {e}");
+            }
+        }
+        {
+        }
+        core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
     fn mcp_get_record_has_no_image_bytes() {
         let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
         use base64::Engine;

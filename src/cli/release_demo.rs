@@ -240,7 +240,8 @@ fn run(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr> {
     )?;
     let id = s(&started, "summon");
     let ended = core.dispatch("wait", json!({"summon":id,"brief":true}))?;
-    if ended["outcome"] != "returned" {
+    // The notes are held for approval, so a good run ends `held`.
+    if !matches!(ended["outcome"].as_str(), Some("returned" | "held")) {
         return Err(failed(format!(
             "release notes run {}: {}",
             ended["outcome"],

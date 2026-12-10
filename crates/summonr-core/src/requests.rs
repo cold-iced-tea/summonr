@@ -406,6 +406,10 @@ pub struct Summon {
     /// Only the outcome, result, usage and child runs; no effects or fences.
     #[serde(default)]
     pub brief: bool,
+    /// Read where the request is authorized, before it is decoded.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub caller: Option<String>,
 }
 impl Validate for Summon {}
 #[derive(Deserialize)]
@@ -463,6 +467,10 @@ pub struct Events {
     pub limit: u32,
     #[serde(default)]
     pub slim: bool,
+    /// Read where the request is authorized, before it is decoded.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub caller: Option<String>,
 }
 impl Validate for Events {
     fn validate(&self) -> Result<(), String> {

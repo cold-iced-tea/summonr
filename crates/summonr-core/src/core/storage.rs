@@ -723,7 +723,21 @@ impl Core {
         let rows = query.query_map(params![id], |r| {
             Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"operation":r.get::<_,String>(2)?}))
         })?;
-        value["petitions"] = Value::Array(rows.collect::<Result<Vec<_>, _>>()?);
+        let petitions = rows.collect::<Result<Vec<_>, _>>()?;
+        // So an outcome of `held` hides nothing: whether the run abstained
+        // as well, and which petitions still wait.
+        let held: Vec<Value> = petitions.iter().filter(|p| p["status"] == "pending").map(|p| p["id"].clone()).collect();
+        value["held"] = Value::Array(held);
+        let abstained_under_held: bool = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE summon=?1 AND kind='outcome.held' AND json_extract(data, '$.under')='abstained'",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        value["abstained"] = json!(value["outcome"] == "abstained" || abstained_under_held);
+        value["petitions"] = Value::Array(petitions);
         let mut warnings = Self::admission_warnings_from(&db, id);
         if let Some(list) = warnings.as_array_mut() {
             list.extend(Self::failed_item_warnings(&db, id)?);

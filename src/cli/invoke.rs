@@ -130,7 +130,7 @@ pub(crate) fn progress_line(root: &Value, tree: Option<&[Value]>, elapsed_ms: i6
         if !tree.is_empty() {
             let failed = tree
                 .iter()
-                .filter(|r| r["status"] == "ended" && !matches!(r["outcome"].as_str(), Some("returned" | "abstained")))
+                .filter(|r| r["status"] == "ended" && !matches!(r["outcome"].as_str(), Some("returned" | "abstained" | "held")))
                 .count();
             let children = count(tree.len() as u64, "child", "children");
             parts.push(if failed == 0 { children } else { format!("{children}, {failed} failed") });

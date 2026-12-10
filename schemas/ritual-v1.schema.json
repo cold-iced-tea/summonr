@@ -854,6 +854,19 @@
             }
           ]
         },
+        "unknown": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/step"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "match": {
           "anyOf": [
             {
@@ -1030,6 +1043,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "match": {
               "type": "null"
             },
@@ -1139,6 +1155,9 @@
               "type": "null"
             },
             "else": {
+              "type": "null"
+            },
+            "unknown": {
               "type": "null"
             },
             "match": {
@@ -1276,6 +1295,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "match": {
               "type": "null"
             },
@@ -1407,6 +1429,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "match": {
               "type": "null"
             },
@@ -1507,6 +1532,19 @@
               }
             },
             "else": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/step"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "unknown": {
               "anyOf": [
                 {
                   "type": "array",
@@ -1628,6 +1666,9 @@
                 }
               ]
             },
+            "unknown": {
+              "type": "null"
+            },
             "match": {
               "type": "string"
             },
@@ -1733,6 +1774,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "match": {
               "type": "null"
             },
@@ -1829,6 +1873,9 @@
               "type": "null"
             },
             "else": {
+              "type": "null"
+            },
+            "unknown": {
               "type": "null"
             },
             "match": {

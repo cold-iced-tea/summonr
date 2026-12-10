@@ -98,6 +98,37 @@ Six pure string functions are available in expressions:
 
 Every argument must be a string; numbers, booleans, lists, objects, and `null` are errors (never implicitly converted). Calls may nest (`starts_with(trim(item), "//")`).
 
+## Unknown
+
+A reference to output that an abstention [withheld](outcomes.md#what-an-abstention-withholds) makes the comparison or call it sits in `unknown`. Conditions then follow Strong Kleene logic, so a decided operand still settles the result:
+
+| Expression | Result |
+| --- | --- |
+| any comparison, `in`, `+`, list or function call with a withheld operand | `unknown` |
+| `not unknown` | `unknown` |
+| `false and unknown`, `unknown and false` | `false` |
+| `true and unknown` | `unknown` |
+| `true or unknown`, `unknown or true` | `true` |
+| `false or unknown` | `unknown` |
+
+`x in list` with a withheld element is `unknown` even when another element matches.
+
+| Where | On `unknown` |
+| --- | --- |
+| `if:` with an `unknown:` branch | runs that branch |
+| `if:` without one | the frame stops; `compile` refuses it |
+| `abstain_if:` | abstains |
+| `- assert:` | the assertion does not pass: the frame ends `invalid` |
+
+Two functions take a condition and give a plain boolean:
+
+| Function | Result |
+| --- | --- |
+| `is_unknown(c)` | `true` when `c` is `unknown`. |
+| `if_unknown(c, fallback)` | `c` when it is decided, else `fallback`. |
+
+They are conveniences, not a way around approval: a write in a branch chosen through them still depends on the abstention and is held. `unknown` exists only in conditions. It has no JSON form, and a template (`${...}`) or a `data.*` predicate that reads withheld output is a withheld read, not an `unknown`.
+
 ## Limits
 
 Expressions are capped at **4,096 bytes** and **256 tokens**, which also bounds how deeply lists and calls can nest. Quantifiers (`all`/`any`) may nest at most **3 levels deep** and run at most **10,000 iterations** per evaluation. Text built with `+` and lists built with `[...]` are capped by `limits.data_bytes` (default 1 MiB).
