@@ -1,8 +1,126 @@
-//! Core SQLite persistence: events, summons, checkpoints, and effect fences.
+//! Core SQLite persistence: events, summons, checkpoints, effect fences, and
+//! authorized atomic host exports.
 
 use super::*;
 
+/// Target specification for [`Core::write_host_export`].
+pub(in crate::core) struct HostExport<'a> {
+    pub(in crate::core) method: &'a str,
+    pub(in crate::core) path: &'a Path,
+    pub(in crate::core) tmp_prefix: &'a str,
+    pub(in crate::core) replace: bool,
+}
+
 impl Core {
+    // --------------------------------------------------------- host exports
+
+    /// Authorize `Act::WritePath`, stage an export into a `0o600` `create_new`
+    /// temp file with RAII cleanup, sync its contents, optionally record an
+    /// audit entry in the same atomic publish boundary, publish via `rename`
+    /// (`replace: true`) or `hard_link` + unlink (`replace: false`), sync the
+    /// parent directory, and commit any audit transaction.
+    pub(in crate::core) fn write_host_export<T>(
+        &self,
+        who: &principal::PrincipalId,
+        spec: HostExport<'_>,
+        write: impl FnOnce(&mut std::fs::File) -> Result<T, RpcErr>,
+        audit: impl FnOnce(&T) -> Option<(&'static str, String, Value)>,
+    ) -> Result<T, RpcErr> {
+        if let Err(err) = self.authorize(
+            who,
+            &principal::Act::WritePath {
+                method: spec.method,
+                path: spec.path,
+            },
+        ) {
+            if spec.method == "audit_export" {
+                self.record_audit(
+                    "rbac.denied",
+                    "audit_export.file",
+                    "denied",
+                    json!({"reason": "non-admin operators must omit `file` and stream audit exports inline"}),
+                );
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    "non-admin operators may not write audit exports to arbitrary host paths; omit `file` to stream inline",
+                ));
+            }
+            return Err(err);
+        }
+
+        let conflict = || {
+            RpcErr::conflict(format!(
+                "{} already exists; use --replace to overwrite it",
+                spec.path.display()
+            ))
+        };
+        let write_err = |e: std::io::Error| {
+            RpcErr::invalid(format!("cannot write {}: {e}", spec.path.display()))
+        };
+        if !spec.replace {
+            match std::fs::symlink_metadata(spec.path) {
+                Ok(_) => return Err(conflict()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(write_err(e)),
+            }
+        }
+
+        let parent = spec
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        struct StagedHostExport(PathBuf);
+        impl Drop for StagedHostExport {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let temp_path = parent.join(new_id(spec.tmp_prefix));
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp_path)
+            .map_err(write_err)?;
+        let staged = StagedHostExport(temp_path);
+
+        let result = write(&mut file)?;
+        file.sync_all().map_err(write_err)?;
+        drop(file);
+
+        let publish = || -> Result<(), RpcErr> {
+            if spec.replace {
+                std::fs::rename(&staged.0, spec.path).map_err(write_err)?;
+            } else {
+                std::fs::hard_link(&staged.0, spec.path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        conflict()
+                    } else {
+                        write_err(e)
+                    }
+                })?;
+                let _ = std::fs::remove_file(&staged.0);
+            }
+            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+            Ok(())
+        };
+
+        if let Some((action, target, detail)) = audit(&result) {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction().map_err(storage_error)?;
+            self.audit_mutation(&tx, action, &target, detail)?;
+            publish()?;
+            tx.commit().map_err(storage_error)?;
+        } else {
+            publish()?;
+        }
+        Ok(result)
+    }
+
     // ------------------------------------------------------------- storage
 
     pub fn emit(&self, summon: &str, kind: &str, text: &str, data: Value) {

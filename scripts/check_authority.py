@@ -37,7 +37,6 @@ ALLOWLIST = [
     ("src/core/attune.rs", "attune_model", "current_actor", 1, "audit attribution: summon.start event actor field"),
     ("src/core/audit.rs", "audit_mutation", "current_actor", 1, "audit attribution: append_audit_tx actor"),
     ("src/core/audit.rs", "record_audit", "current_actor", 1, "audit attribution: record_audit_as actor"),
-    ("src/core/dataset.rs", "dataset_export", "current_actor", 1, "audit attribution: dataset.export audit_log actor"),
     ("src/core/pacts/lifecycle.rs", "pact_agree", "current_actor", 1, "audit attribution: apply_pact_agreement audit_log actor"),
     ("src/core/pacts/lifecycle.rs", "caller_append", "current_actor", 1, "audit attribution: pact_outbox actor saved for confirm_own audit_log"),
     ("src/core/pools.rs", "pool_kill", "current_actor", 1, "audit attribution: pool_kills.killed_by and audit_log actor"),
@@ -55,10 +54,7 @@ ALLOWLIST = [
     ("src/core/petitions.rs", "petition_decide_as", "current_actor", 1, "audit attribution: decided_by field on petition decision"),
     ("src/cli/work.rs", "job_command", "familiar_allowed", 1, "CLI flag validation: local allowed option-names slice, not familiars.allowed"),
     ("src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into legacy familiars.allowed"),
-    ("src/core/audit.rs", "audit_export", "host_write", 1, "ruling 51, host writes, phase 2"),
-    ("src/core/dataset.rs", "dataset_export", "host_write", 1, "ruling 51, host writes, phase 2"),
-    ("src/core/reliquary.rs", "reliquary_export", "host_write", 1, "ruling 51, host writes, phase 2"),
-    ("src/core/pacts/export.rs", "pact_export", "host_write", 1, "ruling 51, host writes, phase 2"),
+    ("src/core/storage.rs", "write_host_export", "host_write", 1, "authorized atomic host-export primitive (Act::WritePath + 0o600 staging)"),
     ("src/core/org.rs", "org_init", "host_write", 1, "core config/root.pub pin creation"),
 ]
 

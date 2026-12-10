@@ -62,7 +62,8 @@ struct ExportArgs {
     name: String,
     #[serde(default)]
     version: Option<u32>,
-    file: String,
+    #[serde(default)]
+    file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -455,19 +456,42 @@ impl Core {
     }
 
     pub(super) fn reliquary_export(&self, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
         let p: ExportArgs = parse(p)?;
         let pack = self.load_local_pack(&p.name, p.version)?;
         reliquary::verify_pack(&pack, &self.key.public())
             .map_err(|e| RpcErr::new("verification_failed", 15, e))?;
-        let text = serde_json::to_string_pretty(&pack).unwrap_or_default() + "\n";
-        std::fs::write(&p.file, text)
-            .map_err(|e| RpcErr::invalid(format!("cannot write {}: {e}", p.file)))?;
-        Ok(json!({
-            "pack": pack.manifest.name,
-            "version": pack.manifest.version,
-            "hash": pack.manifest_hash,
-            "file": p.file,
-        }))
+        if let Some(ref file) = p.file {
+            let text = serde_json::to_string_pretty(&pack).unwrap_or_default() + "\n";
+            self.write_host_export(
+                &who,
+                storage::HostExport {
+                    method: "reliquary_export",
+                    path: Path::new(file),
+                    tmp_prefix: ".reliquary-export",
+                    replace: true,
+                },
+                |f| {
+                    use std::io::Write as _;
+                    f.write_all(text.as_bytes())
+                        .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))
+                },
+                |_| None,
+            )?;
+            Ok(json!({
+                "pack": pack.manifest.name,
+                "version": pack.manifest.version,
+                "hash": pack.manifest_hash,
+                "file": file,
+            }))
+        } else {
+            Ok(json!({
+                "name": pack.manifest.name,
+                "version": pack.manifest.version,
+                "hash": pack.manifest_hash,
+                "pack": pack,
+            }))
+        }
     }
 
     pub(super) fn reliquary_import(&self, p: Value) -> Result<Value, RpcErr> {
