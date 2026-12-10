@@ -462,39 +462,113 @@ impl Run {
         Ok(())
     }
 
-    fn admit_tools(&self, n: u64) -> Result<(), Fail> {
-        static ADMIT_TOOLS_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ADMIT_TOOLS_LOCK.lock().unwrap();
-        self.check_live()?;
+    fn min_deadline(&self) -> Option<Instant> {
+        self.meters.iter().filter_map(|m| m.deadline).min()
+    }
+
+    fn authority<'a>(&'a self, grants: &'a [Grant]) -> Authority<'a> {
+        Authority {
+            grants,
+            deadline: self.min_deadline(),
+            on_item: None,
+            selected: &self.selected,
+            expected_digest: None,
+            config: Some(&self.core.cfg),
+            summon_id: Some(&self.id),
+            floor: None,
+        }
+    }
+
+    fn persist_usage(&self, durable: bool) {
+        let m = &self.meters[0];
+        let cost = m
+            .cost_known
+            .load(Ordering::SeqCst)
+            .then(|| m.cost_microusd.load(Ordering::SeqCst));
+        self.core.usage_with(
+            &self.id,
+            m.requests.load(Ordering::SeqCst),
+            m.tokens.load(Ordering::SeqCst),
+            cost,
+            durable,
+        );
+    }
+
+    fn scoped_site(&self, id: Option<&str>, fallback: impl std::fmt::Display) -> String {
+        match (self.fence_prefix.is_empty(), id) {
+            (true, Some(name)) => name.to_string(),
+            (true, None) => fallback.to_string(),
+            (false, Some(name)) => format!("{}{name}", self.fence_prefix),
+            (false, None) => format!("{}{fallback}", self.fence_prefix),
+        }
+    }
+
+    fn eval_bool_flag(
+        expr: Option<&Value>,
+        scope: &Scope,
+        op: &str,
+        sid: &str,
+        label: &str,
+    ) -> Result<bool, Fail> {
+        let Some(expr) = expr else {
+            return Ok(false);
+        };
+        match ritual::render_value(expr, scope).map_err(|e| Fail::Failed(format!("{op}: {e}")))? {
+            Value::Bool(b) => Ok(b),
+            other => Err(Fail::Failed(format!(
+                "step {sid}: {label} must be true or false, found {other}"
+            ))),
+        }
+    }
+
+    fn admit_counter(
+        &self,
+        lock: &'static Mutex<()>,
+        check_live: bool,
+        n: u64,
+        limit: fn(&Meter) -> Option<u64>,
+        counter: fn(&Meter) -> &AtomicU64,
+        exhausted_msg: &str,
+    ) -> Result<(), Fail> {
+        let _guard = lock.lock().unwrap();
+        if check_live {
+            self.check_live()?;
+        }
         for m in &self.meters {
-            if m.max_tool_calls
-                .is_some_and(|limit| m.tool_calls.load(Ordering::SeqCst).saturating_add(n) > limit)
+            if limit(m)
+                .is_some_and(|max| counter(m).load(Ordering::SeqCst).checked_add(n).is_none_or(|next| next > max))
             {
-                return Err(Fail::Exhausted(
-                    "tool call limit reached (including verification)".into(),
-                ));
+                return Err(Fail::Exhausted(exhausted_msg.into()));
             }
         }
         for m in &self.meters {
-            m.tool_calls.fetch_add(n, Ordering::SeqCst);
+            counter(m).fetch_add(n, Ordering::SeqCst);
         }
         Ok(())
     }
 
+    fn admit_tools(&self, n: u64) -> Result<(), Fail> {
+        static ADMIT_TOOLS_LOCK: Mutex<()> = Mutex::new(());
+        self.admit_counter(
+            &ADMIT_TOOLS_LOCK,
+            true,
+            n,
+            |m| m.max_tool_calls,
+            |m| &m.tool_calls,
+            "tool call limit reached (including verification)",
+        )
+    }
+
     fn admit_item(&self) -> Result<(), Fail> {
         static ADMIT_ITEMS_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ADMIT_ITEMS_LOCK.lock().unwrap();
-        for m in &self.meters {
-            if m.max_items
-                .is_some_and(|limit| m.items.load(Ordering::SeqCst) >= limit)
-            {
-                return Err(Fail::Exhausted("item limit reached".into()));
-            }
-        }
-        for m in &self.meters {
-            m.items.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(())
+        self.admit_counter(
+            &ADMIT_ITEMS_LOCK,
+            false,
+            1,
+            |m| m.max_items,
+            |m| &m.items,
+            "item limit reached",
+        )
     }
 
     fn admit_request(&self) -> Result<(), Fail> {
@@ -542,12 +616,7 @@ impl Run {
 
     fn request_limits(&self) -> (Option<Duration>, Option<u64>) {
         let now = Instant::now();
-        let timeout = self
-            .meters
-            .iter()
-            .filter_map(|m| m.deadline)
-            .map(|d| d.saturating_duration_since(now))
-            .min();
+        let timeout = self.min_deadline().map(|d| d.saturating_duration_since(now));
         let tokens = self
             .meters
             .iter()
@@ -608,15 +677,18 @@ impl Run {
                 }
             }
         }
-        let ran = plan::compile(&self.def.steps)
-            .map_err(Fail::Failed)
-            .and_then(|steps| self.run_steps(&steps, &mut scope));
-        let ran = ran.and_then(|_| self.check_live());
+        let (main_steps, ran) = match plan::compile(&self.def.steps) {
+            Ok(steps) => {
+                let ran = self.run_steps(&steps, &mut scope).and_then(|_| self.check_live());
+                (Some(steps), ran)
+            }
+            Err(e) => (None, Err(Fail::Failed(e))),
+        };
         let fin = self.finish_main(ran, &scope);
         if self.def.finally.is_empty() {
             return fin;
         }
-        self.run_finally(fin, &mut scope)
+        self.run_finally(fin, main_steps.as_deref(), &mut scope)
     }
 
     /// Per-item accounting from any iteration, so a partial batch can never
@@ -687,7 +759,7 @@ impl Run {
     /// steps left. What it uses is added to the run's totals afterwards.
     /// A cleanup failure fails a run that returned; any other outcome is
     /// kept, and the cleanup's own outcome is in `finally_report`.
-    fn run_finally(&mut self, fin: Finished, scope: &mut Scope) -> Finished {
+    fn run_finally(&mut self, fin: Finished, main_steps: Option<&[Step]>, scope: &mut Scope) -> Finished {
         let started = Instant::now();
         let window = match self.def.mana.cleanup_time.as_deref().map(parse_duration).transpose() {
             Ok(ms) => ms.unwrap_or(DEFAULT_CLEANUP_MS).min(MAX_CLEANUP_MS),
@@ -731,6 +803,7 @@ impl Run {
         });
         let meters = std::mem::replace(&mut self.meters, vec![cleanup.clone()]);
         let cancel = std::mem::replace(&mut self.cancel, Arc::new(AtomicBool::new(false)));
+        let finally_steps = plan::compile(&self.def.finally);
         let ran = {
             let _signal = crate::cancel::enter(self.cancel.clone());
             self.emit(
@@ -741,7 +814,7 @@ impl Run {
             // Anything that never ran reads as skipped, so a cleanup step can
             // test `steps.X.status` for a step the failure never reached.
             scope.frames.truncate(1);
-            if let Ok(main) = plan::compile(&self.def.steps) {
+            if let Some(main) = main_steps {
                 let mut ids = Vec::new();
                 main.iter().for_each(|s| frame_ids(s, &mut ids));
                 for id in ids {
@@ -750,9 +823,10 @@ impl Run {
                     });
                 }
             }
-            plan::compile(&self.def.finally)
-                .map_err(Fail::Failed)
-                .and_then(|steps| self.run_steps(&steps, scope))
+            match &finally_steps {
+                Ok(steps) => self.run_steps(steps, scope),
+                Err(e) => Err(Fail::Failed(e.clone())),
+            }
         };
         self.meters = meters;
         self.cancel = cancel;
@@ -771,11 +845,10 @@ impl Run {
         }
         self.meters[0].impure.fetch_add(delta(&cleanup.impure, start.3), Ordering::SeqCst);
         if dr > 0 {
-            let cost = self.meters[0].cost_known.load(Ordering::SeqCst).then(|| load(&self.meters[0].cost_microusd));
-            self.core.usage(&self.id, load(&self.meters[0].requests), load(&self.meters[0].tokens), cost);
+            self.persist_usage(true);
         }
         let mut finally_ids = Vec::new();
-        if let Ok(steps) = plan::compile(&self.def.finally) {
+        if let Ok(steps) = &finally_steps {
             steps.iter().for_each(|s| frame_ids(s, &mut finally_ids));
         }
         let ran_ids: Vec<&String> = finally_ids
@@ -877,14 +950,8 @@ impl Run {
                 if let Step::Operation(op) = s {
                     if op.operation == "sight.read_image" && scope.frames[0].steps[&id].direct {
                         let auth = Authority {
-                            grants: &self.grants,
                             deadline: None,
-                            on_item: None,
-                            selected: &self.selected,
-                            expected_digest: None,
-                            config: Some(&self.core.cfg),
-                            summon_id: Some(&self.id),
-                            floor: None,
+                            ..self.authority(&self.grants)
                         };
                         reagent::adopt(&op.operation, &scope.frames[0].steps[&id].output, &auth);
                     }
@@ -1006,10 +1073,7 @@ impl Run {
             meter.cost_microusd.fetch_add(price, Ordering::SeqCst);
         }
         // Persist now, as a model call does: a run may spend without any model call.
-        let m = &self.meters[0];
-        let load = |a: &AtomicU64| a.load(Ordering::SeqCst);
-        let cost = m.cost_known.load(Ordering::SeqCst).then(|| load(&m.cost_microusd));
-        self.core.usage(&self.id, load(&m.requests), load(&m.tokens), cost);
+        self.persist_usage(true);
         self.emit(
             "op.priced",
             format!("{sid}: {op} charged {}", crate::util::fmt_cost_microusd(price)),
@@ -1021,15 +1085,7 @@ impl Run {
     fn operation(&mut self, s: &plan::Operation, step_idx: usize, scope: &mut Scope) -> Result<Value, Fail> {
         let op = s.operation.as_str();
         let sid = s.id.as_deref().unwrap_or(op);
-        let site = match s.id.as_deref() {
-            Some(name) => name.to_string(),
-            None => format!("#{step_idx}:{op}"),
-        };
-        let fence_step = if self.fence_prefix.is_empty() {
-            site
-        } else {
-            format!("{}{}", self.fence_prefix, site)
-        };
+        let fence_step = self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:{op}"));
         let (reagent, tool) = op
             .split_once('.')
             .ok_or_else(|| Fail::Failed(format!("bad operation `{op}`")))?;
@@ -1071,46 +1127,23 @@ impl Run {
             }),
             None => None,
         };
-        let step_hold = match &s.hold {
-            None => false,
-            Some(h) => match render(h.clone(), scope)? {
-                Value::Bool(b) => b,
-                other => {
-                    return Err(Fail::Failed(format!(
-                        "step {sid}: `hold` must be true or false, found {other}"
-                    )))
-                }
-            },
-        };
+        let step_hold = Self::eval_bool_flag(s.hold.as_ref(), scope, op, sid, "`hold`")?;
 
         // Under a pact, the caller may also have to approve this step, when
         // its condition (computed by this ritual) is true. It adds to the
         // step's own hold, never replaces it.
         let pact = self.core.pact_hold_for(&self.id, self.depth, sid);
-        let caller_hold = match pact.as_ref().and_then(|(_, when)| when.clone()) {
-            None => false,
-            Some(w) => match render(w, scope)? {
-                Value::Bool(b) => b,
-                other => {
-                    return Err(Fail::Failed(format!(
-                        "step {sid}: the pact's caller hold must be true or false, found {other}"
-                    )))
-                }
-            },
-        };
+        let caller_hold = Self::eval_bool_flag(
+            pact.as_ref().and_then(|(_, when)| when.as_ref()),
+            scope,
+            op,
+            sid,
+            "the pact's caller hold",
+        )?;
         let is_write = !matches!(effect, "read" | "pure");
         let simulated_io = self.io.simulates(op, Some(&self.core.cfg));
         let (floor_seen, floor_denied_in_sim) = if is_write {
-            let probe_auth = Authority {
-                grants: &grants,
-                deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
-                on_item: None,
-                selected: &self.selected,
-                expected_digest: None,
-                config: Some(&self.core.cfg),
-                summon_id: Some(&self.id),
-                floor: None,
-            };
+            let probe_auth = self.authority(&grants);
             match reagent::floor_for(self.core.cfg.mail_root.as_deref(), op, &args, &probe_auth) {
                 Ok(seen) => (seen, false),
                 // Under simulated/draft IO, let the IO layer produce its own
@@ -1173,21 +1206,16 @@ impl Run {
             ..reagent::FloorSeen::default()
         });
         let auth = Authority {
-            grants: &grants,
-            deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
             on_item: Some(&on_item),
-            selected: &self.selected,
-            expected_digest: None,
-            config: Some(&self.core.cfg),
-            summon_id: Some(&self.id),
             floor: if is_write && !hold && !simulated_io {
                 Some(&live_floor)
             } else {
                 None
             },
+            ..self.authority(&grants)
         };
         self.check_live()?;
-        let fence_key = if is_write && !self.io.simulates(op, Some(&self.core.cfg)) {
+        let fence_key = if is_write && !simulated_io {
             reagent::authorize(self.core.cfg.mail_root.as_deref(), op, &args, &auth)?;
             self.check_live()?;
             self.charge_price(sid, op, &args)?;
@@ -1273,22 +1301,9 @@ impl Run {
         held_by: &[&str],
         scope: &mut Scope,
     ) -> Result<Value, Fail> {
-        let deadline = self.meters.iter().filter_map(|m| m.deadline).min();
-        reagent::authorize(
-            self.core.cfg.mail_root.as_deref(),
-            op,
-            args,
-            &Authority {
-                grants,
-                deadline,
-                on_item: None,
-                selected: &self.selected,
-                expected_digest: None,
-                config: Some(&self.core.cfg),
-                summon_id: Some(&self.id),
-                floor: None,
-            },
-        )?;
+        let auth = self.authority(grants);
+        let deadline = auth.deadline;
+        reagent::authorize(self.core.cfg.mail_root.as_deref(), op, args, &auth)?;
         self.check_live()?;
         self.charge_price(sid, op, args)?;
         let digest = reagent::target_digest_with_config(
@@ -1577,16 +1592,7 @@ impl Run {
                 )));
             }
             let grants = self.guard_reagent_rbac(sid, "sight.read_image", "read")?;
-            let auth = Authority {
-                grants: &grants,
-                deadline: self.meters.iter().filter_map(|m| m.deadline).min(),
-                on_item: None,
-                selected: &self.selected,
-                expected_digest: None,
-                config: Some(&self.core.cfg),
-                summon_id: Some(&self.id),
-                floor: None,
-            };
+            let auth = self.authority(&grants);
             reagent::authorize(
                 self.core.cfg.mail_root.as_deref(),
                 "sight.read_image",
@@ -1729,55 +1735,38 @@ impl Run {
         let cap = backend::model_generation_cap(&self.core.cfg, &model, &settings, max_output_tokens)
             .ok()
             .flatten();
-        let context_window = backend::resolve_context_window(
+        let context_budget = backend::check_context_window(
             &self.core.cfg,
             &model,
             &settings,
+            &system,
+            &user,
+            m.schema.as_ref(),
+            level.and_then(|l| l.schema),
+            images.len(),
+            cap,
             !self.io.offline() && !self.io.scripted(),
             timeout,
-        );
-        let mut num_ctx = None;
-        if let Some(ctx) = context_window {
-            let schema_mode = level.and_then(|l| l.schema);
-            let estimated_prompt_tokens = backend::estimate_prompt_tokens(
-                &system,
-                &user,
-                m.schema.as_ref(),
-                schema_mode,
-                images.len(),
+        )
+        .map_err(|over| {
+            let msg = format!("step {sid}: {}", over.message);
+            self.emit(
+                "model.refused",
+                msg.clone(),
+                json!({
+                    "step": sid,
+                    "model": model,
+                    "reason": "context_window_exceeded",
+                    "estimated_prompt_tokens": over.estimated_prompt_tokens,
+                    "output_allowance": over.output_allowance,
+                    "required_tokens": over.required_tokens,
+                    "context_window": over.window.tokens,
+                    "context_window_source": over.window.source,
+                    "chars_per_token": backend::CHARS_PER_TOKEN_ESTIMATE,
+                }),
             );
-            let output_allowance = cap.map_or(0, |c| c.tokens);
-            let required = estimated_prompt_tokens.saturating_add(output_allowance.max(1));
-            if required > ctx.tokens {
-                let msg = format!(
-                    "step {sid}: context_window_exceeded: estimated prompt (~{estimated_prompt_tokens} tokens at {} chars/token) + output allowance ({output_allowance} tokens) = {required} tokens exceeds `{model}` context window ({} tokens, from {})",
-                    backend::CHARS_PER_TOKEN_ESTIMATE,
-                    ctx.tokens,
-                    ctx.source,
-                );
-                self.emit(
-                    "model.refused",
-                    msg.clone(),
-                    json!({
-                        "step": sid,
-                        "model": model,
-                        "reason": "context_window_exceeded",
-                        "estimated_prompt_tokens": estimated_prompt_tokens,
-                        "output_allowance": output_allowance,
-                        "required_tokens": required,
-                        "context_window": ctx.tokens,
-                        "context_window_source": ctx.source,
-                        "chars_per_token": backend::CHARS_PER_TOKEN_ESTIMATE,
-                    }),
-                );
-                return Err(Fail::Failed(msg));
-            }
-            let output_room = cap.map_or(backend::UNCAPPED_OUTPUT_ROOM, |c| c.tokens);
-            num_ctx = Some(backend::ollama_num_ctx(
-                estimated_prompt_tokens.saturating_add(output_room),
-                ctx.tokens,
-            ));
-        }
+            Fail::Failed(msg)
+        })?;
         self.admit_request()?;
         self.models_used.lock().unwrap().insert(model.clone());
         let req = ChatReq {
@@ -1790,27 +1779,17 @@ impl Run {
             timeout,
             max_output_tokens,
             provider_output_tokens: self.core.cfg.provider_output_cap(&model),
-            context_window: num_ctx,
+            context_window: context_budget.map(|b| b.ollama_num_ctx),
             images: &images,
             resident: self.core.cfg.is_resident(&model),
         };
-        let current_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
-            Some(self.meters[0].cost_microusd.load(Ordering::SeqCst))
-        } else {
-            None
-        };
-        self.core.usage(
-            &self.id,
-            self.meters[0].requests.load(Ordering::SeqCst),
-            self.meters[0].tokens.load(Ordering::SeqCst),
-            current_cost,
-        );
+        self.persist_usage(true);
         let payload = backend::payload(&model, &req).map_err(Fail::Failed)?;
         let enforcement = json!({
             "generation_cap": cap.map(|cap| cap.tokens),
             "generation_cap_source": cap.map(|cap| cap.source),
-            "context_window": context_window.map(|w| w.tokens),
-            "context_window_source": context_window.map(|w| w.source),
+            "context_window": context_budget.map(|b| b.window.tokens),
+            "context_window_source": context_budget.map(|b| b.window.source),
             "request_timeout_ms": timeout.map(|t| t.as_millis() as u64),
             "total_tokens": "reported after inference; an overrun rejects the result before dependent work",
         });
@@ -1823,11 +1802,7 @@ impl Run {
             attempt.push_str(warning);
         }
         let problems: Vec<_> = seed_warning.into_iter().collect();
-        let site = if self.fence_prefix.is_empty() {
-            sid.to_string()
-        } else {
-            format!("{}{sid}", self.fence_prefix)
-        };
+        let site = self.scoped_site(Some(sid), "");
         let mut attempt_data = json!({"step":sid,"site":site,"model":model,"payload":payload,"schema":m.schema,"usage":"unknown until response",
             "mana_enforcement": enforcement, "attunement": attunement, "problems": problems});
         if let Some(order) = &m.schema_order {
@@ -1851,17 +1826,7 @@ impl Run {
         for meter in &self.meters {
             meter.record_inference(tokens, turn_cost);
         }
-        let persisted_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
-            Some(self.meters[0].cost_microusd.load(Ordering::SeqCst))
-        } else {
-            None
-        };
-        self.core.usage(
-            &self.id,
-            self.meters[0].requests.load(Ordering::SeqCst),
-            self.meters[0].tokens.load(Ordering::SeqCst),
-            persisted_cost,
-        );
+        self.persist_usage(true);
         let structure = if m.schema.is_none() {
             "none declared"
         } else if resp.schema_carried == "prompt" {
@@ -1942,10 +1907,7 @@ impl Run {
     fn child(&mut self, s: &plan::Ritual, step_idx: usize, scope: &Scope) -> Result<(Value, bool), Fail> {
         let name = s.ritual.as_str();
         let sid = s.id.as_deref().unwrap_or(name);
-        let child_site = match s.id.as_deref() {
-            Some(id) => id.to_string(),
-            None => format!("#{step_idx}:{name}"),
-        };
+        let fence_prefix = format!("{}>", self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:{name}")));
         let (version, hash, def) = self
             .core
             .load_ritual(name, s.version)
@@ -2003,29 +1965,14 @@ impl Run {
         let child_requires = crate::core::Core::render_requires(&def.requires, &inputs).map_err(|e| Fail::Invalid(e.message))?;
         let child_grants = ritual::narrow_grants(&self.grants, &child_requires);
         let mut run = Run {
-            pact_call: self.pact_call,
-            job_claim: self.job_claim.clone(),
-            core: self.core.clone(),
             id: child_id.clone(),
-            root_id: self.root_id.clone(),
-            fence_prefix: format!("{}{child_site}>", self.fence_prefix),
+            fence_prefix,
             def,
             inputs,
-            model_override: self.model_override.clone(),
-            settings_override: self.settings_override.clone(),
             meters,
-            selected: self.selected.clone(),
-            cancel: self.cancel.clone(),
             grants: Arc::new(child_grants),
             depth: self.depth + 1,
-            io: self.io.clone(),
-            models_used: self.models_used.clone(),
-            root_ritual: self.root_ritual.clone(),
-            principal: self.principal.clone(),
-            on_behalf: self.on_behalf.clone(),
-            done: 0,
-            total: 0,
-            finally_report: None,
+            ..self.fork_worker()
         };
         self.core.emit_with(
             &child_id,
@@ -2040,19 +1987,8 @@ impl Run {
             None => json!("held by the calling summon"),
         };
         self.core.finish_summon(&child_id, &fin, cleanup);
-        let persisted_cost = if self.meters[0].cost_known.load(Ordering::SeqCst) {
-            Some(self.meters[0].cost_microusd.load(Ordering::SeqCst))
-        } else {
-            None
-        };
         // Usage only changes with model calls, which are impure.
-        self.core.usage_with(
-            &self.id,
-            self.meters[0].requests.load(Ordering::SeqCst),
-            self.meters[0].tokens.load(Ordering::SeqCst),
-            persisted_cost,
-            self.impure_count() != impure_before,
-        );
+        self.persist_usage(self.impure_count() != impure_before);
         match fin.outcome {
             Outcome::Returned => Ok((fin.result, false)),
             Outcome::Abstained => Ok((fin.result, true)),
@@ -2106,9 +2042,9 @@ impl Run {
             Ok(()) => (Outcome::Returned, None),
             Err(f) => (f.outcome(), Some(f.message())),
         };
+        let is_fatal = is_fatal_batch_err(&ran, keep_going);
         let fatal = match ran {
-            Err(f @ (Fail::Exhausted(_) | Fail::Cancelled)) => Some(f),
-            Err(f) if !keep_going => Some(f),
+            Err(f) if is_fatal => Some(f),
             _ => None,
         };
         let interrupted = matches!(fatal, Some(Fail::Exhausted(_) | Fail::Cancelled));
@@ -2146,6 +2082,31 @@ impl Run {
             durable,
         );
         fatal
+    }
+
+    fn run_each_item(
+        &mut self,
+        each_site: &str,
+        var: &str,
+        body: &[Step],
+        i: usize,
+        item: Value,
+        scope: &mut Scope,
+    ) -> (String, Frame, Result<(), Fail>) {
+        let label = item
+            .get("id")
+            .map(ritual::plain_string)
+            .unwrap_or_else(|| i.to_string());
+        scope.frames.push(Frame {
+            vars: BTreeMap::from([(var.to_string(), item)]),
+            ..Default::default()
+        });
+        let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
+        let prev_prefix = std::mem::replace(&mut self.fence_prefix, next_prefix);
+        let ran = self.run_steps(body, scope);
+        self.fence_prefix = prev_prefix;
+        let frame = scope.frames.pop().unwrap();
+        (label, frame, ran)
     }
 
     fn each(&mut self, s: &plan::Each, step_idx: usize, scope: &mut Scope) -> Result<(), Fail> {
@@ -2203,23 +2164,12 @@ impl Run {
                     stop = Some(f);
                     break;
                 }
-                let label = item
-                    .get("id")
-                    .map(ritual::plain_string)
-                    .unwrap_or_else(|| i.to_string());
-                scope.frames.push(Frame {
-                    vars: BTreeMap::from([(var.clone(), item)]),
-                    ..Default::default()
-                });
-                let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
-                let prev_prefix = std::mem::replace(&mut self.fence_prefix, next_prefix);
                 let impure_before = self.impure_count();
-                let ran = self.run_steps(body, scope);
-                self.fence_prefix = prev_prefix;
-                let frame = scope.frames.pop().unwrap();
-                if let Some(f) =
-                    self.record_batch_item(impure_before, &id, s.keep.as_deref(), top_level, keep_going, &mut items, label, frame, ran)
-                {
+                let (label, frame, ran) =
+                    self.run_each_item(&each_site, var, body, i, item, scope);
+                if let Some(f) = self.record_batch_item(
+                    impure_before, &id, s.keep.as_deref(), top_level, keep_going, &mut items, label, frame, ran,
+                ) {
                     stop = Some(f);
                     break;
                 }
@@ -2264,25 +2214,16 @@ impl Run {
                                     aborted.store(true, Ordering::SeqCst);
                                     break;
                                 }
-                                let label = item
-                                    .get("id")
-                                    .map(ritual::plain_string)
-                                    .unwrap_or_else(|| i.to_string());
                                 let mut wscope = scope.clone();
-                                wscope.frames.push(Frame {
-                                    vars: BTreeMap::from([(var.clone(), item.clone())]),
-                                    ..Default::default()
-                                });
-                                let next_prefix = format!("{}{each_site}[{i}]/", worker.fence_prefix);
-                                let prev_prefix = std::mem::replace(&mut worker.fence_prefix, next_prefix);
-                                let ran = worker.run_steps(body, &mut wscope);
-                                worker.fence_prefix = prev_prefix;
-                                let frame = wscope.frames.pop().unwrap();
-                                let fatal_here = matches!(
-                                    ran,
-                                    Err(Fail::Exhausted(_) | Fail::Cancelled)
-                                ) || (!keep_going && ran.is_err());
-                                if fatal_here {
+                                let (label, frame, ran) = worker.run_each_item(
+                                    &each_site,
+                                    var,
+                                    body,
+                                    *i,
+                                    item.clone(),
+                                    &mut wscope,
+                                );
+                                if is_fatal_batch_err(&ran, keep_going) {
                                     aborted.store(true, Ordering::SeqCst);
                                 }
                                 slots.lock().unwrap()[pos] = Some((label, frame, ran));
@@ -2350,6 +2291,10 @@ impl Run {
             None => Ok(()),
         }
     }
+}
+
+fn is_fatal_batch_err(ran: &Result<(), Fail>, keep_going: bool) -> bool {
+    matches!(ran, Err(Fail::Exhausted(_) | Fail::Cancelled)) || (!keep_going && ran.is_err())
 }
 
 /// Lets `abstain_if` read the step's own output as `output.<field>` while

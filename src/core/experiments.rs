@@ -1,6 +1,6 @@
 //! Experiments: parameterized `sweep`, `judge`, and `weigh` over saved rituals.
 use super::*;
-use crate::io::{Io, Live, Simulate};
+use crate::io::{Gated, Io, Live};
 use std::time::Instant;
 
 fn subset_matches(actual: &Value, expected: &Value) -> bool {
@@ -88,7 +88,7 @@ impl Core {
                     let r = self.resolve(&spec)?;
                     Self::check_authority(&r)?;
                     let io: Option<Arc<dyn Io>> = if !req.live {
-                        Some(Arc::new(Simulate::new(Arc::new(Live))))
+                        Some(Arc::new(Gated::simulate(Arc::new(Live))))
                     } else {
                         None
                     };

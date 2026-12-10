@@ -2,7 +2,7 @@
 use super::*;
 use crate::drill;
 use crate::touchstone::Expected;
-use crate::io::{Io, Live, Replay, Sandboxed, Scripted, Sealed, Simulate};
+use crate::io::{Gated, Io, Live, Replay, Scripted};
 use crate::requests::MAX_DRAFT_DRILL_CASES;
 use super::sandbox::Sandbox;
 
@@ -398,7 +398,7 @@ impl Core {
             }
             Self::check_authority(&r)?;
             let tools: Arc<dyn Io> = match (&case.cassette, dir) {
-                _ if draft.is_some() => Arc::new(Sealed::new(Arc::new(Live))),
+                _ if draft.is_some() => Arc::new(Gated::sealed(Arc::new(Live))),
                 (Some(c), Some(d)) => Arc::new(Replay::load(&d.join(c)).map_err(|e| {
                     let mut e = cassette_error(e);
                     e.message = format!("case `{}`: {}", case.id, e.message);
@@ -422,11 +422,11 @@ impl Core {
             // In a sandbox, local writes act on the copies; elsewhere every
             // write is simulated.
             let io: Arc<dyn Io> = if draft.is_some() {
-                Arc::new(Sealed::new(script.clone()))
+                Arc::new(Gated::sealed(script.clone()))
             } else if sandboxed {
-                Arc::new(Sandboxed::new(script.clone()))
+                Arc::new(Gated::sandboxed(script.clone()))
             } else {
-                Arc::new(Simulate::new(script.clone()))
+                Arc::new(Gated::simulate(script.clone()))
             };
             // The same admission as `invoke`: a case is a run like any other.
             let (id, run, _) = {
@@ -543,7 +543,7 @@ impl Core {
         }
         r.refuse = None;
         r.warnings.clear();
-        let io: Arc<dyn Io> = Arc::new(Simulate::new(Arc::new(Live)));
+        let io: Arc<dyn Io> = Arc::new(Gated::simulate(Arc::new(Live)));
         let run = {
             let _admission = self.admission.lock().unwrap();
             if let Err(e) = self.admit() {

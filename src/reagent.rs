@@ -1818,7 +1818,7 @@ mod tests {
             arguments: json!({"message": "001"}),
             expect: json!({"folder": "Receipts"}),
         };
-        let io = crate::io::Simulate::new(std::sync::Arc::new(crate::io::Live));
+        let io = crate::io::Gated::simulate(std::sync::Arc::new(crate::io::Live));
         let (out, evidence) = perform(
             root.to_str(),
             "mail.move",

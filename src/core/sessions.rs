@@ -498,35 +498,24 @@ impl Core {
         let cap = backend::model_generation_cap(&self.cfg, &model, &s.settings, remaining_tokens)
             .ok()
             .flatten();
-        let context_window =
-            backend::resolve_context_window(&self.cfg, &model, &s.settings, false, timeout);
-        if let Some(ctx) = context_window {
-            let schema_mode = backend::split_model(&model)
-                .ok()
-                .and_then(|(p, m)| backend::attunement_for(p, m))
-                .and_then(|l| l.schema);
-            let estimated_prompt_tokens = backend::estimate_prompt_tokens(
-                &system,
-                &user,
-                schema.as_ref(),
-                schema_mode,
-                0,
-            );
-            let output_allowance = cap.map_or(0, |c| c.tokens);
-            let required = estimated_prompt_tokens.saturating_add(output_allowance.max(1));
-            if required > ctx.tokens {
-                return Err(RpcErr::new(
-                    "context_window_exceeded",
-                    11,
-                    format!(
-                        "context_window_exceeded: estimated prompt (~{estimated_prompt_tokens} tokens at {} chars/token) + output allowance ({output_allowance} tokens) = {required} tokens exceeds `{model}` context window ({} tokens, from {})",
-                        backend::CHARS_PER_TOKEN_ESTIMATE,
-                        ctx.tokens,
-                        ctx.source,
-                    ),
-                ));
-            }
-        }
+        let schema_mode = backend::split_model(&model)
+            .ok()
+            .and_then(|(p, m)| backend::attunement_for(p, m))
+            .and_then(|l| l.schema);
+        let context_budget = backend::check_context_window(
+            &self.cfg,
+            &model,
+            &s.settings,
+            &system,
+            &user,
+            schema.as_ref(),
+            schema_mode,
+            0,
+            cap,
+            false,
+            timeout,
+        )
+        .map_err(|over| RpcErr::new("context_window_exceeded", 11, over.message))?;
 
         // Failed backend attempts still consume request mana.
         s.used_requests += 1;
@@ -553,7 +542,7 @@ impl Core {
                 timeout,
                 max_output_tokens: remaining_tokens,
                 provider_output_tokens: self.cfg.provider_output_cap(&model),
-                context_window: context_window.map(|w| w.tokens),
+                context_window: context_budget.map(|b| b.window.tokens),
                 images: &[],
                 resident: self.cfg.is_resident(&model),
             },
@@ -577,8 +566,6 @@ impl Core {
                 params![s.id, s.used_tokens as i64, s.used_cost_microusd as i64, s.usage_unknown, s.cost_unknown],
             )
             .map_err(storage_error)?;
-        let cap = backend::model_generation_cap(&self.cfg, &model, &s.settings, remaining_tokens)
-            .ok().flatten();
         exec::check_model_response("bid", &model, &s.settings, cap, &resp, usage_capped)
             .map_err(|e| match e {
                 reagent::Fail::Invalid(message) => RpcErr::invalid(message),

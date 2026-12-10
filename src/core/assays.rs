@@ -104,7 +104,7 @@ impl Core {
             let io: Arc<dyn crate::io::Io> = if p.live {
                 Arc::new(crate::io::Live)
             } else {
-                Arc::new(crate::io::Simulate::new(Arc::new(crate::io::Live)))
+                Arc::new(crate::io::Gated::simulate(Arc::new(crate::io::Live)))
             };
             let (id, run, _) = {
                 let _admission = self.admission.lock().unwrap();

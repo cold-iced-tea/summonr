@@ -638,7 +638,7 @@ mod tests {
             summon_id: None,
             floor: None,
         };
-        let io = crate::io::Sandboxed::new(std::sync::Arc::new(crate::io::Live));
+        let io = crate::io::Gated::sandboxed(std::sync::Arc::new(crate::io::Live));
         let out = crate::io::Io::call(
             &io,
             None,

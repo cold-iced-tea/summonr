@@ -154,6 +154,117 @@ pub(crate) fn estimate_prompt_tokens(
         .saturating_add((image_count as u64).saturating_mul(IMAGE_TOKEN_ESTIMATE))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContextBudget {
+    pub window: ContextWindow,
+    pub ollama_num_ctx: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct ContextOverflow {
+    pub estimated_prompt_tokens: u64,
+    pub output_allowance: u64,
+    pub required_tokens: u64,
+    pub window: ContextWindow,
+    pub message: String,
+}
+
+/// Resolve a model's context window, check that the estimated prompt + output
+/// allowance fits, and compute the Ollama `num_ctx` allocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_context_window(
+    cfg: &crate::util::Config,
+    model_id: &str,
+    settings: &BTreeMap<String, Value>,
+    system: &str,
+    user: &str,
+    schema: Option<&Value>,
+    schema_mode: Option<SchemaMode>,
+    image_count: usize,
+    cap: Option<GenerationCap>,
+    allow_live: bool,
+    timeout: Option<Duration>,
+) -> Result<Option<ContextBudget>, ContextOverflow> {
+    let Some(window) = resolve_context_window(cfg, model_id, settings, allow_live, timeout) else {
+        return Ok(None);
+    };
+    let estimated_prompt_tokens =
+        estimate_prompt_tokens(system, user, schema, schema_mode, image_count);
+    let output_allowance = cap.map_or(0, |c| c.tokens);
+    let required_tokens = estimated_prompt_tokens.saturating_add(output_allowance.max(1));
+    if required_tokens > window.tokens {
+        let message = format!(
+            "context_window_exceeded: estimated prompt (~{estimated_prompt_tokens} tokens at {CHARS_PER_TOKEN_ESTIMATE} chars/token) + output allowance ({output_allowance} tokens) = {required_tokens} tokens exceeds `{model_id}` context window ({} tokens, from {})",
+            window.tokens,
+            window.source,
+        );
+        return Err(ContextOverflow {
+            estimated_prompt_tokens,
+            output_allowance,
+            required_tokens,
+            window,
+            message,
+        });
+    }
+    let output_room = cap.map_or(UNCAPPED_OUTPUT_ROOM, |c| c.tokens);
+    let ollama_num_ctx = ollama_num_ctx(
+        estimated_prompt_tokens.saturating_add(output_room),
+        window.tokens,
+    );
+    Ok(Some(ContextBudget {
+        window,
+        ollama_num_ctx,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpProto { Ollama, OpenAi, Anthropic }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol { Http(HttpProto), Command, Mock }
+
+impl Protocol {
+    fn parse(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "ollama" => Self::Http(HttpProto::Ollama),
+            "openai" => Self::Http(HttpProto::OpenAi),
+            "anthropic" => Self::Http(HttpProto::Anthropic),
+            "command" => Self::Command,
+            _ => return None,
+        })
+    }
+}
+
+impl HttpProto {
+    fn chat_url(self, base: &str) -> String {
+        match self {
+            Self::Ollama => format!("{base}/api/chat"),
+            Self::OpenAi => v1_endpoint(base, "chat/completions"),
+            Self::Anthropic => v1_endpoint(base, "messages"),
+        }
+    }
+
+    fn schema_path(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Ollama => Some(&["format"]),
+            Self::OpenAi => Some(&["response_format", "json_schema", "schema"]),
+            Self::Anthropic => None,
+        }
+    }
+
+    fn headers<'a>(self, api_key: Option<&'a str>, bearer: &'a Option<String>) -> Vec<(&'static str, &'a str)> {
+        match self {
+            Self::Ollama => Vec::new(),
+            Self::OpenAi => bearer.as_deref().map(|a| vec![("Authorization", a)]).unwrap_or_default(),
+            Self::Anthropic => {
+                let mut h = vec![("anthropic-version", "2023-06-01")];
+                if let Some(k) = api_key { h.push(("x-api-key", k)); }
+                h
+            }
+        }
+    }
+}
+
 pub struct ChatReq<'a> {
     pub model: &'a str,
     pub system: &'a str,
@@ -180,11 +291,11 @@ pub struct ChatReq<'a> {
 }
 
 impl ChatReq<'_> {
-    fn generation_cap(&self, protocol: &str) -> Result<Option<GenerationCap>, String> {
+    fn generation_cap(&self, protocol: Protocol) -> Result<Option<GenerationCap>, String> {
         resolve_generation_cap(protocol, self.settings, self.max_output_tokens, self.provider_output_tokens)
     }
 
-    fn wire_generation_cap(&self, protocol: &str) -> Result<Option<u64>, String> {
+    fn wire_generation_cap(&self, protocol: Protocol) -> Result<Option<u64>, String> {
         match self.generation_cap(protocol)?.map(|cap| cap.tokens) {
             Some(0) => Err("no token mana remains for generation".into()),
             cap => Ok(cap),
@@ -214,6 +325,28 @@ pub struct ChatResp {
     pub token_confidence: &'static str,
     /// Optional provider-reported USD cost converted to microdollars (e.g., OpenRouter `usage.cost`).
     pub provider_cost_microusd: Option<u64>,
+}
+
+impl ChatResp {
+    pub(crate) fn basic(content: String, payload: Value, token_confidence: &'static str) -> Self {
+        Self {
+            content,
+            done_reason: None,
+            prompt_tokens: 0,
+            cached_prompt_tokens: 0,
+            output_tokens: 0,
+            load_ms: 0,
+            prompt_ms: 0,
+            eval_ms: 0,
+            total_ms: 0,
+            payload,
+            fingerprint: None,
+            constrained: false,
+            schema_carried: "none",
+            token_confidence,
+            provider_cost_microusd: None,
+        }
+    }
 }
 
 /// A registered provider, with the configuration it came from (a command
@@ -278,21 +411,13 @@ fn lookup_registered(name: &str) -> Option<Registered> {
         .and_then(|g| g.get(name).cloned())
 }
 
-/// Resolve the protocol family (`ollama`, `openai`, `anthropic`, `mock`) and
-/// optional API key environment variable for a backend prefix.
-fn resolve_protocol(backend: &str) -> Result<(&'static str, Option<String>), String> {
+/// Resolve the protocol family (`ollama`, `openai`, `anthropic`, `command`, `mock`)
+/// and optional API key environment variable for a backend prefix.
+fn resolve_protocol(backend: &str) -> Result<(Protocol, Option<String>), String> {
     if let Some(p) = lookup_provider(backend) {
-        let kind = match p.kind.as_str() {
-            "ollama" => "ollama",
-            "openai" => "openai",
-            "anthropic" => "anthropic",
-            "command" => "command",
-            other => {
-                return Err(format!(
-                    "provider `{backend}` has unsupported kind `{other}`; use openai, anthropic, ollama, or command"
-                ))
-            }
-        };
+        let kind = Protocol::parse(&p.kind).ok_or_else(|| {
+            format!("provider `{backend}` has unsupported kind `{}`; use openai, anthropic, ollama, or command", p.kind)
+        })?;
         let key = p
             .api_key_env
             .as_deref()
@@ -301,22 +426,22 @@ fn resolve_protocol(backend: &str) -> Result<(&'static str, Option<String>), Str
         return Ok((kind, key));
     }
     match backend {
-        "ollama" => Ok(("ollama", None)),
+        "ollama" => Ok((Protocol::Http(HttpProto::Ollama), None)),
         "openai" => {
             let key = std::env::var("SUMMONR_OPENAI_API_KEY")
                 .ok()
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok())
                 .filter(|s| !s.trim().is_empty());
-            Ok(("openai", key))
+            Ok((Protocol::Http(HttpProto::OpenAi), key))
         }
         "anthropic" => {
             let key = std::env::var("SUMMONR_ANTHROPIC_API_KEY")
                 .ok()
                 .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
                 .filter(|s| !s.trim().is_empty());
-            Ok(("anthropic", key))
+            Ok((Protocol::Http(HttpProto::Anthropic), key))
         }
-        "mock" => Ok(("mock", None)),
+        "mock" => Ok((Protocol::Mock, None)),
         other => Err(format!(
             "backend `{other}` is not supported; use ollama/, openai/, anthropic/, mock/, or a provider configured in config.yaml"
         )),
@@ -472,15 +597,14 @@ fn chat_with_schema(
     let (kind, api_key) = resolve_protocol(backend)?;
     let schema_mode = schema_override.or_else(|| attunement_for(backend, model).and_then(|level| level.schema));
     match kind {
-        "ollama" => ollama_chat(base_url, backend, model, req, schema_mode),
-        "openai" => openai_chat(base_url, backend, model, api_key.as_deref(), req, schema_mode),
-        "anthropic" => anthropic_chat(base_url, model, api_key.as_deref(), req),
-        "mock" => Ok(mock_chat(req)),
-        "command" => {
+        Protocol::Http(proto) => {
+            http_chat(proto, base_url, backend, model, api_key.as_deref(), req, schema_mode)
+        }
+        Protocol::Mock => Ok(mock_chat(req)),
+        Protocol::Command => {
             let (p, cfg) = lookup_registered(backend).ok_or_else(|| format!("provider `{backend}` is not configured"))?;
             crate::command_backend::chat(backend, model, &p, cfg.as_deref(), req)
         }
-        _ => unreachable!(),
     }
 }
 
@@ -490,10 +614,8 @@ pub fn payload(model_id: &str, req: &ChatReq) -> Result<Value, String> {
     let (kind, _) = resolve_protocol(backend)?;
     let schema_mode = attunement_for(backend, model).and_then(|level| level.schema);
     match kind {
-        "ollama" => ollama_payload(backend, model, req, ImageMode::Placeholder, schema_mode),
-        "openai" => openai_payload(backend, model, req, ImageMode::Placeholder, schema_mode),
-        "anthropic" => anthropic_payload(model, req, ImageMode::Placeholder),
-        "mock" => {
+        Protocol::Http(proto) => http_payload(proto, backend, model, req, ImageMode::Placeholder, schema_mode),
+        Protocol::Mock => {
             let mut p = json!({
                 "backend": "mock",
                 "model": model_id,
@@ -505,11 +627,10 @@ pub fn payload(model_id: &str, req: &ChatReq) -> Result<Value, String> {
             }
             Ok(p)
         }
-        "command" => {
+        Protocol::Command => {
             let p = lookup_provider(backend).ok_or_else(|| format!("provider `{backend}` is not configured"))?;
             crate::command_backend::payload(backend, model, &p, req)
         }
-        _ => unreachable!(),
     }
 }
 
@@ -536,15 +657,13 @@ pub(crate) fn validate_model_settings(
         resident: false,
     };
     let schema_mode = attunement_for(provider, model).and_then(|level| level.schema);
-    let payload = match kind {
-        "ollama" => ollama_payload(provider, model, &req, ImageMode::Placeholder, schema_mode),
-        "openai" => openai_payload(provider, model, &req, ImageMode::Placeholder, schema_mode),
-        "anthropic" => anthropic_payload(model, &req, ImageMode::Placeholder),
+    match kind {
+        Protocol::Http(proto) => {
+            http_payload(proto, provider, model, &req, ImageMode::Placeholder, schema_mode).map(|_| ())
+        }
         // These backends have no backend-specific setting restrictions.
-        "mock" | "command" => return Ok(()),
-        _ => unreachable!(),
-    };
-    payload.map(|_| ())
+        Protocol::Mock | Protocol::Command => Ok(()),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -704,11 +823,14 @@ pub(crate) fn resolve_context_window(
 pub fn supports_images(base_url: &str, model_id: &str, timeout: Option<Duration>) -> Result<(), String> {
     let (backend, model) = split_model(model_id)?;
     let (kind, _) = resolve_protocol(backend)?;
-    if kind == "command" {
-        return Err(format!("model `{model_id}` is a command provider, which takes text only, not images"));
-    }
-    if kind != "ollama" {
-        return Ok(());
+    match kind {
+        Protocol::Command => {
+            return Err(format!(
+                "model `{model_id}` is a command provider, which takes text only, not images"
+            ))
+        }
+        Protocol::Http(HttpProto::Ollama) => {}
+        Protocol::Http(HttpProto::OpenAi | HttpProto::Anthropic) | Protocol::Mock => return Ok(()),
     }
     let vision = ollama_show_info(base_url, model, timeout, false)?.vision;
     if vision {
@@ -716,53 +838,6 @@ pub fn supports_images(base_url: &str, model_id: &str, timeout: Option<Duration>
     } else {
         Err(format!("model `{model_id}` does not support images"))
     }
-}
-
-fn ollama_chat(
-    base: &str,
-    provider: &str,
-    model: &str,
-    req: ChatReq,
-    schema_mode: Option<SchemaMode>,
-) -> Result<ChatResp, String> {
-    let timeout = req.timeout;
-    let body = ollama_payload(provider, model, &req, ImageMode::Inline, schema_mode)?;
-    let schema_carried = http_schema_carried(req.schema, schema_mode);
-    let recorded = if req.images.is_empty() {
-        body.clone()
-    } else {
-        ollama_payload(provider, model, &req, ImageMode::Placeholder, schema_mode)?
-    };
-    let wire = crate::schema::serialize_body_with_ordered_schema(&body, &["format"], req.schema_order);
-    let started = Instant::now();
-    let r = http_with_headers_raw("POST", &format!("{base}/api/chat"), Some(&wire), &[], timeout)
-        .map_err(|e| scrub_error(e, req.images))?;
-    let ns = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) / 1_000_000;
-    let reported = r.get("prompt_eval_count").and_then(Value::as_u64).is_some()
-        && r.get("eval_count").and_then(Value::as_u64).is_some();
-    Ok(ChatResp {
-        content: r["message"]["content"]
-            .as_str()
-            .ok_or("backend response has no text content")?
-            .to_string(),
-        done_reason: r["done_reason"].as_str().map(String::from),
-        prompt_tokens: r
-            .get("prompt_eval_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        cached_prompt_tokens: 0,
-        output_tokens: r.get("eval_count").and_then(Value::as_u64).unwrap_or(0),
-        load_ms: ns("load_duration"),
-        prompt_ms: ns("prompt_eval_duration"),
-        eval_ms: ns("eval_duration"),
-        total_ms: started.elapsed().as_millis() as u64,
-        payload: recorded,
-        fingerprint: r["system_fingerprint"].as_str().map(str::to_owned),
-        constrained: schema_carried == "decoder",
-        schema_carried,
-        token_confidence: if reported { "exact" } else { "unknown" },
-        provider_cost_microusd: None,
-    })
 }
 
 fn parse_provider_cost_microusd(v: &Value) -> Option<u64> {
@@ -778,7 +853,23 @@ fn parse_provider_cost_microusd(v: &Value) -> Option<u64> {
     }
 }
 
-fn openai_chat(
+fn http_payload(
+    proto: HttpProto,
+    provider: &str,
+    model: &str,
+    req: &ChatReq,
+    mode: ImageMode,
+    schema_mode: Option<SchemaMode>,
+) -> Result<Value, String> {
+    match proto {
+        HttpProto::Ollama => ollama_payload(provider, model, req, mode, schema_mode),
+        HttpProto::OpenAi => openai_payload(provider, model, req, mode, schema_mode),
+        HttpProto::Anthropic => anthropic_payload(model, req, mode),
+    }
+}
+
+fn http_chat(
+    proto: HttpProto,
     base: &str,
     provider: &str,
     model: &str,
@@ -787,122 +878,89 @@ fn openai_chat(
     schema_mode: Option<SchemaMode>,
 ) -> Result<ChatResp, String> {
     let timeout = req.timeout;
-    let body = openai_payload(provider, model, &req, ImageMode::Inline, schema_mode)?;
-    let schema_carried = http_schema_carried(req.schema, schema_mode);
+    let body = http_payload(proto, provider, model, &req, ImageMode::Inline, schema_mode)?;
+    // Anthropic Messages API without forced tool-use checks schema afterward.
+    let schema_carried = match proto {
+        HttpProto::Anthropic => "none",
+        HttpProto::Ollama | HttpProto::OpenAi => http_schema_carried(req.schema, schema_mode),
+    };
     let recorded = if req.images.is_empty() {
         body.clone()
     } else {
-        openai_payload(provider, model, &req, ImageMode::Placeholder, schema_mode)?
+        http_payload(proto, provider, model, &req, ImageMode::Placeholder, schema_mode)?
     };
-    let wire = crate::schema::serialize_body_with_ordered_schema(
-        &body,
-        &["response_format", "json_schema", "schema"],
-        req.schema_order,
-    );
+    let wire = match proto.schema_path() {
+        Some(path) => crate::schema::serialize_body_with_ordered_schema(&body, path, req.schema_order),
+        None => body.to_string(),
+    };
+    let bearer = api_key.map(|k| format!("Bearer {k}"));
+    let headers = proto.headers(api_key, &bearer);
+    let url = proto.chat_url(base);
     let started = Instant::now();
-    let auth_val = api_key.map(|k| format!("Bearer {k}"));
-    let mut headers = Vec::new();
-    if let Some(ref a) = auth_val {
-        headers.push(("Authorization", a.as_str()));
-    }
-    let url = v1_endpoint(base, "chat/completions");
     let r = http_with_headers_raw("POST", &url, Some(&wire), &headers, timeout)
         .map_err(|e| scrub_error(e, req.images))?;
-    let choice = r["choices"]
-        .as_array()
-        .and_then(|c| c.first())
-        .ok_or("backend response has no choices")?;
-    let content = choice["message"]["content"]
-        .as_str()
-        .ok_or("backend response has no text content")?
-        .to_string();
-    let done_reason = choice["finish_reason"].as_str().map(String::from);
-    let prompt_tokens = r["usage"]["prompt_tokens"].as_u64();
-    let cached_prompt_tokens = r["usage"]["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap_or(0);
-    let output_tokens = r["usage"]["completion_tokens"].as_u64();
-    let reported = prompt_tokens.is_some() && output_tokens.is_some();
-    let provider_cost_microusd = parse_provider_cost_microusd(&r["usage"]["cost"]);
-    Ok(ChatResp {
-        content,
-        done_reason,
-        prompt_tokens: prompt_tokens.unwrap_or(0),
-        cached_prompt_tokens,
-        output_tokens: output_tokens.unwrap_or(0),
-        load_ms: 0,
-        prompt_ms: 0,
-        eval_ms: 0,
-        total_ms: started.elapsed().as_millis() as u64,
-        payload: recorded,
-        fingerprint: r["system_fingerprint"].as_str().map(str::to_owned),
-        constrained: schema_carried == "decoder",
-        schema_carried,
-        token_confidence: if reported { "exact" } else { "unknown" },
-        provider_cost_microusd,
-    })
-}
-
-fn anthropic_chat(
-    base: &str,
-    model: &str,
-    api_key: Option<&str>,
-    req: ChatReq,
-) -> Result<ChatResp, String> {
-    let timeout = req.timeout;
-    let body = anthropic_payload(model, &req, ImageMode::Inline)?;
-    let recorded = if req.images.is_empty() {
-        body.clone()
-    } else {
-        anthropic_payload(model, &req, ImageMode::Placeholder)?
-    };
-    let started = Instant::now();
-    let mut headers = vec![("anthropic-version", "2023-06-01")];
-    if let Some(k) = api_key {
-        headers.push(("x-api-key", k));
-    }
-    let url = v1_endpoint(base, "messages");
-    let r = http_with_headers("POST", &url, Some(&body), &headers, timeout)
-        .map_err(|e| scrub_error(e, req.images))?;
-    let content = r["content"]
-        .as_array()
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find_map(|b| b.get("text").and_then(Value::as_str))
-        })
-        .ok_or("backend response has no text content")?
-        .to_string();
-    let done_reason = r["stop_reason"].as_str().map(|s| {
-        if s == "max_tokens" {
-            "length".to_string()
-        } else {
-            s.to_string()
-        }
-    });
-    let uncached_input = r["usage"]["input_tokens"].as_u64();
-    let cached_prompt_tokens = r["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    let prompt_tokens = uncached_input.map(|u| u.saturating_add(cached_prompt_tokens));
-    let output_tokens = r["usage"]["output_tokens"].as_u64();
-    let reported = prompt_tokens.is_some() && output_tokens.is_some();
-    Ok(ChatResp {
-        content,
-        done_reason,
-        prompt_tokens: prompt_tokens.unwrap_or(0),
-        cached_prompt_tokens,
-        output_tokens: output_tokens.unwrap_or(0),
-        load_ms: 0,
-        prompt_ms: 0,
-        eval_ms: 0,
-        total_ms: started.elapsed().as_millis() as u64,
-        payload: recorded,
-        fingerprint: r["system_fingerprint"].as_str().map(str::to_owned),
-        // Anthropic Messages API without forced tool-use checks schema afterward.
-        constrained: false,
-        schema_carried: "none",
-        token_confidence: if reported { "exact" } else { "unknown" },
-        provider_cost_microusd: None,
-    })
+    let (content, done_reason, prompt_tokens, cached_prompt_tokens, output_tokens, timings, provider_cost_microusd) =
+        match proto {
+            HttpProto::Ollama => {
+                let ns = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) / 1_000_000;
+                (
+                    r["message"]["content"].as_str(),
+                    r["done_reason"].as_str().map(String::from),
+                    r.get("prompt_eval_count").and_then(Value::as_u64),
+                    0,
+                    r.get("eval_count").and_then(Value::as_u64),
+                    (ns("load_duration"), ns("prompt_eval_duration"), ns("eval_duration")),
+                    None,
+                )
+            }
+            HttpProto::OpenAi => {
+                let choice = r["choices"]
+                    .as_array()
+                    .and_then(|c| c.first())
+                    .ok_or("backend response has no choices")?;
+                (
+                    choice["message"]["content"].as_str(),
+                    choice["finish_reason"].as_str().map(String::from),
+                    r["usage"]["prompt_tokens"].as_u64(),
+                    r["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                    r["usage"]["completion_tokens"].as_u64(),
+                    (0, 0, 0),
+                    parse_provider_cost_microusd(&r["usage"]["cost"]),
+                )
+            }
+            HttpProto::Anthropic => {
+                let cached = r["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                let text = r["content"]
+                    .as_array()
+                    .and_then(|bs| bs.iter().find_map(|b| b.get("text").and_then(Value::as_str)));
+                let stop = r["stop_reason"]
+                    .as_str()
+                    .map(|s| if s == "max_tokens" { "length" } else { s }.to_string());
+                (
+                    text,
+                    stop,
+                    r["usage"]["input_tokens"].as_u64().map(|u| u.saturating_add(cached)),
+                    cached,
+                    r["usage"]["output_tokens"].as_u64(),
+                    (0, 0, 0),
+                    None,
+                )
+            }
+        };
+    let content = content.ok_or("backend response has no text content")?.to_string();
+    let confidence = if prompt_tokens.is_some() && output_tokens.is_some() { "exact" } else { "unknown" };
+    let mut resp = ChatResp::basic(content, recorded, confidence);
+    resp.done_reason = done_reason;
+    resp.prompt_tokens = prompt_tokens.unwrap_or(0);
+    resp.cached_prompt_tokens = cached_prompt_tokens;
+    resp.output_tokens = output_tokens.unwrap_or(0);
+    (resp.load_ms, resp.prompt_ms, resp.eval_ms) = timings;
+    resp.total_ms = started.elapsed().as_millis() as u64;
+    resp.fingerprint = r["system_fingerprint"].as_str().map(str::to_owned);
+    resp.schema_carried = schema_carried;
+    resp.constrained = schema_carried == "decoder";
+    resp.provider_cost_microusd = provider_cost_microusd;
+    Ok(resp)
 }
 
 pub fn validate_settings(settings: &BTreeMap<String, Value>) -> Result<(), String> {
@@ -932,17 +990,18 @@ pub(crate) fn model_generation_cap(
     remaining_tokens: Option<u64>,
 ) -> Result<Option<GenerationCap>, String> {
     let (name, _) = split_model(model)?;
-    let protocol = cfg.providers.get(name).map_or(name, |provider| provider.kind.as_str());
+    let kind = cfg.providers.get(name).map_or(name, |provider| provider.kind.as_str());
+    let protocol = Protocol::parse(kind).unwrap_or(Protocol::Mock);
     resolve_generation_cap(protocol, settings, remaining_tokens, cfg.provider_output_cap(model))
 }
 
 fn resolve_generation_cap(
-    protocol: &str,
+    protocol: Protocol,
     settings: &BTreeMap<String, Value>,
     remaining_tokens: Option<u64>,
     provider_tokens: Option<u64>,
 ) -> Result<Option<GenerationCap>, String> {
-    if protocol == "command" {
+    if protocol == Protocol::Command {
         return Ok(None);
     }
     let explicit = match (settings.get("max_tokens"), settings.get("num_predict")) {
@@ -961,7 +1020,8 @@ fn resolve_generation_cap(
         .filter_map(|(tokens, source)| tokens.map(|tokens| (tokens, source)))
         .min_by_key(|(tokens, _)| *tokens)
         .map(|(tokens, source)| GenerationCap { tokens: tokens.min(i32::MAX as u64), source });
-    Ok(cap.or((protocol == "anthropic").then_some(GenerationCap { tokens: 4096, source: "backend_default" })))
+    Ok(cap.or((protocol == Protocol::Http(HttpProto::Anthropic))
+        .then_some(GenerationCap { tokens: 4096, source: "backend_default" })))
 }
 
 /// `think: false` asks for what a backend without a thinking switch already
@@ -1035,7 +1095,7 @@ pub(crate) fn ollama_payload(
             }
         }
     }
-    if let Some(capped) = req.wire_generation_cap("ollama")? {
+    if let Some(capped) = req.wire_generation_cap(Protocol::Http(HttpProto::Ollama))? {
         options.insert("num_predict".into(), json!(capped));
     }
     if !options.contains_key("num_ctx") {
@@ -1075,6 +1135,26 @@ pub(crate) fn ollama_payload(
     Ok(body)
 }
 
+fn multimodal_content(
+    images: &[ImagePart],
+    text: &str,
+    mode: ImageMode,
+    inline: impl Fn(&ImagePart) -> Value,
+) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut parts: Vec<Value> = images
+        .iter()
+        .map(|i| match mode {
+            ImageMode::Inline => inline(i),
+            ImageMode::Placeholder => placeholder(i),
+        })
+        .collect();
+    parts.push(json!({"type": "text", "text": text}));
+    Value::Array(parts)
+}
+
 pub(crate) fn openai_payload(
     provider: &str,
     model: &str,
@@ -1088,21 +1168,11 @@ pub(crate) fn openai_payload(
     if !req.system.is_empty() {
         messages.push(json!({"role": "system", "content": req.system}));
     }
-    let content = if req.images.is_empty() {
-        json!(user_text)
-    } else {
-        let mut parts: Vec<Value> = req
-            .images
-            .iter()
-            .map(|i| match mode {
-                ImageMode::Inline => json!({"type": "image_url", "image_url": {
-                    "url": format!("data:{};base64,{}", i.mime, b64(&i.bytes))}}),
-                ImageMode::Placeholder => placeholder(i),
-            })
-            .collect();
-        parts.push(json!({"type": "text", "text": user_text}));
-        Value::Array(parts)
-    };
+    let content = multimodal_content(req.images, &user_text, mode, |i| {
+        json!({"type": "image_url", "image_url": {
+            "url": format!("data:{};base64,{}", i.mime, b64(&i.bytes))
+        }})
+    });
     messages.push(json!({"role": "user", "content": content}));
     let mut body = json!({
         "model": model,
@@ -1123,7 +1193,7 @@ pub(crate) fn openai_payload(
             }
         }
     }
-    if let Some(capped) = req.wire_generation_cap("openai")? {
+    if let Some(capped) = req.wire_generation_cap(Protocol::Http(HttpProto::OpenAi))? {
         body["max_tokens"] = json!(capped);
     }
     if let Some(s) = decoder_schema {
@@ -1145,22 +1215,12 @@ pub(crate) fn anthropic_payload(
     mode: ImageMode,
 ) -> Result<Value, String> {
     validate_settings(req.settings)?;
-    let capped = req.wire_generation_cap("anthropic")?;
-    let content = if req.images.is_empty() {
-        json!(req.user)
-    } else {
-        let mut parts: Vec<Value> = req
-            .images
-            .iter()
-            .map(|i| match mode {
-                ImageMode::Inline => json!({"type": "image", "source": {
-                    "type": "base64", "media_type": i.mime, "data": b64(&i.bytes)}}),
-                ImageMode::Placeholder => placeholder(i),
-            })
-            .collect();
-        parts.push(json!({"type": "text", "text": req.user}));
-        Value::Array(parts)
-    };
+    let capped = req.wire_generation_cap(Protocol::Http(HttpProto::Anthropic))?;
+    let content = multimodal_content(req.images, req.user, mode, |i| {
+        json!({"type": "image", "source": {
+            "type": "base64", "media_type": i.mime, "data": b64(&i.bytes)
+        }})
+    });
     let mut body = json!({
         "model": model,
         "max_tokens": capped,
@@ -1194,73 +1254,90 @@ pub fn unload(base_url: &str, model_id: &str) -> String {
         return "not applicable".into();
     };
     match resolve_protocol(backend) {
-        Ok(("ollama", _)) => {
+        Ok((Protocol::Http(HttpProto::Ollama), _)) => {
             let body = json!({"model": model, "keep_alive": 0});
             match http("POST", &format!("{base_url}/api/generate"), Some(&body)) {
                 Ok(_) => "unload requested".into(),
                 Err(e) => format!("unload failed: {e}"),
             }
         }
-        Ok(("openai" | "anthropic", _)) => "not applicable (stateless HTTP backend)".into(),
-        Ok(("command", _)) => "not applicable (command backend; each call is its own process)".into(),
-        Ok(("mock", _)) => "not applicable (mock backend)".into(),
-        _ => "not applicable".into(),
+        Ok((Protocol::Http(HttpProto::OpenAi | HttpProto::Anthropic), _)) => {
+            "not applicable (stateless HTTP backend)".into()
+        }
+        Ok((Protocol::Command, _)) => {
+            "not applicable (command backend; each call is its own process)".into()
+        }
+        Ok((Protocol::Mock, _)) => "not applicable (mock backend)".into(),
+        Err(_) => "not applicable".into(),
+    }
+}
+
+struct FingerprintCache {
+    ollama_timeout: Option<Duration>,
+    ollama: BTreeMap<String, (Option<Value>, Option<String>)>,
+    v1: BTreeMap<(String, String), Option<Value>>,
+}
+
+impl FingerprintCache {
+    fn new(ollama_timeout: Option<Duration>) -> Self {
+        Self {
+            ollama_timeout,
+            ollama: BTreeMap::new(),
+            v1: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, base_url: &str, model_id: &str) -> Value {
+        let Ok((backend, model)) = split_model(model_id) else {
+            return json!({"backend": "unknown", "model": model_id, "digest": "unknown", "attunement": "undeclared"});
+        };
+        let mut print = match resolve_protocol(backend) {
+            Ok((Protocol::Http(HttpProto::Ollama), _)) => {
+                let timeout = self.ollama_timeout;
+                let (tags, version) = self.ollama.entry(base_url.to_string()).or_insert_with(|| {
+                    (
+                        http_with_timeout("GET", &format!("{base_url}/api/tags"), None, timeout).ok(),
+                        http_with_timeout("GET", &format!("{base_url}/api/version"), None, timeout)
+                            .ok()
+                            .and_then(|v| v["version"].as_str().map(String::from)),
+                    )
+                });
+                ollama_print(backend, model, tags.as_ref(), version.as_deref())
+            }
+            Ok((Protocol::Http(proto @ (HttpProto::OpenAi | HttpProto::Anthropic)), api_key)) => {
+                let models = self
+                    .v1
+                    .entry((backend.to_string(), base_url.to_string()))
+                    .or_insert_with(|| fetch_v1_models(proto, base_url, api_key.as_deref()));
+                openai_print(backend, model, models.as_ref())
+            }
+            Ok((Protocol::Mock, _)) => json!({"backend": "mock", "model": model, "digest": "mock"}),
+            Ok((Protocol::Command, _)) => match lookup_provider(backend) {
+                Some(p) => crate::command_backend::fingerprint(backend, model, &p),
+                None => json!({"backend": backend, "model": model, "digest": "unknown"}),
+            },
+            Err(_) => json!({"backend": "unknown", "model": model_id, "digest": "unknown"}),
+        };
+        print["attunement"] = attunement_evidence(attunement_for(backend, model));
+        print
     }
 }
 
 /// Whatever identifies the model the backend would actually run. Used to
 /// notice that a ritual's baseline no longer describes its backend.
+#[cfg(test)]
 pub fn fingerprint(base_url: &str, model_id: &str) -> Value {
-    fingerprint_with_timeout(base_url, model_id, None)
+    FingerprintCache::new(None).get(base_url, model_id)
 }
 
 pub(crate) fn probe_fingerprint(base_url: &str, model_id: &str) -> Value {
-    fingerprint_with_timeout(base_url, model_id, Some(Duration::from_secs(5)))
+    FingerprintCache::new(Some(Duration::from_secs(5))).get(base_url, model_id)
 }
 
-fn fingerprint_with_timeout(base_url: &str, model_id: &str, timeout: Option<Duration>) -> Value {
-    let Ok((backend, model)) = split_model(model_id) else {
-        return json!({"backend": "unknown", "model": model_id, "digest": "unknown", "attunement": "undeclared"});
-    };
-    let mut print = match resolve_protocol(backend) {
-        Ok(("ollama", _)) => {
-            let tags = http_with_timeout("GET", &format!("{base_url}/api/tags"), None, timeout).ok();
-            let version = http_with_timeout("GET", &format!("{base_url}/api/version"), None, timeout)
-                .ok()
-                .and_then(|v| v["version"].as_str().map(String::from));
-            ollama_print(backend, model, tags.as_ref(), version.as_deref())
-        }
-        Ok(("openai", api_key)) => {
-            let models = fetch_v1_models(base_url, api_key.as_deref(), false);
-            openai_print(backend, model, models.as_ref())
-        }
-        Ok(("anthropic", api_key)) => {
-            let models = fetch_v1_models(base_url, api_key.as_deref(), true);
-            openai_print(backend, model, models.as_ref())
-        }
-        Ok(("mock", _)) => json!({"backend": "mock", "model": model, "digest": "mock"}),
-        Ok(("command", _)) => match lookup_provider(backend) {
-            Some(p) => crate::command_backend::fingerprint(backend, model, &p),
-            None => json!({"backend": backend, "model": model, "digest": "unknown"}),
-        },
-        _ => json!({"backend": "unknown", "model": model_id, "digest": "unknown"}),
-    };
-    print["attunement"] = attunement_evidence(attunement_for(backend, model));
-    print
-}
-
-fn fetch_v1_models(base_url: &str, api_key: Option<&str>, anthropic: bool) -> Option<Value> {
+fn fetch_v1_models(proto: HttpProto, base_url: &str, api_key: Option<&str>) -> Option<Value> {
     let url = v1_endpoint(base_url, "models");
-    let auth_val = api_key.map(|k| format!("Bearer {k}"));
-    let mut headers = Vec::new();
-    if anthropic {
-        headers.push(("anthropic-version", "2023-06-01"));
-        if let Some(k) = api_key {
-            headers.push(("x-api-key", k));
-        }
-    } else if let Some(ref a) = auth_val {
-        headers.push(("Authorization", a.as_str()));
-    }
+    let bearer = api_key.map(|k| format!("Bearer {k}"));
+    let headers = proto.headers(api_key, &bearer);
     http_with_headers("GET", &url, None, &headers, Some(Duration::from_secs(5))).ok()
 }
 
@@ -1269,12 +1346,22 @@ pub(crate) fn served_models(cfg: &crate::util::Config, provider: &str) -> Result
     let (kind, key) = resolve_protocol(provider)?;
     let url = cfg.backend_url_for(&format!("{provider}/models"));
     let models = match kind {
-        "ollama" => http_with_timeout("GET", &format!("{url}/api/tags"), None, Some(Duration::from_secs(5)))?,
-        "openai" | "anthropic" => fetch_v1_models(&url, key.as_deref(), kind == "anthropic")
-            .ok_or_else(|| format!("cannot list models from provider {provider}"))?,
-        _ => return Err("the demo requires an Ollama, OpenAI-compatible, or Anthropic model".into()),
+        Protocol::Http(HttpProto::Ollama) => {
+            http_with_timeout("GET", &format!("{url}/api/tags"), None, Some(Duration::from_secs(5)))?
+        }
+        Protocol::Http(proto @ (HttpProto::OpenAi | HttpProto::Anthropic)) => {
+            fetch_v1_models(proto, &url, key.as_deref())
+                .ok_or_else(|| format!("cannot list models from provider {provider}"))?
+        }
+        Protocol::Command | Protocol::Mock => {
+            return Err("the demo requires an Ollama, OpenAI-compatible, or Anthropic model".into())
+        }
     };
-    let (list, name) = if kind == "ollama" { ("models", "name") } else { ("data", "id") };
+    let (list, name) = if kind == Protocol::Http(HttpProto::Ollama) {
+        ("models", "name")
+    } else {
+        ("data", "id")
+    };
     Ok(models[list].as_array().into_iter().flatten()
         .filter_map(|entry| entry[name].as_str())
         .filter(|name| !name.is_empty())
@@ -1304,43 +1391,12 @@ fn fingerprints_with_resolver(
     sites: &BTreeSet<String>,
     resolve_url: impl Fn(&str) -> String,
 ) -> serde_json::Map<String, Value> {
-    let mut ollama_cache: BTreeMap<String, (Option<Value>, Option<String>)> = BTreeMap::new();
-    let mut v1_cache: BTreeMap<(String, String), Option<Value>> = BTreeMap::new();
+    let mut cache = FingerprintCache::new(None);
     sites
         .iter()
         .map(|m| {
             let url = resolve_url(m);
-            let Ok((backend, model)) = split_model(m) else {
-                return (m.clone(), fingerprint(&url, m));
-            };
-            let mut print = match resolve_protocol(backend) {
-                Ok(("ollama", _)) => {
-                    let (tags, version) = ollama_cache.entry(url.clone()).or_insert_with(|| {
-                        (
-                            http("GET", &format!("{url}/api/tags"), None).ok(),
-                            http("GET", &format!("{url}/api/version"), None)
-                                .ok()
-                                .and_then(|v| v["version"].as_str().map(String::from)),
-                        )
-                    });
-                    ollama_print(backend, model, tags.as_ref(), version.as_deref())
-                }
-                Ok(("openai", api_key)) => {
-                    let models = v1_cache
-                        .entry((backend.to_string(), url.clone()))
-                        .or_insert_with(|| fetch_v1_models(&url, api_key.as_deref(), false));
-                    openai_print(backend, model, models.as_ref())
-                }
-                Ok(("anthropic", api_key)) => {
-                    let models = v1_cache
-                        .entry((backend.to_string(), url.clone()))
-                        .or_insert_with(|| fetch_v1_models(&url, api_key.as_deref(), true));
-                    openai_print(backend, model, models.as_ref())
-                }
-                _ => return (m.clone(), fingerprint(&url, m)),
-            };
-            print["attunement"] = attunement_evidence(attunement_for(backend, model));
-            (m.clone(), print)
+            (m.clone(), cache.get(&url, m))
         })
         .collect()
 }
@@ -1437,23 +1493,12 @@ fn mock_chat(req: ChatReq) -> ChatResp {
     if !req.images.is_empty() {
         payload["images"] = json!(req.images.iter().map(|i| &i.sha256).collect::<Vec<_>>());
     }
-    ChatResp {
-        done_reason: Some("stop".into()),
-        prompt_tokens: estimate(req.system) + estimate(req.user) + 256 * req.images.len() as u64,
-        cached_prompt_tokens: 0,
-        output_tokens: estimate(&content),
-        content,
-        load_ms: 0,
-        prompt_ms: 0,
-        eval_ms: 0,
-        total_ms: 0,
-        payload,
-        fingerprint: Some("mock".into()),
-        constrained: false,
-        schema_carried: "none",
-        token_confidence: "estimated",
-        provider_cost_microusd: None,
-    }
+    let mut resp = ChatResp::basic(content, payload, "estimated");
+    resp.done_reason = Some("stop".into());
+    resp.prompt_tokens = estimate(req.system) + estimate(req.user) + 256 * req.images.len() as u64;
+    resp.output_tokens = estimate(&resp.content);
+    resp.fingerprint = Some("mock".into());
+    resp
 }
 
 #[cfg(test)]
@@ -1483,7 +1528,7 @@ mod tests {
                     images: &[],
                     resident: false,
                 };
-                let cap = req.generation_cap("openai").unwrap().unwrap();
+                let cap = req.generation_cap(Protocol::Http(HttpProto::OpenAi)).unwrap().unwrap();
                 assert_eq!((cap.tokens, cap.source), (expected, source));
                 let ollama = ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap();
                 let openai = openai_payload("openai", "test", &req, ImageMode::Inline, None).unwrap();
