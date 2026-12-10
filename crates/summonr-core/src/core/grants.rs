@@ -1003,6 +1003,7 @@ impl Core {
                     frames: vec![],
                     input_tainted: HashSet::new(),
                     caller_abstained: false,
+                    input_abstain: HashSet::new(),
                     withheld_read: Default::default(),
                 };
                 let raw = Value::Object(step.arguments.clone().unwrap_or_default().into_iter().collect());

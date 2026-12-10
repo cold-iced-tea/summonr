@@ -220,6 +220,7 @@ fn normalize_steps(
                 || s.steps.is_some()
                 || s.then.is_some()
                 || s.otherwise.is_some()
+                || s.unknown.is_some()
                 || s.retry.is_some()
                 || s.fallback.is_some()
                 || s.parallel.is_some()
@@ -250,6 +251,7 @@ fn normalize_steps(
                 || s.steps.is_some()
                 || s.then.is_some()
                 || s.otherwise.is_some()
+                || s.unknown.is_some()
             {
                 return Err("`assert` step cannot be combined with other step kinds or modifiers".into());
             }
@@ -765,6 +767,11 @@ fn apply_schema_orders_to_steps(
         apply_schema_orders_to_steps(
             step.otherwise.as_deref_mut().unwrap_or(&mut []),
             raw_step.get("else").and_then(OrderedValue::as_array),
+            top_defs,
+        );
+        apply_schema_orders_to_steps(
+            step.unknown.as_deref_mut().unwrap_or(&mut []),
+            raw_step.get("unknown").and_then(OrderedValue::as_array),
             top_defs,
         );
         apply_schema_orders_to_steps(

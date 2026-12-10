@@ -686,6 +686,10 @@ pub struct Step {
     pub then: Option<Vec<Step>>,
     #[serde(rename = "else", default, skip_serializing_if = "Option::is_none")]
     pub otherwise: Option<Vec<Step>>,
+    /// `if` only: the branch run when the condition reads output that an
+    /// abstention withheld, so it is neither true nor false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<Vec<Step>>,
     // ergonomic shorthands (desugared by normalize)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail: Option<String>,
@@ -806,6 +810,7 @@ impl Step {
             self.steps.as_deref(),
             self.then.as_deref(),
             self.otherwise.as_deref(),
+            self.unknown.as_deref(),
             self.fallback.as_deref(),
         ]
         .into_iter()
@@ -819,6 +824,7 @@ impl Step {
             self.steps.as_deref_mut(),
             self.then.as_deref_mut(),
             self.otherwise.as_deref_mut(),
+            self.unknown.as_deref_mut(),
             self.fallback.as_deref_mut(),
         ]
         .into_iter()
@@ -856,7 +862,7 @@ impl Step {
                         || self.keep.is_some()))
                 || (!matches!(k, Kind::Operation | Kind::Model)
                     && (self.retry.is_some() || self.fallback.is_some()))
-                || (k != Kind::If && (self.then.is_some() || self.otherwise.is_some()));
+                || (k != Kind::If && (self.then.is_some() || self.otherwise.is_some() || self.unknown.is_some()));
             if forbidden {
                 return Err("step contains modifiers that do not apply to its kind".into());
             }
@@ -895,7 +901,7 @@ pub use diff::{
 };
 
 pub use expr::{
-    compare_values, descend, eval, eval_condition, eval_condition_with_limit, eval_with_limit,
+    compare_values, descend, eval, eval_condition, eval_condition_with_limit, eval_truth, eval_truth_src, eval_with_limit, Truth,
     expr_refs, parse_expr, show, validate_distinct_by, values_equal, Env, Expr,
 };
 pub use inputs::{

@@ -253,6 +253,26 @@ pub struct Frame {
     /// Runtime provenance: true while executing inside a branch or loop whose
     /// condition or collection depended on a model step.
     pub control_tainted: bool,
+    /// The abstain mark, carried as the model mark is: step ids in this
+    /// frame that depend on an abstention.
+    pub abstain_steps: HashSet<String>,
+    /// Loop variables bound from a collection that depends on an abstention.
+    pub abstain_vars: HashSet<String>,
+    /// True while executing inside a branch or loop chosen by something
+    /// that depends on an abstention.
+    pub abstain_control: bool,
+    /// True inside the `unknown:` branch of an `if` that read every step
+    /// which abstained in this frame: a write there is held, not denied.
+    pub unknown_branch: bool,
+}
+
+impl Frame {
+    /// A step abstained in this frame. Writes after it are denied, also in
+    /// an `unknown:` branch that was entered before it.
+    fn note_abstained(&mut self) {
+        self.abstained = true;
+        self.unknown_branch = false;
+    }
 }
 
 #[derive(Clone)]
@@ -263,6 +283,8 @@ pub struct Scope {
     pub input_tainted: HashSet<String>,
     /// This run was called from a scope in which a step had abstained.
     pub caller_abstained: bool,
+    /// Input names passed from a parent ritual with abstain-dependent values.
+    pub input_abstain: HashSet<String>,
     /// Set when a reference resolved to output an abstention withheld.
     pub withheld_read: WithheldRead,
 }
@@ -287,10 +309,44 @@ impl Scope {
     /// Whether a step abstained in an enclosing frame, here or at any call
     /// site above this run. An abstained result cannot authorize a write.
     pub(crate) fn is_under_abstention(&self) -> bool {
-        self.caller_abstained || self.frames.iter().any(|f| f.abstained)
+        self.caller_abstained || self.frames.iter().any(|f| f.abstained && !f.unknown_branch)
     }
 
-    fn withheld(&self, message: String) -> String {
+    pub(crate) fn is_abstain_control(&self) -> bool {
+        self.frames.iter().any(|f| f.abstain_control)
+    }
+
+    /// Whether a reference depends on an abstention: the abstain mark.
+    pub(crate) fn path_is_abstain_marked(&self, path: &[String]) -> bool {
+        match path.first().map(String::as_str) {
+            Some("inputs") => path.get(1).is_some_and(|k| self.input_abstain.contains(k)),
+            Some("steps") => path
+                .get(1)
+                .is_some_and(|id| self.frames.iter().rev().any(|f| f.abstain_steps.contains(id))),
+            Some(var) => self.frames.iter().rev().any(|f| f.abstain_vars.contains(var)),
+            None => false,
+        }
+    }
+
+    pub(crate) fn value_is_abstain_marked(&self, raw: &Value) -> bool {
+        match raw {
+            Value::String(s) => ritual::template_refs(s)
+                .unwrap_or_default()
+                .iter()
+                .any(|p| self.path_is_abstain_marked(p)),
+            Value::Array(a) => a.iter().any(|v| self.value_is_abstain_marked(v)),
+            Value::Object(m) => m.values().any(|v| self.value_is_abstain_marked(v)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn expr_is_abstain_marked(&self, expr: &ritual::Expr) -> bool {
+        let mut refs = Vec::new();
+        ritual::expr_refs(expr, &mut refs);
+        refs.iter().any(|p| self.path_is_abstain_marked(p))
+    }
+
+    fn note_withheld(&self, message: String) -> String {
         *self.withheld_read.0.lock().unwrap() = Some(message.clone());
         message
     }
@@ -366,21 +422,8 @@ impl Env for Scope {
                         {
                             return Ok(Value::Null);
                         }
-                        let field = path.get(2).map(String::as_str);
-                        if v.status == StepStatus::Abstained && !matches!(field, Some("status" | "kind")) {
-                            return Err(self.withheld(format!(
-                                "`{}` is withheld: step `{id}` abstained. Only `steps.{id}.status` can be read",
-                                shown()
-                            )));
-                        }
-                        if v.kind == StepKind::Each && field == Some("output") && path.get(4).map(String::as_str) == Some("outputs") {
-                            let item = path.get(3).and_then(|n| n.parse::<usize>().ok()).and_then(|n| v.output.get(n));
-                            if item.is_some_and(|item| item["status"] == "abstained") {
-                                return Err(self.withheld(format!(
-                                    "`{}` is withheld: that item abstained. Read `steps.{id}.values` for the outputs of the items that returned",
-                                    shown()
-                                )));
-                            }
+                        if let Some(why) = withheld_reason(id, v, path) {
+                            return Err(self.note_withheld(why));
                         }
                         if v.kind == StepKind::Each
                             && path.get(2).map(String::as_str) == Some("values")
@@ -417,6 +460,40 @@ impl Env for Scope {
             },
         }
     }
+
+    fn withheld(&self, path: &[String]) -> bool {
+        if path.first().map(String::as_str) != Some("steps") {
+            return false;
+        }
+        let Some(id) = path.get(1) else { return false };
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|f| f.steps.get(id))
+            .is_some_and(|v| withheld_reason(id, v, path).is_some())
+    }
+}
+
+/// Why a reference into step `id`'s record reads withheld output, if it does.
+/// An abstained step keeps only its status; an abstained loop item keeps
+/// everything but its outputs.
+fn withheld_reason(id: &str, v: &StepRecord, path: &[String]) -> Option<String> {
+    let shown = path.join(".");
+    let field = path.get(2).map(String::as_str);
+    if v.status == StepStatus::Abstained && !matches!(field, Some("status" | "kind")) {
+        return Some(format!(
+            "`{shown}` is withheld: step `{id}` abstained. Only `steps.{id}.status` can be read"
+        ));
+    }
+    if v.kind == StepKind::Each && field == Some("output") && path.get(4).map(String::as_str) == Some("outputs") {
+        let item = path.get(3).and_then(|n| n.parse::<usize>().ok()).and_then(|n| v.output.get(n));
+        if item.is_some_and(|item| item["status"] == "abstained") {
+            return Some(format!(
+                "`{shown}` is withheld: that item abstained. Read `steps.{id}.values` for the outputs of the items that returned"
+            ));
+        }
+    }
+    None
 }
 
 pub struct Finished {
@@ -485,6 +562,18 @@ pub struct Run {
     pub output_model_tainted: bool,
     /// A step in this run's body abstained, whatever the run's outcome.
     pub(crate) body_abstained: bool,
+    /// Input names passed from a parent ritual with abstain-dependent values.
+    pub(crate) input_abstain: HashSet<String>,
+    /// This run was called from a branch or loop that depends on an
+    /// abstention, so everything it does carries the abstain mark.
+    pub(crate) abstain_control: bool,
+    /// How many pieces of abstain-dependent work (an abstention, a withheld
+    /// read, a marked step starting) the whole run tree has done. Shared
+    /// like `model_work`, and separate from it: ordinary model work must
+    /// not hold a write under a `never` floor.
+    pub(crate) abstain_work: Arc<AtomicU64>,
+    /// `abstain_work` when the current outermost step started.
+    pub(crate) abstain_step_mark: u64,
 }
 
 /// At most `max` characters of `s`, marked when cut.
@@ -521,6 +610,14 @@ impl Run {
 
     fn mark_model_work(&self) {
         self.model_work.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn mark_abstain_work(&self) {
+        self.abstain_work.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn abstain_work_count(&self) -> u64 {
+        self.abstain_work.load(Ordering::SeqCst)
     }
 
     fn model_work_count(&self) -> u64 {
@@ -779,6 +876,10 @@ impl Run {
             input_tainted: self.input_tainted.clone(),
             control_tainted: self.control_tainted,
             caller_abstained: self.caller_abstained,
+            input_abstain: self.input_abstain.clone(),
+            abstain_control: self.abstain_control,
+            abstain_work: self.abstain_work.clone(),
+            abstain_step_mark: self.abstain_step_mark,
             model_work: self.model_work.clone(),
             step_work_mark: self.step_work_mark,
             steps_nesting: self.steps_nesting,
@@ -829,10 +930,12 @@ impl Run {
             inputs: self.inputs.clone(),
             frames: vec![Frame {
                 control_tainted: self.control_tainted,
+                abstain_control: self.abstain_control,
                 ..Default::default()
             }],
             input_tainted: self.input_tainted.clone(),
             caller_abstained: self.caller_abstained,
+            input_abstain: self.input_abstain.clone(),
             withheld_read: Default::default(),
         };
         for meter in &self.meters {
@@ -874,6 +977,14 @@ impl Run {
                     // So a resumed loop and later regions see that model
                     // work happened before this process took over.
                     self.mark_model_work();
+                }
+                // Likewise for the abstain mark: a checkpoint does not say
+                // what depended on an abstention, so when this ritual could
+                // abstain at all, every restored step does.
+                if !scope.frames[0].steps.is_empty() && may_abstain(&steps) {
+                    let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
+                    scope.frames[0].abstain_steps.extend(restored);
+                    self.mark_abstain_work();
                 }
                 let ran = self.run_steps(&steps, &mut scope).and_then(|_| self.check_live());
                 (Some(steps), ran)
@@ -1042,6 +1153,11 @@ impl Run {
             {
                 scope.frames[0].control_tainted = true;
             }
+            if fin.outcome == Outcome::Abstained
+                || (fin.outcome != Outcome::Returned && self.abstain_work_count() != self.abstain_step_mark)
+            {
+                scope.frames[0].abstain_control = true;
+            }
             if let Some(main) = main_steps {
                 let mut ids = Vec::new();
                 main.iter().for_each(|s| frame_ids(s, &mut ids));
@@ -1125,11 +1241,12 @@ impl Run {
         F: FnMut(&mut Self, &mut Scope) -> Result<(Value, bool), Fail>,
     {
         let work_before = self.model_work_count();
+        let abstain_before = self.abstain_work_count();
         for try_idx in 0..=retry {
             self.check_live()?;
             match attempt(self, scope).map_err(|f| scope.withheld_fail(f)) {
                 Ok((output, abstained)) => {
-                    return Ok(Recovered { output, abstained, model_tainted: false })
+                    return Ok(Recovered { output, abstained, model_tainted: false, abstain_marked: false })
                 }
                 Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_) | Fail::Stale { .. } | Fail::Withheld(_))) => {
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1151,15 +1268,19 @@ impl Run {
                             json!({"step": sid}),
                         );
                         let failure_tainted = self.model_work_count() != work_before;
+                        let failure_abstain = self.abstain_work_count() != abstain_before;
                         scope.frames.push(Frame {
                             control_tainted: failure_tainted,
+                            abstain_control: failure_abstain,
                             ..Default::default()
                         });
                         let ran = self.run_steps(fallback, scope);
                         let frame = scope.frames.pop().unwrap();
                         // Recorded where it happens: a fallback that
                         // abstains and then fails still abstained.
-                        scope.frames.last_mut().unwrap().abstained |= frame.abstained;
+                        if frame.abstained {
+                            scope.frames.last_mut().unwrap().note_abstained();
+                        }
                         ran?;
                         let last_out = fallback
                             .last()
@@ -1171,6 +1292,7 @@ impl Run {
                             output: last_out,
                             abstained: frame.abstained,
                             model_tainted: failure_tainted || !frame.model_tainted_steps.is_empty(),
+                            abstain_marked: failure_abstain || frame.abstained || !frame.abstain_steps.is_empty(),
                         });
                     }
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1186,13 +1308,20 @@ impl Run {
         let ran = self.run_steps_nested(steps, scope);
         self.steps_nesting -= 1;
         // A withheld read stops the frame, whatever error it surfaced as.
-        ran.map_err(|f| scope.withheld_fail(f))
+        ran.map_err(|f| {
+            let f = scope.withheld_fail(f);
+            if matches!(f, Fail::Withheld(_)) {
+                self.mark_abstain_work();
+            }
+            f
+        })
     }
 
     fn run_steps_nested(&mut self, steps: &[Step], scope: &mut Scope) -> Result<(), Fail> {
         for (step_idx, s) in steps.iter().enumerate() {
             if self.steps_nesting == 1 {
                 self.step_work_mark = self.model_work_count();
+                self.abstain_step_mark = self.abstain_work_count();
             }
             self.check_live()?;
             let id = s.id().cloned().unwrap_or_default();
@@ -1227,7 +1356,16 @@ impl Run {
                     let step_tainted = scope.is_control_tainted()
                         || scope.value_is_model_tainted(&raw_args)
                         || verify_tainted;
-                    let Recovered { output: out, abstained, model_tainted: fallback_tainted } = self.run_with_recovery(
+                    let step_abstain = scope.is_abstain_control()
+                        || scope.value_is_abstain_marked(&raw_args)
+                        || s.hold.as_ref().is_some_and(|raw| scope.value_is_abstain_marked(raw))
+                        || s.verify.as_ref().is_some_and(|v| {
+                            v.arguments
+                                .values()
+                                .chain(v.expect.values())
+                                .any(|raw| scope.value_is_abstain_marked(raw))
+                        });
+                    let Recovered { output: out, abstained, model_tainted: fallback_tainted, abstain_marked: fallback_abstain } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or(&s.operation),
                         s.retry,
                         &s.fallback,
@@ -1236,7 +1374,10 @@ impl Run {
                             if step_tainted {
                                 this.mark_model_work();
                             }
-                            let v = this.operation(s, step_idx, sc, step_tainted)?;
+                            if step_abstain {
+                                this.mark_abstain_work();
+                            }
+                            let v = this.operation(s, step_idx, sc, step_tainted, step_abstain)?;
                             direct = true;
                             Ok((v, false))
                         },
@@ -1246,10 +1387,18 @@ impl Run {
                     } else {
                         StepKind::Operation
                     };
+                    if abstained {
+                        self.mark_abstain_work();
+                    }
                     let frame = scope.frames.last_mut().unwrap();
-                    frame.abstained |= abstained;
+                    if abstained {
+                        frame.note_abstained();
+                    }
                     if (step_tainted || fallback_tainted) && !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
+                    }
+                    if (step_abstain || fallback_abstain || abstained) && !id.is_empty() {
+                        frame.abstain_steps.insert(id.clone());
                     }
                     let mut rec = if abstained {
                         // Its output came from a fallback that abstained.
@@ -1261,29 +1410,57 @@ impl Run {
                     frame.steps.insert(id, rec);
                 }
                 Step::Model(s) => {
-                    let Recovered { output: out, abstained, .. } = self.run_with_recovery(
+                    // What the model is shown: a prompt built from something
+                    // that depends on an abstention carries the mark.
+                    let step_abstain = scope.is_abstain_control()
+                        || scope.value_is_abstain_marked(&serde_json::to_value(&s.model).unwrap_or(Value::Null))
+                        || s.model.abstain_if.as_deref().and_then(|c| ritual::parse_expr(c).ok()).is_some_and(|c| scope.expr_is_abstain_marked(&c));
+                    let Recovered { output: out, abstained, abstain_marked: fallback_abstain, .. } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or("model"),
                         s.retry,
                         &s.fallback,
                         scope,
-                        |this, sc| this.model(s, sc),
+                        |this, sc| {
+                            if step_abstain {
+                                this.mark_abstain_work();
+                            }
+                            this.model(s, sc)
+                        },
                     )?;
+                    if abstained {
+                        self.mark_abstain_work();
+                    }
                     let frame = scope.frames.last_mut().unwrap();
-                    frame.abstained |= abstained;
+                    if abstained {
+                        frame.note_abstained();
+                    }
                     if !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
+                        if step_abstain || fallback_abstain || abstained {
+                            frame.abstain_steps.insert(id.clone());
+                        }
                     }
                     frame.steps.insert(id, abstainable_record(abstained, StepKind::Model, out));
                 }
                 Step::Ritual(s) => {
                     let work_before = self.model_work_count();
-                    let (out, abstained, child_tainted) = self.child(s, step_idx, scope)?;
+                    let abstain_before = self.abstain_work_count();
+                    let called = self.child(s, step_idx, scope);
+                    // A child that did abstain-dependent work, whatever it
+                    // ended as, or that was called from marked control or
+                    // with a marked argument (which `child` counts).
+                    if self.abstain_work_count() != abstain_before && !id.is_empty() {
+                        scope.frames.last_mut().unwrap().abstain_steps.insert(id.clone());
+                    }
+                    let (out, abstained, child_tainted) = called?;
                     // A child that consulted a model depends on it in its
                     // status too (it may have abstained), whatever it returned.
                     let child_tainted = child_tainted || self.model_work_count() != work_before;
                     let ctrl_tainted = scope.is_control_tainted();
                     let frame = scope.frames.last_mut().unwrap();
-                    frame.abstained |= abstained;
+                    if abstained {
+                        frame.note_abstained();
+                    }
                     if (child_tainted || ctrl_tainted) && !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
                     }
@@ -1297,35 +1474,74 @@ impl Run {
                         // a model value.
                         self.mark_model_work();
                     }
-                    let taken = ritual::eval_with_limit(&s.condition, scope, self.core.cfg.data_bytes())
-                        .map_err(Fail::Failed)?
-                        .as_bool()
-                        .ok_or_else(|| Fail::Failed("a condition must be boolean".into()))?;
-                    self.emit_light(
-                        if taken { "branch.then" } else { "branch.else" },
-                        format!("{} = {taken}; {} selected", s.condition_source, if taken { "then" } else { "else" }),
-                        json!({"step": s.id.as_ref().unwrap_or(&s.condition_source), "taken": taken}),
-                    );
-                    let (run, skip) = if taken {
-                        (&s.then, &s.otherwise)
-                    } else {
-                        (&s.otherwise, &s.then)
+                    let mut cond_abstain = scope.expr_is_abstain_marked(&s.condition);
+                    if cond_abstain {
+                        self.mark_abstain_work();
+                    }
+                    let truth = ritual::eval_truth(&s.condition, scope, self.core.cfg.data_bytes())
+                        .map_err(Fail::Failed)?;
+                    if truth == ritual::Truth::Unknown {
+                        // It read withheld output, whatever the marks say.
+                        cond_abstain = true;
+                        self.mark_abstain_work();
+                    }
+                    let (selected, run): (&str, &[Step]) = match (truth, &s.unknown) {
+                        (ritual::Truth::True, _) => ("then", &s.then),
+                        (ritual::Truth::False, _) => ("else", &s.otherwise),
+                        (ritual::Truth::Unknown, Some(branch)) => ("unknown", branch),
+                        // Neither branch may run on a condition that was
+                        // not decided: the frame stops here.
+                        (ritual::Truth::Unknown, None) => {
+                            return Err(Fail::Withheld(format!(
+                                "`{}` is unknown: it reads output that an abstention withheld, and this `if` has no `unknown:` branch",
+                                s.condition_source
+                            )));
+                        }
                     };
-                    mark_skipped(skip, &mut scope.frames.last_mut().unwrap().steps);
+                    self.emit_light(
+                        &format!("branch.{selected}"),
+                        format!("{} = {}; {selected} selected", s.condition_source, truth.as_str()),
+                        json!({"step": s.id.as_ref().unwrap_or(&s.condition_source), "taken": truth.as_str()}),
+                    );
+                    for (name, skip) in [("then", Some(&s.then)), ("else", Some(&s.otherwise)), ("unknown", s.unknown.as_ref())] {
+                        if let (true, Some(skip)) = (name != selected, skip) {
+                            mark_skipped(skip, &mut scope.frames.last_mut().unwrap().steps);
+                        }
+                    }
                     if cond_tainted {
                         // Which branch ran, and so every step record in
                         // either branch (a skipped step's status as much as
                         // a taken step's output), depends on the model.
                         let mut ids = Vec::new();
-                        s.then.iter().chain(&s.otherwise).for_each(|st| frame_ids(st, &mut ids));
+                        s.then.iter().chain(&s.otherwise).chain(s.unknown.iter().flatten()).for_each(|st| frame_ids(st, &mut ids));
                         scope.frames.last_mut().unwrap().model_tainted_steps.extend(ids);
                     }
-                    let prev_taint = scope.frames.last().unwrap().control_tainted;
-                    if cond_tainted {
-                        scope.frames.last_mut().unwrap().control_tainted = true;
+                    if cond_abstain {
+                        let mut ids = Vec::new();
+                        s.then.iter().chain(&s.otherwise).chain(s.unknown.iter().flatten()).for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().abstain_steps.extend(ids);
                     }
+                    // In the `unknown:` branch of a condition that read
+                    // every step which abstained in this frame, a write is
+                    // held for the owner instead of denied.
+                    let reads_every_abstention = selected == "unknown" && {
+                        let mut refs = Vec::new();
+                        ritual::expr_refs(&s.condition, &mut refs);
+                        scope.frames.last().unwrap().steps.iter().filter(|(_, r)| r.status == StepStatus::Abstained).all(|(sid, _)| {
+                            refs.iter().any(|p| p.first().map(String::as_str) == Some("steps") && p.get(1) == Some(sid))
+                        })
+                    };
+                    let frame = scope.frames.last_mut().unwrap();
+                    let (prev_taint, prev_abstain, prev_unknown) = (frame.control_tainted, frame.abstain_control, frame.unknown_branch);
+                    frame.control_tainted |= cond_tainted;
+                    frame.abstain_control |= cond_abstain;
+                    frame.unknown_branch |= reads_every_abstention;
                     let branch_res = self.run_steps(run, scope);
-                    scope.frames.last_mut().unwrap().control_tainted = prev_taint;
+                    let frame = scope.frames.last_mut().unwrap();
+                    frame.control_tainted = prev_taint;
+                    frame.abstain_control = prev_abstain;
+                    // A step that abstained inside the branch ended it early.
+                    frame.unknown_branch &= prev_unknown;
                     branch_res?;
                 }
             }
@@ -1377,6 +1593,7 @@ impl Run {
         step_idx: usize,
         scope: &mut Scope,
         step_tainted: bool,
+        step_abstain: bool,
     ) -> Result<Value, Fail> {
         let op = s.operation.as_str();
         let sid = s.id.as_deref().unwrap_or(op);
@@ -1463,9 +1680,15 @@ impl Run {
             && (floor_seen.hold == crate::ritual::Floor::Always
                 || (floor_seen.hold == crate::ritual::Floor::Model && step_tainted)
                 || !floor_seen.any);
+        // A write that depends on an abstention is held for the owner. No
+        // grant floor turns this off, `never` included.
+        let unknown_hold = is_write && !floor_denied_in_sim && step_abstain;
         let mut held_by: Vec<&'static str> = Vec::new();
         if floor_hold {
             held_by.push("floor");
+        }
+        if unknown_hold {
+            held_by.push("unknown");
         }
         if step_hold {
             held_by.push("step");
@@ -1473,7 +1696,7 @@ impl Run {
         if caller_hold {
             held_by.push("pact_caller");
         }
-        let callee_hold = step_hold || floor_hold;
+        let callee_hold = step_hold || floor_hold || unknown_hold;
         let tag = pact
             .filter(|_| callee_hold || caller_hold)
             .map(|(tag, _)| (tag, callee_hold, caller_hold));
@@ -1620,7 +1843,8 @@ impl Run {
             )),
         })?;
         let unbound = digest.is_none();
-        let floor_held = held_by.contains(&"floor");
+        // Neither is the ritual's choice, so neither needs `unbound: true`.
+        let floor_held = held_by.contains(&"floor") || held_by.contains(&"unknown");
         if unbound && !s.unbound && !floor_held {
             return Err(Fail::Invalid(format!(
                 "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
@@ -2188,8 +2412,10 @@ impl Run {
                 inner: scope,
                 output: &output,
             };
-            abstained = ritual::eval_condition_with_limit(cond, &env, self.core.cfg.data_bytes())
-                .map_err(|e| Fail::Failed(format!("step {sid} abstain_if: {e}")))?;
+            // A condition that cannot be decided abstains.
+            abstained = ritual::eval_truth_src(cond, &env, self.core.cfg.data_bytes())
+                .map_err(|e| Fail::Failed(format!("step {sid} abstain_if: {e}")))?
+                != ritual::Truth::False;
             if abstained {
                 self.emit(
                     "abstain",
@@ -2216,6 +2442,9 @@ impl Run {
             // Before the inputs are rendered and checked: a model value can
             // be refused as an input.
             self.mark_model_work();
+        }
+        if scope.is_abstain_control() || s.arguments.values().any(|raw| scope.value_is_abstain_marked(raw)) {
+            self.mark_abstain_work();
         }
         let fence_prefix = format!("{}>", self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:{name}")));
         let (version, hash, def) = self
@@ -2293,6 +2522,13 @@ impl Run {
             // passes down through any depth of calls.
             control_tainted: scope.is_control_tainted(),
             caller_abstained: scope.is_under_abstention(),
+            input_abstain: s
+                .arguments
+                .iter()
+                .filter(|(_, raw)| scope.is_abstain_control() || scope.value_is_abstain_marked(raw))
+                .map(|(k, _)| k.clone())
+                .collect(),
+            abstain_control: scope.is_abstain_control(),
             output_model_tainted: false,
             body_abstained: false,
             ..self.fork_worker()
@@ -2315,7 +2551,9 @@ impl Run {
         let child_tainted = run.output_model_tainted;
         // Recorded where it happens: a child that abstains and then fails
         // still abstained.
-        scope.frames.last_mut().unwrap().abstained |= run.body_abstained;
+        if run.body_abstained {
+            scope.frames.last_mut().unwrap().note_abstained();
+        }
         match fin.outcome {
             Outcome::Returned => Ok((fin.result, false, child_tainted)),
             Outcome::Abstained => Ok((Value::Null, true, child_tainted)),
@@ -2431,10 +2669,13 @@ impl Run {
         if var_tainted {
             model_tainted_vars.insert(var.to_string());
         }
+        let var_abstain = scope.is_abstain_control();
         scope.frames.push(Frame {
             vars: BTreeMap::from([(var.to_string(), item)]),
             model_tainted_vars,
             control_tainted: var_tainted,
+            abstain_vars: var_abstain.then(|| var.to_string()).into_iter().collect(),
+            abstain_control: var_abstain,
             ..Default::default()
         });
         let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
@@ -2471,6 +2712,16 @@ impl Run {
                 .unwrap()
                 .model_tainted_steps
                 .insert(id.clone());
+        }
+        let source_abstain =
+            scope.is_abstain_control() || (s.literal.is_none() && scope.path_is_abstain_marked(path));
+        let prev_each_abstain = scope.frames.last().unwrap().abstain_control;
+        if source_abstain {
+            scope.frames.last_mut().unwrap().abstain_control = true;
+            self.mark_abstain_work();
+            if !id.is_empty() {
+                scope.frames.last_mut().unwrap().abstain_steps.insert(id.clone());
+            }
         }
         let prev_each_taint = scope.frames.last().unwrap().control_tainted;
         if source_tainted {
@@ -2513,6 +2764,10 @@ impl Run {
         // could have at all (which `execute` records as model work).
         let mut any_item_tainted = source_tainted
             || (resume_from > 0 && (may_consult_model(body) || self.model_work_count() > 0));
+        // The same for the abstain mark: the set of items that decided
+        // depends on any item that abstained.
+        let abstain_before_items = self.abstain_work_count();
+        let resumed_abstain = resume_from > 0 && may_abstain(body);
         let mut stop: Option<Fail> = None;
         if s.parallel <= 1 {
             for (i, item) in list.into_iter().enumerate() {
@@ -2658,6 +2913,10 @@ impl Run {
             serde_json::to_value(items).expect("batch records serialize"),
         );
         scope.frames.last_mut().unwrap().control_tainted = prev_each_taint;
+        scope.frames.last_mut().unwrap().abstain_control = prev_each_abstain;
+        if (source_abstain || resumed_abstain || self.abstain_work_count() != abstain_before_items) && !id.is_empty() {
+            scope.frames.last_mut().unwrap().abstain_steps.insert(id.clone());
+        }
         if any_item_tainted && !id.is_empty() {
             scope
                 .frames
@@ -2694,6 +2953,10 @@ impl Env for AbstainEnv<'_> {
             self.inner.lookup(path)
         }
     }
+
+    fn withheld(&self, path: &[String]) -> bool {
+        path[0] != "output" && self.inner.withheld(path)
+    }
 }
 
 /// A model call that failed. A model that degenerated into repeating
@@ -2726,6 +2989,8 @@ struct Recovered {
     /// The output came from a fallback that ran because model-dependent
     /// work failed, or that itself held model-dependent steps.
     model_tainted: bool,
+    /// Likewise for the abstain mark.
+    abstain_marked: bool,
 }
 
 /// Whether any step here, at any depth, is a model step or calls a child
@@ -2734,8 +2999,26 @@ fn may_consult_model(steps: &[Step]) -> bool {
     steps.iter().any(|step| match step {
         Step::Model(_) | Step::Ritual(_) => true,
         Step::Operation(o) => may_consult_model(&o.fallback),
-        Step::If(b) => may_consult_model(&b.then) || may_consult_model(&b.otherwise),
+        Step::If(b) => {
+            may_consult_model(&b.then)
+                || may_consult_model(&b.otherwise)
+                || b.unknown.as_deref().is_some_and(may_consult_model)
+        }
         Step::Each(e) => may_consult_model(&e.steps),
+    })
+}
+
+/// Whether any step here, at any depth, can abstain: a model step with
+/// `abstain_if`, or a child ritual (which may hold one).
+fn may_abstain(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Model(m) => m.model.abstain_if.is_some() || may_abstain(&m.fallback),
+        Step::Ritual(_) => true,
+        Step::Operation(o) => may_abstain(&o.fallback),
+        Step::If(b) => {
+            may_abstain(&b.then) || may_abstain(&b.otherwise) || b.unknown.as_deref().is_some_and(may_abstain)
+        }
+        Step::Each(e) => may_abstain(&e.steps),
     })
 }
 
@@ -2746,7 +3029,7 @@ fn frame_ids(step: &Step, out: &mut Vec<String>) {
         out.push(id.clone());
     }
     match step {
-        Step::If(b) => b.then.iter().chain(&b.otherwise).for_each(|s| frame_ids(s, out)),
+        Step::If(b) => b.then.iter().chain(&b.otherwise).chain(b.unknown.iter().flatten()).for_each(|s| frame_ids(s, out)),
         Step::Operation(o) => o.fallback.iter().for_each(|s| frame_ids(s, out)),
         Step::Model(m) => m.fallback.iter().for_each(|s| frame_ids(s, out)),
         Step::Ritual(_) | Step::Each(_) => {}
@@ -2839,6 +3122,9 @@ fn mark_skipped(steps: &[Step], into: &mut BTreeMap<String, StepRecord>) {
         if let Step::If(b) = step {
             mark_skipped(&b.then, into);
             mark_skipped(&b.otherwise, into);
+            if let Some(unknown) = &b.unknown {
+                mark_skipped(unknown, into);
+            }
         }
     }
 }

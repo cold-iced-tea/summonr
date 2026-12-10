@@ -441,7 +441,8 @@ impl Core {
             frames: vec![],
             input_tainted: HashSet::new(),
             caller_abstained: false,
-            withheld_read: Default::default(),
+            input_abstain: HashSet::new(),
+                    withheld_read: Default::default(),
         };
         let mut out = Vec::with_capacity(requires.len());
         for req in requires {
@@ -640,6 +641,10 @@ impl Core {
             steps_nesting: 0,
             output_model_tainted: false,
             body_abstained: false,
+            input_abstain: HashSet::new(),
+            abstain_control: false,
+            abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            abstain_step_mark: 0,
         };
         (id, run, cancel)
     }

@@ -3591,3 +3591,238 @@ fn abstained_output_is_in_the_record_for_the_owner_only() {
         assert_eq!(slim.matches("category").count(), 1, "only the item that returned shows its output: {slim}");
     }
 }
+
+fn pending_held_by(home: &Home) -> Vec<Value> {
+    home.call("petitions", json!({"status": "pending"}))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["held_by"].clone())
+        .collect()
+}
+
+/// A loop over two items in which only the first abstains.
+fn one_abstains_loop() -> Value {
+    json!({"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
+        {"id": "ask", "model": {
+            "prompt": "${t}",
+            "schema": {"type": "object", "properties": {"category": {"type": "string"}}, "required": ["category"]},
+            "abstain_if": "t == 'a'"
+        }},
+    ]})
+}
+
+#[test]
+fn unknown_branch_runs_and_its_write_is_held_not_denied() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-branch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // The condition reads the abstained step: neither `then` nor `else`.
+    let ended = abstain_flow_run(&home, "unknown-branch", root, json!({
+        "steps": [
+            withheld_ask(),
+            {"id": "route", "if": "steps.ask.output.category == 'refund'",
+             "then": [withheld_write(root, "w1", "then.txt")],
+             "else": [withheld_write(root, "w2", "else.txt")],
+             "unknown": [withheld_write(root, "w3", "unknown.txt")]},
+        ]
+    }));
+    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    for name in ["then.txt", "else.txt", "unknown.txt"] {
+        assert!(!dir.join(name).exists(), "{name} written under a `never` floor: {ended}");
+    }
+    assert_eq!(pending_held_by(&home), vec![json!(["unknown"])], "{ended}");
+
+    // After the `if`, the frame has still abstained: denied as before.
+    let ended = abstain_flow_run(&home, "after-unknown-branch", root, json!({
+        "steps": [
+            withheld_ask(),
+            {"if": "steps.ask.output.category == 'refund'",
+             "then": [], "unknown": [{"id": "note", "operation": "data.trim", "arguments": {"text": " x "}}]},
+            withheld_write(root, "w1", "after.txt"),
+        ]
+    }));
+    assert_denied(&ended, "a write after the unknown branch");
+    assert!(!dir.join("after.txt").exists());
+
+    // A step that abstains inside the branch ends the exception.
+    let ended = abstain_flow_run(&home, "abstain-in-unknown-branch", root, json!({
+        "steps": [
+            withheld_ask(),
+            {"if": "steps.ask.output.category == 'refund'", "then": [], "unknown": [
+                {"id": "again", "model": {"prompt": "x", "abstain_if": "true"}},
+                withheld_write(root, "w1", "inner.txt"),
+            ]},
+        ]
+    }));
+    assert_denied(&ended, "a write after a second abstention inside the branch");
+
+    // A branch on some other step's abstention is not an exception.
+    let ended = abstain_flow_run(&home, "unknown-on-another-step", root, json!({
+        "steps": [
+            {"id": "loop", "each": "t in [\"a\"]", "steps": [withheld_ask()]},
+            {"id": "second", "model": {"prompt": "x", "abstain_if": "true"}},
+            {"if": "steps.loop.output.0.outputs.ask.category == 'x'", "then": [],
+             "unknown": [withheld_write(root, "w1", "other.txt")]},
+        ]
+    }));
+    assert_denied(&ended, "an unknown branch that did not read the step which abstained");
+    assert_eq!(pending_held_by(&home).len(), 1, "only the first run's petition");
+}
+
+#[test]
+fn unknown_condition_without_a_branch_stops_the_frame() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-stop");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let ended = abstain_flow_run(&home, "no-unknown-branch", root, json!({
+        "steps": [
+            one_abstains_loop(),
+            {"if": "steps.loop.output.0.outputs.ask.category != 'spam'",
+             "then": [withheld_write(root, "w1", "then.txt")],
+             "else": [withheld_write(root, "w2", "else.txt")]},
+            withheld_write(root, "w3", "later.txt"),
+        ]
+    }));
+    assert_eq!(ended["outcome"], "failed", "{ended}");
+    assert!(ended["error"].as_str().unwrap().contains("unknown"), "{ended}");
+    for name in ["then.txt", "else.txt", "later.txt"] {
+        assert!(!dir.join(name).exists(), "{name}: {ended}");
+    }
+    // Kleene: a decided operand settles it without the unknown one.
+    let ended = abstain_flow_run(&home, "kleene-decided", root, json!({
+        "steps": [
+            one_abstains_loop(),
+            {"if": "false and steps.loop.output.0.outputs.ask.category == 'x'",
+             "then": [], "else": [{"id": "ran", "operation": "data.trim", "arguments": {"text": " else "}}]},
+        ],
+        "return": {"ran": "${steps.ran.output}"}
+    }));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(ended["result"]["ran"], "else", "{ended}");
+}
+
+#[test]
+fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-hold");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let held = |home: &Home, before: usize, what: &str| {
+        let all = pending_held_by(home);
+        assert_eq!(all.len(), before + 1, "{what}: expected one more petition");
+        assert_eq!(all.iter().filter(|h| **h == json!(["unknown"])).count(), before + 1, "{what}: {all:?}");
+    };
+
+    // The loop's counts, after an item abstained.
+    abstain_flow_run(&home, "counts-after-abstention", root, json!({"steps": [
+        one_abstains_loop(),
+        {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "counts.txt")]},
+    ]}));
+    assert!(!dir.join("counts.txt").exists());
+    held(&home, 0, "loop counts");
+
+    // The values of the items that returned: which items those are depends
+    // on the one that abstained.
+    abstain_flow_run(&home, "values-after-abstention", root, json!({"steps": [
+        one_abstains_loop(),
+        {"id": "w1", "operation": "file.write_text",
+         "arguments": {"root": root, "path": "values.txt", "text": "${steps.loop.values.0.ask.category}"}},
+    ]}));
+    assert!(!dir.join("values.txt").exists());
+    held(&home, 1, "loop values");
+
+    // A branch chosen through `if_unknown` or `is_unknown` is still marked.
+    abstain_flow_run(&home, "if-unknown-collapses", root, json!({"steps": [
+        one_abstains_loop(),
+        {"if": "if_unknown(steps.loop.output.0.outputs.ask.category == 'x', false)",
+         "then": [], "else": [withheld_write(root, "w1", "collapsed.txt")]},
+    ]}));
+    assert!(!dir.join("collapsed.txt").exists());
+    held(&home, 2, "if_unknown");
+    abstain_flow_run(&home, "is-unknown-collapses", root, json!({"steps": [
+        one_abstains_loop(),
+        {"if": "is_unknown(steps.loop.output.0.outputs.ask.category == 'x')",
+         "then": [withheld_write(root, "w1", "is-unknown.txt")]},
+    ]}));
+    assert!(!dir.join("is-unknown.txt").exists());
+    held(&home, 3, "is_unknown");
+
+    // A child given a marked argument, at any depth.
+    abstain_writer(&home, "path-write-marked", root, Some("child.txt"), "never", json!({}));
+    abstain_flow_run(&home, "child-of-abstention", root, json!({"steps": [
+        one_abstains_loop(),
+        {"if": "steps.loop.counts.abstained > 0", "then": [abstain_call("path-write-marked", json!({}))]},
+    ]}));
+    assert!(!dir.join("child.txt").exists());
+    held(&home, 4, "child ritual");
+}
+
+#[test]
+fn abstention_holds_nothing_it_does_not_reach() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-reach");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // A later item, and a later write that does not read the loop, are
+    // applied under a `never` floor as before.
+    let ended = abstain_flow_run(&home, "independent-items", root, json!({"steps": [
+        {"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
+            {"id": "ask", "model": {"prompt": "${t}", "abstain_if": "t == 'a'"}},
+            {"if": "steps.ask.status != 'abstained'", "then": [
+                {"id": "w1", "operation": "file.write_text",
+                 "arguments": {"root": root, "path": "item-${t}.txt", "text": "literal"}},
+            ]},
+        ]},
+        withheld_write(root, "w2", "after.txt"),
+    ]}));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert!(!dir.join("item-a.txt").exists(), "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("item-b.txt")).unwrap(), "literal", "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("after.txt")).unwrap(), "literal", "{ended}");
+    assert_eq!(pending_petitions(&home), 0);
+
+    // No abstention at all: a model-dependent write under `never` applies.
+    let ended = abstain_flow_run(&home, "no-abstention", root, json!({"steps": [
+        {"id": "loop", "each": "t in [\"b\"]", "steps": [
+            {"id": "ask", "model": {"prompt": "${t}", "abstain_if": "t == 'a'"}},
+        ]},
+        {"if": "steps.loop.counts.abstained == 0", "then": [withheld_write(root, "w1", "none.txt")]},
+    ]}));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("none.txt")).unwrap(), "literal", "{ended}");
+    assert_eq!(pending_petitions(&home), 0);
+}
+
+#[test]
+fn abstain_mark_survives_revive() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-revive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    // The loop completes with one abstention; `pad` then spends the tool
+    // budget. Revived, the loop comes back from checkpoints, and the write
+    // that reads its counts is still held under a `never` floor.
+    let first = abstain_flow_run(&home, "revive-marked", root, json!({
+        "mana": {"tool_calls": 1, "time": "10s", "requests": 4},
+        "steps": [
+            one_abstains_loop(),
+            {"id": "pad1", "operation": "data.trim", "arguments": {"text": " x "}},
+            {"id": "pad2", "operation": "data.trim", "arguments": {"text": " x "}},
+            {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
+        ]
+    }));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home
+        .call("wait", json!({"summon": revived["summon"], "timeout_ms": 20000}))
+        .unwrap();
+    assert_eq!(done["outcome"], "returned", "{done}");
+    assert!(!dir.join("revived.txt").exists(), "an abstain-dependent write applied after revive");
+    assert_eq!(pending_held_by(&home), vec![json!(["unknown"])], "{done}");
+}

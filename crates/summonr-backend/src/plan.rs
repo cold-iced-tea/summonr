@@ -59,6 +59,9 @@ pub struct Branch {
     pub condition_source: String,
     pub then: Vec<Step>,
     pub otherwise: Vec<Step>,
+    /// Run when the condition is neither true nor false. `None` when the
+    /// ritual gave no such branch: the frame then stops.
+    pub unknown: Option<Vec<Step>>,
 }
 impl Step {
     pub fn id(&self) -> Option<&String> {
@@ -342,6 +345,7 @@ impl TryFrom<&RawStep> for Step {
                 condition: ritual::parse_expr(s.cond.as_deref().expect("kind checked"))?,
                 then: compile(s.then.as_deref().unwrap_or_default())?,
                 otherwise: compile(s.otherwise.as_deref().unwrap_or_default())?,
+                unknown: s.unknown.as_deref().map(compile).transpose()?,
             }),
         })
     }

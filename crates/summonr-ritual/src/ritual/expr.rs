@@ -31,11 +31,15 @@ pub enum Func {
     StartsWith,
     EndsWith,
     Count,
+    /// `is_unknown(c)`: whether condition `c` is neither true nor false.
+    IsUnknown,
+    /// `if_unknown(c, fallback)`: `c` when it is decided, else `fallback`.
+    IfUnknown,
 }
 
-const FUNCTIONS: &str = "lower, upper, trim, contains, starts_with, ends_with and count";
-const FUNCTION_NAMES: [&str; 7] =
-    ["lower", "upper", "trim", "contains", "starts_with", "ends_with", "count"];
+const FUNCTIONS: &str = "lower, upper, trim, contains, starts_with, ends_with, count, is_unknown and if_unknown";
+const FUNCTION_NAMES: [&str; 9] =
+    ["lower", "upper", "trim", "contains", "starts_with", "ends_with", "count", "is_unknown", "if_unknown"];
 
 impl Func {
     fn named(name: &str) -> Option<Func> {
@@ -47,6 +51,8 @@ impl Func {
             "starts_with" => Func::StartsWith,
             "ends_with" => Func::EndsWith,
             "count" => Func::Count,
+            "is_unknown" => Func::IsUnknown,
+            "if_unknown" => Func::IfUnknown,
             _ => return None,
         })
     }
@@ -59,18 +65,20 @@ impl Func {
             Func::StartsWith => "starts_with",
             Func::EndsWith => "ends_with",
             Func::Count => "count",
+            Func::IsUnknown => "is_unknown",
+            Func::IfUnknown => "if_unknown",
         }
     }
     pub fn arity(self) -> usize {
         match self {
-            Func::Lower | Func::Upper | Func::Trim | Func::Count => 1,
-            Func::Contains | Func::StartsWith | Func::EndsWith => 2,
+            Func::Lower | Func::Upper | Func::Trim | Func::Count | Func::IsUnknown => 1,
+            Func::Contains | Func::StartsWith | Func::EndsWith | Func::IfUnknown => 2,
         }
     }
     /// True when the function returns a boolean, false when a string or
     /// (for `count`) an integer.
     pub fn returns_bool(self) -> bool {
-        self.arity() == 2
+        self.arity() == 2 || self == Func::IsUnknown
     }
     fn apply(self, args: &[Value], src: &[Expr]) -> Result<Value, String> {
         if self == Func::Count {
@@ -114,6 +122,7 @@ impl Func {
             Func::StartsWith => Value::Bool(s[0].starts_with(s[1])),
             Func::EndsWith => Value::Bool(s[0].ends_with(s[1])),
             Func::Count => unreachable!("handled above"),
+            Func::IsUnknown | Func::IfUnknown => unreachable!("evaluated in three values"),
         })
     }
 }
@@ -422,6 +431,11 @@ pub fn expr_refs(e: &Expr, out: &mut Vec<Vec<String>>) {
 
 pub trait Env {
     fn lookup(&self, path: &[String]) -> Result<Value, String>;
+    /// Whether `path` reads output that an abstention withheld. A condition
+    /// that reads it is `unknown`; anything else must not read it at all.
+    fn withheld(&self, _path: &[String]) -> bool {
+        false
+    }
 }
 
 fn as_bool(v: Value, what: &str) -> Result<bool, String> {
@@ -464,15 +478,81 @@ pub fn eval(e: &Expr, env: &dyn Env) -> Result<Value, String> {
 }
 
 /// Evaluate an expression. Text built with `+` may not exceed `limit` bytes
-/// (the owner's `limits.data_bytes`), like `data.join`.
+/// (the owner's `limits.data_bytes`), like `data.join`. A reference to
+/// withheld output is an error here; only a condition can be `unknown`.
 pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, String> {
-    let eval = |x: &Expr| eval_with_limit(x, env, limit);
-    Ok(match e {
+    eval3(e, env, limit, false)?.ok_or_else(|| format!("`{}` is unknown here; only a condition can be", show(e)))
+}
+
+/// What a condition came to. `Unknown` when it read output that an
+/// abstention withheld and Strong Kleene logic could not decide it anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Truth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Truth::True => "true",
+            Truth::False => "false",
+            Truth::Unknown => "unknown",
+        }
+    }
+}
+
+/// Evaluate a condition in three values.
+pub fn eval_truth(e: &Expr, env: &dyn Env, limit: usize) -> Result<Truth, String> {
+    Ok(match eval3(e, env, limit, true)? {
+        None => Truth::Unknown,
+        Some(v) => {
+            if as_bool(v, "a condition")? {
+                Truth::True
+            } else {
+                Truth::False
+            }
+        }
+    })
+}
+
+/// Strong Kleene evaluation: `None` is `unknown`. With `three` unset a
+/// withheld reference is the lookup's error instead, except under
+/// `is_unknown` and `if_unknown`, whose first argument is always a condition.
+fn eval3(e: &Expr, env: &dyn Env, limit: usize, three: bool) -> Result<Option<Value>, String> {
+    let eval = |x: &Expr| eval3(x, env, limit, three);
+    // A known operand, or the whole expression is unknown.
+    macro_rules! known {
+        ($x:expr) => {
+            match eval($x)? {
+                Some(v) => v,
+                None => return Ok(None),
+            }
+        };
+    }
+    let tri = |x: &Expr, what: &str| -> Result<Option<bool>, String> {
+        eval(x)?.map(|v| as_bool(v, what)).transpose()
+    };
+    Ok(Some(match e {
         Expr::Lit(v) => v.clone(),
-        Expr::Ref(p) => env.lookup(p)?,
-        Expr::Not(a) => Value::Bool(!as_bool(eval(a)?, "operand of `not`")?),
+        Expr::Ref(p) => {
+            if three && env.withheld(p) {
+                return Ok(None);
+            }
+            env.lookup(p)?
+        }
+        Expr::Not(a) => Value::Bool(!as_bool(known!(a), "operand of `not`")?),
+        Expr::Call(Func::IsUnknown, args) => Value::Bool(eval3(&args[0], env, limit, true)?.map(|v| as_bool(v, "argument of `is_unknown`")).transpose()?.is_none()),
+        Expr::Call(Func::IfUnknown, args) => match eval3(&args[0], env, limit, true)? {
+            Some(v) => Value::Bool(as_bool(v, "argument 1 of `if_unknown`")?),
+            None => Value::Bool(as_bool(known!(&args[1]), "argument 2 of `if_unknown`")?),
+        },
         Expr::Call(f, args) => {
-            let vals = args.iter().map(eval).collect::<Result<Vec<_>, _>>()?;
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(known!(a));
+            }
             f.apply(&vals, args)?
         }
         Expr::List(items) => {
@@ -481,7 +561,7 @@ pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, S
             let mut out = Vec::with_capacity(items.len());
             let mut size = 2usize;
             for item in items {
-                let v = eval(item)?;
+                let v = known!(item);
                 size = size.saturating_add(encoded_size_floor(&v) + 1);
                 if size > limit {
                     return Err(crate::stdlib::data_limit_error("list built with `[...]`", size, limit));
@@ -491,7 +571,7 @@ pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, S
             Value::Array(out)
         }
         Expr::In(a, b) => {
-            let (needle, hay) = (eval(a)?, eval(b)?);
+            let (needle, hay) = (known!(a), known!(b));
             match (&needle, &hay) {
                 (_, Value::Array(items)) => Value::Bool(items.iter().any(|x| values_equal(&needle, x))),
                 (Value::String(n), Value::String(h)) => Value::Bool(h.contains(n.as_str())),
@@ -512,7 +592,7 @@ pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, S
             }
         }
         Expr::Concat(a, b) => {
-            let (l, r) = (eval(a)?, eval(b)?);
+            let (l, r) = (known!(a), known!(b));
             match (&l, &r) {
                 (Value::String(l), Value::String(r)) => {
                     let len = l.len().saturating_add(r.len());
@@ -539,16 +619,28 @@ pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, S
                 }
             }
         }
-        Expr::And(a, b) => Value::Bool(
-            as_bool(eval(a)?, "operand of `and`")? && as_bool(eval(b)?, "operand of `and`")?,
-        ),
-        Expr::Or(a, b) => Value::Bool(
-            as_bool(eval(a)?, "operand of `or`")? || as_bool(eval(b)?, "operand of `or`")?,
-        ),
-        Expr::Eq(a, b) => Value::Bool(values_equal(&eval(a)?, &eval(b)?)),
-        Expr::Ne(a, b) => Value::Bool(!values_equal(&eval(a)?, &eval(b)?)),
+        // `false and unknown` is false and `true or unknown` is true, on
+        // either side; a decided left operand still short-circuits.
+        Expr::And(a, b) => match tri(a, "operand of `and`")? {
+            Some(false) => Value::Bool(false),
+            left => match (left, tri(b, "operand of `and`")?) {
+                (_, Some(false)) => Value::Bool(false),
+                (Some(_), Some(_)) => Value::Bool(true),
+                _ => return Ok(None),
+            },
+        },
+        Expr::Or(a, b) => match tri(a, "operand of `or`")? {
+            Some(true) => Value::Bool(true),
+            left => match (left, tri(b, "operand of `or`")?) {
+                (_, Some(true)) => Value::Bool(true),
+                (Some(_), Some(_)) => Value::Bool(false),
+                _ => return Ok(None),
+            },
+        },
+        Expr::Eq(a, b) => Value::Bool(values_equal(&known!(a), &known!(b))),
+        Expr::Ne(a, b) => Value::Bool(!values_equal(&known!(a), &known!(b))),
         Expr::Order(a, b, op) => {
-            let (a, b) = (eval(a)?, eval(b)?);
+            let (a, b) = (known!(a), known!(b));
             let order = compare_values(&a, &b)?;
             Value::Bool(match op {
                 Compare::Lt => order.is_lt(),
@@ -557,7 +649,7 @@ pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, S
                 Compare::Ge => !order.is_lt(),
             })
         }
-    })
+    }))
 }
 
 fn number_as_i128(n: &serde_json::Number) -> Option<i128> {
@@ -618,6 +710,11 @@ pub fn eval_condition(src: &str, env: &dyn Env) -> Result<bool, String> {
 
 pub fn eval_condition_with_limit(src: &str, env: &dyn Env, limit: usize) -> Result<bool, String> {
     as_bool(eval_with_limit(&parse_expr(src)?, env, limit)?, "a condition")
+}
+
+/// A condition from source, in three values.
+pub fn eval_truth_src(src: &str, env: &dyn Env, limit: usize) -> Result<Truth, String> {
+    eval_truth(&parse_expr(src)?, env, limit)
 }
 
 /// Expression source for `e`, as an agent would write it, for error messages.
@@ -722,4 +819,78 @@ pub fn validate_distinct_by(expr_src: &str) -> Result<Expr, String> {
         }
     }
     Ok(expr)
+}
+
+#[cfg(test)]
+mod truth_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `w` is withheld; `t`, `f` and `s` are known.
+    struct E;
+    impl Env for E {
+        fn lookup(&self, path: &[String]) -> Result<Value, String> {
+            match path[0].as_str() {
+                "t" => Ok(json!(true)),
+                "f" => Ok(json!(false)),
+                "s" => Ok(json!("x")),
+                other => Err(format!("`{other}` is withheld")),
+            }
+        }
+        fn withheld(&self, path: &[String]) -> bool {
+            path[0] == "w"
+        }
+    }
+
+    fn truth(src: &str) -> Truth {
+        eval_truth(&parse_expr(src).unwrap(), &E, 1 << 20).unwrap()
+    }
+
+    #[test]
+    fn strong_kleene_table() {
+        use Truth::{False, True, Unknown};
+        for (src, want) in [
+            ("w == 'x'", Unknown),
+            ("w != 'x'", Unknown),
+            ("not (w == 'x')", Unknown),
+            ("w in ['x']", Unknown),
+            ("'x' in [s, w]", Unknown),
+            ("contains(w, 'x')", Unknown),
+            ("count(w) > 0", Unknown),
+            ("w + 'a' == 'xa'", Unknown),
+            ("f and w == 'x'", False),
+            ("w == 'x' and f", False),
+            ("t and w == 'x'", Unknown),
+            ("w == 'x' and t", Unknown),
+            ("t or w == 'x'", True),
+            ("w == 'x' or t", True),
+            ("f or w == 'x'", Unknown),
+            ("w == 'x' or f", Unknown),
+            ("w == 'x' or w != 'x'", Unknown),
+            ("is_unknown(w == 'x')", True),
+            ("is_unknown(s == 'x')", False),
+            ("is_unknown(f and w == 'x')", False),
+            ("not is_unknown(w == 'x')", False),
+            ("if_unknown(w == 'x', false)", False),
+            ("if_unknown(w == 'x', true)", True),
+            ("if_unknown(s == 'x', false)", True),
+            ("if_unknown(s == 'y', true)", False),
+            ("s == 'x'", True),
+        ] {
+            assert_eq!(truth(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn unknown_exists_only_in_conditions() {
+        // Outside a condition a withheld reference is the lookup's error.
+        let plain = eval_with_limit(&parse_expr("w == 'x'").unwrap(), &E, 1 << 20);
+        assert!(plain.unwrap_err().contains("withheld"));
+        // `is_unknown` and `if_unknown` give a plain boolean anywhere.
+        assert_eq!(eval_with_limit(&parse_expr("is_unknown(w == 'x')").unwrap(), &E, 1 << 20).unwrap(), json!(true));
+        assert_eq!(eval_with_limit(&parse_expr("if_unknown(w == 'x', false)").unwrap(), &E, 1 << 20).unwrap(), json!(false));
+        // A real error is still an error, in either mode.
+        assert!(eval_truth(&parse_expr("missing == 'x'").unwrap(), &E, 1 << 20).is_err());
+        assert!(eval_truth(&parse_expr("s and t").unwrap(), &E, 1 << 20).is_err());
+    }
 }

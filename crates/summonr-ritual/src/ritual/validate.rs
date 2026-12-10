@@ -742,6 +742,20 @@ impl V<'_, '_> {
                 }
                 Ty::Int
             }
+            Expr::Call(f @ (Func::IsUnknown | Func::IfUnknown), args) => {
+                for (i, a) in args.iter().enumerate() {
+                    let t = self.expr_type(a, at, allow_output);
+                    if !t.compatible_with(&Ty::Bool) {
+                        self.errors.push(format!(
+                            "{at}: argument {} of `{}` has type {}, expected a condition (boolean)",
+                            i + 1,
+                            f.name(),
+                            t.label()
+                        ));
+                    }
+                }
+                Ty::Bool
+            }
             Expr::Call(f, args) => {
                 for (i, a) in args.iter().enumerate() {
                     let t = self.expr_type(a, at, allow_output);
@@ -1103,7 +1117,7 @@ impl V<'_, '_> {
             self.errors.push(format!("step {at}: `if` needs `then`"));
         }
         let existing: BTreeSet<_> = self.ids.last().unwrap().keys().cloned().collect();
-        for branch in [&s.then, &s.otherwise].into_iter().flatten() {
+        for branch in [&s.then, &s.otherwise, &s.unknown].into_iter().flatten() {
             // A branch's ids are visible afterwards; a branch not
             // taken leaves them skipped with a null output.
             self.steps(branch, at);
@@ -1968,7 +1982,7 @@ impl V<'_, '_> {
                 keepable.insert(id);
             }
             if st.each.is_none() {
-                for branch in [&st.then, &st.otherwise].into_iter().flatten() {
+                for branch in [&st.then, &st.otherwise, &st.unknown].into_iter().flatten() {
                     pending.extend(branch);
                 }
             }
@@ -2249,6 +2263,8 @@ fn step_tree_has_abstain_if(steps: &[Step]) -> bool {
             || s.steps.as_deref().is_some_and(step_tree_has_abstain_if)
             || s.then.as_deref().is_some_and(step_tree_has_abstain_if)
             || s.otherwise.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.unknown.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.fallback.as_deref().is_some_and(step_tree_has_abstain_if)
     })
 }
 
