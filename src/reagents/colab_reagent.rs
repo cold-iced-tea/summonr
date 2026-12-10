@@ -201,16 +201,7 @@ fn sleep_bounded(dur: Duration, deadline: Option<Instant>) -> Result<(), Fail> {
         Some(d) => (Instant::now() + dur).min(d),
         None => Instant::now() + dur,
     };
-    loop {
-        if crate::cancel::requested() {
-            return Err(Fail::Cancelled);
-        }
-        let now = Instant::now();
-        if now >= target {
-            return Ok(());
-        }
-        std::thread::sleep((target - now).min(Duration::from_millis(25)));
-    }
+    crate::reagents::proc::sleep_until_or_cancel(target)
 }
 
 /// Call `get_runtime` internally and return `(proxy_url, proxy_token)`.
@@ -776,58 +767,45 @@ impl Reagent for Colab {
     fn schema(&self, name: &str) -> Option<Value> {
         let non_empty = json!({"type": "string", "minLength": 1, "maxLength": 512});
         Some(match name {
-            "list_runtimes" => json!({
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": false
-            }),
-            "acquire_runtime" => json!({
-                "type": "object",
-                "properties": {
-                    "accelerator": {"type": "string", "minLength": 1, "maxLength": 64},
-                    "fallback_accelerator": {"type": "string", "maxLength": 64},
-                    "shape": {"type": "string", "enum": ["SHAPE_STANDARD", "SHAPE_HIGHMEM"]},
-                    "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
-                    "max_attempts": {"type": "integer", "minimum": 1, "maximum": MAX_ATTEMPTS_CAP},
-                    "backoff_ms": {"type": "integer", "minimum": 1, "maximum": MAX_BACKOFF_MS}
-                },
-                "required": ["accelerator", "request_id"],
-                "additionalProperties": false
-            }),
-            "upload" => json!({
-                "type": "object",
-                "properties": {
-                    "runtime": non_empty,
-                    "local_path": non_empty,
-                    "remote_path": non_empty
-                },
-                "required": ["runtime", "local_path", "remote_path"],
-                "additionalProperties": false
-            }),
-            "download" => json!({
-                "type": "object",
-                "properties": {
-                    "runtime": non_empty,
-                    "remote_path": non_empty,
-                    "local_path": non_empty,
-                    "optional": {"type": "boolean"}
-                },
-                "required": ["runtime", "remote_path", "local_path"],
-                "additionalProperties": false
-            }),
-            "execute_wait" => json!({
-                "type": "object",
-                "properties": {
-                    "runtime": non_empty,
-                    "session": non_empty,
-                    "code": {"type": "string", "minLength": 1, "maxLength": 262144},
-                    "execution_id": {"type": "string", "minLength": 1, "maxLength": 128},
-                    "max_reattaches": {"type": "integer", "minimum": 1, "maximum": MAX_REATTACHES_CAP}
-                },
-                "required": ["runtime", "session", "code", "execution_id"],
-                "additionalProperties": false
-            }),
+            "list_runtimes" => reagent::object_schema(&[], &[]),
+            "acquire_runtime" => reagent::object_schema(
+                &[
+                    ("accelerator", json!({"type": "string", "minLength": 1, "maxLength": 64})),
+                    ("fallback_accelerator", json!({"type": "string", "maxLength": 64})),
+                    ("shape", json!({"type": "string", "enum": ["SHAPE_STANDARD", "SHAPE_HIGHMEM"]})),
+                    ("request_id", json!({"type": "string", "minLength": 1, "maxLength": 128})),
+                    ("max_attempts", json!({"type": "integer", "minimum": 1, "maximum": MAX_ATTEMPTS_CAP})),
+                    ("backoff_ms", json!({"type": "integer", "minimum": 1, "maximum": MAX_BACKOFF_MS})),
+                ],
+                &["accelerator", "request_id"],
+            ),
+            "upload" => reagent::object_schema(
+                &[
+                    ("runtime", non_empty.clone()),
+                    ("local_path", non_empty.clone()),
+                    ("remote_path", non_empty),
+                ],
+                &["runtime", "local_path", "remote_path"],
+            ),
+            "download" => reagent::object_schema(
+                &[
+                    ("runtime", non_empty.clone()),
+                    ("remote_path", non_empty.clone()),
+                    ("local_path", non_empty),
+                    ("optional", json!({"type": "boolean"})),
+                ],
+                &["runtime", "remote_path", "local_path"],
+            ),
+            "execute_wait" => reagent::object_schema(
+                &[
+                    ("runtime", non_empty.clone()),
+                    ("session", non_empty),
+                    ("code", json!({"type": "string", "minLength": 1, "maxLength": 262144})),
+                    ("execution_id", json!({"type": "string", "minLength": 1, "maxLength": 128})),
+                    ("max_reattaches", json!({"type": "integer", "minimum": 1, "maximum": MAX_REATTACHES_CAP})),
+                ],
+                &["runtime", "session", "code", "execution_id"],
+            ),
             _ => return None,
         })
     }

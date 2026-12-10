@@ -1,8 +1,9 @@
 //! The `trial` reagent: run a repository's test command, as the owner wrote
 //! it in config.yaml, split into words and never given to a shell.
 
-use crate::git_reagent::{allowlisted_env, checkout_path, config, repo, run_bounded_launch, Launch};
+use crate::git_reagent::{checkout_path, config, repo};
 use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::reagents::proc::{allowlisted_env, run_bounded_launch, Launch};
 use crate::ritual::{closed_obj, nullable, Ty};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -84,8 +85,13 @@ impl Reagent for Trial {
     }
     fn schema(&self, name: &str) -> Option<Value> {
         (name == "run").then(|| {
-            json!({"type": "object", "properties": {"repo": {"type": "string", "minLength": 1, "maxLength": 32},
-                   "worktree": {"type": "string", "minLength": 1, "maxLength": 4096}}, "required": ["repo"], "additionalProperties": false})
+            reagent::object_schema(
+                &[
+                    ("repo", json!({"type": "string", "minLength": 1, "maxLength": 32})),
+                    ("worktree", json!({"type": "string", "minLength": 1, "maxLength": 4096})),
+                ],
+                &["repo"],
+            )
         })
     }
     fn authorize(&self, _: Option<&str>, _: &str, args: &Value, auth: &Authority) -> Result<(), Fail> {

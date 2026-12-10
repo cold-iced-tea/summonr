@@ -3,13 +3,16 @@
 //! operation that could lose uncommitted work.
 
 use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::reagents::proc;
 use crate::ritual::{closed_obj, nullable, Ty};
 use crate::util::{Config, RepoConfig};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+// Re-exported for callers outside `reagents/` (`cli/*`, `core/sandbox.rs`, `util.rs`).
+pub(crate) use crate::reagents::proc::{command, is_sensitive_env};
 
 pub struct Git;
 
@@ -71,261 +74,39 @@ pub(crate) fn config<'a>(auth: &'a Authority) -> Result<&'a Config, Fail> {
     auth.config.ok_or_else(|| Fail::Denied("no repositories are configured".into()))
 }
 
-/// Strip credentials and git/gh redirection variables from a child process.
-/// Whether `name` is one of the variables Summonr keeps from every program
-/// it runs (its own and its providers' credentials, git config injection).
-pub(crate) fn is_sensitive_env(name: &str, cfg: Option<&Config>) -> bool {
-    if SENSITIVE_ENV.contains(&name)
-        || name.starts_with("GIT_CONFIG_KEY_")
-        || name.starts_with("GIT_CONFIG_VALUE_")
-    {
-        return true;
-    }
-    cfg.is_some_and(|cfg| {
-        cfg.http_auth.values().any(|e| e.token_env == name)
-            || cfg.providers.values().any(|p| p.api_key_env.as_deref() == Some(name))
-            || cfg.mcp_auth.as_ref().and_then(|a| a.hs256_secret_env.as_deref()) == Some(name)
-    })
-}
-
-const SENSITIVE_ENV: &[&str] = &[
-    "SUMMONR_OPENAI_API_KEY",
-    "OPENAI_API_KEY",
-    "SUMMONR_ANTHROPIC_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "SUMMONR_KEY_PASSPHRASE",
-    "GH_REPO",
-    "GH_HOST",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_GLOBAL",
-];
-
-/// Minimal non-secret environment variables inherited by child processes.
-pub(crate) const BASE_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "LANG",
-    "TERM",
-    "TMPDIR",
-    "USER",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR",
-];
-
-/// Clear the child's environment and populate only the minimal non-secret
-/// baseline allowlist.
-pub(crate) fn apply_base_env(c: &mut Command, cfg: Option<&Config>) {
-    c.env_clear();
-    for var in BASE_ENV_ALLOWLIST {
-        if !is_sensitive_env(var, cfg) {
-            if let Some(val) = std::env::var_os(var) {
-                c.env(var, val);
-            }
-        }
-    }
-}
-
-/// Build an explicit child environment starting from `BASE_ENV_ALLOWLIST` plus
-/// owner-allowlisted variable names, refusing Summonr's own sensitive variables.
-pub(crate) fn allowlisted_env(extra: &[String], cfg: &Config) -> Result<Vec<(String, String)>, Fail> {
-    let mut out = Vec::new();
-    for var in BASE_ENV_ALLOWLIST {
-        if !is_sensitive_env(var, Some(cfg)) {
-            if let Ok(val) = std::env::var(var) {
-                out.push(((*var).to_string(), val));
-            }
-        }
-    }
-    for name in extra {
-        if is_sensitive_env(name, Some(cfg)) {
-            return Err(Fail::Invalid(format!(
-                "environment variable `{name}` may not be passed to child processes"
-            )));
-        }
-        if let Ok(val) = std::env::var(name) {
-            out.push((name.clone(), val));
-        }
-    }
-    Ok(out)
-}
-
-/// A command that cannot prompt, read input, inherit ambient secrets, or be
-/// redirected to another repository by inherited environment. `git` commands
-/// also get a fixed locale for parsing.
-pub(crate) fn command(prog: &str, git: bool, cfg: Option<&Config>) -> Command {
-    let mut c = Command::new(prog);
-    apply_base_env(&mut c, cfg);
-    no_prompts(&mut c);
-    if git {
-        c.env("LC_ALL", "C");
-    }
-    c
-}
-
-/// Programs run without a terminal: never wait on a credential prompt.
-fn no_prompts(c: &mut Command) {
-    c.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", "true")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("GCM_INTERACTIVE", "never");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        c.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-    }
-}
-
-/// Run a program in its own process group with separate arguments (never a
-/// shell) and no input. At the deadline the whole group is stopped; when the
-/// program exits, anything it left running in its group is stopped too. A
-/// child that left the group (`setsid`) and still holds the output open is
-/// not waited for beyond a short grace period.
-pub(crate) fn run_bounded_as(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, git: bool, cfg: Option<&Config>) -> Result<(i32, String, String), Fail> {
-    run_bounded_inner(prog, args, cwd, deadline, git, None, cfg, &Launch::default(), None)
-}
-
-/// The same, keeping only the last `keep` bytes of stdout and of stderr, so a
-/// program that writes without end cannot fill memory.
-#[cfg(test)]
-pub(crate) fn run_bounded_kept(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, keep: usize, cfg: Option<&Config>) -> Result<(i32, String, String), Fail> {
-    run_bounded_inner(prog, args, cwd, deadline, false, Some(keep), cfg, &Launch::default(), None)
-}
-
-/// How a configured command differs from the defaults: an exact
-/// environment (`Some`: only these variables) and text for its stdin.
-#[derive(Default)]
-pub(crate) struct Launch {
-    pub env: Option<Vec<(String, String)>>,
-    pub stdin: Option<String>,
-}
-
-/// `run_bounded_kept` with a configured command's environment and stdin.
-pub(crate) fn run_bounded_launch(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, keep: usize, cfg: Option<&Config>, launch: &Launch) -> Result<(i32, String, String), Fail> {
-    run_bounded_inner(prog, args, cwd, deadline, false, Some(keep), cfg, launch, None)
-}
-
-/// How long to keep reading after the program ended, for output a child
-/// outside its process group may still hold open.
-const OUTPUT_GRACE: Duration = Duration::from_secs(2);
-
-/// One output stream, read on its own thread into a shared buffer.
-struct Drain {
-    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    done: std::sync::mpsc::Receiver<()>,
-}
-
-impl Drain {
-    fn start(mut r: impl std::io::Read + Send + 'static, keep: Option<usize>) -> Drain {
-        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (tx, done) = std::sync::mpsc::channel();
-        let shared = buf.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = r.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let mut b = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                b.extend_from_slice(&chunk[..n]);
-                // Trim only now and then, so keeping the end stays cheap.
-                if let Some(k) = keep {
-                    if b.len() > 2 * k {
-                        let cut = b.len() - k;
-                        b.drain(..cut);
-                    }
-                }
-            }
-            let _ = tx.send(());
-        });
-        Drain { buf, done }
-    }
-
-    /// What was read, once the stream closed or the grace period ran out.
-    fn finish(self, until: Instant, keep: Option<usize>) -> String {
-        let _ = self.done.recv_timeout(until.saturating_duration_since(Instant::now()));
-        let b = self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let from = keep.map_or(0, |k| b.len().saturating_sub(k));
-        String::from_utf8_lossy(&b[from..]).into_owned()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_bounded_inner(prog: &str, args: &[&str], cwd: &Path, deadline: Option<Instant>, git: bool, keep: Option<usize>, cfg: Option<&Config>, launch: &Launch, index: Option<&Path>) -> Result<(i32, String, String), Fail> {
-    use std::os::unix::process::CommandExt;
-    let mut cmd = command(prog, git, cfg);
-    if let Some(vars) = &launch.env {
-        cmd.env_clear();
-        cmd.envs(vars.iter().map(|(k, v)| (k, v)));
-        no_prompts(&mut cmd);
-        if git {
-            cmd.env("LC_ALL", "C");
-        }
-    } else if git {
-        if let Some(c) = cfg.filter(|c| !c.git_env.is_empty()) {
-            let vars = allowlisted_env(&c.git_env, c)?;
-            cmd.env_clear();
-            cmd.envs(vars.iter().map(|(k, v)| (k, v)));
-            no_prompts(&mut cmd);
-            cmd.env("LC_ALL", "C");
-        }
-    }
+fn run_git_proc(
+    cfg: &Config,
+    args: &[&str],
+    cwd: &Path,
+    deadline: Option<Instant>,
+    output: proc::OutputPolicy,
+    stdin: Option<&[u8]>,
+    index: Option<&Path>,
+) -> Result<(i32, String, String), Fail> {
+    let prog = cfg.git.as_deref().unwrap_or("git");
+    let env = if cfg.git_env.is_empty() {
+        proc::EnvPolicy::Base
+    } else {
+        proc::EnvPolicy::Allowlist(proc::allowlisted_env(&cfg.git_env, cfg)?)
+    };
+    let mut extra = vec![("LC_ALL", std::ffi::OsStr::new("C"))];
     if let Some(index) = index {
-        cmd.env("GIT_INDEX_FILE", index);
+        extra.push(("GIT_INDEX_FILE", index.as_os_str()));
     }
-    let mut child = cmd
-        .args(args)
-        .current_dir(cwd)
-        .stdin(if launch.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| Fail::Failed(format!("cannot run {prog}: {e}")))?;
-    if let (Some(text), Some(mut pipe)) = (launch.stdin.clone(), child.stdin.take()) {
-        // On its own thread, so a program that reads nothing cannot stall
-        // the wait; it closes (EOF) when written or when the program exits.
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = pipe.write_all(text.as_bytes());
-        });
-    }
-    let group = child.id() as i32;
-    let stop_group = || unsafe {
-        libc::kill(-group, libc::SIGKILL);
-    };
-    // Drain output on threads so a full pipe can never stall the wait.
-    let out = Drain::start(child.stdout.take().unwrap(), keep);
-    let err = Drain::start(child.stderr.take().unwrap(), keep);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {}
-            Err(e) => {
-                stop_group();
-                let _ = child.wait();
-                return Err(Fail::Failed(format!("cannot wait for {prog}: {e}")));
-            }
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            stop_group();
-            let _ = child.wait();
-            return Err(Fail::Exhausted(format!("{prog} ran past the time limit")));
-        }
-        if crate::cancel::requested() {
-            // The run was stopped: so is everything this program started.
-            stop_group();
-            let _ = child.wait();
-            return Err(Fail::Cancelled);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    // The program is done; nothing it started in its group may keep running.
-    stop_group();
-    let until = Instant::now() + OUTPUT_GRACE;
-    let stdout = out.finish(until, keep);
-    let stderr = err.finish(until, keep);
-    Ok((status.code().unwrap_or(-1), stdout, stderr))
+    proc::run_process(&proc::ProcSpec {
+        prog,
+        args,
+        cwd: Some(cwd),
+        deadline,
+        env,
+        extra_env: &extra,
+        no_prompts: true,
+        stdin,
+        output,
+        detach_session: false,
+        cfg: Some(cfg),
+    })
+    .map(proc::ProcOutput::into_strings)
 }
 
 /// The most a change summary may hold, so it fits in a ritual's message.
@@ -369,9 +150,9 @@ pub(crate) fn git(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Inst
     let prog = cfg.git.as_deref().unwrap_or("git");
     let mut full = vec!["-c", "core.quotepath=false"];
     full.extend_from_slice(args);
-    let (code, out, err) = run_bounded_as(prog, &full, cwd, deadline, true, Some(cfg))?;
+    let (code, out, err) = proc::run_bounded_as(prog, &full, cwd, deadline, true, Some(cfg))?;
     if code != 0 {
-        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        let last = proc::last_error_line(&err);
         return Err(Fail::Failed(format!("git {}: {last}", args.first().unwrap_or(&""))));
     }
     Ok(out)
@@ -380,7 +161,7 @@ pub(crate) fn git(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Inst
 /// git, but an exit code of 1 is an answer (`false`), not a failure.
 fn git_test(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Instant>) -> Result<bool, Fail> {
     let prog = cfg.git.as_deref().unwrap_or("git");
-    let (code, _, err) = run_bounded_as(prog, args, cwd, deadline, true, Some(cfg))?;
+    let (code, _, err) = proc::run_bounded_as(prog, args, cwd, deadline, true, Some(cfg))?;
     match code {
         0 => Ok(true),
         1 => Ok(false),
@@ -428,7 +209,7 @@ pub(crate) fn list_worktrees(cfg: &Config, r: &RepoConfig, deadline: Option<Inst
 /// (branch or None when detached, changed paths) of a checkout.
 pub(crate) fn checkout_state(cfg: &Config, path: &Path, deadline: Option<Instant>) -> Result<(Option<String>, Vec<String>), Fail> {
     let prog = cfg.git.as_deref().unwrap_or("git");
-    let (code, out, _) = run_bounded_as(prog, &["symbolic-ref", "-q", "--short", "HEAD"], path, deadline, true, Some(cfg))?;
+    let (code, out, _) = proc::run_bounded_as(prog, &["symbolic-ref", "-q", "--short", "HEAD"], path, deadline, true, Some(cfg))?;
     let branch = (code == 0).then(|| out.trim().to_string());
     let changed = status_entries(cfg, path, deadline)?.into_iter().map(|e| e.path).collect();
     Ok((branch, changed))
@@ -645,10 +426,14 @@ fn staged_commit(cfg: &Config, worktree: &Path, branch: &str, deadline: Option<I
     let scratch = IndexFile(copy_path);
     std::io::copy(&mut std::fs::File::open(&index).map_err(storage)?, &mut copy).map_err(storage)?;
     drop(copy);
-    let program = cfg.git.as_deref().unwrap_or("git");
-    let (code, out, err) = run_bounded_inner(
-        program, &["--no-replace-objects", "write-tree"], worktree, deadline, true, None, Some(cfg),
-        &Launch::default(), Some(&scratch.0),
+    let (code, out, err) = run_git_proc(
+        cfg,
+        &["--no-replace-objects", "write-tree"],
+        worktree,
+        deadline,
+        proc::OutputPolicy::Unbounded,
+        None,
+        Some(&scratch.0),
     )?;
     if code != 0 {
         return Err(Fail::Failed(format!("git write-tree: {}", err.trim())));
@@ -805,21 +590,30 @@ fn history(cfg: &Config, cwd: &Path, since: Option<&str>, deadline: Option<Insta
     const MAX_OUTPUT: usize = 256 * 1024;
     let window = format!("--since-as-filter={}", since.unwrap_or("7 days ago"));
     let limit = if since.is_some() { "--max-count=101" } else { "--max-count=30" };
-    let env = [
+    let env: Vec<(String, String)> = [
         ("GIT_NO_LAZY_FETCH".into(), "1".into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
         ("LC_ALL".into(), "C".into()),
-    ];
-    let launch = Launch {
-        env: Some(env.into_iter().chain(std::env::var("PATH").ok().map(|path| ("PATH".into(), path))).collect()),
-        stdin: None,
-    };
+    ]
+    .into_iter()
+    .chain(std::env::var("PATH").ok().map(|path| ("PATH".into(), path)))
+    .collect();
     let run = |args: &[&str]| {
-        run_bounded_inner(
-            cfg.git.as_deref().unwrap_or("git"), args, cwd, deadline, true,
-            Some(MAX_OUTPUT + 1), Some(cfg), &launch, None,
-        )
+        proc::run_process(&proc::ProcSpec {
+            prog: cfg.git.as_deref().unwrap_or("git"),
+            args,
+            cwd: Some(cwd),
+            deadline,
+            env: proc::EnvPolicy::Allowlist(env.clone()),
+            extra_env: &[],
+            no_prompts: true,
+            stdin: None,
+            output: proc::OutputPolicy::KeepTail(MAX_OUTPUT + 1),
+            detach_session: false,
+            cfg: Some(cfg),
+        })
+        .map(proc::ProcOutput::into_strings)
     };
     let (code, head, err) = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
     if code == 1 {
@@ -1476,16 +1270,13 @@ fn op_diff(cfg: &Config, r: &RepoConfig, main: &Path, args: &Value, d: Option<In
                     .map(String::from)
                     .collect();
                 files.sort();
-                let prog = cfg.git.as_deref().unwrap_or("git");
-                let (code, out, err) = run_bounded_inner(
-                    prog,
+                let (code, out, err) = run_git_proc(
+                    cfg,
                     &["diff", "--no-color", "--no-ext-diff", &range],
                     main,
                     d,
-                    true,
-                    Some(MAX_DIFF_BYTES + 1),
-                    Some(cfg),
-                    &Launch::default(),
+                    proc::OutputPolicy::KeepTail(MAX_DIFF_BYTES + 1),
+                    None,
                     None,
                 )?;
                 if code != 0 {
@@ -1528,9 +1319,8 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         "reason": "empty patch",
                     }));
                 }
-                let prog = cfg.git.as_deref().unwrap_or("git");
-                let launch = Launch { env: None, stdin: Some(patch.to_string()) };
-                let git_files = git_patch_paths(prog, cfg, &w.path, &launch, d)?;
+                let patch_bytes = patch.as_bytes();
+                let git_files = git_patch_paths(cfg, &w.path, patch_bytes, d)?;
                 refuse_patch_symlinks_or_gitlinks(cfg, &w.path, &git_files, d)?;
                 if git_files != insp.files {
                     return Err(Fail::Denied(format!(
@@ -1538,27 +1328,23 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         insp.files
                     )));
                 }
-                let (check_code, check_out, check_err) = run_bounded_inner(
-                    prog,
+                let (check_code, check_out, check_err) = run_git_proc(
+                    cfg,
                     &["apply", "--check", "--index"],
                     &w.path,
                     d,
-                    true,
-                    Some(65_536),
-                    Some(cfg),
-                    &launch,
+                    proc::OutputPolicy::KeepTail(65_536),
+                    Some(patch_bytes),
                     None,
                 )?;
                 if check_code == 0 {
-                    let (apply_code, apply_out, apply_err) = run_bounded_inner(
-                        prog,
+                    let (apply_code, apply_out, apply_err) = run_git_proc(
+                        cfg,
                         &["apply", "--index"],
                         &w.path,
                         d,
-                        true,
-                        Some(65_536),
-                        Some(cfg),
-                        &launch,
+                        proc::OutputPolicy::KeepTail(65_536),
+                        Some(patch_bytes),
                         None,
                     )?;
                     if apply_code == 0 {
@@ -1577,15 +1363,13 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
                         }))
                     }
                 } else {
-                    let (rev_code, _, _) = run_bounded_inner(
-                        prog,
+                    let (rev_code, _, _) = run_git_proc(
+                        cfg,
                         &["apply", "--reverse", "--check", "--index"],
                         &w.path,
                         d,
-                        true,
-                        Some(65_536),
-                        Some(cfg),
-                        &launch,
+                        proc::OutputPolicy::KeepTail(65_536),
+                        Some(patch_bytes),
                         None,
                     )?;
                     if rev_code == 0 {
@@ -1616,22 +1400,19 @@ fn op_apply_patch(cfg: &Config, r: &RepoConfig, args: &Value, d: Option<Instant>
 /// every rename and copy; `git apply --summary` cross-checks summary lines and
 /// canonicalized octal modes.
 fn git_patch_paths(
-    prog: &str,
     cfg: &Config,
     worktree: &Path,
-    launch: &Launch,
+    patch: &[u8],
     d: Option<Instant>,
 ) -> Result<Vec<String>, Fail> {
     let run_git_query = |args: &[&str]| -> Result<String, Fail> {
         let (code, out, err) =
-            run_bounded_inner(prog, args, worktree, d, true, None, Some(cfg), launch, None)?;
+            run_git_proc(cfg, args, worktree, d, proc::OutputPolicy::Unbounded, Some(patch), None)?;
         if code != 0 {
-            let msg = err
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("invalid patch")
-                .trim();
+            let msg = match proc::last_error_line(&err) {
+                "" => "invalid patch",
+                s => s,
+            };
             return Err(Fail::Denied(format!(
                 "git apply rejected patch before applying: {msg}"
             )));
@@ -1946,64 +1727,30 @@ fn refuse_patch_symlinks_or_gitlinks(
 const MAX_HASH_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 fn hash_one_rel_path(root: &Path, rel: &str, auth: &Authority) -> Result<String, Fail> {
-    use std::ffi::CString;
-    use std::fs::File;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let parts = crate::file_reagent::segments(rel)?;
     if parts.is_empty() {
         return Err(Fail::Invalid("hash_paths requires non-empty relative paths".into()));
     }
-    for part in &parts {
-        if part.eq_ignore_ascii_case(".git") {
-            return Err(Fail::Denied(format!("hash_paths refuses `.git` path `{rel}`")));
-        }
+    if parts.iter().any(|p| p.eq_ignore_ascii_case(".git")) {
+        return Err(Fail::Denied(format!("hash_paths refuses `.git` path `{rel}`")));
     }
-    let root_c = CString::new(root.to_string_lossy().as_bytes())
-        .map_err(|_| Fail::Invalid("invalid worktree path".into()))?;
-    let root_fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if root_fd < 0 {
-        return Err(Fail::Failed(format!("cannot open worktree {}: {}", root.display(), std::io::Error::last_os_error())));
-    }
-    let mut dir = unsafe { File::from_raw_fd(root_fd) };
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(root)
+        .map_err(|e| Fail::Failed(format!("cannot open worktree {}: {e}", root.display())))?;
     let (&leaf, parents) = parts.split_last().expect("non-empty parts");
     for part in parents {
-        let name = CString::new(*part).map_err(|_| Fail::Invalid("invalid path segment".into()))?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return match err.raw_os_error() {
-                Some(libc::ENOENT) => Ok("missing".to_string()),
-                Some(libc::ELOOP) => Err(Fail::Denied(format!("symlinks are not allowed in hash_paths: `{rel}`"))),
-                Some(libc::ENOTDIR) => {
-                    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                    let rc = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
-                    if rc == 0 {
-                        let st = unsafe { st.assume_init() };
-                        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-                            return Err(Fail::Denied(format!("symlinks are not allowed in hash_paths: `{rel}`")));
-                        }
-                    }
-                    Ok("missing".to_string())
-                }
-                _ => Err(Fail::Failed(format!("hash_paths `{rel}`: {err}"))),
-            };
-        }
-        dir = unsafe { File::from_raw_fd(fd) };
-    }
-    let leaf_c = CString::new(leaf).map_err(|_| Fail::Invalid("invalid path segment".into()))?;
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), leaf_c.as_ptr(), flags) };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ENOENT) => Ok("missing".to_string()),
-            Some(libc::ELOOP) => Err(Fail::Denied(format!("symlinks are not allowed in hash_paths: `{rel}`"))),
-            _ => Err(Fail::Failed(format!("hash_paths `{rel}`: {err}"))),
+        let Some(next) = crate::file_reagent::open_at_optional(&dir, part, true)? else {
+            return Ok("missing".to_string());
         };
+        dir = next;
     }
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let Some(mut file) = crate::file_reagent::open_at_optional(&dir, leaf, false)? else {
+        return Ok("missing".to_string());
+    };
     let data = crate::file_reagent::read_bounded_bytes(&mut file, MAX_HASH_FILE_BYTES, Some(auth))?;
     Ok(crate::util::sha256_hex(&data))
 }

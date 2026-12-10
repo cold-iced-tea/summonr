@@ -1,8 +1,11 @@
     use super::*;
     use crate::git_fixture::{commit, dirty, fixture, fixture_at, sh, Fixture};
+    use crate::reagents::proc::{run_bounded_as, run_bounded_kept};
     use serde_json::json;
     use std::collections::HashSet;
+    use std::process::Command;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     fn grants_all() -> Vec<crate::ritual::Grant> {
         TOOLS.iter().map(|t| reagent::need("git", t.name, &[], &[])).collect()

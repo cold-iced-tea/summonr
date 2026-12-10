@@ -6,6 +6,7 @@ pub(crate) mod git_reagent;
 pub(crate) mod http_reagent;
 pub(crate) mod lot_reagent;
 pub(crate) mod mcp_reagent;
+pub(crate) mod proc;
 pub(crate) mod sight_reagent;
 pub(crate) mod trial_reagent;
 pub(crate) mod wasm_reagent;

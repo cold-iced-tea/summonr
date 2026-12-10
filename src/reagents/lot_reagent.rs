@@ -21,7 +21,7 @@
 //! Additional sources can implement [`EntropySource`] and be appended to the
 //! source list without changing the draw algorithm or output shape.
 
-use crate::reagent::{Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
 use crate::ritual::{self, closed_obj, Env, Expr, Ty};
 use crate::util::canonical_json;
 use rand_core::{OsRng, RngCore};
@@ -307,19 +307,16 @@ impl Reagent for Lot {
         })
     }
     fn schema(&self, name: &str) -> Option<Value> {
-        match name {
-            "draw" => Some(json!({
-                "type": "object",
-                "properties": {
-                    "from": {"type": "array", "minItems": 1, "maxItems": 10000},
-                    "count": {"type": "integer", "minimum": 1, "maximum": 10000},
-                    "distinct_by": {"type": "string", "minLength": 1, "maxLength": 4096}
-                },
-                "required": ["from", "count"],
-                "additionalProperties": false
-            })),
-            _ => None,
-        }
+        (name == "draw").then(|| {
+            reagent::object_schema(
+                &[
+                    ("from", json!({"type": "array", "minItems": 1, "maxItems": 10000})),
+                    ("count", json!({"type": "integer", "minimum": 1, "maximum": 10000})),
+                    ("distinct_by", json!({"type": "string", "minLength": 1, "maxLength": 4096})),
+                ],
+                &["from", "count"],
+            )
+        })
     }
     fn authorize(
         &self,
