@@ -1,0 +1,43 @@
+# Expression basics: list literals, `in`, `+` and `count()` in conditions and
+# filter predicates, with data.path_parts, data.value and an open-ended
+# data.slice. Pure: no model, no grants.
+#
+#   summonr run examples/06-standard-library/expressions.yaml \
+#     --arg 'notes=["inbox/bug-17.md", "inbox/idea.md", "archive/bypass-3.md", "trash/bug-2.md"]' \
+#     --arg 'listed=|bug-17.md|bypass-3.md|bug-2.md|' --wait --json
+#
+#   summonr drill expression-basics against examples/06-standard-library/expressions.drill.yaml
+ritual: expression-basics
+language_version: 1
+description: Keep the listed notes from the watched folders.
+inputs:
+  notes: {type: list, schema: {type: array, items: {type: string}}}
+  listed: {type: string}
+reagents:
+  data: {select: [map, filter, path_parts, slice, value]}
+mana: {requests: 0, tool_calls: 20, items: 20, time: 5s}
+steps:
+  - id: parts
+    operation: data.map
+    arguments:
+      values: "${inputs.notes}"
+      operation: data.path_parts
+      arguments: {path: "${item}"}
+  - id: kept
+    operation: data.filter
+    arguments:
+      values: "${steps.parts.output}"
+      predicate: 'item.parent in ["inbox", "archive"] and "|" + item.leaf + "|" in params.listed'
+      params: {listed: "${inputs.listed}"}
+  - if: count(steps.kept) > 0 and steps.kept != []
+    then:
+      - id: later
+        operation: data.slice
+        arguments: {values: "${steps.kept.output}", start: 1}
+      - id: summary
+        operation: data.value
+        arguments:
+          value: {first: "${steps.kept.output.0.leaf}", later: "${steps.later.output}"}
+return:
+  kept: "${steps.kept.output}"
+  summary: "${steps.summary.output}"

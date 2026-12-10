@@ -1123,7 +1123,7 @@ impl Run {
                 Step::Each(s) => self.each(s, step_idx, scope)?,
                 Step::If(s) => {
                     let cond_tainted = scope.expr_is_model_tainted(&s.condition);
-                    let taken = ritual::eval(&s.condition, scope)
+                    let taken = ritual::eval_with_limit(&s.condition, scope, self.core.cfg.data_bytes())
                         .map_err(Fail::Failed)?
                         .as_bool()
                         .ok_or_else(|| Fail::Failed("a condition must be boolean".into()))?;
@@ -2002,7 +2002,7 @@ impl Run {
                 inner: scope,
                 output: &output,
             };
-            abstained = ritual::eval_condition(cond, &env)
+            abstained = ritual::eval_condition_with_limit(cond, &env, self.core.cfg.data_bytes())
                 .map_err(|e| Fail::Failed(format!("step {sid} abstain_if: {e}")))?;
             if abstained {
                 self.emit(

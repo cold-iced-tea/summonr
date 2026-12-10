@@ -895,8 +895,8 @@ pub use diff::{
 };
 
 pub use expr::{
-    compare_values, descend, eval, eval_condition, expr_refs, parse_expr, validate_distinct_by,
-    values_equal, Env, Expr,
+    compare_values, descend, eval, eval_condition, eval_condition_with_limit, eval_with_limit,
+    expr_refs, parse_expr, show, validate_distinct_by, values_equal, Env, Expr,
 };
 pub use inputs::{
     check_schema, coerce, expand_schema, resolve_authority_inputs, resolve_inputs,

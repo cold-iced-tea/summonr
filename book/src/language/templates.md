@@ -17,6 +17,8 @@ Summonr distinguishes two forms:
    ```
 2. **Mixed template (`"prefix ${ref} suffix"`)** — when literal text and one or more `${ref}` appear together, each reference is formatted as text and concatenated into a `string`.
 
+Mixed templates already concatenate in arguments; `+` is for [expressions](expressions.md#joining-strings-with-), where there are no templates.
+
 ## No silent stringification in mixed templates
 
 In a mixed template, every `${ref}` must resolve to a **scalar**: `string`, `integer`, `decimal`, or `boolean`.

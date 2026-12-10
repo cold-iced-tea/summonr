@@ -125,6 +125,269 @@ steps:
     }
 
     #[test]
+    fn lists_in_plus_and_count_evaluate() {
+        let env = E(json!({"item": {"kind": "bug", "n": 2, "path": "a/b", "flag": true}, "params": {"files": "|a/b|c|"},
+                           "steps": {"stale": {"output": []}, "x": {"output": ["a"]}}}));
+        let t = |src: &str| eval(&parse_expr(src).unwrap(), &env).unwrap();
+        assert_eq!(t(r#"item.kind in ["bug", "bypass"]"#), json!(true));
+        assert_eq!(t(r#"item.kind in ["ok"]"#), json!(false));
+        assert_eq!(t("2.0 in [1, item.n]"), json!(true));
+        assert_eq!(t(r#""|" + item.path + "|" in params.files"#), json!(true));
+        assert_eq!(t(r#""x" + "y" + "z""#), json!("xyz"));
+        assert_eq!(t("steps.stale.output == []"), json!(true));
+        assert_eq!(t("steps.x.output != []"), json!(true));
+        assert_eq!(t("[item.n, [1]]"), json!([2, [1]]));
+        assert_eq!(t("count(steps.x.output) > 0"), json!(true));
+        assert_eq!(t("count(item)"), json!(4));
+        assert_eq!(t("count('é🙂')"), json!(2));
+        assert_eq!(t("not item.kind in ['bug'] or 1 in []"), json!(false));
+        // Exponents still lex as numbers; `+` elsewhere is the operator.
+        assert_eq!(t("1e+3 == 1000"), json!(true));
+        let err = |src: &str| eval(&parse_expr(src).unwrap(), &env).unwrap_err();
+        assert!(err("item.n + 1 == 3").contains("for numbers use data.arithmetic"));
+        assert!(err("item.kind + item.flag == 'x'").contains("`+` joins strings only; `item.flag` is a boolean"));
+        assert!(err("item.n in item.kind").contains("`in` on a string needs a string on the left"));
+        assert!(err("'a' in item.n").contains("`in` needs a list or a string on the right"));
+        assert!(err("count(item.n) > 0").contains("`count` takes a list, an object or a string"));
+        let msg = err(r#"contains(steps.x.output, "a")"#);
+        assert!(msg.starts_with(r#"for list membership write `"a" in steps.x.output`"#), "{msg}");
+        // Wrong guesses name the right form when parsing.
+        let perr = |src: &str| parse_expr(src).unwrap_err();
+        assert!(perr("item.n - 1 > 0").contains("for numbers use data.arithmetic"));
+        assert!(perr("item.n * 2 > 0").contains("for numbers use data.arithmetic"));
+        // `x not in y` is `not (x in y)`, binding like `in`.
+        assert_eq!(parse_expr("item.kind not in ['bug']").unwrap(), parse_expr("not (item.kind in ['bug'])").unwrap());
+        assert_eq!(t("item.kind not in ['bug'] or 'x' not in item.kind"), json!(true));
+        assert_eq!(t("item.kind not in []"), json!(true));
+        assert_eq!(t(r#""|" + item.path + "|" not in params.files"#), json!(false));
+        assert!(err("'a' not in item.n").contains("`in` needs a list or a string on the right"));
+        assert!(perr("len(item) > 0").contains("did you mean `count`?"));
+        assert!(perr("[1, 2").contains("missing `]`"));
+        assert!(parse_expr("item in").is_err());
+        let mut refs = Vec::new();
+        expr_refs(&parse_expr("[item.a] != [] and item.b + 'x' in params.c").unwrap(), &mut refs);
+        assert_eq!(refs.len(), 3, "{refs:?}");
+    }
+
+    #[test]
+    fn expression_caps_hold_for_lists_and_plus() {
+        // Deeply nested list literals hit the token cap before any recursion matters.
+        let deep = format!("{}1{} == 1", "[".repeat(200), "]".repeat(200));
+        assert!(parse_expr(&deep).unwrap_err().contains("256 tokens"));
+        let nested = format!("{}1{} != []", "[".repeat(100), "]".repeat(100));
+        assert!(parse_expr(&nested).is_ok());
+        // `+` cannot build text past the data limit.
+        let big = "x".repeat(600_000);
+        let env = E(json!({"item": big}));
+        let e = parse_expr("item + item == ''").unwrap();
+        let msg = eval_with_limit(&e, &env, 1 << 20).unwrap_err();
+        assert!(msg.contains("text built with `+`") && msg.contains("limits.data_bytes"), "{msg}");
+        assert!(eval_with_limit(&e, &env, 2 << 20).is_ok());
+        // A list literal is capped by total size as it is built: 125 copies of a
+        // large item never materialise.
+        let many = format!("[{}] == []", vec!["item"; 125].join(", "));
+        let e = parse_expr(&many).unwrap();
+        let msg = eval_with_limit(&e, &env, 1 << 20).unwrap_err();
+        assert!(msg.contains("list built with `[...]`") && msg.contains("limits.data_bytes"), "{msg}");
+        // Nested lists count toward their parent.
+        let nested = parse_expr("[[item], [item]] == []").unwrap();
+        assert!(eval_with_limit(&nested, &env, 1 << 20).unwrap_err().contains("list built with `[...]`"));
+        assert!(eval_with_limit(&parse_expr("[[item]] == []").unwrap(), &env, 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn plus_in_a_filter_predicate_is_capped_per_item() {
+        // 10,000 items whose predicate builds strings: each joined string is capped by
+        // the data limit, so the predicate cannot grow memory without bound.
+        let values: Vec<String> = (0..10_000).map(|i| format!("v{i}")).collect();
+        let args = json!({"values": values, "predicate": r#""|" + item + "|" in params.s"#, "params": {"s": "|v7|v9999|"}});
+        let out = summonr_ritual::stdlib::collection_with_limit("filter", &args, None, 1 << 20).unwrap();
+        assert_eq!(out, json!(["v7", "v9999"]));
+        let big = "y".repeat(40_000);
+        let args = json!({"values": [big.clone(), big], "predicate": "item + item + item != ''"});
+        let err = summonr_ritual::stdlib::collection_with_limit("filter", &args, None, 65_536).unwrap_err();
+        assert!(format!("{err:?}").contains("text built with `+`"), "{err:?}");
+    }
+
+    #[test]
+    fn lists_in_plus_and_count_are_checked_statically() {
+        let ok = parse_file(
+            r#"
+ritual: r
+inputs:
+  kinds: {type: list, schema: {type: array, items: {type: string}}}
+  name: {type: string}
+reagents:
+  data: {select: [assert, filter]}
+steps:
+  - id: hit
+    operation: data.filter
+    arguments:
+      values: "${inputs.kinds}"
+      predicate: 'item in ["bug", "bypass"] and "|" + item + "|" in params.name'
+      params: {name: "${inputs.name}"}
+  - if: count(steps.hit) > 0 and steps.hit != [] and inputs.name in inputs.kinds
+    then:
+      - {id: a, operation: data.assert, arguments: {condition: true}}
+"#,
+        )
+        .unwrap();
+        let (_, warnings) = validate_with_warnings(&ok, &no_ritual, &crate::reagent::tool, 3).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let errs = validate_yaml(
+            r#"
+ritual: r
+inputs:
+  kinds: {type: list, schema: {type: array, items: {type: string}}}
+  n: {type: integer}
+reagents:
+  data: {select: [assert]}
+steps:
+  - if: inputs.n + 1 > 2
+    then: [{id: a, operation: data.assert, arguments: {condition: true}}]
+  - if: contains(inputs.kinds, "bug")
+    then: [{id: b, operation: data.assert, arguments: {condition: true}}]
+  - if: inputs.n in inputs.kinds
+    then: [{id: c, operation: data.assert, arguments: {condition: true}}]
+  - if: '"a" in inputs.n'
+    then: [{id: d, operation: data.assert, arguments: {condition: true}}]
+  - if: count(inputs.n) > 0
+    then: [{id: e, operation: data.assert, arguments: {condition: true}}]
+  - if: inputs.n not in inputs.kinds
+    then: [{id: g, operation: data.assert, arguments: {condition: true}}]
+  - if: count(inputs.kinds) + "x" == "1"
+    then: [{id: f, operation: data.assert, arguments: {condition: true}}]
+"#,
+        )
+        .unwrap_err();
+        let has = |s: &str| errs.iter().any(|e| e.contains(s));
+        assert!(has("`+` joins strings only; for numbers use data.arithmetic"), "{errs:?}");
+        assert!(has(r#"for list membership write `"bug" in inputs.kinds`; `contains` takes strings"#), "{errs:?}");
+        assert!(has("`inputs.n` has type integer and can never be in list of string"), "{errs:?}");
+        assert!(has("`in` needs a list or a string on the right; `inputs.n` has type integer"), "{errs:?}");
+        assert!(has("`count` takes a list, an object or a string; `inputs.n` has type integer"), "{errs:?}");
+        assert_eq!(errs.iter().filter(|e| e.contains("can never be in list of string")).count(), 2, "{errs:?}");
+        assert_eq!(errs.len(), 7, "{errs:?}");
+    }
+
+    #[test]
+    fn unknown_arguments_name_what_the_operation_takes() {
+        let errs = validate_yaml(
+            r#"
+ritual: r
+inputs:
+  name: {type: string}
+reagents:
+  data: {select: [starts_with, slice, lines]}
+steps:
+  - id: s
+    operation: data.starts_with
+    arguments: {value: "${inputs.name}", prefix: "x"}
+  - id: l
+    operation: data.slice
+    arguments: {values: [1, 2], start: 0, ends: 1}
+  - id: n
+    operation: data.lines
+    arguments: {txt: "a", from: 1}
+  - id: p
+    operation: data.starts_with
+    arguments: {prefix: "x"}
+"#,
+        )
+        .unwrap_err();
+        let has = |s: &str| errs.iter().any(|e| e.contains(s));
+        assert!(has(r#"unknown argument "value"; data.starts_with takes text, prefix; did you mean "text"?"#), "{errs:?}");
+        assert!(has(r#"unknown argument "ends"; data.slice takes values, start; optional: end; did you mean "end"?"#), "{errs:?}");
+        assert!(has(r#"unknown arguments "from", "txt"; data.lines takes text; optional: number_from; did you mean "text" for "txt"?"#), "{errs:?}");
+        assert!(has(r#"step p: missing required argument "text"; data.starts_with takes text, prefix"#), "{errs:?}");
+        // A missing argument alone still lists what the operation takes.
+        let errs = validate_yaml(
+            "ritual: r\nreagents:\n  data: {select: [trim]}\nsteps:\n  - {id: t, operation: data.trim, arguments: {}}\n",
+        )
+        .unwrap_err();
+        assert!(errs.iter().any(|e| e.ends_with(r#"missing required argument "text"; data.trim takes text"#)), "{errs:?}");
+    }
+
+    #[test]
+    fn value_and_path_parts_carry_model_taint_to_write_targets() {
+        let base = r#"
+ritual: taint
+model: mock/keyword
+reagents:
+  data: {select: [OP]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {p: {type: string}}, required: [p]}}
+  - id: shaped
+    operation: data.OP
+    arguments: ARGS
+  - id: w
+    operation: file.write_text
+    arguments: {root: /tmp/notes, path: "PATH", text: "ok"}
+"#;
+        for (op, args, path) in [
+            ("path_parts", r#"{path: "${steps.ask.output.p}"}"#, "${steps.shaped.output.leaf}"),
+            ("value", r#"{value: {p: "${steps.ask.output.p}"}}"#, "${steps.shaped.output.p}"),
+            ("value", r#"{value: "${steps.ask.output.p}"}"#, "${steps.shaped.output}"),
+        ] {
+            let src = base.replace("OP", op).replace("ARGS", args).replace("PATH", path);
+            let errs = prepare_and_validate_yaml(&src).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("the write target depends on model output")),
+                "{op} {args}: {errs:?}"
+            );
+            let open = src.replace("operation: file.write_text", "operation: file.write_text\n    open_target: true");
+            prepare_and_validate_yaml(&open).unwrap();
+        }
+        // A literal through data.value is not tainted.
+        let clean = base
+            .replace("OP", "value")
+            .replace("ARGS", r#"{value: {p: "notes.md"}}"#)
+            .replace("PATH", "${steps.shaped.output.p}");
+        prepare_and_validate_yaml(&clean).unwrap();
+    }
+
+    #[test]
+    fn new_expression_forms_carry_model_taint_through_branches() {
+        // A value made inside a branch whose condition reads model output is
+        // model-derived, whichever new form the condition uses.
+        let base = r#"
+ritual: branch
+model: mock/keyword
+reagents:
+  data: {select: [value]}
+  file: {select: [write_text]}
+requires:
+  - {reagent: file, action: write_text, on: {root: /tmp/notes}}
+steps:
+  - id: ask
+    model: {prompt: "p", schema: {type: object, properties: {p: {type: string}}, required: [p]}}
+  - if: 'COND'
+    then:
+      - id: name
+        operation: data.value
+        arguments: {value: notes.md}
+      - id: w
+        operation: file.write_text
+        arguments: {root: /tmp/notes, path: "${steps.name.output}", text: "ok"}
+"#;
+        for cond in [
+            r#"steps.ask.output.p + "x" == "yx""#,
+            r#"steps.ask.output.p in ["a", "b"]"#,
+            r#""a" in [steps.ask.output.p]"#,
+            r#"count(steps.ask.output.p) > 0"#,
+            r#"steps.ask.output.p not in ["a", "b"]"#,
+        ] {
+            let errs = prepare_and_validate_yaml(&base.replace("COND", cond)).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains("the write target depends on model output")), "{cond}: {errs:?}");
+        }
+        prepare_and_validate_yaml(&base.replace("COND", r#""a" + "b" in ["ab"]"#)).unwrap();
+    }
+
+    #[test]
     fn coalesce_with_a_non_null_element_is_not_nullable() {
         let def = parse_file(
             r#"

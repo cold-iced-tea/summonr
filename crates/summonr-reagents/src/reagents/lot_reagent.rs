@@ -169,10 +169,22 @@ impl Env for ItemEnv {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn draw_with_sources(
     args: &Value,
     run_id: &str,
     sources: &[&dyn EntropySource],
+) -> Result<Value, Fail> {
+    draw_with_limit(args, run_id, sources, crate::stdlib::DEFAULT_DATA_BYTES)
+}
+
+/// Draw with `limit` (the owner's `limits.data_bytes`) bounding each
+/// `distinct_by` key and the total bytes of distinct keys kept for the pool.
+pub(crate) fn draw_with_limit(
+    args: &Value,
+    run_id: &str,
+    sources: &[&dyn EntropySource],
+    limit: usize,
 ) -> Result<Value, Fail> {
     let from = args["from"]
         .as_array()
@@ -223,14 +235,25 @@ pub(crate) fn draw_with_sources(
         }
         Some((expr_src, expr)) => {
             let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            let mut key_bytes = 0usize;
             for (idx, item) in from.iter().enumerate() {
                 let env = ItemEnv(json!({"item": item, "index": idx}));
-                let key_val = ritual::eval(&expr, &env).map_err(|e| {
+                let key_val = ritual::eval_with_limit(&expr, &env, limit).map_err(|e| {
                     Fail::Invalid(format!(
                         "lot.draw `distinct_by` failed on item {idx}: {e}"
                     ))
                 })?;
                 let key = canonical_json(&key_val);
+                if !groups.contains_key(&key) {
+                    key_bytes = key_bytes.saturating_add(key.len());
+                    if key_bytes > limit {
+                        return Err(Fail::Invalid(crate::stdlib::data_limit_error(
+                            &format!("the distinct keys of lot.draw `distinct_by` (`{expr_src}`)"),
+                            key_bytes,
+                            limit,
+                        )));
+                    }
+                }
                 groups.entry(key).or_default().push(idx);
             }
             if groups.len() < count {
@@ -321,7 +344,12 @@ impl Reagent for Lot {
     ) -> Result<Value, Fail> {
         self.authorize(root, name, args, auth)?;
         match name {
-            "draw" => draw_with_sources(args, auth.summon_id.unwrap_or("direct"), DEFAULT_SOURCES),
+            "draw" => {
+                let limit = auth
+                    .config
+                    .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes);
+                draw_with_limit(args, auth.summon_id.unwrap_or("direct"), DEFAULT_SOURCES, limit)
+            }
             other => Err(Fail::Failed(format!("reagent `lot` has no tool `{other}`"))),
         }
     }
@@ -331,6 +359,23 @@ impl Reagent for Lot {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn distinct_by_keys_are_capped_by_the_owner_data_limit() {
+        let big = "k".repeat(30_000);
+        let from: Vec<Value> = (0..10).map(|i| json!({"s": format!("{i}{big}")})).collect();
+        let args = json!({"from": from, "count": 2, "distinct_by": "[item.s, item.s]"});
+        // Each key is about 60 KB; ten distinct keys exceed a 64 KiB limit in total.
+        let err = draw_with_limit(&args, "sm-1", DEFAULT_SOURCES, 65_536).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("distinct keys of lot.draw `distinct_by`") && msg.contains("limits.data_bytes"), "{msg}");
+        // The owner's larger limit is the one applied.
+        draw_with_limit(&args, "sm-1", DEFAULT_SOURCES, 1 << 20).unwrap();
+        // A single key past the limit is refused while it is built.
+        let wide = json!({"from": from, "count": 2, "distinct_by": "[item.s, item.s, item.s]"});
+        let msg = format!("{:?}", draw_with_limit(&wide, "sm-1", DEFAULT_SOURCES, 65_536).unwrap_err());
+        assert!(msg.contains("list built with `[...]`"), "{msg}");
+    }
 
     fn pool() -> Value {
         json!([

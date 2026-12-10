@@ -11,10 +11,17 @@ pub enum Expr {
     Ne(Box<Expr>, Box<Expr>),
     Order(Box<Expr>, Box<Expr>, Compare),
     Call(Func, Vec<Expr>),
+    /// `[a, b]`: a list of any expressions.
+    List(Vec<Expr>),
+    /// `x in LIST` (element equality) or `x in STRING` (substring).
+    In(Box<Expr>, Box<Expr>),
+    /// `a + b`: string concatenation; both sides must be strings.
+    Concat(Box<Expr>, Box<Expr>),
 }
 
-/// The functions an expression may call: pure, bounded string helpers. None
-/// converts its arguments; a non-string argument is an error.
+/// The functions an expression may call: pure, bounded helpers. None converts
+/// its arguments: the string helpers take strings only, and `count` takes a
+/// list, an object or a string.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Func {
     Lower,
@@ -23,7 +30,12 @@ pub enum Func {
     Contains,
     StartsWith,
     EndsWith,
+    Count,
 }
+
+const FUNCTIONS: &str = "lower, upper, trim, contains, starts_with, ends_with and count";
+const FUNCTION_NAMES: [&str; 7] =
+    ["lower", "upper", "trim", "contains", "starts_with", "ends_with", "count"];
 
 impl Func {
     fn named(name: &str) -> Option<Func> {
@@ -34,6 +46,7 @@ impl Func {
             "contains" => Func::Contains,
             "starts_with" => Func::StartsWith,
             "ends_with" => Func::EndsWith,
+            "count" => Func::Count,
             _ => return None,
         })
     }
@@ -45,32 +58,51 @@ impl Func {
             Func::Contains => "contains",
             Func::StartsWith => "starts_with",
             Func::EndsWith => "ends_with",
+            Func::Count => "count",
         }
     }
     pub fn arity(self) -> usize {
         match self {
-            Func::Lower | Func::Upper | Func::Trim => 1,
+            Func::Lower | Func::Upper | Func::Trim | Func::Count => 1,
             Func::Contains | Func::StartsWith | Func::EndsWith => 2,
         }
     }
-    /// True when the function returns a boolean, false when a string.
+    /// True when the function returns a boolean, false when a string or
+    /// (for `count`) an integer.
     pub fn returns_bool(self) -> bool {
         self.arity() == 2
     }
-    fn apply(self, args: &[Value]) -> Result<Value, String> {
+    fn apply(self, args: &[Value], src: &[Expr]) -> Result<Value, String> {
+        if self == Func::Count {
+            // Exactly `data.count`: list length, object key count, or the
+            // number of Unicode scalar values in a string.
+            return Ok(match &args[0] {
+                Value::Array(a) => Value::from(a.len()),
+                Value::Object(m) => Value::from(m.len()),
+                Value::String(s) => Value::from(s.chars().count()),
+                other => {
+                    return Err(format!(
+                        "`count` takes a list, an object or a string; `{}` is {}",
+                        show(&src[0]),
+                        kind_of(other)
+                    ))
+                }
+            });
+        }
         let mut s = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             match a {
                 Value::String(x) => s.push(x.as_str()),
+                Value::Array(_) if self == Func::Contains && i == 0 => {
+                    return Err(contains_on_list(&src[0], &src[1]));
+                }
                 other => {
-                    let kind = match other {
-                        Value::Null => "null",
-                        Value::Bool(_) => "a boolean",
-                        Value::Number(_) => "a number",
-                        Value::Array(_) => "a list",
-                        _ => "an object",
-                    };
-                    return Err(format!("argument {} of `{}` must be a string, found {kind}", i + 1, self.name()));
+                    return Err(format!(
+                        "argument {} of `{}` must be a string, found {}",
+                        i + 1,
+                        self.name(),
+                        kind_of(other)
+                    ));
                 }
             }
         }
@@ -81,6 +113,7 @@ impl Func {
             Func::Contains => Value::Bool(s[0].contains(s[1])),
             Func::StartsWith => Value::Bool(s[0].starts_with(s[1])),
             Func::EndsWith => Value::Bool(s[0].ends_with(s[1])),
+            Func::Count => unreachable!("handled above"),
         })
     }
 }
@@ -103,7 +136,21 @@ enum Tok {
     Ne,
     Open,
     Close,
+    LBracket,
+    RBracket,
     Comma,
+    Plus,
+}
+
+pub(crate) const NO_ARITHMETIC: &str = "for numbers use data.arithmetic";
+
+/// The error for `contains(LIST, x)`: `contains` is a string helper.
+pub(crate) fn contains_on_list(list: &Expr, needle: &Expr) -> String {
+    format!(
+        "for list membership write `{} in {}`; `contains` takes strings",
+        show(needle),
+        show(list)
+    )
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -120,8 +167,17 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         } else if c == ')' {
             out.push(Tok::Close);
             i += 1;
+        } else if c == '[' {
+            out.push(Tok::LBracket);
+            i += 1;
+        } else if c == ']' {
+            out.push(Tok::RBracket);
+            i += 1;
         } else if c == ',' {
             out.push(Tok::Comma);
+            i += 1;
+        } else if c == '+' {
+            out.push(Tok::Plus);
             i += 1;
         } else if c == '=' && chars.get(i + 1) == Some(&'=') {
             out.push(Tok::Eq);
@@ -156,8 +212,12 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         {
             let start = i;
             i += 1;
+            // A sign inside a number belongs to an exponent (`1e-3`); any
+            // other `+` is the concatenation operator.
             while i < chars.len()
-                && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | 'e' | 'E' | '+' | '-'))
+                && (chars[i].is_ascii_digit()
+                    || matches!(chars[i], '.' | 'e' | 'E')
+                    || (matches!(chars[i], '+' | '-') && matches!(chars[i - 1], 'e' | 'E')))
             {
                 i += 1;
             }
@@ -175,6 +235,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             out.push(Tok::Word(chars[start..i].iter().collect()));
+        } else if matches!(c, '-' | '*' | '/' | '%') {
+            return Err(format!("`{c}` is not an expression operator; {NO_ARITHMETIC}"));
         } else {
             return Err(format!("unexpected `{c}` in `{src}`"));
         }
@@ -215,23 +277,42 @@ impl P {
         self.cmp()
     }
     fn cmp(&mut self) -> Result<Expr, String> {
-        let l = self.atom()?;
+        let l = self.sum()?;
         match self.t.get(self.i) {
             Some(Tok::Eq) => {
                 self.i += 1;
-                Ok(Expr::Eq(Box::new(l), Box::new(self.atom()?)))
+                Ok(Expr::Eq(Box::new(l), Box::new(self.sum()?)))
             }
             Some(Tok::Ne) => {
                 self.i += 1;
-                Ok(Expr::Ne(Box::new(l), Box::new(self.atom()?)))
+                Ok(Expr::Ne(Box::new(l), Box::new(self.sum()?)))
             }
             Some(Tok::Order(op)) => {
                 let op = *op;
                 self.i += 1;
-                Ok(Expr::Order(Box::new(l), Box::new(self.atom()?), op))
+                Ok(Expr::Order(Box::new(l), Box::new(self.sum()?), op))
+            }
+            Some(Tok::Word(w)) if w == "in" => {
+                self.i += 1;
+                Ok(Expr::In(Box::new(l), Box::new(self.sum()?)))
+            }
+            Some(Tok::Word(w)) if w == "not" && self.t.get(self.i + 1) == Some(&Tok::Word("in".into())) => {
+                // `x not in y` is `not (x in y)`, with the same types and errors.
+                self.i += 2;
+                let r = self.sum()?;
+                Ok(Expr::Not(Box::new(Expr::In(Box::new(l), Box::new(r)))))
             }
             _ => Ok(l),
         }
+    }
+    /// `a + b + c`: left-associative, tighter than comparisons and `in`.
+    fn sum(&mut self) -> Result<Expr, String> {
+        let mut l = self.atom()?;
+        while self.t.get(self.i) == Some(&Tok::Plus) {
+            self.i += 1;
+            l = Expr::Concat(Box::new(l), Box::new(self.atom()?));
+        }
+        Ok(l)
     }
     fn atom(&mut self) -> Result<Expr, String> {
         let t = self.t.get(self.i).cloned().ok_or("expression ends early")?;
@@ -243,10 +324,16 @@ impl P {
                 "true" => Expr::Lit(Value::Bool(true)),
                 "false" => Expr::Lit(Value::Bool(false)),
                 "null" => Expr::Lit(Value::Null),
-                "and" | "or" | "not" => return Err(format!("misplaced `{w}`")),
+                "and" | "or" | "not" | "in" => return Err(format!("misplaced `{w}`")),
                 _ if self.t.get(self.i) == Some(&Tok::Open) => {
                     let f = Func::named(&w).ok_or_else(|| {
-                        format!("unknown function `{w}`; expressions offer lower, upper, trim, contains, starts_with and ends_with")
+                        let hint = match w.as_str() {
+                            "len" | "length" | "size" => Some("count"),
+                            _ => summonr_proto::util::did_you_mean(&w, FUNCTION_NAMES.into_iter()),
+                        }
+                        .map(|f| format!("; did you mean `{f}`?"))
+                        .unwrap_or_default();
+                        format!("unknown function `{w}`; expressions offer {FUNCTIONS}{hint}")
                     })?;
                     self.i += 1;
                     let mut args = Vec::new();
@@ -277,6 +364,22 @@ impl P {
                 self.i += 1;
                 e
             }
+            Tok::LBracket => {
+                let mut items = Vec::new();
+                if self.t.get(self.i) != Some(&Tok::RBracket) {
+                    loop {
+                        items.push(self.or()?);
+                        match self.t.get(self.i) {
+                            Some(Tok::Comma) => self.i += 1,
+                            Some(Tok::RBracket) => break,
+                            _ => return Err("missing `]` after the elements of a list".into()),
+                        }
+                    }
+                }
+                self.i += 1;
+                Expr::List(items)
+            }
+            Tok::Plus => return Err("`+` needs a string on each side".into()),
             other => return Err(format!("unexpected {other:?}")),
         })
     }
@@ -303,11 +406,13 @@ pub fn expr_refs(e: &Expr, out: &mut Vec<Vec<String>>) {
         Expr::Lit(_) => {}
         Expr::Ref(p) => out.push(p.clone()),
         Expr::Not(a) => expr_refs(a, out),
-        Expr::Call(_, args) => args.iter().for_each(|a| expr_refs(a, out)),
+        Expr::Call(_, args) | Expr::List(args) => args.iter().for_each(|a| expr_refs(a, out)),
         Expr::And(a, b)
         | Expr::Or(a, b)
         | Expr::Eq(a, b)
         | Expr::Ne(a, b)
+        | Expr::In(a, b)
+        | Expr::Concat(a, b)
         | Expr::Order(a, b, _) => {
             expr_refs(a, out);
             expr_refs(b, out);
@@ -326,27 +431,124 @@ fn as_bool(v: Value, what: &str) -> Result<bool, String> {
     }
 }
 
+/// A size never smaller than `v`'s encoded JSON text bytes (escapes only add).
+pub(crate) fn encoded_size_floor(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(a) => a
+            .iter()
+            .fold(2 + a.len().saturating_sub(1), |acc, x| acc.saturating_add(encoded_size_floor(x))),
+        Value::Object(m) => m.iter().fold(2 + m.len().saturating_sub(1), |acc, (k, x)| {
+            acc.saturating_add(k.len() + 3).saturating_add(encoded_size_floor(x))
+        }),
+    }
+}
+
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Evaluate with the default `limits.data_bytes` cap on text built by `+`.
 pub fn eval(e: &Expr, env: &dyn Env) -> Result<Value, String> {
+    eval_with_limit(e, env, summonr_proto::config::DEFAULT_DATA_BYTES)
+}
+
+/// Evaluate an expression. Text built with `+` may not exceed `limit` bytes
+/// (the owner's `limits.data_bytes`), like `data.join`.
+pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, String> {
+    let eval = |x: &Expr| eval_with_limit(x, env, limit);
     Ok(match e {
         Expr::Lit(v) => v.clone(),
         Expr::Ref(p) => env.lookup(p)?,
-        Expr::Not(a) => Value::Bool(!as_bool(eval(a, env)?, "operand of `not`")?),
+        Expr::Not(a) => Value::Bool(!as_bool(eval(a)?, "operand of `not`")?),
         Expr::Call(f, args) => {
-            let vals = args.iter().map(|a| eval(a, env)).collect::<Result<Vec<_>, _>>()?;
-            f.apply(&vals)?
+            let vals = args.iter().map(eval).collect::<Result<Vec<_>, _>>()?;
+            f.apply(&vals, args)?
+        }
+        Expr::List(items) => {
+            // Checked element by element, so a list of large values is refused
+            // before it is built, not after.
+            let mut out = Vec::with_capacity(items.len());
+            let mut size = 2usize;
+            for item in items {
+                let v = eval(item)?;
+                size = size.saturating_add(encoded_size_floor(&v) + 1);
+                if size > limit {
+                    return Err(crate::stdlib::data_limit_error("list built with `[...]`", size, limit));
+                }
+                out.push(v);
+            }
+            Value::Array(out)
+        }
+        Expr::In(a, b) => {
+            let (needle, hay) = (eval(a)?, eval(b)?);
+            match (&needle, &hay) {
+                (_, Value::Array(items)) => Value::Bool(items.iter().any(|x| values_equal(&needle, x))),
+                (Value::String(n), Value::String(h)) => Value::Bool(h.contains(n.as_str())),
+                (_, Value::String(_)) => {
+                    return Err(format!(
+                        "`in` on a string needs a string on the left; `{}` is {}",
+                        show(a),
+                        kind_of(&needle)
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "`in` needs a list or a string on the right; `{}` is {}",
+                        show(b),
+                        kind_of(&hay)
+                    ))
+                }
+            }
+        }
+        Expr::Concat(a, b) => {
+            let (l, r) = (eval(a)?, eval(b)?);
+            match (&l, &r) {
+                (Value::String(l), Value::String(r)) => {
+                    let len = l.len().saturating_add(r.len());
+                    // The encoded JSON is at least the text plus its quotes.
+                    if len.saturating_add(2) > limit {
+                        return Err(crate::stdlib::data_limit_error(
+                            "text built with `+`",
+                            len.saturating_add(2),
+                            limit,
+                        ));
+                    }
+                    Value::String(format!("{l}{r}"))
+                }
+                (Value::Number(_), _) | (_, Value::Number(_)) => {
+                    return Err(format!("`+` joins strings only; {NO_ARITHMETIC}"))
+                }
+                _ => {
+                    let (bad, v) = if l.is_string() { (b, &r) } else { (a, &l) };
+                    return Err(format!(
+                        "`+` joins strings only; `{}` is {}",
+                        show(bad),
+                        kind_of(v)
+                    ));
+                }
+            }
         }
         Expr::And(a, b) => Value::Bool(
-            as_bool(eval(a, env)?, "operand of `and`")?
-                && as_bool(eval(b, env)?, "operand of `and`")?,
+            as_bool(eval(a)?, "operand of `and`")? && as_bool(eval(b)?, "operand of `and`")?,
         ),
         Expr::Or(a, b) => Value::Bool(
-            as_bool(eval(a, env)?, "operand of `or`")?
-                || as_bool(eval(b, env)?, "operand of `or`")?,
+            as_bool(eval(a)?, "operand of `or`")? || as_bool(eval(b)?, "operand of `or`")?,
         ),
-        Expr::Eq(a, b) => Value::Bool(values_equal(&eval(a, env)?, &eval(b, env)?)),
-        Expr::Ne(a, b) => Value::Bool(!values_equal(&eval(a, env)?, &eval(b, env)?)),
+        Expr::Eq(a, b) => Value::Bool(values_equal(&eval(a)?, &eval(b)?)),
+        Expr::Ne(a, b) => Value::Bool(!values_equal(&eval(a)?, &eval(b)?)),
         Expr::Order(a, b, op) => {
-            let (a, b) = (eval(a, env)?, eval(b, env)?);
+            let (a, b) = (eval(a)?, eval(b)?);
             let order = compare_values(&a, &b)?;
             Value::Bool(match op {
                 Compare::Lt => order.is_lt(),
@@ -411,7 +613,58 @@ pub fn compare_values(a: &Value, b: &Value) -> Result<std::cmp::Ordering, String
 }
 
 pub fn eval_condition(src: &str, env: &dyn Env) -> Result<bool, String> {
-    as_bool(eval(&parse_expr(src)?, env)?, "a condition")
+    eval_condition_with_limit(src, env, summonr_proto::config::DEFAULT_DATA_BYTES)
+}
+
+pub fn eval_condition_with_limit(src: &str, env: &dyn Env, limit: usize) -> Result<bool, String> {
+    as_bool(eval_with_limit(&parse_expr(src)?, env, limit)?, "a condition")
+}
+
+/// Expression source for `e`, as an agent would write it, for error messages.
+pub fn show(e: &Expr) -> String {
+    // Binding strength: a child that binds looser than its place is parenthesised.
+    fn level(e: &Expr) -> u8 {
+        match e {
+            Expr::Or(..) => 0,
+            Expr::And(..) => 1,
+            Expr::Not(..) => 2,
+            Expr::Eq(..) | Expr::Ne(..) | Expr::Order(..) | Expr::In(..) => 3,
+            Expr::Concat(..) => 4,
+            Expr::Lit(_) | Expr::Ref(_) | Expr::Call(..) | Expr::List(_) => 5,
+        }
+    }
+    fn at(e: &Expr, min: u8) -> String {
+        if level(e) < min {
+            format!("({})", show(e))
+        } else {
+            show(e)
+        }
+    }
+    let list = |xs: &[Expr]| xs.iter().map(show).collect::<Vec<_>>().join(", ");
+    match e {
+        Expr::Lit(Value::String(s)) if !s.contains('"') => format!("\"{s}\""),
+        Expr::Lit(Value::String(s)) => format!("'{s}'"),
+        Expr::Lit(v) => v.to_string(),
+        Expr::Ref(p) => p.join("."),
+        Expr::Not(a) => format!("not {}", at(a, 2)),
+        Expr::And(a, b) => format!("{} and {}", at(a, 1), at(b, 2)),
+        Expr::Or(a, b) => format!("{} or {}", at(a, 0), at(b, 1)),
+        Expr::Eq(a, b) => format!("{} == {}", at(a, 4), at(b, 4)),
+        Expr::Ne(a, b) => format!("{} != {}", at(a, 4), at(b, 4)),
+        Expr::In(a, b) => format!("{} in {}", at(a, 4), at(b, 4)),
+        Expr::Order(a, b, op) => {
+            let op = match op {
+                Compare::Lt => "<",
+                Compare::Le => "<=",
+                Compare::Gt => ">",
+                Compare::Ge => ">=",
+            };
+            format!("{} {op} {}", at(a, 4), at(b, 4))
+        }
+        Expr::Concat(a, b) => format!("{} + {}", at(a, 4), at(b, 5)),
+        Expr::Call(f, args) => format!("{}({})", f.name(), list(args)),
+        Expr::List(items) => format!("[{}]", list(items)),
+    }
 }
 
 /// Walk a value by path. Reading a field or index into null, a missing key in
