@@ -72,7 +72,7 @@ impl Step {
     }
 }
 /// Resolve an unrouted step's model using the same precedence at admission and execution.
-pub(crate) fn fixed_model<'a>(
+pub fn fixed_model<'a>(
     step: &'a ModelStep,
     def: &'a ritual::Ritual,
     model_override: Option<&'a str>,
@@ -83,7 +83,7 @@ pub(crate) fn fixed_model<'a>(
         .or(def.model.as_deref())
 }
 
-pub(crate) fn effective_settings(
+pub fn effective_settings(
     step: &ModelStep,
     def: &ritual::Ritual,
     settings_override: &BTreeMap<String, Value>,
@@ -95,7 +95,7 @@ pub(crate) fn effective_settings(
 }
 
 /// Check settings and schema compatibility at every reachable model site.
-pub(crate) fn validate_model_settings(
+pub fn validate_model_settings(
     def: &ritual::Ritual,
     resolve: ritual::Resolver<'_>,
     model_override: Option<&str>,
@@ -108,7 +108,7 @@ pub(crate) fn validate_model_settings(
     })
 }
 
-pub(crate) fn preview_generation_caps(
+pub fn preview_generation_caps(
     def: &ritual::Ritual,
     resolve: ritual::Resolver<'_>,
     cfg: &crate::util::Config,
@@ -131,7 +131,7 @@ pub(crate) fn preview_generation_caps(
     Ok(caps)
 }
 
-pub(crate) fn preview_context_windows(
+pub fn preview_context_windows(
     def: &ritual::Ritual,
     resolve: ritual::Resolver<'_>,
     cfg: &crate::util::Config,
@@ -159,7 +159,7 @@ pub(crate) fn preview_context_windows(
     Ok(windows)
 }
 
-pub(crate) fn preview_attunement(
+pub fn preview_attunement(
     def: &ritual::Ritual,
     resolve: ritual::Resolver<'_>,
     cfg: &crate::util::Config,
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn compilation_preserves_source_and_rejects_mixed_kinds() {
         let source =
-            ritual::parse_file(include_str!("../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
+            ritual::parse_file(include_str!("../../../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
         let before = ritual::canonical_json(&source);
         let hash = ritual::content_hash(&source);
         assert!(matches!(

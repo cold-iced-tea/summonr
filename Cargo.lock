@@ -730,6 +730,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "summonr-authority",
+ "summonr-backend",
  "summonr-proto",
  "summonr-reagents",
  "summonr-ritual",
@@ -752,6 +753,23 @@ dependencies = [
  "sha2",
  "summonr-proto",
  "summonr-ritual",
+]
+
+[[package]]
+name = "summonr-backend"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "summonr-proto",
+ "summonr-reagents",
+ "summonr-ritual",
+ "summonr-test-support",
+ "ureq",
 ]
 
 [[package]]

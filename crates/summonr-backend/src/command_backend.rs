@@ -27,7 +27,7 @@ fn passes_prompt_on_stdin(p: &ProviderConfig) -> bool {
 }
 
 /// Check a command provider when `config.yaml` is loaded.
-pub(crate) fn validate(name: &str, p: &ProviderConfig, cfg: &Config) -> Result<(), String> {
+pub fn validate(name: &str, p: &ProviderConfig, cfg: &Config) -> Result<(), String> {
     let program = p.program.as_deref().unwrap_or("");
     if program.trim().is_empty() {
         return Err("a command provider needs `program`".into());
