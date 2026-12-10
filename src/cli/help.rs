@@ -136,6 +136,22 @@ const SPECS: &[Spec] = &[
         exits: &[(3, "no such summon")],
     },
     Spec {
+        verb: "scry",
+        usage: "scry [SUMMON|last] [--out PATH] [--limit N] [--json]",
+        flags: &["--out", "--limit", "--json"],
+        examples: &[
+            "summonr scry last > trace.scry-trace.json",
+            "summonr view s-1234 --out ./trace.scry-trace.json",
+            "summonr scry --out ./traces/ --limit 40",
+        ],
+        data: &[
+            ("format", "`scry-trace/1`"),
+            ("path", "output file (single run) or dir (ensemble) when `--out` is set"),
+            ("nodes", "exported trace nodes (single run)"),
+        ],
+        exits: &[(3, "no such summon")],
+    },
+    Spec {
         verb: "ledger",
         usage: "logs SUMMON|last [--json]",
         flags: &["--json"],

@@ -18,3 +18,4 @@ pub(crate) mod grants;
 pub(crate) mod grimoire;
 pub(crate) mod org;
 pub(crate) mod runs;
+pub(crate) mod scry;

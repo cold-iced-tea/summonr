@@ -572,7 +572,7 @@ fn removed_terminal_ui_commands_are_unknown_and_no_args_prints_help() {
     assert!(stdout.contains("SUMMONR"), "{stdout}");
 
     // Every removed terminal UI command (both spellings) returns unknown command (exit 2).
-    for cmd in ["scry", "watch", "daemon", "panel", "console", "shell"] {
+    for cmd in ["watch", "daemon", "panel", "console", "shell"] {
         let err = cli_error(&home, &[cmd, "--json"]);
         assert_eq!(err["code"], "invalid_syntax", "{cmd}: {err}");
         assert!(
@@ -2032,4 +2032,128 @@ return:
         !std::path::Path::new(&root).join("laundered.txt").exists(),
         "hold: model write must not execute unheld after model-driven match failure"
     );
+}
+
+#[test]
+fn scry_exports_single_run_and_ensemble_as_scry_trace_v1() {
+    let home = CliHome::new("summonr-scry-export");
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let root = work.to_str().unwrap();
+
+    // 1. Clean returning ritual -> scry-trace/1 with status "proved" and a Qed node.
+    let pure_yaml = home.join("pure-scry.yaml");
+    std::fs::write(
+        &pure_yaml,
+        r#"ritual: pure-scry
+language_version: 1
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: v
+    operation: data.value
+    arguments: {value: "ok"}
+return:
+  v: "${steps.v.output}"
+"#,
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", pure_yaml.to_str().unwrap(), "--json"]);
+    let pure_run = home.ok_json(&["run", "pure-scry", "--wait", "--json"]);
+    let pure_id = pure_run["data"]["id"].as_str().unwrap().to_string();
+
+    // Stdout mode (`summonr scry last`).
+    let stdout_out = home.cmd().args(["scry", "last"]).output().unwrap();
+    assert!(stdout_out.status.success(), "{stdout_out:?}");
+    let trace: serde_json::Value =
+        serde_json::from_slice(&stdout_out.stdout).expect("scry-trace/1 JSON");
+    assert_eq!(trace["format"], "scry-trace/1", "{trace}");
+    assert_eq!(trace["status"], "proved", "{trace}");
+    assert!(
+        trace["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "Qed"),
+        "{trace}"
+    );
+
+    // 2. Held ritual -> scry-trace/1 with status "held" and a Hole node.
+    let held_yaml = home.join("held-scry.yaml");
+    std::fs::write(
+        &held_yaml,
+        format!(
+            r#"ritual: held-scry
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: w
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: "out.txt", text: "hi"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", held_yaml.to_str().unwrap(), "--json"]);
+    home.ok_json(&[
+        "allow",
+        "held-scry",
+        "--from",
+        "file",
+        "--select",
+        "write_text",
+        "--on",
+        &format!("root={root}"),
+        "--json",
+    ]);
+    let held_out = home
+        .cmd()
+        .args(["run", "held-scry", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(held_out.status.code(), Some(6), "{held_out:?}");
+    let held_run: serde_json::Value = serde_json::from_slice(&held_out.stdout).unwrap();
+    let held_id = held_run["data"]["id"].as_str().unwrap().to_string();
+
+    // File output mode using plain alias `view`.
+    let out_file = home.join("held.scry-trace.json");
+    let wrote = home.ok_json(&[
+        "view",
+        &held_id,
+        "--out",
+        out_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(wrote["data"]["format"], "scry-trace/1", "{wrote}");
+    assert_eq!(wrote["data"]["status"], "held", "{wrote}");
+    let held_trace: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert!(
+        held_trace["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "Hole"),
+        "{held_trace}"
+    );
+
+    // 3. Ensemble directory export (`summonr scry --out DIR --limit 10`).
+    let ens_dir = home.join("ensemble");
+    let ens = home.ok_json(&[
+        "scry",
+        "--out",
+        ens_dir.to_str().unwrap(),
+        "--limit",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(ens["data"]["count"], 2, "{ens}");
+    assert!(ens_dir.join(format!("{pure_id}.scry-trace.json")).exists());
+    assert!(ens_dir.join(format!("{held_id}.scry-trace.json")).exists());
 }

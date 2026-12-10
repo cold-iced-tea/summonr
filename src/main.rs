@@ -496,6 +496,7 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
         "follow" => follow_command(op, client),
         "await" => cli::runs::await_command(op, client),
         "elegy" => cli::runs::elegy_command(op, client),
+        "scry" => cli::scry::scry_command(op, client),
         "ledger" => cli::runs::ledger_command(op, client),
         "assay" => assay(op, client),
         "attune" => attune(op, client),
