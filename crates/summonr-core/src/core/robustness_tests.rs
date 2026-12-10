@@ -1881,6 +1881,188 @@ fn grant_check_lists_what_a_ritual_and_its_children_still_need() {
     assert_eq!(all["rituals"].as_array().unwrap().len(), 2, "{all}");
 }
 
+const NEED_LIST: &str = r#"ritual: need-list
+inputs: {root: string}
+requires:
+  - {reagent: file, action: stat, on: {root: "${inputs.root}"}}
+  - {reagent: file, action: list, on: {root: "${inputs.root}"}}
+mana: {requests: 0, tool_calls: 5}
+steps:
+  - id: s
+    operation: file.stat
+    arguments: {root: "${inputs.root}", path: ""}
+  - id: l
+    operation: file.list
+    arguments: {root: "${inputs.root}", path: ""}
+return: {s: "${steps.s.output}"}
+"#;
+
+fn grant_file(h: &super::test_home::Home, ritual: &str, action: &str, on: Value) {
+    h.call("grant", json!({"ritual": ritual, "scopes": [{"reagent": "file", "select": [action]}], "on": on})).unwrap();
+}
+
+/// Run admission's own answer, for comparison with `grant_check`.
+fn admitted(h: &super::test_home::Home, ritual: &str, args: Value) -> bool {
+    match h.call("invoke", json!({"target": ritual, "args": args})) {
+        Ok(started) => {
+            h.wait_run(started["summon"].as_str().unwrap());
+            true
+        }
+        Err(e) => {
+            assert_eq!(e.code, "not_authorized", "{e:?}");
+            false
+        }
+    }
+}
+
+#[test]
+fn grant_check_never_counts_an_input_scoped_requirement_as_granted_without_inputs() {
+    let h = super::test_home::Home::new("");
+    let dir = h.root.join("listed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.to_str().unwrap().to_string();
+    h.inscribe_yaml(NEED_LIST);
+    grant_file(&h, "need-list", "stat", json!({"root": dir}));
+
+    // Without inputs: nothing grants `list` at all, so it is missing, with a
+    // placeholder for the root; `stat` is granted for one root only.
+    let c = h.call("grant_check", json!({"ritual": "need-list"})).unwrap();
+    assert_eq!(c["ready"], false, "{c}");
+    assert_eq!(c["depends_on_inputs"], false, "{c}");
+    let row = &c["rituals"][0];
+    assert_eq!(row["missing"], json!(["file.list on root=${inputs.root}"]), "{c}");
+    assert_eq!(row["grant_commands"], json!(["summonr allow need-list --from file --select list --on root=<inputs.root>"]), "{c}");
+    assert_eq!(row["depends_on_inputs"], json!(["file.stat on root=${inputs.root}"]), "{c}");
+    assert_eq!(row["scoped_by_inputs"], json!(["file.stat", "file.list"]), "{c}");
+
+    // With the run's inputs: a definite answer that agrees with admission.
+    let c = h.call("grant_check", json!({"ritual": "need-list", "args": {"root": dir}})).unwrap();
+    assert_eq!(c["ready"], false, "{c}");
+    assert_eq!(c["rituals"][0]["missing"], json!([format!("file.list on root={dir}")]), "{c}");
+    assert_eq!(c["rituals"][0]["grant_commands"], json!([format!("summonr allow need-list --from file --select list --on root={dir}")]), "{c}");
+    assert_eq!(c["rituals"][0]["scoped_by_inputs"], json!([]), "{c}");
+    assert!(!admitted(&h, "need-list", json!({"root": dir})));
+
+    // Granted for that root: ready there, unknown without inputs, missing elsewhere.
+    grant_file(&h, "need-list", "list", json!({"root": dir}));
+    let c = h.call("grant_check", json!({"ritual": "need-list", "args": {"root": dir}})).unwrap();
+    assert_eq!(c["ready"], true, "{c}");
+    assert!(admitted(&h, "need-list", json!({"root": dir})));
+    let c = h.call("grant_check", json!({"ritual": "need-list"})).unwrap();
+    assert_eq!(c["ready"], false, "{c}");
+    assert_eq!(c["depends_on_inputs"], true, "{c}");
+    assert_eq!(c["rituals"][0]["missing"], json!([]), "{c}");
+    let other = h.root.to_str().unwrap();
+    let c = h.call("grant_check", json!({"ritual": "need-list", "args": {"root": other}})).unwrap();
+    assert_eq!(c["ready"], false, "{c}");
+    assert_eq!(c["rituals"][0]["missing"].as_array().unwrap().len(), 2, "{c}");
+    assert!(!admitted(&h, "need-list", json!({"root": other})));
+
+    // A directory grant covers the roots beneath it, as at admission.
+    let sub = format!("{dir}/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let c = h.call("grant_check", json!({"ritual": "need-list", "args": {"root": sub}})).unwrap();
+    assert_eq!(c["ready"], false, "{c}");
+    for action in ["stat", "list"] {
+        grant_file(&h, "need-list", action, json!({"under": dir}));
+    }
+    let c = h.call("grant_check", json!({"ritual": "need-list", "args": {"root": sub}})).unwrap();
+    assert_eq!(c["ready"], true, "{c}");
+    assert!(admitted(&h, "need-list", json!({"root": sub})));
+
+    // describe_ritual's contract does not call it granted either.
+    let contract = h.call("contract", json!({"name": "need-list"})).unwrap();
+    assert_ne!(contract["authority"], "granted", "{contract}");
+    assert_eq!(contract["authority"]["missing"], json!([]), "{contract}");
+    assert_eq!(contract["authority"]["depends_on_inputs"].as_array().unwrap().len(), 2, "{contract}");
+
+    // Inputs are resolved as `run` resolves them, and name one ritual.
+    let e = h.call("grant_check", json!({"ritual": "need-list", "args": {"nope": "x"}})).unwrap_err();
+    assert_eq!(e.code, "invalid_input", "{e:?}");
+    let e = h.call("grant_check", json!({"args": {"root": dir}})).unwrap_err();
+    assert_eq!(e.code, "invalid_input", "{e:?}");
+}
+
+#[test]
+fn an_input_scoped_atom_is_covered_for_every_input_only_by_a_grant_that_ignores_the_input() {
+    use super::grants::{atom_standing, Standing};
+    let atom = |reagent: &str, on: &[(&str, &str)]| Grant {
+        reagent: reagent.into(),
+        action: "search".into(),
+        on: on.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        ..Grant::default()
+    };
+    let need = atom("mail", &[("folder", "${inputs.folder}"), ("account", "work")]);
+    // Unscoped, or scoped only by a fixed key: covered whatever the input.
+    assert_eq!(atom_standing(&[atom("mail", &[])], &need), Standing::Covered);
+    assert_eq!(atom_standing(&[atom("mail", &[("account", "work")])], &need), Standing::Covered);
+    // A grant naming the templated key, even with the template's own text,
+    // covers some renderings only.
+    assert_eq!(atom_standing(&[atom("mail", &[("folder", "${inputs.folder}")])], &need), Standing::DependsOnInputs);
+    assert_eq!(atom_standing(&[atom("mail", &[("folder", "Inbox")])], &need), Standing::DependsOnInputs);
+    // A fixed key that does not match rules every rendering out.
+    assert_eq!(atom_standing(&[atom("mail", &[("folder", "Inbox"), ("account", "home")])], &need), Standing::Missing);
+    assert_eq!(atom_standing(&[], &need), Standing::Missing);
+    // A directory grant's `under` is checked against a templated root.
+    let need = atom("file", &[("root", "${inputs.root}")]);
+    assert_eq!(atom_standing(&[atom("file", &[("under", "/srv")])], &need), Standing::DependsOnInputs);
+}
+
+#[test]
+fn grant_check_with_inputs_renders_a_child_as_the_runtime_calls_it() {
+    let h = super::test_home::Home::new("");
+    let (a, b) = (h.root.join("a"), h.root.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (a, b) = (a.to_str().unwrap().to_string(), b.to_str().unwrap().to_string());
+    let dir = h.root.join("tree");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("inner.yaml"), r#"ritual: inner
+inputs: {root: string}
+requires:
+  - {reagent: file, action: list, on: {root: "${inputs.root}"}}
+mana: {requests: 0, tool_calls: 5}
+steps:
+  - {id: l, operation: file.list, arguments: {root: "${inputs.root}", path: ""}}
+return: {n: "${steps.l.output}"}
+"#).unwrap();
+    // The caller's grants are narrowed to `root`; the child is handed `other`.
+    std::fs::write(dir.join("outer.yaml"), r#"ritual: outer
+inputs: {root: string, other: string}
+requires:
+  - {reagent: file, action: list, on: {root: "${inputs.root}"}}
+mana: {requests: 0, tool_calls: 5}
+steps:
+  - {id: c, ritual: inner, arguments: {root: "${inputs.other}"}}
+return: {n: "${steps.c.output.n}"}
+"#).unwrap();
+    h.call("inscribe", json!({"path": dir.to_str().unwrap(), "cwd": "/"})).unwrap();
+    grant_file(&h, "outer", "list", json!({"root": a}));
+
+    let c = h.call("grant_check", json!({"ritual": "outer"})).unwrap();
+    assert_eq!(c["ready"], false, "{c}");
+    assert_eq!(c["depends_on_inputs"], true, "{c}");
+    assert_eq!(c["rituals"][1]["ritual"], "inner", "{c}");
+    assert_eq!(c["rituals"][1]["under_caller"]["depends_on_inputs"], json!(["file.list on root=${inputs.root}"]), "{c}");
+
+    // The child is handed the root its caller holds: ready, and it runs.
+    let c = h.call("grant_check", json!({"ritual": "outer", "args": {"root": a, "other": a}})).unwrap();
+    assert_eq!(c["ready"], true, "{c}");
+    assert_eq!(c["rituals"][1]["under_caller"], json!({"missing": [], "depends_on_inputs": []}), "{c}");
+    let run = h.run(json!({"target": "outer", "args": {"root": a, "other": a}}));
+    assert_eq!(run["outcome"], "returned", "{run}");
+
+    // Handed another root: the caller is admitted, but the child is not
+    // covered by what its caller holds, and the run fails there.
+    let c = h.call("grant_check", json!({"ritual": "outer", "args": {"root": a, "other": b}})).unwrap();
+    assert_eq!(c["ready"], false, "{c}");
+    assert_eq!(c["depends_on_inputs"], false, "{c}");
+    assert_eq!(c["rituals"][0]["missing"], json!([]), "{c}");
+    assert_eq!(c["rituals"][1]["under_caller"]["missing"], json!([format!("file.list on root={b}")]), "{c}");
+    let run = h.run(json!({"target": "outer", "args": {"root": a, "other": b}}));
+    assert_ne!(run["outcome"], "returned", "{run}");
+}
+
 #[test]
 fn a_dropped_waiting_client_is_noticed_and_a_finished_wait_is_not() {
     use std::os::unix::net::UnixStream;

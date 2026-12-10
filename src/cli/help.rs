@@ -301,16 +301,17 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "grant",
-        usage: "allow RITUAL --from REAGENT (--select a,b | --all) [--on k=v] [--under DIR] [--into k=v] [--hash H] [--json]  |  allow check [RITUAL]  |  allow list [RITUAL] [--json]  |  allow RITUAL --confirm [--hash H] [--json]",
-        flags: &["--from", "--select", "--all", "--on", "--under", "--into", "--version", "--confirm", "--hash", "--json"],
+        usage: "allow RITUAL --from REAGENT (--select a,b | --all) [--on k=v] [--under DIR] [--into k=v] [--hash H] [--json]  |  allow check [RITUAL [--arg k=v ...] [--arg-file k=PATH ...]] [--json]  |  allow list [RITUAL] [--json]  |  allow RITUAL --confirm [--hash H] [--json]",
+        flags: &["--from", "--select", "--all", "--on", "--under", "--into", "--version", "--confirm", "--hash", "--arg", "--arg-file", "--json"],
         examples: &[
             "summonr allow inbox-triage --from mail --select search,read --on folder=Inbox",
             "summonr allow scan --from file --select read_text --under /home/me/Work",
             "summonr allow check",
+            "summonr allow check scan --arg root=/srv/notes --json",
             "summonr allow list inbox-triage --json",
             "summonr allow inbox-triage --confirm",
         ],
-        data: &[("granted", "the grants added"), ("grants", "with `list`: standing bindings, scopes, suspension, and familiar assignments"), ("missing", "with `check`: what each ritual still needs"), ("pending", "suspended grants in a read-only confirmation review"), ("confirmed", "grants added for the reviewed hash"), ("effect_diff", "effect and definition changes by previous hash")],
+        data: &[("granted", "the grants added"), ("grants", "with `list`: standing bindings, scopes, suspension, and familiar assignments"), ("ready", "with `check`: true only when every requirement is known to be covered"), ("missing", "with `check`: what each ritual still needs; input-scoped requirements are rendered with `--arg`, else `depends_on_inputs` when grants cover some inputs only"), ("pending", "suspended grants in a read-only confirmation review"), ("confirmed", "grants added for the reviewed hash"), ("effect_diff", "effect and definition changes by previous hash")],
         exits: &[(3, "no such ritual or reagent"), (5, "hash changed or grants are suspended")],
     },
     Spec {

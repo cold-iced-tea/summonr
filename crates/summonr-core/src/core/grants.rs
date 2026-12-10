@@ -20,6 +20,100 @@ pub(super) fn atom_lowers_or_opens_prior(
     summonr_authority::principal::floor_lowered_or_opened(is_write, atom, eff_prior)
 }
 
+/// How a declared requirement atom stands against a ritual's grants.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// Covered whatever the inputs.
+    Covered,
+    /// Scoped by an input, and some grant covers it for some inputs only.
+    DependsOnInputs,
+    /// No grant covers it for any input.
+    Missing,
+}
+
+/// What a child needs from its caller's grants, over every call site.
+#[derive(Default)]
+struct CallerStanding {
+    missing: Vec<String>,
+    depends: Vec<String>,
+}
+
+fn push_once(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn is_template(v: &str) -> bool {
+    v.contains("${")
+}
+
+/// The ritual's requirements rendered as run admission renders them: with
+/// `inputs`, or with none when no requirement is scoped by an input. `None`
+/// when they depend on inputs that are not known.
+fn rendered_requires(def: &Ritual, inputs: Option<&Value>) -> Result<Option<Vec<Requirement>>, RpcErr> {
+    match inputs {
+        Some(inputs) => Core::render_requires(&def.requires, inputs).map(Some),
+        None if def.requires.iter().any(Requirement::is_templated) => Ok(None),
+        None => Core::render_requires(&def.requires, &json!({})).map(Some),
+    }
+}
+
+/// Whether `grants` cover `need` for every input, for some, or for none.
+/// `need` may still hold `${...}` templates. It is covered for every input
+/// only by a grant that covers it without naming any templated scope key;
+/// a grant that names one could match some rendered value, never all.
+pub(super) fn atom_standing(grants: &[Grant], need: &Grant) -> Standing {
+    let templated_on: BTreeSet<&str> =
+        need.on.iter().filter(|(_, v)| is_template(v)).map(|(k, _)| k.as_str()).collect();
+    let templated_into: BTreeSet<&str> =
+        need.into.iter().filter(|(_, v)| is_template(v)).map(|(k, _)| k.as_str()).collect();
+    if templated_on.is_empty() && templated_into.is_empty() {
+        return if grants.iter().any(|g| g.covers(need)) { Standing::Covered } else { Standing::Missing };
+    }
+    let dir_roots = ritual::has_directory_roots(&need.reagent);
+    // A directory grant's `under` is checked against the needed `root`.
+    let names_templated = |g: &Grant| {
+        g.on.keys().any(|k| templated_on.contains(k.as_str()) || (dir_roots && k == "under" && templated_on.contains("root")))
+            || g.into.keys().any(|k| templated_into.contains(k.as_str()))
+    };
+    if grants.iter().any(|g| g.covers(need) && !names_templated(g)) {
+        return Standing::Covered;
+    }
+    // Could some rendering match? Put the grant's own value in place of
+    // each template, and ask the grant.
+    let could = grants.iter().filter(|g| g.reagent == need.reagent && g.action == need.action).any(|g| {
+        let mut probe = need.clone();
+        for (k, v) in probe.on.iter_mut().filter(|(_, v)| is_template(v)) {
+            let value = g.on.get(k).or_else(|| if dir_roots && k == "root" { g.on.get("under") } else { None });
+            if let Some(value) = value {
+                v.clone_from(value);
+            }
+        }
+        for (k, v) in probe.into.iter_mut().filter(|(_, v)| is_template(v)) {
+            if let Some(value) = g.into.get(k) {
+                v.clone_from(value);
+            }
+        }
+        g.covers(&probe)
+    });
+    if could { Standing::DependsOnInputs } else { Standing::Missing }
+}
+
+/// A grant whose templates are shown as placeholders to fill in
+/// (`${inputs.root}` becomes `<inputs.root>`), for a suggested command.
+fn placeholder_grant(g: &Grant) -> Grant {
+    let fill = |m: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+        m.iter()
+            .map(|(k, v)| {
+                let v = if is_template(v) { v.replace("${", "<").replace('}', ">") } else { v.clone() };
+                (k.clone(), v)
+            })
+            .collect()
+    };
+    Grant { on: fill(&g.on), into: fill(&g.into), ..g.clone() }
+}
+
 type ChildKey = (String, Option<u32>);
 type MemoKey = (String, Option<u32>, u32);
 
@@ -756,11 +850,27 @@ impl Core {
 
     /// Which declared requirements are not yet granted: for one ritual and
     /// every child in its tree, or for every ritual in the grimoire. Only a
-    /// ritual invoked directly needs grants; a child runs under its caller's.
-    /// A requirement scoped by an input (`${inputs.x}`) is listed apart: it
-    /// can be checked only with that input.
+    /// ritual invoked directly needs grants; a child runs under its caller's,
+    /// narrowed to its own requirements rendered with the inputs it is given,
+    /// exactly as the runtime narrows them (`under_caller`).
+    ///
+    /// A requirement scoped by an input (`${inputs.x}`) is rendered with the
+    /// inputs in `args`, the way run admission renders it. Without them it is
+    /// never counted as granted: it is `missing` when no grant could cover it
+    /// for any input, and `depends_on_inputs` when one could. `ready` is true
+    /// only when every requirement is known to be covered.
     pub(super) fn grant_check(&self, p: Value) -> Result<Value, RpcErr> {
         let p: requests::GrantCheck = decode(p)?;
+        // The root's inputs, resolved as `run` resolves them. A ritual that
+        // declares no inputs needs none to be rendered.
+        let mut root_inputs = None;
+        if let Some(root) = &p.ritual {
+            if let Some((_, _, def)) = self.load_ritual(root, None)? {
+                if !p.args.is_empty() || def.inputs.is_empty() {
+                    root_inputs = Some(ritual::resolve_inputs(&def, &p.args).map_err(RpcErr::invalid)?);
+                }
+            }
+        }
         let mut names: Vec<(String, Option<String>)> = Vec::new();
         match &p.ritual {
             Some(root) => {
@@ -789,30 +899,136 @@ impl Core {
                 }
             }
         }
+        // What each child needs from its caller's grants, per call site.
+        let mut under_caller: BTreeMap<String, CallerStanding> = BTreeMap::new();
+        if let Some(root) = &p.ritual {
+            if let Some((_, hash, def)) = self.load_ritual(root, None)? {
+                let grants = self.grants_for(root, &hash)?;
+                let effective = rendered_requires(&def, root_inputs.as_ref())?
+                    .map(|rendered| ritual::narrow_grants(&grants, &rendered));
+                self.check_calls(&def, root_inputs.as_ref(), effective.as_deref(), 0, &mut under_caller)?;
+            }
+        }
         let mut report = Vec::new();
         for (name, called_by) in names {
             let Some((version, hash, def)) = self.load_ritual(&name, None)? else { continue };
             let grants = self.grants_for(&name, &hash)?;
-            let (templated, fixed): (Vec<_>, Vec<_>) = def
-                .requires
-                .iter()
-                .partition(|r| r.on.values().any(|v| v.contains("${")) || r.into.values().any(|v| v.to_string().contains("${")));
-            let missing: Vec<Grant> = fixed
-                .iter()
-                .flat_map(|r| r.atoms())
-                .filter(|need| !grants.iter().any(|g| g.covers(need)))
-                .collect();
-            report.push(json!({
+            let inputs = if called_by.is_none() { root_inputs.as_ref() } else { None };
+            let mut missing: Vec<Grant> = Vec::new();
+            let mut depends: Vec<Grant> = Vec::new();
+            let mut scoped: Vec<String> = Vec::new();
+            match rendered_requires(&def, inputs)? {
+                // Rendered as run admission renders them: a definite answer.
+                Some(rendered) => missing.extend(
+                    rendered
+                        .iter()
+                        .flat_map(Requirement::atoms)
+                        .filter(|need| !grants.iter().any(|g| g.covers(need))),
+                ),
+                None => {
+                    for need in def.requires.iter().flat_map(Requirement::atoms) {
+                        match atom_standing(&grants, &need) {
+                            Standing::Covered => {}
+                            Standing::DependsOnInputs => depends.push(need),
+                            Standing::Missing => missing.push(need),
+                        }
+                    }
+                    scoped = def
+                        .requires
+                        .iter()
+                        .filter(|r| r.is_templated())
+                        .map(|r| format!("{}.{}", r.reagent, r.action))
+                        .collect();
+                }
+            }
+            let mut row = json!({
                 "ritual": name,
                 "version": version,
                 "called_by": called_by,
                 "missing": missing.iter().map(Grant::describe).collect::<Vec<_>>(),
-                "grant_commands": missing.iter().map(|g| allow_command(&name, g)).collect::<Vec<_>>(),
-                "scoped_by_inputs": templated.iter().map(|r| format!("{}.{}", r.reagent, r.action)).collect::<Vec<_>>(),
-            }));
+                "grant_commands": missing.iter().map(|g| allow_command(&name, &placeholder_grant(g))).collect::<Vec<_>>(),
+                "depends_on_inputs": depends.iter().map(Grant::describe).collect::<Vec<_>>(),
+                "scoped_by_inputs": scoped,
+            });
+            if called_by.is_some() {
+                let standing = under_caller.remove(&name).unwrap_or_default();
+                row["under_caller"] = json!({
+                    "missing": standing.missing,
+                    "depends_on_inputs": standing.depends,
+                });
+            }
+            report.push(row);
         }
-        let ready = report.iter().all(|r| r["missing"].as_array().is_some_and(Vec::is_empty) || !r["called_by"].is_null());
-        Ok(json!({"rituals": report, "ready": ready}))
+        let empty = |v: &Value| v.as_array().is_none_or(Vec::is_empty);
+        // A child needs its own grants only if invoked directly; what it
+        // needs under its caller counts.
+        let relevant = |r: &Value| -> [Value; 2] {
+            if r["called_by"].is_null() {
+                [r["missing"].clone(), r["depends_on_inputs"].clone()]
+            } else {
+                [r["under_caller"]["missing"].clone(), r["under_caller"]["depends_on_inputs"].clone()]
+            }
+        };
+        let ready = report.iter().all(|r| relevant(r).iter().all(empty));
+        let definitely_missing = report.iter().any(|r| !empty(&relevant(r)[0]));
+        Ok(json!({
+            "rituals": report,
+            "ready": ready,
+            "depends_on_inputs": !ready && !definitely_missing,
+        }))
+    }
+
+    /// Walk the `ritual:` steps under `def` as the runtime would call them:
+    /// each child's inputs rendered from its caller's (when they are known
+    /// and depend on nothing computed during the run), its requirements
+    /// rendered with them, and its grants narrowed from its caller's.
+    /// `effective` is the caller's narrowed grants, when known.
+    fn check_calls(
+        &self,
+        def: &Ritual,
+        inputs: Option<&Value>,
+        effective: Option<&[Grant]>,
+        depth: u32,
+        out: &mut BTreeMap<String, CallerStanding>,
+    ) -> Result<(), RpcErr> {
+        if depth >= self.cfg.max_depth() {
+            return Ok(());
+        }
+        for step in def.child_ritual_steps() {
+            let Some(name) = step.ritual.as_deref() else { continue };
+            let Some((_, _, child)) = self.load_ritual(name, step.version)? else { continue };
+            let child_inputs = inputs.and_then(|inputs| {
+                let scope = crate::exec::Scope {
+                    inputs: inputs.clone(),
+                    frames: vec![],
+                    input_tainted: HashSet::new(),
+                };
+                let raw = Value::Object(step.arguments.clone().unwrap_or_default().into_iter().collect());
+                let args = ritual::render_value(&raw, &scope).ok()?;
+                ritual::resolve_inputs(&child, args.as_object()?).ok()
+            });
+            let rendered = rendered_requires(&child, child_inputs.as_ref()).ok().flatten();
+            let entry = out.entry(name.to_string()).or_default();
+            let child_effective = match (effective, rendered) {
+                (Some(effective), Some(rendered)) => {
+                    let narrowed = ritual::narrow_grants(effective, &rendered);
+                    for need in rendered.iter().flat_map(Requirement::atoms) {
+                        if !narrowed.iter().any(|g| g.covers(&need)) {
+                            push_once(&mut entry.missing, need.describe());
+                        }
+                    }
+                    Some(narrowed)
+                }
+                _ => {
+                    for need in child.requires.iter().flat_map(Requirement::atoms) {
+                        push_once(&mut entry.depends, need.describe());
+                    }
+                    None
+                }
+            };
+            self.check_calls(&child, child_inputs.as_ref(), child_effective.as_deref(), depth + 1, out)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -899,13 +1115,26 @@ impl Core {
         } = ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
             .map_err(|errors| RpcErr::invalid(errors.join("; ")))?;
         let grants = self.grants_for(name, &hash)?;
-        let missing: Vec<String> = def
-            .requires
-            .iter()
-            .flat_map(Requirement::atoms)
-            .filter(|n| !grants.iter().any(|g| g.covers(n)))
-            .map(|g| g.describe())
-            .collect();
+        // Without inputs, a requirement scoped by an input is never reported
+        // as granted; `preview_ritual` renders it with the inputs.
+        let mut missing: Vec<String> = Vec::new();
+        let mut depends: Vec<String> = Vec::new();
+        for need in def.requires.iter().flat_map(Requirement::atoms) {
+            match atom_standing(&grants, &need) {
+                Standing::Covered => {}
+                Standing::DependsOnInputs => depends.push(need.describe()),
+                Standing::Missing => missing.push(need.describe()),
+            }
+        }
+        let authority = match (missing.is_empty(), depends.is_empty()) {
+            (true, true) => json!("granted"),
+            (_, true) => json!({"missing": missing, "note": "Only the user can grant authority; ask them."}),
+            _ => json!({
+                "missing": missing,
+                "depends_on_inputs": depends,
+                "note": "Whether the grants cover these depends on the inputs; preview with the inputs to check. Only the user can grant authority; ask them.",
+            }),
+        };
         let pinned_work = self.latest_pinned_work(name, version)?;
         let mut contract_warnings: Vec<String> = pinned_work_warnings(&pinned_work).collect();
         for e in &effects {
@@ -944,7 +1173,7 @@ impl Core {
             "execution_class": if effects.iter().any(|e| e.kind == "model") {"model_dependent"} else if effects.iter().all(|e| e.effect == "pure") {"pure_deterministic"} else {"deterministic_with_io"},
             "pinned_work": pinned_work,
             "warnings": contract_warnings,
-            "authority": if missing.is_empty() { json!("granted") } else { json!({"missing": missing, "note": "Only the user can grant authority; ask them."}) },
+            "authority": authority,
             "baseline": self.baseline(name, version)?.map(|baseline| {
                 let account = &baseline["account"];
                 json!({

@@ -530,8 +530,19 @@ pub struct GrantCheck {
     /// One ritual and its children; absent: every ritual.
     #[serde(default)]
     pub ritual: Option<String>,
+    /// The run's inputs, as `run` takes them: requirements scoped by an
+    /// input are rendered with them, so the answer is definite.
+    #[serde(default)]
+    pub args: Map<String, Value>,
 }
-impl Validate for GrantCheck {}
+impl Validate for GrantCheck {
+    fn validate(&self) -> Result<(), String> {
+        if !self.args.is_empty() && self.ritual.is_none() {
+            return Err("inputs apply to one ritual: allow check RITUAL --arg k=v".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
