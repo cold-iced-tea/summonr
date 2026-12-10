@@ -118,7 +118,7 @@ class Scenario:
             [BINARY, *args, "--json"], cwd=self.home, env=self.env,
             text=True, capture_output=True, timeout=20,
         )
-        if result.returncode != expected:
+        if result.returncode not in (expected if isinstance(expected, tuple) else (expected,)):
             raise AssertionError(
                 f"{args}: expected exit {expected}, got {result.returncode}\n"
                 f"{result.stdout}{result.stderr}"
@@ -140,7 +140,8 @@ class Scenario:
         self.cli("allow", "update-watch", "--from", "file", "--select", "write_text", "--on", f"root={self.briefs}", "--hold", "never")
 
     def run(self):
-        record = self.cli("run", "update-watch", "--wait", *self.inputs)
+        # 6 is `held`: the run ended with the update waiting for approval.
+        record = self.cli("run", "update-watch", "--wait", *self.inputs, expected=(0, 6))
         result = record["result"]
         brief_path = Path(result["brief_path"])
         if brief_path != self.briefs / "brief-2026-12-11.md":

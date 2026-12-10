@@ -21,6 +21,8 @@ systemctl --user list-timers summonr-update-watch.timer
 summonr run update-watch --wait --json
 ```
 
+When an update is pending the run ends `held` with exit code 6: the brief is written and the update terminal waits for your approval. The service unit counts that as success.
+
 ## Read the brief and approve an update
 
 Open `~/.local/state/update-watch/brief-YYYY-MM-DD.md`, or `update-watch/brief-YYYY-MM-DD.md` under `$XDG_STATE_HOME`. Start with the manual steps and kernel or GPU notes. The counts show which updates affect the kernel, graphics stack or desktop. The llama.cpp line compares the newest installed build, the builds in use, and the latest release. When the GPU is busy or the optional summary is unavailable, follow the linked Arch posts directly.

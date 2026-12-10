@@ -1078,6 +1078,49 @@ return: {kept: "${steps.kept.output}"}
         assert_eq!(petition_count(&f), 0, "an undecided condition ran a branch or a later step");
     }
 
+    #[test]
+    fn checkpoints_from_an_older_core_are_stripped_on_load() {
+        // An older core checkpointed an abstained step and item with what
+        // the model said.
+        let map: BTreeMap<String, Value> = BTreeMap::from([
+            ("top#ask".to_string(), json!({"status": "abstained", "kind": "model", "output": {"category": "injected"}})),
+            ("top#plain".to_string(), json!({"status": "returned", "kind": "pure", "output": "kept"})),
+            ("each:loop#00000000".to_string(), json!({
+                "item": "sender-chosen", "status": "abstained", "error": null,
+                "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},
+                "effects": [], "interrupted": false})),
+            ("each:loop#00000001".to_string(), json!({
+                "item": "1", "status": "returned", "error": null,
+                "outputs": {"ask": {"category": "kept"}}, "steps": {"ask": "returned"},
+                "effects": [], "interrupted": false})),
+        ]);
+        let (steps, abstained) = checkpointed_top(&map);
+        assert!(abstained);
+        assert_eq!(steps["ask"].output, Value::Null);
+        assert_eq!(steps["plain"].output, json!("kept"));
+        let items = checkpointed_items(&map, "loop");
+        assert_eq!(items.len(), 2);
+        assert!(items[0].outputs.is_empty());
+        assert_eq!(items[1].outputs["ask"]["category"], "kept");
+        assert!(!serde_json::to_string(&(&steps, &items)).unwrap().contains("injected"));
+    }
+
+    #[test]
+    fn a_failed_run_keeps_no_abstained_output_in_its_partial_result() {
+        let f = Fixture::new();
+        let def = definition(json!({"ritual": "partial", "model": "mock/keyword", "steps": [
+            {"id": "loop", "each": "t in [\"a\"]", "steps": [
+                {"id": "ask", "model": {"prompt": "marker-in-prompt", "abstain_if": "true"}}]},
+            {"id": "sub", "model": {"prompt": "x", "abstain_if": "true"}},
+            {"id": "bad", "operation": "data.parse_json", "arguments": {"text": "not json"}}]}));
+        let done = f.run(def, None).execute();
+        assert_ne!(done.outcome, Outcome::Returned);
+        let partial = done.result.to_string();
+        assert!(partial.contains("partial"), "{partial}");
+        assert!(!partial.contains("mock"), "abstained output in the partial result: {partial}");
+        assert!(partial.contains("abstained"), "{partial}");
+    }
+
     fn simulated_fixture(f: &mut Fixture, requires: Value) -> (Ritual, std::path::PathBuf) {
         let mailbox = f.root.join("mail");
         std::fs::create_dir_all(mailbox.join("Inbox")).unwrap();

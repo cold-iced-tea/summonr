@@ -422,6 +422,15 @@ pub fn compact(d: &Value) -> Value {
     if !d["error"].is_null() {
         out["error"] = d["error"].clone();
     }
+    // So `held` over `abstained` hides nothing, and a loop's abstentions
+    // are visible without reading the result.
+    if !running {
+        out["abstained"] = json!(d["abstained"].as_bool().unwrap_or(false));
+        out["held"] = d["held"].as_array().map(|a| json!(a)).unwrap_or(json!([]));
+        if d["items"].is_object() {
+            out["items"] = d["items"].clone();
+        }
+    }
     if !d["warnings"].is_null() {
         out["warnings"] = d["warnings"].clone();
     }
