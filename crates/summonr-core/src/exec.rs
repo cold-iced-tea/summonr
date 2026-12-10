@@ -261,11 +261,19 @@ pub struct Scope {
     pub frames: Vec<Frame>,
     /// Input names passed from a parent ritual with model-tainted values.
     pub input_tainted: HashSet<String>,
+    /// This run was called from a scope in which a step had abstained.
+    pub caller_abstained: bool,
 }
 
 impl Scope {
     pub(crate) fn is_control_tainted(&self) -> bool {
         self.frames.iter().any(|f| f.control_tainted)
+    }
+
+    /// Whether a step abstained in an enclosing frame, here or at any call
+    /// site above this run. An abstained result cannot authorize a write.
+    pub(crate) fn is_under_abstention(&self) -> bool {
+        self.caller_abstained || self.frames.iter().any(|f| f.abstained)
     }
 
     pub(crate) fn path_is_model_tainted(&self, path: &[String]) -> bool {
@@ -406,6 +414,9 @@ pub struct Run {
     /// depended on a model step, so everything it does depends on the model,
     /// whatever its own arguments are.
     pub control_tainted: bool,
+    /// This run was called from a scope in which a step had abstained, at
+    /// any depth of calls, so it may not write.
+    pub caller_abstained: bool,
     /// Runtime provenance: how many model-dependent pieces of work (a model
     /// step, or an operation with model-dependent arguments) have started
     /// anywhere in this run tree. A region during which it moved may have
@@ -715,6 +726,7 @@ impl Run {
             finally_report: None,
             input_tainted: self.input_tainted.clone(),
             control_tainted: self.control_tainted,
+            caller_abstained: self.caller_abstained,
             model_work: self.model_work.clone(),
             step_work_mark: self.step_work_mark,
             steps_nesting: self.steps_nesting,
@@ -767,6 +779,7 @@ impl Run {
                 ..Default::default()
             }],
             input_tainted: self.input_tainted.clone(),
+            caller_abstained: self.caller_abstained,
         };
         for meter in &self.meters {
             if let Err(error) = meter.check_limits() {
@@ -1346,7 +1359,7 @@ impl Run {
         }
         reagent::check_job_effect(self.job_claim.is_some(), effect)?;
         let grants = self.guard_reagent_rbac(sid, op, effect)?;
-        if !matches!(effect, "read" | "pure") && scope.frames.iter().any(|f| f.abstained) {
+        if !matches!(effect, "read" | "pure") && scope.is_under_abstention() {
             return Err(Fail::Denied(
                 "an abstained result cannot authorize a write in this scope".into(),
             ));
@@ -2229,6 +2242,7 @@ impl Run {
             // The parent's root frame carries the parent's own mark, so this
             // passes down through any depth of calls.
             control_tainted: scope.is_control_tainted(),
+            caller_abstained: scope.is_under_abstention(),
             output_model_tainted: false,
             ..self.fork_worker()
         };

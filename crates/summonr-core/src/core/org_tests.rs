@@ -638,6 +638,7 @@ fn narrowed_parent_stops_running_familiar() {
         finally_report: None,
         input_tainted: HashSet::new(),
         control_tainted: false,
+        caller_abstained: false,
         model_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         step_work_mark: 0,
         steps_nesting: 0,

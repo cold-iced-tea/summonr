@@ -440,6 +440,7 @@ impl Core {
             inputs: inputs.clone(),
             frames: vec![],
             input_tainted: HashSet::new(),
+            caller_abstained: false,
         };
         let mut out = Vec::with_capacity(requires.len());
         for req in requires {
@@ -632,6 +633,7 @@ impl Core {
             finally_report: None,
             input_tainted: HashSet::new(),
             control_tainted: false,
+            caller_abstained: false,
             model_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             step_work_mark: 0,
             steps_nesting: 0,
