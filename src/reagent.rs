@@ -672,6 +672,38 @@ pub fn tool(reagent_name: &str, name: &str) -> Option<&'static ToolSpec> {
         .find(|t| t.name == name)
 }
 
+fn external_tool_meta(
+    raw_effect: &str,
+    declared_targets: Option<&[String]>,
+    allow_pure: bool,
+) -> ToolMeta {
+    let (effect, determinism) = match raw_effect {
+        "pure" if allow_pure => ("pure", "deterministic"),
+        "read" => (
+            "read",
+            if allow_pure {
+                "deterministic over live state"
+            } else {
+                "external"
+            },
+        ),
+        _ => ("write", "external"),
+    };
+    let targets = if matches!(effect, "pure" | "read") {
+        ToolTargets::Named(Vec::new())
+    } else {
+        match declared_targets {
+            Some(list) => ToolTargets::Named(list.to_vec()),
+            None => ToolTargets::All,
+        }
+    };
+    ToolMeta {
+        effect,
+        determinism,
+        targets,
+    }
+}
+
 pub fn tool_meta(
     cfg: Option<&crate::util::Config>,
     reagent_name: &str,
@@ -682,44 +714,11 @@ pub fn tool_meta(
     }
     if let Some(mcp) = cfg?.mcp_reagents.get(reagent_name) {
         let t = mcp.tools.get(name)?;
-        let effect = match t.effect.as_str() {
-            "read" => "read",
-            _ => "write",
-        };
-        let targets = if effect == "read" {
-            ToolTargets::Named(Vec::new())
-        } else {
-            match &t.targets {
-                Some(list) => ToolTargets::Named(list.clone()),
-                None => ToolTargets::All,
-            }
-        };
-        return Some(ToolMeta {
-            effect,
-            determinism: "external",
-            targets,
-        });
+        return Some(external_tool_meta(&t.effect, t.targets.as_deref(), false));
     }
     let wasm = cfg?.wasm_reagents.get(reagent_name)?;
     let t = wasm.tools.get(name)?;
-    let (effect, determinism) = match t.effect.as_str() {
-        "pure" => ("pure", "deterministic"),
-        "read" => ("read", "deterministic over live state"),
-        _ => ("write", "external"),
-    };
-    let targets = if matches!(effect, "pure" | "read") {
-        ToolTargets::Named(Vec::new())
-    } else {
-        match &t.targets {
-            Some(list) => ToolTargets::Named(list.clone()),
-            None => ToolTargets::All,
-        }
-    };
-    Some(ToolMeta {
-        effect,
-        determinism,
-        targets,
-    })
+    Some(external_tool_meta(&t.effect, t.targets.as_deref(), true))
 }
 pub fn is_write_effect(
     cfg: Option<&crate::util::Config>,
@@ -788,11 +787,11 @@ fn contains_template(v: &Value) -> bool {
     }
 }
 
-/// Validate literal arguments at compilation; templates are checked after rendering.
-pub fn validate_arguments(
+fn validate_arguments_with_limit(
     operation: &str,
     arguments: &Value,
     rendered: bool,
+    data_limit: Option<usize>,
 ) -> Result<(), String> {
     if matches!(operation, "data.map" | "data.filter" | "data.fold") {
         crate::stdlib::validate_collection(operation, arguments)?;
@@ -805,7 +804,16 @@ pub fn validate_arguments(
             crate::schema::validate(s)?;
         }
     }
-    let schema = input_schema(operation).ok_or_else(|| format!("unknown operation {operation}"))?;
+    let schema = match (data_limit, operation.strip_prefix("data.")) {
+        (Some(limit), Some(tool)) => crate::pure::schema_with_limit(tool, limit),
+        _ => input_schema(operation),
+    }
+    .ok_or_else(|| format!("unknown operation {operation}"))?;
+    if let Some(limit) = data_limit {
+        // Check encoded JSON size before string maxLength so oversized values always
+        // report the actual encoded size, ceiling, and owner-config guidance.
+        crate::stdlib::bounded_with_limit(arguments.clone(), limit)?;
+    }
     if rendered {
         return crate::schema::check(&schema, arguments, "arguments");
     }
@@ -827,22 +835,27 @@ pub fn validate_arguments(
     Ok(())
 }
 
-fn validate_data_arguments(tool: &str, arguments: &Value, limit: usize) -> Result<(), String> {
-    let operation = format!("data.{tool}");
-    if matches!(tool, "map" | "filter" | "fold") {
-        crate::stdlib::validate_collection(&operation, arguments)?;
-    }
-    if tool == "parse_json" {
-        if let Some(s) = arguments.get("schema") {
-            crate::schema::validate(s)?;
-        }
-    }
-    let schema = crate::pure::schema_with_limit(tool, limit)
-        .ok_or_else(|| format!("unknown operation {operation}"))?;
-    // Check encoded JSON size before string maxLength so oversized values always
-    // report the actual encoded size, ceiling, and owner-config guidance.
-    crate::stdlib::bounded_with_limit(arguments.clone(), limit)?;
-    crate::schema::check(&schema, arguments, "arguments")
+/// Validate literal arguments at compilation; templates are checked after rendering.
+pub fn validate_arguments(
+    operation: &str,
+    arguments: &Value,
+    rendered: bool,
+) -> Result<(), String> {
+    validate_arguments_with_limit(operation, arguments, rendered, None)
+}
+
+fn validate_builtin_args(
+    reagent: &str,
+    tool: &str,
+    args: &Value,
+    auth: &Authority,
+) -> Result<(), Fail> {
+    let operation = format!("{reagent}.{tool}");
+    let data_limit = (reagent == "data").then(|| {
+        auth.config
+            .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes)
+    });
+    validate_arguments_with_limit(&operation, args, true, data_limit).map_err(Fail::Invalid)
 }
 
 /// Approval floor and open-target permission collected across every covering
@@ -852,8 +865,8 @@ pub struct FloorSeen {
     pub hold: crate::ritual::Floor,
     pub all_open: bool,
     pub any: bool,
-    /// When true, `require` / `authorize_mcp` / `authorize_wasm` refuse
-    /// immediately if any covering grant has `hold == Floor::Always`.
+    /// When true, `FloorSeen::record_grant` refuses immediately if any covering
+    /// grant has `hold == Floor::Always`.
     pub refuse_always: bool,
 }
 
@@ -873,6 +886,24 @@ impl FloorSeen {
         self.hold = self.hold.max(g.hold);
         self.all_open = self.all_open && g.open_targets;
         self.any = true;
+    }
+
+    /// Record a covering grant in `collector` if attached, refusing immediately
+    /// when `refuse_always` is set and the grant carries `Floor::Always`.
+    pub fn record_grant(
+        collector: Option<&std::sync::Mutex<FloorSeen>>,
+        g: &Grant,
+    ) -> Result<(), Fail> {
+        if let Some(collector) = collector {
+            let mut seen = collector.lock().unwrap();
+            seen.record(g);
+            if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
+                return Err(Fail::Denied(
+                    "operation matched a grant with hold=always during unheld execution".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn allows_open_target(&self) -> bool {
@@ -928,15 +959,7 @@ pub(crate) fn require(auth: &Authority, n: Grant) -> Result<(), Fail> {
     for g in auth.grants {
         if g.covers(&n) {
             matched = true;
-            if let Some(collector) = auth.floor {
-                let mut seen = collector.lock().unwrap();
-                seen.record(g);
-                if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
-                    return Err(Fail::Denied(
-                        "operation matched a grant with hold=always during unheld execution".into(),
-                    ));
-                }
-            }
+            FloorSeen::record_grant(auth.floor, g)?;
         }
     }
     if matched {
@@ -1044,9 +1067,10 @@ pub fn target_digest_with_config(
 ) -> Result<Option<String>, Fail> {
     match operation {
         "mail.move" => {
-            let root = mail_root.ok_or_else(|| Fail::Failed("no mail_root is configured".into()))?;
+            let root = self::mail_root(mail_root)?;
             let id = str_arg(args, "message", "mail.move")?;
-            let (folder, path) = locate(Path::new(root), id)
+            safe_name(id, "message id")?;
+            let (folder, path) = find(&root, id)?
                 .ok_or_else(|| Fail::Failed(format!("message `{id}` no longer exists")))?;
             message_digest(id, &folder, &path).map(Some)
         }
@@ -1120,22 +1144,6 @@ fn message_digest(id: &str, folder: &str, path: &Path) -> Result<String, Fail> {
     data.push(b'\n');
     data.extend(bytes);
     Ok(crate::util::sha256_hex(&data))
-}
-
-fn locate(root: &Path, id: &str) -> Option<(String, PathBuf)> {
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        for ext in ["eml", "txt"] {
-            let p = dir.join(format!("{id}.{ext}"));
-            if p.is_file() {
-                return Some((entry.file_name().to_string_lossy().into_owned(), p));
-            }
-        }
-    }
-    None
 }
 
 /// A verification with its references already resolved, so it can travel
@@ -1223,6 +1231,46 @@ pub fn perform(
     }
 }
 
+fn authorize_external(
+    kind: &str,
+    reagent: &str,
+    tool: &str,
+    effect: &str,
+    allow_pure: bool,
+    auth: &Authority,
+) -> Result<&'static str, Fail> {
+    if allow_pure && effect == "pure" {
+        return Ok("pure");
+    }
+    let mut matching = auth
+        .grants
+        .iter()
+        .filter(|g| g.reagent == reagent && g.action == tool)
+        .peekable();
+    if matching.peek().is_none() {
+        return Err(Fail::Denied(format!(
+            "{reagent}.{tool} is not authorized by any grant"
+        )));
+    }
+    // A scope on an external tool is never checked against its arguments, so a
+    // scoped grant (stored before scopes were refused, or narrowed from a
+    // ritual's `requires`) authorizes nothing rather than everything.
+    let mut matched_unscoped = false;
+    for g in matching {
+        if g.on.is_empty() && g.into.is_empty() {
+            matched_unscoped = true;
+            FloorSeen::record_grant(auth.floor, g)?;
+        }
+    }
+    if !matched_unscoped {
+        return Err(Fail::Denied(format!(
+            "{reagent}.{tool} is only granted with a scope, and {kind} grants cannot be scoped; \
+             grant it without on/into"
+        )));
+    }
+    Ok(if effect == "read" { "read" } else { "write" })
+}
+
 fn authorize_mcp(
     reagent: &str,
     tool: &str,
@@ -1236,41 +1284,7 @@ fn authorize_mcp(
         .tools
         .get(tool)
         .ok_or_else(|| Fail::Failed(format!("reagent `{reagent}` has no tool `{tool}`")))?;
-    let mut matching = auth
-        .grants
-        .iter()
-        .filter(|g| g.reagent == reagent && g.action == tool)
-        .peekable();
-    if matching.peek().is_none() {
-        return Err(Fail::Denied(format!(
-            "{reagent}.{tool} is not authorized by any grant"
-        )));
-    }
-    // A scope on an MCP tool is never checked against its arguments, so a
-    // scoped grant (stored before scopes were refused, or narrowed from a
-    // ritual's `requires`) authorizes nothing rather than everything.
-    let mut matched_unscoped = false;
-    for g in matching {
-        if g.on.is_empty() && g.into.is_empty() {
-            matched_unscoped = true;
-            if let Some(collector) = auth.floor {
-                let mut seen = collector.lock().unwrap();
-                seen.record(g);
-                if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
-                    return Err(Fail::Denied(
-                        "operation matched a grant with hold=always during unheld execution".into(),
-                    ));
-                }
-            }
-        }
-    }
-    if !matched_unscoped {
-        return Err(Fail::Denied(format!(
-            "{reagent}.{tool} is only granted with a scope, and MCP grants cannot be scoped; \
-             grant it without on/into"
-        )));
-    }
-    Ok(if t.effect == "read" { "read" } else { "write" })
+    authorize_external("MCP", reagent, tool, &t.effect, false, auth)
 }
 
 pub fn call(
@@ -1281,14 +1295,7 @@ pub fn call(
     auth: &Authority,
 ) -> Result<Value, Fail> {
     if let Some(implementation) = self::reagent(reagent) {
-        if reagent == "data" {
-            let limit = auth
-                .config
-                .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes);
-            validate_data_arguments(tool, args, limit).map_err(Fail::Invalid)?;
-        } else {
-            validate_arguments(&format!("{reagent}.{tool}"), args, true).map_err(Fail::Invalid)?;
-        }
+        validate_builtin_args(reagent, tool, args, auth)?;
         return implementation.call(mail_root, tool, args, auth);
     }
     if auth
@@ -1339,14 +1346,7 @@ pub fn authorize(
         .split_once('.')
         .ok_or_else(|| Fail::Failed(format!("bad operation `{operation}`")))?;
     if let Some(implementation) = self::reagent(reagent) {
-        if reagent == "data" {
-            let limit = auth
-                .config
-                .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes);
-            validate_data_arguments(tool, args, limit).map_err(Fail::Invalid)?;
-        } else {
-            validate_arguments(operation, args, true).map_err(Fail::Invalid)?;
-        }
+        validate_builtin_args(reagent, tool, args, auth)?;
         return implementation.authorize(mail_root, tool, args, auth);
     }
     if auth
@@ -1371,40 +1371,7 @@ fn authorize_wasm(
         .tools
         .get(tool)
         .ok_or_else(|| Fail::Failed(format!("wasm reagent `{reagent}` has no tool `{tool}`")))?;
-    if t.effect == "pure" {
-        return Ok("pure");
-    }
-    let mut matching = auth
-        .grants
-        .iter()
-        .filter(|g| g.reagent == reagent && g.action == tool)
-        .peekable();
-    if matching.peek().is_none() {
-        return Err(Fail::Denied(format!(
-            "{reagent}.{tool} is not authorized by any grant"
-        )));
-    }
-    let mut matched_unscoped = false;
-    for g in matching {
-        if g.on.is_empty() && g.into.is_empty() {
-            matched_unscoped = true;
-            if let Some(collector) = auth.floor {
-                let mut seen = collector.lock().unwrap();
-                seen.record(g);
-                if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
-                    return Err(Fail::Denied(
-                        "operation matched a grant with hold=always during unheld execution".into(),
-                    ));
-                }
-            }
-        }
-    }
-    if !matched_unscoped {
-        return Err(Fail::Denied(format!(
-            "{reagent}.{tool} is only granted with a scope, and wasm grants cannot be scoped; grant it without on/into"
-        )));
-    }
-    Ok(if t.effect == "read" { "read" } else { "write" })
+    authorize_external("wasm", reagent, tool, &t.effect, true, auth)
 }
 
 /// Apply the authority side effects of an output that did not come from a
@@ -1649,7 +1616,7 @@ fn mail_call(
         }
         "locate" => {
             let id = str_arg(args, "message", "mail.locate")?;
-            match locate(&root, id) {
+            match find(&root, id)? {
                 Some((folder, _)) => Ok(json!({"id": id, "folder": folder, "exists": true})),
                 None => Ok(json!({"id": id, "folder": null, "exists": false})),
             }
@@ -2173,5 +2140,40 @@ mod tests {
         cfg_high.limits.data_bytes = Some(262_144);
         let auth_high = Authority { config: Some(&cfg_high), ..auth };
         authorize(None, "data.join", &args, &auth_high).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_digest_refuses_symlinked_mail_file() {
+        let root = mailbox();
+        let outside = std::env::temp_dir().join(format!(
+            "summonr-test-{}",
+            crate::util::new_id("mail-secret")
+        ));
+        std::fs::write(&outside, "From: x@y\nSubject: secret\n\noutside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Inbox/linked.eml")).unwrap();
+        let r = target_digest(
+            root.to_str(),
+            "mail.move",
+            &json!({"message": "linked", "folder": "Receipts"}),
+        );
+        assert!(
+            matches!(r, Err(Fail::Denied(ref m)) if m.contains("symlink")),
+            "expected symlink refusal, got {r:?}"
+        );
+        // Duplicate message identifiers are also refused by target_digest.
+        std::fs::remove_file(root.join("Inbox/linked.eml")).unwrap();
+        std::fs::write(root.join("Private/001.eml"), "duplicate").unwrap();
+        let dup = target_digest(
+            root.to_str(),
+            "mail.move",
+            &json!({"message": "001", "folder": "Receipts"}),
+        );
+        assert!(
+            matches!(dup, Err(Fail::Denied(ref m)) if m.contains("duplicate")),
+            "expected duplicate refusal, got {dup:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_file(&outside).ok();
     }
 }
