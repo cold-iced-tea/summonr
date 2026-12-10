@@ -906,6 +906,50 @@ stages:
     }
 
     #[test]
+    fn a_stage_that_holds_a_write_and_then_fails_leaves_nothing_to_permit() {
+        let home = crate::core::test_home::Home::new("{}");
+        let dir = home.root.join("held-then-failed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        // The write is held, and then a later step fails the run: the stage
+        // ends `failed`, not `held`, with a petition still waiting.
+        home.inscribe_def(json!({
+            "ritual":"held-then-bad", "reagents":{"file":{"select":["write_text"]}},
+            "requires":[{"reagent":"file","action":"write_text","on":{"root":root}}],
+            "steps":[{"id":"w","operation":"file.write_text","hold":true,
+                      "arguments":{"root":root,"path":"out.txt","text":"x"}},
+                     {"id":"bad","operation":"data.parse_json","arguments":{"text":"not json"}}]
+        }), false);
+        home.grant_file_write("held-then-bad", &root, None);
+        let file = home.path("held-then-failed.yaml");
+        std::fs::write(&file, "rite: held-then-failed
+stages:
+  - id: stage
+    ritual: held-then-bad
+").unwrap();
+        let started = home.call("rite_start", json!({"file":file})).unwrap();
+        assert_eq!(started["stages"][0]["status"], "failed", "{started}");
+        let events = home.call("rite_events", json!({"rite":"held-then-failed"})).unwrap().to_string();
+        assert!(!events.contains("\"outcome\":\"held\"") && !events.contains("\"outcome\":\"returned\""), "{events}");
+        assert!(events.contains("\"outcome\":\"invalid\""), "{events}");
+        // The petition the failed run left behind cannot be permitted.
+        let all = home.call("petitions", json!({"status":"all"})).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+        assert_eq!(all[0]["status"], "stale", "{all}");
+        let pid = all[0]["id"].as_str().unwrap().to_string();
+        assert!(events.contains(&format!("\"stale_petitions\":[\"{pid}\"]")), "{events}");
+        assert!(home.call("petition_decide", json!({"permit": true, "ids": [pid]})).is_err());
+        assert!(!dir.join("out.txt").exists());
+        // Advancing neither reruns the stage nor files another petition.
+        let again = home.call("rite_advance", json!({"rite":"held-then-failed"})).unwrap();
+        assert_eq!(again["stages"][0]["status"], "failed", "{again}");
+        let events = home.call("rite_events", json!({"rite":"held-then-failed"})).unwrap().to_string();
+        assert_eq!(events.matches("stage_started").count(), 1, "{events}");
+        assert_eq!(home.call("petitions", json!({"status":"all"})).unwrap().as_array().unwrap().len(), 1);
+        assert!(!dir.join("out.txt").exists());
+    }
+
+    #[test]
     fn rite_resolves_transitive_stage_output() {
         let home = crate::core::test_home::Home::new("{}");
         home.inscribe_def(json!({

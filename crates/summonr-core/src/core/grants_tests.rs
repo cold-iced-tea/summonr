@@ -3813,6 +3813,34 @@ fn abstain_mark_survives_revive() {
 }
 
 #[test]
+fn abstain_mark_survives_a_revive_in_the_middle_of_a_loop() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-revive-mid-loop");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    // The first item abstains and the second runs out of requests, so the
+    // run stops inside the loop with no finished step to restore. Revived,
+    // only the second item runs: the process that finishes the loop never
+    // saw the abstention, and the write that reads its counts is still held.
+    let first = abstain_flow_run(&home, "revive-mid-loop", root, json!({
+        "mana": {"requests": 1, "time": "10s"},
+        "steps": [
+            one_abstains_loop(),
+            {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
+        ]
+    }));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    assert_eq!(first["result"]["partial"]["loop"]["counts"]["abstained"], 1, "{first}");
+    assert_eq!(pending_petitions(&home), 0, "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home.wait_run(revived["summon"].as_str().unwrap());
+    assert_eq!(done["outcome"], "held", "{done}");
+    assert_eq!(done["requests"], 1, "only the second item is asked again: {done}");
+    assert!(!dir.join("revived.txt").exists(), "an abstain-dependent write applied after revive: {done}");
+    assert_eq!(pending_held_by(&home), vec![json!(["unknown"])], "{done}");
+}
+
+#[test]
 fn compile_refuses_conditions_and_reads_an_abstention_can_withhold() {
     let home = Home::new("");
     let refused = |name: &str, steps: Value, ret: Value| -> String {
