@@ -126,30 +126,25 @@ fn step_scope_for_args(
     let Some(args) = args else {
         return (on, into);
     };
-    match reagent {
-        "file" | "sight" => {
+    match reagent::scope_kind(reagent) {
+        Some(reagent::ScopeKind::DirectoryRoot) => {
             if let Some(root) = resolve_scope_str(args.get("root"), inputs) {
                 on.insert("root".into(), root);
             }
         }
-        "git" | "gh" | "trial" => {
-            if let Some(repo) = resolve_scope_str(args.get("repo"), inputs) {
-                on.insert("repo".into(), repo);
+        Some(reagent::ScopeKind::Named(key)) => {
+            if let Some(val) = resolve_scope_str(args.get(key), inputs) {
+                on.insert(key.into(), val);
             }
         }
-        "cmd" => {
-            if let Some(cmd) = resolve_scope_str(args.get("command"), inputs) {
-                on.insert("command".into(), cmd);
-            }
-        }
-        "http" => {
+        Some(reagent::ScopeKind::Origin) => {
             if let Some(raw_url) = resolve_scope_str(args.get("url"), inputs) {
                 if let Ok(u) = url::Url::parse(&raw_url) {
                     on.insert("origin".into(), u.origin().ascii_serialization());
                 }
             }
         }
-        "mail" => {
+        Some(reagent::ScopeKind::MailFolder) => {
             if let Some(folder) = resolve_scope_str(args.get("folder"), inputs) {
                 if action == "move" {
                     into.insert("folder".into(), folder);
@@ -158,7 +153,7 @@ fn step_scope_for_args(
                 }
             }
         }
-        _ => {}
+        Some(reagent::ScopeKind::None) | None => {}
     }
     (on, into)
 }

@@ -30,7 +30,6 @@ mod outcome;
 mod pact;
 mod presence;
 mod plan;
-mod pure;
 mod reagent;
 mod reagents;
 mod records;

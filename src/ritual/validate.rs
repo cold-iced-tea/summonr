@@ -140,14 +140,6 @@ fn collect_endorsed_schema_paths(
     }
 }
 
-fn is_segment_path_target(op: &str, arg_name: &str) -> bool {
-    matches!(
-        (op, arg_name),
-        ("file.write_text" | "file.append_jsonl" | "file.delete" | "git.remove_worktree", "path")
-            | ("colab.upload" | "colab.download", "local_path" | "remote_path")
-    )
-}
-
 fn value_has_template_ref(value: &Value) -> bool {
     match value {
         Value::String(s) => scan_template(s)
@@ -255,7 +247,7 @@ impl V<'_, '_> {
     }
 
     fn valid_segment_target_value(&self, op: &str, arg_name: &str, val: &Value) -> bool {
-        if !is_segment_path_target(op, arg_name) {
+        if !crate::reagent::is_segment_target(op, arg_name) {
             return false;
         }
         match val {
@@ -1227,21 +1219,15 @@ impl V<'_, '_> {
                         }
                     }
                 }
-                let cmd_targets: Option<Vec<String>> = if op == "cmd.write" {
-                    args.get("command")
-                        .and_then(Value::as_str)
-                        .and_then(|c| self.context.config?.commands.get(c))
-                        .and_then(|c| c.targets.clone())
-                } else {
-                    None
-                };
-                let mut check_target = |arg_name: &str, val: &Value, config_hint: bool| {
-                    if self.valid_segment_target_value(op, arg_name, val) {
-                        return;
+                for (arg_name, val, config_hint) in
+                    crate::reagent::write_target_values(self.context.config, op, &spec, &args)
+                {
+                    if self.valid_segment_target_value(op, &arg_name, val) {
+                        continue;
                     }
                     if let Some(src) = self.value_source(val) {
                         if src.kind == SourceKind::Endorsed {
-                            return;
+                            continue;
                         }
                         let extra = if config_hint {
                             "\n       (for config-declared tools, set `targets: [...]` in config.yaml so payload arguments are not treated as targets)"
@@ -1257,44 +1243,6 @@ impl V<'_, '_> {
                             "step {at} {arg_name}: the write target depends on model output ({}){detail}\n  fix: take it from an input or a literal, choose it with data.choose from a list in the ritual,\n       restrict the model's field to an enum, pass a single name through data.name_segment inside a literal path template,\n       or mark the step `open_target: true` (or `unwarded_target: true`, shown to the owner on grant){extra}",
                             self.context.chain(src.id)
                         ));
-                    }
-                };
-                if op == "cmd.write" {
-                    if let Some(v) = args.get("command") {
-                        check_target("command", v, false);
-                    }
-                    if let Some(Value::Object(params_map)) = args.get("params") {
-                        for (k, v) in params_map {
-                            match cmd_targets.as_deref() {
-                                Some(list) => {
-                                    if list.iter().any(|t| t == k) {
-                                        check_target(&format!("params.{k}"), v, false);
-                                    }
-                                }
-                                None => check_target(&format!("params.{k}"), v, true),
-                            }
-                        }
-                    } else if let Some(v) = args.get("params") {
-                        if cmd_targets.as_deref() != Some(&[][..]) {
-                            check_target("params", v, cmd_targets.is_none());
-                        }
-                    }
-                } else {
-                    match &spec.targets {
-                        crate::reagent::ToolTargets::Named(names) => {
-                            for arg_name in names {
-                                if let Some(v) = args.get(arg_name.as_str()) {
-                                    check_target(arg_name, v, false);
-                                }
-                            }
-                        }
-                        crate::reagent::ToolTargets::All => {
-                            if let Some(map) = args.as_object() {
-                                for (arg_name, v) in map {
-                                    check_target(arg_name, v, true);
-                                }
-                            }
-                        }
                     }
                 }
             }

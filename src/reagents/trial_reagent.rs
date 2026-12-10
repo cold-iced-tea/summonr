@@ -2,19 +2,20 @@
 //! it in config.yaml, split into words and never given to a shell.
 
 use crate::git_reagent::{allowlisted_env, checkout_path, config, repo, run_bounded_launch, Launch};
-use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::ritual::{closed_obj, nullable, Ty};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub struct Trial;
 
-const TOOLS: &[ToolSpec] = &[ToolSpec {
-    reagent: "trial",
-    name: "run",
-    effect: reagent::EXEC_EFFECT,
-    determinism: "deterministic over live state",
-    description: "Run the repository's configured test command in its main checkout or a listed worktree",
-    targets: &["repo", "worktree"],
-}];
+const TOOLS: &[ToolSpec] = &[ToolSpec::write(
+    "trial",
+    "run",
+    "Run the repository's configured test command in its main checkout or a listed worktree",
+    &["repo", "worktree"],
+)
+.with_effect(reagent::EXEC_EFFECT)];
 
 /// The most a tail may hold, so it fits in a 1024-byte message with room for a prefix.
 pub(crate) const TAIL_BYTES: usize = 900;
@@ -63,6 +64,23 @@ impl Reagent for Trial {
     }
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
+    }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::Named("repo")
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        (tool == "run").then(|| {
+            closed_obj([
+                ("passed", Ty::Bool),
+                ("code", nullable(Ty::Int)),
+                ("tail", Ty::Str),
+            ])
+        })
     }
     fn schema(&self, name: &str) -> Option<Value> {
         (name == "run").then(|| {

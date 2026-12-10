@@ -1,13 +1,68 @@
-//! Bounded, deterministic standard data operations. No ambient authority.
+//! Bounded, deterministic standard data operations. No filesystem, network, clock, model, or ambient authority.
 use crate::{
-    reagent::Fail,
-    ritual::{self, Env},
+    reagent::{Fail, ToolSpec},
+    ritual::{self, closed_obj, nullable, Env, Ty},
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub const DEFAULT_DATA_BYTES: usize = 1_048_576;
 pub const MIN_DATA_BYTES: usize = 65_536;
 pub const MAX_DATA_BYTES: usize = 16_777_216;
+
+pub const TOOLS: &[ToolSpec] = &[
+    ToolSpec::pure("data", "arithmetic", "Checked integer arithmetic"),
+    ToolSpec::pure("data", "compare", "Explicit typed comparisons"),
+    ToolSpec::pure("data", "get", "Read a JSON pointer with an explicit missing-value policy"),
+    ToolSpec::pure("data", "keys", "Sorted object keys"),
+    ToolSpec::pure("data", "concat", "Concatenate arrays"),
+    ToolSpec::pure("data", "slice", "Bounded array slice"),
+    ToolSpec::pure("data", "sort", "Stable typed ordering"),
+    ToolSpec::pure("data", "unique", "Distinct JSON values"),
+    ToolSpec::pure("data", "trim", "Trim Unicode whitespace"),
+    ToolSpec::pure("data", "split", "Literal text splitting"),
+    ToolSpec::pure("data", "join", "Join strings"),
+    ToolSpec::pure("data", "replace", "Literal text replacement"),
+    ToolSpec::pure("data", "map", "Bounded pure transformation"),
+    ToolSpec::pure("data", "filter", "Bounded predicate selection"),
+    ToolSpec::pure("data", "fold", "Bounded pure reduction"),
+    ToolSpec::pure("data", "parse_json", "Parse exact JSON and optionally validate it; no repair"),
+    ToolSpec::pure("data", "project", "Select named object fields; missing fields fail"),
+    ToolSpec::pure("data", "count", "Count array elements, object keys, or Unicode scalar values"),
+    ToolSpec::pure("data", "sum_integers", "Sum signed integers with checked overflow"),
+    ToolSpec::pure("data", "assert", "Require an explicit boolean condition"),
+    ToolSpec::pure("data", "all", "True only when every boolean in the array is true"),
+    ToolSpec::pure("data", "any", "True when at least one boolean in the array is true"),
+    ToolSpec::pure("data", "logic", "Explicit boolean logic (and, or, xor, not)"),
+    ToolSpec::pure("data", "select", "Conditional value selection without branching steps"),
+    ToolSpec::pure("data", "min", "Minimum of a non-empty homogeneous array"),
+    ToolSpec::pure("data", "max", "Maximum of a non-empty homogeneous array"),
+    ToolSpec::pure("data", "clamp", "Clamp a signed integer between min and max"),
+    ToolSpec::pure("data", "abs", "Checked integer absolute value"),
+    ToolSpec::pure("data", "merge", "Merge two objects with an explicit conflict policy"),
+    ToolSpec::pure("data", "set", "Return an object with one named field added or replaced"),
+    ToolSpec::pure("data", "omit", "Return an object with named fields removed"),
+    ToolSpec::pure("data", "entries", "Sorted key/value entries of an object"),
+    ToolSpec::pure("data", "from_entries", "Build an object from key/value entries; duplicate keys fail"),
+    ToolSpec::pure("data", "sha256", "SHA-256 hex digest of UTF-8 text"),
+    ToolSpec::pure("data", "canonical_json", "Canonical sorted-key JSON string of a value"),
+    ToolSpec::pure("data", "contains", "Substring or array-element containment check"),
+    ToolSpec::pure("data", "starts_with", "Literal string prefix check"),
+    ToolSpec::pure("data", "ends_with", "Literal string suffix check"),
+    ToolSpec::pure("data", "case", "Unicode lowercase or uppercase conversion"),
+    ToolSpec::pure("data", "lines", "Split text into bounded lines, optionally numbered"),
+    ToolSpec::pure("data", "coalesce", "First non-null element, or null"),
+    ToolSpec::pure("data", "unique_by", "First object for each combination of the named fields"),
+    ToolSpec::pure("data", "flatten", "Concatenate an array of arrays, one level"),
+    ToolSpec::pure("data", "range", "Bounded integer sequence from start up to end by step"),
+    ToolSpec::pure("data", "index_of", "Index of the first equal (or containing) element, or null"),
+    ToolSpec::pure("data", "decode_result", "Decode a bounded tagged base64 JSON result line from worker output"),
+    ToolSpec::pure("data", "inspect_patch", "Validate unified diff paths and modes, refusing absolute paths, `..`, `.git`, and symlinks"),
+    ToolSpec::pure("data", "paths_outside", "Return paths not matching or nested beneath any owned path boundary (lexical, symlinks not resolved)"),
+    ToolSpec::pure("data", "flag_diff_claims", "Flag added diff lines that contain unverifiable test, CI, or approval claims"),
+    ToolSpec::pure("data", "choose", "Choose one member from a literal list or map declared in the ritual"),
+    ToolSpec::pure("data", "name_segment", "Validate a single lowercase filename segment matching ^[a-z0-9][a-z0-9._-]{0,63}$ with no `..`"),
+];
 
 pub fn data_limit_error(what: &str, actual: usize, limit: usize) -> String {
     format!(
@@ -16,11 +71,32 @@ pub fn data_limit_error(what: &str, actual: usize, limit: usize) -> String {
     )
 }
 
+pub fn schema(name: &str) -> Option<Value> {
+    schema_with_limit(name, MAX_DATA_BYTES)
+}
+
 pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
     let text = json!({"type":"string","maxLength":limit});
     let array = json!({"type":"array","maxItems":10000});
     let int = json!({"type":"integer"});
     let (p, r) = match name {
+        "parse_json" => (
+            json!({"text":text,"schema":{"type":"object"}}),
+            vec!["text"],
+        ),
+        "project" | "omit" => (
+            json!({"value":{"type":"object"},"fields":{"type":"array","maxItems":10000,"items":{"type":"string"}}}),
+            vec!["value", "fields"],
+        ),
+        "count" | "canonical_json" => (json!({"value":{}}), vec!["value"]),
+        "sum_integers" => (
+            json!({"values":{"type":"array","maxItems":10000,"items":{"type":"integer"}}}),
+            vec!["values"],
+        ),
+        "assert" => (
+            json!({"condition":{"type":"boolean"},"message":{"type":"string","maxLength":1024}}),
+            vec!["condition"],
+        ),
         "arithmetic" => (
             json!({"left":int,"right":int,"operator":{"enum":["add","subtract","multiply","divide","remainder"]}}),
             vec!["left", "right", "operator"],
@@ -101,12 +177,7 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
             json!({"value":{"type":"object"},"field":{"type":"string","minLength":1,"maxLength":1024},"item":{}}),
             vec!["value", "field", "item"],
         ),
-        "omit" => (
-            json!({"value":{"type":"object"},"fields":{"type":"array","maxItems":10000,"items":{"type":"string"}}}),
-            vec!["value", "fields"],
-        ),
         "from_entries" => (json!({"entries":array}), vec!["entries"]),
-        "canonical_json" => (json!({"value":{}}), vec!["value"]),
         "contains" => (json!({"value":{},"needle":{}}), vec!["value", "needle"]),
         "starts_with" => (json!({"text":text,"prefix":text}), vec!["text", "prefix"]),
         "ends_with" => (json!({"text":text,"suffix":text}), vec!["text", "suffix"]),
@@ -173,12 +244,16 @@ fn check_array_cap(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub fn bounded_with_limit(value: Value, limit: usize) -> Result<Value, String> {
-    let len = serde_json::to_vec(&value).map_err(|e| e.to_string())?.len();
+pub fn check_bounds(value: &Value, limit: usize) -> Result<(), String> {
+    let len = serde_json::to_vec(value).map_err(|e| e.to_string())?.len();
     if len > limit {
         return Err(data_limit_error("data value", len, limit));
     }
-    check_array_cap(&value)?;
+    check_array_cap(value)
+}
+
+pub fn bounded_with_limit(value: Value, limit: usize) -> Result<Value, String> {
+    check_bounds(&value, limit)?;
     Ok(value)
 }
 // serde_json equality treats floating negative zero as equal to positive zero.
@@ -210,17 +285,90 @@ pub(crate) fn validate_json_pointer(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn i64_arg(a: &Value, k: &str) -> Result<i64, String> {
+    a[k].as_i64()
+        .ok_or_else(|| format!("{k} must fit signed 64-bit integer"))
+}
+
+fn opt_i64_arg(a: &Value, k: &str) -> Result<Option<i64>, String> {
+    a.get(k)
+        .map(|v| {
+            v.as_i64()
+                .ok_or_else(|| format!("{k} must fit signed 64-bit integer"))
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+pub fn call(name: &str, args: &Value) -> Result<Value, String> {
+    call_with_limit(name, args, DEFAULT_DATA_BYTES)
+}
+
 pub fn call_with_limit(name: &str, a: &Value, limit: usize) -> Result<Value, String> {
+    let schema =
+        schema_with_limit(name, limit).ok_or_else(|| format!("unknown data operation {name}"))?;
+    check_bounds(a, limit)?;
+    crate::schema::check(&schema, a, "arguments")?;
+    call_checked(name, a, limit)
+}
+
+/// Run a primitive `data.*` operation whose input bounds and argument schema
+/// have already been checked. Checks output bounds once before returning.
+pub(crate) fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap();
     let values = || a["values"].as_array().unwrap();
     let out = match name {
+        "parse_json" => {
+            let result: Value =
+                serde_json::from_str(s("text")).map_err(|e| format!("invalid JSON: {e}"))?;
+            if let Some(schema) = a.get("schema") {
+                crate::schema::check(schema, &result, "parsed")?;
+            }
+            result
+        }
+        "project" => {
+            let mut out = serde_json::Map::new();
+            for field in a["fields"].as_array().unwrap() {
+                let key = field.as_str().unwrap();
+                if out.contains_key(key) {
+                    return Err(format!("duplicate projected field {key}"));
+                }
+                let value = a["value"]
+                    .get(key)
+                    .ok_or_else(|| format!("missing projected field {key}"))?;
+                out.insert(key.to_owned(), value.clone());
+            }
+            Value::Object(out)
+        }
+        "count" => {
+            let n = match &a["value"] {
+                Value::Array(arr) => arr.len(),
+                Value::Object(obj) => obj.len(),
+                Value::String(text) => text.chars().count(),
+                _ => return Err("count needs an array, object, or string".into()),
+            };
+            json!(n)
+        }
+        "sum_integers" => {
+            let mut total = 0i64;
+            for value in values() {
+                let n = value
+                    .as_i64()
+                    .ok_or("sum_integers accepts signed 64-bit integers")?;
+                total = total.checked_add(n).ok_or("integer sum overflow")?;
+            }
+            json!(total)
+        }
+        "assert" if a["condition"] == true => json!({"passed":true}),
+        "assert" => {
+            return Err(a["message"]
+                .as_str()
+                .unwrap_or("deterministic assertion failed")
+                .to_owned())
+        }
         "arithmetic" => {
-            let l = a["left"]
-                .as_i64()
-                .ok_or("left must fit signed 64-bit integer")?;
-            let r = a["right"]
-                .as_i64()
-                .ok_or("right must fit signed 64-bit integer")?;
+            let l = i64_arg(a, "left")?;
+            let r = i64_arg(a, "right")?;
             let result = match s("operator") {
                 "add" => l.checked_add(r),
                 "subtract" => l.checked_sub(r),
@@ -415,16 +563,16 @@ pub fn call_with_limit(name: &str, a: &Value, limit: usize) -> Result<Value, Str
             best.clone()
         }
         "clamp" => {
-            let val = a["value"].as_i64().ok_or("value must fit signed 64-bit integer")?;
-            let min = a["min"].as_i64().ok_or("min must fit signed 64-bit integer")?;
-            let max = a["max"].as_i64().ok_or("max must fit signed 64-bit integer")?;
+            let val = i64_arg(a, "value")?;
+            let min = i64_arg(a, "min")?;
+            let max = i64_arg(a, "max")?;
             if min > max {
                 return Err(format!("clamp min ({min}) exceeds max ({max})"));
             }
             json!(val.clamp(min, max))
         }
         "abs" => {
-            let val = a["value"].as_i64().ok_or("value must fit signed 64-bit integer")?;
+            let val = i64_arg(a, "value")?;
             json!(val.checked_abs().ok_or("integer overflow in abs")?)
         }
         "merge" => {
@@ -495,10 +643,7 @@ pub fn call_with_limit(name: &str, a: &Value, limit: usize) -> Result<Value, Str
         },
         "lines" => {
             let v: Vec<&str> = s("text").lines().take(10001).collect();
-            let first = match a.get("number_from") {
-                None => None,
-                Some(n) => Some(n.as_i64().ok_or("number_from must fit signed 64-bit integer")?),
-            };
+            let first = opt_i64_arg(a, "number_from")?;
             match first {
                 None => json!(v),
                 Some(first) => {
@@ -542,12 +687,9 @@ pub fn call_with_limit(name: &str, a: &Value, limit: usize) -> Result<Value, Str
             json!(out)
         }
         "range" => {
-            let start = a["start"].as_i64().ok_or("start must fit signed 64-bit integer")?;
-            let end = a["end"].as_i64().ok_or("end must fit signed 64-bit integer")?;
-            let step = match a.get("step") {
-                None => 1,
-                Some(v) => v.as_i64().ok_or("step must fit signed 64-bit integer")?,
-            };
+            let start = i64_arg(a, "start")?;
+            let end = i64_arg(a, "end")?;
+            let step = opt_i64_arg(a, "step")?.unwrap_or(1);
             if step < 1 {
                 return Err("step must be at least 1".into());
             }
@@ -642,7 +784,7 @@ pub fn collection_with_limit(
         let short = op
             .strip_prefix("data.")
             .ok_or_else(|| invalid("collection operations must use data.*".into()))?;
-        if matches!(short, "map" | "filter" | "fold") || crate::pure::schema(short).is_none() {
+        if matches!(short, "map" | "filter" | "fold") || schema(short).is_none() {
             return Err(invalid(
                 "nested collections and non-pure operations are not allowed".into(),
             ));
@@ -670,7 +812,7 @@ pub fn collection_with_limit(
             ritual::eval(expr, &env).map_err(invalid)?
         } else {
             let args = ritual::render_value(&a["arguments"], &env).map_err(invalid)?;
-            crate::pure::call_with_limit(operation.unwrap(), &args, limit).map_err(invalid)?
+            call_with_limit(operation.unwrap(), &args, limit).map_err(invalid)?
         };
         match name {
             "fold" => acc = output,
@@ -784,7 +926,7 @@ pub fn validate_collection(op: &str, args: &Value) -> Result<(), String> {
         let short = name
             .strip_prefix("data.")
             .ok_or("collections accept only data operations")?;
-        if matches!(short, "map" | "filter" | "fold") || crate::pure::schema(short).is_none() {
+        if matches!(short, "map" | "filter" | "fold") || schema(short).is_none() {
             return Err("unknown primitive or nested collection operation".into());
         }
         let body = args.get("arguments").ok_or("collection needs arguments")?;
@@ -1214,22 +1356,7 @@ pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
             if let Err(e) = record_p1_patch_path(&mut files, &rhs, true) {
                 return reject(e);
             }
-        } else if let Some(rest) = line.strip_prefix("--- ") {
-            let token = match rest.split_once('\t') {
-                Some((before_tab, _)) => before_tab,
-                None if !in_git_diff && !rest.starts_with('"') => strip_traditional_timestamp(rest),
-                None => rest,
-            };
-            let unquoted = match unquote_diff_path(token) {
-                Ok(u) => u,
-                Err(e) => return reject(e),
-            };
-            if unquoted != "/dev/null" {
-                if let Err(e) = record_p1_patch_path(&mut files, &unquoted, false) {
-                    return reject(e);
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
+        } else if let Some(rest) = line.strip_prefix("--- ").or_else(|| line.strip_prefix("+++ ")) {
             let token = match rest.split_once('\t') {
                 Some((before_tab, _)) => before_tab,
                 None if !in_git_diff && !rest.starts_with('"') => strip_traditional_timestamp(rest),
@@ -1462,11 +1589,300 @@ fn flag_diff_claims(patch: &str, limit: usize) -> Result<Value, String> {
     }))
 }
 
+pub(crate) fn output_type(
+    tool: &str,
+    args: Option<&BTreeMap<String, Value>>,
+    arg_types: &BTreeMap<String, Ty>,
+) -> Option<Ty> {
+    Some(match tool {
+        "get" => Ty::Any,
+        "arithmetic" | "count" | "sum_integers" | "clamp" | "abs" => Ty::Int,
+        "compare"
+        | "all"
+        | "any"
+        | "logic"
+        | "contains"
+        | "starts_with"
+        | "ends_with" => Ty::Bool,
+        "assert" => closed_obj([("passed", Ty::Bool)]),
+        "trim"
+        | "join"
+        | "replace"
+        | "sha256"
+        | "canonical_json"
+        | "case"
+        | "name_segment" => Ty::Str,
+        "choose" => match args.and_then(|a| a.get("from")) {
+            Some(Value::Array(items)) if !items.is_empty() => {
+                if items.iter().all(Value::is_string) {
+                    Ty::Str
+                } else if items.iter().all(|v| v.is_i64() || v.is_u64()) {
+                    Ty::Int
+                } else if items.iter().all(Value::is_boolean) {
+                    Ty::Bool
+                } else {
+                    Ty::Any
+                }
+            }
+            Some(Value::Object(map)) if !map.is_empty() => {
+                if map.values().all(Value::is_string) {
+                    Ty::Str
+                } else if map.values().all(|v| v.is_i64() || v.is_u64()) {
+                    Ty::Int
+                } else if map.values().all(Value::is_boolean) {
+                    Ty::Bool
+                } else {
+                    Ty::Any
+                }
+            }
+            _ => Ty::Any,
+        },
+        "keys" | "split" | "lines" | "paths_outside" => Ty::List(Box::new(Ty::Str)),
+        "decode_result" => closed_obj([
+            ("found", Ty::Bool),
+            ("valid", Ty::Bool),
+            ("error", nullable(Ty::Str)),
+            ("value", Ty::Any),
+            ("patch", Ty::Str),
+            ("has_patch", Ty::Bool),
+            ("report", Ty::Any),
+            ("report_status", nullable(Ty::Str)),
+            ("model", nullable(Ty::Str)),
+            ("agent", nullable(Ty::Str)),
+            ("gpu", nullable(Ty::Str)),
+            ("seconds", nullable(Ty::Num)),
+        ]),
+        "inspect_patch" => closed_obj([
+            ("safe", Ty::Bool),
+            ("files", Ty::List(Box::new(Ty::Str))),
+            ("reason", nullable(Ty::Str)),
+        ]),
+        "flag_diff_claims" => closed_obj([
+            ("patch", Ty::Str),
+            ("flagged_count", Ty::Int),
+            ("flagged_lines", Ty::List(Box::new(Ty::Str))),
+        ]),
+        "range" => Ty::List(Box::new(Ty::Int)),
+        "index_of" => nullable(Ty::Int),
+        // An empty or all-null list gives null.
+        "coalesce" => match arg_types.get("values") {
+            Some(Ty::List(elem)) => nullable((**elem).clone()),
+            _ => Ty::Any,
+        },
+        "flatten" => match arg_types.get("values") {
+            Some(Ty::List(elem)) => match &**elem {
+                Ty::List(inner) => Ty::List(inner.clone()),
+                _ => Ty::List(Box::new(Ty::Any)),
+            },
+            _ => Ty::List(Box::new(Ty::Any)),
+        },
+        "min" | "max" => match arg_types.get("values") {
+            Some(Ty::List(elem)) => (**elem).clone(),
+            _ => Ty::Any,
+        },
+        "select" => match (arg_types.get("then"), arg_types.get("else")) {
+            (Some(a), Some(b)) if a == b => a.clone(),
+            (Some(Ty::Null), Some(b)) => nullable(b.clone()),
+            (Some(a), Some(Ty::Null)) => nullable(a.clone()),
+            _ => Ty::Any,
+        },
+        "slice" | "sort" | "unique" | "unique_by" | "filter" => match arg_types.get("values") {
+            Some(Ty::List(elem)) => Ty::List(elem.clone()),
+            _ => Ty::List(Box::new(Ty::Any)),
+        },
+        "concat" => match (arg_types.get("left"), arg_types.get("right")) {
+            (Some(Ty::List(a)), Some(Ty::List(b))) if a == b => Ty::List(a.clone()),
+            _ => Ty::List(Box::new(Ty::Any)),
+        },
+        "map" => {
+            let elem = args
+                .and_then(|m| m.get("operation"))
+                .and_then(Value::as_str)
+                .and_then(|inner| crate::reagent::output_type(inner, None, &BTreeMap::new()))
+                .unwrap_or(Ty::Any);
+            Ty::List(Box::new(elem))
+        }
+        "fold" => args
+            .and_then(|m| m.get("operation"))
+            .and_then(Value::as_str)
+            .and_then(|inner| crate::reagent::output_type(inner, None, &BTreeMap::new()))
+            .unwrap_or(Ty::Any),
+        "parse_json" => args
+            .and_then(|m| m.get("schema"))
+            .map(Ty::from_schema)
+            .unwrap_or(Ty::Any),
+        "project" => match args
+            .and_then(|m| m.get("fields"))
+            .and_then(Value::as_array)
+        {
+            Some(arr) if arr.iter().all(Value::is_string) => {
+                let src = arg_types.get("value");
+                let mut fields = BTreeMap::new();
+                for f in arr {
+                    let name = f.as_str().unwrap().to_string();
+                    let f_ty = match src {
+                        Some(Ty::Obj { fields: sf, .. }) => {
+                            sf.get(&name).cloned().unwrap_or(Ty::Any)
+                        }
+                        _ => Ty::Any,
+                    };
+                    fields.insert(name, f_ty);
+                }
+                Ty::Obj {
+                    fields,
+                    closed: true,
+                }
+            }
+            _ => Ty::Obj {
+                fields: BTreeMap::new(),
+                closed: false,
+            },
+        },
+        "merge" => match (arg_types.get("left"), arg_types.get("right")) {
+            (
+                Some(Ty::Obj {
+                    fields: lf,
+                    closed: lc,
+                }),
+                Some(Ty::Obj {
+                    fields: rf,
+                    closed: rc,
+                }),
+            ) => {
+                let mut fields = lf.clone();
+                let policy = args
+                    .and_then(|m| m.get("conflict"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("right");
+                for (k, v) in rf {
+                    if !fields.contains_key(k) || policy != "left" {
+                        fields.insert(k.clone(), v.clone());
+                    }
+                }
+                Ty::Obj {
+                    fields,
+                    closed: *lc && *rc,
+                }
+            }
+            _ => Ty::Obj {
+                fields: BTreeMap::new(),
+                closed: false,
+            },
+        },
+        "set" => match (
+            arg_types.get("value"),
+            args.and_then(|m| m.get("field")).and_then(Value::as_str),
+        ) {
+            (
+                Some(Ty::Obj {
+                    fields: vf,
+                    closed,
+                }),
+                Some(field),
+            ) if !field.contains("${") => {
+                let mut fields = vf.clone();
+                let item_ty = arg_types.get("item").cloned().unwrap_or(Ty::Any);
+                fields.insert(field.to_string(), item_ty);
+                Ty::Obj {
+                    fields,
+                    closed: *closed,
+                }
+            }
+            _ => Ty::Obj {
+                fields: BTreeMap::new(),
+                closed: false,
+            },
+        },
+        "omit" => match (
+            arg_types.get("value"),
+            args.and_then(|m| m.get("fields")).and_then(Value::as_array),
+        ) {
+            (
+                Some(Ty::Obj {
+                    fields: vf,
+                    closed,
+                }),
+                Some(arr),
+            ) if arr
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| !s.contains("${"))) =>
+            {
+                let mut fields = vf.clone();
+                for f in arr {
+                    if let Some(name) = f.as_str() {
+                        fields.remove(name);
+                    }
+                }
+                Ty::Obj {
+                    fields,
+                    closed: *closed,
+                }
+            }
+            _ => Ty::Obj {
+                fields: BTreeMap::new(),
+                closed: false,
+            },
+        },
+        "entries" => Ty::List(Box::new(closed_obj([
+            ("key", Ty::Str),
+            ("value", Ty::Any),
+        ]))),
+        "from_entries" => Ty::Obj {
+            fields: BTreeMap::new(),
+            closed: false,
+        },
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn run(name: &str, args: Value) -> Result<Value, String> {
-        crate::pure::call(name, &args)
+        call(name, &args)
+    }
+
+    #[test]
+    fn computes_without_inference_and_rejects_ambiguous_values() {
+        assert_eq!(
+            call("sum_integers", &json!({"values":[100,25,-5]})).unwrap(),
+            120
+        );
+        assert!(call("sum_integers", &json!({"values":[i64::MAX,1]})).is_err());
+        assert!(call("sum_integers", &json!({"values":[1.5]})).is_err());
+        assert_eq!(call("count", &json!({"value":"é🙂"})).unwrap(), 2);
+        assert_eq!(
+            call("project", &json!({"value":{"a":1,"b":2},"fields":["b"]})).unwrap(),
+            json!({"b":2})
+        );
+        assert!(call("project", &json!({"value":{},"fields":["missing"]})).is_err());
+        assert!(call("assert", &json!({"condition":false})).is_err());
+    }
+
+    #[test]
+    fn parsing_is_not_guessing_or_repair() {
+        assert_eq!(
+            call(
+                "parse_json",
+                &json!({"text":"[1,2]","schema":{"type":"array","items":{"type":"integer"}}})
+            )
+            .unwrap(),
+            json!([1, 2])
+        );
+        for text in ["not json", "```json\\n{}\\n```", "{'x':1}"] {
+            assert!(call("parse_json", &json!({"text":text})).is_err());
+        }
+        assert!(call("parse_json", &json!({"text":"{}","schema":{"oneOf":[]}})).is_err());
+
+        // Parsed arrays exceeding the 10,000-item stdlib cap must be rejected.
+        let big = format!("[{}]", vec!["0"; 10_001].join(","));
+        let err = call("parse_json", &json!({"text": big})).unwrap_err();
+        assert!(err.contains("array exceeds 10000 items"), "{err}");
+
+        // Nested arrays exceeding the cap are rejected too.
+        let big_nested = format!(r#"{{"items":[{}]}}"#, vec!["0"; 10_001].join(","));
+        let err_nested = call("parse_json", &json!({"text": big_nested})).unwrap_err();
+        assert!(err_nested.contains("array exceeds 10000 items"), "{err_nested}");
     }
     #[test]
     fn primitives_preserve_types_and_fail_explicitly() {
@@ -2435,9 +2851,10 @@ mod tests {
         assert!(err.contains("65536"), "{err}");
         assert!(err.contains("return less"), "{err}");
         assert!(err.contains("limits.data_bytes"), "{err}");
-        // join
-        let half = "b".repeat(cap / 2 + 10);
-        let err = call_with_limit("join", &json!({"values": [half, half], "separator": ""}), cap).unwrap_err();
+        // join (small input whose separator expansion exceeds the cap)
+        let sep = "b".repeat(200);
+        let vals = vec!["x"; 400];
+        let err = call_with_limit("join", &json!({"values": vals, "separator": sep}), cap).unwrap_err();
         assert!(err.contains("joined text") && err.contains("65536") && err.contains("limits.data_bytes"), "{err}");
         // replace
         let err = call_with_limit(

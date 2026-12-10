@@ -5,9 +5,11 @@
 
 use crate::mcp_reagent;
 use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::ritual::{closed_obj, nullable, Ty};
 use crate::util::{sha256_hex, ColabConfig, McpReagentConfig};
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -25,46 +27,41 @@ const MAX_REATTACHES_CAP: u64 = 100;
 const MAX_OUTPUT_CHARS: usize = 256 * 1024;
 
 const TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        reagent: "colab",
-        name: "list_runtimes",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "List active Colab runtimes with only name, accelerator, and state (never connectionInfo or proxy tokens)",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "colab",
-        name: "acquire_runtime",
-        effect: "write",
-        determinism: "external",
-        description: "Create a Colab runtime with bounded retries on DEADLINE_EXCEEDED/FAILED_PRECONDITION and optional fallback accelerator",
-        targets: &["accelerator", "fallback_accelerator", "shape"],
-    },
-    ToolSpec {
-        reagent: "colab",
-        name: "upload",
-        effect: "write",
-        determinism: "external",
-        description: "Upload a file from the configured upload_root to a Colab runtime, keeping the runtime proxy token internal",
-        targets: &["runtime", "local_path", "remote_path"],
-    },
-    ToolSpec {
-        reagent: "colab",
-        name: "download",
-        effect: "write",
-        determinism: "external",
-        description: "Download a file from a Colab runtime into the configured download_root, keeping the runtime proxy token internal",
-        targets: &["runtime", "local_path", "remote_path"],
-    },
-    ToolSpec {
-        reagent: "colab",
-        name: "execute_wait",
-        effect: "write",
-        determinism: "external",
-        description: "Execute code in a Colab session, reattaching with the same executionId on DEADLINE_EXCEEDED until done",
-        targets: &["runtime", "session"],
-    },
+    ToolSpec::read(
+        "colab",
+        "list_runtimes",
+        "List active Colab runtimes with only name, accelerator, and state (never connectionInfo or proxy tokens)",
+    ),
+    ToolSpec::write(
+        "colab",
+        "acquire_runtime",
+        "Create a Colab runtime with bounded retries on DEADLINE_EXCEEDED/FAILED_PRECONDITION and optional fallback accelerator",
+        &["accelerator", "fallback_accelerator", "shape"],
+    )
+    .with_determinism("external"),
+    ToolSpec::write(
+        "colab",
+        "upload",
+        "Upload a file from the configured upload_root to a Colab runtime, keeping the runtime proxy token internal",
+        &["runtime", "local_path", "remote_path"],
+    )
+    .with_determinism("external")
+    .with_segments(&["local_path", "remote_path"]),
+    ToolSpec::write(
+        "colab",
+        "download",
+        "Download a file from a Colab runtime into the configured download_root, keeping the runtime proxy token internal",
+        &["runtime", "local_path", "remote_path"],
+    )
+    .with_determinism("external")
+    .with_segments(&["local_path", "remote_path"]),
+    ToolSpec::write(
+        "colab",
+        "execute_wait",
+        "Execute code in a Colab session, reattaching with the same executionId on DEADLINE_EXCEEDED until done",
+        &["runtime", "session"],
+    )
+    .with_determinism("external"),
 ];
 
 fn colab_cfg<'a>(auth: &'a Authority<'a>) -> Result<(&'a ColabConfig, &'a McpReagentConfig), Fail> {
@@ -733,6 +730,48 @@ impl Reagent for Colab {
     }
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        Some(match tool {
+            "list_runtimes" => closed_obj([(
+                "runtimes",
+                Ty::List(Box::new(closed_obj([
+                    ("name", Ty::Str),
+                    ("accelerator", Ty::Str),
+                    ("state", Ty::Str),
+                ]))),
+            )]),
+            "acquire_runtime" => closed_obj([
+                ("state", Ty::Str),
+                ("runtime", nullable(Ty::Str)),
+                ("accelerator", nullable(Ty::Str)),
+                ("attempts", Ty::Int),
+            ]),
+            "upload" => closed_obj([
+                ("remote_path", Ty::Str),
+                ("bytes", Ty::Int),
+                ("sha256", Ty::Str),
+            ]),
+            "download" => closed_obj([
+                ("local_path", Ty::Str),
+                ("bytes", Ty::Int),
+                ("sha256", nullable(Ty::Str)),
+                ("found", Ty::Bool),
+            ]),
+            "execute_wait" => closed_obj([
+                ("state", Ty::Str),
+                ("output", Ty::Str),
+                ("truncated", Ty::Bool),
+                ("duration_ms", Ty::Int),
+                ("attempts", Ty::Int),
+            ]),
+            _ => return None,
+        })
     }
     fn schema(&self, name: &str) -> Option<Value> {
         let non_empty = json!({"type": "string", "minLength": 1, "maxLength": 512});

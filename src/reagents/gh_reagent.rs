@@ -2,8 +2,10 @@
 //! login. Summonr stores no GitHub token.
 
 use crate::git_reagent::{allowlisted_env, config, repo, run_bounded_launch, valid_ref_name, Launch};
-use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::ritual::{closed_obj, nullable, Ty};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use crate::util::{is_commit_sha, truncate_chars as cap_text, Config};
@@ -16,15 +18,15 @@ const DEFAULT_CHECKS_TIMEOUT_MS: u64 = 2_700_000;
 const MAX_CHECKS_TIMEOUT_MS: u64 = 7_200_000;
 
 const TOOLS: &[ToolSpec] = &[
-    ToolSpec { reagent: "gh", name: "pr_for", effect: "read", determinism: "deterministic over live state", description: "The open pull request for a branch, if any", targets: &[] },
-    ToolSpec { reagent: "gh", name: "pr_checks", effect: "read", determinism: "deterministic over live state", description: "CI checks for a pull request's head commit", targets: &[] },
-    ToolSpec { reagent: "gh", name: "pr_checks_wait", effect: "read", determinism: "deterministic over live state", description: "Poll CI checks for a pull request until complete, head moves, or timeout", targets: &[] },
-    ToolSpec { reagent: "gh", name: "pr_open", effect: "idempotent write", determinism: "deterministic over live state", description: "Return the open pull request for a branch, or create one into the trunk and verify its URL by reading it back", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "gh", name: "pr_create", effect: "write", determinism: "deterministic over live state", description: "Open a pull request from a branch into the trunk", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "gh", name: "pr_merge", effect: "write", determinism: "deterministic over live state", description: "Merge an open pull request, matching its exact head commit", targets: &["repo", "branch", "number"] },
-    ToolSpec { reagent: "gh", name: "issue_list", effect: "read", determinism: "deterministic over live state", description: "List issues in a configured repository", targets: &[] },
-    ToolSpec { reagent: "gh", name: "issue_read", effect: "read", determinism: "deterministic over live state", description: "Read one issue and its comments from a configured repository", targets: &[] },
-    ToolSpec { reagent: "gh", name: "issue_comment", effect: "idempotent write", determinism: "deterministic over live state", description: "Post a comment on an issue once, keyed by content so retries do not double-post", targets: &["repo", "number"] },
+    ToolSpec::read("gh", "pr_for", "The open pull request for a branch, if any"),
+    ToolSpec::read("gh", "pr_checks", "CI checks for a pull request's head commit"),
+    ToolSpec::read("gh", "pr_checks_wait", "Poll CI checks for a pull request until complete, head moves, or timeout"),
+    ToolSpec::idempotent_write("gh", "pr_open", "Return the open pull request for a branch, or create one into the trunk and verify its URL by reading it back", &["repo", "branch"]),
+    ToolSpec::write("gh", "pr_create", "Open a pull request from a branch into the trunk", &["repo", "branch"]),
+    ToolSpec::write("gh", "pr_merge", "Merge an open pull request, matching its exact head commit", &["repo", "branch", "number"]).bindable(),
+    ToolSpec::read("gh", "issue_list", "List issues in a configured repository"),
+    ToolSpec::read("gh", "issue_read", "Read one issue and its comments from a configured repository"),
+    ToolSpec::idempotent_write("gh", "issue_comment", "Post a comment on an issue once, keyed by content so retries do not double-post", &["repo", "number"]),
 ];
 
 const MAX_ISSUE_BODY_CHARS: usize = 65_536;
@@ -523,6 +525,94 @@ impl Reagent for Gh {
     }
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
+    }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::Named("repo")
+    }
+    fn target_digest(
+        &self,
+        _: Option<&str>,
+        cfg: Option<&Config>,
+        tool: &str,
+        args: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<Option<String>, Fail> {
+        if tool == "pr_merge" {
+            target_digest(cfg, args, deadline).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        Some(match tool {
+            "pr_for" | "pr_create" => closed_obj([("url", nullable(Ty::Str))]),
+            "pr_checks" => closed_obj([
+                ("head", Ty::Str),
+                (
+                    "checks",
+                    Ty::List(Box::new(closed_obj([
+                        ("name", Ty::Str),
+                        ("status", Ty::Str),
+                        ("conclusion", nullable(Ty::Str)),
+                    ]))),
+                ),
+                ("complete", Ty::Bool),
+                ("passed", Ty::Bool),
+            ]),
+            "pr_checks_wait" => closed_obj([
+                ("state", Ty::Str),
+                ("head", Ty::Str),
+                (
+                    "checks",
+                    Ty::List(Box::new(closed_obj([
+                        ("name", Ty::Str),
+                        ("status", Ty::Str),
+                        ("conclusion", nullable(Ty::Str)),
+                    ]))),
+                ),
+                ("complete", Ty::Bool),
+                ("passed", Ty::Bool),
+            ]),
+            "pr_open" => closed_obj([("url", Ty::Str), ("existing", Ty::Bool)]),
+            "pr_merge" => closed_obj([("url", Ty::Str), ("number", Ty::Int), ("head", Ty::Str)]),
+            "issue_list" => Ty::List(Box::new(closed_obj([
+                ("number", Ty::Int),
+                ("title", Ty::Str),
+                ("labels", Ty::List(Box::new(Ty::Str))),
+                ("author", Ty::Str),
+                ("updated", Ty::Str),
+            ]))),
+            "issue_read" => closed_obj([
+                ("number", Ty::Int),
+                ("title", Ty::Str),
+                ("labels", Ty::List(Box::new(Ty::Str))),
+                ("author", Ty::Str),
+                ("updated", Ty::Str),
+                ("body", Ty::Str),
+                (
+                    "comments",
+                    Ty::List(Box::new(closed_obj([
+                        ("author", Ty::Str),
+                        ("body", Ty::Str),
+                        ("created", Ty::Str),
+                    ]))),
+                ),
+            ]),
+            "issue_comment" => closed_obj([
+                ("number", Ty::Int),
+                ("url", nullable(Ty::Str)),
+                ("key", Ty::Str),
+                ("existing", Ty::Bool),
+                ("held", nullable(Ty::Bool)),
+                ("petition", nullable(Ty::Str)),
+            ]),
+            _ => return None,
+        })
     }
     fn schema(&self, name: &str) -> Option<Value> {
         let repo = json!({"type": "string", "minLength": 1, "maxLength": 32});

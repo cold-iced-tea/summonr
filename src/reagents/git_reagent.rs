@@ -2,43 +2,42 @@
 //! owner lists in config.yaml. No shell, no prompts, no force, and never an
 //! operation that could lose uncommitted work.
 
-use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::ritual::{closed_obj, nullable, Ty};
 use crate::util::{Config, RepoConfig};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub struct Git;
 
-const READ: &str = "read";
-const LIVE: &str = "deterministic over live state";
-
 pub(crate) const TOOLS: &[ToolSpec] = &[
-    ToolSpec { reagent: "git", name: "repos", effect: READ, determinism: LIVE, description: "The configured repository names", targets: &[] },
-    ToolSpec { reagent: "git", name: "log", effect: READ, determinism: LIVE, description: "Recent commits reachable from HEAD, with subjects, authors, types and changed paths", targets: &[] },
-    ToolSpec { reagent: "git", name: "status", effect: READ, determinism: LIVE, description: "Branch and uncommitted changes of the main checkout or a listed worktree", targets: &[] },
-    ToolSpec { reagent: "git", name: "ahead_behind", effect: READ, determinism: LIVE, description: "Commits only in `from` (ahead) and only in `to` (behind)", targets: &[] },
-    ToolSpec { reagent: "git", name: "merged", effect: READ, determinism: LIVE, description: "Whether a branch is fully contained in the trunk", targets: &[] },
-    ToolSpec { reagent: "git", name: "head", effect: READ, determinism: LIVE, description: "The commit a local ref points at", targets: &[] },
-    ToolSpec { reagent: "git", name: "remote_head", effect: READ, determinism: LIVE, description: "The commit a branch points at on the remote", targets: &[] },
-    ToolSpec { reagent: "git", name: "worktrees", effect: READ, determinism: LIVE, description: "Worktrees with their branch, head and whether they are clean", targets: &[] },
-    ToolSpec { reagent: "git", name: "branches", effect: READ, determinism: LIVE, description: "Local branches, merged into the trunk or not, and the current one", targets: &[] },
-    ToolSpec { reagent: "git", name: "info", effect: READ, determinism: LIVE, description: "A repository's trunk and remote", targets: &[] },
-    ToolSpec { reagent: "git", name: "worktree_for", effect: READ, determinism: LIVE, description: "The worktree a branch is checked out in, if any, and whether it is clean", targets: &[] },
-    ToolSpec { reagent: "git", name: "branch_exists", effect: READ, determinism: LIVE, description: "Whether a local branch exists", targets: &[] },
-    ToolSpec { reagent: "git", name: "cleanup_plan", effect: READ, determinism: LIVE, description: "Which worktrees and branches are merged and clean enough to remove, and why others stay", targets: &[] },
-    ToolSpec { reagent: "git", name: "fetch", effect: READ, determinism: LIVE, description: "Update remote-tracking refs; changes no local branch or file", targets: &[] },
-    ToolSpec { reagent: "git", name: "merge_ff", effect: "write", determinism: LIVE, description: "Fast-forward the trunk to a branch in a clean main checkout; nothing else", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "git", name: "push", effect: "write", determinism: LIVE, description: "Push one branch to the remote, never forced", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "git", name: "delete_branch", effect: "write", determinism: LIVE, description: "Delete a branch fully merged into the trunk", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "git", name: "delete_remote_branch", effect: "write", determinism: LIVE, description: "Delete a remote branch fully merged into the remote trunk", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "git", name: "remove_worktree", effect: "write", determinism: LIVE, description: "Remove a clean, listed worktree", targets: &["repo", "path"] },
-    ToolSpec { reagent: "git", name: "worktree_add", effect: "write", determinism: LIVE, description: "Create a branch at an up-to-date trunk in a new worktree beside the main checkout", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "git", name: "commit", effect: "write", determinism: LIVE, description: "Commit a branch worktree, or its reviewed staged tree when held", targets: &["repo", "branch"] },
-    ToolSpec { reagent: "git", name: "hash_paths", effect: READ, determinism: LIVE, description: "SHA-256 content hashes of relative paths in a checkout or listed worktree; refuses symlinks, `..`, and `.git`", targets: &[] },
-    ToolSpec { reagent: "git", name: "diff", effect: READ, determinism: LIVE, description: "Bounded unified diff and changed file list of a branch relative to a base ref (default: trunk)", targets: &[] },
-    ToolSpec { reagent: "git", name: "apply_patch", effect: "idempotent write", determinism: LIVE, description: "Apply a unified patch in a branch worktree with `git apply --index`, refusing escapes and `.git`", targets: &["repo", "branch", "patch"] },
+    ToolSpec::read("git", "repos", "The configured repository names"),
+    ToolSpec::read("git", "log", "Recent commits reachable from HEAD, with subjects, authors, types and changed paths"),
+    ToolSpec::read("git", "status", "Branch and uncommitted changes of the main checkout or a listed worktree"),
+    ToolSpec::read("git", "ahead_behind", "Commits only in `from` (ahead) and only in `to` (behind)"),
+    ToolSpec::read("git", "merged", "Whether a branch is fully contained in the trunk"),
+    ToolSpec::read("git", "head", "The commit a local ref points at"),
+    ToolSpec::read("git", "remote_head", "The commit a branch points at on the remote"),
+    ToolSpec::read("git", "worktrees", "Worktrees with their branch, head and whether they are clean"),
+    ToolSpec::read("git", "branches", "Local branches, merged into the trunk or not, and the current one"),
+    ToolSpec::read("git", "info", "A repository's trunk and remote"),
+    ToolSpec::read("git", "worktree_for", "The worktree a branch is checked out in, if any, and whether it is clean"),
+    ToolSpec::read("git", "branch_exists", "Whether a local branch exists"),
+    ToolSpec::read("git", "cleanup_plan", "Which worktrees and branches are merged and clean enough to remove, and why others stay"),
+    ToolSpec::read("git", "fetch", "Update remote-tracking refs; changes no local branch or file"),
+    ToolSpec::write("git", "merge_ff", "Fast-forward the trunk to a branch in a clean main checkout; nothing else", &["repo", "branch"]).bindable(),
+    ToolSpec::write("git", "push", "Push one branch to the remote, never forced", &["repo", "branch"]).bindable(),
+    ToolSpec::write("git", "delete_branch", "Delete a branch fully merged into the trunk", &["repo", "branch"]),
+    ToolSpec::write("git", "delete_remote_branch", "Delete a remote branch fully merged into the remote trunk", &["repo", "branch"]),
+    ToolSpec::write("git", "remove_worktree", "Remove a clean, listed worktree", &["repo", "path"]).with_segments(&["path"]),
+    ToolSpec::write("git", "worktree_add", "Create a branch at an up-to-date trunk in a new worktree beside the main checkout", &["repo", "branch"]),
+    ToolSpec::write("git", "commit", "Commit a branch worktree, or its reviewed staged tree when held", &["repo", "branch"]).bindable(),
+    ToolSpec::read("git", "hash_paths", "SHA-256 content hashes of relative paths in a checkout or listed worktree; refuses symlinks, `..`, and `.git`"),
+    ToolSpec::read("git", "diff", "Bounded unified diff and changed file list of a branch relative to a base ref (default: trunk)"),
+    ToolSpec::idempotent_write("git", "apply_patch", "Apply a unified patch in a branch worktree with `git apply --index`, refusing escapes and `.git`", &["repo", "branch", "patch"]),
 ];
 
 /// Branch, ref and remote names: git's rules plus a conservative alphabet.
@@ -891,6 +890,134 @@ impl Reagent for Git {
     }
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
+    }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::Named("repo")
+    }
+    fn target_digest(
+        &self,
+        _: Option<&str>,
+        cfg: Option<&Config>,
+        tool: &str,
+        args: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<Option<String>, Fail> {
+        match tool {
+            "push" => target_digest(cfg, args, deadline).map(Some),
+            "merge_ff" => merge_digest(cfg, args, deadline).map(Some),
+            "commit" => commit_digest(cfg, args, deadline).map(Some),
+            _ => Ok(None),
+        }
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        Some(match tool {
+            "repos" => Ty::List(Box::new(Ty::Str)),
+            "log" => Ty::List(Box::new(closed_obj([
+                ("id", Ty::Str),
+                ("author", Ty::Str),
+                ("subject", Ty::Str),
+                ("kind", Ty::Str),
+                ("files", Ty::List(Box::new(Ty::Str))),
+            ]))),
+            "status" => closed_obj([
+                ("branch", nullable(Ty::Str)),
+                ("clean", Ty::Bool),
+                ("summary", Ty::Str),
+                ("changed", Ty::List(Box::new(Ty::Str))),
+            ]),
+            "ahead_behind" => closed_obj([("ahead", Ty::Int), ("behind", Ty::Int)]),
+            "merged" => closed_obj([("merged", Ty::Bool)]),
+            "head" => closed_obj([("commit", Ty::Str)]),
+            "remote_head" => closed_obj([("commit", nullable(Ty::Str))]),
+            "worktrees" => Ty::List(Box::new(closed_obj([
+                ("path", Ty::Str),
+                ("branch", nullable(Ty::Str)),
+                ("head", Ty::Str),
+                ("clean", nullable(Ty::Bool)),
+                ("main", Ty::Bool),
+                ("prunable", Ty::Bool),
+                ("locked", Ty::Bool),
+            ]))),
+            "branches" => Ty::List(Box::new(closed_obj([
+                ("name", Ty::Str),
+                ("merged", Ty::Bool),
+                ("current", Ty::Bool),
+            ]))),
+            "info" => closed_obj([("trunk", Ty::Str), ("remote", Ty::Str)]),
+            "worktree_for" => closed_obj([
+                ("path", nullable(Ty::Str)),
+                ("clean", nullable(Ty::Bool)),
+                ("summary", Ty::Str),
+                ("changed", Ty::List(Box::new(Ty::Str))),
+            ]),
+            "branch_exists" => closed_obj([("exists", Ty::Bool)]),
+            "cleanup_plan" => closed_obj([
+                (
+                    "worktrees",
+                    Ty::List(Box::new(closed_obj([
+                        ("path", Ty::Str),
+                        ("branch", nullable(Ty::Str)),
+                        ("action", Ty::Str),
+                        ("reason", Ty::Str),
+                    ]))),
+                ),
+                (
+                    "branches",
+                    Ty::List(Box::new(closed_obj([
+                        ("name", Ty::Str),
+                        ("action", Ty::Str),
+                        ("reason", Ty::Str),
+                    ]))),
+                ),
+            ]),
+            "fetch" => closed_obj([("fetched", Ty::Bool)]),
+            "merge_ff" => closed_obj([("trunk", Ty::Str), ("commit", Ty::Str)]),
+            "push" => closed_obj([("branch", Ty::Str), ("commit", Ty::Str)]),
+            "delete_branch" => closed_obj([("deleted", Ty::Str)]),
+            "delete_remote_branch" => closed_obj([
+                ("deleted", Ty::Str),
+                ("remote", Ty::Str),
+                ("existed", Ty::Bool),
+            ]),
+            "remove_worktree" => closed_obj([("removed", Ty::Str)]),
+            "worktree_add" => closed_obj([
+                ("path", Ty::Str),
+                ("branch", Ty::Str),
+                ("commit", Ty::Str),
+            ]),
+            "commit" => closed_obj([
+                ("commit", Ty::Str),
+                ("files", Ty::List(Box::new(Ty::Str))),
+            ]),
+            "hash_paths" => closed_obj([
+                (
+                    "hashes",
+                    Ty::Obj {
+                        fields: BTreeMap::new(),
+                        closed: false,
+                    },
+                ),
+                ("digest", Ty::Str),
+            ]),
+            "diff" => closed_obj([
+                ("base_sha", Ty::Str),
+                ("head_sha", Ty::Str),
+                ("patch", Ty::Str),
+                ("files", Ty::List(Box::new(Ty::Str))),
+            ]),
+            "apply_patch" => closed_obj([
+                ("applied", Ty::Bool),
+                ("already_applied", Ty::Bool),
+                ("files", Ty::List(Box::new(Ty::Str))),
+                ("reason", nullable(Ty::Str)),
+            ]),
+            _ => return None,
+        })
     }
     fn schema(&self, name: &str) -> Option<Value> {
         let s = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req, "additionalProperties": false});

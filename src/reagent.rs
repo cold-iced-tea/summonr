@@ -3,7 +3,7 @@
 
 use crate::outcome::Outcome;
 use crate::records::Evidence;
-use crate::ritual::Grant;
+use crate::ritual::{closed_obj, nullable, Grant, Ty};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -65,456 +65,157 @@ pub struct ToolSpec {
     pub description: &'static str,
     /// Target argument names for writing/exec tools; empty for read/pure tools.
     pub targets: &'static [&'static str],
+    /// Subset of `targets` that accept a single `data.name_segment` inside a literal path template.
+    pub segment_targets: &'static [&'static str],
+    /// Whether this tool has a static target-binding adapter for held petitions.
+    pub bindable: bool,
 }
-const DATA_TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        reagent: "data",
-        name: "arithmetic",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Checked integer arithmetic",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "compare",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Explicit typed comparisons",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "get",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Read a JSON pointer with an explicit missing-value policy",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "keys",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Sorted object keys",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "concat",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Concatenate arrays",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "slice",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Bounded array slice",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "sort",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Stable typed ordering",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "unique",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Distinct JSON values",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "trim",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Trim Unicode whitespace",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "split",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Literal text splitting",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "join",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Join strings",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "replace",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Literal text replacement",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "map",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Bounded pure transformation",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "filter",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Bounded predicate selection",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "fold",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Bounded pure reduction",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "parse_json",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Parse exact JSON and optionally validate it; no repair",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "project",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Select named object fields; missing fields fail",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "count",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Count array elements, object keys, or Unicode scalar values",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "sum_integers",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Sum signed integers with checked overflow",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "assert",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Require an explicit boolean condition",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "all",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "True only when every boolean in the array is true",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "any",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "True when at least one boolean in the array is true",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "logic",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Explicit boolean logic (and, or, xor, not)",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "select",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Conditional value selection without branching steps",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "min",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Minimum of a non-empty homogeneous array",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "max",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Maximum of a non-empty homogeneous array",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "clamp",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Clamp a signed integer between min and max",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "abs",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Checked integer absolute value",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "merge",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Merge two objects with an explicit conflict policy",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "set",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Return an object with one named field added or replaced",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "omit",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Return an object with named fields removed",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "entries",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Sorted key/value entries of an object",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "from_entries",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Build an object from key/value entries; duplicate keys fail",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "sha256",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "SHA-256 hex digest of UTF-8 text",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "canonical_json",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Canonical sorted-key JSON string of a value",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "contains",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Substring or array-element containment check",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "starts_with",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Literal string prefix check",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "ends_with",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Literal string suffix check",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "case",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Unicode lowercase or uppercase conversion",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "lines",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Split text into bounded lines, optionally numbered",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "coalesce",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "First non-null element, or null",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "unique_by",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "First object for each combination of the named fields",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "flatten",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Concatenate an array of arrays, one level",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "range",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Bounded integer sequence from start up to end by step",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "index_of",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Index of the first equal (or containing) element, or null",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "decode_result",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Decode a bounded tagged base64 JSON result line from worker output",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "inspect_patch",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Validate unified diff paths and modes, refusing absolute paths, `..`, `.git`, and symlinks",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "paths_outside",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Return paths not matching or nested beneath any owned path boundary (lexical, symlinks not resolved)",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "flag_diff_claims",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Flag added diff lines that contain unverifiable test, CI, or approval claims",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "choose",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Choose one member from a literal list or map declared in the ritual",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "data",
-        name: "name_segment",
-        effect: "pure",
-        determinism: "deterministic",
-        description: "Validate a single lowercase filename segment matching ^[a-z0-9][a-z0-9._-]{0,63}$ with no `..`",
-        targets: &[],
-    },
-];
+
+impl ToolSpec {
+    pub const fn pure(reagent: &'static str, name: &'static str, description: &'static str) -> Self {
+        Self {
+            reagent,
+            name,
+            effect: "pure",
+            determinism: "deterministic",
+            description,
+            targets: &[],
+            segment_targets: &[],
+            bindable: false,
+        }
+    }
+
+    pub const fn read(reagent: &'static str, name: &'static str, description: &'static str) -> Self {
+        Self {
+            reagent,
+            name,
+            effect: "read",
+            determinism: "deterministic over live state",
+            description,
+            targets: &[],
+            segment_targets: &[],
+            bindable: false,
+        }
+    }
+
+    pub const fn write(
+        reagent: &'static str,
+        name: &'static str,
+        description: &'static str,
+        targets: &'static [&'static str],
+    ) -> Self {
+        Self {
+            reagent,
+            name,
+            effect: "write",
+            determinism: "deterministic over live state",
+            description,
+            targets,
+            segment_targets: &[],
+            bindable: false,
+        }
+    }
+
+    pub const fn idempotent_write(
+        reagent: &'static str,
+        name: &'static str,
+        description: &'static str,
+        targets: &'static [&'static str],
+    ) -> Self {
+        Self {
+            reagent,
+            name,
+            effect: "idempotent write",
+            determinism: "deterministic over live state",
+            description,
+            targets,
+            segment_targets: &[],
+            bindable: false,
+        }
+    }
+
+    pub const fn with_effect(mut self, effect: &'static str) -> Self {
+        self.effect = effect;
+        self
+    }
+
+    pub const fn with_determinism(mut self, determinism: &'static str) -> Self {
+        self.determinism = determinism;
+        self
+    }
+
+    pub const fn with_segments(mut self, segment_targets: &'static [&'static str]) -> Self {
+        self.segment_targets = segment_targets;
+        self
+    }
+
+    pub const fn bindable(mut self) -> Self {
+        self.bindable = true;
+        self
+    }
+}
+
+/// How a built-in reagent scopes its grants and maps step arguments to scope keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeKind {
+    None,
+    DirectoryRoot,
+    Origin,
+    Named(&'static str),
+    MailFolder,
+}
+
 const MAIL_TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        reagent: "mail",
-        name: "search",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "List the newest messages in a folder",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "mail",
-        name: "read",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "Read one selected message",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "mail",
-        name: "move",
-        effect: "idempotent write",
-        determinism: "deterministic",
-        description: "Move one selected message to a folder",
-        targets: &["message", "folder"],
-    },
-    ToolSpec {
-        reagent: "mail",
-        name: "locate",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "Report which folder a selected message is in now",
-        targets: &[],
-    },
+    ToolSpec::read("mail", "search", "List the newest messages in a folder"),
+    ToolSpec::read("mail", "read", "Read one selected message"),
+    ToolSpec::idempotent_write(
+        "mail",
+        "move",
+        "Move one selected message to a folder",
+        &["message", "folder"],
+    )
+    .with_determinism("deterministic")
+    .bindable(),
+    ToolSpec::read("mail", "locate", "Report which folder a selected message is in now"),
 ];
 
 pub(crate) trait Reagent: Sync {
     fn name(&self) -> &'static str;
     fn tools(&self) -> &'static [ToolSpec];
     fn schema(&self, name: &str) -> Option<Value>;
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::None
+    }
+    fn can_bind(&self, _cfg: Option<&crate::util::Config>, tool: &str, _args: &Value) -> bool {
+        self.tools().iter().any(|t| t.name == tool && t.bindable)
+    }
+    fn target_digest(
+        &self,
+        _mail_root: Option<&str>,
+        _cfg: Option<&crate::util::Config>,
+        _tool: &str,
+        _args: &Value,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<Option<String>, Fail> {
+        Ok(None)
+    }
+    fn output_type(
+        &self,
+        _tool: &str,
+        _args: Option<&BTreeMap<String, Value>>,
+        _arg_types: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        None
+    }
+    fn write_target_values<'a>(
+        &self,
+        _cfg: Option<&crate::util::Config>,
+        _tool: &str,
+        spec: &ToolMeta,
+        args: &'a Value,
+    ) -> Vec<(String, &'a Value, bool)> {
+        default_write_target_values(spec, args)
+    }
     /// Every check that decides whether `name` is permitted with `args`:
     /// grants, selection, plain names, roots and origins. It performs no
     /// effect and no I/O beyond what a check itself needs. `call` begins
@@ -544,10 +245,18 @@ impl Reagent for Data {
         "data"
     }
     fn tools(&self) -> &'static [ToolSpec] {
-        DATA_TOOLS
+        crate::stdlib::TOOLS
     }
     fn schema(&self, name: &str) -> Option<Value> {
-        crate::pure::schema(name)
+        crate::stdlib::schema(name)
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        args: Option<&BTreeMap<String, Value>>,
+        arg_types: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        crate::stdlib::output_type(tool, args, arg_types)
     }
     fn authorize(&self, _: Option<&str>, _: &str, _: &Value, _: &Authority) -> Result<(), Fail> {
         Ok(())
@@ -564,10 +273,9 @@ impl Reagent for Data {
             .config
             .map_or(crate::stdlib::DEFAULT_DATA_BYTES, crate::util::Config::data_bytes);
         if matches!(name, "map" | "filter" | "fold") {
-            crate::stdlib::bounded_with_limit(args.clone(), limit).map_err(Fail::Invalid)?;
             crate::stdlib::collection_with_limit(name, args, auth.on_item, limit)
         } else {
-            crate::pure::call_with_limit(name, args, limit).map_err(Fail::Invalid)
+            crate::stdlib::call_checked(name, args, limit).map_err(Fail::Invalid)
         }
     }
 }
@@ -580,6 +288,65 @@ impl Reagent for Mail {
     }
     fn schema(&self, name: &str) -> Option<Value> {
         mail_schema(&format!("mail.{name}"))
+    }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::MailFolder
+    }
+    fn target_digest(
+        &self,
+        mail_root: Option<&str>,
+        _: Option<&crate::util::Config>,
+        tool: &str,
+        args: &Value,
+        _: Option<std::time::Instant>,
+    ) -> Result<Option<String>, Fail> {
+        if tool != "move" {
+            return Ok(None);
+        }
+        let root = self::mail_root(mail_root)?;
+        let id = str_arg(args, "message", "mail.move")?;
+        safe_name(id, "message id")?;
+        let (folder, path) = find(&root, id)?
+            .ok_or_else(|| Fail::Failed(format!("message `{id}` no longer exists")))?;
+        message_digest(id, &folder, &path).map(Some)
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        Some(match tool {
+            "search" => Ty::List(Box::new(closed_obj([
+                ("id", Ty::Str),
+                ("from", Ty::Str),
+                ("subject", Ty::Str),
+                ("date", Ty::Str),
+            ]))),
+            "read" => closed_obj([
+                ("id", Ty::Str),
+                ("folder", Ty::Str),
+                ("from", Ty::Str),
+                ("subject", Ty::Str),
+                ("text", Ty::Str),
+                ("truncated", Ty::Bool),
+            ]),
+            "locate" => closed_obj([
+                ("id", Ty::Str),
+                ("folder", nullable(Ty::Str)),
+                ("exists", Ty::Bool),
+            ]),
+            "move" => closed_obj([
+                ("id", Ty::Str),
+                ("from", Ty::Str),
+                ("to", Ty::Str),
+                ("moved", Ty::Bool),
+                ("already_there", nullable(Ty::Bool)),
+                ("held", nullable(Ty::Bool)),
+                ("petition", nullable(Ty::Str)),
+            ]),
+            _ => return None,
+        })
     }
     fn authorize(
         &self,
@@ -637,6 +404,64 @@ static REAGENTS: &[&dyn Reagent] = &[
 fn reagent(name: &str) -> Option<&'static dyn Reagent> {
     REAGENTS.iter().copied().find(|r| r.name() == name)
 }
+pub fn scope_kind(name: &str) -> Option<ScopeKind> {
+    reagent(name).map(Reagent::scope_kind)
+}
+
+pub(crate) fn is_segment_target(operation: &str, arg_name: &str) -> bool {
+    operation
+        .split_once('.')
+        .and_then(|(r, t)| tool(r, t))
+        .is_some_and(|spec| spec.segment_targets.contains(&arg_name))
+}
+
+pub(crate) fn output_type(
+    op: &str,
+    args: Option<&BTreeMap<String, Value>>,
+    arg_types: &BTreeMap<String, Ty>,
+) -> Option<Ty> {
+    let (r, t) = op.split_once('.')?;
+    reagent(r)?.output_type(t, args, arg_types)
+}
+
+pub(crate) fn default_write_target_values<'a>(
+    spec: &ToolMeta,
+    args: &'a Value,
+) -> Vec<(String, &'a Value, bool)> {
+    let mut out = Vec::new();
+    match &spec.targets {
+        ToolTargets::Named(names) => {
+            for arg_name in names {
+                if let Some(v) = args.get(arg_name.as_str()) {
+                    out.push((arg_name.clone(), v, false));
+                }
+            }
+        }
+        ToolTargets::All => {
+            if let Some(map) = args.as_object() {
+                for (arg_name, v) in map {
+                    out.push((arg_name.clone(), v, true));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn write_target_values<'a>(
+    cfg: Option<&crate::util::Config>,
+    op: &str,
+    spec: &ToolMeta,
+    args: &'a Value,
+) -> Vec<(String, &'a Value, bool)> {
+    if let Some((r, t)) = op.split_once('.') {
+        if let Some(imp) = reagent(r) {
+            return imp.write_target_values(cfg, t, spec, args);
+        }
+    }
+    default_write_target_values(spec, args)
+}
+
 pub fn all_tools() -> impl Iterator<Item = &'static ToolSpec> {
     REAGENTS.iter().flat_map(|r| r.tools())
 }
@@ -805,14 +630,14 @@ fn validate_arguments_with_limit(
         }
     }
     let schema = match (data_limit, operation.strip_prefix("data.")) {
-        (Some(limit), Some(tool)) => crate::pure::schema_with_limit(tool, limit),
+        (Some(limit), Some(tool)) => crate::stdlib::schema_with_limit(tool, limit),
         _ => input_schema(operation),
     }
     .ok_or_else(|| format!("unknown operation {operation}"))?;
     if let Some(limit) = data_limit {
         // Check encoded JSON size before string maxLength so oversized values always
         // report the actual encoded size, ceiling, and owner-config guidance.
-        crate::stdlib::bounded_with_limit(arguments.clone(), limit)?;
+        crate::stdlib::check_bounds(arguments, limit)?;
     }
     if rendered {
         return crate::schema::check(&schema, arguments, "arguments");
@@ -969,6 +794,28 @@ pub(crate) fn require(auth: &Authority, n: Grant) -> Result<(), Fail> {
     }
 }
 
+/// Require a covering grant and reject legacy/broad unscoped grants that omit
+/// the explicit resource boundary (`root` for file/sight, `origin` for http).
+pub(crate) fn require_explicit_scope(
+    auth: &Authority,
+    reagent: &str,
+    action: &str,
+    key: &str,
+    value: &str,
+    label: &str,
+) -> Result<(), Fail> {
+    require(auth, need(reagent, action, &[(key, value)], &[]))?;
+    // Legacy/broad grants do not bypass explicit resource scoping.
+    if !auth.grants.iter().any(|g| {
+        g.reagent == reagent && g.action == action && g.on.get(key).is_some_and(|v| v == value)
+    }) {
+        return Err(Fail::Denied(format!(
+            "{label} access requires an explicit {key} grant"
+        )));
+    }
+    Ok(())
+}
+
 /// Run `authorize` with a fresh collector and return the strictest floor and
 /// open-targets permission across every covering grant atom.
 pub fn floor_for(
@@ -1065,44 +912,22 @@ pub fn target_digest_with_config(
     args: &Value,
     deadline: Option<std::time::Instant>,
 ) -> Result<Option<String>, Fail> {
-    match operation {
-        "mail.move" => {
-            let root = self::mail_root(mail_root)?;
-            let id = str_arg(args, "message", "mail.move")?;
-            safe_name(id, "message id")?;
-            let (folder, path) = find(&root, id)?
-                .ok_or_else(|| Fail::Failed(format!("message `{id}` no longer exists")))?;
-            message_digest(id, &folder, &path).map(Some)
-        }
-        "cmd.write" => crate::cmd_reagent::target_digest(cfg, args, deadline),
-        "git.push" => crate::git_reagent::target_digest(cfg, args, deadline).map(Some),
-        "git.merge_ff" => crate::git_reagent::merge_digest(cfg, args, deadline).map(Some),
-        "git.commit" => crate::git_reagent::commit_digest(cfg, args, deadline).map(Some),
-        "gh.pr_merge" => crate::gh_reagent::target_digest(cfg, args, deadline).map(Some),
-        "file.write_text" | "file.append_jsonl" | "file.delete" => {
-            crate::file_reagent::target_digest(args)
-        }
-        "http.post" | "http.put" | "http.patch" | "http.delete" => {
-            crate::http_reagent::target_digest(cfg, args, deadline)
-        }
-        _ => Ok(None),
+    let Some((r, t)) = operation.split_once('.') else {
+        return Ok(None);
+    };
+    match reagent(r) {
+        Some(imp) => imp.target_digest(mail_root, cfg, t, args, deadline),
+        None => Ok(None),
     }
 }
 
 /// Whether an operation has a binding adapter for these arguments. A command
 /// name supplied via a template is unknown until the step runs.
 pub(crate) fn can_bind(cfg: Option<&crate::util::Config>, operation: &str, args: &Value) -> bool {
-    match operation {
-        "git.push" | "git.merge_ff" | "git.commit" | "gh.pr_merge" | "mail.move"
-        | "file.write_text" | "file.append_jsonl" | "file.delete"
-        | "http.post" | "http.put" | "http.patch" | "http.delete" => true,
-        "cmd.write" => args["command"].as_str()
-            .and_then(|command| cfg?.commands.get(command))
-            .and_then(|cmd| cmd.digest_command.as_ref())
-            .and_then(|name| cfg?.commands.get(name))
-            .is_some_and(|cmd| cmd.effect == "read"),
-        _ => false,
-    }
+    let Some((r, t)) = operation.split_once('.') else {
+        return false;
+    };
+    reagent(r).is_some_and(|imp| imp.can_bind(cfg, t, args))
 }
 
 /// Compare the one probe run by the authorized adapter, at the write boundary.
@@ -1701,33 +1526,36 @@ pub fn validate_grant_scope(
     on: &BTreeMap<String, String>,
     into: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let key = match reagent {
-        "file" | "sight" => "root",
-        "http" => "origin",
-        _ if self::reagent(reagent).is_none() => {
-            // An MCP reagent: nothing maps a scope key to its arguments.
+    match self::reagent(reagent).map(Reagent::scope_kind) {
+        Some(ScopeKind::DirectoryRoot) => {
+            // A file or sight grant may name a directory the root lies `under`.
+            let key = if on.contains_key("under") { "under" } else { "root" };
+            if !into.is_empty() || on.len() != 1 || !on.contains_key(key) {
+                return Err(format!(
+                    "{reagent} grants require exactly one of on root=DIR or on under=DIR, and no destination scope"
+                ));
+            }
+            crate::file_reagent::validate_root(&on[key])
+        }
+        Some(ScopeKind::Origin) => {
+            if !into.is_empty() || on.len() != 1 || !on.contains_key("origin") {
+                return Err(format!(
+                    "{reagent} grants require exactly on origin=VALUE and no destination scope"
+                ));
+            }
+            crate::http_reagent::validate_origin(&on["origin"])
+        }
+        Some(ScopeKind::None | ScopeKind::Named(_) | ScopeKind::MailFolder) => Ok(()),
+        None => {
+            // An external (MCP or Wasm) reagent: nothing maps a scope key to its arguments.
             if on.is_empty() && into.is_empty() {
                 return Ok(());
             }
-            return Err(format!(
-                "{reagent} is an MCP reagent and its grants cannot be scoped; \
+            Err(format!(
+                "{reagent} is an external reagent and its grants cannot be scoped; \
                  grant the tool without on/into, or not at all"
-            ));
+            ))
         }
-        _ => return Ok(()),
-    };
-    // A file or sight grant may name a directory the root lies `under`.
-    let key = if key == "root" && on.contains_key("under") { "under" } else { key };
-    if !into.is_empty() || on.len() != 1 || !on.contains_key(key) {
-        return Err(if key == "origin" {
-            format!("{reagent} grants require exactly on {key}=VALUE and no destination scope")
-        } else {
-            format!("{reagent} grants require exactly one of on root=DIR or on under=DIR, and no destination scope")
-        });
-    }
-    match reagent {
-        "file" | "sight" => crate::file_reagent::validate_root(&on[key]),
-        _ => crate::http_reagent::validate_origin(&on[key]),
     }
 }
 
@@ -2097,6 +1925,33 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+
+    #[test]
+    fn all_builtin_tools_have_valid_segment_targets_and_output_types() {
+        let mut count = 0usize;
+        for spec in all_tools() {
+            count += 1;
+            for seg in spec.segment_targets {
+                assert!(
+                    spec.targets.contains(seg),
+                    "{}.{} lists segment_target `{seg}` not present in targets {:?}",
+                    spec.reagent,
+                    spec.name,
+                    spec.targets
+                );
+            }
+            let op = format!("{}.{}", spec.reagent, spec.name);
+            assert!(
+                output_type(&op, None, &BTreeMap::new()).is_some(),
+                "built-in tool `{op}` returned None from output_type"
+            );
+        }
+        assert!(count > 0);
+        // External (MCP or Wasm) reagents reject scoped grants without mislabeling Wasm as MCP.
+        let scoped = BTreeMap::from([("root".to_string(), "/tmp".to_string())]);
+        let err = validate_grant_scope("my_wasm_tool", &scoped, &BTreeMap::new()).unwrap_err();
+        assert!(err.contains("cannot be scoped") && !err.contains("MCP"), "{err}");
+    }
 
     #[test]
     fn reagent_grant_scope_for_sight_is_root() {

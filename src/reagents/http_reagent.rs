@@ -1,60 +1,20 @@
 //! Explicit-origin, read-only HTTP. No redirects, cookies, credentials or ambient proxies.
-use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::ritual::{closed_obj, nullable, Ty};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     io::Read,
     time::{Duration, Instant},
 };
 pub struct Http;
 const TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        reagent: "http",
-        name: "get_text",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "GET bounded UTF-8 text from an explicitly granted origin; redirects refused",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "http",
-        name: "get_json",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "GET and parse bounded UTF-8 JSON from an explicitly granted origin; redirects refused",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "http",
-        name: "post",
-        effect: "write",
-        determinism: "deterministic over live state",
-        description: "Authenticated HTTP POST to an explicitly granted origin; redirects refused",
-        targets: &["url", "auth", "headers"],
-    },
-    ToolSpec {
-        reagent: "http",
-        name: "put",
-        effect: "idempotent write",
-        determinism: "deterministic over live state",
-        description: "Authenticated idempotent HTTP PUT to an explicitly granted origin; redirects refused",
-        targets: &["url", "auth", "headers"],
-    },
-    ToolSpec {
-        reagent: "http",
-        name: "patch",
-        effect: "write",
-        determinism: "deterministic over live state",
-        description: "Authenticated HTTP PATCH to an explicitly granted origin; redirects refused",
-        targets: &["url", "auth", "headers"],
-    },
-    ToolSpec {
-        reagent: "http",
-        name: "delete",
-        effect: "idempotent write",
-        determinism: "deterministic over live state",
-        description: "Authenticated idempotent HTTP DELETE to an explicitly granted origin; redirects refused",
-        targets: &["url", "auth", "headers"],
-    },
+    ToolSpec::read("http", "get_text", "GET bounded UTF-8 text from an explicitly granted origin; redirects refused"),
+    ToolSpec::read("http", "get_json", "GET and parse bounded UTF-8 JSON from an explicitly granted origin; redirects refused"),
+    ToolSpec::write("http", "post", "Authenticated HTTP POST to an explicitly granted origin; redirects refused", &["url", "auth", "headers"]).bindable(),
+    ToolSpec::idempotent_write("http", "put", "Authenticated idempotent HTTP PUT to an explicitly granted origin; redirects refused", &["url", "auth", "headers"]).bindable(),
+    ToolSpec::write("http", "patch", "Authenticated HTTP PATCH to an explicitly granted origin; redirects refused", &["url", "auth", "headers"]).bindable(),
+    ToolSpec::idempotent_write("http", "delete", "Authenticated idempotent HTTP DELETE to an explicitly granted origin; redirects refused", &["url", "auth", "headers"]).bindable(),
 ];
 pub fn parse_url(text: &str) -> Result<url::Url, String> {
     let u = url::Url::parse(text).map_err(|e| e.to_string())?;
@@ -270,6 +230,67 @@ impl Reagent for Http {
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
     }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::Origin
+    }
+    fn target_digest(
+        &self,
+        _: Option<&str>,
+        cfg: Option<&crate::util::Config>,
+        tool: &str,
+        args: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<Option<String>, Fail> {
+        if matches!(tool, "post" | "put" | "patch" | "delete") {
+            target_digest(cfg, args, deadline)
+        } else {
+            Ok(None)
+        }
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        args: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        Some(match tool {
+            "get_text" => closed_obj([
+                ("url", Ty::Str),
+                ("status", Ty::Int),
+                ("content_type", Ty::Str),
+                ("text", Ty::Str),
+                ("bytes", Ty::Int),
+                ("sha256", Ty::Str),
+            ]),
+            "get_json" => {
+                let val_ty = args
+                    .and_then(|m| m.get("schema"))
+                    .map(Ty::from_schema)
+                    .unwrap_or(Ty::Any);
+                closed_obj([
+                    ("url", Ty::Str),
+                    ("status", Ty::Int),
+                    ("content_type", Ty::Str),
+                    ("value", val_ty),
+                    ("bytes", Ty::Int),
+                    ("sha256", Ty::Str),
+                ])
+            }
+            "post" | "put" | "patch" | "delete" => closed_obj([
+                ("url", Ty::Str),
+                ("status", Ty::Int),
+                ("etag", nullable(Ty::Str)),
+                ("content_type", Ty::Str),
+                ("text", Ty::Str),
+                ("json", Ty::Any),
+                ("bytes", Ty::Int),
+                ("sha256", Ty::Str),
+                ("held", nullable(Ty::Bool)),
+                ("petition", nullable(Ty::Str)),
+            ]),
+            _ => return None,
+        })
+    }
     fn schema(&self, name: &str) -> Option<Value> {
         let mut props = json!({"url":{"type":"string","minLength":1,"maxLength":8192},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576},"timeout_ms":{"type":"integer","minimum":1,"maximum":30000}});
         match name {
@@ -302,17 +323,7 @@ impl Reagent for Http {
         let u = request_url(args)?;
         check_egress(auth.config, &u)?;
         let origin = u.origin().ascii_serialization();
-        reagent::require(
-            auth,
-            reagent::need("http", name, &[("origin", &origin)], &[]),
-        )?;
-        if !auth.grants.iter().any(|g| {
-            g.reagent == "http" && g.action == name && g.on.get("origin") == Some(&origin)
-        }) {
-            return Err(Fail::Denied(
-                "HTTP access requires an explicit origin grant".into(),
-            ));
-        }
+        reagent::require_explicit_scope(auth, "http", name, "origin", &origin, "HTTP")?;
         let mut auth_header: Option<&str> = None;
         if let Some(auth_name) = args.get("auth").and_then(Value::as_str) {
             let cfg = auth
