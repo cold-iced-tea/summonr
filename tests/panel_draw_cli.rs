@@ -1,54 +1,7 @@
-use serde_json::{json, Value};
+mod common;
+use common::CliHome;
+use serde_json::json;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct TempHome(PathBuf);
-
-impl TempHome {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "summonr-panel-draw-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn cmd(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.0)
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap()
-    }
-
-    fn ok_json(&self, args: &[&str]) -> Value {
-        let out = self.cmd(args);
-        assert!(
-            out.status.success(),
-            "summonr {args:?} failed (code {:?}):\nstdout: {}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    }
-}
-
-impl Drop for TempHome {
-    fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.0)
-            .args(["core", "stop", "--json"])
-            .output();
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 const PANEL_RITUAL: &str = r#"ritual: judge-panel
 description: Draw a random panel of 5 judges from distinct families, vote blind in parallel, and tally in pure code.
@@ -122,8 +75,8 @@ const POOL_JSON: &str = r#"[{"model":"mock/qwen-a","family":"qwen"},{"model":"mo
 
 #[test]
 fn bare_template_model_name_is_refused_at_compile_time() {
-    let home = TempHome::new();
-    let bad = home.0.join("bad-template.yaml");
+    let home = CliHome::new("summonr-panel-draw");
+    let bad = home.join("bad-template.yaml");
     std::fs::write(
         &bad,
         r#"ritual: bad-panel
@@ -138,9 +91,8 @@ return: {out: "${steps.votes.output}"}
 "#,
     )
     .unwrap();
-    let out = home.cmd(&["compile", bad.to_str().unwrap(), "--json"]);
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let (code, body) = home.run_json(&["compile", bad.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 2, "{body}");
     let msg = body["error"]["message"].as_str().unwrap_or("");
     assert!(
         msg.contains("cannot be a template") && msg.contains("one_of"),
@@ -150,8 +102,8 @@ return: {out: "${steps.votes.output}"}
 
 #[test]
 fn panel_draw_compile_preview_live_runs_cassette_replay_and_mana() {
-    let home = TempHome::new();
-    let ritual_path = home.0.join("judge-panel.yaml");
+    let home = CliHome::new("summonr-panel-draw");
+    let ritual_path = home.join("judge-panel.yaml");
     std::fs::write(&ritual_path, PANEL_RITUAL).unwrap();
 
     // 1. Compile lists lot.draw as "random draw, recorded" and all candidate models.
@@ -189,7 +141,7 @@ fn panel_draw_compile_preview_live_runs_cassette_replay_and_mana() {
     }
 
     // 3. Record a live run to a cassette (no grants needed!).
-    let cassette = home.0.join("panel.cassette.json");
+    let cassette = home.join("panel.cassette.json");
     let rec = home.ok_json(&[
         "run",
         "judge-panel",
@@ -268,7 +220,7 @@ fn panel_draw_compile_preview_live_runs_cassette_replay_and_mana() {
     assert_eq!(res_rep["pass_count"], res1["pass_count"]);
 
     // 6. Impossible distinct_by constraint (6 from 5 families) fails clearly.
-    let impossible = home.cmd(&[
+    let (imp_code, imp_body) = home.run_json(&[
         "run",
         "judge-panel",
         "--arg",
@@ -280,8 +232,7 @@ fn panel_draw_compile_preview_live_runs_cassette_replay_and_mana() {
         "--wait",
         "--json",
     ]);
-    assert!(!impossible.status.success(), "{impossible:?}");
-    let imp_body: Value = serde_json::from_slice(&impossible.stdout).unwrap();
+    assert_ne!(imp_code, 0, "{imp_body}");
     assert!(
         imp_body.to_string().contains("distinct group"),
         "{imp_body}"

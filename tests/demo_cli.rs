@@ -1,3 +1,5 @@
+mod common;
+use common::CliHome;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,10 +12,8 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
 struct Fixture {
-    path: PathBuf,
+    home: CliHome,
     endpoint: std::net::SocketAddr,
     requests: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -29,12 +29,8 @@ impl Fixture {
     }
 
     fn with_judgment(models: &[&str], judgment: &'static str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "summonr-demo-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(path.join("config")).unwrap();
+        let home = CliHome::new("summonr-demo-test");
+        std::fs::create_dir_all(home.join("config")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = listener.local_addr().unwrap();
@@ -56,7 +52,7 @@ impl Fixture {
             }
         });
         Self {
-            path,
+            home,
             endpoint,
             requests,
             stop,
@@ -71,11 +67,9 @@ impl Fixture {
     }
 
     fn demo(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_summonr"));
+        let mut command = self.home.cmd();
         command
             .args(["demo", "--json"])
-            .current_dir(&self.path)
-            .env("SUMMONR_HOME", &self.path)
             .env("SUMMONR_OLLAMA_URL", format!("http://{}", self.endpoint));
         command
     }
@@ -85,7 +79,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.worker.take().unwrap().join().unwrap();
-        std::fs::remove_dir_all(&self.path).unwrap();
     }
 }
 
@@ -280,11 +273,7 @@ fn attached_false_cannot_approve_the_demo() {
 #[test]
 fn demo_honors_configured_and_explicit_models() {
     let fixture = Fixture::new(&["qwen3:4b", "configured", "requested"]);
-    std::fs::write(
-        fixture.path.join("config/config.yaml"),
-        "default_model: ollama/configured\n",
-    )
-    .unwrap();
+    fixture.home.write_config("default_model: ollama/configured\n");
     for (args, expected) in [
         (&[][..], "ollama/configured"),
         (&["--model", "ollama/requested"][..], "ollama/requested"),
@@ -310,7 +299,7 @@ fn demo_refuses_fake_or_missing_inference_before_creating_a_workspace() {
     ] {
         let output = fixture
             .demo()
-            .env("TMPDIR", &fixture.path)
+            .env("TMPDIR", fixture.home.path())
             .arg("--yes")
             .args(args)
             .output()
@@ -322,7 +311,7 @@ fn demo_refuses_fake_or_missing_inference_before_creating_a_workspace() {
             .unwrap()
             .contains("ollama pull qwen3:4b"));
     }
-    let entries: Vec<_> = std::fs::read_dir(&fixture.path)
+    let entries: Vec<_> = std::fs::read_dir(fixture.home.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
@@ -334,11 +323,10 @@ fn demo_refuses_fake_or_missing_inference_before_creating_a_workspace() {
 fn demo_without_model_replays_recorded_tatqa_run_and_exits_0() {
     let fixture = Fixture::new(&[]);
     // 1. Human-readable output
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_summonr"));
+    let mut cmd = fixture.home.cmd();
     cmd.arg("demo")
-        .env("SUMMONR_HOME", &fixture.path)
         .env("OLLAMA_HOST", format!("http://{}", fixture.endpoint))
-        .env("TMPDIR", &fixture.path)
+        .env("TMPDIR", fixture.home.path())
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY");
     let text_out = cmd.output().unwrap();
@@ -355,7 +343,7 @@ fn demo_without_model_replays_recorded_tatqa_run_and_exits_0() {
     // 2. JSON output
     let json_out = fixture
         .demo()
-        .env("TMPDIR", &fixture.path)
+        .env("TMPDIR", fixture.home.path())
         .output()
         .unwrap();
     assert_eq!(json_out.status.code(), Some(0), "{json_out:?}");
@@ -385,7 +373,7 @@ fn git(repo: &std::path::Path, args: &[&str]) -> Vec<u8> {
 }
 
 fn release_repo(fixture: &Fixture) -> PathBuf {
-    let repo = fixture.path.join("reader");
+    let repo = fixture.home.join("reader");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "--template=", "-b", "main"]);
     for (author, file, subject) in [
@@ -551,13 +539,8 @@ fn release_notes_refuses_a_temp_directory_inside_the_checkout() {
 
 #[test]
 fn boundaries_demo_cleans_up_temp_dir_on_early_failure() {
-    let tmp = std::env::temp_dir().join(format!(
-        "summonr-demo-early-fail-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let home = tmp.join("home");
-    let scratch = tmp.join("scratch");
+    let home = CliHome::new("summonr-demo-early-fail");
+    let scratch = home.join("scratch");
     std::fs::create_dir_all(home.join("config")).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
 
@@ -613,10 +596,9 @@ fn boundaries_demo_cleans_up_temp_dir_on_early_failure() {
         }
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
+    let output = home
+        .cmd()
         .args(["demo", "--boundaries", "--yes", "--json"])
-        .current_dir(&home)
-        .env("SUMMONR_HOME", &home)
         .env("SUMMONR_OLLAMA_URL", format!("http://{endpoint}"))
         .env("TMPDIR", &scratch)
         .output()
@@ -634,20 +616,19 @@ fn boundaries_demo_cleans_up_temp_dir_on_early_failure() {
         leftover.is_empty(),
         "temporary demo directory was not removed on early failure: {leftover:?}"
     );
-    std::fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[test]
 fn boundaries_demo_human_output_on_approval_and_decline_cleans_up_temp_dir() {
     let fixture = Fixture::new(&["qwen3:4b"]);
-    let scratch = fixture.path.join("scratch");
+    let scratch = fixture.home.join("scratch");
     std::fs::create_dir(&scratch).unwrap();
 
     // Approval path (`--yes`)
-    let approved = Command::new(env!("CARGO_BIN_EXE_summonr"))
+    let approved = fixture
+        .home
+        .cmd()
         .args(["demo", "--boundaries", "--yes"])
-        .current_dir(&fixture.path)
-        .env("SUMMONR_HOME", &fixture.path)
         .env("SUMMONR_OLLAMA_URL", format!("http://{}", fixture.endpoint))
         .env("TMPDIR", &scratch)
         .output()
@@ -661,10 +642,10 @@ fn boundaries_demo_human_output_on_approval_and_decline_cleans_up_temp_dir() {
     assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
 
     // Decline path (`n\n`)
-    let mut child = Command::new(env!("CARGO_BIN_EXE_summonr"))
+    let mut child = fixture
+        .home
+        .cmd()
         .args(["demo", "--boundaries"])
-        .current_dir(&fixture.path)
-        .env("SUMMONR_HOME", &fixture.path)
         .env("SUMMONR_OLLAMA_URL", format!("http://{}", fixture.endpoint))
         .env("TMPDIR", &scratch)
         .stdin(Stdio::piped())

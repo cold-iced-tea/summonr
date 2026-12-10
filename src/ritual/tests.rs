@@ -1,5 +1,23 @@
 use super::*;
 
+fn no_ritual(_: &str, _: Option<u32>) -> Option<Resolved> {
+    None
+}
+
+fn validate_def(def: &Ritual) -> Result<Vec<Effect>, Vec<String>> {
+    validate(def, &no_ritual, &crate::reagent::tool, 3)
+}
+
+fn validate_yaml(src: &str) -> Result<Vec<Effect>, Vec<String>> {
+    validate_def(&parse_file(src).unwrap())
+}
+
+fn prepare_and_validate_yaml(src: &str) -> Result<Vec<Effect>, Vec<String>> {
+    let mut def = parse_file(src).unwrap();
+    prepare(&mut def, std::path::Path::new("."), &no_ritual).unwrap();
+    validate_def(&def)
+}
+
 
 #[cfg(test)]
 mod core_tests {
@@ -75,8 +93,7 @@ mod core_tests {
 
     #[test]
     fn string_helpers_are_checked_statically() {
-        let none = |_: &str, _: Option<u32>| None;
-        let def = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 inputs:
@@ -98,9 +115,7 @@ steps:
     then:
       - {id: d, operation: data.assert, arguments: {condition: true}}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&def, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert_eq!(errs.iter().filter(|e| e.contains("argument 1 of `lower` has type integer, expected string")).count(), 1, "{errs:?}");
         assert!(errs.iter().any(|e| e.contains("argument 2 of `contains` has type integer, expected string")), "{errs:?}");
         assert!(errs.iter().any(|e| e.contains("condition has type string, expected boolean")), "{errs:?}");
@@ -109,7 +124,6 @@ steps:
 
     #[test]
     fn coalesce_with_a_non_null_element_is_not_nullable() {
-        let none = |_: &str, _: Option<u32>| None;
         let def = parse_file(
             r#"
 ritual: r
@@ -158,7 +172,7 @@ return:
 "#,
         )
         .unwrap();
-        let (_, types, _) = validate_with_return_types_cfg(&def, &none, &crate::util::Config::default(), 3).unwrap();
+        let (_, types, _) = validate_with_return_types_cfg(&def, &no_ritual, &crate::util::Config::default(), 3).unwrap();
         assert_eq!(types["pos"], "integer", "{types:?}");
         assert_eq!(types["name"], "string", "{types:?}");
         // Elements after the first certain one can never be chosen.
@@ -201,7 +215,6 @@ return:
 
     #[test]
     fn a_model_step_routes_within_a_static_set() {
-        let none = |_: &str, _: Option<u32>| None;
         let base = |model: Value| {
             parse_file(&serde_json::to_string(&json!({
                 "ritual": "route",
@@ -213,10 +226,10 @@ return:
             .unwrap()
         };
         let good = base(json!({"one_of": ["mock/fast", "ollama/big", "mycli/default"], "choose": "${inputs.size}", "prompt": "hi"}));
-        let effects = validate(&good, &none, &crate::reagent::tool, 3).unwrap();
+        let effects = validate_def(&good).unwrap();
         assert_eq!(effects[0].what, "one of mock/fast, ollama/big, mycli/default");
         // Every member is a model site, so fingerprints, rehearsal and assays see them all.
-        let sites = model_sites(&good, &none, Some("mock/override"));
+        let sites = model_sites(&good, &no_ritual, Some("mock/override"));
         assert_eq!(sites, ["mock/fast", "ollama/big", "mycli/default"].iter().map(std::string::ToString::to_string).collect());
         // The new fields are omitted when unused, so existing hashes are unchanged.
         let plain = base(json!({"name": "mock/fast", "prompt": "hi"}));
@@ -234,17 +247,16 @@ return:
             (json!({"one_of": ["mock/a"], "choose": "${inputs.n}", "prompt": "hi"}), "has type integer, expected string"),
             (json!({"one_of": ["mock/a"], "choose": "${inputs.nope}", "prompt": "hi"}), "undeclared input"),
         ] {
-            let errs = validate(&base(model.clone()), &none, &crate::reagent::tool, 3).unwrap_err();
+            let errs = validate_def(&base(model.clone())).unwrap_err();
             assert!(errs.iter().any(|e| e.contains(why)), "{model}: {errs:?}");
         }
         let many: Vec<String> = (0..17).map(|i| format!("mock/m{i}")).collect();
-        let errs = validate(&base(json!({"one_of": many, "choose": "${inputs.size}", "prompt": "hi"})), &none, &crate::reagent::tool, 3).unwrap_err();
+        let errs = validate_def(&base(json!({"one_of": many, "choose": "${inputs.size}", "prompt": "hi"}))).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("at most 16")), "{errs:?}");
     }
 
     #[test]
     fn per_item_model_requires_closed_one_of_and_refuses_bare_template_name() {
-        let none = |_: &str, _: Option<u32>| None;
         let each_ritual = |model_obj: Value, requests: u64| {
             parse_file(&serde_json::to_string(&json!({
                 "ritual": "panel",
@@ -262,12 +274,12 @@ return:
 
         // Bare template in `name` must be refused at compile time (closing compile/run mismatch).
         let bare_tpl = each_ritual(json!({"name": "${j}", "prompt": "judge"}), 2);
-        let errs = validate(&bare_tpl, &none, &crate::reagent::tool, 3).unwrap_err();
+        let errs = validate_def(&bare_tpl).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("cannot be a template") && e.contains("one_of")), "{errs:?}");
 
         // Malformed literal `name` (missing backend/model) is also refused at compile time.
         let bad_lit = each_ritual(json!({"name": "justmodel", "prompt": "judge"}), 2);
-        let errs = validate(&bad_lit, &none, &crate::reagent::tool, 3).unwrap_err();
+        let errs = validate_def(&bad_lit).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("backend/model")), "{errs:?}");
 
         // Declared closed set (`one_of` + `choose`) inside `each` compiles and lists all candidates.
@@ -275,9 +287,9 @@ return:
             json!({"one_of": ["mock/keyword", "mock/zzz"], "choose": "${j}", "prompt": "judge"}),
             2,
         );
-        let effects = validate(&good, &none, &crate::reagent::tool, 3).unwrap();
+        let effects = validate_def(&good).unwrap();
         assert!(effects.iter().any(|e| e.what == "one of mock/keyword, mock/zzz"), "{effects:?}");
-        let sites = model_sites(&good, &none, None);
+        let sites = model_sites(&good, &no_ritual, None);
         assert_eq!(sites, ["mock/keyword", "mock/zzz"].iter().map(std::string::ToString::to_string).collect());
 
         // `mana.requests: 0` still refuses `one_of` + `choose` inside `each`.
@@ -285,7 +297,7 @@ return:
             json!({"one_of": ["mock/keyword", "mock/zzz"], "choose": "${j}", "prompt": "judge"}),
             0,
         );
-        let errs = validate(&zero, &none, &crate::reagent::tool, 3).unwrap_err();
+        let errs = validate_def(&zero).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("`mana.requests` is 0")), "{errs:?}");
     }
 
@@ -523,8 +535,7 @@ return:
 
     #[test]
     fn mixed_template_compile_error_on_known_non_scalar() {
-        let none = |_: &str, _: Option<u32>| None;
-        let bad = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r1-mixed
 model: mock/keyword
@@ -545,9 +556,7 @@ steps:
     model:
       prompt: "score ${inputs.o} and ${steps.t.output} and ${inputs.items}"
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bad, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("inputs.o") && e.contains("data.canonical_json")),
             "{errs:?}"
@@ -577,7 +586,6 @@ steps:
 
     #[test]
     fn equality_with_unknown_type_emits_compile_warning() {
-        let none = |_: &str, _: Option<u32>| None;
         let def = parse_file(
             r#"
 ritual: untyped-eq
@@ -603,7 +611,7 @@ steps:
         )
         .unwrap();
         let (_, warnings) =
-            validate_with_warnings(&def, &none, &crate::reagent::tool, 3).unwrap();
+            validate_with_warnings(&def, &no_ritual, &crate::reagent::tool, 3).unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("equality comparison has unknown static type"),
@@ -616,10 +624,9 @@ steps:
 
     #[test]
     fn zero_request_budget_refuses_reachable_model_steps() {
-        let none = |_: &str, _: Option<u32>| None;
 
         // 1. Direct model step refused.
-        let direct = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: zero-direct
 model: mock/keyword
@@ -628,9 +635,7 @@ steps:
   - id: ask
     model: {prompt: "hi"}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&direct, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.contains("step ask") && e.contains("mana.requests")),
@@ -679,7 +684,7 @@ return:
         );
 
         // 3. Model step only in an `if` branch still refused (reachable).
-        let branched = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: zero-branch
 model: mock/keyword
@@ -692,9 +697,7 @@ steps:
       - id: maybe_ask
         model: {prompt: "hi"}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&branched, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.contains("maybe_ask") && e.contains("mana.requests")),
@@ -702,7 +705,7 @@ steps:
         );
 
         // 4. Pure ritual with `requests: 0` compiles.
-        let pure = parse_file(
+        validate_yaml(
             r#"
 ritual: zero-pure
 reagents:
@@ -715,9 +718,7 @@ steps:
 return:
   out: "${steps.t.output}"
 "#,
-        )
-        .unwrap();
-        validate(&pure, &none, &crate::reagent::tool, 3).unwrap();
+        ).unwrap();
     }
 
     #[test]
@@ -803,7 +804,7 @@ return:
         let check = |pred: &str| {
             let mut def = parse_file(&yaml(pred)).unwrap();
             prepare(&mut def, std::path::Path::new("."), &|_, _| None)?;
-            validate(&def, &|_, _| None, &crate::reagent::tool, 3).map_err(|e| e.join("; "))
+            validate_def(&def).map_err(|e| e.join("; "))
         };
         let e = check("item.team == '${inputs.team}'").unwrap_err();
         assert!(e.contains("predicate"), "{e}");
@@ -948,8 +949,7 @@ mod model_site_tests {
             {"id":"loop","each":"${inputs.n}","steps":[{"id":"in","model":{"name":"mock/e","prompt":"p"}}]},
             {"if":"true","then":[{"id":"t","model":{"name":"mock/t","prompt":"p"}}],"else":[{"id":"f","model":{"name":"mock/f","prompt":"p"}}]}
         ]}));
-        let none = |_: &str, _: Option<u32>| None;
-        let sites = model_sites(&r, &none, None);
+        let sites = model_sites(&r, &no_ritual, None);
         assert_eq!(sites.into_iter().collect::<Vec<_>>(), ["mock/e", "mock/f", "mock/t"]);
     }
 }
@@ -1181,9 +1181,8 @@ mod type_checking_tests {
 
     #[test]
     fn static_type_checker_catches_field_typos_and_scalar_indexing() {
-        let none = |_: &str, _: Option<u32>| None;
         // 1. Typo on a model step's declared schema field
-        let typo_model = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 model: mock/keyword
@@ -1199,16 +1198,14 @@ steps:
 return:
   out: "${steps.classify.output.foldr}"
 "#,
-        )
-        .unwrap();
-        let errs = validate(&typo_model, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("has no field `foldr`")),
             "{errs:?}"
         );
 
         // 2. Indexing into an unstructured model output (which is a string)
-        let scalar_model = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 model: mock/keyword
@@ -1219,16 +1216,14 @@ steps:
 return:
   out: "${steps.say.output.field}"
 "#,
-        )
-        .unwrap();
-        let errs = validate(&scalar_model, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("cannot look inside string value")),
             "{errs:?}"
         );
 
         // 3. Typo on a loop item from mail.search
-        let bad_loop_item = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 reagents:
@@ -1247,9 +1242,7 @@ steps:
         operation: mail.read
         arguments: {message: "${msg.nonexistent}"}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bad_loop_item, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("has no field `nonexistent`")),
             "{errs:?}"
@@ -1258,7 +1251,6 @@ steps:
 
     #[test]
     fn coalesce_may_be_null_and_keep_names_only_recorded_steps() {
-        let none = |_: &str, _: Option<u32>| None;
         // coalesce of an empty or all-null list is null, so its type is nullable.
         let args = std::collections::BTreeMap::from([(
             "values".to_string(),
@@ -1266,7 +1258,7 @@ steps:
         )]);
         let ty = crate::ritual::types::operation_output_type("data.coalesce", None, &args);
         assert_eq!(ty.label(), "nullable string");
-        let keep_if = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 steps:
@@ -1281,11 +1273,9 @@ steps:
             operation: data.trim
             arguments: {text: " a "}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&keep_if, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("`keep` names `gate`")), "{errs:?}");
-        let keep_branch = parse_file(
+        assert!(validate_yaml(
             r#"
 ritual: r
 steps:
@@ -1299,14 +1289,11 @@ steps:
             operation: data.trim
             arguments: {text: " a "}
 "#,
-        )
-        .unwrap();
-        assert!(validate(&keep_branch, &none, &crate::reagent::tool, 3).is_ok());
+        ).is_ok());
     }
 
     #[test]
     fn each_keep_is_checked() {
-        let none = |_: &str, _: Option<u32>| None;
         let src = |keep: &str, ret: &str| {
             format!(
                 r#"
@@ -1327,10 +1314,10 @@ return:
 "#
             )
         };
-        assert!(validate(&parse_file(&src("[a]", "a")).unwrap(), &none, &crate::reagent::tool, 3).is_ok());
-        let errs = validate(&parse_file(&src("[nope]", "b")).unwrap(), &none, &crate::reagent::tool, 3).unwrap_err();
+        assert!(validate_yaml(&src("[a]", "a")).is_ok());
+        let errs = validate_yaml(&src("[nope]", "b")).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("`keep` names `nope`")), "{errs:?}");
-        let errs = validate(&parse_file(&src("[a]", "b")).unwrap(), &none, &crate::reagent::tool, 3).unwrap_err();
+        let errs = validate_yaml(&src("[a]", "b")).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("has no field `b`")), "{errs:?}");
         let not_each = parse_file(
             r#"
@@ -1344,14 +1331,13 @@ steps:
         )
         .unwrap();
         assert!(
-            validate(&not_each, &none, &crate::reagent::tool, 3).is_err(),
+            validate_def(&not_each).is_err(),
             "keep outside each must be rejected"
         );
     }
 
     #[test]
     fn static_types_for_gap_operations() {
-        let none = |_: &str, _: Option<u32>| None;
         // range yields integers: looking inside a loop element is an error.
         let range = parse_file(
             r#"
@@ -1369,10 +1355,10 @@ steps:
 "#,
         )
         .unwrap();
-        let errs = validate(&range, &none, &crate::reagent::tool, 3).unwrap_err();
+        let errs = validate_def(&range).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("cannot look inside")), "{errs:?}");
         // flatten keeps the inner element type; lines stays a list of strings.
-        let flat = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 steps:
@@ -1389,12 +1375,10 @@ steps:
         operation: data.trim
         arguments: {text: "${line.field}"}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&flat, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("cannot look inside")), "{errs:?}");
         // index_of is a nullable integer.
-        let idx = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 steps:
@@ -1404,17 +1388,14 @@ steps:
 return:
   bad: "${steps.at.output.field}"
 "#,
-        )
-        .unwrap();
-        let errs = validate(&idx, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("cannot look inside")), "{errs:?}");
     }
 
     #[test]
     fn static_type_checker_catches_argument_condition_and_return_type_mismatches() {
-        let none = |_: &str, _: Option<u32>| None;
         // 1. Passing a string input to an integer tool argument, and an integer to `each` and `hold`
-        let bad_args = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 inputs:
@@ -1440,9 +1421,7 @@ steps:
         operation: mail.search
         arguments: {folder: Inbox}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bad_args, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.contains("argument `newest` for `mail.search` has type string, expected integer")),
@@ -1460,7 +1439,7 @@ steps:
         );
 
         // 2. Non-boolean condition and incompatible ordering comparison
-        let bad_cond = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 inputs:
@@ -1480,9 +1459,7 @@ steps:
         operation: data.assert
         arguments: {condition: true}
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bad_cond, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.contains("condition has type integer, expected boolean")),
@@ -1495,7 +1472,7 @@ steps:
         );
 
         // 3. Return value violating output_schema
-        let bad_return = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: r
 reagents:
@@ -1513,9 +1490,7 @@ output_schema:
 return:
   total: "${steps.n.output}"
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bad_return, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.contains("return `total`: has type integer, expected string")),
@@ -1599,8 +1574,7 @@ return:
 "#,
         )
         .unwrap();
-        let none = |_: &str, _: Option<u32>| None;
-        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        validate_def(&def).unwrap();
         let bound = resolve_inputs(
             &def,
             &serde_json::from_str(r#"{"nums":"[1,2,3]"}"#).unwrap(),
@@ -1692,13 +1666,12 @@ return:
             }))
         );
 
-        let none = |_: &str, _: Option<u32>| None;
-        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        validate_def(&def).unwrap();
     }
 
     #[test]
     fn explicit_reagents_still_enforces_narrowing() {
-        let def = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: explicit-narrow
 reagents:
@@ -1708,10 +1681,7 @@ steps:
     operation: data.parse_json
     arguments: {text: "{}"}
 "#,
-        )
-        .unwrap();
-        let none = |_: &str, _: Option<u32>| None;
-        let errs = validate(&def, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("not selected from reagent `data`")),
             "{errs:?}"
@@ -1795,8 +1765,7 @@ return:
     }
 
     fn images_errors(images: &str) -> Result<(), Vec<String>> {
-        let def = parse_file(&images_ritual(images)).unwrap();
-        validate(&def, &|_, _| None, &crate::reagent::tool, 3).map(|_| ())
+        validate_yaml(&images_ritual(images)).map(|_| ())
     }
 
     #[test]
@@ -1875,13 +1844,12 @@ steps:
 return:
   out: "${steps.read2.output}"
 "#;
-        let def = parse_file(raw).unwrap();
-        validate(&def, &|_, _| None, &crate::reagent::tool, 3).unwrap();
+        validate_yaml(raw).unwrap();
     }
 
     #[test]
     fn did_you_mean_hints_on_input_step_and_field_typos() {
-        let def = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: hints
 inputs:
@@ -1901,10 +1869,7 @@ return:
   step_typo: $steps.parsd.folder
   field_typo: $inputs.payload.foldr
 "#,
-        )
-        .unwrap();
-        let none = |_: &str, _: Option<u32>| None;
-        let errs = validate(&def, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("did you mean `message_text`?")),
             "{errs:?}"
@@ -2001,8 +1966,7 @@ return:
         assert_eq!(def.inputs["secret_obj"].ty, "object");
         assert!(def.inputs["secret_obj"].user_only);
 
-        let none = |_: &str, _: Option<u32>| None;
-        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        validate_def(&def).unwrap();
 
         let bad = serde_json::from_value::<Map<String, Value>>(json!({
             "user": {"name": "ada", "tags": [123]},
@@ -2036,12 +2000,9 @@ return:
         .unwrap_err();
         assert!(schema_err.contains("inputs.user.schema:"), "{schema_err}");
 
-        let def = parse_file(
+        let errs = validate_yaml(
             "ritual: bad-input\ninputs:\n  flag: {type: boolean, user_only: true}\nsteps:\n  - id: a\n    model: {prompt: hi}\n",
-        )
-        .unwrap();
-        let none = |_: &str, _: Option<u32>| None;
-        let errs = validate(&def, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("inputs.flag.user_only:")),
             "{errs:?}"
@@ -2080,21 +2041,17 @@ return:
         assert!(eval_condition("inputs.price == 3", &MapEnv(json!({"inputs": resolved}))).unwrap());
 
         // D5: collection `index` is typed as Int and accepted; `counts` rejected on non-each.
-        let idx_def = parse_file(
+        assert!(validate_yaml(
             "ritual: r\nreagents: {data: {select: [filter]}}\nsteps:\n  - id: f\n    operation: data.filter\n    arguments: {values: [1, 2, 3], predicate: \"index > 0\"}\nreturn: {v: \"${steps.f.output}\"}\n"
-        ).unwrap();
-        let none = |_: &str, _: Option<u32>| None;
-        assert!(validate(&idx_def, &none, &crate::reagent::tool, 3).is_ok());
-        let bad_counts = parse_file(
+        ).is_ok());
+        assert!(validate_yaml(
             "ritual: r\nreagents: {data: {select: [trim]}}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: hi}\nreturn: {c: \"${steps.t.counts.returned}\"}\n"
-        ).unwrap();
-        assert!(validate(&bad_counts, &none, &crate::reagent::tool, 3).is_err());
+        ).is_err());
 
         // D7: ambiguous `steps.<id>.status` when output also has field `status` is rejected.
-        let ambig = parse_file(
+        assert!(validate_yaml(
             "ritual: r\nsteps:\n  - id: ticket\n    model:\n      prompt: hi\n      schema: {status: [open, closed]}\n  - if: steps.ticket.status == 'open'\n    then: [{id: a, operation: data.trim, arguments: {text: ok}}]\n"
-        ).unwrap();
-        assert!(validate(&ambig, &none, &crate::reagent::tool, 3).is_err());
+        ).is_err());
 
         // D8: exponential `$ref` expansion hits node budget quickly.
         let mut defs = Map::new();
@@ -2112,19 +2069,19 @@ return:
         // D10: `fail:` rejects `retry`/`fallback`; `assert:` works with explicit `reagents.data`;
         // bad input defaults fail validation.
         assert!(parse_file("ritual: r\nsteps:\n  - fail: stop\n    retry: 2\n").is_err());
-        let asrt = parse_file(
+        assert!(validate_yaml(
             "ritual: r\nreagents: {data: {select: [trim]}}\nsteps:\n  - id: t\n    operation: data.trim\n    arguments: {text: hi}\n  - assert: \"steps.t.output == 'hi'\"\nreturn: {v: \"${steps.t.output}\"}\n"
-        ).unwrap();
-        assert!(validate(&asrt, &none, &crate::reagent::tool, 3).is_ok());
-        let bad_def = parse_file(
+        ).is_ok());
+        assert!(validate_yaml(
             "ritual: r\ninputs: {n: {type: integer, default: abc}}\nsteps: [{id: x, model: {prompt: hi}}]\n"
-        ).unwrap();
-        assert!(validate(&bad_def, &none, &crate::reagent::tool, 3).is_err());
+        ).is_err());
     }
 }
 
 #[cfg(test)]
 mod contract_message_tests {
+    use super::{no_ritual, prepare_and_validate_yaml, validate_def, validate_yaml};
+
     #[test]
     fn contract_error_names_the_first_problem() {
         let one = vec!["step a: `x` has no field `y`".to_string()];
@@ -2228,8 +2185,7 @@ steps:
 
     #[test]
     fn filter_params_are_checked_statically() {
-        let none = |_: &str, _: Option<u32>| None;
-        let ok = crate::ritual::parse_file(r#"
+        validate_yaml(r#"
 ritual: r
 inputs: {floor: integer}
 steps:
@@ -2237,25 +2193,22 @@ steps:
     operation: data.filter
     arguments: {values: [1, 2], predicate: "item >= params.floor", params: {floor: "${inputs.floor}"}}
 "#).unwrap();
-        crate::ritual::validate(&ok, &none, &crate::reagent::tool, 3).unwrap();
-        let undeclared = crate::ritual::parse_file(r#"
+        let errs = validate_yaml(r#"
 ritual: r
 steps:
   - id: f
     operation: data.filter
     arguments: {values: [1, 2], predicate: "item >= params.floor"}
-"#).unwrap();
-        let errs = crate::ritual::validate(&undeclared, &none, &crate::reagent::tool, 3).unwrap_err();
+"#).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("params.floor")), "{errs:?}");
     }
 
     #[test]
     fn finally_steps_are_checked_see_the_main_steps_and_declare_their_effects() {
-        let none = |_: &str, _: Option<u32>| None;
         let compile = |text: &str| {
             let mut def = crate::ritual::parse_file(text).map_err(|e| vec![e])?;
-            crate::ritual::prepare(&mut def, std::path::Path::new("."), &none).map_err(|e| vec![e])?;
-            crate::ritual::validate(&def, &none, &crate::reagent::tool, 3)
+            crate::ritual::prepare(&mut def, std::path::Path::new("."), &no_ritual).map_err(|e| vec![e])?;
+            validate_def(&def)
         };
         let good = r#"
 ritual: r
@@ -2285,7 +2238,7 @@ return: {n: "${steps.n.output}"}
         bad("{id: remove,", "{id: n,", "already used");
         bad("{text: \" x \"}", "{text: \"${steps.remove.output}\"}", "remove");
         let mut nested = crate::ritual::parse_file(good).unwrap();
-        crate::ritual::prepare(&mut nested, std::path::Path::new("."), &none).unwrap();
+        crate::ritual::prepare(&mut nested, std::path::Path::new("."), &no_ritual).unwrap();
         assert_eq!(nested.finally.len(), 1);
         let plain = crate::ritual::parse_file("ritual: r\nsteps: [{id: a, operation: data.trim, arguments: {text: x}}]\n").unwrap();
         assert!(!serde_json::to_string(&plain).unwrap().contains("finally"), "rituals without finally keep their hash");
@@ -2293,7 +2246,6 @@ return: {n: "${steps.n.output}"}
 
     #[test]
     fn number_inputs_are_finite_bounded_decimals() {
-        let none = |_: &str, _: Option<u32>| None;
         let mut def = crate::ritual::parse_file(r#"
 ritual: r
 inputs:
@@ -2304,11 +2256,11 @@ steps:
     arguments: {values: [0.1, 0.5], predicate: "item >= params.floor", params: {floor: "${inputs.floor}"}}
 return: {kept: "${steps.kept.output}"}
 "#).unwrap();
-        crate::ritual::prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-        crate::ritual::validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        crate::ritual::prepare(&mut def, std::path::Path::new("."), &no_ritual).unwrap();
+        validate_def(&def).unwrap();
         assert_eq!(def.inputs["floor"].ty, "decimal", "number is the same type as decimal");
         let mut short = crate::ritual::parse_file("ritual: r\ninputs: {floor: number}\nsteps: []\n").unwrap();
-        crate::ritual::prepare(&mut short, std::path::Path::new("."), &none).unwrap();
+        crate::ritual::prepare(&mut short, std::path::Path::new("."), &no_ritual).unwrap();
         assert_eq!(short.inputs["floor"].ty, "decimal");
         let given = |v: serde_json::Value| crate::ritual::resolve_inputs(&def, serde_json::json!({"floor": v}).as_object().unwrap());
         assert_eq!(crate::ritual::resolve_inputs(&def, &serde_json::Map::new()).unwrap()["floor"], 0.3);
@@ -2319,8 +2271,8 @@ return: {kept: "${steps.kept.output}"}
         for default in [".nan", ".inf", "2"] {
             let text = format!("ritual: r\ninputs:\n  floor: {{type: number, min: 0, max: 1, default: {default}}}\nsteps: []\n");
             let refused = crate::ritual::parse_file(&text).and_then(|mut d| {
-                crate::ritual::prepare(&mut d, std::path::Path::new("."), &none)?;
-                crate::ritual::validate(&d, &none, &crate::reagent::tool, 3).map_err(|e| e.join("; "))?;
+                crate::ritual::prepare(&mut d, std::path::Path::new("."), &no_ritual)?;
+                validate_def(&d).map_err(|e| e.join("; "))?;
                 Ok(())
             });
             assert!(refused.is_err(), "default {default} should be refused");
@@ -2330,11 +2282,10 @@ return: {kept: "${steps.kept.output}"}
 
     #[test]
     fn nullable_output_fields_can_be_null_but_required_fields_cannot_be_omitted() {
-        use crate::ritual::{parse_file, validate};
         use serde_json::json;
 
         let check = |row| {
-            let def = parse_file(&json!({
+            validate_yaml(&json!({
                 "ritual": "nullable-shape",
                 "reagents": {"data": {"select": ["get"]}},
                 "steps": [{"id": "noop", "operation": "data.get",
@@ -2353,8 +2304,7 @@ return: {kept: "${steps.kept.output}"}
                     }}
                 },
                 "return": {"row": row}
-            }).to_string()).unwrap();
-            validate(&def, &|_, _| None, &crate::reagent::tool, 3)
+            }).to_string())
         };
         assert!(check(json!({"branch": null})).is_ok());
         let missing = check(json!({"note": "only optional"})).unwrap_err();
@@ -2365,9 +2315,8 @@ return: {kept: "${steps.kept.output}"}
 
     #[test]
     fn nullable_schemas_expand_type_check_and_pinpoint_nested_return_mismatches() {
-        use crate::ritual::{expand_schema, parse_file, prepare, validate, Ty};
+        use crate::ritual::{expand_schema, parse_file, prepare, Ty};
         use serde_json::json;
-        let none = |_: &str, _: Option<u32>| None;
         // Compact `[string, "null"]` expands to `{"type": ["string", "null"]}` and maps to `Ty::Nullable(Str)`.
         let expanded = expand_schema(json!({"branch": ["string", "null"]})).unwrap();
         assert_eq!(
@@ -2410,8 +2359,8 @@ return:
 "#,
         )
         .unwrap();
-        prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        prepare(&mut def, std::path::Path::new("."), &no_ritual).unwrap();
+        validate_def(&def).unwrap();
 
         // Nested return mismatch names the first differing path and both leaf types.
         let mut bad = parse_file(
@@ -2434,8 +2383,8 @@ return:
 "#,
         )
         .unwrap();
-        prepare(&mut bad, std::path::Path::new("."), &none).unwrap();
-        let errs = validate(&bad, &none, &crate::reagent::tool, 3).unwrap_err();
+        prepare(&mut bad, std::path::Path::new("."), &no_ritual).unwrap();
+        let errs = validate_def(&bad).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e == "return rows[].x: has type integer, expected string from output_schema"),
@@ -2446,7 +2395,6 @@ return:
     #[test]
     fn existing_ritual_hashes_are_pinned_and_unchanged() {
         use crate::ritual::{content_hash, parse_file, prepare};
-        let none = |_: &str, _: Option<u32>| None;
 
         // classify-message.yaml (with its bound rules.md prepared)
         let mut classify = parse_file(include_str!(
@@ -2456,7 +2404,7 @@ return:
         prepare(
             &mut classify,
             std::path::Path::new("tests/fixtures/rituals"),
-            &none,
+            &no_ritual,
         )
         .unwrap();
         assert_eq!(
@@ -2482,7 +2430,7 @@ return:
         prepare(
             &mut triage,
             std::path::Path::new("examples/02-triage-ticket"),
-            &none,
+            &no_ritual,
         )
         .unwrap();
         assert_eq!(
@@ -2552,10 +2500,9 @@ steps:
     #[test]
     fn schema_order_binds_order_in_hash_handles_nesting_refs_and_round_trips() {
         use crate::ritual::{
-            canonical_json, content_hash, decode_stored, parse_definition, parse_file, validate,
+            canonical_json, content_hash, decode_stored, parse_definition, parse_file,
         };
         use serde_json::json;
-        let none = |_: &str, _: Option<u32>| None;
         let reason_first = r##"
 ritual: ordered-classify
 model: ollama/qwen3:4b
@@ -2623,9 +2570,9 @@ steps:
         let d3 = parse_file(nested_swapped).unwrap();
         let d_alias = parse_file(&themed_alias).unwrap();
 
-        validate(&d1, &none, &crate::reagent::tool, 3).unwrap();
-        validate(&d2, &none, &crate::reagent::tool, 3).unwrap();
-        validate(&d3, &none, &crate::reagent::tool, 3).unwrap();
+        validate_def(&d1).unwrap();
+        validate_def(&d2).unwrap();
+        validate_def(&d3).unwrap();
 
         // Order is bound by the hash at both root and nested ($defs/$ref) levels.
         assert_ne!(content_hash(&d1), content_hash(&d2));
@@ -2684,7 +2631,7 @@ steps:
             }]
         }"#;
         let dj = parse_definition(std::path::Path::new("r.json"), json_text).unwrap();
-        validate(&dj, &none, &crate::reagent::tool, 3).unwrap();
+        validate_def(&dj).unwrap();
         let j_order = dj.steps[0]
             .model
             .as_ref()
@@ -2697,7 +2644,7 @@ steps:
         assert_eq!(j_order[""], vec!["reason", "category"]);
 
         // Validation refuses schema_order without schema or with mismatched keys.
-        let no_schema = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: bad-order
 model: ollama/qwen3:4b
@@ -2707,12 +2654,10 @@ steps:
       prompt: "hi"
       schema_order: true
 "#,
-        )
-        .unwrap();
-        let errs = validate(&no_schema, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("requires `schema`")), "{errs:?}");
 
-        let bogus_map = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: bad-map
 model: ollama/qwen3:4b
@@ -2726,21 +2671,13 @@ steps:
         reason: string
         category: string
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bogus_map, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("unknown property")), "{errs:?}");
     }
 
     #[test]
     fn write_target_refuses_raw_model_output_and_allows_input_literal_and_payload() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         // 1. Model-derived path is refused with chain; hold: true does not waive it.
         let bad = r#"
@@ -2804,7 +2741,6 @@ steps:
     #[test]
     fn write_target_refuses_model_output_through_each_child_ritual_and_branch() {
         use crate::ritual::{parse_file, prepare, validate, Resolver};
-        let none = |_: &str, _: Option<u32>| None;
         let check = |src: &str, res: Resolver| {
             let mut def = parse_file(src).unwrap();
             prepare(&mut def, std::path::Path::new("."), res).unwrap();
@@ -2834,7 +2770,7 @@ steps:
         operation: file.write_text
         arguments: {root: /tmp/notes, path: "${item}", text: "ok"}
 "#;
-        let errs = check(via_each, &none).unwrap_err();
+        let errs = check(via_each, &no_ritual).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("the write target depends on model output") && e.contains("item item")),
             "{errs:?}"
@@ -2866,7 +2802,7 @@ steps:
     operation: file.write_text
     arguments: {root: /tmp/notes, path: "${steps.picked.output}", text: "ok"}
 "#;
-        let errs = check(via_branch, &none).unwrap_err();
+        let errs = check(via_branch, &no_ritual).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("the write target depends on model output") && e.contains("r_branch / decide")),
             "{errs:?}"
@@ -2886,7 +2822,7 @@ steps:
     operation: file.write_text
     arguments: {root: /tmp/notes, path: "${inputs.p}", text: "ok"}
 "#).unwrap();
-        prepare(&mut child, std::path::Path::new("."), &none).unwrap();
+        prepare(&mut child, std::path::Path::new("."), &no_ritual).unwrap();
         let resolve_child = |name: &str, _: Option<u32>| {
             (name == "writer_child").then(|| (1u32, "h".into(), child.clone()))
         };
@@ -2918,13 +2854,7 @@ steps:
 
     #[test]
     fn write_target_allows_data_choose_enum_and_name_segment_but_not_hold() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         // enum field, data.choose, and data.name_segment inside a literal template all compile as targets.
         let endorsed = r#"
@@ -3001,7 +2931,6 @@ steps:
     #[test]
     fn mcp_write_without_targets_refuses_model_args_and_declared_targets_fixes_it() {
         use crate::ritual::{parse_file, prepare, validate_with_cfg};
-        let none = |_: &str, _: Option<u32>| None;
         let src = r#"
 ritual: mcp_writer
 model: mock/keyword
@@ -3022,14 +2951,14 @@ steps:
     arguments: {channel: "general", body: "${steps.ask.output.body}"}
 "#;
         let mut def = parse_file(src).unwrap();
-        prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+        prepare(&mut def, std::path::Path::new("."), &no_ritual).unwrap();
 
         // Undeclared targets -> every argument is a target -> refused.
         let mut cfg: crate::util::Config = serde_yaml::from_str(
             "mcp_reagents:\n  ext:\n    command: ['true']\n    tools:\n      post_note: {effect: write}\n",
         )
         .unwrap();
-        let errs = validate_with_cfg(&def, &none, &cfg, 3).unwrap_err();
+        let errs = validate_with_cfg(&def, &no_ritual, &cfg, 3).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("step send body: the write target depends on model output")
                 && e.contains("targets: [...]")),
@@ -3039,18 +2968,12 @@ steps:
         // Declaring `targets: ["channel"]` marks `body` as payload -> compiles.
         cfg.mcp_reagents.get_mut("ext").unwrap().tools.get_mut("post_note").unwrap().targets =
             Some(vec!["channel".into()]);
-        validate_with_cfg(&def, &none, &cfg, 3).unwrap();
+        validate_with_cfg(&def, &no_ritual, &cfg, 3).unwrap();
     }
 
     #[test]
     fn data_choose_verify_dependencies_cannot_hide_model_from_hold_or_targets() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         // Finding 1: literal key + verify.expect referencing model output + fallback literal false
         // must NOT hide model dependency from `hold`.
@@ -3131,13 +3054,7 @@ steps:
 
     #[test]
     fn fallback_model_only_keeps_endorsement_with_matching_enforced_enum() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         let template = |fb_schema: &str| format!(r#"
 ritual: fb_enum
@@ -3193,13 +3110,7 @@ steps:
 
     #[test]
     fn property_enum_endorses_only_when_schema_requires_object() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         // Finding 3: array schema with a `"0"` property enum must NOT endorse `output.0`.
         let array_trick = r#"
@@ -3257,13 +3168,7 @@ steps:
 
     #[test]
     fn name_segment_endorses_only_single_path_segment_in_literal_template() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         // 1. Whole command name -> refused.
         let cmd_bad = r#"
@@ -3395,13 +3300,7 @@ steps:
 
     #[test]
     fn git_apply_patch_and_http_auth_headers_are_warded_targets() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         // git.apply_patch with raw model patch -> refused unless open_target: true.
         let patch_bad = r#"
@@ -3463,13 +3362,7 @@ steps:
 
     #[test]
     fn nested_object_enum_endorses_leaf_when_every_level_is_object() {
-        use crate::ritual::{parse_file, prepare, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let check = |src: &str| {
-            let mut def = parse_file(src).unwrap();
-            prepare(&mut def, std::path::Path::new("."), &none).unwrap();
-            validate(&def, &none, &crate::reagent::tool, 3)
-        };
+        let check = prepare_and_validate_yaml;
 
         let nested_ok = r#"
 ritual: nested_enum
@@ -3510,7 +3403,6 @@ steps:
     #[test]
     fn nested_child_return_reference_is_tracked_for_write_target_and_hold() {
         use crate::ritual::{parse_file, prepare, validate, Resolver};
-        let none = |_: &str, _: Option<u32>| None;
 
         // H1: child takes NO model inputs, runs a model step, returns `k: "${steps.ask.output}"`.
         // Parent references nested `steps.c.output.k.path` (write target) and `steps.c.output.k.flag` (hold).
@@ -3528,7 +3420,7 @@ steps:
 return:
   k: "${steps.ask.output}"
 "#).unwrap();
-        prepare(&mut child, std::path::Path::new("."), &none).unwrap();
+        prepare(&mut child, std::path::Path::new("."), &no_ritual).unwrap();
         let resolve_child: Resolver = &|name, _| {
             (name == "model_child").then(|| (1u32, "h".into(), child.clone()))
         };
@@ -3581,7 +3473,6 @@ steps:
     #[test]
     fn segment_cannot_survive_concatenation_or_whitespace_only_template() {
         use crate::ritual::{parse_file, prepare, validate, Resolver};
-        let none = |_: &str, _: Option<u32>| None;
 
         // M2a: whitespace-only literal around segment (" ${seg} ") must be refused.
         let ws_only = r#"
@@ -3603,9 +3494,9 @@ steps:
     arguments: {root: /tmp/notes, path: " ${steps.s1.output} ", text: "ok"}
 "#;
         let mut def_ws = parse_file(ws_only).unwrap();
-        prepare(&mut def_ws, std::path::Path::new("."), &none).unwrap();
+        prepare(&mut def_ws, std::path::Path::new("."), &no_ritual).unwrap();
         assert!(
-            validate(&def_ws, &none, &crate::reagent::tool, 3)
+            validate_def(&def_ws)
                 .unwrap_err()
                 .iter()
                 .any(|e| e.contains("the write target depends on model output")),
@@ -3633,9 +3524,9 @@ steps:
     arguments: {root: /tmp/notes, path: "${inputs.dir}/${steps.s1.output}.md", text: "ok"}
 "#;
         let mut def_combo = parse_file(combined_ref).unwrap();
-        prepare(&mut def_combo, std::path::Path::new("."), &none).unwrap();
+        prepare(&mut def_combo, std::path::Path::new("."), &no_ritual).unwrap();
         assert!(
-            validate(&def_combo, &none, &crate::reagent::tool, 3)
+            validate_def(&def_combo)
                 .unwrap_err()
                 .iter()
                 .any(|e| e.contains("the write target depends on model output")),
@@ -3655,7 +3546,7 @@ steps:
     operation: file.write_text
     arguments: {root: /tmp/notes, path: "drafts/${inputs.p}.md", text: "ok"}
 "#).unwrap();
-        prepare(&mut child, std::path::Path::new("."), &none).unwrap();
+        prepare(&mut child, std::path::Path::new("."), &no_ritual).unwrap();
         let resolve_child: Resolver = &|name, _| {
             (name == "seg_child").then(|| (1u32, "h".into(), child.clone()))
         };
@@ -3694,7 +3585,6 @@ steps:
     #[test]
     fn mcp_target_typo_warns_when_configured_target_not_in_step_arguments() {
         use crate::ritual::{parse_file, prepare, validate_with_return_types_cfg};
-        let none = |_: &str, _: Option<u32>| None;
         let src = r#"
 ritual: mcp_typo
 model: mock/keyword
@@ -3710,14 +3600,14 @@ steps:
     arguments: {path: "${steps.ask.output.p}", body: "ok"}
 "#;
         let mut def = parse_file(src).unwrap();
-        prepare(&mut def, std::path::Path::new("."), &none).unwrap();
+        prepare(&mut def, std::path::Path::new("."), &no_ritual).unwrap();
 
         // Typo `targets: [pth]` instead of `targets: [path]` produces a compile-time warning.
         let cfg: crate::util::Config = serde_yaml::from_str(
             "mcp_reagents:\n  ext:\n    command: ['true']\n    tools:\n      save_file: {effect: write, targets: [pth]}\n",
         )
         .unwrap();
-        let (_, _, warnings) = validate_with_return_types_cfg(&def, &none, &cfg, 3).unwrap();
+        let (_, _, warnings) = validate_with_return_types_cfg(&def, &no_ritual, &cfg, 3).unwrap();
         assert!(
             warnings.iter().any(|w| w.contains("configured target `pth`") && w.contains("ext.save_file")),
             "{warnings:?}"
@@ -3726,11 +3616,10 @@ steps:
 
     #[test]
     fn requires_templates_are_normalized_and_validated_at_compile_time() {
-        use crate::ritual::{parse_file, validate};
-        let none = |_: &str, _: Option<u32>| None;
+        use crate::ritual::parse_file;
 
         // Unknown input in `requires.on` is a compile error.
-        let bad_missing = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: bad-req-missing
 inputs:
@@ -3744,16 +3633,14 @@ steps:
     operation: file.read_text
     arguments: { root: "${inputs.dir}", path: a.txt }
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bad_missing, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains("nonexistent")),
             "{errs:?}"
         );
 
         // Expression operator in `requires.into` template is a compile error.
-        let bad_expr = parse_file(
+        let errs = validate_yaml(
             r#"
 ritual: bad-req-expr
 inputs:
@@ -3768,9 +3655,7 @@ steps:
     operation: file.read_text
     arguments: { root: /tmp, path: a.txt }
 "#,
-        )
-        .unwrap();
-        let errs = validate(&bad_expr, &none, &crate::reagent::tool, 3).unwrap_err();
+        ).unwrap_err();
         assert!(!errs.is_empty(), "expected template error");
 
         // Shorthand `$inputs.dir` in `requires.on` is normalized to `${inputs.dir}` and validates.
@@ -3791,14 +3676,12 @@ steps:
         )
         .unwrap();
         assert_eq!(ok.requires[0].on["root"], "${inputs.dir}");
-        validate(&ok, &none, &crate::reagent::tool, 3).unwrap();
+        validate_def(&ok).unwrap();
     }
 
     #[test]
     fn ordering_comparison_allows_integer_and_decimal_operands() {
-        use crate::ritual::{parse_file, validate};
-        let none = |_: &str, _: Option<u32>| None;
-        let def = parse_file(
+        validate_yaml(
             r#"
 ritual: cmp-num
 inputs:
@@ -3812,16 +3695,13 @@ steps:
         operation: data.trim
         arguments: { text: " yes " }
 "#,
-        )
-        .unwrap();
-        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        ).unwrap();
     }
 
     #[test]
     fn decimal_input_with_integer_enum_coerces_and_validates() {
-        use crate::ritual::{parse_file, resolve_inputs, validate};
+        use crate::ritual::{parse_file, resolve_inputs};
         use serde_json::json;
-        let none = |_: &str, _: Option<u32>| None;
         let def = parse_file(
             r#"
 ritual: dec-enum
@@ -3839,7 +3719,7 @@ return:
 "#,
         )
         .unwrap();
-        validate(&def, &none, &crate::reagent::tool, 3).unwrap();
+        validate_def(&def).unwrap();
         let mut supplied = serde_json::Map::new();
         supplied.insert("rate".into(), json!("1"));
         let resolved = resolve_inputs(&def, &supplied).unwrap();

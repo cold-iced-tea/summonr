@@ -1,46 +1,21 @@
+mod common;
+use common::{repo_root, CliHome};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
-struct Home(PathBuf);
-
-impl Home {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "summonr-cli-errors-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn error(&self, args: &[&str]) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.0)
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        let body: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|err| panic!("{err}: {output:?}"));
-        assert_eq!(body["ok"], false, "{body}");
-        body["error"].clone()
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn cli_error(home: &CliHome, args: &[&str]) -> Value {
+    let output = home.cmd().args(args).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {output:?}"));
+    assert_eq!(body["ok"], false, "{body}");
+    body["error"].clone()
 }
 
 #[test]
 fn invalid_syntax_identifies_the_offending_argument() {
-    let home = Home::new();
+    let home = CliHome::new("summonr-cli-errors");
     for (args, index) in [
         (&["run", "r", "--unknown", "--json"][..], 2),
         (&["run", "r", "--json", "--json"][..], 3),
@@ -55,7 +30,7 @@ fn invalid_syntax_identifies_the_offending_argument() {
         ),
         (&["run", "r", "--home", "--json"][..], 2),
     ] {
-        let err = home.error(args);
+        let err = cli_error(&home, args);
         assert_eq!(err["code"], "invalid_syntax", "{args:?}: {err}");
         assert_eq!(err["arg_index"], json!(index), "{args:?}: {err}");
     }
@@ -63,8 +38,8 @@ fn invalid_syntax_identifies_the_offending_argument() {
 
 #[test]
 fn absent_input_file_has_no_syntax_index() {
-    let home = Home::new();
-    let err = home.error(&["run", "r", "--arg-file", "form=./form.txt", "--json"]);
+    let home = CliHome::new("summonr-cli-errors");
+    let err = cli_error(&home, &["run", "r", "--arg-file", "form=./form.txt", "--json"]);
     assert_eq!(err["code"], "invalid_input", "{err}");
     assert!(err.get("arg_index").is_none(), "{err}");
     assert!(
@@ -78,8 +53,8 @@ fn core_status_reports_an_old_core_once_in_json() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
 
-    let home = Home::new();
-    let runtime = home.0.join("run");
+    let home = CliHome::new("summonr-cli-errors");
+    let runtime = home.join("run");
     std::fs::create_dir(&runtime).unwrap();
     let listener = UnixListener::bind(runtime.join("core.sock")).unwrap();
     let fake = std::thread::spawn(move || {
@@ -101,11 +76,7 @@ fn core_status_reports_an_old_core_once_in_json() {
         stream.write_all(&(reply.len() as u32).to_be_bytes()).unwrap();
         stream.write_all(&reply).unwrap();
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
-        .args(["core", "status", "--json"])
-        .output()
-        .unwrap();
+    let output = home.cmd().args(["core", "status", "--json"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let body: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -117,24 +88,20 @@ fn core_status_reports_an_old_core_once_in_json() {
     assert!(warning.contains("0.2.0-test"), "{warning}");
     assert!(warning.contains("/home/alice/.cargo/bin/summonr"), "{warning}");
     fake.join().unwrap();
+    let _ = std::fs::remove_file(runtime.join("core.sock"));
 }
 
 #[test]
 fn autostart_returns_the_migration_recovery_hint() {
-    let home = Home::new();
-    let state = home.0.join("state");
+    let home = CliHome::new("summonr-cli-errors");
+    let state = home.join("state");
     std::fs::create_dir(&state).unwrap();
     let db = rusqlite::Connection::open(state.join("summonr.db")).unwrap();
     db.pragma_update(None, "user_version", i32::MAX).unwrap();
     drop(db);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
-        .args(["grimoire", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(8), "{output:?}");
-    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (code, body) = home.run_json(&["grimoire", "--json"]);
+    assert_eq!(code, 8, "{body}");
     let error = body["error"]["message"].as_str().unwrap();
     assert!(error.contains("writer version unknown"), "{error}");
     assert!(error.contains("\nnext: install the same binary everywhere"), "{error}");
@@ -143,7 +110,7 @@ fn autostart_returns_the_migration_recovery_hint() {
 fn serve_fake_core(
     runtime: &std::path::Path,
     wait_reply: Option<Value>,
-) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::{
@@ -156,7 +123,7 @@ fn serve_fake_core(
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         while !stop_flag.load(AtomicOrdering::Relaxed) {
             let stream = match listener.accept() {
                 Ok((s, _)) => s,
@@ -210,24 +177,17 @@ fn serve_fake_core(
             });
         }
     });
-    stop
+    (stop, handle)
 }
 
 fn run_completed_cmd(args: &[&str], wait_reply: Option<Value>) -> (i32, Value) {
-    let home = Home::new();
-    let stop = serve_fake_core(&home.0.join("run"), wait_reply);
-    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
-        .env("HOME", &home.0)
-        .env_remove("SUMMONR_SOCKET")
-        .env_remove("XDG_RUNTIME_DIR")
-        .args(args)
-        .output()
-        .unwrap();
+    let home = CliHome::new("summonr-cli-errors");
+    let runtime = home.join("run");
+    let (stop, handle) = serve_fake_core(&runtime, wait_reply);
+    let (code, body) = home.run_json(args);
     stop.store(true, Ordering::Relaxed);
-    let code = output.status.code().unwrap_or(-1);
-    let body: Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|e| panic!("bad json for {args:?} (exit {code}): {e}\n{output:?}"));
+    let _ = handle.join();
+    let _ = std::fs::remove_file(runtime.join("core.sock"));
     (code, body)
 }
 
@@ -415,12 +375,12 @@ fn run_dispatch_phases_order_and_routing() {
         Arc,
     };
 
-    let home = Home::new();
-    let dead_sock = home.0.join("missing-agent.sock");
+    let home = CliHome::new("summonr-cli-errors");
+    let dead_sock = home.join("missing-agent.sock");
 
     // 1. Help early returns happen before possession check (dead SUMMONR_SOCKET is ignored).
-    let help_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
+    let help_out = home
+        .cmd()
         .env("SUMMONR_SOCKET", &dead_sock)
         .args(["help", "--json"])
         .output()
@@ -431,8 +391,8 @@ fn run_dispatch_phases_order_and_routing() {
     assert!(help_body["data"]["commands"].is_array());
 
     // 2. MCP early returns happen before possession check (bad transport & bad clause combos).
-    let mcp_bad_transport = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
+    let mcp_bad_transport = home
+        .cmd()
         .env("SUMMONR_SOCKET", &dead_sock)
         .args(["mcp", "bogus", "--json"])
         .output()
@@ -442,8 +402,8 @@ fn run_dispatch_phases_order_and_routing() {
     assert_eq!(body["error"]["code"], "invalid_syntax");
     assert_eq!(body["error"]["arg_index"], json!(1));
 
-    let mcp_bad_clause = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
+    let mcp_bad_clause = home
+        .cmd()
         .env("SUMMONR_SOCKET", &dead_sock)
         .args(["mcp", "http", "--name", "alice", "--json"])
         .output()
@@ -453,7 +413,7 @@ fn run_dispatch_phases_order_and_routing() {
     assert_eq!(body["error"]["code"], "invalid_syntax");
 
     // 3 & 4. Possessed `core status` and possessed refusal over agent.sock.
-    let agent_sock = home.0.join("agent.sock");
+    let agent_sock = home.join("agent.sock");
     let listener = UnixListener::bind(&agent_sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -494,8 +454,8 @@ fn run_dispatch_phases_order_and_routing() {
         }
     });
 
-    let status_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
+    let status_out = home
+        .cmd()
         .env("SUMMONR_SOCKET", &agent_sock)
         .args(["core", "status", "--json"])
         .output()
@@ -505,8 +465,8 @@ fn run_dispatch_phases_order_and_routing() {
     assert_eq!(status_body["data"]["possessed"], true);
     assert_eq!(status_body["data"]["familiar"], "scout");
 
-    let refused_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
+    let refused_out = home
+        .cmd()
         .env("SUMMONR_SOCKET", &agent_sock)
         .args(["core", "stop", "--json"])
         .output()
@@ -526,8 +486,8 @@ fn run_dispatch_phases_order_and_routing() {
     agent_srv.join().unwrap();
 
     // 5. Owner connection path routes connected commands over core.sock.
-    let owner_home = Home::new();
-    let owner_rt = owner_home.0.join("run");
+    let owner_home = CliHome::new("summonr-cli-errors");
+    let owner_rt = owner_home.join("run");
     std::fs::create_dir_all(&owner_rt).unwrap();
     let owner_listener = UnixListener::bind(owner_rt.join("core.sock")).unwrap();
     owner_listener.set_nonblocking(true).unwrap();
@@ -577,16 +537,10 @@ fn run_dispatch_phases_order_and_routing() {
         }
     });
 
-    let circle_out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &owner_home.0)
-        .env("HOME", &owner_home.0)
-        .env_remove("SUMMONR_SOCKET")
-        .env_remove("XDG_RUNTIME_DIR")
-        .args(["circle", "--json"])
-        .output()
-        .unwrap();
+    let circle_out = owner_home.cmd().args(["circle", "--json"]).output().unwrap();
     owner_stop.store(true, AtomicOrdering::Relaxed);
     owner_srv.join().unwrap();
+    let _ = std::fs::remove_file(owner_rt.join("core.sock"));
 
     assert!(circle_out.status.success(), "{circle_out:?}");
     let circle_body: Value = serde_json::from_slice(&circle_out.stdout).unwrap();
@@ -596,20 +550,17 @@ fn run_dispatch_phases_order_and_routing() {
 
 #[test]
 fn removed_terminal_ui_commands_are_unknown_and_no_args_prints_help() {
-    let home = Home::new();
+    let home = CliHome::new("summonr-cli-errors");
 
     // No arguments always prints help and exits 0.
-    let no_args = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
-        .output()
-        .unwrap();
+    let no_args = home.cmd().output().unwrap();
     assert!(no_args.status.success(), "{no_args:?}");
     let stdout = String::from_utf8_lossy(&no_args.stdout);
     assert!(stdout.contains("SUMMONR"), "{stdout}");
 
     // Every removed terminal UI command (both spellings) returns unknown command (exit 2).
     for cmd in ["scry", "watch", "daemon", "panel", "console", "shell"] {
-        let err = home.error(&[cmd, "--json"]);
+        let err = cli_error(&home, &[cmd, "--json"]);
         assert_eq!(err["code"], "invalid_syntax", "{cmd}: {err}");
         assert!(
             err["message"].as_str().unwrap_or("").contains("unknown command"),
@@ -620,34 +571,23 @@ fn removed_terminal_ui_commands_are_unknown_and_no_args_prints_help() {
 
 #[test]
 fn history_limit_rejects_zero_and_over_1000() {
-    let home = Home::new();
+    let home = CliHome::new("summonr-cli-errors");
     for bad in ["0", "1001"] {
-        let err = home.error(&["history", "--limit", bad, "--json"]);
+        let err = cli_error(&home, &["history", "--limit", bad, "--json"]);
         assert_eq!(err["code"], "invalid_syntax", "--limit {bad}: {err}");
-        let err_kw = home.error(&["history", "limit", bad, "--json"]);
+        let err_kw = cli_error(&home, &["history", "limit", bad, "--json"]);
         assert_eq!(err_kw["code"], "invalid_syntax", "limit {bad}: {err_kw}");
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
-        .current_dir(&home.0)
-        .args(["history", "--before", "s-unknown", "--json"])
-        .output()
-        .unwrap();
-    let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
-        .args(["core", "stop", "--json"])
-        .output();
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
-    let body: Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|err| panic!("{err}: {output:?}"));
+    let (code, body) = home.run_json(&["history", "--before", "s-unknown", "--json"]);
+    assert_eq!(code, 3, "{body}");
     assert_eq!(body["ok"], false, "{body}");
     assert_eq!(body["error"]["code"], "not_found", "{body}");
 }
 
 #[test]
 fn empty_summonr_home_and_empty_home_flag_fail_before_creating_anything() {
-    let dir = Home::new();
+    let dir = CliHome::new("summonr-cli-errors");
 
     for (val, args) in [
         ("", &["list", "--json"][..]),
@@ -656,7 +596,7 @@ fn empty_summonr_home_and_empty_home_flag_fail_before_creating_anything() {
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
             .env("SUMMONR_HOME", val)
-            .current_dir(&dir.0)
+            .current_dir(dir.path())
             .args(args)
             .output()
             .unwrap();
@@ -676,9 +616,9 @@ fn empty_summonr_home_and_empty_home_flag_fail_before_creating_anything() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains("SUMMONR_HOME"), "{stderr}");
         }
-        assert!(!dir.0.join("config").exists(), "config/ must not be created");
-        assert!(!dir.0.join("state").exists(), "state/ must not be created");
-        assert!(!dir.0.join("run").exists(), "run/ must not be created");
+        assert!(!dir.join("config").exists(), "config/ must not be created");
+        assert!(!dir.join("state").exists(), "state/ must not be created");
+        assert!(!dir.join("run").exists(), "run/ must not be created");
     }
 
     for args in [
@@ -688,7 +628,7 @@ fn empty_summonr_home_and_empty_home_flag_fail_before_creating_anything() {
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_summonr"))
             .env_remove("SUMMONR_HOME")
-            .current_dir(&dir.0)
+            .current_dir(dir.path())
             .args(args)
             .output()
             .unwrap();
@@ -703,22 +643,16 @@ fn empty_summonr_home_and_empty_home_flag_fail_before_creating_anything() {
                 .contains("--home"),
             "{body}"
         );
-        assert!(!dir.0.join("config").exists(), "config/ must not be created");
-        assert!(!dir.0.join("state").exists(), "state/ must not be created");
-        assert!(!dir.0.join("run").exists(), "run/ must not be created");
+        assert!(!dir.join("config").exists(), "config/ must not be created");
+        assert!(!dir.join("state").exists(), "state/ must not be created");
+        assert!(!dir.join("run").exists(), "run/ must not be created");
     }
 }
 
 #[test]
 fn cli_voice_suggestions_and_json_error_codes_stay_stable() {
-    let home = Home::new();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &home.0)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let home = CliHome::new("summonr-cli-errors");
+    let run = |args: &[&str]| home.cmd().args(args).output().unwrap();
 
     // 1. Unknown verb & unknown clause in JSON mode keep exit 2 and invalid_syntax.
     for (args, needle, idx) in [
@@ -741,7 +675,7 @@ fn cli_voice_suggestions_and_json_error_codes_stay_stable() {
     }
 
     // 2. Save two rituals in the temp home, run one, and create a familiar.
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals");
+    let fixtures = repo_root().join("tests/fixtures/rituals");
     for file in ["classify-message.yaml", "inbox-triage.yaml"] {
         let p = fixtures.join(file);
         let out = run(&["inscribe", p.to_str().unwrap(), "--json"]);
@@ -843,22 +777,12 @@ fn cli_voice_suggestions_and_json_error_codes_stay_stable() {
 
 #[test]
 fn stopped_core_status_parses_config_and_reports_parse_errors() {
-    let home = Home::new();
-    let cfg_dir = home.0.join("config");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let home = CliHome::new("summonr-cli-errors");
 
     // 1. No config.yaml yet: config_loaded is false, config_valid is true, defaults reported.
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &home.0)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| home.cmd().args(args).output().unwrap();
 
-    let out = run(&["core", "status", "--json"]);
-    assert!(out.status.success(), "{out:?}");
-    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = home.ok_json(&["core", "status", "--json"]);
     assert_eq!(body["data"]["running"], false, "{body}");
     assert_eq!(body["data"]["config_loaded"], false, "{body}");
     assert_eq!(body["data"]["config_valid"], true, "{body}");
@@ -871,11 +795,8 @@ fn stopped_core_status_parses_config_and_reports_parse_errors() {
     );
 
     // 2. Valid config.yaml: config_loaded is true, config_valid is true, custom ollama_url reported.
-    let cfg_path = cfg_dir.join("config.yaml");
-    std::fs::write(&cfg_path, "ollama_url: http://127.0.0.1:11499\n").unwrap();
-    let out = run(&["core", "status", "--json"]);
-    assert!(out.status.success(), "{out:?}");
-    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    home.write_config("ollama_url: http://127.0.0.1:11499\n");
+    let body = home.ok_json(&["core", "status", "--json"]);
     assert_eq!(body["data"]["running"], false, "{body}");
     assert_eq!(body["data"]["config_loaded"], true, "{body}");
     assert_eq!(body["data"]["config_valid"], true, "{body}");
@@ -883,14 +804,8 @@ fn stopped_core_status_parses_config_and_reports_parse_errors() {
     assert_eq!(body["data"]["ollama_url"], "http://127.0.0.1:11499", "{body}");
 
     // 3. Unparseable config.yaml: config_loaded is false, config_valid is false, config_error names the problem.
-    std::fs::write(
-        &cfg_path,
-        "ollama_url: http://127.0.0.1:11434\nbogus_unknown_key: 123\n",
-    )
-    .unwrap();
-    let out = run(&["core", "status", "--json"]);
-    assert!(out.status.success(), "{out:?}");
-    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    home.write_config("ollama_url: http://127.0.0.1:11434\nbogus_unknown_key: 123\n");
+    let body = home.ok_json(&["core", "status", "--json"]);
     assert_eq!(body["data"]["running"], false, "{body}");
     assert_eq!(body["data"]["config_loaded"], false, "{body}");
     assert_eq!(body["data"]["config_valid"], false, "{body}");
@@ -909,9 +824,8 @@ fn stopped_core_status_parses_config_and_reports_parse_errors() {
 
     // 4. `launch check --json` on the same broken config reports the parse error with a "fix config.yaml" fix,
     // without suggesting pasting an `agents:` block.
-    let check_out = run(&["launch", "check", "--json"]);
-    assert_eq!(check_out.status.code(), Some(15), "{check_out:?}");
-    let check_body: Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    let (check_code, check_body) = home.run_json(&["launch", "check", "--json"]);
+    assert_eq!(check_code, 15, "{check_body}");
     let cfg_check = &check_body["data"]["checks"][0];
     assert_eq!(cfg_check["id"], "config", "{cfg_check}");
     assert_eq!(cfg_check["status"], "fail", "{cfg_check}");
@@ -935,25 +849,16 @@ fn stopped_core_status_parses_config_and_reports_parse_errors() {
 
 #[test]
 fn help_pool_lists_existing_subcommands_and_flags() {
-    let home = Home::new();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &home.0)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let home = CliHome::new("summonr-cli-errors");
 
-    let help_out = run(&["help", "pool"]);
+    let help_out = home.cmd().args(["help", "pool"]).output().unwrap();
     assert!(help_out.status.success(), "{help_out:?}");
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
     for needle in ["list", "draws [POOL]", "kill NAME", "--presence PATH", "--json"] {
         assert!(help_txt.contains(needle), "help pool missing `{needle}`:\n{help_txt}");
     }
 
-    let json_out = run(&["help", "pool", "--json"]);
-    assert!(json_out.status.success(), "{json_out:?}");
-    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let body = home.ok_json(&["help", "pool", "--json"]);
     let cmd = &body["data"]["command"];
     assert_eq!(cmd["command"], "pools", "{body}");
     assert_eq!(cmd["aliases"], json!(["pool"]), "{body}");
@@ -966,8 +871,8 @@ fn help_pool_lists_existing_subcommands_and_flags() {
 
 #[test]
 fn data_assert_ends_with_invalid_and_book_documents_invalid_outcome() {
-    let home = Home::new();
-    let ritual_path = home.0.join("guard-check.yaml");
+    let home = CliHome::new("summonr-cli-errors");
+    let ritual_path = home.join("guard-check.yaml");
     std::fs::write(
         &ritual_path,
         r#"ritual: guard-check
@@ -988,7 +893,7 @@ return:
     )
     .unwrap();
 
-    let drill_path = home.0.join("guard-check.drill.yaml");
+    let drill_path = home.join("guard-check.drill.yaml");
     std::fs::write(
         &drill_path,
         r#"drill: guard-check-cases
@@ -1001,18 +906,12 @@ cases:
     )
     .unwrap();
 
-    let run_cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &home.0)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run_cli = |args: &[&str]| home.cmd().args(args).output().unwrap();
 
     let ins = run_cli(&["inscribe", ritual_path.to_str().unwrap()]);
     assert!(ins.status.success(), "{ins:?}");
 
-    let failed_run = run_cli(&[
+    let (failed_code, body) = home.run_json(&[
         "run",
         "guard-check",
         "--arg",
@@ -1020,8 +919,7 @@ cases:
         "--wait",
         "--json",
     ]);
-    assert_eq!(failed_run.status.code(), Some(11), "{failed_run:?}");
-    let body: Value = serde_json::from_slice(&failed_run.stdout).unwrap();
+    assert_eq!(failed_code, 11, "{body}");
     assert_eq!(body["outcome"], "invalid", "{body}");
     assert_eq!(body["data"]["outcome"], "invalid", "{body}");
     assert!(
@@ -1035,9 +933,7 @@ cases:
     let drill_out = run_cli(&["drill", "guard-check", "--against", drill_path.to_str().unwrap()]);
     assert!(drill_out.status.success(), "{drill_out:?}");
 
-    let _ = run_cli(&["core", "stop"]);
-
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = repo_root();
     let data_md = std::fs::read_to_string(repo.join("book/src/language/data.md")).unwrap();
     let assert_row = data_md
         .lines()
@@ -1089,8 +985,8 @@ fn cli_json_and_mcp_response_mapping_matches_live_shapes_and_book() {
     use std::io::Write;
     use std::process::Stdio;
 
-    let home = Home::new();
-    let ritual_path = home.0.join("echo-ok.yaml");
+    let home = CliHome::new("summonr-cli-errors");
+    let ritual_path = home.join("echo-ok.yaml");
     std::fs::write(
         &ritual_path,
         r#"ritual: echo-ok
@@ -1107,39 +1003,25 @@ return:
     )
     .unwrap();
 
-    let run_cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &home.0)
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    assert!(home.cmd().args(["inscribe", ritual_path.to_str().unwrap()]).output().unwrap().status.success());
 
-    assert!(run_cli(&["inscribe", ritual_path.to_str().unwrap()]).status.success());
-
-    let cli_run_out = run_cli(&["run", "echo-ok", "--arg", "ok=true", "--wait", "--json"]);
-    assert!(cli_run_out.status.success(), "{cli_run_out:?}");
-    let cli_run: Value = serde_json::from_slice(&cli_run_out.stdout).unwrap();
+    let cli_run = home.ok_json(&["run", "echo-ok", "--arg", "ok=true", "--wait", "--json"]);
     assert_eq!(cli_run["outcome"], "returned", "{cli_run}");
     assert_eq!(cli_run["data"]["status"], "ended", "{cli_run}");
     assert_eq!(cli_run["data"]["outcome"], "returned", "{cli_run}");
     assert!(cli_run["data"].get("state").is_none(), "{cli_run}");
     let run_id = cli_run["data"]["id"].as_str().unwrap().to_string();
 
-    let cli_rec_out = run_cli(&["record", &run_id, "--json"]);
-    assert!(cli_rec_out.status.success(), "{cli_rec_out:?}");
-    let cli_rec: Value = serde_json::from_slice(&cli_rec_out.stdout).unwrap();
+    let cli_rec = home.ok_json(&["record", &run_id, "--json"]);
     assert_eq!(cli_rec["outcome"], "returned", "{cli_rec}");
     assert!(cli_rec["data"]["events"].is_array(), "{cli_rec}");
 
-    let cli_pet_out = run_cli(&["petition", "--json"]);
-    assert!(cli_pet_out.status.success(), "{cli_pet_out:?}");
-    let cli_pet: Value = serde_json::from_slice(&cli_pet_out.stdout).unwrap();
+    let cli_pet = home.ok_json(&["petition", "--json"]);
     assert!(cli_pet["data"].is_array(), "{cli_pet}");
 
     // Compare against MCP structuredContent for run_ritual, check_run, get_record, list_held_actions.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .env("SUMMONR_HOME", &home.0)
+    let mut child = home
+        .cmd()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1177,9 +1059,7 @@ return:
     assert!(replies[&4]["run"].is_object() && replies[&4]["events"].is_array(), "{}", replies[&4]);
     assert!(replies[&5]["held"].is_array() && replies[&5]["note"].is_string(), "{}", replies[&5]);
 
-    let _ = run_cli(&["core", "stop"]);
-
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = repo_root();
     let mcp_md = std::fs::read_to_string(repo.join("book/src/cli-mcp/mcp.md")).unwrap();
     for needle in ["`state`", "`outcome`", "`run_id`", "`held`", "`get_record`", "`list_held_actions`"] {
         assert!(mcp_md.contains(needle), "mcp.md missing {needle} in CLI/MCP mapping");

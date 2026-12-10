@@ -1,20 +1,16 @@
 mod common;
+use common::{repo_root, CliHome};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const BEARER_SECRET: &str = "SECRET-BEARER-TOKEN-DO-NOT-LEAK-987654321";
 const PROXY_SECRET: &str = "SECRET-PROXY-TOKEN-DO-NOT-LEAK-123456789";
 const RUNTIME_LIST_SECRET: &str = "SECRET-123";
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
 
 struct FakeState {
     mode: String,
@@ -399,36 +395,28 @@ fn handle_mcp(stream: &mut std::net::TcpStream, state: &Arc<Mutex<FakeState>>) {
 }
 
 struct Env {
-    root: PathBuf,
-    home: PathBuf,
+    home: CliHome,
     download_dir: PathBuf,
     servers: FakeServers,
 }
 
 impl Env {
     fn new(mode: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "summonr-colab-e2e-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        let home = root.join("home");
-        let upload_dir = root.join("uploads");
-        let download_dir = root.join("downloads");
-        std::fs::create_dir_all(home.join("config")).unwrap();
+        let home = CliHome::new("summonr-colab-e2e");
+        let upload_dir = home.join("uploads");
+        let download_dir = home.join("downloads");
         std::fs::create_dir_all(&upload_dir).unwrap();
         std::fs::create_dir_all(&download_dir).unwrap();
 
         let servers = FakeServers::start(mode);
 
-        let tok_script = root.join("token.sh");
+        let tok_script = home.join("token.sh");
         common::write_executable(&tok_script, &format!("#!/bin/sh\nprintf '%s\\n' '{BEARER_SECRET}'\n"));
 
         let bundle_file = upload_dir.join("tatqa-v3-bundle.tar.gz");
         std::fs::write(&bundle_file, b"fake-bundle-bytes").unwrap();
 
-        let bundle_script = root.join("bundle.py");
+        let bundle_script = home.join("bundle.py");
         let bundle_json = json!({
             "bundle_path": bundle_file.to_string_lossy(),
             "remote_bundle_path": "content/tatqa-v3-bundle.tar.gz",
@@ -480,9 +468,9 @@ impl Env {
             down = download_dir.display(),
             bundle = bundle_script.display(),
         );
-        std::fs::write(home.join("config/config.yaml"), cfg_yaml).unwrap();
+        home.write_config(&cfg_yaml);
 
-        let env = Self { root, home, download_dir, servers };
+        let env = Self { home, download_dir, servers };
         let ritual_path = repo_root().join("examples/colab/colab-job.yaml");
         let (code, _, err) = env.summonr(&["inscribe", ritual_path.to_str().unwrap()]);
         assert_eq!(code, 0, "inscribe failed: {err}");
@@ -498,18 +486,7 @@ impl Env {
     }
 
     fn summonr(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .args(args)
-            .env("SUMMONR_HOME", &self.home)
-            .env("HOME", &self.home)
-            .env_remove("SUMMONR_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CACHE_HOME")
-            .output()
-            .unwrap();
+        let out = self.home.cmd().args(args).output().unwrap();
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -518,23 +495,10 @@ impl Env {
     }
 }
 
-impl Drop for Env {
-    fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.home)
-            .env("HOME", &self.home)
-            .env_remove("SUMMONR_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .args(["core", "stop", "--json"])
-            .output();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 #[test]
 fn colab_job_success_and_zero_token_leakage() {
     let env = Env::new("ok");
-    let cassette = env.root.join("run.cassette.json");
+    let cassette = env.home.join("run.cassette.json");
     let (code, stdout, stderr) = env.summonr(&[
         "run",
         "colab-job",
@@ -655,38 +619,24 @@ fn colab_job_failure_mid_job_still_deletes_runtime_in_finally() {
 
 #[test]
 fn colab_config_refuses_get_runtime_in_mcp_tools() {
-    let root = std::env::temp_dir().join(format!("summonr-colab-cfg-refuse-{}", std::process::id()));
-    let home = root.join("home");
-    let dir = root.join("io");
-    std::fs::create_dir_all(home.join("config")).unwrap();
+    let home = CliHome::new("summonr-colab-cfg-refuse");
+    let dir = home.join("io");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        home.join("config/config.yaml"),
-        format!(
-            concat!(
-                "mcp_reagents:\n",
-                "  colab_mcp:\n",
-                "    url: http://127.0.0.1:9/mcp\n",
-                "    tools:\n",
-                "      get_runtime: {{effect: read}}\n",
-                "colab:\n",
-                "  mcp: colab_mcp\n",
-                "  upload_root: {d}\n",
-                "  download_root: {d}\n",
-            ),
-            d = dir.display()
+    home.write_config(&format!(
+        concat!(
+            "mcp_reagents:\n",
+            "  colab_mcp:\n",
+            "    url: http://127.0.0.1:9/mcp\n",
+            "    tools:\n",
+            "      get_runtime: {{effect: read}}\n",
+            "colab:\n",
+            "  mcp: colab_mcp\n",
+            "  upload_root: {d}\n",
+            "  download_root: {d}\n",
         ),
-    )
-    .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-        .args(["satchel", "--json"])
-        .env("SUMMONR_HOME", &home)
-        .env("HOME", &home)
-        .env_remove("SUMMONR_SOCKET")
-        .env_remove("XDG_RUNTIME_DIR")
-        .output()
-        .unwrap();
-    let _ = std::fs::remove_dir_all(&root);
+        d = dir.display()
+    ));
+    let out = home.cmd().args(["satchel", "--json"]).output().unwrap();
     assert!(!out.status.success(), "config exposing get_runtime must be refused");
     let combined = format!(
         "{}{}",
@@ -703,36 +653,30 @@ fn colab_mcp_generic_tool_scrubs_connection_info_token() {
         "name": "runtimes/rt-existing",
         "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
     }));
-    let root = std::env::temp_dir().join(format!("summonr-colab-scrub-{}", std::process::id()));
-    let home = root.join("home");
-    let dir = root.join("io");
-    std::fs::create_dir_all(home.join("config")).unwrap();
+    let home = CliHome::new("summonr-colab-scrub");
+    let dir = home.join("io");
     std::fs::create_dir_all(&dir).unwrap();
-    let tok_script = root.join("tok.sh");
+    let tok_script = home.join("tok.sh");
     common::write_executable(&tok_script, &format!("#!/bin/sh\nprintf '%s\\n' '{BEARER_SECRET}'\n"));
-    std::fs::write(
-        home.join("config/config.yaml"),
-        format!(
-            concat!(
-                "mcp_reagents:\n",
-                "  colab_mcp:\n",
-                "    url: {url}\n",
-                "    token_command: [{tok}]\n",
-                "    tools:\n",
-                "      list_runtimes: {{effect: read}}\n",
-                "      create_runtime: {{effect: write}}\n",
-                "colab:\n",
-                "  mcp: colab_mcp\n",
-                "  upload_root: {d}\n",
-                "  download_root: {d}\n",
-            ),
-            url = servers.mcp_url,
-            tok = tok_script.display(),
-            d = dir.display(),
+    home.write_config(&format!(
+        concat!(
+            "mcp_reagents:\n",
+            "  colab_mcp:\n",
+            "    url: {url}\n",
+            "    token_command: [{tok}]\n",
+            "    tools:\n",
+            "      list_runtimes: {{effect: read}}\n",
+            "      create_runtime: {{effect: write}}\n",
+            "colab:\n",
+            "  mcp: colab_mcp\n",
+            "  upload_root: {d}\n",
+            "  download_root: {d}\n",
         ),
-    )
-    .unwrap();
-    let ritual = root.join("scrub.yaml");
+        url = servers.mcp_url,
+        tok = tok_script.display(),
+        d = dir.display(),
+    ));
+    let ritual = home.join("scrub.yaml");
     std::fs::write(
         &ritual,
         concat!(
@@ -760,20 +704,11 @@ fn colab_mcp_generic_tool_scrubs_connection_info_token() {
     )
     .unwrap();
 
-    let run_cmd = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .args(args)
-            .env("SUMMONR_HOME", &home)
-            .env("HOME", &home)
-            .env_remove("SUMMONR_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .output()
-            .unwrap()
-    };
+    let run_cmd = |args: &[&str]| home.cmd().args(args).output().unwrap();
     assert!(run_cmd(&["inscribe", ritual.to_str().unwrap()]).status.success());
     assert!(run_cmd(&["allow", "scrub-test", "--from", "colab_mcp", "--all", "--hold", "never"]).status.success());
 
-    let cassette = root.join("scrub.cassette.json");
+    let cassette = home.join("scrub.cassette.json");
     let run_out = run_cmd(&["run", "scrub-test", "--record", cassette.to_str().unwrap(), "--wait", "--json"]);
     let stdout = String::from_utf8_lossy(&run_out.stdout).to_string();
     assert!(run_out.status.success(), "scrub-test failed: {stdout}");
@@ -783,8 +718,7 @@ fn colab_mcp_generic_tool_scrubs_connection_info_token() {
     let epi = String::from_utf8_lossy(&run_cmd(&["epitaph", run_id, "--json"]).stdout).to_string();
     let cass = std::fs::read_to_string(&cassette).unwrap();
 
-    let _ = run_cmd(&["core", "stop", "--json"]);
-    let _ = std::fs::remove_dir_all(&root);
+    drop(home);
 
     for secret in [BEARER_SECRET, RUNTIME_LIST_SECRET] {
         assert!(!stdout.contains(secret), "secret `{secret}` leaked into stdout!");

@@ -131,13 +131,16 @@ pub fn serve_with(listener: TcpListener, paths: Paths, deadline: Duration) {
     serve_with_tls(listener, paths, deadline, None);
 }
 
-pub fn serve_with_tls(
+pub(crate) fn serve_tcp<F>(
     listener: TcpListener,
-    paths: Paths,
-    deadline: Duration,
     tls: Option<Arc<rustls::ServerConfig>>,
-) {
+    deadline: Duration,
+    on_conn: F,
+) where
+    F: Fn(NetStream, Option<std::net::SocketAddr>) + Send + Sync + 'static,
+{
     let limiter = ConnectionLimiter::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
+    let on_conn = Arc::new(on_conn);
     for stream in listener.incoming().flatten() {
         let Ok(peer) = stream.peer_addr() else {
             continue;
@@ -145,16 +148,43 @@ pub fn serve_with_tls(
         let Some(permit) = limiter.try_acquire(peer.ip()) else {
             continue;
         };
-        let (paths, tls) = (paths.clone(), tls.clone());
+        let (tls, on_conn) = (tls.clone(), on_conn.clone());
         std::thread::spawn(move || {
             let _permit = permit;
             let _ = stream.set_read_timeout(Some(deadline));
             let _ = stream.set_write_timeout(Some(deadline));
+            let local = stream.local_addr().ok();
             if let Ok(net) = NetStream::wrap(stream, tls.as_ref()) {
-                serve_one(net, &paths, deadline);
+                on_conn(net, local);
             }
         });
     }
+}
+
+pub fn serve_with_tls(
+    listener: TcpListener,
+    paths: Paths,
+    deadline: Duration,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) {
+    serve_tcp(listener, tls, deadline, move |net, _local| {
+        serve_one(net, &paths, deadline);
+    });
+}
+
+pub(crate) fn write_json_response(
+    stream: &mut impl Write,
+    status: &str,
+    body: &[u8],
+    extra: &str,
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
 }
 
 fn respond(stream: &mut NetStream, status: &str, body: &str) {
@@ -162,12 +192,7 @@ fn respond(stream: &mut NetStream, status: &str, body: &str) {
         let from = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".into());
         eprintln!("summonr listen: {from}: {status}");
     }
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.flush();
+    let _ = write_json_response(stream, status, body.as_bytes(), "Connection: close\r\n");
 }
 
 /// Reads that give each call only what is left of the request's deadline,
@@ -190,67 +215,123 @@ impl Read for Deadline {
     }
 }
 
-/// One request per connection, which must arrive whole within `deadline`.
-fn serve_one(stream: NetStream, paths: &Paths, deadline: Duration) {
-    let until = std::time::Instant::now() + deadline;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(360)));
-    let mut reader = BufReader::new(Deadline { stream, until });
+pub(crate) struct HttpHead {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) content_length: Option<usize>,
+    pub(crate) host: Option<String>,
+    pub(crate) has_origin: bool,
+    pub(crate) authorization: Option<String>,
+    pub(crate) invalid: bool,
+}
+
+/// Parse an HTTP/1.1 request line and headers without enforcing route, auth,
+/// or status-code precedence so callers keep their own HTTP boundary policy.
+pub(crate) fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHead> {
     let mut line = String::new();
     if reader.by_ref().take(8193).read_line(&mut line).unwrap_or(0) == 0 || line.len() > 8192 {
-        return;
+        return None;
     }
     let mut parts = line.split_whitespace();
-    let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
-    let (mut length, mut length_seen, mut invalid, mut origin, mut header_bytes) = (0usize, false, false, false, 0usize);
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let mut content_length = None;
+    let mut length_seen = false;
+    let mut host: Option<String> = None;
+    let mut has_origin = false;
+    let mut authorization: Option<String> = None;
+    let mut invalid = false;
+    let mut header_bytes = 0usize;
     loop {
         let mut h = String::new();
         let n = reader.by_ref().take(8193).read_line(&mut h).unwrap_or(0);
         header_bytes += n;
         if n == 0 || h.len() > 8192 || header_bytes > 16384 {
-            return;
+            return None;
         }
         if h.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
+            if k.chars().any(char::is_whitespace) {
+                invalid = true;
+            }
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => {
                     invalid |= length_seen;
                     length_seen = true;
                     match v.trim().parse() {
-                        Ok(n) => length = n,
+                        Ok(n) => content_length = Some(n),
                         Err(_) => invalid = true,
                     }
                 }
                 "transfer-encoding" => invalid = true,
-                "origin" => origin = true,
+                "host" => {
+                    if host.is_some() {
+                        invalid = true;
+                    }
+                    host = Some(v.trim().to_string());
+                }
+                "origin" => has_origin = true,
+                "authorization" => {
+                    if authorization.is_some() {
+                        invalid = true;
+                    }
+                    authorization = Some(v.trim().to_string());
+                }
                 _ => {}
             }
         }
     }
-    if target.split('?').next() != Some(PATH) {
-        return respond(&mut reader.get_mut().stream, "404 Not Found", r#"{"error":"not found"}"#);
-    }
-    if method != "POST" {
-        return respond(&mut reader.get_mut().stream, "405 Method Not Allowed", r#"{"error":"POST only"}"#);
-    }
-    if origin {
-        return respond(&mut reader.get_mut().stream, "403 Forbidden", r#"{"error":"browser requests are refused"}"#);
-    }
-    if invalid || !length_seen {
-        return respond(&mut reader.get_mut().stream, "400 Bad Request", r#"{"error":"bad request"}"#);
-    }
-    if length > MAX_BODY {
-        return respond(&mut reader.get_mut().stream, "413 Payload Too Large", r#"{"error":"request too large"}"#);
-    }
-    let mut body = vec![0u8; length];
+    Some(HttpHead {
+        method,
+        target,
+        content_length,
+        host,
+        has_origin,
+        authorization,
+        invalid,
+    })
+}
+
+pub(crate) fn read_http_body(reader: &mut BufReader<Deadline>, len: usize) -> Option<Vec<u8>> {
+    let mut body = vec![0u8; len];
     let mut filled = 0;
-    while filled < length {
+    while filled < len {
         match reader.read(&mut body[filled..]) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return None,
             Ok(n) => filled += n,
         }
     }
+    Some(body)
+}
+
+/// One request per connection, which must arrive whole within `deadline`.
+fn serve_one(stream: NetStream, paths: &Paths, deadline: Duration) {
+    let until = std::time::Instant::now() + deadline;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(360)));
+    let mut reader = BufReader::new(Deadline { stream, until });
+    let Some(head) = read_http_head(&mut reader) else {
+        return;
+    };
+    if head.target.split('?').next() != Some(PATH) {
+        return respond(&mut reader.get_mut().stream, "404 Not Found", r#"{"error":"not found"}"#);
+    }
+    if head.method != "POST" {
+        return respond(&mut reader.get_mut().stream, "405 Method Not Allowed", r#"{"error":"POST only"}"#);
+    }
+    if head.has_origin {
+        return respond(&mut reader.get_mut().stream, "403 Forbidden", r#"{"error":"browser requests are refused"}"#);
+    }
+    let Some(length) = head.content_length.filter(|_| !head.invalid) else {
+        return respond(&mut reader.get_mut().stream, "400 Bad Request", r#"{"error":"bad request"}"#);
+    };
+    if length > MAX_BODY {
+        return respond(&mut reader.get_mut().stream, "413 Payload Too Large", r#"{"error":"request too large"}"#);
+    }
+    let Some(body) = read_http_body(&mut reader, length) else {
+        return;
+    };
     let mut stream = reader.into_inner().stream;
     let frame: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -344,6 +425,22 @@ mod tests {
         let body = r#"{"method":"grant","params":{}}"#;
         let r = raw(&url, &format!("POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
         assert!(r.starts_with("HTTP/1.1 400"), "unsigned requests never reach the core: {r}");
+        done(&p, &core);
+    }
+
+    #[test]
+    fn header_name_whitespace_is_400() {
+        let (p, core, url) = serving();
+        let r = raw(
+            &url,
+            "POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nContent-Length : 2\r\n\r\n{}",
+        );
+        assert!(r.starts_with("HTTP/1.1 400"), "whitespace in header name must be 400: {r}");
+        let r2 = raw(
+            &url,
+            "POST /summonr/v1/signed HTTP/1.1\r\nHost: x\r\nX Bad: 1\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r2.starts_with("HTTP/1.1 400"), "whitespace in any header name must be 400: {r2}");
         done(&p, &core);
     }
 

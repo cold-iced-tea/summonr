@@ -1,52 +1,23 @@
 mod common;
+use common::{repo_root, run_git, CliHome};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Env {
-    root: PathBuf,
-    home: PathBuf,
+    home: CliHome,
     main_repo: PathBuf,
     worktree_root: PathBuf,
     stub_sudo: PathBuf,
     stub_case: Option<String>,
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Alice")
-        .env("GIT_AUTHOR_EMAIL", "alice@example.com")
-        .env("GIT_COMMITTER_NAME", "Alice")
-        .env("GIT_COMMITTER_EMAIL", "alice@example.com")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 impl Env {
     fn new(stub_case: Option<&str>, include_commands: bool) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "summonr-delegate-e2e-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        let home = root.join("home");
-        let bare = root.join("origin.git");
-        let main_repo = root.join("demo");
-        let worktree_root = root.join("worktrees");
-        std::fs::create_dir_all(&home).unwrap();
+        let home = CliHome::new("summonr-delegate-e2e");
+        let bare = home.join("origin.git");
+        let main_repo = home.join("demo");
+        let worktree_root = home.join("worktrees");
         std::fs::create_dir_all(&bare).unwrap();
         std::fs::create_dir_all(&main_repo).unwrap();
         std::fs::create_dir_all(&worktree_root).unwrap();
@@ -64,14 +35,12 @@ impl Env {
         run_git(&main_repo, &["push", "-u", "origin", "master"]);
 
         // Stub sudo runner: validates `-n -u <user> --` and runs the command directly.
-        let stub_sudo = root.join("stub-sudo");
+        let stub_sudo = home.join("stub-sudo");
         common::write_executable(
             &stub_sudo,
             "#!/bin/sh\nset -eu\n[ \"$1\" = \"-n\" ] && [ \"$2\" = \"-u\" ] && [ \"$4\" = \"--\" ]\nshift 4\nexec \"$@\"\n",
         );
 
-        let cfg_dir = home.join("config");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
         let stub_worker = repo_root().join("examples/team/stub-worker");
         let worker_check = repo_root().join("examples/team/worker-check");
 
@@ -146,10 +115,9 @@ impl Env {
             main_repo = main_repo.display(),
             wt_root = worktree_root.display(),
         );
-        std::fs::write(cfg_dir.join("config.yaml"), config_yaml).unwrap();
+        home.write_config(&config_yaml);
 
         let env = Self {
-            root,
             home,
             main_repo,
             worktree_root,
@@ -161,10 +129,8 @@ impl Env {
     }
 
     fn cmd(&self, args: &[&str]) -> std::process::Output {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_summonr"));
-        c.env("SUMMONR_HOME", &self.home)
-            .current_dir(&self.root)
-            .args(args);
+        let mut c = self.home.cmd();
+        c.args(args);
         if let Some(ref case) = self.stub_case {
             c.env("SUMMONR_STUB_CASE", case);
         }
@@ -248,16 +214,6 @@ impl Env {
             "--wait",
             "--json",
         ])
-    }
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.home)
-            .args(["core", "stop", "--json"])
-            .output();
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -406,7 +362,7 @@ fn worker_check_requires_user_and_reports_missing_sudo_rule() {
     );
 
     // Stub sudo failing as if the sudoers rule is missing.
-    let fail_sudo = env.root.join("fail-sudo");
+    let fail_sudo = env.home.join("fail-sudo");
     common::write_executable(
         &fail_sudo,
         "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n",
