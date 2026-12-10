@@ -75,10 +75,9 @@ def main():
             save('collections', reagents, steps, ret)
             record = run('collections')
             assert record['result'] == {'sum': 10} and record['requests'] == 0
-            save('limited', reagents, steps, ret, mana={'requests': 0, 'items': 2, 'tool_calls': 20, 'time': '5s'})
-            assert run('limited', code=10)['outcome'] == 'exhausted'
-            save('tool-limited', reagents, steps, ret, mana={'requests': 0, 'items': 20, 'tool_calls': 2, 'time': '5s'})
-            assert run('tool-limited', code=10)['outcome'] == 'exhausted'
+            # Pure collections spend no mana: zero items and tool calls suffice.
+            save('limited', reagents, steps, ret, mana={'requests': 0, 'items': 0, 'tool_calls': 0, 'time': '5s'})
+            assert run('limited')['result'] == {'sum': 10}
             # Expression basics: list literals, in, + and count(), with data.value,
             # data.path_parts and an open-ended data.slice.
             save('expression-basics', {'data': ['map', 'filter', 'path_parts', 'slice', 'value']}, [

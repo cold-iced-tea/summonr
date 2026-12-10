@@ -138,13 +138,22 @@ fn replayed_data_map_is_metered_as_live() {
     h.inscribe_def(counting(json!([1, 2, 3]), 10), false);
     let cassette = h.path("count.json");
     h.run(json!({"target":"counting","record": cassette}));
-    // Fewer items than the map needs: exhausted live, and so on replay.
+    // Fewer items than the list has: a pure map spends none, live or replayed.
     h.inscribe_def(counting(json!([1, 2, 3]), 2), true);
     let live = h.run(json!({"target":"counting"}));
-    assert_eq!(live["outcome"], "exhausted", "{live}");
+    assert_eq!(live["outcome"], "returned", "{live}");
     let replayed = h.run(json!({"target":"counting","replay": cassette}));
-    assert_eq!(replayed["outcome"], "exhausted", "{replayed}");
-    assert_eq!(replayed["error"], live["error"]);
+    assert_eq!(replayed["outcome"], "returned", "{replayed}");
+    assert_eq!(replayed["result"], live["result"]);
+    let usage = |id: &Value| -> (Option<i64>, i64) {
+        h.core.db.lock().unwrap().query_row(
+            "SELECT tool_calls, requests FROM summons WHERE id=?1",
+            rusqlite::params![id.as_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap()
+    };
+    assert_eq!(usage(&live["id"]), (Some(0), 1), "{live}");
+    assert_eq!(usage(&replayed["id"]), usage(&live["id"]));
 }
 
 // ------------------------------- Ruling 26: the mode is part of the request

@@ -607,6 +607,7 @@ impl Core {
             finally_report: None,
             input_tainted: HashSet::new(),
             output_model_tainted: false,
+            pure_loops: Vec::new(),
         };
         (id, run, cancel)
     }

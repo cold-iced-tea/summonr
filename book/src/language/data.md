@@ -4,7 +4,7 @@
 >
 > — Gottfried Wilhelm Leibniz
 
-`data` is Summonr's built-in pure reagent (51 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Values are size-capped (default 1 MiB, owner-configurable from 64 KiB to 16 MiB via `limits.data_bytes` in `config.yaml`) and integer arithmetic is overflow-checked.
+`data` is Summonr's built-in pure reagent (51 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay. They spend no **mana**: no `tool_calls`, no `items` (also for each value of `data.map`, `data.filter` and `data.fold`), and no declared price. Pure work is bounded only by `mana.time` and the data limits. Values are size-capped (default 1 MiB, owner-configurable from 64 KiB to 16 MiB via `limits.data_bytes` in `config.yaml`) and integer arithmetic is overflow-checked.
 
 ## Arithmetic and numeric
 

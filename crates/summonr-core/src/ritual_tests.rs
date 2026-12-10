@@ -4192,3 +4192,80 @@ return:
         assert_eq!(serde_json::to_string(&parsed).unwrap(), old);
     }
 }
+
+#[cfg(test)]
+mod pure_each_tests {
+    use super::*;
+
+    fn each_note(effects: &[Effect], step: &str) -> String {
+        let e = effects
+            .iter()
+            .find(|e| e.kind == "each" && e.step == step)
+            .unwrap_or_else(|| panic!("no each effect for {step}: {effects:?}"));
+        assert_eq!(e.effect, "pure");
+        e.notes.join("; ")
+    }
+
+    #[test]
+    fn an_each_says_whether_its_iterations_spend_items() {
+        let effects = validate_yaml(
+            r#"
+ritual: each-notes
+model: mock/keyword
+reagents:
+  data: {select: [trim, arithmetic]}
+  lot: {select: [draw]}
+requires:
+  - {reagent: lot, action: draw}
+steps:
+  - id: pure_loop
+    each: x in [1, 2]
+    steps:
+      - {id: t, operation: data.trim, arguments: {text: " a "}}
+      - id: inner
+        each: y in [1]
+        steps:
+          - {id: add, operation: data.arithmetic, arguments: {left: 1, right: 2, operator: add}}
+  - id: model_loop
+    each: x in [1]
+    steps:
+      - {id: ask, model: {prompt: "hi"}}
+  - id: draw_loop
+    each: x in [1]
+    steps:
+      - id: gate
+        if: "true"
+        then:
+          - {id: pick, operation: lot.draw, arguments: {from: [1, 2], count: 1}}
+"#,
+        )
+        .unwrap();
+        assert!(each_note(&effects, "pure_loop").contains("pure body: spends no items"));
+        assert!(each_note(&effects, "pure_loop/inner").contains("pure body: spends no items"));
+        assert!(each_note(&effects, "model_loop").contains("spends one item"));
+        assert!(each_note(&effects, "draw_loop").contains("spends one item"));
+        // The loops themselves add nothing that is not pure.
+        assert_eq!(crate::ritual::execution_class(&effects), "model_dependent");
+    }
+
+    #[test]
+    fn a_collection_body_is_listed_as_free() {
+        let effects = validate_yaml(
+            r#"
+ritual: map-note
+reagents:
+  data: {select: [map, arithmetic]}
+steps:
+  - id: doubled
+    operation: data.map
+    arguments:
+      values: [1, 2]
+      operation: data.arithmetic
+      arguments: {left: "${item}", right: 2, operator: multiply}
+"#,
+        )
+        .unwrap();
+        let notes = effects[0].notes.join("; ");
+        assert!(notes.contains("spends no mana"), "{notes}");
+    }
+}

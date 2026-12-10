@@ -8,7 +8,7 @@ Operations are declared by the owner in `config.yaml` under `wasm_reagents.<reag
 
 | Configured field | Effect | Purpose |
 | --- | --- | --- |
-| `effect: pure` | pure | Deterministic WASI computation; requires no standing grant. |
+| `effect: pure` | pure | Deterministic WASI computation; requires no standing grant and spends no mana. Only in a sealed sandbox: with `preopen_dirs` or a custom `runtime`, a tool declared `pure` is treated as `write`. |
 | `effect: read` | read | Read-only WASI tool; requires an unscoped grant. |
 | `effect: write` *(default)* | write | Mutating WASI tool; requires an unscoped grant, simulated in `--simulate`/`--replay`. |
 

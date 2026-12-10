@@ -35,4 +35,25 @@ Add a `data.filter` step (`predicate: "trim(item) != '' and not starts_with(trim
 
 </details>
 
+## What mana prices
+
+Mana prices inference and contact with the world: model `requests`, `tokens` and `cost`, and `tool_calls` for operations that read or write (verifications count too). Pure code is free. A `data.*` step spends no `tool_calls` and no `items`, wherever it runs: inside `data.map`, `data.filter` and `data.fold`, inside `each`, `if`, `fallback` and `finally`, and inside child rituals. No declared price (`costs:`) or pool applies to it. That is why this trial's fix works: filtering in pure code costs nothing, and only the model calls that remain spend.
+
+An `each` iteration spends an item only when its body can do something that is not pure (a model step, an operation that is not pure, or a child ritual that is not wholly pure). The effect listing says which, on the `each` itself:
+
+```console
+  triaged                                pure              each · deterministic
+                                         ↳ each iteration spends one item
+```
+
+Pure work is still bounded. `mana.time` applies to everything, pure work included. With no `mana.time`, a loop with a pure body is bounded by what it records: its results, and those of every loop nested inside it, may not pass `limits.data_bytes` (1 MiB by default). Past that the run stops as `invalid` and says so; set `mana.time`, raise `limits.data_bytes` in `config.yaml`, or narrow the list first. Each `data.*` value is capped by `limits.data_bytes` too.
+
+A Wasm tool counts as pure only in a sealed sandbox: the default `wasmtime` runner with no `preopen_dirs`. Declared `pure` with host access, it is treated as a write and spends like one.
+
+When a run is exhausted, its message names the top spenders, by step:
+
+```text
+mana exhausted: tool call limit reached (60); most spent by checks/on_disk (23), meta (1)
+```
+
 Next: [Trial 5: Holds](05-holds.md).

@@ -85,6 +85,7 @@
                 finally_report: None,
                 input_tainted: HashSet::new(),
                 output_model_tainted: false,
+                pure_loops: Vec::new(),
             }
         }
 
@@ -943,12 +944,12 @@ return: {kept: "${steps.kept.output}"}
             ..Default::default()
         };
         run.meters.push(Arc::new(Meter::new(&limit)));
-        assert!(run.admit_tools(2).is_err());
+        assert!(run.admit_tools(2, "s").is_err());
         assert_eq!(run.meters[0].tool_calls.load(Ordering::SeqCst), 0);
-        run.admit_tools(1).unwrap();
-        assert!(run.admit_tools(1).is_err());
-        run.admit_item().unwrap();
-        assert!(run.admit_item().is_err());
+        run.admit_tools(1, "s").unwrap();
+        assert!(run.admit_tools(1, "s").is_err());
+        run.admit_item("s").unwrap();
+        assert!(run.admit_item("s").is_err());
     }
 
     #[test]
@@ -1228,30 +1229,31 @@ return: {kept: "${steps.kept.output}"}
             .collect();
         assert_eq!(outs, vec![10, 20, 30, 40]);
 
-        // Atomic limit: 4 items with parallel=4 and tool_calls=2 must never exceed 2 tool calls.
+        // The pure body spent nothing.
+        assert_eq!(run.meters[0].tool_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(run.meters[0].items.load(Ordering::SeqCst), 0);
+
+        // Atomic limit: 4 model items with parallel=4 and items=2 must never
+        // pass 2 items or 2 requests.
         let capped = definition(json!({
-            "ritual": "par-cap",
-            "reagents": {"data": {"select": ["arithmetic"]}},
-            "mana": {"requests": 0, "tool_calls": 2, "time": "10s"},
+            "ritual": "par-cap", "model": "mock/keyword",
+            "mana": {"requests": 2, "items": 2, "time": "10s"},
             "steps": [{
                 "id": "batch",
                 "each": "x in [1, 2, 3, 4]",
                 "parallel": 4,
-                "steps": [{
-                    "id": "mul",
-                    "operation": "data.arithmetic",
-                    "arguments": {"left": "${x}", "right": 10, "operator": "multiply"}
-                }]
+                "steps": [{"id": "say", "model": {"prompt": "your receipt ${x}"}}]
             }]
         }));
         let mut run2 = f.run(capped, None);
         let fin2 = run2.execute();
         assert_eq!(fin2.outcome, Outcome::Exhausted);
-        assert!(run2.meters[0].tool_calls.load(Ordering::SeqCst) <= 2);
+        assert!(run2.meters[0].items.load(Ordering::SeqCst) <= 2);
+        assert!(run2.meters[0].requests.load(Ordering::SeqCst) <= 2);
     }
 
     #[test]
-    fn retry_consumes_mana_and_fallback_recovers_after_exhausting_retries() {
+    fn pure_retries_are_free_and_fallback_recovers_after_exhausting_retries() {
         let f = Fixture::new();
         let def = definition(json!({
             "ritual": "retry-fb",
@@ -1274,8 +1276,8 @@ return: {kept: "${steps.kept.output}"}
         let fin = run.execute();
         assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
         assert_eq!(fin.result["val"], json!(42));
-        // 3 attempts (1 + retry 2) + 1 fallback step = 4 tool calls.
-        assert_eq!(run.meters[0].tool_calls.load(Ordering::SeqCst), 4);
+        // 3 attempts (1 + retry 2) and the fallback are all pure: no tool calls.
+        assert_eq!(run.meters[0].tool_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2015,4 +2017,236 @@ return:
                 );
             }
         }
+    }
+
+    // ---------------------------------------------- pure steps spend no mana
+
+    fn spent(run: &Run) -> (u64, u64, u64) {
+        let m = &run.meters[0];
+        (
+            m.tool_calls.load(Ordering::SeqCst),
+            m.items.load(Ordering::SeqCst),
+            m.requests.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn pure_steps_spend_no_tool_calls_or_items_anywhere() {
+        let f = Fixture::new();
+        let child = definition(json!({
+            "ritual": "pure-child", "mana": {"requests": 0},
+            "steps": [{"id": "c", "operation": "data.trim", "arguments": {"text": " c "}},
+                      {"id": "cl", "each": "z in [1, 2]",
+                       "steps": [{"id": "cz", "operation": "data.arithmetic", "arguments": {"left": "${z}", "right": 1, "operator": "add"}}]}],
+            "finally": [{"id": "cf", "operation": "data.trim", "arguments": {"text": " f "}}],
+            "return": {"c": "${steps.c.output}"},
+        }));
+        f.save(&child);
+        // Every ceiling at zero: any spend at all would exhaust the run.
+        let def = definition(json!({
+            "ritual": "all-pure",
+            "mana": {"requests": 0, "tool_calls": 0, "items": 0, "time": "30s"},
+            "steps": [
+                {"id": "t", "operation": "data.trim", "arguments": {"text": " a "}},
+                {"id": "dec", "operation": "data.decode_result", "arguments": {"text": "no result here"}},
+                {"id": "doubled", "operation": "data.map", "arguments": {"values": [1, 2, 3],
+                    "operation": "data.arithmetic", "arguments": {"left": "${item}", "right": 2, "operator": "multiply"}}},
+                {"id": "big", "operation": "data.filter", "arguments": {"values": [1, 5, 9], "predicate": "item > 2"}},
+                {"id": "sum", "operation": "data.fold", "arguments": {"values": [1, 2, 3], "initial": 0,
+                    "operation": "data.arithmetic", "arguments": {"left": "${acc}", "right": "${item}", "operator": "add"}}},
+                {"id": "gate", "if": "true",
+                 "then": [{"id": "inside_if", "operation": "data.trim", "arguments": {"text": " b "}}]},
+                {"id": "parsed", "operation": "data.parse_json", "arguments": {"text": "not json"}, "retry": 2,
+                 "fallback": [{"id": "fb", "operation": "data.arithmetic", "arguments": {"left": 40, "right": 2, "operator": "add"}}]},
+                {"id": "outer", "each": "x in [1, 2, 3]", "parallel": 2,
+                 "steps": [
+                    {"id": "xs", "operation": "data.arithmetic", "arguments": {"left": "${x}", "right": 1, "operator": "add"}},
+                    {"id": "kid", "ritual": "pure-child", "version": 1},
+                    {"id": "inner", "each": "y in [1, 2]",
+                     "steps": [{"id": "ys", "operation": "data.trim", "arguments": {"text": " y "}}]}]}
+            ],
+            "finally": [{"id": "fin", "operation": "data.trim", "arguments": {"text": " z "}}],
+            "return": {"doubled": "${steps.doubled.output}", "sum": "${steps.sum.output}", "fb": "${steps.parsed.output}"},
+        }));
+        let mut run = f.run(def, None);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?}", fin.error);
+        assert_eq!(fin.result["doubled"], json!([2, 4, 6]));
+        assert_eq!(fin.result["sum"], json!(6));
+        assert_eq!(fin.result["fb"], json!(42));
+        assert_eq!(spent(&run), (0, 0, 0));
+    }
+
+    #[test]
+    fn work_that_is_not_pure_still_spends_wherever_it_hides() {
+        let f = Fixture::new();
+        // lot.draw draws entropy: not pure, even under an `if` in a loop.
+        let def = definition(json!({
+            "ritual": "hidden-draw", "mana": {"requests": 0, "tool_calls": 10, "items": 10, "time": "30s"},
+            "steps": [{"id": "loop", "each": "x in [1, 2]", "steps": [
+                {"id": "gate", "if": "true", "then": [
+                    {"id": "pick", "operation": "lot.draw", "arguments": {"from": [1, 2], "count": 1}}]}]}],
+        }));
+        let mut run = f.run(def, None);
+        run.execute();
+        let (tools, items, _) = spent(&run);
+        assert_eq!((tools, items), (2, 2), "each draw and each iteration spends");
+
+        // A collection whose inner operation is not data.* is refused, not free.
+        let def = definition(json!({
+            "ritual": "map-draw", "mana": {"requests": 0, "tool_calls": 10, "time": "30s"},
+            "steps": [{"id": "m", "operation": "data.map", "arguments": {"values": [1],
+                "operation": "lot.draw", "arguments": {"from": [1, 2], "count": 1}}}],
+        }));
+        let mut run = f.run(def, None);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Invalid, "{:?}", fin.error);
+        let error = fin.error.unwrap_or_default();
+        assert!(error.contains("only data operations"), "{error}");
+    }
+
+    #[test]
+    fn a_pure_loop_around_a_child_that_is_not_pure_charges_every_ancestor() {
+        let f = Fixture::new();
+        let child = definition(json!({
+            "ritual": "drawing-child", "model": "mock/keyword",
+            "steps": [{"id": "pure_part", "operation": "data.trim", "arguments": {"text": " c "}},
+                      {"id": "ask", "model": {"prompt": "your receipt"}},
+                      {"id": "pick", "operation": "lot.draw", "arguments": {"from": [1, 2], "count": 1}}],
+        }));
+        f.save(&child);
+        let def = definition(json!({
+            "ritual": "pure-looking", "mana": {"requests": 10, "tool_calls": 10, "items": 10, "time": "30s"},
+            "steps": [{"id": "loop", "each": "x in [1, 2, 3]", "steps": [
+                {"id": "t", "operation": "data.trim", "arguments": {"text": " a "}},
+                {"id": "kid", "ritual": "drawing-child", "version": 1}]}],
+        }));
+        let mut run = f.run(def, None);
+        // An ancestor above the root, as a caller's meter would be.
+        let ancestor = Arc::new(Meter::new(&ritual::Mana { tool_calls: Some(2), ..Default::default() }));
+        run.meters.push(ancestor.clone());
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Exhausted, "{:?}", fin.error);
+        assert_eq!(ancestor.tool_calls.load(Ordering::SeqCst), 2);
+        let (tools, items, requests) = spent(&run);
+        assert_eq!(tools, 2, "the child's draws reach the parent's meter");
+        assert_eq!(items, 3, "the body calls a child that is not pure, so iterations spend");
+        assert_eq!(requests, 3);
+    }
+
+    #[test]
+    fn pure_loops_are_bounded_by_the_data_limit_when_nothing_else_is_set() {
+        let f = Fixture::new();
+        let list: Vec<u64> = (0..10_000).collect();
+        let each = |var: &str| format!("{var} in {}", serde_json::to_string(&list).unwrap());
+        let def = definition(json!({
+            "ritual": "pure-forever", "mana": {"requests": 0},
+            "steps": [{"id": "outer", "each": each("x"), "steps": [
+                {"id": "inner", "each": each("y"), "steps": [
+                    {"id": "add", "operation": "data.arithmetic", "arguments": {"left": "${x}", "right": "${y}", "operator": "add"}}]}]}],
+        }));
+        let started = Instant::now();
+        let mut run = f.run(def, None);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Invalid, "{:?}", fin.error);
+        let error = fin.error.unwrap_or_default();
+        assert!(error.contains("limits.data_bytes") && error.contains("pure body"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(120));
+        assert_eq!(spent(&run), (0, 0, 0));
+    }
+
+    #[test]
+    fn pure_loops_stop_at_the_time_limit() {
+        let f = Fixture::new();
+        let list: Vec<u64> = (0..10_000).collect();
+        let each = |var: &str| format!("{var} in {}", serde_json::to_string(&list).unwrap());
+        let def = definition(json!({
+            "ritual": "pure-timed", "mana": {"requests": 0, "time": "200ms"},
+            "steps": [{"id": "outer", "each": each("x"), "keep": [], "steps": [
+                {"id": "inner", "each": each("y"), "keep": [], "steps": [
+                    {"id": "add", "operation": "data.arithmetic", "arguments": {"left": "${x}", "right": "${y}", "operator": "add"}}]}]}],
+        }));
+        let mut run = f.run(def, None);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Exhausted, "{:?}", fin.error);
+        assert!(fin.error.unwrap_or_default().contains("time limit"));
+    }
+
+    #[test]
+    fn an_exhausted_run_names_what_spent_its_budget() {
+        let f = Fixture::new();
+        let draw = |id: &str| json!({"id": id, "operation": "lot.draw", "arguments": {"from": [1, 2], "count": 1}});
+        let def = definition(json!({
+            "ritual": "spenders", "mana": {"requests": 0, "tool_calls": 3, "time": "30s"},
+            "steps": [draw("meta"),
+                      {"id": "free", "operation": "data.trim", "arguments": {"text": " a "}},
+                      {"id": "checks", "each": "p in [1, 2, 3]", "steps": [draw("on_disk")]}],
+        }));
+        let mut run = f.run(def, None);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Exhausted, "{:?}", fin.error);
+        let error = fin.error.unwrap_or_default();
+        assert!(
+            error.contains("tool call limit reached (3); most spent by checks/on_disk (2), meta (1)"),
+            "{error}"
+        );
+
+        let def = definition(json!({
+            "ritual": "askers", "model": "mock/keyword", "mana": {"requests": 2},
+            "steps": [{"id": "loop", "each": "x in [1, 2, 3]", "steps": [{"id": "ask", "model": {"prompt": "hi"}}]}],
+        }));
+        let mut run = f.run(def, None);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Exhausted);
+        assert!(fin.error.unwrap_or_default().contains("request limit of 2 reached; most spent by loop/ask (2)"));
+    }
+
+    #[test]
+    fn spender_sites_drop_loop_indices_only() {
+        assert_eq!(super::spender_site("checks[12]/on_disk"), "checks/on_disk");
+        assert_eq!(super::spender_site("a[0]/b[3]/c"), "a/b/c");
+        assert_eq!(super::spender_site("call>#2:x[y]"), "call>#2:x[y]");
+    }
+
+    #[test]
+    fn a_wasm_tool_is_free_only_in_a_sealed_sandbox() {
+        let sha = "0".repeat(64);
+        let f = Fixture::with_config(&format!(
+            "wasm_reagents:
+  sealed:
+    module: /nonexistent.wasm
+    sha256: '{sha}'
+    tools:
+      calc: {{effect: pure}}
+  dirs:
+    module: /nonexistent.wasm
+    sha256: '{sha}'
+    preopen_dirs: [ROOT/work]
+    tools:
+      calc: {{effect: pure}}
+  runner:
+    module: /nonexistent.wasm
+    sha256: '{sha}'
+    runtime: /usr/local/bin/my-runner
+    tools:
+      calc: {{effect: pure}}
+costs:
+  dirs.calc: \"$1\"
+"
+        ));
+        let cfg = &f.core.cfg;
+        assert!(super::op_is_pure(cfg, "sealed.calc"));
+        assert!(super::op_is_pure(cfg, "data.trim"));
+        for op in ["dirs.calc", "runner.calc"] {
+            assert!(!super::op_is_pure(cfg, op), "{op} reaches the host");
+            let (reagent, tool) = op.split_once('.').unwrap();
+            let meta = crate::reagent::tool_meta(Some(cfg), reagent, tool).unwrap();
+            assert_eq!(meta.effect, "write", "{op}: an unsealed `pure` fails closed");
+        }
+        // Not pure, so its declared price applies.
+        let def = definition(json!({"ritual": "priced-dirs", "mana": {"requests": 0, "cost": "$0.50"},
+            "steps": [{"id": "c", "operation": "dirs.calc", "arguments": {}}]}));
+        let run = f.run(def, None);
+        let refused = run.charge_price("c", "dirs.calc", &json!({})).unwrap_err();
+        assert!(matches!(refused, Fail::Exhausted(_)), "{refused:?}");
     }

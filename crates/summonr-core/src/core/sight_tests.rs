@@ -17,10 +17,12 @@ fn sight_home(name: &str, mana: Value, pad: usize) -> (Home, PathBuf) {
     let dir = h.root.join("scans");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.png"), PNG_1X1).unwrap();
+    std::fs::write(dir.join("pad.png"), PNG_1X1).unwrap();
     let root = dir.to_string_lossy().into_owned();
     let mut steps = vec![json!({"id":"page","operation":"sight.read_image","arguments":{"root":&root,"path":"a.png"}})];
     for i in 0..pad {
-        steps.push(json!({"id":format!("n{i}"),"operation":"data.arithmetic","arguments":{"left":i,"right":1,"operator":"add"}}));
+        // Pure steps spend no tool calls, so the padding reads the world.
+        steps.push(json!({"id":format!("n{i}"),"operation":"sight.read_image","arguments":{"root":&root,"path":"pad.png"}}));
     }
     steps.push(json!({"id":"look","model":{"prompt":"what is this","images":["${steps.page.output}"]}}));
     h.inscribe_def(
@@ -141,6 +143,7 @@ fn revive_never_adopts_a_fallback_made_handle() {
     let dir = h.root.join("scans");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.png"), PNG_1X1).unwrap();
+    std::fs::write(dir.join("pad.png"), PNG_1X1).unwrap();
     let root = dir.to_string_lossy().into_owned();
     // The read fails (no such file); its model fallback forges a handle for
     // the real a.png. tool_calls 2 lets the read and n0 run, then n1 exhausts.
@@ -154,8 +157,8 @@ fn revive_never_adopts_a_fallback_made_handle() {
         "steps":[
             {"id":"page","operation":"sight.read_image","arguments":{"root":&root,"path":"missing.png"},
              "fallback":[{"id":"fake","model":{"prompt":"make a handle","schema":forge_schema}}]},
-            {"id":"n0","operation":"data.arithmetic","arguments":{"left":1,"right":1,"operator":"add"}},
-            {"id":"n1","operation":"data.arithmetic","arguments":{"left":2,"right":1,"operator":"add"}},
+            {"id":"n0","operation":"sight.read_image","arguments":{"root":&root,"path":"pad.png"}},
+            {"id":"n1","operation":"sight.read_image","arguments":{"root":&root,"path":"pad.png"}},
             {"id":"look","model":{"prompt":"what is this","images":["${steps.page.output}"]}}
         ],
         "return":{"seen":"${steps.look.output}"}

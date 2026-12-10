@@ -3551,6 +3551,8 @@ mod pool_tests;
 #[cfg(test)]
 mod priced_op_tests;
 #[cfg(test)]
+mod pure_mana_tests;
+#[cfg(test)]
 mod petition_ttl_tests;
 #[cfg(test)]
 mod robustness_tests;

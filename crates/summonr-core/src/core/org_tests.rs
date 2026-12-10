@@ -638,6 +638,7 @@ fn narrowed_parent_stops_running_familiar() {
         finally_report: None,
         input_tainted: HashSet::new(),
         output_model_tainted: false,
+        pure_loops: Vec::new(),
     };
 
     let finished = run.execute();

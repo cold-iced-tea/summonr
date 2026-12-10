@@ -1235,9 +1235,11 @@ impl V<'_, '_> {
                     self.vars.pop();
                     self.vars.pop();
                 }
-                notes.push(format!("pure collection body: data.{inner}; each item consumes item and tool-call mana"));
+                notes.push(format!("pure collection body: data.{inner}; spends no mana"));
             }
         }
+        // A verification reads the world even when the step itself is pure.
+        let mut verify_read: Option<String> = None;
         if let Some(v) = &s.verify {
             let obs_schema = self.context.catalog.input_schema(&v.observe);
             if obs_schema.is_some() {
@@ -1300,7 +1302,10 @@ impl V<'_, '_> {
                         Some(_) if !self.def.requires.iter().any(|r| r.reagent == vr && r.action == vt) => self.errors.push(format!(
                             "step {at}: verify uses `{}` but no entry under `requires` declares it", v.observe
                         )),
-                        Some(_) => notes.push(format!("observed afterward by {}", v.observe)),
+                        Some(_) => {
+                            notes.push(format!("observed afterward by {}", v.observe));
+                            verify_read = Some(v.observe.clone());
+                        }
                         None => self.errors.push(format!("step {at}: verify tool `{}` does not exist", v.observe)),
                     }
                 }
@@ -1450,6 +1455,7 @@ impl V<'_, '_> {
         if s.unbound {
             notes.push("unbound petition allowed when the target has no binding".into());
         }
+        let pure_step = effect == "pure";
         self.effects.push(Effect {
             step: at.into(),
             kind: "operation".into(),
@@ -1460,6 +1466,18 @@ impl V<'_, '_> {
             open_target: s.open_target,
             notes,
         });
+        if let (true, Some(observe)) = (pure_step, verify_read) {
+            self.effects.push(Effect {
+                step: at.into(),
+                kind: "verify".into(),
+                what: observe,
+                effect: "read".into(),
+                determinism: "deterministic over live state".into(),
+                unbound: false,
+                open_target: false,
+                notes: vec!["verifies a pure step; spends a tool call".into()],
+            });
+        }
         coalesced.unwrap_or_else(|| {
             self.context
                 .catalog
@@ -1864,8 +1882,28 @@ impl V<'_, '_> {
             source.with_id(dep_id)
         });
         self.vars.push((var, item_ty, item_source));
+        let body_from = self.effects.len();
         self.steps(body, at);
         self.vars.pop();
+        // Decided from the body, children included: an iteration spends an
+        // item only when the body can do something that is not pure.
+        let pure_body = self.effects[body_from..]
+            .iter()
+            .all(|e| e.kind != "model" && e.effect == "pure");
+        self.effects.insert(body_from, Effect {
+            step: at.into(),
+            kind: "each".into(),
+            what: "each".into(),
+            effect: "pure".into(),
+            determinism: "deterministic".into(),
+            unbound: false,
+            open_target: false,
+            notes: vec![if pure_body {
+                "pure body: spends no items; bounded by mana.time, or without it by limits.data_bytes on its results".into()
+            } else {
+                "each iteration spends one item".into()
+            }],
+        });
         let body_all = self.ids.pop().unwrap_or_default();
         let loop_source = Source::combine(
             source_dependency,

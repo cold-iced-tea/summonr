@@ -71,6 +71,8 @@ $ summonr inscribe morning-brief.yaml --replace
 Inscribed morning-brief as version 4.
   hash       1df8801b96f2ef29356a4ea935dbe10b8400c2b0269bff511a35db831343dc0d
   files                                  read              file.list · deterministic over live state
+  triaged                                pure              each · deterministic
+                                         ↳ each iteration spends one item
   triaged/body                           read              file.read_text · deterministic over live state
   triaged/classify                       read              gemma/local-worker · probabilistic
                                          ↳ output is a model's claim; its structure is checked
@@ -85,6 +87,8 @@ $ summonr rehearse morning-brief
   attunement triaged/classify through gemma/local-worker · undeclared
 * EFFECTS
   files                                  read              file.list · deterministic over live state
+  triaged                                pure              each · deterministic
+                                         ↳ each iteration spends one item
   triaged/body                           read              file.read_text · deterministic over live state
   triaged/classify                       read              gemma/local-worker · probabilistic
                                          ↳ output is a model's claim; its structure is checked
