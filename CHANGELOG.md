@@ -20,7 +20,9 @@ All notable changes to Summonr are documented in this file.
 - **Writes that depend on an abstention are held** for the owner under any approval floor, `never` included (`held_by: unknown`): a write that reads a loop's `counts` or `values` after an item abstained, a write in a branch chosen by such a value, a child ritual called from one or given one as an argument, every later write in a scope once a step there has read such a value, and after revive. Inside the `unknown:` branch of a condition that read every step which abstained in the scope, a write is held instead of denied.
 - Run records carry `held` (pending petition ids) and `abstained`.
 - **Rites:** a stage whose run ends `held` fails the stage, and its pending petitions go `stale` with it (such a stage used to complete with its write still pending).
-- MCP `get_record` reads the record as the agent, so what an abstained step said is withheld there.
+- MCP `get_record` reads the record as the agent, so what an abstained step said is withheld there. `call_pact` and `check_pact_call` list the callee's held writes under `held`.
+- `- assert:` on a condition that reads withheld output ends `invalid`.
+- Proposals, experiments and transmutation count a `held` run where they counted a `returned` one.
 
 - **Expression basics.** Expressions (`if:`, `assert:`, `abstain_if:`, `data.filter` predicates) gain list literals (`steps.x != []`, capped by `limits.data_bytes`), `in` and `not in` (`item.kind in ["bug", "bypass"]`; substring on strings), `+` for joining strings (`"|" + item + "|" in params.files`, capped by `limits.data_bytes`), and `count(x)` (as `data.count`). All four are statically typed. Existing rituals compile unchanged, with the same hashes.
   - New pure operations `data.value` (return a value as written; replaces `data.select` with `condition: true` and `data.get` with `path: ""`) and `data.path_parts` (`{parent, leaf, segments}` of a slash path, text only). `data.slice` `end` is optional and defaults to the list's length.

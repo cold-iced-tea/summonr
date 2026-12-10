@@ -91,6 +91,7 @@
                 steps_nesting: 0,
                 output_model_tainted: false,
                 body_abstained: false,
+                body_abstain_marked: false,
                 input_abstain: HashSet::new(),
                 abstain_control: false,
                 abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1085,6 +1086,10 @@ return: {kept: "${steps.kept.output}"}
         let map: BTreeMap<String, Value> = BTreeMap::from([
             ("top#ask".to_string(), json!({"status": "abstained", "kind": "model", "output": {"category": "injected"}})),
             ("top#plain".to_string(), json!({"status": "returned", "kind": "pure", "output": "kept"})),
+            ("top#picked".to_string(), json!({"status": "returned", "kind": "pure", "output":
+                {"item": "sender-chosen", "status": "abstained", "error": null,
+                 "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},
+                 "effects": [], "interrupted": false}})),
             ("top#done".to_string(), json!({"status": "returned", "kind": "each", "output": [
                 {"item": "sender-chosen", "status": "abstained", "error": null,
                  "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},

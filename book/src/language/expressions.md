@@ -105,7 +105,7 @@ A reference to output that an abstention [withheld](outcomes.md#what-an-abstenti
 | `if:` with an `unknown:` branch | runs that branch |
 | `if:` without one | the frame stops; `compile` refuses it |
 | `abstain_if:` | abstains |
-| `- assert:` | the assertion does not pass |
+| `- assert:` | the assertion does not pass: the frame ends `invalid` |
 
 Two functions take a condition and give a plain boolean:
 

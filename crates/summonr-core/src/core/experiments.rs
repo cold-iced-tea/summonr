@@ -103,7 +103,8 @@ impl Core {
                     let rec = self.summon(&summon_id)?;
                     let cost_microusd = rec["cost_microusd"].as_u64().unwrap_or(0);
                     let (petitions, retries) = self.summon_transaction_metrics(&summon_id)?;
-                    let validation_failures = u64::from(fin.outcome.as_str() != "returned");
+                    // `held` is a finished run with a write waiting for approval.
+                    let validation_failures = u64::from(!matches!(fin.outcome.as_str(), "returned" | "held"));
                     let shadow_cost_microusd = self
                         .cfg
                         .shadow_costs

@@ -371,6 +371,24 @@ fn slice_utf8(s: &str, offset: usize, limit: usize) -> (usize, usize, Option<usi
     (start, total, next, &s[start..end])
 }
 
+/// A pact call's status with the writes its callee left waiting for the
+/// other side's owner: `held` lists their petition ids there.
+fn with_remote_holds(mut status: Value) -> Value {
+    let held: Vec<Value> = status["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["data"]["held"].as_array())
+        .flatten()
+        .cloned()
+        .collect();
+    if !held.is_empty() {
+        status["held"] = json!(held);
+        status["next"] = json!("The callee's run left actions held for approval by its owner. Nothing held was applied; do not retry.");
+    }
+    status
+}
+
 pub fn compact(d: &Value) -> Value {
     let running = d["status"] != "ended";
     let mana_def = &d["mana"];
@@ -789,12 +807,14 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             let wait_ms = args["wait_seconds"].as_u64().unwrap_or(60).min(300) * 1000;
             let mut status = client.call("pact_call_status", json!({"pact": text("pact"), "call": started["call"], "wait_ms": wait_ms, "caller": "agent"}))?;
             status["note"] = json!("Held actions and acceptance are decided by the owner of this core (summonr petition permit/deny, summonr pact accept/reject).");
-            Ok(status)
+            Ok(with_remote_holds(status))
         }
-        "check_pact_call" => client.call(
-            "pact_call_status",
-            json!({"pact": text("pact"), "call": args["call"], "wait_ms": args["wait_seconds"].as_u64().unwrap_or(0).min(300) * 1000, "caller": "agent"}),
-        ),
+        "check_pact_call" => client
+            .call(
+                "pact_call_status",
+                json!({"pact": text("pact"), "call": args["call"], "wait_ms": args["wait_seconds"].as_u64().unwrap_or(0).min(300) * 1000, "caller": "agent"}),
+            )
+            .map(with_remote_holds),
         "compile_ritual" => {
             let compiled = client.call("compile", json!({"definition": args["definition"]}))?;
             let mut out = json!({

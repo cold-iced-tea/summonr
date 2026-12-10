@@ -323,8 +323,9 @@ impl Core {
                     // a write for a stage recorded as failed, or sit beside
                     // the petition of a later run of the stage.
                     let mut cancelled = Vec::new();
-                    if outcome == "held" {
-                        let reason = json!({"reason": format!("rite `{id}` stage `{sid}` failed: its run ended held")}).to_string();
+                    // Also for a run that held a write and then failed.
+                    {
+                        let reason = json!({"reason": format!("rite `{id}` stage `{sid}` failed: its run ended {outcome}")}).to_string();
                         for pid in self.pending_held_writes(&summon_id) {
                             self.persisted(self.db.lock().unwrap().execute(
                                 "UPDATE petitions SET status='stale', decided=?2, result=?3 WHERE id=?1 AND status='pending'",

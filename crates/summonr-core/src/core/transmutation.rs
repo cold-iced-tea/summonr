@@ -145,7 +145,7 @@ impl Core {
             .prepare(
                 "SELECT inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended
                  FROM summons
-                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome='returned' AND parent IS NULL
+                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL
                  ORDER BY ended DESC, id DESC
                  LIMIT ?3",
             )

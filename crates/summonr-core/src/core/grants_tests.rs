@@ -3733,8 +3733,10 @@ fn abstention_holds_nothing_it_does_not_reach() {
 
     // A later item, and a later write that does not read the loop, are
     // applied under a `never` floor as before.
+    // The loop keeps going past a failed item, so that it finished says
+    // nothing about how its items ended.
     let ended = abstain_flow_run(&home, "independent-items", root, json!({"steps": [
-        {"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
+        {"id": "loop", "each": "t in [\"a\", \"b\"]", "on_failure": "continue", "steps": [
             {"id": "ask", "model": {"prompt": "${t}", "abstain_if": "t == 'a'"}},
             {"if": "steps.ask.status != 'abstained'", "then": [
                 {"id": "w1", "operation": "file.write_text",
@@ -3748,6 +3750,25 @@ fn abstention_holds_nothing_it_does_not_reach() {
     assert_eq!(std::fs::read_to_string(dir.join("item-b.txt")).unwrap(), "literal", "{ended}");
     assert_eq!(std::fs::read_to_string(dir.join("after.txt")).unwrap(), "literal", "{ended}");
     assert_eq!(pending_petitions(&home), 0);
+
+    // A loop that stops on a failed item finished only because of how its
+    // items ended: an item that abstains instead of failing an assertion
+    // must not let the write after the loop through unseen.
+    let ended = abstain_flow_run(&home, "stopping-loop", root, json!({"steps": [
+        {"id": "loop", "each": "t in [\"a\"]", "steps": [
+            {"id": "ask", "model": {"prompt": "${t}", "abstain_if": "t == 'a'"}},
+            {"if": "steps.ask.status != 'abstained'", "then": [
+                {"id": "stop", "operation": "data.parse_json", "arguments": {"text": "not json"}},
+            ]},
+        ]},
+        withheld_write(root, "w2", "after-stopping.txt"),
+    ]}));
+    assert_eq!(ended["outcome"], "held", "{ended}");
+    assert!(!dir.join("after-stopping.txt").exists(), "{ended}");
+    assert_eq!(pending_held_by(&home), vec![json!(["unknown"])]);
+    let held: Vec<String> = home.call("petitions", json!({"status": "pending"})).unwrap().as_array().unwrap()
+        .iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+    home.call("petition_decide", json!({"permit": false, "ids": held})).unwrap();
 
     // No abstention at all: a model-dependent write under `never` applies.
     let ended = abstain_flow_run(&home, "no-abstention", root, json!({"steps": [
@@ -3935,4 +3956,35 @@ fn an_abstained_item_that_then_fails_keeps_nothing() {
     let partial = ended["result"].to_string();
     assert!(partial.contains("loop"), "{ended}");
     assert!(!partial.contains("sender-chosen") && !partial.contains("produced-before"), "{partial}");
+}
+
+#[test]
+fn an_assertion_that_cannot_be_decided_is_invalid() {
+    let home = Home::new("");
+    let dir = home.root.join("assert-unknown");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let ended = abstain_flow_run(&home, "assert-on-withheld", root, json!({"steps": [
+        withheld_ask(),
+        {"assert": "steps.ask.output.category == 'safe'"},
+    ]}));
+    assert_eq!(ended["outcome"], "invalid", "{ended}");
+    assert!(ended.to_string().contains("could not be decided"), "{ended}");
+    assert_no_abstained_output(&ended, "an undecided assertion");
+}
+
+#[test]
+fn a_brief_record_says_what_is_held_and_whether_the_run_abstained() {
+    let home = Home::new("");
+    let dir = home.root.join("brief-held");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let ended = abstain_flow_run(&home, "brief-held", root, json!({"steps": [
+        one_abstains_loop(),
+        {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "brief.txt")]},
+    ]}));
+    let brief = home.call("get", json!({"summon": ended["id"], "brief": true})).unwrap();
+    assert_eq!(brief["outcome"], "held", "{brief}");
+    assert_eq!(brief["held"].as_array().unwrap().len(), 1, "{brief}");
+    assert_eq!(brief["abstained"], false, "{brief}");
 }

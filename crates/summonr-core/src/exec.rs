@@ -568,6 +568,8 @@ pub struct Run {
     pub output_model_tainted: bool,
     /// A step in this run's body abstained, whatever the run's outcome.
     pub(crate) body_abstained: bool,
+    /// The body's own frame ended marked as depending on an abstention.
+    pub(crate) body_abstain_marked: bool,
     /// Input names passed from a parent ritual with abstain-dependent values.
     pub(crate) input_abstain: HashSet<String>,
     /// This run was called from a branch or loop that depends on an
@@ -891,6 +893,7 @@ impl Run {
             steps_nesting: self.steps_nesting,
             output_model_tainted: false,
             body_abstained: false,
+            body_abstain_marked: false,
         }
     }
 
@@ -999,6 +1002,7 @@ impl Run {
             Err(e) => (None, Err(Fail::Failed(e))),
         };
         self.body_abstained = scope.frames[0].abstained;
+        self.body_abstain_marked = scope.frames[0].abstain_sticky;
         let fin = self.finish_main(ran, &scope);
         let ret_raw = Value::Object(
             self.def
@@ -1070,11 +1074,17 @@ impl Run {
                         result,
                         error: None,
                     },
-                    Err(e) => Finished {
-                        outcome: Outcome::Failed,
-                        result: json!({"partial": partial}),
-                        error: Some(format!("return value: {e}")),
-                    },
+                    Err(e) => {
+                        if scope.take_withheld().is_some() {
+                            // A withheld read: `finally` runs marked.
+                            self.mark_abstain_work();
+                        }
+                        Finished {
+                            outcome: Outcome::Failed,
+                            result: json!({"partial": partial}),
+                            error: Some(format!("return value: {e}")),
+                        }
+                    }
                 }
             }
             Err(f) => Finished {
@@ -1290,6 +1300,9 @@ impl Run {
                             parent.note_abstained();
                             parent.abstain_unrecorded |= ran.is_err();
                         }
+                        // What the fallback read decided whether it, and so
+                        // the step, got through.
+                        scope.frames.last_mut().unwrap().abstain_sticky |= frame.abstain_sticky;
                         ran?;
                         let last_out = fallback
                             .last()
@@ -1301,7 +1314,7 @@ impl Run {
                             output: last_out,
                             abstained: frame.abstained,
                             model_tainted: failure_tainted || !frame.model_tainted_steps.is_empty(),
-                            abstain_marked: failure_abstain || frame.abstained || !frame.abstain_steps.is_empty(),
+                            abstain_marked: failure_abstain || frame.abstained || frame.abstain_sticky || !frame.abstain_steps.is_empty(),
                         });
                     }
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1504,6 +1517,13 @@ impl Run {
                         (ritual::Truth::Unknown, Some(branch)) => ("unknown", branch),
                         // Neither branch may run on a condition that was
                         // not decided: the frame stops here.
+                        // An assertion that cannot be decided does not pass.
+                        (ritual::Truth::Unknown, None) if is_desugared_assert(s) => {
+                            return Err(Fail::Invalid(format!(
+                                "assertion `{}` could not be decided: it reads output that an abstention withheld",
+                                s.condition_source
+                            )));
+                        }
                         (ritual::Truth::Unknown, None) => {
                             return Err(Fail::Withheld(format!(
                                 "`{}` is unknown: it reads output that an abstention withheld, and this `if` has no `unknown:` branch",
@@ -2549,6 +2569,7 @@ impl Run {
             abstain_control: scope.is_abstain_control() || s.arguments.values().any(|raw| scope.value_is_abstain_marked(raw)),
             output_model_tainted: false,
             body_abstained: false,
+            body_abstain_marked: false,
             ..self.fork_worker()
         };
         self.core.emit_with(
@@ -2569,6 +2590,9 @@ impl Run {
         let child_tainted = run.output_model_tainted;
         // Recorded where it happens: a child that abstains and then fails
         // still abstained.
+        // A child that got through on something that depended on an
+        // abstention: that the caller goes on depends on it too.
+        scope.frames.last_mut().unwrap().abstain_sticky |= run.body_abstain_marked;
         if run.body_abstained {
             let parent = scope.frames.last_mut().unwrap();
             parent.note_abstained();
@@ -2939,7 +2963,11 @@ impl Run {
         );
         scope.frames.last_mut().unwrap().control_tainted = prev_each_taint;
         scope.frames.last_mut().unwrap().abstain_control = prev_each_abstain;
-        scope.frames.last_mut().unwrap().abstain_sticky |= source_abstain;
+        // A loop that stops on a failed item ended here only because of how
+        // its items ended, and an abstention is one of the ways: whatever
+        // follows depends on it. One that keeps going past failures does not.
+        let loop_abstain_work = self.abstain_work_count() != abstain_before_items;
+        scope.frames.last_mut().unwrap().abstain_sticky |= source_abstain || (!keep_going && (loop_abstain_work || resumed_abstain));
         if (source_abstain || resumed_abstain || self.abstain_work_count() != abstain_before_items) && !id.is_empty() {
             scope.frames.last_mut().unwrap().abstain_steps.insert(id.clone());
         }
@@ -3127,6 +3155,13 @@ fn checkpointed_items(map: &BTreeMap<String, Value>, id: &str) -> Vec<BatchItem>
     items
 }
 
+/// `- assert:` as the parser writes it: an `if` around one `data.assert`.
+fn is_desugared_assert(s: &plan::Branch) -> bool {
+    s.otherwise.is_empty()
+        && matches!(s.then.as_slice(), [Step::Operation(op)]
+            if op.operation == "data.assert" && op.id.as_deref().is_some_and(|id| id.starts_with("_assert_")))
+}
+
 /// Strips what older cores kept on abstained loop items, at any depth of
 /// `v`: an item envelope with the status `abstained` loses its outputs and
 /// is named by its index.
@@ -3145,7 +3180,16 @@ fn strip_abstained_items(v: &mut Value) {
                 }
             }
         }
-        Value::Object(map) => map.values_mut().for_each(strip_abstained_items),
+        Value::Object(map) => {
+            // One envelope on its own, copied out of a loop's output.
+            let envelope = map.contains_key("item") && map.contains_key("outputs") && map.get("status").and_then(Value::as_str) == Some("abstained");
+            if envelope {
+                map.insert("outputs".into(), json!({}));
+                map.insert("item".into(), json!(""));
+            } else {
+                map.values_mut().for_each(strip_abstained_items);
+            }
+        }
         _ => {}
     }
 }
