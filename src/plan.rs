@@ -238,10 +238,7 @@ fn visit_model_sites(
                         .ok_or_else(|| format!("step {at}: ritual `{name}` is not in the grimoire"))?;
                     self.ritual(&child, tokens, &format!("{at} > {name} v{version} / "))?;
                 }
-                for body in [&step.steps, &step.then, &step.otherwise, &step.fallback]
-                    .into_iter()
-                    .flatten()
-                {
+                for body in step.child_blocks() {
                     self.steps(body, def, tokens, &format!("{at}/"))?;
                 }
             }

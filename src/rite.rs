@@ -277,9 +277,9 @@ pub fn prepare_and_validate_rite(
                 }
                 s.version = Some(v);
                 s.hash = Some(h);
-                match ritual::validate_with_cfg(&rdef, resolve, cfg, cfg.max_depth()) {
-                    Ok(eff) => {
-                        stage_effects.insert(s.id.clone(), eff);
+                match ritual::validate_ritual(&rdef, resolve, Some(cfg), cfg.max_depth()) {
+                    Ok(report) => {
+                        stage_effects.insert(s.id.clone(), report.effects);
                     }
                     Err(es) => {
                         for e in es {

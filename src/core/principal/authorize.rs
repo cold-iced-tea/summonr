@@ -6,7 +6,7 @@ use super::*;
 use crate::core::audit;
 use crate::core::org::OrgMode;
 use crate::core::Core;
-use crate::ritual::{Grant, Step};
+use crate::ritual::{Grant, Ritual};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
@@ -144,8 +144,7 @@ impl Core {
         };
         if let Some(def) = root_def {
             let max_depth = self.cfg.max_depth();
-            self.collect_call_tree_steps(&def.steps, 0, max_depth, &mut visited, &mut names);
-            self.collect_call_tree_steps(&def.finally, 0, max_depth, &mut visited, &mut names);
+            self.collect_call_tree(&def, 0, max_depth, &mut visited, &mut names);
         }
         names
     }
@@ -153,56 +152,40 @@ impl Core {
     /// Every child ritual name reachable in `def`'s call tree, recursively,
     /// reading each child from the saved definitions at its pinned version
     /// (bounded by `max_depth` and cycle-safe).
-    pub(crate) fn call_tree(&self, def: &crate::ritual::Ritual) -> Vec<String> {
+    pub(crate) fn call_tree(&self, def: &Ritual) -> Vec<String> {
         let mut names = Vec::new();
         let mut visited = HashSet::new();
         let max_depth = self.cfg.max_depth();
-        self.collect_call_tree_steps(&def.steps, 0, max_depth, &mut visited, &mut names);
-        self.collect_call_tree_steps(&def.finally, 0, max_depth, &mut visited, &mut names);
+        self.collect_call_tree(def, 0, max_depth, &mut visited, &mut names);
         names
     }
 
-    fn collect_call_tree_steps(
+    fn collect_call_tree(
         &self,
-        steps: &[Step],
+        def: &Ritual,
         depth: u32,
         max_depth: u32,
         visited: &mut HashSet<(String, String)>,
         names: &mut Vec<String>,
     ) {
-        for s in steps {
-            if let Some(child_name) = &s.ritual {
-                if !names.iter().any(|n| n == child_name) {
-                    names.push(child_name.clone());
-                }
-                if depth < max_depth {
-                    if let Ok(Some((_, child_hash, child_def))) =
-                        self.load_ritual(child_name, s.version)
-                    {
-                        if visited.insert((child_name.clone(), child_hash)) {
-                            self.collect_call_tree_steps(
-                                &child_def.steps,
-                                depth + 1,
-                                max_depth,
-                                visited,
-                                names,
-                            );
-                            self.collect_call_tree_steps(
-                                &child_def.finally,
-                                depth + 1,
-                                max_depth,
-                                visited,
-                                names,
-                            );
-                        }
+        for (child_name, version) in def.direct_child_refs() {
+            if !names.iter().any(|n| n == &child_name) {
+                names.push(child_name.clone());
+            }
+            if depth < max_depth {
+                if let Ok(Some((_, child_hash, child_def))) =
+                    self.load_ritual(&child_name, version)
+                {
+                    if visited.insert((child_name, child_hash)) {
+                        self.collect_call_tree(
+                            &child_def,
+                            depth + 1,
+                            max_depth,
+                            visited,
+                            names,
+                        );
                     }
                 }
-            }
-            for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback]
-                .into_iter()
-                .flatten()
-            {
-                self.collect_call_tree_steps(sub, depth, max_depth, visited, names);
             }
         }
     }

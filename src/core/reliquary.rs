@@ -223,7 +223,7 @@ impl Core {
             .load_ritual(&p.ritual, p.version)?
             .ok_or_else(|| self.no_ritual_err(&p.ritual, ""))?;
         // Ensure ritual validates cleanly before publishing.
-        ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
+        ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
             .map_err(|e| RpcErr::invalid(e.join("; ")))?;
 
         let mut visited = BTreeSet::new();
@@ -539,13 +539,14 @@ impl Core {
                 .find(|c| c.name == name && ver.is_none_or(|v| c.version == v))
                 .map(|c| (c.version, c.hash.clone(), c.definition.clone()))
         };
-        let effects = ritual::validate_with_cfg(
+        let effects = ritual::validate_ritual(
             &pack.manifest.root.definition,
             &resolve,
-            &self.cfg,
+            Some(&self.cfg),
             self.cfg.max_depth(),
         )
-        .map_err(|e| RpcErr::invalid(e.join("; ")))?;
+        .map_err(|e| RpcErr::invalid(e.join("; ")))?
+        .effects;
         Ok(effects
             .into_iter()
             .map(|e| {

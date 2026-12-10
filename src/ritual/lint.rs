@@ -21,10 +21,7 @@ pub(super) fn walk(steps: &[Step]) -> impl Iterator<Item = &Step> {
     let mut pending: Vec<_> = steps.iter().rev().collect();
     std::iter::from_fn(move || {
         let step = pending.pop()?;
-        for children in [&step.fallback, &step.otherwise, &step.then, &step.steps]
-            .into_iter()
-            .flatten()
-        {
+        for children in step.child_blocks().rev() {
             pending.extend(children.iter().rev());
         }
         Some(step)

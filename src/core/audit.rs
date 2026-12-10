@@ -127,6 +127,49 @@ fn canonical_audit_entry(
     }))
 }
 
+struct AuditEntryRef<'a> {
+    seq: i64,
+    prev_hash: &'a str,
+    ts: i64,
+    actor: &'a str,
+    action: &'a str,
+    target: &'a str,
+    outcome: &'a str,
+    detail: &'a Value,
+    hash: &'a str,
+    sig: &'a str,
+}
+
+/// Verify one audit entry's canonical SHA-256 hash and Ed25519 signature over `AUDIT_DOMAIN`.
+fn verify_audit_entry(
+    key: &crate::keys::PublicKey,
+    entry: &AuditEntryRef<'_>,
+) -> Result<(), String> {
+    let payload = canonical_audit_entry(
+        entry.seq,
+        entry.prev_hash,
+        entry.ts,
+        entry.actor,
+        entry.action,
+        entry.target,
+        entry.outcome,
+        entry.detail,
+    );
+    if sha256_hex(payload.as_bytes()) != entry.hash {
+        return Err("stored hash does not match entry content".into());
+    }
+    let raw_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(entry.sig)
+        .map_err(|e| format!("invalid signature encoding: {e}"))?;
+    let sig_arr: [u8; 64] = raw_sig
+        .try_into()
+        .map_err(|_| "invalid signature length".to_string())?;
+    if !key.verify(AUDIT_DOMAIN, payload.as_bytes(), &sig_arr) {
+        return Err("Ed25519 signature verification failed".into());
+    }
+    Ok(())
+}
+
 /// Append one signed, hash-chained audit entry inside an open SQLite transaction.
 pub(super) fn append_audit_tx(
     tx: &rusqlite::Transaction,
@@ -375,29 +418,22 @@ impl Core {
                     break;
                 }
             };
-            let payload =
-                canonical_audit_entry(seq, &prev, ts, &actor, &action, &target, &outcome, &detail);
-            let computed = sha256_hex(payload.as_bytes());
-            if computed != hash {
-                problem = Some((seq, "stored hash does not match entry content".into()));
-                break;
-            }
-            let raw_sig = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&sig) {
-                Ok(b) => b,
-                Err(e) => {
-                    problem = Some((seq, format!("invalid signature encoding: {e}")));
-                    break;
-                }
-            };
-            let sig_arr: [u8; 64] = match raw_sig.try_into() {
-                Ok(a) => a,
-                Err(_) => {
-                    problem = Some((seq, "invalid signature length".into()));
-                    break;
-                }
-            };
-            if !key.verify(AUDIT_DOMAIN, payload.as_bytes(), &sig_arr) {
-                problem = Some((seq, "Ed25519 signature verification failed".into()));
+            if let Err(reason) = verify_audit_entry(
+                &key,
+                &AuditEntryRef {
+                    seq,
+                    prev_hash: &prev,
+                    ts,
+                    actor: &actor,
+                    action: &action,
+                    target: &target,
+                    outcome: &outcome,
+                    detail: &detail,
+                    hash: &hash,
+                    sig: &sig,
+                },
+            ) {
+                problem = Some((seq, reason));
                 break;
             }
             if action == "summon.finished" {
@@ -957,38 +993,28 @@ pub(crate) fn verify_evidence_bundle(
                 }
             }
         }
-        let payload =
-            canonical_audit_entry(seq, prev, ts, actor, action, target, outcome, &entry["detail"]);
-        if sha256_hex(payload.as_bytes()) != hash {
-            return Err(RpcErr::new(
-                "verification_failed",
-                15,
-                format!("audit entry #{seq} hash mismatch"),
-            ));
-        }
-        let rs = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(sig)
-            .map_err(|_| {
-                RpcErr::new(
-                    "verification_failed",
-                    15,
-                    format!("audit entry #{seq} invalid signature"),
-                )
-            })?;
-        let arr: [u8; 64] = rs.try_into().map_err(|_| {
+        verify_audit_entry(
+            trusted_key,
+            &AuditEntryRef {
+                seq,
+                prev_hash: prev,
+                ts,
+                actor,
+                action,
+                target,
+                outcome,
+                detail: &entry["detail"],
+                hash,
+                sig,
+            },
+        )
+        .map_err(|reason| {
             RpcErr::new(
                 "verification_failed",
                 15,
-                format!("audit entry #{seq} invalid signature length"),
+                format!("audit entry #{seq}: {reason}"),
             )
         })?;
-        if !trusted_key.verify(AUDIT_DOMAIN, payload.as_bytes(), &arr) {
-            return Err(RpcErr::new(
-                "verification_failed",
-                15,
-                format!("audit entry #{seq} signature verification failed"),
-            ));
-        }
         audit_hashes.insert(seq, hash.to_string());
         min_audit_seq = Some(min_audit_seq.map_or(seq, |m| m.min(seq)));
         max_audit_seq = Some(max_audit_seq.map_or(seq, |m| m.max(seq)));

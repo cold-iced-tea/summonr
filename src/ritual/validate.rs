@@ -916,6 +916,47 @@ impl V<'_, '_> {
         }
     }
 
+    fn check_op_args<'b>(
+        &mut self,
+        op: &str,
+        schema_opt: Option<&Value>,
+        args: impl IntoIterator<Item = (&'b String, &'b Value)>,
+        at: &str,
+        skip_key: Option<&str>,
+    ) -> BTreeMap<String, Ty> {
+        let mut arg_types = BTreeMap::new();
+        for (key, v) in args {
+            if skip_key == Some(key.as_str()) {
+                continue;
+            }
+            let actual = self.check_values(v, at);
+            if let Some(sub) = schema_opt.and_then(|sc| sc["properties"].get(key)) {
+                let expected = Ty::from_schema(sub);
+                if !actual.compatible_with(&expected) {
+                    self.errors.push(format!(
+                        "{at}: argument `{key}` for `{op}` has type {}, expected {}",
+                        actual.label(),
+                        expected.label()
+                    ));
+                }
+            }
+            if op == "data.count" && key == "value" {
+                let unwrap = match &actual {
+                    Ty::Nullable(inner) => inner.as_ref(),
+                    other => other,
+                };
+                if matches!(unwrap, Ty::Int | Ty::Num | Ty::Bool) {
+                    self.errors.push(format!(
+                        "{at}: argument `value` for `data.count` has type {}, expected list, object, or string",
+                        actual.label()
+                    ));
+                }
+            }
+            arg_types.insert(key.clone(), actual);
+        }
+        arg_types
+    }
+
     fn operation(&mut self, s: &Step, at: &str) -> Ty {
         let op = s.operation.as_deref().unwrap_or("");
         let Some((reagent, tool)) = op.split_once('.') else {
@@ -962,50 +1003,32 @@ impl V<'_, '_> {
                 }
             }
         }
-        let mut arg_types = BTreeMap::new();
         let mut coalesced = None;
         let schema_opt = crate::reagent::input_schema(op);
-        if let Some(args) = &s.arguments {
-            for (key, v) in args {
-                if key == "arguments" && matches!(op, "data.map" | "data.fold") {
-                    continue;
-                }
-                let actual = match (op, key.as_str(), v) {
-                    // A literal list keeps each element's type, so a
-                    // trailing `""` or `0` makes the result non-null.
-                    ("data.coalesce", "values", Value::Array(items)) => {
-                        let elems: Vec<Ty> = items.iter().map(|x| self.value_type(x, &format!("step {at}"))).collect();
-                        coalesced = Some(coalesce_type(&elems));
-                        list_of(elems)
-                    }
-                    _ => self.check_values(v, &format!("step {at}")),
-                };
-                if let Some(sub) = schema_opt
-                    .as_ref()
-                    .and_then(|sc| sc["properties"].get(key))
-                {
-                    let expected = Ty::from_schema(sub);
-                    if !actual.compatible_with(&expected) {
-                        self.errors.push(format!(
-                            "step {at}: argument `{key}` for `{op}` has type {}, expected {}",
-                            actual.label(),
-                            expected.label()
-                        ));
-                    }
-                }
-                if op == "data.count" && key == "value" {
-                    let unwrap = match &actual {
-                        Ty::Nullable(inner) => inner.as_ref(),
-                        other => other,
-                    };
-                    if matches!(unwrap, Ty::Int | Ty::Num | Ty::Bool) {
-                        self.errors.push(format!(
-                            "step {at}: argument `value` for `data.count` has type {}, expected list, object, or string",
-                            actual.label()
-                        ));
-                    }
-                }
-                arg_types.insert(key.clone(), actual);
+        let step_at = format!("step {at}");
+        let skip_key = if matches!(op, "data.map" | "data.fold") {
+            Some("arguments")
+        } else if op == "data.coalesce"
+            && s.arguments
+                .as_ref()
+                .and_then(|a| a.get("values"))
+                .is_some_and(Value::is_array)
+        {
+            // A literal list keeps each element's type, so a trailing `""` or
+            // `0` makes the coalesced result non-null.
+            Some("values")
+        } else {
+            None
+        };
+        let mut arg_types = match &s.arguments {
+            Some(args) => self.check_op_args(op, schema_opt.as_ref(), args, &step_at, skip_key),
+            None => BTreeMap::new(),
+        };
+        if skip_key == Some("values") {
+            if let Some(Value::Array(items)) = s.arguments.as_ref().and_then(|a| a.get("values")) {
+                let elems: Vec<Ty> = items.iter().map(|x| self.value_type(x, &step_at)).collect();
+                coalesced = Some(coalesce_type(&elems));
+                arg_types.insert("values".into(), list_of(elems));
             }
         }
         let args = serde_json::to_value(s.arguments.clone().unwrap_or_default()).unwrap();
@@ -1058,22 +1081,13 @@ impl V<'_, '_> {
                         let init_ty = arg_types.get("initial").cloned().unwrap_or(Ty::Any);
                         self.vars.push(("acc".into(), init_ty, None));
                     }
-                    for (ik, iv) in inner_args {
-                        let actual = self.check_values(iv, &format!("step {at} {inner_op}"));
-                        if let Some(sub) = inner_schema
-                            .as_ref()
-                            .and_then(|sc| sc["properties"].get(ik))
-                        {
-                            let expected = Ty::from_schema(sub);
-                            if !actual.compatible_with(&expected) {
-                                self.errors.push(format!(
-                                    "step {at}: argument `{ik}` for `{inner_op}` has type {}, expected {}",
-                                    actual.label(),
-                                    expected.label()
-                                ));
-                            }
-                        }
-                    }
+                    self.check_op_args(
+                        &inner_op,
+                        inner_schema.as_ref(),
+                        inner_args,
+                        &format!("step {at} {inner_op}"),
+                        None,
+                    );
                     if op == "data.fold" {
                         self.vars.pop();
                     }
@@ -1084,7 +1098,8 @@ impl V<'_, '_> {
             }
         }
         if let Some(v) = &s.verify {
-            if crate::reagent::input_schema(&v.observe).is_some() {
+            let obs_schema = crate::reagent::input_schema(&v.observe);
+            if obs_schema.is_some() {
                 if let Err(e) = crate::reagent::validate_arguments(
                     &v.observe,
                     &serde_json::to_value(&v.arguments).unwrap(),
@@ -1093,26 +1108,13 @@ impl V<'_, '_> {
                     self.errors.push(format!("step {at} verify: {e}"));
                 }
             }
-            let obs_schema = crate::reagent::input_schema(&v.observe);
-            let mut obs_arg_types = BTreeMap::new();
-            for (k, val) in &v.arguments {
-                let actual = self.check_values(val, &format!("step {at} verify"));
-                if let Some(sub) = obs_schema
-                    .as_ref()
-                    .and_then(|sc| sc["properties"].get(k))
-                {
-                    let expected = Ty::from_schema(sub);
-                    if !actual.compatible_with(&expected) {
-                        self.errors.push(format!(
-                            "step {at} verify: argument `{k}` for `{}` has type {}, expected {}",
-                            v.observe,
-                            actual.label(),
-                            expected.label()
-                        ));
-                    }
-                }
-                obs_arg_types.insert(k.clone(), actual);
-            }
+            let obs_arg_types = self.check_op_args(
+                &v.observe,
+                obs_schema.as_ref(),
+                &v.arguments,
+                &format!("step {at} verify"),
+                None,
+            );
             let obs_out = operation_output_type(&v.observe, Some(&v.arguments), &obs_arg_types);
             for (ek, eval) in &v.expect {
                 let actual = self.check_values(eval, &format!("step {at} verify"));
@@ -2029,22 +2031,52 @@ fn validate_root(
     validate_inner(def, &mut context, 0, 0, vec![def.ritual.clone()], BTreeMap::new())
 }
 
-/// Validate the complete definition before anything runs, and return every
-/// declared effect, including those of rituals it calls.
+/// Static validation outcome: declared effects, non-fatal warnings, and
+/// statically inferred return field type labels.
+pub struct ValidationReport {
+    pub effects: Vec<Effect>,
+    pub warnings: Vec<String>,
+    pub return_types: BTreeMap<String, String>,
+}
+
+/// Validate the complete definition before anything runs, returning every
+/// declared effect (including those of rituals it calls), any compile warnings,
+/// and statically inferred type labels for each field under `return:`.
+pub fn validate_ritual(
+    def: &Ritual,
+    resolve: Resolver,
+    cfg: Option<&crate::util::Config>,
+    max_depth: u32,
+) -> Result<ValidationReport, Vec<String>> {
+    let validated = validate_root(
+        def,
+        resolve,
+        &|r, t| crate::reagent::tool_meta(cfg, r, t),
+        cfg,
+        max_depth,
+    )?;
+    let mut return_types = BTreeMap::new();
+    if let Ty::Obj { fields, .. } = validated.return_type {
+        for (k, t) in fields {
+            return_types.insert(k, t.label());
+        }
+    }
+    Ok(ValidationReport {
+        effects: validated.effects,
+        warnings: validated.warnings,
+        return_types,
+    })
+}
+
+#[cfg(test)]
 pub fn validate(
     def: &Ritual,
     resolve: Resolver,
     tools: &ToolLookup,
     max_depth: u32,
 ) -> Result<Vec<Effect>, Vec<String>> {
-    validate_root(
-        def,
-        resolve,
-        &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from),
-        None,
-        max_depth,
-    )
-    .map(|validated| validated.effects)
+    validate_root(def, resolve, &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from), None, max_depth)
+        .map(|validated| validated.effects)
 }
 
 #[cfg(test)]
@@ -2054,65 +2086,32 @@ pub fn validate_with_warnings(
     tools: &ToolLookup,
     max_depth: u32,
 ) -> Result<(Vec<Effect>, Vec<String>), Vec<String>> {
-    validate_root(
-        def,
-        resolve,
-        &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from),
-        None,
-        max_depth,
-    )
-    .map(|validated| (validated.effects, validated.warnings))
+    validate_root(def, resolve, &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from), None, max_depth)
+        .map(|validated| (validated.effects, validated.warnings))
 }
 
+#[cfg(test)]
 pub fn validate_with_cfg(
     def: &Ritual,
     resolve: Resolver,
     cfg: &crate::util::Config,
     max_depth: u32,
 ) -> Result<Vec<Effect>, Vec<String>> {
-    validate_with_warnings_cfg(def, resolve, cfg, max_depth).map(|(effects, _)| effects)
+    validate_ritual(def, resolve, Some(cfg), max_depth).map(|report| report.effects)
 }
 
-pub fn validate_with_warnings_cfg(
-    def: &Ritual,
-    resolve: Resolver,
-    cfg: &crate::util::Config,
-    max_depth: u32,
-) -> Result<(Vec<Effect>, Vec<String>), Vec<String>> {
-    validate_root(
-        def,
-        resolve,
-        &|r, t| crate::reagent::tool_meta(Some(cfg), r, t),
-        Some(cfg),
-        max_depth,
-    )
-    .map(|validated| (validated.effects, validated.warnings))
-}
-
+#[cfg(test)]
 pub type ValidatedWithTypes = (Vec<Effect>, BTreeMap<String, String>, Vec<String>);
 
-/// Validate the complete definition and also return the statically inferred
-/// type labels for each field under `return:` and any compile warnings.
+#[cfg(test)]
 pub fn validate_with_return_types_cfg(
     def: &Ritual,
     resolve: Resolver,
     cfg: &crate::util::Config,
     max_depth: u32,
 ) -> Result<ValidatedWithTypes, Vec<String>> {
-    let validated = validate_root(
-        def,
-        resolve,
-        &|r, t| crate::reagent::tool_meta(Some(cfg), r, t),
-        Some(cfg),
-        max_depth,
-    )?;
-    let mut types = BTreeMap::new();
-    if let Ty::Obj { fields, .. } = validated.return_type {
-        for (k, t) in fields {
-            types.insert(k, t.label());
-        }
-    }
-    Ok((validated.effects, types, validated.warnings))
+    validate_ritual(def, resolve, Some(cfg), max_depth)
+        .map(|report| (report.effects, report.return_types, report.warnings))
 }
 
 /// Every model a run of `def` could call: each model step's pinned name, or

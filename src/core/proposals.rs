@@ -49,10 +49,7 @@ fn check_pins(
     while let Some(def) = pending.pop() {
         let mut steps: Vec<_> = def.steps.iter().chain(&def.finally).collect();
         while let Some(step) = steps.pop() {
-            for body in [&step.steps, &step.then, &step.otherwise, &step.fallback]
-                .into_iter()
-                .flatten()
-            {
+            for body in step.child_blocks() {
                 steps.extend(body);
             }
             let Some(name) = step.ritual.as_deref() else {
@@ -342,10 +339,14 @@ impl Core {
                 let children = check_pins(&def, &|name, version| {
                     Store::ritual_in(tx, name, Some(version))
                 })?;
-                let (effects, return_types, _warnings) = ritual::validate_with_return_types_cfg(
+                let ritual::ValidationReport {
+                    effects,
+                    return_types,
+                    ..
+                } = ritual::validate_ritual(
                     &def,
                     &|name, version| Store::ritual_in(tx, name, version).ok().flatten(),
-                    &self.cfg,
+                    Some(&self.cfg),
                     self.cfg.max_depth(),
                 )
                 .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;

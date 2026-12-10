@@ -113,31 +113,42 @@ pub fn resolve_inputs(def: &Ritual, supplied: &Map<String, Value>) -> Result<Val
 /// `requires` (`${inputs.<name>...}`) — used by `petition request` so callers
 /// do not have to supply unrelated runtime inputs just to grant authority.
 pub fn resolve_authority_inputs(def: &Ritual, supplied: &Map<String, Value>) -> Result<Value, String> {
-    let mut needed = BTreeSet::new();
-    let collect = |s: &str, out: &mut BTreeSet<String>| {
-        let mut rest = s;
-        while let Some(start) = rest.find("${inputs.") {
-            let after = &rest[start + "${inputs.".len()..];
-            if let Some(end) = after.find('}') {
-                let path = &after[..end];
-                let root = path.split('.').next().unwrap_or("").trim();
-                if !root.is_empty() {
-                    out.insert(root.to_string());
+    fn collect_str(s: &str, out: &mut BTreeSet<String>) {
+        if let Ok(refs) = template_refs(s) {
+            for path in refs {
+                if path.first().map(String::as_str) == Some("inputs") {
+                    if let Some(name) = path.get(1) {
+                        if !name.is_empty() {
+                            out.insert(name.clone());
+                        }
+                    }
                 }
-                rest = &after[end + 1..];
-            } else {
-                break;
             }
         }
-    };
+    }
+    fn collect_value(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::String(s) => collect_str(s, out),
+            Value::Array(items) => {
+                for item in items {
+                    collect_value(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    collect_value(val, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut needed = BTreeSet::new();
     for req in &def.requires {
         for v in req.on.values() {
-            collect(v, &mut needed);
+            collect_str(v, &mut needed);
         }
         for v in req.into.values() {
-            if let Some(s) = v.as_str() {
-                collect(s, &mut needed);
-            }
+            collect_value(v, &mut needed);
         }
     }
     resolve_inputs_filtered(def, supplied, Some(&needed))
@@ -344,5 +355,63 @@ fn expand_schema_depth(v: Value, depth: usize) -> Result<Value, String> {
             }))
         }
         other => Err(format!("invalid schema `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_authority_inputs_respects_escapes_and_array_into_values() {
+        let def = parse_file(
+            r#"
+ritual: auth-inputs-test
+inputs:
+  root: string
+  dest_a: string
+  dest_b: string
+  escaped_only: string
+  runtime_only: string
+requires:
+  - reagent: mail
+    action: move
+    on:
+      folder: "$${inputs.escaped_only}/${inputs.root}"
+    into:
+      folder:
+        - "${inputs.dest_a}"
+        - "archive/${inputs.dest_b}"
+        - "$${inputs.escaped_only}"
+steps:
+  - id: s
+    operation: mail.move
+    arguments:
+      message: "m1"
+      folder: "${inputs.dest_a}"
+return:
+  ok: true
+"#,
+        )
+        .unwrap();
+
+        // Missing `dest_b` inside the `into.folder` array must fail.
+        let partial = Map::from_iter([
+            ("root".into(), json!("inbox")),
+            ("dest_a".into(), json!("processed")),
+        ]);
+        let err = resolve_authority_inputs(&def, &partial).unwrap_err();
+        assert!(err.contains("dest_b"), "expected missing dest_b error, got: {err}");
+
+        // Supplying only the real authority inputs succeeds without requiring
+        // `escaped_only` (written as `$${inputs.escaped_only}`) or `runtime_only`.
+        let mut full = partial;
+        full.insert("dest_b".into(), json!("done"));
+        let resolved = resolve_authority_inputs(&def, &full).unwrap();
+        assert_eq!(resolved["root"], json!("inbox"));
+        assert_eq!(resolved["dest_a"], json!("processed"));
+        assert_eq!(resolved["dest_b"], json!("done"));
+        assert!(resolved.get("escaped_only").is_none());
+        assert!(resolved.get("runtime_only").is_none());
     }
 }
