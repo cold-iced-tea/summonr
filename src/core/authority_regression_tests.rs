@@ -4177,3 +4177,275 @@ fn phase2_migration_17_backfills_legacy_tables_without_widening_and_writes_repor
     assert_eq!(detail["dropped_non_operator_rbac_bindings"].as_array().unwrap().len(), 1);
     assert_eq!(core.dispatch("audit_verify", json!({})).unwrap()["ok"], true);
 }
+
+#[test]
+fn p0_1_reliquary_export_enforces_write_path_and_allows_inline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Home::new("");
+    h.inscribe_def(pure_ritual_def("pack-r"), false);
+    h.call("reliquary_publish", json!({"ritual": "pack-r"}))
+        .unwrap();
+
+    let pa_key = keys::generate();
+    let author_key = keys::generate();
+    h.call(
+        "operator_add",
+        json!({"name": "pa", "template": "policy_author", "key": pa_key.public().text()}),
+    )
+    .unwrap();
+    h.call(
+        "operator_add",
+        json!({"name": "auth", "template": "author", "key": author_key.public().text()}),
+    )
+    .unwrap();
+
+    let export_dir = h.root.join("exports");
+    let outside_dir = h.root.join("outside");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. Both policy_author and author without local_scope.paths are refused host-file export (exit 4),
+    //    while inline export (no `file`) succeeds and returns the verified SignedPack JSON.
+    for (name, tpl) in [("pa", "policy_author"), ("auth", "author")] {
+        let target = export_dir.join(format!("{name}.pack.json"));
+        let err = h
+            .core
+            .dispatch_operator(
+                name,
+                Some(tpl),
+                "reliquary_export",
+                json!({"name": "pack-r", "file": target.to_str().unwrap()}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "not_authorized", "{name}: {err:?}");
+        assert_eq!(err.exit, 4, "{name}: {err:?}");
+        assert!(!target.exists(), "{name} must not create file on denial");
+
+        let inline = h
+            .core
+            .dispatch_operator(name, Some(tpl), "reliquary_export", json!({"name": "pack-r"}))
+            .unwrap();
+        assert_eq!(inline["name"], "pack-r");
+        let pack: crate::reliquary::SignedPack =
+            serde_json::from_value(inline["pack"].clone()).unwrap();
+        crate::reliquary::verify_pack(&pack, &h.core.key.public()).unwrap();
+    }
+
+    // 2. Granting local_scope.paths on `pa` allows writing under `export_dir` with 0o600 mode,
+    //    while paths outside `export_dir` remain refused.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "operator:pa",
+            "local_scope": {
+                "pacts": [],
+                "providers": [],
+                "paths": [export_dir.to_str().unwrap()],
+                "op_effect": "read"
+            }
+        }),
+    )
+    .unwrap();
+
+    let allowed_file = export_dir.join("pa-ok.pack.json");
+    let ok = h
+        .core
+        .dispatch_operator(
+            "pa",
+            Some("policy_author"),
+            "reliquary_export",
+            json!({"name": "pack-r", "file": allowed_file.to_str().unwrap()}),
+        )
+        .unwrap();
+    assert_eq!(ok["pack"], "pack-r");
+    assert_eq!(ok["file"], allowed_file.to_str().unwrap());
+    assert!(allowed_file.exists());
+    let mode = std::fs::metadata(&allowed_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "host export must be written with 0o600 mode");
+    let parsed: crate::reliquary::SignedPack =
+        serde_json::from_str(&std::fs::read_to_string(&allowed_file).unwrap()).unwrap();
+    crate::reliquary::verify_pack(&parsed, &h.core.key.public()).unwrap();
+
+    let escaped = outside_dir.join("escape.pack.json");
+    let err = h
+        .core
+        .dispatch_operator(
+            "pa",
+            Some("policy_author"),
+            "reliquary_export",
+            json!({"name": "pack-r", "file": escaped.to_str().unwrap()}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "not_authorized", "{err:?}");
+    assert_eq!(err.exit, 4, "{err:?}");
+    assert!(!escaped.exists());
+}
+
+#[test]
+fn p0_1_pact_export_hidden_not_found_and_visible_enforces_write_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (h, root, _admin_key, _admin_hash) = setup_org_home_with_admin();
+    h.inscribe_def(pure_ritual_def("pe-r"), false);
+
+    let alice_key = keys::generate();
+    let bob_key = keys::generate();
+    let scope = Scope {
+        rituals: vec!["pe-r".into()],
+        grants: vec![],
+        rpc: vec!["pact_export".into(), "pact_show".into()],
+    };
+    for (name, key) in [("alice", &alice_key), ("bob", &bob_key)] {
+        let c = make_charter(
+            &root,
+            &root,
+            name,
+            CharterKind::Summoner,
+            key,
+            Custody::Device,
+            "root",
+            None,
+            scope.clone(),
+            1,
+        );
+        h.call("org_admit", json!({"charter": c})).unwrap();
+    }
+    h.call("org_activate", json!({})).unwrap();
+
+    let now = now_ms();
+    let peer_key = keys::generate();
+    let terms = crate::pact::Terms {
+        pact: "alice-pact".into(),
+        caller: peer_key.public().text(),
+        callee: h.core.key.public().text(),
+        witnesses: vec![],
+        ritual: crate::pact::Pinned {
+            name: "pe-r".into(),
+            hash: "h1".into(),
+        },
+        fixed: Map::new(),
+        inputs: vec![],
+        ceilings: crate::pact::Ceilings {
+            per_call: crate::ritual::Mana::default(),
+            total: crate::pact::Totals::default(),
+            deadline: "1m".into(),
+        },
+        held_by_caller: vec![],
+        accept: crate::pact::AcceptMode::Owner,
+        checks: crate::pact::Checks::default(),
+        expires: "2099-01-01".into(),
+        revises: None,
+    };
+    {
+        let db = h.core.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO peers (name, url, key, key_id, created) VALUES ('peer-a', 'http://127.0.0.1:1', ?1, ?2, ?3)",
+            params![peer_key.public().text(), peer_key.public().id(), now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pacts (id, name, peer, side, terms, state, created, agreed_by)
+             VALUES ('pact-alice-id', 'alice-pact', 'peer-a', 'callee', ?1, 'agreed', ?2, 'operator:alice')",
+            params![crate::pact::terms_bytes(&terms), now],
+        )
+        .unwrap();
+    }
+
+    let export_dir = h.root.join("pact-exports");
+    let outside_dir = h.root.join("pact-outside");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. Bob cannot see `alice-pact`: `pact_export` MUST return `not_found` BEFORE `WritePath`,
+    //    both with and without `file`.
+    let bob_file = export_dir.join("bob.json");
+    let bob_err = h
+        .core
+        .dispatch_operator(
+            "bob",
+            None,
+            "pact_export",
+            json!({"pact": "alice-pact", "file": bob_file.to_str().unwrap()}),
+        )
+        .unwrap_err();
+    assert_eq!(bob_err.code, "not_found", "{bob_err:?}");
+    assert!(!bob_file.exists());
+
+    let bob_inline_err = h
+        .core
+        .dispatch_operator("bob", None, "pact_export", json!({"pact": "alice-pact"}))
+        .unwrap_err();
+    assert_eq!(bob_inline_err.code, "not_found", "{bob_inline_err:?}");
+
+    // 2. Alice CAN see `alice-pact`: host-file export without `local_scope.paths` is refused
+    //    by `Act::WritePath` (`not_authorized`, exit 4), while inline export succeeds.
+    let alice_file = export_dir.join("alice.json");
+    let alice_err = h
+        .core
+        .dispatch_operator(
+            "alice",
+            None,
+            "pact_export",
+            json!({"pact": "alice-pact", "file": alice_file.to_str().unwrap()}),
+        )
+        .unwrap_err();
+    assert_eq!(alice_err.code, "not_authorized", "{alice_err:?}");
+    assert_eq!(alice_err.exit, 4, "{alice_err:?}");
+    assert!(!alice_file.exists());
+
+    let inline = h
+        .core
+        .dispatch_operator("alice", None, "pact_export", json!({"pact": "alice-pact"}))
+        .unwrap();
+    assert_eq!(inline["pact"], "alice-pact");
+    assert_eq!(inline["export"]["kind"], "pact-thread");
+    assert_eq!(inline["export"]["terms"]["pact"], "alice-pact");
+
+    // 3. After Owner grants `local_scope.paths` covering `export_dir`, Alice's file export
+    //    succeeds with 0o600 mode, while writes outside `export_dir` remain refused.
+    h.call(
+        "scope_set",
+        json!({
+            "principal": "operator:alice",
+            "local_scope": {
+                "pacts": [],
+                "providers": [],
+                "paths": [export_dir.to_str().unwrap()]
+            }
+        }),
+    )
+    .unwrap();
+
+    let ok = h
+        .core
+        .dispatch_operator(
+            "alice",
+            None,
+            "pact_export",
+            json!({"pact": "alice-pact", "file": alice_file.to_str().unwrap()}),
+        )
+        .unwrap();
+    assert_eq!(ok["pact"], "alice-pact");
+    assert_eq!(ok["file"], alice_file.to_str().unwrap());
+    assert!(alice_file.exists());
+    let mode = std::fs::metadata(&alice_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "pact host export must be written with 0o600 mode");
+    let exported: Value =
+        serde_json::from_str(&std::fs::read_to_string(&alice_file).unwrap()).unwrap();
+    assert_eq!(exported["kind"], "pact-thread");
+
+    let outside_file = outside_dir.join("escape.json");
+    let esc_err = h
+        .core
+        .dispatch_operator(
+            "alice",
+            None,
+            "pact_export",
+            json!({"pact": "alice-pact", "file": outside_file.to_str().unwrap()}),
+        )
+        .unwrap_err();
+    assert_eq!(esc_err.code, "not_authorized", "{esc_err:?}");
+    assert_eq!(esc_err.exit, 4, "{esc_err:?}");
+    assert!(!outside_file.exists());
+}

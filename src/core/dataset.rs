@@ -1,7 +1,6 @@
 //! Stream recorded inference evidence into one private, local JSONL file.
 use super::*;
 use crate::util::canonical_sha256;
-use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 
 #[derive(Deserialize)]
@@ -42,118 +41,55 @@ fn date_ms(db: &Connection, date: Option<&str>) -> Result<Option<i64>, RpcErr> {
     .transpose()
 }
 
-/// A private file created in the destination directory. Linking it for a
-/// non-replacing export makes the no-overwrite check atomic with publication.
-struct StagedFile(PathBuf);
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 impl Core {
     pub(super) fn dataset_export(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         let args: Export = serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
-        if self
-            .authorize(
-                &who,
-                &principal::Act::WritePath {
-                    method: "dataset_export",
-                    path: &args.file,
-                },
-            )
-            .is_err()
-        {
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                "dataset export requires the owner or an admin",
+        if !args.file.is_absolute() || args.file.file_name().is_none() {
+            return Err(RpcErr::invalid(
+                "dataset export requires an absolute local file path",
             ));
         }
-        let dir = args
-            .file
-            .parent()
-            .filter(|_| args.file.is_absolute() && args.file.file_name().is_some())
-            .ok_or_else(|| {
-                RpcErr::invalid("dataset export requires an absolute local file path")
-            })?;
         if args.ritual.as_deref() == Some("") {
             return Err(RpcErr::invalid("ritual name must not be empty"));
         }
-        let conflict = || {
-            RpcErr::conflict(format!(
-                "{} already exists; use --replace to overwrite it",
-                args.file.display()
-            ))
-        };
-        if !args.replace {
-            match fs::symlink_metadata(&args.file) {
-                Ok(_) => return Err(conflict()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(e)),
-            }
-        }
-
-        // A separate SQLite snapshot keeps the core's writer free while a
-        // potentially large export is being streamed to disk.
-        let mut reader = Connection::open_with_flags(
-            self.paths.db(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(storage_error)?;
-        let snapshot = reader.transaction().map_err(storage_error)?;
-        let since = date_ms(&snapshot, args.since.as_deref())?;
-        let until = date_ms(&snapshot, args.until.as_deref())?.map(|day| day + 86_400_000);
-        if since.zip(until).is_some_and(|(start, end)| start >= end) {
-            return Err(RpcErr::invalid("since must be on or before until"));
-        }
-
-        let temp = dir.join(new_id(".dataset"));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(io_error)?;
-        let staged = StagedFile(temp);
-        let mut writer = BufWriter::new(file);
-        let count = write_dataset(&snapshot, &args, since, until, &mut writer)?;
-        snapshot.commit().map_err(storage_error)?;
-        writer.flush().map_err(io_error)?;
-        writer.get_ref().sync_all().map_err(io_error)?;
-        drop(writer);
-
-        let actor = audit::current_actor();
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(storage_error)?;
-        audit::append_audit_tx(
-            &tx,
-            &self.key,
-            &actor,
-            "dataset.export",
-            "dataset",
-            "ok",
-            &json!({"filters":{"ritual":args.ritual,"since":args.since,"until":args.until,
-                "outcome":args.outcome,"fingerprints_only":args.fingerprints_only},"lines":count}),
-        )
-        .map_err(storage_error)?;
-        if args.replace {
-            fs::rename(&staged.0, &args.file).map_err(io_error)?;
-        } else {
-            fs::hard_link(&staged.0, &args.file).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    conflict()
-                } else {
-                    io_error(e)
+        let count = self.write_host_export(
+            &who,
+            storage::HostExport {
+                method: "dataset_export",
+                path: &args.file,
+                tmp_prefix: ".dataset",
+                replace: args.replace,
+            },
+            |file| {
+                // A separate SQLite snapshot keeps the core's writer free while a
+                // potentially large export is being streamed to disk.
+                let mut reader = Connection::open_with_flags(
+                    self.paths.db(),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(storage_error)?;
+                let snapshot = reader.transaction().map_err(storage_error)?;
+                let since = date_ms(&snapshot, args.since.as_deref())?;
+                let until = date_ms(&snapshot, args.until.as_deref())?.map(|day| day + 86_400_000);
+                if since.zip(until).is_some_and(|(start, end)| start >= end) {
+                    return Err(RpcErr::invalid("since must be on or before until"));
                 }
-            })?;
-        }
-        File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io_error)?;
-        tx.commit().map_err(storage_error)?;
+                let mut writer = BufWriter::new(file);
+                let count = write_dataset(&snapshot, &args, since, until, &mut writer)?;
+                snapshot.commit().map_err(storage_error)?;
+                writer.flush().map_err(io_error)?;
+                Ok(count)
+            },
+            |&count| {
+                Some((
+                    "dataset.export",
+                    "dataset".to_string(),
+                    json!({"filters":{"ritual":args.ritual,"since":args.since,"until":args.until,
+                        "outcome":args.outcome,"fingerprints_only":args.fingerprints_only},"lines":count}),
+                ))
+            },
+        )?;
         Ok(json!({"file":args.file,"lines":count}))
     }
 }
@@ -502,6 +438,7 @@ fn assay_labels(db: &Connection, run: &str, series: Option<&str>) -> Result<Assa
 mod tests {
     use super::*;
     use crate::core::test_home::Home;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     fn stored_run(db: &Connection, run: &str, ritual: &str, outcome: &str, date: &str) {

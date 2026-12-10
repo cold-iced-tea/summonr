@@ -6,7 +6,8 @@ use super::*;
 #[serde(deny_unknown_fields)]
 struct Export {
     pact: String,
-    file: String,
+    #[serde(default)]
+    file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,8 +115,27 @@ impl Core {
             }
             json!({"v": 1, "kind": "pact-thread", "terms": t, "caller_key": t.caller, "callee_key": t.callee, "entries": entries})
         };
-        std::fs::write(&file, serde_json::to_string_pretty(&export).unwrap()).map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))?;
-        Ok(json!({"pact": row.name, "file": file, "entries": export["entries"].as_array().map(std::vec::Vec::len)}))
+        if let Some(file) = file {
+            let text = serde_json::to_string_pretty(&export).unwrap();
+            self.write_host_export(
+                &who,
+                crate::core::storage::HostExport {
+                    method: "pact_export",
+                    path: Path::new(&file),
+                    tmp_prefix: ".pact-export",
+                    replace: true,
+                },
+                |f| {
+                    use std::io::Write as _;
+                    f.write_all(text.as_bytes())
+                        .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))
+                },
+                |_| None,
+            )?;
+            Ok(json!({"pact": row.name, "file": file, "entries": export["entries"].as_array().map(std::vec::Vec::len)}))
+        } else {
+            Ok(json!({"pact": row.name, "entries": export["entries"].as_array().map(std::vec::Vec::len), "export": export}))
+        }
     }
 
     /// Check an exported thread with keys this core trusts: its own, pinned

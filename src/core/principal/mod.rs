@@ -237,7 +237,7 @@ pub(crate) enum Act<'a> {
     Attune { provider: &'a str },
     ReadPath { path: &'a Path },
     /// Core writes an export directly to a host filesystem path (`audit_export`,
-    /// `dataset_export`).
+    /// `dataset_export`, `reliquary_export`, `pact_export`).
     WritePath { method: &'a str, path: &'a Path },
     /// Whether `who` may see a row belonging to `subject` (summon, epitaph,
     /// fence, audit entry, or petition). When `petition` is true, principals

@@ -535,31 +535,6 @@ impl Core {
                 "unknown export format `{fmt}`; use `json` or `ndjson`"
             )));
         }
-        if let Some(ref file) = args.file {
-            let who = principal::require_principal()?;
-            if self
-                .authorize(
-                    &who,
-                    &principal::Act::WritePath {
-                        method: "audit_export",
-                        path: std::path::Path::new(file),
-                    },
-                )
-                .is_err()
-            {
-                self.record_audit(
-                    "rbac.denied",
-                    "audit_export.file",
-                    "denied",
-                    json!({"reason": "non-admin operators must omit `file` and stream audit exports inline"}),
-                );
-                return Err(RpcErr::new(
-                    "not_authorized",
-                    4,
-                    "non-admin operators may not write audit exports to arbitrary host paths; omit `file` to stream inline",
-                ));
-            }
-        }
         let audit_ver = self.audit_verify()?;
         let chain_ver = self.chain_verify(json!({}))?;
         let exported_at = now_ms();
@@ -760,41 +735,21 @@ impl Core {
                 Some(nd) => nd.clone(),
                 None => serde_json::to_string_pretty(&envelope).unwrap_or_default() + "\n",
             };
-            let target_path = Path::new(file);
-            let parent = target_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let temp_path = parent.join(new_id(".audit-export"));
-            struct StagedExport(PathBuf);
-            impl Drop for StagedExport {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_file(&self.0);
-                }
-            }
-            {
-                use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&temp_path)
-                    .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))?;
-                f.write_all(content.as_bytes())
-                    .and_then(|()| f.sync_all())
-                    .map_err(|e| {
-                        let _ = std::fs::remove_file(&temp_path);
-                        RpcErr::invalid(format!("cannot write {file}: {e}"))
-                    })?;
-            }
-            let staged = StagedExport(temp_path);
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(storage_error)?;
-            self.audit_mutation(&tx, "audit.export", file, export_detail)?;
-            std::fs::rename(&staged.0, target_path)
-                .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))?;
-            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
-            tx.commit().map_err(storage_error)?;
+            self.write_host_export(
+                &who,
+                storage::HostExport {
+                    method: "audit_export",
+                    path: Path::new(file),
+                    tmp_prefix: ".audit-export",
+                    replace: true,
+                },
+                |f| {
+                    use std::io::Write as _;
+                    f.write_all(content.as_bytes())
+                        .map_err(|e| RpcErr::invalid(format!("cannot write {file}: {e}")))
+                },
+                |_| Some(("audit.export", file.clone(), export_detail)),
+            )?;
             Ok(json!({
                 "file": file,
                 "format": fmt,
