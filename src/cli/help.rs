@@ -355,9 +355,11 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "offering",
-        usage: "proposal [submit FILE [--revises VERSION] | list | show ID | accept ID [--confirm] | reject ID] [--json]",
+        usage: "proposal [submit FILE [--revises VERSION] | candidates [RITUAL] | tighten RITUAL | list | show ID | accept ID [--confirm] | reject ID] [--json]",
         flags: &["--revises", "--confirm", "--json"],
         examples: &[
+            "summonr proposal candidates --json",
+            "summonr proposal tighten inbox-triage",
             "summonr proposal submit ./ritual.yaml --revises 1",
             "summonr proposal list --json",
             "summonr proposal show pr-3",

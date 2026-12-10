@@ -32,6 +32,7 @@ pub const AGENT_RPC_METHODS: &[&str] = &[
     "drill_inline",
     "drill_draft",
     "propose_ritual",
+    "transmutation_candidates",
     "attune.probe",
 ];
 
@@ -52,6 +53,7 @@ pub const FAMILIAR_RPC_METHODS: &[&str] = &[
     "drill_inline",
     "drill_draft",
     "propose_ritual",
+    "transmutation_candidates",
     "pact_list",
     "pact_show",
     "pact_call",
@@ -66,6 +68,7 @@ pub const READ_ONLY_RPCS: &[&str] = &[
     "rituals",
     "ritual_read",
     "contract",
+    "transmutation_candidates",
     "tools",
     "get",
     "wait",

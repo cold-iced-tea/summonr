@@ -162,3 +162,62 @@ steps:
     assert_eq!(gacc["data"]["version"], 2);
     assert_eq!(gacc["data"]["status"], "accepted");
 }
+
+#[test]
+fn cli_transmutation_candidates_and_auto_tighten() {
+    let home = CliHome::new("summonr-transmute-phase2");
+    let loose = home.join("loose.yaml");
+    std::fs::write(
+        &loose,
+        r#"
+ritual: loose-rite
+model: mock/keyword
+inputs: {text: string}
+mana: {requests: 20, tokens: 10000}
+steps:
+  - id: ask
+    model:
+      prompt: "${inputs.text}"
+      schema:
+        type: object
+        properties: {category: {type: string}}
+        required: [category]
+return:
+  category: "${steps.ask.output.category}"
+"#,
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", loose.to_str().unwrap()]);
+    for text in ["invoice #1", "invoice #1", "receipt #2"] {
+        let r = home.ok_json(&["run", "loose-rite", "--arg", &format!("text={text}"), "--wait"]);
+        assert_eq!(r["data"]["outcome"], "returned");
+    }
+
+    // Both plain and themed spellings report candidates.
+    let cand = home.ok_json(&["proposal", "candidates"]);
+    let list = cand["data"]["candidates"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["ritual"], "loose-rite");
+
+    let themed_out = home
+        .cmd()
+        .args(["offering", "candidates", "loose-rite"])
+        .output()
+        .unwrap();
+    assert!(themed_out.status.success());
+    let stdout = String::from_utf8_lossy(&themed_out.stdout);
+    assert!(stdout.contains("TRANSMUTATION CANDIDATE"), "{stdout}");
+    assert!(stdout.contains("loose-rite"), "{stdout}");
+
+    // Auto-draft a mana_tightening proposal via `proposal tighten` and accept it.
+    let drafted = home.ok_json(&["proposal", "tighten", "loose-rite"]);
+    let pid = drafted["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(drafted["data"]["kind"], "mana_tightening");
+    assert_eq!(
+        drafted["data"]["proof_summary"]["would_exhaust_historical_runs"],
+        false
+    );
+
+    let acc = home.ok_json(&["proposal", "accept", &pid]);
+    assert_eq!(acc["data"]["version"], 2);
+}

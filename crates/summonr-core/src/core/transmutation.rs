@@ -1,0 +1,559 @@
+//! Transmutation Phase 2: proactive analysis of saved rituals for mana
+//! tightening, model-to-code crystallization, and hold-escalation candidates,
+//! plus automated safe mana-tightening revision drafting.
+
+use super::*;
+use crate::ritual::{Mana, Ritual};
+
+const DEFAULT_MIN_RUNS: usize = 3;
+const MAX_MIN_RUNS: usize = 100;
+const MAX_SAMPLE_RUNS: i64 = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidatesReq {
+    #[serde(default)]
+    ritual: Option<String>,
+    #[serde(default)]
+    min_runs: Option<usize>,
+}
+
+impl requests::Validate for CandidatesReq {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(name) = &self.ritual {
+            if name.trim().is_empty() || name.len() > 128 {
+                return Err("ritual name must be nonempty and at most 128 bytes".into());
+            }
+        }
+        if let Some(n) = self.min_runs {
+            if n == 0 || n > MAX_MIN_RUNS {
+                return Err(format!("min_runs must be between 1 and {MAX_MIN_RUNS}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TightenReq {
+    ritual: String,
+    #[serde(default)]
+    min_runs: Option<usize>,
+}
+
+impl requests::Validate for TightenReq {
+    fn validate(&self) -> Result<(), String> {
+        if self.ritual.trim().is_empty() || self.ritual.len() > 128 {
+            return Err("ritual name must be nonempty and at most 128 bytes".into());
+        }
+        if let Some(n) = self.min_runs {
+            if n == 0 || n > MAX_MIN_RUNS {
+                return Err(format!("min_runs must be between 1 and {MAX_MIN_RUNS}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ObservedStats {
+    runs_sampled: usize,
+    max_requests: u64,
+    max_tokens: u64,
+    max_cost_microusd: Option<u64>,
+    max_tool_calls: Option<u64>,
+    max_duration_ms: u64,
+    distinct_outputs: usize,
+    deterministic_on_repeat_inputs: bool,
+}
+
+/// Compute a safe tightened integer ceiling from `observed_max` (`>= observed_max`)
+/// that is strictly tighter than `current` (if `current` has at least 2x headroom
+/// or is unset while `observed_max > 0`).
+fn suggest_u64_cap(current: Option<u64>, observed_max: u64, min_pad: u64) -> Option<u64> {
+    if observed_max == 0 {
+        return None;
+    }
+    let padded = observed_max.saturating_add((observed_max / 4).max(min_pad));
+    match current {
+        None => Some(padded),
+        Some(cur) if padded < cur && observed_max.saturating_mul(2) <= cur => Some(padded),
+        _ => None,
+    }
+}
+
+fn suggest_tightened_mana(current: &Mana, stats: &ObservedStats) -> Option<Mana> {
+    let mut next = current.clone();
+    let mut changed = false;
+
+    if let Some(r) = suggest_u64_cap(current.requests, stats.max_requests, 1) {
+        next.requests = Some(r);
+        changed = true;
+    }
+    if let Some(t) = suggest_u64_cap(current.tokens, stats.max_tokens, 64) {
+        next.tokens = Some(t);
+        changed = true;
+    }
+    if let Some(obs_cost) = stats.max_cost_microusd {
+        let cur_cost = current.cost_microusd().ok().flatten();
+        if let Some(c) = suggest_u64_cap(cur_cost, obs_cost, 10_000) {
+            next.cost = Some(crate::util::fmt_cost_microusd(c));
+            changed = true;
+        }
+    }
+    if let Some(obs_tc) = stats.max_tool_calls {
+        if let Some(tc) = suggest_u64_cap(current.tool_calls, obs_tc, 1) {
+            next.tool_calls = Some(tc);
+            changed = true;
+        }
+    }
+    if stats.max_duration_ms > 0 {
+        let cur_ms = current.time_ms().ok().flatten();
+        if let Some(ms) = suggest_u64_cap(cur_ms, stats.max_duration_ms, 1_000) {
+            let secs = ms.div_ceil(1_000).max(1);
+            let cur_ok = cur_ms.is_none_or(|c| secs * 1_000 < c);
+            if cur_ok {
+                next.time = Some(format!("{secs}s"));
+                changed = true;
+            }
+        }
+    }
+
+    changed.then_some(next)
+}
+
+fn count_held_steps(def: &Ritual) -> usize {
+    fn walk_count(steps: &[ritual::Step]) -> usize {
+        let mut n = 0;
+        for s in steps {
+            if matches!(s.hold, Some(Value::Bool(true))) {
+                n += 1;
+            }
+            for child in s.child_blocks() {
+                n += walk_count(child);
+            }
+        }
+        n
+    }
+    walk_count(&def.steps) + walk_count(&def.finally)
+}
+
+impl Core {
+    fn observed_stats(&self, name: &str, version: u32) -> Result<ObservedStats, RpcErr> {
+        let db = self.db.lock().unwrap();
+        let mut st = db
+            .prepare(
+                "SELECT inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended
+                 FROM summons
+                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome='returned' AND parent IS NULL
+                 ORDER BY ended DESC, id DESC
+                 LIMIT ?3",
+            )
+            .map_err(storage_error)?;
+        let rows = st
+            .query_map(params![name, version, MAX_SAMPLE_RUNS], |r| {
+                let started: i64 = r.get(6)?;
+                let ended: Option<i64> = r.get(7)?;
+                let duration_ms = ended
+                    .unwrap_or(started)
+                    .saturating_sub(started)
+                    .max(0) as u64;
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, u64>(3)?,
+                    r.get::<_, Option<u64>>(4)?,
+                    r.get::<_, Option<u64>>(5)?,
+                    duration_ms,
+                ))
+            })
+            .map_err(storage_error)?;
+
+        let mut runs_sampled = 0usize;
+        let mut max_requests = 0u64;
+        let mut max_tokens = 0u64;
+        let mut max_cost_microusd: Option<u64> = None;
+        let mut max_tool_calls: Option<u64> = None;
+        let mut max_duration_ms = 0u64;
+        let mut outputs: BTreeSet<String> = BTreeSet::new();
+        let mut by_input: BTreeMap<String, String> = BTreeMap::new();
+        let mut deterministic = true;
+
+        for row in rows {
+            let (inp, res, reqs, toks, cost, tc, dur) = row.map_err(storage_error)?;
+            runs_sampled += 1;
+            max_requests = max_requests.max(reqs);
+            max_tokens = max_tokens.max(toks);
+            if let Some(c) = cost {
+                max_cost_microusd = Some(max_cost_microusd.unwrap_or(0).max(c));
+            }
+            if let Some(t) = tc {
+                max_tool_calls = Some(max_tool_calls.unwrap_or(0).max(t));
+            }
+            max_duration_ms = max_duration_ms.max(dur);
+            if let Some(res_str) = res {
+                outputs.insert(res_str.clone());
+                if let Some(inp_str) = inp {
+                    if let Some(prev) = by_input.get(&inp_str) {
+                        if prev != &res_str {
+                            deterministic = false;
+                        }
+                    } else {
+                        by_input.insert(inp_str, res_str);
+                    }
+                }
+            }
+        }
+
+        Ok(ObservedStats {
+            runs_sampled,
+            max_requests,
+            max_tokens,
+            max_cost_microusd,
+            max_tool_calls,
+            max_duration_ms,
+            distinct_outputs: outputs.len(),
+            deterministic_on_repeat_inputs: deterministic,
+        })
+    }
+
+    fn petition_streak(&self, name: &str) -> Result<(usize, usize), RpcErr> {
+        let db = self.db.lock().unwrap();
+        let mut st = db
+            .prepare(
+                "SELECT status, correction FROM petitions
+                 WHERE ritual=?1 AND status IN ('permitted', 'denied')
+                 ORDER BY decided DESC, created DESC
+                 LIMIT 64",
+            )
+            .map_err(storage_error)?;
+        let rows = st
+            .query_map([name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(storage_error)?;
+        let mut permitted_streak = 0usize;
+        let mut streak_open = true;
+        let mut denied_count = 0usize;
+        for row in rows {
+            let (status, correction) = row.map_err(storage_error)?;
+            if status == "permitted" && correction.is_none() {
+                if streak_open {
+                    permitted_streak += 1;
+                }
+            } else {
+                streak_open = false;
+                if status == "denied" {
+                    denied_count += 1;
+                }
+            }
+        }
+        Ok((permitted_streak, denied_count))
+    }
+
+    pub(super) fn transmutation_candidates_as(
+        &self,
+        params: Value,
+        familiar: Option<&str>,
+    ) -> Result<Value, RpcErr> {
+        self.storage_health()?;
+        let CandidatesReq { ritual, min_runs } = decode(params)?;
+        let min_runs = min_runs.unwrap_or(DEFAULT_MIN_RUNS);
+        let who = principal::require_principal()?;
+
+        let names: Vec<String> = if let Some(target) = ritual {
+            if let Err(e) = self.authorize(&who, &principal::Act::Run { ritual: &target }) {
+                if let Some(fam) = familiar {
+                    return Err(super::familiars::not_for_familiar(fam, "ritual", &target));
+                }
+                return Err(e);
+            }
+            if self.load_ritual(&target, None)?.is_none() {
+                if let Some(fam) = familiar {
+                    return Err(super::familiars::not_for_familiar(fam, "ritual", &target));
+                }
+                return Err(RpcErr::not_found(format!(
+                    "no ritual `{target}` in the grimoire"
+                )));
+            }
+            vec![target]
+        } else {
+            let db = self.db.lock().unwrap();
+            let mut st = db
+                .prepare("SELECT DISTINCT name FROM rituals ORDER BY name")
+                .map_err(storage_error)?;
+            let all: Vec<String> = st
+                .query_map([], |r| r.get(0))
+                .map_err(storage_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(storage_error)?;
+            drop(st);
+            drop(db);
+            all.into_iter()
+                .filter(|n| self.authorize(&who, &principal::Act::Run { ritual: n }).is_ok())
+                .collect()
+        };
+
+        let mut candidates = Vec::new();
+        for name in names {
+            let Some((version, hash, def)) = self.load_ritual(&name, None)? else {
+                continue;
+            };
+            let Ok(report) = ritual::validate_ritual(
+                &def,
+                &self.resolver(),
+                Some(&self.cfg),
+                self.cfg.max_depth(),
+            ) else {
+                continue;
+            };
+            let exec_class = ritual::execution_class(&report.effects);
+            let stats = self.observed_stats(&name, version)?;
+            let has_baseline = self.baseline(&name, version)?.is_some();
+
+            let mut signals: Vec<&'static str> = Vec::new();
+            let suggested_mana = if stats.runs_sampled >= min_runs {
+                suggest_tightened_mana(&def.mana, &stats)
+            } else {
+                None
+            };
+            if suggested_mana.is_some() {
+                signals.push("mana_tightening");
+            }
+
+            let model_sites: Vec<String> = ritual::model_sites(&def, &self.resolver(), None)
+                .into_iter()
+                .collect();
+            let ready_for_crystallization = exec_class == "model_dependent"
+                && stats.runs_sampled >= min_runs
+                && stats.deterministic_on_repeat_inputs;
+            if ready_for_crystallization {
+                signals.push("crystallization");
+            }
+
+            let held_steps = count_held_steps(&def);
+            let (permitted_streak, denied_count) = if held_steps > 0 {
+                self.petition_streak(&name)?
+            } else {
+                (0, 0)
+            };
+            let hold_escalation_ready =
+                held_steps > 0 && permitted_streak >= min_runs && denied_count == 0;
+            if hold_escalation_ready {
+                signals.push("hold_escalation");
+            }
+
+            if !signals.is_empty() {
+                candidates.push(json!({
+                    "ritual": name,
+                    "version": version,
+                    "hash": hash,
+                    "execution_class": exec_class,
+                    "signals": signals,
+                    "runs_sampled": stats.runs_sampled,
+                    "has_baseline": has_baseline,
+                    "observed_max": {
+                        "requests": stats.max_requests,
+                        "tokens": stats.max_tokens,
+                        "cost_microusd": stats.max_cost_microusd,
+                        "tool_calls": stats.max_tool_calls,
+                        "duration_ms": stats.max_duration_ms,
+                    },
+                    "current_mana": def.mana,
+                    "suggested_mana": suggested_mana,
+                    "crystallization": {
+                        "ready": ready_for_crystallization,
+                        "model_sites": model_sites,
+                        "distinct_outputs": stats.distinct_outputs,
+                        "deterministic_on_repeat_inputs": stats.deterministic_on_repeat_inputs,
+                    },
+                    "hold_escalation": {
+                        "ready": hold_escalation_ready,
+                        "held_steps": held_steps,
+                        "permitted_streak": permitted_streak,
+                        "denied_count": denied_count,
+                    },
+                }));
+            }
+        }
+
+        Ok(json!({
+            "min_runs": min_runs,
+            "candidates": candidates,
+        }))
+    }
+
+    /// Auto-draft and queue a `mana_tightening` revision proposal for `ritual`
+    /// backed by observed historical run telemetry. Routes through
+    /// `propose_ritual_as` so it receives the full diff, proof, and owner gate.
+    pub(super) fn transmutation_propose_tightening(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcErr> {
+        self.storage_health()?;
+        let TightenReq { ritual, min_runs } = decode(params)?;
+        let min_runs = min_runs.unwrap_or(DEFAULT_MIN_RUNS);
+        let who = principal::require_principal()?;
+        self.authorize(&who, &principal::Act::Run { ritual: &ritual })?;
+
+        let Some((version, hash, mut def)) = self.load_ritual(&ritual, None)? else {
+            return Err(RpcErr::not_found(format!(
+                "no ritual `{ritual}` in the grimoire"
+            )));
+        };
+        let stats = self.observed_stats(&ritual, version)?;
+        if stats.runs_sampled < min_runs {
+            return Err(RpcErr::conflict(format!(
+                "ritual `{ritual}` v{version} has only {} Returned run(s); need at least {min_runs} to propose mana tightening",
+                stats.runs_sampled
+            )));
+        }
+        let Some(suggested) = suggest_tightened_mana(&def.mana, &stats) else {
+            return Err(RpcErr::conflict(format!(
+                "ritual `{ritual}` v{version} has no mana axis with sufficient headroom to tighten safely"
+            )));
+        };
+        def.mana = suggested;
+        let definition = serde_yaml::to_string(&def)
+            .map_err(|e| RpcErr::storage(format!("cannot serialize tightened definition: {e}")))?;
+        self.propose_ritual_as(
+            json!({
+                "definition": definition,
+                "revises_version": version,
+                "revises_hash": hash,
+            }),
+            None,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_home::Home;
+    use super::*;
+
+    fn inscribe_yaml(home: &Home, filename: &str, yaml: &str) {
+        let p = home.root.join(filename);
+        std::fs::write(&p, yaml).unwrap();
+        home.inscribe(&p, false);
+    }
+
+    fn run_to_end(home: &Home, target: &str, args: Value) -> Value {
+        let started = home
+            .call("invoke", json!({"target": target, "args": args}))
+            .unwrap();
+        home.call(
+            "wait",
+            json!({"summon": started["summon"], "timeout_ms": 10_000}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn detects_mana_tightening_and_crystallization_and_auto_drafts_proposal() {
+        let home = Home::new("");
+        inscribe_yaml(
+            &home,
+            "loose.yaml",
+            r#"
+ritual: loose-classifier
+model: mock/keyword
+inputs: {text: string}
+mana: {requests: 20, tokens: 10000}
+steps:
+  - id: ask
+    model:
+      prompt: "${inputs.text}"
+      schema:
+        type: object
+        properties: {category: {type: string}}
+        required: [category]
+return:
+  category: "${steps.ask.output.category}"
+"#,
+        );
+        for text in ["invoice #1", "invoice #1", "receipt #2"] {
+            let r = run_to_end(&home, "loose-classifier", json!({"text": text}));
+            assert_eq!(r["outcome"], "returned");
+        }
+
+        let scan = home.call("transmutation_candidates", json!({})).unwrap();
+        let list = scan["candidates"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let c = &list[0];
+        assert_eq!(c["ritual"], "loose-classifier");
+        let signals = c["signals"].as_array().unwrap();
+        assert!(signals.contains(&json!("mana_tightening")));
+        assert!(signals.contains(&json!("crystallization")));
+        assert!(c["suggested_mana"]["requests"].as_u64().unwrap() < 20);
+        assert!(c["suggested_mana"]["tokens"].as_u64().unwrap() < 10000);
+
+        // Auto-draft a mana_tightening proposal and verify it passes telemetry proof!
+        let drafted = home
+            .call(
+                "transmutation_propose_tightening",
+                json!({"ritual": "loose-classifier"}),
+            )
+            .unwrap();
+        assert_eq!(drafted["kind"], "mana_tightening");
+        assert_eq!(
+            drafted["proof_summary"]["would_exhaust_historical_runs"],
+            false
+        );
+
+        // Owner accepts it as v2.
+        let accepted = home
+            .call("proposal_accept", json!({"id": drafted["id"]}))
+            .unwrap();
+        assert_eq!(accepted["version"], 2);
+        assert_eq!(accepted["kind"], "mana_tightening");
+    }
+
+    #[test]
+    fn familiar_only_sees_allowed_rituals_in_transmutation_candidates() {
+        let home = Home::new("");
+        inscribe_yaml(
+            &home,
+            "secret.yaml",
+            r#"
+ritual: secret-loose
+model: mock/keyword
+inputs: {text: string}
+mana: {requests: 20, tokens: 10000}
+steps:
+  - id: ask
+    model:
+      prompt: "${inputs.text}"
+      schema:
+        type: object
+        properties: {category: {type: string}}
+        required: [category]
+return:
+  category: "${steps.ask.output.category}"
+"#,
+        );
+        for _ in 0..3 {
+            run_to_end(&home, "secret-loose", json!({"text": "invoice #1"}));
+        }
+
+        home.call("familiar_new", json!({"name": "scout"})).unwrap();
+        let fam_key =
+            crate::keys::load(&home.core.paths.config.join("familiars/scout.key")).unwrap();
+
+        let scan = home
+            .signed_call(&fam_key, "transmutation_candidates", json!({}))
+            .unwrap();
+        assert_eq!(scan["candidates"], json!([]));
+
+        let err = home
+            .signed_call(
+                &fam_key,
+                "transmutation_candidates",
+                json!({"ritual": "secret-loose"}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert!(err.message.contains("familiar `scout`"));
+    }
+}

@@ -9,6 +9,7 @@ use crate::envelope::{self, Refusal};
 pub(super) const SIGNED_METHODS: &[&str] = &[
     "rituals", "contract", "rehearse", "invoke", "get", "wait", "events", "cancel", "petitions",
     "fence_list", "compile", "drill_inline", "drill_draft", "propose_ritual",
+    "transmutation_candidates",
     "pact_list", "pact_show", "pact_call", "pact_call_status", "attune.probe",
 ];
 
@@ -254,6 +255,11 @@ impl Core {
                 self.authorize_rpc(&who, method)?;
                 self.storage_health()?;
                 self.propose_ritual_as(params, Some(caller))
+            }
+            "transmutation_candidates" => {
+                self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
+                self.transmutation_candidates_as(params, Some(caller))
             }
             "fence_list" => self.dispatch("fence_list", params),
             "drill_inline" => {

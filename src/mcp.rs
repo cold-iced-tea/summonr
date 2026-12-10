@@ -197,6 +197,15 @@ pub fn tools() -> Value {
             &["definition"],
         ),
         tool(
+            "transmutation_candidates",
+            "Inspect allowed saved rituals for mana-tightening headroom, model-to-code crystallization readiness, or clean hold-escalation streaks (read-only).",
+            json!({
+                "ritual": {"type": "string", "description": "Optional saved ritual name filter"},
+                "min_runs": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Minimum Returned runs required (default 3)"}
+            }),
+            &[],
+        ),
+        tool(
             "drill_ritual",
             "Run inline scripted drill cases without real model calls or live writes, against a saved ritual (`ritual`) or a draft definition (`definition`, YAML or JSON string, as for propose_ritual). A draft drill is sealed: model steps are answered only by the cases' scripts, data operations are computed, and every other operation (reads included) is refused; it has no grants, no touchstone, no cassette and no sandbox.",
             json!({
@@ -781,6 +790,19 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 }
             }
             Ok(out)
+        }
+        "transmutation_candidates" => {
+            let mut req = json!({});
+            if let Some(r) = args.get("ritual").and_then(Value::as_str) {
+                if !valid_ritual_name(r) {
+                    return Err(RpcErr::invalid("use a saved ritual name, not a file path"));
+                }
+                req["ritual"] = json!(r);
+            }
+            if let Some(m) = args.get("min_runs").and_then(Value::as_u64) {
+                req["min_runs"] = json!(m);
+            }
+            client.call("transmutation_candidates", req)
         }
         "drill_ritual" if args.get("definition").is_some() => client.call(
             "drill_draft",

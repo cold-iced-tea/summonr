@@ -16,6 +16,7 @@ mod pools;
 mod presence;
 pub mod principal;
 mod proposals;
+mod transmutation;
 mod epitaphs;
 mod familiars;
 mod operators;
@@ -1955,6 +1956,8 @@ impl Core {
             "proposal_show" => self.proposal_show(p),
             "proposal_accept" => self.proposal_decide(p, true),
             "proposal_reject" => self.proposal_decide(p, false),
+            "transmutation_candidates" => self.transmutation_candidates_as(p, None),
+            "transmutation_propose_tightening" => self.transmutation_propose_tightening(p),
             "drill" => self.drill(p),
             "drill_inline" => self.drill_inline(p),
             "drill_draft" => self.drill_draft(p),

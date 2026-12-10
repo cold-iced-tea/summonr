@@ -23,6 +23,8 @@ pub(crate) enum Action {
         file: String,
         revises: Option<RevisesTarget>,
     },
+    Candidates(Option<String>),
+    Tighten(String),
     List,
     Show(String),
     Accept {
@@ -36,6 +38,9 @@ impl Action {
     pub(crate) fn rpc(&self) -> (&'static str, Value) {
         match self {
             Action::Submit { .. } => ("propose_ritual", json!({})),
+            Action::Candidates(None) => ("transmutation_candidates", json!({})),
+            Action::Candidates(Some(r)) => ("transmutation_candidates", json!({"ritual": r})),
+            Action::Tighten(r) => ("transmutation_propose_tightening", json!({"ritual": r})),
             Action::List => ("proposal_list", json!({})),
             Action::Show(id) => ("proposal_show", json!({"id": id})),
             Action::Accept { id, confirm } => {
@@ -50,7 +55,7 @@ impl Action {
     }
 }
 
-const USAGE: &str = "proposal submit FILE [--revises VERSION] | proposal list | proposal show ID | proposal accept ID [--confirm] | proposal reject ID";
+const USAGE: &str = "proposal submit FILE [--revises VERSION] | proposal candidates [RITUAL] | proposal tighten RITUAL | proposal list | proposal show ID | proposal accept ID [--confirm] | proposal reject ID";
 
 /// Read the action from a parsed operation. Unknown actions, missing or extra
 /// arguments, or stray clauses are errors, never guesses.
@@ -128,6 +133,16 @@ pub(crate) fn action(op: &Op) -> Result<Action, RpcErr> {
             };
             Ok(Action::Submit { file, revises })
         }
+        Some("candidates") => Ok(Action::Candidates(arg.map(String::from))),
+        Some("tighten") => {
+            let ritual = arg.map(String::from).ok_or_else(|| {
+                crate::syntax_at(
+                    1,
+                    "`proposal tighten` needs a saved ritual name: proposal tighten RITUAL",
+                )
+            })?;
+            Ok(Action::Tighten(ritual))
+        }
         Some("show") => id_for("show").map(Action::Show),
         Some("accept") => id_for("accept").map(|id| Action::Accept {
             id,
@@ -154,7 +169,8 @@ pub(crate) fn proposal_command(op: &Op, client: &mut Client) -> i32 {
         }
     };
     let view: fn(&Value) -> Vec<String> = match act {
-        Action::Submit { .. } => submitted_lines,
+        Action::Submit { .. } | Action::Tighten(_) => submitted_lines,
+        Action::Candidates(_) => candidates_lines,
         Action::List => list_lines,
         Action::Show(_) => show_lines,
         Action::Accept { .. } => accepted_lines,
@@ -275,6 +291,45 @@ fn submitted_lines(d: &Value) -> Vec<String> {
         Ink::Dim,
         &format!("  review: summonr proposal show {id}\n  decide: summonr proposal accept {id}   or   summonr proposal reject {id}"),
     ));
+    out
+}
+
+fn candidates_lines(d: &Value) -> Vec<String> {
+    let list = d["candidates"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return vec![paint(
+            Ink::Dim,
+            "No rituals currently qualify as transmutation candidates.",
+        )];
+    }
+    let mut out = vec![format_rubric(&format!(
+        "{} TRANSMUTATION CANDIDATE(S)",
+        list.len()
+    ))];
+    for c in &list {
+        let name = field(c, "ritual");
+        let ver = c["version"].as_u64().unwrap_or(0);
+        let runs = c["runs_sampled"].as_u64().unwrap_or(0);
+        let signals: Vec<String> = c["signals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(escape_for_terminal)
+            .collect();
+        out.push(format!(
+            "  {} v{:<3} {} ({runs} run(s))",
+            paint(Ink::Gold, &format!("{name:<24}")),
+            ver,
+            bold(Ink::Bone, &signals.join(", ")),
+        ));
+        if c["suggested_mana"].is_object() {
+            out.push(paint(
+                Ink::Dim,
+                &format!("    tighten: summonr proposal tighten {name}"),
+            ));
+        }
+    }
     out
 }
 
