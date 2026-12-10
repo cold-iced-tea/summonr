@@ -49,21 +49,98 @@ pub fn validate_arguments_against_schema(
         return check(schema, arguments, "arguments");
     }
     let args = arguments.as_object().ok_or("arguments must be an object")?;
-    for name in schema["required"].as_array().unwrap() {
-        if !args.contains_key(name.as_str().unwrap()) {
-            return Err(format!("missing required argument {name}"));
-        }
-    }
+    check_argument_names(op, schema, args)?;
     for (name, v) in args {
-        let sub = schema["properties"]
-            .get(name)
-            .ok_or_else(|| format!("unknown argument {name}"))?;
+        let sub = &schema["properties"][name];
         if contains_template(v) {
             continue;
         }
         check(sub, v, name)?;
     }
     Ok(())
+}
+
+/// Check argument names against a closed schema. An unknown name is reported
+/// with the names the operation takes and, when one is close or is the only
+/// required argument left unset, the name that was probably meant.
+fn check_argument_names(op: &str, schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
+    let props = schema["properties"].as_object();
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let missing: Vec<&str> = required.iter().copied().filter(|r| !args.contains_key(*r)).collect();
+    let unknown: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|k| props.is_none_or(|p| !p.contains_key(*k)))
+        .collect();
+    if unknown.is_empty() {
+        return match missing.first() {
+            Some(name) => Err(format!("missing required argument {}", Value::from(*name))),
+            None => Ok(()),
+        };
+    }
+    let optional: Vec<&str> = props
+        .into_iter()
+        .flat_map(|p| p.keys().map(String::as_str))
+        .filter(|k| !required.contains(k))
+        .collect();
+    let mut takes = if required.is_empty() && optional.is_empty() {
+        "no arguments".to_string()
+    } else {
+        required.join(", ")
+    };
+    if !optional.is_empty() {
+        let opt = optional.join(", ");
+        takes = if required.is_empty() { format!("{opt} (optional)") } else { format!("{takes}; optional: {opt}") };
+    }
+    // The names an unknown argument may stand for: unset, and accepted.
+    let unset: Vec<&str> = required
+        .iter()
+        .chain(optional.iter())
+        .copied()
+        .filter(|k| !args.contains_key(*k))
+        .collect();
+    let guess = |u: &str| {
+        crate::util::did_you_mean(u, unset.iter().copied()).or(
+            // The same role under another name: one unknown, one required left.
+            (unknown.len() == 1 && missing.len() == 1).then(|| missing[0]),
+        )
+    };
+    let named: Vec<String> = unknown.iter().map(|u| Value::from(*u).to_string()).collect();
+    let mut msg = format!(
+        "unknown argument{} {}",
+        if unknown.len() == 1 { "" } else { "s" },
+        named.join(", ")
+    );
+    let hints: Vec<String> = unknown
+        .iter()
+        .filter_map(|u| guess(u).map(|g| (u, g)))
+        .map(|(u, g)| {
+            if unknown.len() == 1 {
+                format!("did you mean {}?", Value::from(g))
+            } else {
+                format!("did you mean {} for {}?", Value::from(g), Value::from(*u))
+            }
+        })
+        .collect();
+    msg = format!("{msg}; {op} takes {takes}");
+    if !hints.is_empty() {
+        msg = format!("{msg}; {}", hints.join(" "));
+    }
+    let guessed: Vec<&str> = unknown.iter().filter_map(|u| guess(u)).collect();
+    let still_missing: Vec<String> = missing
+        .iter()
+        .filter(|m| !guessed.contains(m))
+        .map(|m| Value::from(*m).to_string())
+        .collect();
+    if !still_missing.is_empty() {
+        msg = format!("{msg}; missing required argument {}", still_missing.join(", "));
+    }
+    Err(msg)
 }
 
 const MAX_REF_DEPTH: usize = 32;

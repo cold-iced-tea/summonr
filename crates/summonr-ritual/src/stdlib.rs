@@ -12,7 +12,7 @@ pub const TOOLS: &[ToolSpec] = &[
     ToolSpec::pure("data", "get", "Read a JSON pointer with an explicit missing-value policy"),
     ToolSpec::pure("data", "keys", "Sorted object keys"),
     ToolSpec::pure("data", "concat", "Concatenate arrays"),
-    ToolSpec::pure("data", "slice", "Bounded array slice"),
+    ToolSpec::pure("data", "slice", "Bounded array slice from start to end (end defaults to the length)"),
     ToolSpec::pure("data", "sort", "Stable typed ordering"),
     ToolSpec::pure("data", "unique", "Distinct JSON values"),
     ToolSpec::pure("data", "trim", "Trim Unicode whitespace"),
@@ -57,6 +57,8 @@ pub const TOOLS: &[ToolSpec] = &[
     ToolSpec::pure("data", "paths_outside", "Return paths not matching or nested beneath any owned path boundary (lexical, symlinks not resolved)"),
     ToolSpec::pure("data", "flag_diff_claims", "Flag added diff lines that contain unverifiable test, CI, or approval claims"),
     ToolSpec::pure("data", "choose", "Choose one member from a literal list or map declared in the ritual"),
+    ToolSpec::pure("data", "value", "Return the value itself: build an object or list in a step (replaces data.select with condition: true and data.get with path: \"\")"),
+    ToolSpec::pure("data", "path_parts", "Split a slash-separated path into parent, leaf and segments; text only, no filesystem"),
     ToolSpec::pure("data", "name_segment", "Validate a single lowercase filename segment matching ^[a-z0-9][a-z0-9._-]{0,63}$ with no `..`"),
 ];
 
@@ -84,7 +86,8 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
             json!({"value":{"type":"object"},"fields":{"type":"array","maxItems":10000,"items":{"type":"string"}}}),
             vec!["value", "fields"],
         ),
-        "count" | "canonical_json" => (json!({"value":{}}), vec!["value"]),
+        "count" | "canonical_json" | "value" => (json!({"value":{}}), vec!["value"]),
+        "path_parts" => (json!({"path":text}), vec!["path"]),
         "sum_integers" => (
             json!({"values":{"type":"array","maxItems":10000,"items":{"type":"integer"}}}),
             vec!["values"],
@@ -109,7 +112,7 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
         "concat" => (json!({"left":array,"right":array}), vec!["left", "right"]),
         "slice" => (
             json!({"values":array,"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}}),
-            vec!["values", "start", "end"],
+            vec!["values", "start"],
         ),
         "sort" | "unique" | "coalesce" | "flatten" => (json!({"values":array}), vec!["values"]),
         "trim" | "sha256" | "name_segment" => (json!({"text":text}), vec!["text"]),
@@ -410,7 +413,10 @@ pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String
         "slice" => {
             let v = values();
             let start = a["start"].as_u64().ok_or("invalid start")?;
-            let end = a["end"].as_u64().ok_or("invalid end")?;
+            let end = match a.get("end") {
+                Some(e) => e.as_u64().ok_or("invalid end")?,
+                None => v.len() as u64,
+            };
             if start > end || end > v.len() as u64 {
                 return Err("slice bounds out of range".into());
             }
@@ -620,6 +626,8 @@ pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String
             }
             Value::Object(out)
         }
+        "value" => a["value"].clone(),
+        "path_parts" => path_parts(s("path"))?,
         "sha256" => json!(summonr_proto::util::sha256_hex(s("text").as_bytes())),
         "canonical_json" => json!(summonr_proto::util::canonical_json(&a["value"])),
         "contains" => match (&a["value"], &a["needle"]) {
@@ -752,6 +760,19 @@ pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String
     };
     bounded_with_limit(out, limit)
 }
+/// `data.path_parts`: split on `/`, dropping empty segments. Pure text work:
+/// no filesystem, no `..` normalisation. An absolute path keeps its leading
+/// `/` on `parent`.
+fn path_parts(path: &str) -> Result<Value, String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let Some((leaf, init)) = segments.split_last() else {
+        return Err(format!("path_parts needs a path with at least one segment, got {path:?}"));
+    };
+    let joined = init.join("/");
+    let parent = if path.starts_with('/') { format!("/{joined}") } else { joined };
+    Ok(json!({"parent": parent, "leaf": leaf, "segments": segments}))
+}
+
 struct ItemEnv(Value);
 impl Env for ItemEnv {
     fn lookup(&self, path: &[String]) -> Result<Value, String> {
@@ -805,7 +826,7 @@ pub fn collection_with_limit(
         }
         let env = ItemEnv(json!({"item":item,"index":index,"acc":acc,"params":params}));
         let output = if let Some(expr) = &predicate {
-            ritual::eval(expr, &env).map_err(invalid)?
+            ritual::eval_with_limit(expr, &env, limit).map_err(invalid)?
         } else {
             let args = ritual::render_value(&a["arguments"], &env).map_err(invalid)?;
             call_with_limit(operation.unwrap(), &args, limit).map_err(invalid)?
@@ -1593,6 +1614,12 @@ pub fn output_type(
 ) -> Option<Ty> {
     Some(match tool {
         "get" => Ty::Any,
+        "value" => arg_types.get("value").cloned().unwrap_or(Ty::Any),
+        "path_parts" => closed_obj([
+            ("parent", Ty::Str),
+            ("leaf", Ty::Str),
+            ("segments", Ty::List(Box::new(Ty::Str))),
+        ]),
         "arithmetic" | "count" | "sum_integers" | "clamp" | "abs" => Ty::Int,
         "compare"
         | "all"
@@ -2881,5 +2908,28 @@ mod tests {
         // Raising the ceiling lets the same join succeed.
         let ok = call_with_limit("join", &json!({"values": ["b".repeat(40_000), "b".repeat(40_000)], "separator": ""}), 131_072).unwrap();
         assert_eq!(ok.as_str().unwrap().len(), 80_000);
+    }
+
+    #[test]
+    fn value_path_parts_and_open_ended_slice() {
+        assert_eq!(run("slice", json!({"values":[1,2,3],"start":1})).unwrap(), json!([2,3]));
+        assert_eq!(run("slice", json!({"values":[1,2,3],"start":3})).unwrap(), json!([]));
+        assert!(run("slice", json!({"values":[1],"start":2})).is_err());
+        assert_eq!(run("value", json!({"value":{"a":[1,null]}})).unwrap(), json!({"a":[1,null]}));
+        assert_eq!(run("value", json!({"value":null})).unwrap(), Value::Null);
+        let parts = |p: &str| run("path_parts", json!({"path": p}));
+        assert_eq!(parts("/srv/data/x").unwrap(), json!({"parent":"/srv/data","leaf":"x","segments":["srv","data","x"]}));
+        assert_eq!(parts("notes/a.md").unwrap(), json!({"parent":"notes","leaf":"a.md","segments":["notes","a.md"]}));
+        assert_eq!(parts("a.md").unwrap(), json!({"parent":"","leaf":"a.md","segments":["a.md"]}));
+        assert_eq!(parts("a//b/").unwrap(), json!({"parent":"a","leaf":"b","segments":["a","b"]}));
+        assert_eq!(parts("/x").unwrap(), json!({"parent":"/","leaf":"x","segments":["x"]}));
+        // Segments as written: no `..` normalisation and no filesystem.
+        assert_eq!(parts("a/../b").unwrap()["segments"], json!(["a","..","b"]));
+        for empty in ["", "/", "//"] {
+            let err = parts(empty).unwrap_err();
+            assert!(err.contains(&format!("{empty:?}")), "{err}");
+        }
+        let ty = output_type("value", None, &BTreeMap::from([("value".to_string(), Ty::List(Box::new(Ty::Str)))]));
+        assert_eq!(ty, Some(Ty::List(Box::new(Ty::Str))));
     }
 }

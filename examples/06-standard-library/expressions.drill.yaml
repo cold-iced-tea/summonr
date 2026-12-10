@@ -1,0 +1,29 @@
+# Drills for expression-basics. Pure: no model replies to script.
+#
+# From the repository root:
+#   summonr inscribe examples/06-standard-library/expressions.yaml
+#   summonr drill expression-basics against examples/06-standard-library/expressions.drill.yaml
+drill: expression-basics-cases
+ritual: expression-basics
+cases:
+  - id: keeps-listed-notes-in-watched-folders
+    inputs:
+      notes: [inbox/bug-17.md, inbox/idea.md, archive/bypass-3.md, trash/bug-2.md]
+      listed: "|bug-17.md|bypass-3.md|bug-2.md|"
+    expect:
+      outcome: returned
+      result:
+        kept:
+          - {parent: inbox, leaf: bug-17.md, segments: [inbox, bug-17.md]}
+          - {parent: archive, leaf: bypass-3.md, segments: [archive, bypass-3.md]}
+        summary:
+          first: bug-17.md
+          later:
+            - {parent: archive, leaf: bypass-3.md, segments: [archive, bypass-3.md]}
+  - id: nothing-listed-skips-the-summary
+    inputs:
+      notes: [inbox/idea.md]
+      listed: "|bug-17.md|"
+    expect:
+      outcome: returned
+      result: {kept: [], summary: null}

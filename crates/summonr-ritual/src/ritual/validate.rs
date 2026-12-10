@@ -1,5 +1,6 @@
 use super::*;
 use super::template::{scan_template, single_template_ref, TemplatePart};
+use super::expr::Func;
 use super::inputs::coerce;
 use super::types::{closed_obj, coalesce_type, image_handle_type, list_of, nullable};
 use summonr_proto::tool::{default_write_target_values, ToolMeta, ToolTargets, EXEC_EFFECT};
@@ -365,8 +366,9 @@ impl V<'_, '_> {
             Expr::Ref(path) => self.ref_source(path),
             Expr::Not(inner) => self.expr_source(inner),
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Eq(a, b) | Expr::Ne(a, b)
+            | Expr::In(a, b) | Expr::Concat(a, b)
             | Expr::Order(a, b, _) => Source::combine(self.expr_source(a), self.expr_source(b)),
-            Expr::Call(_, args) => args
+            Expr::Call(_, args) | Expr::List(args) => args
                 .iter()
                 .fold(None, |acc, arg| Source::combine(acc, self.expr_source(arg))),
         }
@@ -651,10 +653,30 @@ impl V<'_, '_> {
                 }
                 Ty::Bool
             }
+            Expr::Call(Func::Count, args) => {
+                let t = self.expr_type(&args[0], at, allow_output);
+                let ok = matches!(
+                    t,
+                    Ty::Any | Ty::Str | Ty::List(_) | Ty::Obj { .. }
+                ) || matches!(&t, Ty::Nullable(inner) if matches!(**inner, Ty::Str | Ty::List(_) | Ty::Obj { .. }));
+                if !ok {
+                    self.errors.push(format!(
+                        "{at}: `count` takes a list, an object or a string; `{}` has type {}",
+                        show(&args[0]),
+                        t.label()
+                    ));
+                }
+                Ty::Int
+            }
             Expr::Call(f, args) => {
                 for (i, a) in args.iter().enumerate() {
                     let t = self.expr_type(a, at, allow_output);
-                    if !t.compatible_with(&Ty::Str) {
+                    if *f == Func::Contains && i == 0 && matches!(t, Ty::List(_)) {
+                        self.errors.push(format!(
+                            "{at}: {}",
+                            super::expr::contains_on_list(&args[0], &args[1])
+                        ));
+                    } else if !t.compatible_with(&Ty::Str) {
                         self.errors.push(format!(
                             "{at}: argument {} of `{}` has type {}, expected string",
                             i + 1,
@@ -668,6 +690,65 @@ impl V<'_, '_> {
                 } else {
                     Ty::Str
                 }
+            }
+            Expr::List(items) => {
+                let elems: Vec<Ty> = items
+                    .iter()
+                    .map(|x| self.expr_type(x, at, allow_output))
+                    .collect();
+                list_of(elems)
+            }
+            Expr::Concat(a, b) => {
+                let types = [a, b].map(|sub| self.expr_type(sub, at, allow_output));
+                if types.iter().any(|t| matches!(t, Ty::Int | Ty::Num)) {
+                    self.errors.push(format!(
+                        "{at}: `+` joins strings only; {}",
+                        super::expr::NO_ARITHMETIC
+                    ));
+                    return Ty::Any;
+                }
+                for (sub, t) in [a, b].into_iter().zip(types) {
+                    if !t.compatible_with(&Ty::Str) {
+                        self.errors.push(format!(
+                            "{at}: `+` joins strings only; `{}` has type {}",
+                            show(sub),
+                            t.label()
+                        ));
+                    }
+                }
+                Ty::Str
+            }
+            Expr::In(a, b) => {
+                let lt = self.expr_type(a, at, allow_output);
+                let rt = self.expr_type(b, at, allow_output);
+                match &rt {
+                    Ty::Any => {}
+                    Ty::List(elem) => {
+                        if !lt.compatible_with(elem) && !elem.compatible_with(&lt) {
+                            self.errors.push(format!(
+                                "{at}: `{}` has type {} and can never be in {}",
+                                show(a),
+                                lt.label(),
+                                rt.label()
+                            ));
+                        }
+                    }
+                    Ty::Str => {
+                        if !lt.compatible_with(&Ty::Str) {
+                            self.errors.push(format!(
+                                "{at}: `in` on a string needs a string on the left; `{}` has type {}",
+                                show(a),
+                                lt.label()
+                            ));
+                        }
+                    }
+                    other => self.errors.push(format!(
+                        "{at}: `in` needs a list or a string on the right; `{}` has type {}",
+                        show(b),
+                        other.label()
+                    )),
+                }
+                Ty::Bool
             }
             Expr::Eq(a, b) | Expr::Ne(a, b) => {
                 let lt = self.expr_type(a, at, allow_output);

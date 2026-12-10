@@ -79,6 +79,17 @@ def main():
             assert run('limited', code=10)['outcome'] == 'exhausted'
             save('tool-limited', reagents, steps, ret, mana={'requests': 0, 'items': 20, 'tool_calls': 2, 'time': '5s'})
             assert run('tool-limited', code=10)['outcome'] == 'exhausted'
+            # Expression basics: list literals, in, + and count(), with data.value,
+            # data.path_parts and an open-ended data.slice.
+            save('expression-basics', {'data': ['map', 'filter', 'path_parts', 'slice', 'value']}, [
+                {'id': 'parts', 'operation': 'data.map', 'arguments': {'values': ['inbox/a.md', 'trash/b.md', 'inbox/c.md'], 'operation': 'data.path_parts', 'arguments': {'path': '${item}'}}},
+                {'id': 'kept', 'operation': 'data.filter', 'arguments': {'values': '${steps.parts.output}', 'predicate': 'item.parent in ["inbox"] and "|" + item.leaf + "|" in "|a.md|c.md|"'}},
+                {'if': 'count(steps.kept) > 1 and steps.kept != []', 'then': [
+                    {'id': 'later', 'operation': 'data.slice', 'arguments': {'values': '${steps.kept.output}', 'start': 1}},
+                    {'id': 'summary', 'operation': 'data.value', 'arguments': {'value': {'n': 2, 'later': '${steps.later.output}'}}},
+                ]},
+            ], {'summary': '${steps.summary.output}'})
+            assert run('expression-basics')['result'] == {'summary': {'n': 2, 'later': [{'parent': 'inbox', 'leaf': 'c.md', 'segments': ['inbox', 'c.md']}]}}
             data = home / 'documents'
             data.mkdir()
             (data / 'data.json').write_text('{"amounts":[100,25]}')
@@ -105,7 +116,7 @@ def main():
                 if not exit_code:
                     assert json.loads(record['result']['response']['text']) == {'answer': 42}
             assert '/forbidden-follow' not in hits
-            print('PASS: compiled collection pipeline, item/tool budgets, scoped file read and hash, HTTP grant refusal, local GET, no redirects, size and timeout bounds; zero inference')
+            print('PASS: compiled collection pipeline, expression basics, item/tool budgets, scoped file read and hash, HTTP grant refusal, local GET, no redirects, size and timeout bounds; zero inference')
         finally:
             cli('core', 'stop')
             server.shutdown()

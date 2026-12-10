@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 __all__ = ['Ritual', 'Ref', 'Expr', 'Str', 'Int', 'Number', 'Bool', 'List', 'Object', 'emit',
-           'lower', 'upper', 'trim', 'contains', 'starts_with', 'ends_with']
+           'lower', 'upper', 'trim', 'contains', 'starts_with', 'ends_with', 'count', 'is_in']
 _MISSING = object()
 
 
@@ -55,11 +55,15 @@ class Expr:
 
 
 def _operand(value, owner, what):
-    """Expression source for a reference, string-valued call, or scalar literal."""
+    """Expression source for a reference, string-valued call, scalar literal, or list of these."""
     if isinstance(value, _Comparable):
         if owner is not None and value.owner is not owner:
             raise ValueError('cannot mix references from different rituals')
         return value.source
+    if isinstance(value, (list, tuple)):
+        return '[' + ', '.join(_operand(v, owner, what) for v in value) + ']'
+    if isinstance(value, Expr):
+        raise TypeError(f'{what} takes a reference, a helper result or a literal, not a condition')
     if value is None or isinstance(value, (str, bool, int, float)):
         source = json.dumps(value, ensure_ascii=False, allow_nan=False)
         if isinstance(value, str) and '\\' in source:
@@ -81,9 +85,20 @@ class _Comparable(Expr):
     def __ge__(self, other): return self._compare(other, '>=')
     __hash__ = None
 
+    def _join(self, left, right):
+        for side in (left, right):
+            if isinstance(side, (int, float)) and not isinstance(side, bool):
+                raise TypeError('`+` joins strings only; for numbers use data.arithmetic')
+            if not isinstance(side, (_Comparable, str)):
+                raise TypeError(f'`+` joins strings or references, not {type(side).__name__}')
+        return _StrCall(f'{_operand(left, self.owner, "+")} + {_operand(right, self.owner, "+")}', self.owner)
+
+    def __add__(self, other): return self._join(self, other)
+    def __radd__(self, other): return self._join(other, self)
+
 
 class _StrCall(_Comparable):
-    """The string result of lower/upper/trim: compare it or pass it to another helper."""
+    """The string result of lower/upper/trim or `+`: compare it or pass it to another helper."""
 
 
 def _call(name, args, result):
@@ -124,6 +139,26 @@ def starts_with(s, prefix):
 def ends_with(s, suffix):
     """`ends_with(s, suffix)` in an expression: a boolean condition."""
     return _call('ends_with', [s, suffix], Expr)
+
+
+def count(value):
+    """`count(x)` in an expression: list length, object key count, or string length."""
+    if isinstance(value, (list, tuple)):
+        owner = next((v.owner for v in value if isinstance(v, _Comparable)), None)
+    elif isinstance(value, _Comparable):
+        owner = value.owner
+    else:
+        raise TypeError('count takes a reference or a list')
+    return _Comparable(f'count({_operand(value, owner, "count")})', owner)
+
+
+def is_in(value, collection):
+    """`value in collection` in an expression: list membership, or substring when both are strings.
+    Python's own `in` must return a bool, so the builder spells it is_in."""
+    owner = next((v.owner for v in (value, collection) if isinstance(v, _Comparable)), None)
+    if owner is None and isinstance(collection, (list, tuple)):
+        owner = next((v.owner for v in collection if isinstance(v, _Comparable)), None)
+    return Expr(f'{_operand(value, owner, "in")} in {_operand(collection, owner, "in")}', owner)
 
 
 class Ref(_Comparable):
@@ -219,7 +254,8 @@ class _Data:
                     'contains':['value','needle'], 'starts_with':['text','prefix'],
                     'ends_with':['text','suffix'], 'case':['text','mode'], 'lines':['text'],
                     'coalesce':['values'], 'flatten':['values'], 'unique_by':['values','fields'],
-                    'range':['start','end','step'], 'index_of':['values','needle']}
+                    'range':['start','end','step'], 'index_of':['values','needle'],
+                    'value':['value'], 'path_parts':['path']}
 
     def __init__(self, ritual): self.ritual = ritual
 

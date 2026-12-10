@@ -4,7 +4,7 @@
 >
 > — Gottfried Wilhelm Leibniz
 
-`data` is Summonr's built-in pure reagent (49 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Values are size-capped (default 1 MiB, owner-configurable from 64 KiB to 16 MiB via `limits.data_bytes` in `config.yaml`) and integer arithmetic is overflow-checked.
+`data` is Summonr's built-in pure reagent (51 operations). Every `data.*` operation is deterministic and side-effect-free: no filesystem, network, clock, randomness, or model calls. Pure operations require no **grant**, are never recorded into cassettes, and are computed live during replay under the same **mana** (`tool_calls`, `items`, `time`) ceilings. Values are size-capped (default 1 MiB, owner-configurable from 64 KiB to 16 MiB via `limits.data_bytes` in `config.yaml`) and integer arithmetic is overflow-checked.
 
 ## Arithmetic and numeric
 
@@ -29,6 +29,7 @@
 | `data.select` | pure | Conditional value selection (`condition`, `then`, `else`) without branching steps. |
 | `data.assert` | pure | Require an explicit boolean `condition`; when `false`, ends the run (or `each` item) with outcome [`invalid`](outcomes.md) (exit `11`) and `message`. |
 | `data.coalesce` | pure | First non-null element of `values`, or `null`. |
+| `data.value` | pure | Return `value` itself, typed as written: the plain way to build an object or list in a step (`{value: {path: "${inputs.path}", n: 1}}`). Replaces `data.select` with `condition: true` and `data.get` with `path: ""`. |
 
 ## JSON, objects, and hashing
 
@@ -52,7 +53,7 @@
 | --- | --- | --- |
 | `data.count` | pure | Count array elements, object keys, or Unicode scalar values in a string. |
 | `data.concat` | pure | Concatenate `left` and `right` arrays. |
-| `data.slice` | pure | Bounded array slice (`start`..`end`). |
+| `data.slice` | pure | Bounded array slice (`start`..`end`); `end` defaults to the list's length. |
 | `data.sort` | pure | Stable typed ordering over numbers (integers and decimals together) or strings. |
 | `data.unique` | pure | Distinct JSON values preserving first-seen order. |
 | `data.unique_by` | pure | First object for each combination of named `fields`. |
@@ -77,6 +78,7 @@
 | `data.lines` | pure | Split text into bounded lines, optionally numbered. |
 | `data.decode_result` | pure | Decode a bounded tagged base64 JSON result line (default prefix `SUMMONR-RESULT `) from worker output. |
 | `data.inspect_patch` | pure | Validate unified diff paths and file modes across `diff --git`, `---`/`+++`, rename (`rename from`/`rename to`, `rename old`/`rename new`), and copy (`copy from`/`copy to`) headers, returning every touched source and destination path in `files` for scope checks and refusing absolute paths, `..`, `.git`, and any mode that isn't a regular file (symlinks and submodules however the mode is written, such as `0120000`, plus unparseable modes). |
+| `data.path_parts` | pure | Split `path` on `/` into `{parent, leaf, segments}`, dropping empty segments (`/srv/data/x` → parent `/srv/data`, leaf `x`). Text only: no filesystem, no `..` normalisation; a path with no segments is an error. |
 | `data.paths_outside` | pure | Return sorted paths not matching or nested beneath any owned path boundary. |
 | `data.flag_diff_claims` | pure | Flag added diff lines containing unverifiable test, CI, or approval claims (normalizing zero-width and homoglyph obfuscation). |
 
