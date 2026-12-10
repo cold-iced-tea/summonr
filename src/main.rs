@@ -2,7 +2,9 @@
 //! capabilities. One binary: `summonr core` is the persistent core, and
 //! every other command is a thin client of its socket.
 
-pub(crate) use summonr_core::*;
+pub(crate) use summonr_core::{
+    core, epitaph, keys, link, listen, outcome_exit, presence, ritual, rpc, store, tls, util,
+};
 
 mod cli;
 #[cfg(test)]

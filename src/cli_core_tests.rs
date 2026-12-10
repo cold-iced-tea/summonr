@@ -5,7 +5,7 @@ use crate::cli::core::{restart_core, stop_running_core, stop_running_core_with_w
 use crate::core::agent_socket::ResolvedAgents;
 use crate::core::principal::{PrincipalGuard, PrincipalId};
 use crate::core::Core;
-use crate::ipc_frame::{read_frame, write_frame};
+use summonr_proto::ipc_frame::{read_frame, write_frame};
 use crate::util::Paths;
 use serde_json::json;
 use std::collections::HashMap;
