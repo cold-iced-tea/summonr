@@ -854,6 +854,19 @@
             }
           ]
         },
+        "unknown": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/step"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "fail": {
           "anyOf": [
             {
@@ -1004,6 +1017,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "fail": {
               "type": "null"
             },
@@ -1107,6 +1123,9 @@
               "type": "null"
             },
             "else": {
+              "type": "null"
+            },
+            "unknown": {
               "type": "null"
             },
             "fail": {
@@ -1238,6 +1257,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "fail": {
               "type": "null"
             },
@@ -1363,6 +1385,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "fail": {
               "type": "null"
             },
@@ -1469,6 +1494,19 @@
                 }
               ]
             },
+            "unknown": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/step"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "fail": {
               "type": "null"
             },
@@ -1562,6 +1600,9 @@
             "else": {
               "type": "null"
             },
+            "unknown": {
+              "type": "null"
+            },
             "fail": {
               "type": "string"
             },
@@ -1652,6 +1693,9 @@
               "type": "null"
             },
             "else": {
+              "type": "null"
+            },
+            "unknown": {
               "type": "null"
             },
             "fail": {

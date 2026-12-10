@@ -360,9 +360,8 @@ impl Scope {
     /// it makes it one that stops the frame, whatever it surfaced as.
     pub(crate) fn withheld_fail(&self, f: Fail) -> Fail {
         match (self.take_withheld(), f) {
-            (_, f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Withheld(_))) => f,
+            (_, f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Withheld(_))) | (None, f) => f,
             (Some(m), _) => Fail::Withheld(m),
-            (None, f) => f,
         }
     }
 

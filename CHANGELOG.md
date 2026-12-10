@@ -4,7 +4,21 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Breaking (three-valued logic)
+
+- **Abstained output is withheld.** A step that abstains keeps its `status` only. Its output is stripped from the frame, loop item envelopes, checkpoints, petitions, `result.partial`, child returns and pact deliveries, and stays in the run record for the owner. An abstained run no longer renders `return`: its result is exactly `{"withheld": true}`. Callers other than the owner get the abstaining step's events without what the model said.
+- **Reading withheld output stops the frame.** It is never retried and never handed to a `fallback`. An abstained loop item is named by its index.
+- **The `held` outcome, exit code 6.** A root run that ends with a write waiting for approval ends `held`, not `returned` (exit 0). Scripts and units that treat a non-zero exit as failure must accept 6. An older CLI against this core reports exit 11 for it.
+- **`compile` refuses** an `if` whose condition can read withheld output without an `unknown:` branch (or `is_unknown` / `if_unknown`), and any read outside a condition of one item's `outputs` of a loop whose body can abstain. Saved rituals are checked when they are granted and run, so one that breaks these rules must be revised before it runs again.
+- **Assays** expect an abstention by outcome: `expect: {outcome: abstained}`. A path expectation never matches an abstained run.
+- **Pacts:** an abstained callee is delivered as `abstained` with no result (it was delivered as `returned`, which the caller's epitaph check refused).
+- The `branch.*` event's `taken` is the string `"true"`, `"false"` or `"unknown"`; `branch.unknown` is new.
+
 ### Added
+
+- **Three-valued conditions.** A condition that reads withheld output is `unknown`, under Strong Kleene logic (`false and unknown` is `false`, `true or unknown` is `true`). `if:` gains an `unknown:` branch; `is_unknown(c)` and `if_unknown(c, fallback)` give a plain boolean; `abstain_if` abstains on `unknown`.
+- **Writes that depend on an abstention are held** for the owner under any approval floor, `never` included (`held_by: unknown`): a write that reads a loop's `counts` or `values` after an item abstained, a write in a branch chosen by such a value, a child ritual called from one, and after revive. Inside the `unknown:` branch of a condition that read every step which abstained in the scope, a write is held instead of denied.
+- Run records carry `held` (pending petition ids) and `abstained`.
 
 - **Expression basics.** Expressions (`if:`, `assert:`, `abstain_if:`, `data.filter` predicates) gain list literals (`steps.x != []`, capped by `limits.data_bytes`), `in` and `not in` (`item.kind in ["bug", "bypass"]`; substring on strings), `+` for joining strings (`"|" + item + "|" in params.files`, capped by `limits.data_bytes`), and `count(x)` (as `data.count`). All four are statically typed. Existing rituals compile unchanged, with the same hashes.
   - New pure operations `data.value` (return a value as written; replaces `data.select` with `condition: true` and `data.get` with `path: ""`) and `data.path_parts` (`{parent, leaf, segments}` of a slash path, text only). `data.slice` `end` is optional and defaults to the list's length.

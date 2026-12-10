@@ -434,10 +434,9 @@ pub fn expr_refs(e: &Expr, out: &mut Vec<Vec<String>>) {
 /// `if_unknown(.., fallback)`, which give a plain boolean.
 pub fn expr_refs_outside_unknown(e: &Expr, out: &mut Vec<Vec<String>>) {
     match e {
-        Expr::Lit(_) => {}
+        Expr::Lit(_) | Expr::Call(Func::IsUnknown, _) => {}
         Expr::Ref(p) => out.push(p.clone()),
         Expr::Not(a) => expr_refs_outside_unknown(a, out),
-        Expr::Call(Func::IsUnknown, _) => {}
         Expr::Call(Func::IfUnknown, args) => expr_refs_outside_unknown(&args[1], out),
         Expr::Call(_, args) | Expr::List(args) => args.iter().for_each(|a| expr_refs_outside_unknown(a, out)),
         Expr::And(a, b)

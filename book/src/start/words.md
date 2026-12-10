@@ -29,7 +29,8 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **summon** | One bounded execution of a ritual (or child ritual), identified by an ID such as `s-882e0cb1…`. |
 | **invoke** (`run`) | Start a summon. |
 | **rehearse** | Resolve inputs, print declared effects, mana, and missing grants without running anything (`summonr rehearse`). |
-| **abstain** | A model step explicitly declining to decide; blocks downstream writes in its scope without failing the run. |
+| **abstain** | A model step explicitly declining to decide; its output is withheld, and it blocks downstream writes in its scope without failing the run. |
+| **withheld** | What the output of an abstained step is: kept in the run record for the owner, unreadable by any ritual or other caller. A condition that reads it is **unknown**. |
 | **petition** (`approval`) | A write step paused for the owner's explicit decision before executing, whether held by a grant's approval floor, the step's `hold:`, or a pact caller hold. |
 | **ward** (`approval floor`) | The owner's approval floor on a write grant atom (`warded always \| never` / `--hold always \| never`). Ritual text, revisions, and child rituals can never lower a floor. |
 | **permit** / **deny** | Approve or reject a pending petition; permitting re-checks grants and resource digests before running the write. |
@@ -111,7 +112,8 @@ Scripts should match the lowercase outcome key in JSON. The CLI also shows an ar
 | --- | --- | --- | --- |
 | *(running)* | LABOURS | Still in execution. | — |
 | `returned` | AT REST | Finished and returned its value. | 0 |
-| `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. | 0 |
+| `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. Returns no data. | 0 |
+| `held` | AWAITING LEAVE | Finished with a write waiting for the owner's approval. | 6 |
 | `exhausted` | SPENT | Reached a mana ceiling. | 10 |
 | `cancelled` | BANISHED | Stopped by `banish` / `stop`. | 11 |
 | `invalid` | SPOKE AMISS | A model reply failed to parse or violated its schema, or a `data.*` check (such as `data.assert`) rejected a value. | 11 |

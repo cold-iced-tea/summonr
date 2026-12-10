@@ -3546,7 +3546,8 @@ fn abstained_output_is_in_the_record_for_the_owner_only() {
     assert_eq!(said["data"]["output"]["category"], "mock", "the owner keeps what was said: {said}");
     assert!(replies(&owner).iter().all(Value::is_string), "{owner}");
 
-    for who in [principal::PrincipalId::Agent] {
+    {
+        let who = principal::PrincipalId::Agent;
         let seen = events_as(who.clone(), false);
         let said = seen.as_array().unwrap().iter().find(|e| e["kind"] == "abstain").expect("an abstain event");
         assert_eq!(said["data"], json!({"withheld": true}), "{who:?}: {said}");

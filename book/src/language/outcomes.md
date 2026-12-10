@@ -2,12 +2,13 @@
 
 ## Summon outcomes
 
-Every **summon** (run) that starts ends in one of nine outcomes and commits an **epitaph** (signed receipt) and `summon.finished` audit-log row in the same SQLite transaction:
+Every **summon** (run) that starts ends in one of ten outcomes and commits an **epitaph** (signed receipt) and `summon.finished` audit-log row in the same SQLite transaction:
 
 | Outcome | Rubric | Meaning | Exit code (`--wait`) |
 | --- | --- | --- | --- |
 | `returned` | AT REST | Finished with its declared return value. | 0 |
-| `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. | 0 |
+| `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. The run returns no data: `result` is `{"withheld": true}`. | 0 |
+| `held` | AWAITING LEAVE | Finished with at least one write waiting for the owner's approval (a **petition**). Nothing failed and nothing held was applied. | 6 |
 | `exhausted` | SPENT | Reached a **mana** ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`). A per-call size bound such as `max_bytes` is not mana: crossing it is `failed`. | 10 |
 | `cancelled` | BANISHED | Stopped by `banish` / `stop`. | 11 |
 | `invalid` | SPOKE AMISS | A model reply failed to parse as JSON or violated its schema, or a `data.*` check (including `data.assert`, `- assert:`, and `- fail:`) rejected a value. | 11 |
@@ -17,6 +18,29 @@ Every **summon** (run) that starts ends in one of nine outcomes and commits an *
 | `drifted` | DRIFTED | A `replay --strict` run finished with unused recorded entries. | 12 |
 
 When a summon ends without returning, `result` holds `{"partial": ...}` with completed batch items, counts, and finished top-level step outputs so work is not lost. An abstention inside an `each` marks only that *item* `abstained`.
+
+## What an abstention withholds
+
+A step that abstains keeps its `status` and nothing else. Its output stays in the run record for the owner and is **withheld** from everything a ritual or a caller can read:
+
+- `steps.ID.output` of an abstained step, and `outputs` of an abstained loop item, cannot be read. `steps.ID.status` can. An abstained item is named by its index, never by an `id` from its data.
+- `steps.EACH.values` holds the outputs of the items that returned. `steps.EACH.counts` says how many abstained.
+- An abstained run does not render `return` or apply `output_schema`. Its `result` is exactly `{"withheld": true}`. Key on the **outcome**, never on the result's shape: an ordinary ritual may return the same JSON.
+- A step that would read withheld output **stops** the frame it is in (the loop item, the child ritual, or the run). It is never retried and never handed to a `fallback`. In a frame that abstained, the frame ends `abstained`; elsewhere the step fails. `on_failure: continue` on an enclosing loop still applies.
+- A **condition** that reads withheld output is `unknown` instead: see [Expressions](expressions.md#unknown).
+- Callers other than the owner (an agent over MCP, a familiar) get the abstaining step's events without what the model said.
+
+## Writes after an abstention
+
+- In a scope where a step abstained, a write is `denied`, in child rituals called from that scope too.
+- Inside the `unknown:` branch of an `if` whose condition read every step that abstained in that scope, a write is **held** for the owner instead.
+- Anywhere else, a write that *depends on* an abstention is **held**, under any approval floor including `never`. That covers a write that reads a loop's `counts` or `values` after an item abstained, a write in a branch chosen by such a value, and a child ritual called from one. The petition's `held_by` lists `unknown`.
+
+## The `held` outcome
+
+Only a root run ends `held`. A child ritual keeps its own outcome and does not fail its parent; a pact callee keeps its outcome and its delivery lists what is held. Precedence: a failure, then `drifted`, then `held`, then `abstained`, then `returned`. The outcome is fixed when the run ends; a later permit or decline does not change it.
+
+Every run record carries `held` (the ids of the petitions still pending), `abstained` (`true` when the run abstained, also under `held`) and, when the run looped, `items: {returned, abstained, failed}`. A simulated run files no petition and stays `returned` with `would_hold`.
 
 ## Batch item states and write states
 
@@ -37,6 +61,7 @@ When a summon ends without returning, `result` holds `{"partial": ...}` with com
 | 3 | Not found: ritual, summon, petition, reagent, provider, or file (including missing cassette/drill). |
 | 4 | Not authorized: missing grant, `user_only` override by an agent, or agent requesting record/replay/simulate on host paths. |
 | 5 | Conflict (`state_conflict`): stale petition, changed ritual under same version without `--replace`, idempotency-key mismatch, active-run ceiling (`busy`), drift policy refusal, or missing baseline. |
+| 6 | `held`: the run ended with a write waiting for approval; `data.held` lists the petitions. Nothing failed. |
 | 7 | Wait timed out (`--timeout`); the summon is still running. |
 | 8 | Core unavailable or probed provider unreachable. |
 | 10 | `exhausted` (mana ceiling reached). |

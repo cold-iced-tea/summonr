@@ -3727,6 +3727,42 @@ mod authority_regression_tests;
 #[cfg(test)]
 pub(crate) mod repo_tests;
 
+/// Removes what an abstaining step said from one event, for a caller who is
+/// not the owner. `sites` are the model sites that abstained in the run; one
+/// without a site (an event written before sites were recorded) withholds
+/// every model reply in the run.
+fn withhold_abstained_event(event: &mut Value, sites: &[Option<String>]) {
+    let withheld = || json!({"withheld": true});
+    let kind = event["kind"].as_str().unwrap_or("").to_string();
+    match kind.as_str() {
+        "abstain" => {
+            event["text"] = json!("a step abstained");
+            if event.get("data").is_some() {
+                event["data"] = withheld();
+            }
+        }
+        "item" if event["text"].as_str().is_some_and(|t| t.contains(": abstained")) => {
+            event["text"] = json!("an item abstained");
+        }
+        "model" | "invalid" if !sites.is_empty() => {
+            let Some(data) = event.get_mut("data").filter(|d| d.is_object()) else { return };
+            let abstained = sites.iter().any(|site| match site {
+                Some(site) => data["site"].as_str() == Some(site),
+                None => true,
+            });
+            // An `invalid` event carries a rejected reply and no site.
+            if abstained || kind == "invalid" {
+                for field in ["response", "payload"] {
+                    if data.get(field).is_some() {
+                        data[field] = withheld();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod supervisor_tests {
     use super::*;
@@ -3819,41 +3855,5 @@ mod supervisor_tests {
         .unwrap();
         assert_eq!(ssh.kind, "unknown");
         assert_eq!(ssh.unit, "sshd.service");
-    }
-}
-
-/// Removes what an abstaining step said from one event, for a caller who is
-/// not the owner. `sites` are the model sites that abstained in the run; one
-/// without a site (an event written before sites were recorded) withholds
-/// every model reply in the run.
-fn withhold_abstained_event(event: &mut Value, sites: &[Option<String>]) {
-    let withheld = || json!({"withheld": true});
-    let kind = event["kind"].as_str().unwrap_or("").to_string();
-    match kind.as_str() {
-        "abstain" => {
-            event["text"] = json!("a step abstained");
-            if event.get("data").is_some() {
-                event["data"] = withheld();
-            }
-        }
-        "item" if event["text"].as_str().is_some_and(|t| t.contains(": abstained")) => {
-            event["text"] = json!("an item abstained");
-        }
-        "model" | "invalid" if !sites.is_empty() => {
-            let Some(data) = event.get_mut("data").filter(|d| d.is_object()) else { return };
-            let abstained = sites.iter().any(|site| match site {
-                Some(site) => data["site"].as_str() == Some(site),
-                None => true,
-            });
-            // An `invalid` event carries a rejected reply and no site.
-            if abstained || kind == "invalid" {
-                for field in ["response", "payload"] {
-                    if data.get(field).is_some() {
-                        data[field] = withheld();
-                    }
-                }
-            }
-        }
-        _ => {}
     }
 }

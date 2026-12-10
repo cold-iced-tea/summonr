@@ -73,7 +73,7 @@ def build():
         'verify': nullable(ref('verify')), 'hold': {'type':['boolean','string','null']}, 'unbound': boolean, 'open_target': boolean, 'unwarded_target': boolean, 'petition_ttl': nullable(string), 'model': nullable(ref('model')), 'ritual': nullable(string),
         'version': nullable(u32), 'hash': nullable(string), 'each': nullable(string), 'steps': nullable(arr(ref('step'))),
         'on_failure': nullable({'enum':['stop','continue']}), 'keep': nullable(arr(string)), 'parallel': nullable({'type':'integer','minimum':1,'maximum':32}),
-        'if': nullable(string), 'then': nullable(arr(ref('step'))), 'else': nullable(arr(ref('step'))),
+        'if': nullable(string), 'then': nullable(arr(ref('step'))), 'else': nullable(arr(ref('step'))), 'unknown': nullable(arr(ref('step'))),
         'fail': nullable(string), 'assert': nullable(string), 'message': nullable(string),
         'retry': nullable(u32), 'fallback': nullable(arr(ref('step')))}
     variants = []
@@ -81,7 +81,7 @@ def build():
                          ('model', ['retry','fallback']),
                          ('ritual',['arguments','version','hash']),
                          ('each',['steps','on_failure','keep','parallel']),
-                         ('if',['then','else']),
+                         ('if',['then','else','unknown']),
                          ('fail', []),
                          ('assert', ['message'])]:
         allowed = {'id', kind, *fields}
