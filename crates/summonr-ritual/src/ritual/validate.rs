@@ -325,13 +325,13 @@ impl V<'_, '_> {
                 let name = path.get(1)?;
                 let (_, source) = self.ids.iter().rev().find_map(|frame| frame.get(name))?;
                 match path {
-                    [_, _, output, tail @ ..] if output == "output" && !tail.is_empty() => {
+                    [_, _, prop, tail @ ..] if matches!(prop.as_str(), "output" | "values") && !tail.is_empty() => {
                         (1..=tail.len())
                             .rev()
                             .find_map(|n| source.fields.get(&tail[..n]).copied())
                             .or(source.whole)
                     }
-                    [_, _, output] if output == "output" => source.output(),
+                    [_, _, prop] if matches!(prop.as_str(), "output" | "values") => source.output(),
                     _ => source.any(),
                 }
             }
@@ -516,6 +516,24 @@ impl V<'_, '_> {
                     match step_ty {
                         Some(out_ty) => match path.get(2).map(String::as_str) {
                             Some("output") => self.descend_type(out_ty, &path[3..], path, at),
+                            Some("values") => {
+                                let elem_ty = match &out_ty {
+                                    Ty::List(elem) => match elem.as_ref() {
+                                        Ty::Obj { fields, .. } => {
+                                            fields.get("outputs").cloned().unwrap_or(Ty::Any)
+                                        }
+                                        _ => Ty::Any,
+                                    },
+                                    Ty::Any => Ty::Any,
+                                    _ => {
+                                        self.errors.push(format!(
+                                            "{at}: `{shown}`: step `{n}` is not an `each` step and has no `values`"
+                                        ));
+                                        return Ty::Any;
+                                    }
+                                };
+                                self.descend_type(Ty::List(Box::new(elem_ty)), &path[3..], path, at)
+                            }
                             Some(prop @ ("status" | "kind")) => {
                                 if let Ty::Obj { fields, .. } = &out_ty {
                                     if fields.contains_key(prop) {

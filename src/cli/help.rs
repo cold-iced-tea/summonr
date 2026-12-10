@@ -220,8 +220,8 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "inscribe",
-        usage: "save FILE|DIR [--name NAME] [--replace] [--json] | save RITUAL --session ID [--replace] [--json] | save --check-all [--json]",
-        flags: &["--name", "--replace", "--file", "--session", "--check-all", "--json"],
+        usage: "save FILE|DIR [--name NAME] [--replace] [--confirm] [--json] | save RITUAL --session ID [--replace] [--json] | save --check-all [--json]",
+        flags: &["--name", "--replace", "--confirm", "--file", "--session", "--check-all", "--json"],
         examples: &[
             "summonr save ./r.yaml",
             "summonr save ./rituals/",
