@@ -88,51 +88,7 @@ pub(crate) fn print_ledger_event(event: &Value, started: i64) {
     );
 }
 
-/// Neutralize terminal control sequences and Unicode bidi overrides in untrusted
-/// or model-written text before printing to a human terminal.
-///
-/// Keeps `\n` and `\t` verbatim so multi-line or tabular text stays readable;
-/// renders all other C0 controls (including ESC `\x1b` and CR `\r`), DEL/C1
-/// controls (including 8-bit CSI `\u{9B}`), Unicode bidi controls, and `⟦`
-/// itself as `⟦U+XXXX⟧`. Never applied to `--json` envelopes.
-pub(crate) fn sanitize_terminal(text: &str) -> String {
-    sanitize_terminal_inner(text, true)
-}
-
-/// Strict variant used for raw source review (`proposal show`), which also
-/// renders `\t` visibly as `⟦U+0009⟧`.
-pub(crate) fn sanitize_terminal_strict(text: &str) -> String {
-    sanitize_terminal_inner(text, false)
-}
-
-fn sanitize_terminal_inner(text: &str, keep_tab: bool) -> String {
-    let hidden = |c: char| -> bool {
-        if keep_tab && c == '\t' {
-            return false;
-        }
-        matches!(
-            c,
-            '\u{0}'..='\u{9}'
-                | '\u{B}'..='\u{1F}'
-                | '\u{7F}'..='\u{9F}'
-                | '\u{61C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '⟦'
-        )
-    };
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if hidden(c) {
-            out.push_str(&format!("⟦U+{:04X}⟧", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+pub(crate) use summonr_proto::util::{sanitize_terminal, sanitize_terminal_strict};
 
 pub(crate) fn grant_scope(grant: &Value) -> String {
     let mut scope = String::new();

@@ -1,0 +1,476 @@
+//! Pure shared helpers: time, identifiers, hashing, formatting, parsing, and sanitization.
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+static CLOCK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
+
+#[cfg(test)]
+pub fn set_clock_offset_ms(offset_ms: i64) {
+    CLOCK_OFFSET_MS.store(offset_ms, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn dynamic_clock_offset_ms() -> i64 {
+    let base = CLOCK_OFFSET_MS.load(Ordering::SeqCst);
+    let env_off = std::env::var("SUMMONR_CLOCK_OFFSET_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    base.saturating_add(env_off)
+}
+
+#[cfg(not(test))]
+fn dynamic_clock_offset_ms() -> i64 {
+    0
+}
+
+pub fn now_ms() -> i64 {
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    wall.saturating_add(dynamic_clock_offset_ms())
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Prefix of `s` at most `max_bytes` bytes long, cut on a UTF-8 char boundary.
+pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Nearest match to `needle` within a small Levenshtein edit distance
+/// (1 for inputs of 4 chars or fewer, 2 for longer inputs, and at most a
+/// third of the longer word's length), or `None`.
+pub fn did_you_mean<'a>(
+    needle: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let a: Vec<char> = needle.chars().collect();
+    let max_dist = if a.len() <= 4 { 1 } else { 2 };
+    let mut best: Option<(&'a str, usize)> = None;
+    for cand in candidates {
+        let b: Vec<char> = cand.chars().collect();
+        if a.len().abs_diff(b.len()) > max_dist {
+            continue;
+        }
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut curr = vec![0; b.len() + 1];
+        for (i, ca) in a.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                curr[j + 1] = (prev[j + 1] + 1)
+                    .min(curr[j] + 1)
+                    .min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        let d = prev[b.len()];
+        if d > 0
+            && d <= max_dist
+            && d * 3 <= a.len().max(b.len())
+            && best.is_none_or(|(_, bd)| d < bd)
+        {
+            best = Some((cand, d));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+/// Prefix of `s` at most `max_chars` Unicode scalar values long.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        s.chars().take(max_chars).collect()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Shorten a hex digest or identifier to at most `len` bytes on a UTF-8 boundary.
+pub fn short_hash(h: &str, len: usize) -> &str {
+    truncate_bytes(h, len)
+}
+
+/// Whether `value` is a full Git commit SHA (40-char SHA-1 or 64-char SHA-256 hex).
+pub fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn new_id(prefix: &str) -> String {
+    let mut b = [0u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut b);
+    format!("{prefix}-{}", hex(&b))
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(data);
+    hex(d.as_slice())
+}
+
+/// SHA-256 hex of `value` serialized with object keys sorted at every depth.
+pub fn canonical_sha256(value: &serde_json::Value) -> String {
+    sha256_hex(canonical_json(value).as_bytes())
+}
+
+/// `value` as JSON with object keys sorted at every depth and no whitespace.
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    fn write(v: &serde_json::Value, out: &mut String) {
+        use serde_json::Value;
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(k.clone()).to_string());
+                    out.push(':');
+                    write(&m[k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write(value, &mut out);
+    out
+}
+
+/// Parse a monetary amount such as `"$0.25"`, `"0.25"`, `"25c"`, or `"$1.50"`
+/// into integer microdollars (1 USD = 1_000_000 µ$). Up to 6 decimal places.
+pub fn parse_cost_microusd(s: &str) -> Result<u64, String> {
+    let raw = s.trim();
+    if raw.is_empty() {
+        return Err("cost must not be empty (e.g. \"$0.25\" or \"25c\")".into());
+    }
+    if raw.starts_with('-') {
+        return Err(format!("cost `{s}` must not be negative"));
+    }
+    if let Some(cents_str) = raw.strip_suffix('c') {
+        let cents_str = cents_str.trim();
+        let micro_cents = parse_decimal_scaled(cents_str, 4)
+            .map_err(|e| format!("cost `{s}`: {e}"))?;
+        return Ok(micro_cents);
+    }
+    let dollars = raw.strip_prefix('$').unwrap_or(raw).trim();
+    parse_decimal_scaled(dollars, 6).map_err(|e| format!("cost `{s}`: {e}"))
+}
+
+fn parse_decimal_scaled(s: &str, scale: usize) -> Result<u64, String> {
+    if s.is_empty() {
+        return Err("expected a number".into());
+    }
+    let (whole_s, frac_s) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    if frac_s.contains('.') {
+        return Err("invalid decimal number".into());
+    }
+    if whole_s.is_empty() && frac_s.is_empty() {
+        return Err("expected digits".into());
+    }
+    if !whole_s.bytes().all(|b| b.is_ascii_digit()) || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("must contain only digits and an optional decimal point".into());
+    }
+    if frac_s.len() > scale {
+        return Err(format!("supports at most {scale} decimal places"));
+    }
+    let whole: u64 = if whole_s.is_empty() {
+        0
+    } else {
+        whole_s.parse().map_err(|_| "number overflow".to_string())?
+    };
+    let mult = 10u64.pow(scale as u32);
+    let mut frac: u64 = 0;
+    for b in frac_s.bytes() {
+        frac = frac * 10 + (b - b'0') as u64;
+    }
+    let frac_scaled = frac * 10u64.pow((scale - frac_s.len()) as u32);
+    whole
+        .checked_mul(mult)
+        .and_then(|w| w.checked_add(frac_scaled))
+        .ok_or_else(|| "cost overflow".into())
+}
+
+/// Format integer microdollars as human-readable USD (e.g. `$0.0042`, `$0.25`, `$1.50`).
+pub fn fmt_cost_microusd(microusd: u64) -> String {
+    let whole = microusd / 1_000_000;
+    let frac = microusd % 1_000_000;
+    let frac_s = format!("{frac:06}");
+    let trimmed = frac_s.trim_end_matches('0');
+    if trimmed.len() <= 2 {
+        format!("${whole}.{:02}", frac / 10_000)
+    } else {
+        format!("${whole}.{trimmed}")
+    }
+}
+
+/// Format milliseconds as a human-readable duration (`10h`, `2h 30m`, `45s`, `500ms`, `0s`).
+pub fn fmt_duration_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "0s".into();
+    }
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    let mut parts = Vec::with_capacity(3);
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if secs > 0 {
+        parts.push(format!("{secs}s"));
+    }
+    parts.join(" ")
+}
+
+/// Parse a duration such as `500ms`, `30s`, `10m`, `2h` into milliseconds.
+pub fn parse_duration(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, unit) = match s.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => s.split_at(i),
+        None => return Err(format!("duration `{s}` needs a unit: ms, s, m, or h")),
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("duration `{s}` must start with a whole number"))?;
+    match unit {
+        "ms" => Ok(n),
+        "s" => n
+            .checked_mul(1000)
+            .ok_or_else(|| "duration overflow".into()),
+        "m" => n
+            .checked_mul(60_000)
+            .ok_or_else(|| "duration overflow".into()),
+        "h" => n
+            .checked_mul(3_600_000)
+            .ok_or_else(|| "duration overflow".into()),
+        _ => Err(format!(
+            "duration `{s}` has unknown unit `{unit}`; use ms, s, m, or h"
+        )),
+    }
+}
+
+/// A pool window: a duration (`12h`) or whole days (`30d`), never zero.
+pub fn parse_window(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let ms = match t.strip_suffix('d') {
+        Some(days) => days
+            .parse::<u64>()
+            .map_err(|_| format!("window `{s}` must be a whole number of days, e.g. 30d"))?
+            .checked_mul(86_400_000)
+            .ok_or_else(|| format!("window `{s}` is too long"))?,
+        None => parse_duration(t)?,
+    };
+    if ms == 0 {
+        return Err(format!("window `{s}` must be longer than zero"));
+    }
+    Ok(ms)
+}
+
+pub fn fmt_dur(ms: i64) -> String {
+    let s = (ms.max(0) / 1000) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+pub fn fmt_offset(ms: i64) -> String {
+    let ms = ms.max(0);
+    format!(
+        "+{:02}:{:02}.{}",
+        ms / 60_000,
+        (ms / 1000) % 60,
+        (ms % 1000) / 100
+    )
+}
+
+/// A UTC time as `YYYY-MM-DDTHH:MMZ`, for marks people read and paste.
+pub fn iso_minute(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}Z", rem / 3600, rem % 3600 / 60)
+}
+
+pub fn now_iso() -> String {
+    iso_minute(now_ms())
+}
+
+pub fn fmt_ago(ms: i64) -> String {
+    let s = ((now_ms() - ms).max(0) / 1000) as u64;
+    match s {
+        0..=59 => format!("{s}s ago"),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Neutralize terminal control sequences and Unicode bidi overrides in untrusted
+/// or model-written text before printing to a human terminal.
+///
+/// Keeps `\n` and `\t` verbatim so multi-line or tabular text stays readable;
+/// renders all other C0 controls (including ESC `\x1b` and CR `\r`), DEL/C1
+/// controls (including 8-bit CSI `\u{9B}`), Unicode bidi controls, and `⟦`
+/// itself as `⟦U+XXXX⟧`. Never applied to `--json` envelopes.
+pub fn sanitize_terminal(text: &str) -> String {
+    sanitize_terminal_inner(text, true)
+}
+
+/// Strict variant used for raw source review (`proposal show`), which also
+/// renders `\t` visibly as `⟦U+0009⟧`.
+pub fn sanitize_terminal_strict(text: &str) -> String {
+    sanitize_terminal_inner(text, false)
+}
+
+fn sanitize_terminal_inner(text: &str, keep_tab: bool) -> String {
+    let hidden = |c: char| -> bool {
+        if keep_tab && c == '\t' {
+            return false;
+        }
+        matches!(
+            c,
+            '\u{0}'..='\u{9}'
+                | '\u{B}'..='\u{1F}'
+                | '\u{7F}'..='\u{9F}'
+                | '\u{61C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '⟦'
+        )
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            out.push_str(&format!("⟦U+{:04X}⟧", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatting() {
+        assert_eq!(fmt_dur(72_000), "01:12");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn clock_offset_shifts_now_ms() {
+        let before = now_ms();
+        set_clock_offset_ms(3_600_000);
+        let shifted = now_ms();
+        set_clock_offset_ms(0);
+        assert!(shifted - before >= 3_599_000, "{before} -> {shifted}");
+    }
+
+    #[test]
+    fn sanitize_terminal_escapes_controls_and_keeps_newlines_and_tabs() {
+        let raw = "ok\tcol\nnext\x1b[2J\r\u{0007}\u{009B}31m\u{202E}evil⟦";
+        let clean = sanitize_terminal(raw);
+        assert_eq!(
+            clean,
+            "ok\tcol\nnext⟦U+001B⟧[2J⟦U+000D⟧⟦U+0007⟧⟦U+009B⟧31m⟦U+202E⟧evil⟦U+27E6⟧"
+        );
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\u{009B}'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.contains("ok\tcol\nnext"));
+        assert_eq!(sanitize_terminal_strict("a\tb"), "a⟦U+0009⟧b");
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn canonical_sha256_ignores_key_order() {
+        let a = json!({"a":1,"b":{"y":2,"x":3}});
+        let b = json!({"b":{"x":3,"y":2},"a":1});
+        assert_eq!(canonical_sha256(&a), canonical_sha256(&b));
+        assert_ne!(
+            canonical_sha256(&json!([1, 2])),
+            canonical_sha256(&json!([2, 1]))
+        );
+    }
+}
+
+#[cfg(test)]
+mod iso_tests {
+    #[test]
+    fn iso_minute_formats_utc() {
+        assert_eq!(super::iso_minute(0), "1970-01-01T00:00Z");
+        assert_eq!(super::iso_minute(1_794_733_320_000), "2026-11-15T09:02Z");
+        assert_eq!(super::iso_minute(951_782_400_000), "2000-02-29T00:00Z");
+    }
+}

@@ -1,14 +1,15 @@
-[package]
-name = "summonr"
+[workspace]
+resolver = "2"
+members = [".", "crates/*"]
+exclude = ["desktop", "panels"]
+
+[workspace.package]
 version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "Write exactly what your AI processes do. Summonr makes sure that's all they do."
-repository = "https://github.com/cold-iced-tea/summonr"
-homepage = "https://github.com/cold-iced-tea/summonr#readme"
 
-[dependencies]
+[workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -24,10 +25,7 @@ base64 = "0.22"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
-[profile.release]
-opt-level = 2
-
-[lints.clippy]
+[workspace.lints.clippy]
 redundant_closure_for_method_calls = "warn"
 semicolon_if_nothing_returned = "warn"
 match_same_arms = "warn"
@@ -39,3 +37,39 @@ manual_let_else = "warn"
 nonminimal_bool = "warn"
 unnecessary_semicolon = "warn"
 implicit_clone = "warn"
+
+[package]
+name = "summonr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Write exactly what your AI processes do. Summonr makes sure that's all they do."
+repository = "https://github.com/cold-iced-tea/summonr"
+homepage = "https://github.com/cold-iced-tea/summonr#readme"
+
+[dependencies]
+summonr-proto = { path = "crates/summonr-proto" }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+rusqlite.workspace = true
+ureq.workspace = true
+unicode-width.workspace = true
+sha2.workspace = true
+libc.workspace = true
+url.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+base64.workspace = true
+ring.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+summonr-test-support = { path = "crates/summonr-test-support" }
+
+[profile.release]
+opt-level = 2
+
+[lints]
+workspace = true

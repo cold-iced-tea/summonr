@@ -1,8 +1,9 @@
 //! SQLite ownership and checked read boundaries. Transactions stay explicit.
 
 #[cfg(test)]
-#[path = "temp_dir_tests.rs"]
-pub(crate) mod test_support;
+pub(crate) mod test_support {
+    pub(crate) use summonr_test_support::TempDir;
+}
 
 use crate::{
     ritual::{self, Grant},

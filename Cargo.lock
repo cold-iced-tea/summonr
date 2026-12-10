@@ -729,9 +729,28 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "summonr-proto",
+ "summonr-test-support",
  "unicode-width",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "summonr-proto"
+version = "0.5.0"
+dependencies = [
+ "rand_core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "summonr-test-support"
+version = "0.5.0"
+dependencies = [
+ "summonr-proto",
 ]
 
 [[package]]
