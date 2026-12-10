@@ -198,7 +198,8 @@ pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     } else {
                         let raw = cli::output::sanitize_terminal(&p["arguments"].to_string());
                         let clipped = if raw.len() > 120 {
-                            format!("{}…", &raw[..raw.floor_char_boundary(120)])
+                            let end = raw.char_indices().take_while(|(i, _)| *i <= 120).last().map(|(i, _)| i).unwrap_or(0);
+                            format!("{}…", &raw[..end])
                         } else {
                             raw
                         };
@@ -215,7 +216,8 @@ pub(crate) fn elegy_command(op: &Op, client: &mut rpc::Client) -> i32 {
                     if op.brief && !d["result"].is_null() {
                         let raw = cli::output::sanitize_terminal(&d["result"].to_string());
                         if raw.len() > 240 {
-                            println!("{}… (use --full for complete output)", &raw[..raw.floor_char_boundary(240)]);
+                            let end = raw.char_indices().take_while(|(i, _)| *i <= 240).last().map(|(i, _)| i).unwrap_or(0);
+                            println!("{}… (use --full for complete output)", &raw[..end]);
                         } else {
                             print_result(d);
                         }
