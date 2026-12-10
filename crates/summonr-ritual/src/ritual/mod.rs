@@ -773,10 +773,28 @@ impl Ritual {
     /// Every direct `ritual:` step reference in `steps` and `finally`,
     /// depth-first, as `(name, pinned_version)`.
     pub fn direct_child_refs(&self) -> Vec<(String, Option<u32>)> {
-        lint::walk(&self.steps)
-            .chain(lint::walk(&self.finally))
+        self.child_ritual_steps()
+            .into_iter()
             .filter_map(|s| s.ritual.as_ref().map(|name| (name.clone(), s.version)))
             .collect()
+    }
+
+    /// Every direct `ritual:` step in `steps` and `finally`, depth-first,
+    /// including those inside loops, branches and fallbacks.
+    pub fn child_ritual_steps(&self) -> Vec<&Step> {
+        lint::walk(&self.steps)
+            .chain(lint::walk(&self.finally))
+            .filter(|s| s.ritual.is_some())
+            .collect()
+    }
+}
+
+impl Requirement {
+    /// Whether any scope value is a template (`${inputs.x}`), so the
+    /// requirement can be rendered only with the run's inputs.
+    pub fn is_templated(&self) -> bool {
+        self.on.values().any(|v| v.contains("${"))
+            || self.into.values().any(|v| v.to_string().contains("${"))
     }
 }
 

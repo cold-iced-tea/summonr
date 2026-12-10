@@ -87,6 +87,16 @@ Wherever a run ID is taken (`record`, `elegy`, `logs`, `follow`, `epitaph`, `sto
 
 Use `summonr allow list [RITUAL] --json` or `summonr grant list [RITUAL] returning json` to inspect the stored bindings. Each entry has a ritual, reagent, action, `on` and `into` scopes, and the bound content hash. `suspended` is relative to the latest version, and `familiars` lists the current invocation assignments for that ritual.
 
+`summonr allow check [RITUAL] [--arg k=v ...] [--arg-file k=PATH ...] --json` (keyword: `grant check RITUAL given k=v`) reports whether a ritual, and every child it calls, holds the authority it declares. The inputs are given as for `run`. A requirement scoped by an input (`on: {root: "${inputs.root}"}`) is rendered with them exactly as run admission renders it, so the check and the run agree. Without inputs it is never counted as granted. The JSON data is:
+
+- `ready`: `true` only when every requirement is known to be covered. It is `false` when something is missing and also when the answer depends on inputs that were not given.
+- `depends_on_inputs`: `true` when nothing is known to be missing but some requirement scoped by an input is covered for some inputs only. Check again with `--arg`.
+- `rituals[]`: one entry per ritual, with `ritual`, `version` and `called_by` (`null` for the ritual checked).
+  - `missing` and `grant_commands`: requirements no grant of the ritual's own covers, and the `summonr allow` command for each. Without inputs, a requirement scoped by an input is missing when no grant could cover it for any input. Its command names the input as a placeholder to fill in, for example `--on root=<inputs.root>`.
+  - `depends_on_inputs`: requirements scoped by an input that the ritual's grants cover for some inputs only.
+  - `scoped_by_inputs`: the requirements (`reagent.action`) that could not be rendered because inputs were not given.
+  - `under_caller` (children only): `{missing, depends_on_inputs}`. The runtime hands a child its caller's grants, narrowed to the child's requirements as rendered with the inputs it is passed. This is what the child lacks there. A child input computed during the run (a step output or a loop item) cannot be known in advance, so it shows as `depends_on_inputs`. A child's own `missing` matters only if it is invoked directly.
+
 `summonr allow RITUAL --confirm` reviews suspended grants, and `--confirm --hash H` confirms them. The outcome line (`Confirmed …` or `Review only — nothing approved yet.`) is always printed last, below any diff. Diffs longer than 40 lines are omitted by default with a note; pass `--diff` (keyword `diff`) to print the full diff. With JSON output, `approved: false` indicates that the review made no approval.
 
 ## Removing saved rituals

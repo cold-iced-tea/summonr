@@ -2109,6 +2109,7 @@ mod tests {
         ("rite start ./r.yaml reading hunts=./h.json given n=2", "workflow start ./r.yaml --arg-file hunts=./h.json --arg n=2"),
         ("graveyard children s-1 returning json", "history --children s-1 --json"),
         ("grant check bughunt-bench", "allow check bughunt-bench"),
+        ("grant check scan given root=/srv/notes reading gold=./g.json returning json", "allow check scan --arg root=/srv/notes --arg-file gold=./g.json --json"),
         ("help all", "help --all"),
         ("fence list all returning json", "reconcile list --all --json"),
         ("fence list pending returning json", "reconcile list --pending --json"),

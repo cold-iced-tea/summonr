@@ -19,7 +19,7 @@ In addition to one dynamic `ritual_<name>` shortcut tool per allowed ritual, Sum
 | Tool | Access & purpose |
 | --- | --- |
 | `list_rituals` | List allowed saved rituals with descriptions and input names. |
-| `describe_ritual` | Show one ritual's contract: typed inputs, return shape, mana limits, effects, and grant status. |
+| `describe_ritual` | Show one ritual's contract: typed inputs, return shape, mana limits, effects, and grant status. A requirement scoped by an input is never shown as granted here: `authority.depends_on_inputs` lists those the grants cover for some inputs only, and `preview_ritual` renders them with the inputs. |
 | `preview_ritual` | Validate inputs and rehearse a run without executing anything. |
 | `run_ritual` | Run a saved ritual (waits up to `wait_seconds`, default 60, max 300) and return the result or `run_id`. |
 | `simulate_ritual` | Run a saved ritual with all writes simulated (never performed or held). |

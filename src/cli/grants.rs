@@ -149,26 +149,58 @@ pub(crate) fn grant_list_command(op: &Op, client: &mut rpc::Client) -> i32 {
 pub(crate) fn grant_check_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
             let ritual = op.positionals.get(1).cloned();
-            let res = client.call("grant_check", json!({"ritual": ritual}));
+            let args: serde_json::Map<String, Value> = op
+                .args
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            let res = client.call("grant_check", json!({"ritual": ritual, "args": args}));
             finish(res, json_out, |d| {
+                let list = |v: &Value| v.as_array().map(Vec::as_slice).unwrap_or_default().to_vec();
                 for r in d["rituals"].as_array().into_iter().flatten() {
-                    let missing = r["missing"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    let state = match (missing.is_empty(), r["called_by"].as_str()) {
-                        (true, _) => paint(Ink::Verdigris, "granted"),
-                        (false, Some(by)) => paint(Ink::Dim, &format!("runs under {by}'s grants; needs these only if invoked directly")),
-                        (false, None) => paint(Ink::Rubric, "missing"),
+                    let missing = list(&r["missing"]);
+                    let depends = list(&r["depends_on_inputs"]);
+                    let state = match r["called_by"].as_str() {
+                        Some(_) => {
+                            let under_missing = list(&r["under_caller"]["missing"]);
+                            let under_depends = list(&r["under_caller"]["depends_on_inputs"]);
+                            if !under_missing.is_empty() {
+                                paint(Ink::Rubric, "missing under its caller's grants")
+                            } else if !under_depends.is_empty() {
+                                paint(Ink::Dim, "under its caller's grants: depends on inputs")
+                            } else {
+                                paint(Ink::Verdigris, "covered by its caller's grants")
+                            }
+                        }
+                        None if !missing.is_empty() => paint(Ink::Rubric, "missing"),
+                        None if !depends.is_empty() => paint(Ink::Dim, "depends on inputs"),
+                        None => paint(Ink::Verdigris, "granted"),
                     };
                     println!("{} v{} {}", bold(Ink::Bone, s(r, "ritual")), r["version"], state);
-                    for (m, c) in missing.iter().zip(r["grant_commands"].as_array().into_iter().flatten()) {
+                    if let Some(by) = r["called_by"].as_str() {
+                        for m in list(&r["under_caller"]["missing"]) {
+                            println!("  {} {}", m.as_str().unwrap_or(""), paint(Ink::Dim, "is not covered by what its caller holds"));
+                        }
+                        for m in list(&r["under_caller"]["depends_on_inputs"]) {
+                            println!("  {} {}", m.as_str().unwrap_or(""), paint(Ink::Dim, "is covered or not depending on the inputs; check with --arg"));
+                        }
+                        if !missing.is_empty() || !depends.is_empty() {
+                            println!("  {}", paint(Ink::Dim, &format!("called by {by}; its own grants matter only if invoked directly")));
+                        }
+                        continue;
+                    }
+                    for (m, c) in missing.iter().zip(list(&r["grant_commands"])) {
                         println!("  {}", m.as_str().unwrap_or(""));
                         println!("    {}", paint(Ink::Dim, c.as_str().unwrap_or("")));
                     }
-                    for t in r["scoped_by_inputs"].as_array().into_iter().flatten() {
-                        println!("  {} {}", t.as_str().unwrap_or(""), paint(Ink::Dim, "is scoped by an input; checked when the ritual is run"));
+                    for m in &depends {
+                        println!("  {} {}", m.as_str().unwrap_or(""), paint(Ink::Dim, "is scoped by an input; granted for some inputs only. Check with --arg"));
                     }
                 }
                 if d["ready"] == true {
                     println!("Ready: every ritual that can be invoked has the authority it declares.");
+                } else if d["depends_on_inputs"] == true {
+                    println!("Not known: whether the grants cover the run depends on its inputs. Check with --arg k=v.");
                 }
             })
 }
