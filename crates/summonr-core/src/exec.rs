@@ -1591,6 +1591,77 @@ impl Run {
                     frame.unknown_branch &= prev_unknown;
                     branch_res?;
                 }
+                Step::Match(m) => {
+                    let val_tainted = scope.expr_is_model_tainted(&m.value);
+                    let val_abstain = scope.expr_is_abstain_marked(&m.value);
+                    if val_tainted {
+                        self.mark_model_work();
+                        let mut ids = Vec::new();
+                        for b in m.cases.values() {
+                            b.iter().for_each(|st| frame_ids(st, &mut ids));
+                        }
+                        m.otherwise.iter().for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().model_tainted_steps.extend(ids);
+                    }
+                    if val_abstain {
+                        self.mark_abstain_work();
+                        let mut ids = Vec::new();
+                        for b in m.cases.values() {
+                            b.iter().for_each(|st| frame_ids(st, &mut ids));
+                        }
+                        m.otherwise.iter().for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().abstain_steps.extend(ids);
+                    }
+                    let val = match ritual::eval_with_limit(
+                        &m.value,
+                        scope,
+                        self.core.cfg.data_bytes(),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some(msg) = scope.take_withheld() {
+                                return Err(Fail::Withheld(msg));
+                            }
+                            return Err(Fail::Failed(format!("match `{}`: {e}", m.value_source)));
+                        }
+                    };
+                    let key_owned: Option<String> = match &val {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Bool(b) => Some(if *b { "true".into() } else { "false".into() }),
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Null => Some("null".into()),
+                        other => {
+                            return Err(Fail::Failed(format!(
+                                "match `{}` produced unsupported value type: {other}",
+                                m.value_source
+                            )))
+                        }
+                    };
+                    let matched_key = key_owned
+                        .as_deref()
+                        .filter(|k| m.cases.contains_key(*k));
+                    for (k, branch) in &m.cases {
+                        if matched_key != Some(k.as_str()) {
+                            mark_skipped(branch, &mut scope.frames.last_mut().unwrap().steps);
+                        }
+                    }
+                    let run_branch: &[Step] = if let Some(k) = matched_key {
+                        mark_skipped(&m.otherwise, &mut scope.frames.last_mut().unwrap().steps);
+                        &m.cases[k]
+                    } else {
+                        &m.otherwise
+                    };
+                    let frame = scope.frames.last_mut().unwrap();
+                    let (prev_taint, prev_abstain) = (frame.control_tainted, frame.abstain_control);
+                    frame.control_tainted |= val_tainted;
+                    frame.abstain_control |= val_abstain;
+                    let branch_res = self.run_steps(run_branch, scope);
+                    let frame = scope.frames.last_mut().unwrap();
+                    frame.control_tainted = prev_taint;
+                    frame.abstain_control = prev_abstain;
+                    frame.abstain_sticky |= val_abstain;
+                    branch_res?;
+                }
             }
             if let Some(m) = scope.take_withheld() {
                 return Err(Fail::Withheld(m));
@@ -3069,6 +3140,9 @@ fn may_consult_model(steps: &[Step]) -> bool {
                 || may_consult_model(&b.otherwise)
                 || b.unknown.as_deref().is_some_and(may_consult_model)
         }
+        Step::Match(m) => {
+            m.cases.values().any(|b| may_consult_model(b)) || may_consult_model(&m.otherwise)
+        }
         Step::Each(e) => may_consult_model(&e.steps),
     })
 }
@@ -3083,6 +3157,9 @@ fn may_abstain(steps: &[Step]) -> bool {
         Step::If(b) => {
             may_abstain(&b.then) || may_abstain(&b.otherwise) || b.unknown.as_deref().is_some_and(may_abstain)
         }
+        Step::Match(m) => {
+            m.cases.values().any(|b| may_abstain(b)) || may_abstain(&m.otherwise)
+        }
         Step::Each(e) => may_abstain(&e.steps),
     })
 }
@@ -3095,6 +3172,12 @@ fn frame_ids(step: &Step, out: &mut Vec<String>) {
     }
     match step {
         Step::If(b) => b.then.iter().chain(&b.otherwise).chain(b.unknown.iter().flatten()).for_each(|s| frame_ids(s, out)),
+        Step::Match(m) => {
+            for b in m.cases.values() {
+                b.iter().for_each(|s| frame_ids(s, out));
+            }
+            m.otherwise.iter().for_each(|s| frame_ids(s, out));
+        }
         Step::Operation(o) => o.fallback.iter().for_each(|s| frame_ids(s, out)),
         Step::Model(m) => m.fallback.iter().for_each(|s| frame_ids(s, out)),
         Step::Ritual(_) | Step::Each(_) => {}
@@ -3240,6 +3323,12 @@ fn mark_skipped(steps: &[Step], into: &mut BTreeMap<String, StepRecord>) {
             if let Some(unknown) = &b.unknown {
                 mark_skipped(unknown, into);
             }
+        }
+        if let Step::Match(m) = step {
+            for b in m.cases.values() {
+                mark_skipped(b, into);
+            }
+            mark_skipped(&m.otherwise, into);
         }
     }
 }

@@ -1,10 +1,10 @@
 //! `summonr org` command handler and org-tree rendering.
 
-use crate::charter;
+use summonr_authority::charter;
 use crate::grammar::Op;
 use crate::keys;
 use crate::rpc::{self, RpcErr};
-use crate::scope;
+use summonr_authority::scope;
 use crate::theme::{bold, Ink};
 use crate::util::{self, Paths};
 use crate::{finish, now_ms, short};

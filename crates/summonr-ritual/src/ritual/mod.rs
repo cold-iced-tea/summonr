@@ -684,6 +684,11 @@ pub struct Step {
     pub cond: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then: Option<Vec<Step>>,
+    // multi-way literal match
+    #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
+    pub match_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases: Option<BTreeMap<String, Vec<Step>>>,
     #[serde(rename = "else", default, skip_serializing_if = "Option::is_none")]
     pub otherwise: Option<Vec<Step>>,
     /// `if` only: the branch run when the condition reads output that an
@@ -771,6 +776,7 @@ pub enum Kind {
     Ritual,
     Each,
     If,
+    Match,
 }
 
 impl Ritual {
@@ -803,32 +809,58 @@ impl Requirement {
 }
 
 impl Step {
-    /// Direct child step blocks in canonical order: `each` body, `if` branches
-    /// (`then`, `else`), and `fallback`.
+    /// Direct child step blocks in canonical order: `each` body, `if`/`match`
+    /// branches (`then`, `cases`, `else`), and `fallback`.
     pub fn child_blocks(&self) -> impl DoubleEndedIterator<Item = &[Step]> {
-        [
-            self.steps.as_deref(),
-            self.then.as_deref(),
-            self.otherwise.as_deref(),
-            self.unknown.as_deref(),
-            self.fallback.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
+        let mut out: Vec<&[Step]> = Vec::new();
+        if let Some(s) = self.steps.as_deref() {
+            out.push(s);
+        }
+        if let Some(s) = self.then.as_deref() {
+            out.push(s);
+        }
+        if let Some(cases) = &self.cases {
+            for b in cases.values() {
+                out.push(b.as_slice());
+            }
+        }
+        if let Some(s) = self.otherwise.as_deref() {
+            out.push(s);
+        }
+        if let Some(s) = self.unknown.as_deref() {
+            out.push(s);
+        }
+        if let Some(s) = self.fallback.as_deref() {
+            out.push(s);
+        }
+        out.into_iter()
     }
 
-    /// Mutable direct child step blocks in canonical order: `each` body, `if`
-    /// branches (`then`, `else`), and `fallback`.
+    /// Mutable direct child step blocks in canonical order: `each` body,
+    /// `if`/`match` branches (`then`, `cases`, `else`), and `fallback`.
     pub fn child_blocks_mut(&mut self) -> impl Iterator<Item = &mut [Step]> {
-        [
-            self.steps.as_deref_mut(),
-            self.then.as_deref_mut(),
-            self.otherwise.as_deref_mut(),
-            self.unknown.as_deref_mut(),
-            self.fallback.as_deref_mut(),
-        ]
-        .into_iter()
-        .flatten()
+        let mut out: Vec<&mut [Step]> = Vec::new();
+        if let Some(s) = self.steps.as_deref_mut() {
+            out.push(s);
+        }
+        if let Some(s) = self.then.as_deref_mut() {
+            out.push(s);
+        }
+        if let Some(cases) = &mut self.cases {
+            for b in cases.values_mut() {
+                out.push(b.as_mut_slice());
+            }
+        }
+        if let Some(s) = self.otherwise.as_deref_mut() {
+            out.push(s);
+        }
+        if let Some(s) = self.unknown.as_deref_mut() {
+            out.push(s);
+        }
+        if let Some(s) = self.fallback.as_deref_mut() {
+            out.push(s);
+        }
+        out.into_iter()
     }
 
     pub fn kind(&self) -> Result<Kind, String> {
@@ -848,6 +880,9 @@ impl Step {
         if self.cond.is_some() {
             kinds.push(Kind::If);
         }
+        if self.match_expr.is_some() {
+            kinds.push(Kind::Match);
+        }
         if kinds.len() == 1 {
             let k = kinds[0];
             let forbidden = (k != Kind::Operation
@@ -862,15 +897,17 @@ impl Step {
                         || self.keep.is_some()))
                 || (!matches!(k, Kind::Operation | Kind::Model)
                     && (self.retry.is_some() || self.fallback.is_some()))
-                || (k != Kind::If && (self.then.is_some() || self.otherwise.is_some() || self.unknown.is_some()));
+                || (k != Kind::If && (self.then.is_some() || self.unknown.is_some()))
+                || (k != Kind::Match && self.cases.is_some())
+                || (!matches!(k, Kind::If | Kind::Match) && self.otherwise.is_some());
             if forbidden {
                 return Err("step contains modifiers that do not apply to its kind".into());
             }
         }
         match kinds.as_slice() {
             [k] => Ok(*k),
-            [] => Err("a step must be one of: operation, model, ritual, each, if".into()),
-            _ => Err("a step may be only one of: operation, model, ritual, each, if".into()),
+            [] => Err("a step must be one of: operation, model, ritual, each, if, match".into()),
+            _ => Err("a step may be only one of: operation, model, ritual, each, if, match".into()),
         }
     }
 }

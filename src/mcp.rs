@@ -7,7 +7,7 @@
 //! different model, or approve held actions; those stay with the user.
 
 use crate::link::{CoreLink, LinkFactory};
-use crate::requests::MAX_PROPOSAL_DEFINITION_BYTES;
+use summonr_core::requests::MAX_PROPOSAL_DEFINITION_BYTES;
 use crate::rpc::RpcErr;
 use crate::util::Paths;
 use serde_json::{json, Value};
@@ -594,7 +594,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 .find(|r| r["ritual"] == target)
                 .and_then(projected_ritual_tool)
             {
-                crate::schema::check(&projected["inputSchema"], args, "arguments")
+                summonr_proto::schema::check(&projected["inputSchema"], args, "arguments")
                     .map_err(RpcErr::invalid)?;
             }
         }
@@ -616,7 +616,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
         .iter()
         .find(|t| t["name"] == name)
         .ok_or_else(|| RpcErr::invalid(format!("unknown tool `{name}`")))?;
-    crate::schema::check(&declaration["inputSchema"], args, "arguments")
+    summonr_proto::schema::check(&declaration["inputSchema"], args, "arguments")
         .map_err(RpcErr::invalid)?;
     if let Some(target) = args["name"].as_str() {
         if !valid_ritual_name(target) {

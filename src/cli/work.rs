@@ -430,8 +430,8 @@ pub(super) fn demo_model(chosen: Option<&str>, cfg: &util::Config) -> Result<Str
     const SETUP: &str = "Start Ollama and run ollama pull qwen3:4b, or configure an OpenAI-compatible or Anthropic provider and pass --model PROVIDER/MODEL.";
     let unavailable = |why: &str| RpcErr::new("backend_unavailable", 8, format!("{why} {SETUP}"));
     let check = |model: &str| {
-        let (provider, name) = crate::backend::split_model(model)?;
-        let names = crate::backend::served_models(cfg, provider)?;
+        let (provider, name) = summonr_backend::backend::split_model(model)?;
+        let names = summonr_backend::backend::served_models(cfg, provider)?;
         let ollama = cfg.providers.get(provider).map_or(provider == "ollama", |p| p.kind == "ollama");
         if names.iter().any(|listed| listed == name || (ollama && listed.strip_suffix(":latest") == Some(name))) {
             Ok(model.to_owned())
@@ -447,7 +447,7 @@ pub(super) fn demo_model(chosen: Option<&str>, cfg: &util::Config) -> Result<Str
             return Ok(model);
         }
     }
-    let mut names = crate::backend::served_models(cfg, "ollama").unwrap_or_default();
+    let mut names = summonr_backend::backend::served_models(cfg, "ollama").unwrap_or_default();
     names.sort();
     names.iter().find(|model| *model == "qwen3:4b").or_else(|| names.first())
         .map(|model| format!("ollama/{model}"))
@@ -476,7 +476,7 @@ fn storage_err(e: impl std::fmt::Display) -> RpcErr { RpcErr::new("storage_faile
 fn demo_failed(message: impl Into<String>) -> RpcErr { RpcErr::new("demo_failed", 11, message) }
 
 fn demo_git(dir: &std::path::Path, args: &[&str]) -> Result<String, RpcErr> {
-    let out = crate::git_reagent::command("git", true, None)
+    let out = summonr_reagents::git_reagent::command("git", true, None)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(args)
@@ -501,7 +501,7 @@ fn setup_boundary_demo(
     use crate::link::{LinkFactory, SignedLink};
     use std::sync::Arc;
 
-    let (provider, _) = crate::backend::split_model(model).map_err(RpcErr::invalid)?;
+    let (provider, _) = summonr_backend::backend::split_model(model).map_err(RpcErr::invalid)?;
     let providers = config.providers.iter().filter(|(name, _)| name.as_str() == provider)
         .collect::<std::collections::BTreeMap<_, _>>();
     let (home, repo, origin, worktree) = (root.join("home"), root.join("repo"), root.join("origin.git"), root.join("feat-demo"));

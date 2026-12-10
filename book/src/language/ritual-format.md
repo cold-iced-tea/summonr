@@ -101,6 +101,23 @@ A condition that reads the output of a step that abstained is neither true nor f
 
 A write inside `unknown:` is held for the owner. Without an `unknown:` branch the frame stops there, and `compile` refuses the ritual: add the branch, or decide the case in the condition with `if_unknown(..., false)` or `is_unknown(...)`. A test of `steps.classify.status` is never unknown.
 
+### 6. `match` (multi-way literal branch)
+
+```yaml
+- match: steps.proposal.matter
+  cases:
+    ho-2026-014-kestrel-lease:
+      - id: route
+        operation: file.write_text
+        arguments: { root: "${inputs.root}", path: "kestrel.txt", content: "..." }
+  else:
+    - fail: "unknown matter"
+```
+
+Evaluates a scalar [expression](expressions.md) (`string`, `boolean`, `number`, or `null`) and runs the matching literal entry in `cases:`, or the optional `else:` branch when no case matches. Steps in untaken branches are recorded as `skipped` with `null` output.
+
+- Case keys must be static literals (templates like `${...}` are rejected at compile time).
+- Because case keys are fixed in the ritual, a literal write target inside a `match` branch satisfies the compile-time write-target ward even when the `match` expression comes from a model step, while `hold: model` still holds any side effect whose branch selection depended on model output.
 ### Modifiers: `retry` and `fallback`
 
 - **`retry: 1..5`**: retries a failing step up to `N` times, spending from the same mana ceiling.

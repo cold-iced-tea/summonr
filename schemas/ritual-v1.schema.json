@@ -867,6 +867,32 @@
             }
           ]
         },
+        "match": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cases": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/step"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "fail": {
           "anyOf": [
             {
@@ -1020,6 +1046,12 @@
             "unknown": {
               "type": "null"
             },
+            "match": {
+              "type": "null"
+            },
+            "cases": {
+              "type": "null"
+            },
             "fail": {
               "type": "null"
             },
@@ -1126,6 +1158,12 @@
               "type": "null"
             },
             "unknown": {
+              "type": "null"
+            },
+            "match": {
+              "type": "null"
+            },
+            "cases": {
               "type": "null"
             },
             "fail": {
@@ -1260,6 +1298,12 @@
             "unknown": {
               "type": "null"
             },
+            "match": {
+              "type": "null"
+            },
+            "cases": {
+              "type": "null"
+            },
             "fail": {
               "type": "null"
             },
@@ -1388,6 +1432,12 @@
             "unknown": {
               "type": "null"
             },
+            "match": {
+              "type": "null"
+            },
+            "cases": {
+              "type": "null"
+            },
             "fail": {
               "type": "null"
             },
@@ -1507,6 +1557,12 @@
                 }
               ]
             },
+            "match": {
+              "type": "null"
+            },
+            "cases": {
+              "type": "null"
+            },
             "fail": {
               "type": "null"
             },
@@ -1598,9 +1654,133 @@
               "type": "null"
             },
             "else": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/step"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "unknown": {
+              "type": "null"
+            },
+            "match": {
+              "type": "string"
+            },
+            "cases": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/step"
+                }
+              }
+            },
+            "fail": {
+              "type": "null"
+            },
+            "assert": {
+              "type": "null"
+            },
+            "message": {
+              "type": "null"
+            },
+            "retry": {
+              "type": "null"
+            },
+            "fallback": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "match",
+            "cases"
+          ]
+        },
+        {
+          "properties": {
+            "id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "operation": {
+              "type": "null"
+            },
+            "arguments": {
+              "type": "null"
+            },
+            "verify": {
+              "type": "null"
+            },
+            "hold": {
+              "type": "null"
+            },
+            "unbound": {
+              "type": "null"
+            },
+            "open_target": {
+              "type": "null"
+            },
+            "unwarded_target": {
+              "type": "null"
+            },
+            "petition_ttl": {
+              "type": "null"
+            },
+            "model": {
+              "type": "null"
+            },
+            "ritual": {
+              "type": "null"
+            },
+            "version": {
+              "type": "null"
+            },
+            "hash": {
+              "type": "null"
+            },
+            "each": {
+              "type": "null"
+            },
+            "steps": {
+              "type": "null"
+            },
+            "on_failure": {
+              "type": "null"
+            },
+            "keep": {
+              "type": "null"
+            },
+            "parallel": {
+              "type": "null"
+            },
+            "if": {
+              "type": "null"
+            },
+            "then": {
+              "type": "null"
+            },
+            "else": {
               "type": "null"
             },
             "unknown": {
+              "type": "null"
+            },
+            "match": {
+              "type": "null"
+            },
+            "cases": {
               "type": "null"
             },
             "fail": {
@@ -1696,6 +1876,12 @@
               "type": "null"
             },
             "unknown": {
+              "type": "null"
+            },
+            "match": {
+              "type": "null"
+            },
+            "cases": {
               "type": "null"
             },
             "fail": {

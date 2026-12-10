@@ -63,7 +63,7 @@ pub fn bold(ink: Ink, s: &str) -> String {
 /// The ritual word for a state, and the ink it is written in. The literal
 /// status is shown next to it wherever there is room.
 pub fn state_word(status: &str, outcome: Option<&str>) -> (&'static str, Ink) {
-    use crate::outcome::Outcome;
+    use summonr_proto::outcome::Outcome;
     if let Some(o) = outcome.and_then(|o| o.parse::<Outcome>().ok()) {
         return match o {
             Outcome::Returned => ("AT REST", Ink::Verdigris),

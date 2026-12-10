@@ -17,6 +17,23 @@ pub enum Expr {
     In(Box<Expr>, Box<Expr>),
     /// `a + b`: string concatenation; both sides must be strings.
     Concat(Box<Expr>, Box<Expr>),
+    /// `all(var in list: pred)` or `any(var in list: pred)`.
+    Quant(QuantKind, String, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantKind {
+    All,
+    Any,
+}
+
+impl QuantKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            QuantKind::All => "all",
+            QuantKind::Any => "any",
+        }
+    }
 }
 
 /// The functions an expression may call: pure, bounded helpers. None converts
@@ -148,6 +165,7 @@ enum Tok {
     LBracket,
     RBracket,
     Comma,
+    Colon,
     Plus,
 }
 
@@ -184,6 +202,9 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             i += 1;
         } else if c == ',' {
             out.push(Tok::Comma);
+            i += 1;
+        } else if c == ':' {
+            out.push(Tok::Colon);
             i += 1;
         } else if c == '+' {
             out.push(Tok::Plus);
@@ -253,9 +274,13 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+const MAX_QUANT_DEPTH: usize = 3;
+const MAX_QUANT_ITERS: usize = 10_000;
+
 struct P {
     t: Vec<Tok>,
     i: usize,
+    quant_depth: usize,
 }
 
 impl P {
@@ -334,6 +359,53 @@ impl P {
                 "false" => Expr::Lit(Value::Bool(false)),
                 "null" => Expr::Lit(Value::Null),
                 "and" | "or" | "not" | "in" => return Err(format!("misplaced `{w}`")),
+                "all" | "any" if self.t.get(self.i) == Some(&Tok::Open) => {
+                    if self.quant_depth >= MAX_QUANT_DEPTH {
+                        return Err(format!(
+                            "quantifiers (`all`/`any`) may nest at most {MAX_QUANT_DEPTH} levels deep"
+                        ));
+                    }
+                    let kind = if w == "all" { QuantKind::All } else { QuantKind::Any };
+                    self.i += 1;
+                    let var = match self.t.get(self.i) {
+                        Some(Tok::Word(name)) if !name.contains('.') => {
+                            let n = name.clone();
+                            self.i += 1;
+                            n
+                        }
+                        _ => return Err(format!("`{w}` expects `{w}(var in list: condition)`")),
+                    };
+                    if matches!(
+                        var.as_str(),
+                        "inputs" | "steps" | "output" | "true" | "false" | "null" | "and" | "or" | "not" | "in"
+                    ) {
+                        return Err(format!("`{w}` variable `{var}` is a reserved name"));
+                    }
+                    if !self.word("in") {
+                        return Err(format!(
+                            "`{w}` expects `in` after `{var}` (write `{w}({var} in list: condition)`)"
+                        ));
+                    }
+                    self.i += 1;
+                    self.quant_depth += 1;
+                    let res = (|| -> Result<Expr, String> {
+                        let list = self.or()?;
+                        if self.t.get(self.i) != Some(&Tok::Colon) {
+                            return Err(format!(
+                                "`{w}` expects `:` before the condition (write `{w}({var} in list: condition)`)"
+                            ));
+                        }
+                        self.i += 1;
+                        let pred = self.or()?;
+                        if self.t.get(self.i) != Some(&Tok::Close) {
+                            return Err(format!("missing `)` after `{w}` expression"));
+                        }
+                        self.i += 1;
+                        Ok(Expr::Quant(kind, var, Box::new(list), Box::new(pred)))
+                    })();
+                    self.quant_depth -= 1;
+                    res?
+                }
                 _ if self.t.get(self.i) == Some(&Tok::Open) => {
                     let f = Func::named(&w).ok_or_else(|| {
                         let hint = match w.as_str() {
@@ -402,7 +474,7 @@ pub fn parse_expr(src: &str) -> Result<Expr, String> {
     if tokens.len() > 256 {
         return Err("expression exceeds 256 tokens".into());
     }
-    let mut p = P { t: tokens, i: 0 };
+    let mut p = P { t: tokens, i: 0, quant_depth: 0 };
     let e = p.or()?;
     if p.i != p.t.len() {
         return Err(format!("unexpected trailing text in `{src}`"));
@@ -426,6 +498,16 @@ pub fn expr_refs(e: &Expr, out: &mut Vec<Vec<String>>) {
             expr_refs(a, out);
             expr_refs(b, out);
         }
+        Expr::Quant(_, var, list, pred) => {
+            expr_refs(list, out);
+            let mut inner = Vec::new();
+            expr_refs(pred, &mut inner);
+            for p in inner {
+                if p.first().map(String::as_str) != Some(var.as_str()) {
+                    out.push(p);
+                }
+            }
+        }
     }
 }
 
@@ -448,6 +530,16 @@ pub fn expr_refs_outside_unknown(e: &Expr, out: &mut Vec<Vec<String>>) {
         | Expr::Order(a, b, _) => {
             expr_refs_outside_unknown(a, out);
             expr_refs_outside_unknown(b, out);
+        }
+        Expr::Quant(_, var, list, pred) => {
+            expr_refs_outside_unknown(list, out);
+            let mut inner = Vec::new();
+            expr_refs_outside_unknown(pred, &mut inner);
+            for p in inner {
+                if p.first().map(String::as_str) != Some(var.as_str()) {
+                    out.push(p);
+                }
+            }
         }
     }
 }
@@ -504,7 +596,9 @@ pub fn eval(e: &Expr, env: &dyn Env) -> Result<Value, String> {
 /// (the owner's `limits.data_bytes`), like `data.join`. A reference to
 /// withheld output is an error here; only a condition can be `unknown`.
 pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, String> {
-    eval3(e, env, limit, false)?.ok_or_else(|| format!("`{}` is unknown here; only a condition can be", show(e)))
+    let mut quant_budget = MAX_QUANT_ITERS;
+    eval3(e, env, limit, false, &mut quant_budget)?
+        .ok_or_else(|| format!("`{}` is unknown here; only a condition can be", show(e)))
 }
 
 /// What a condition came to. `Unknown` when it read output that an
@@ -528,7 +622,8 @@ impl Truth {
 
 /// Evaluate a condition in three values.
 pub fn eval_truth(e: &Expr, env: &dyn Env, limit: usize) -> Result<Truth, String> {
-    Ok(match eval3(e, env, limit, true)? {
+    let mut quant_budget = MAX_QUANT_ITERS;
+    Ok(match eval3(e, env, limit, true, &mut quant_budget)? {
         None => Truth::Unknown,
         Some(v) => {
             if as_bool(v, "a condition")? {
@@ -543,20 +638,29 @@ pub fn eval_truth(e: &Expr, env: &dyn Env, limit: usize) -> Result<Truth, String
 /// Strong Kleene evaluation: `None` is `unknown`. With `three` unset a
 /// withheld reference is the lookup's error instead, except under
 /// `is_unknown` and `if_unknown`, whose first argument is always a condition.
-fn eval3(e: &Expr, env: &dyn Env, limit: usize, three: bool) -> Result<Option<Value>, String> {
-    let eval = |x: &Expr| eval3(x, env, limit, three);
+fn eval3(
+    e: &Expr,
+    env: &dyn Env,
+    limit: usize,
+    three: bool,
+    quant_budget: &mut usize,
+) -> Result<Option<Value>, String> {
     // A known operand, or the whole expression is unknown.
     macro_rules! known {
         ($x:expr) => {
-            match eval($x)? {
+            match eval3($x, env, limit, three, quant_budget)? {
                 Some(v) => v,
                 None => return Ok(None),
             }
         };
     }
-    let tri = |x: &Expr, what: &str| -> Result<Option<bool>, String> {
-        eval(x)?.map(|v| as_bool(v, what)).transpose()
-    };
+    macro_rules! tri {
+        ($x:expr, $what:expr) => {
+            eval3($x, env, limit, three, quant_budget)?
+                .map(|v| as_bool(v, $what))
+                .transpose()?
+        };
+    }
     Ok(Some(match e {
         Expr::Lit(v) => v.clone(),
         Expr::Ref(p) => {
@@ -566,8 +670,13 @@ fn eval3(e: &Expr, env: &dyn Env, limit: usize, three: bool) -> Result<Option<Va
             env.lookup(p)?
         }
         Expr::Not(a) => Value::Bool(!as_bool(known!(a), "operand of `not`")?),
-        Expr::Call(Func::IsUnknown, args) => Value::Bool(eval3(&args[0], env, limit, true)?.map(|v| as_bool(v, "argument of `is_unknown`")).transpose()?.is_none()),
-        Expr::Call(Func::IfUnknown, args) => match eval3(&args[0], env, limit, true)? {
+        Expr::Call(Func::IsUnknown, args) => Value::Bool(
+            eval3(&args[0], env, limit, true, quant_budget)?
+                .map(|v| as_bool(v, "argument of `is_unknown`"))
+                .transpose()?
+                .is_none(),
+        ),
+        Expr::Call(Func::IfUnknown, args) => match eval3(&args[0], env, limit, true, quant_budget)? {
             Some(v) => Value::Bool(as_bool(v, "argument 1 of `if_unknown`")?),
             None => Value::Bool(as_bool(known!(&args[1]), "argument 2 of `if_unknown`")?),
         },
@@ -644,17 +753,17 @@ fn eval3(e: &Expr, env: &dyn Env, limit: usize, three: bool) -> Result<Option<Va
         }
         // `false and unknown` is false and `true or unknown` is true, on
         // either side; a decided left operand still short-circuits.
-        Expr::And(a, b) => match tri(a, "operand of `and`")? {
+        Expr::And(a, b) => match tri!(a, "operand of `and`") {
             Some(false) => Value::Bool(false),
-            left => match (left, tri(b, "operand of `and`")?) {
+            left => match (left, tri!(b, "operand of `and`")) {
                 (_, Some(false)) => Value::Bool(false),
                 (Some(_), Some(_)) => Value::Bool(true),
                 _ => return Ok(None),
             },
         },
-        Expr::Or(a, b) => match tri(a, "operand of `or`")? {
+        Expr::Or(a, b) => match tri!(a, "operand of `or`") {
             Some(true) => Value::Bool(true),
-            left => match (left, tri(b, "operand of `or`")?) {
+            left => match (left, tri!(b, "operand of `or`")) {
                 (_, Some(true)) => Value::Bool(true),
                 (Some(_), Some(_)) => Value::Bool(false),
                 _ => return Ok(None),
@@ -671,6 +780,61 @@ fn eval3(e: &Expr, env: &dyn Env, limit: usize, three: bool) -> Result<Option<Va
                 Compare::Gt => order.is_gt(),
                 Compare::Ge => !order.is_lt(),
             })
+        }
+        Expr::Quant(kind, var, list_expr, pred_expr) => {
+            let list_val = known!(list_expr);
+            let Value::Array(items) = list_val else {
+                return Err(format!(
+                    "`{}` needs a list; `{}` is {}",
+                    kind.name(),
+                    show(list_expr),
+                    kind_of(&list_val)
+                ));
+            };
+            struct BoundEnv<'a> {
+                var: &'a str,
+                val: &'a Value,
+                inner: &'a dyn Env,
+            }
+            impl Env for BoundEnv<'_> {
+                fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                    if path.first().map(String::as_str) == Some(self.var) {
+                        descend(self.val.clone(), &path[1..], path)
+                    } else {
+                        self.inner.lookup(path)
+                    }
+                }
+                fn withheld(&self, path: &[String]) -> bool {
+                    if path.first().map(String::as_str) == Some(self.var) {
+                        false
+                    } else {
+                        self.inner.withheld(path)
+                    }
+                }
+            }
+            let mut saw_unknown = false;
+            for item in &items {
+                if *quant_budget == 0 {
+                    return Err(format!(
+                        "quantifier evaluation exceeded {MAX_QUANT_ITERS} iterations"
+                    ));
+                }
+                *quant_budget -= 1;
+                let bound = BoundEnv { var, val: item, inner: env };
+                let ok = eval3(pred_expr, &bound, limit, three, quant_budget)?
+                    .map(|v| as_bool(v, kind.name()))
+                    .transpose()?;
+                match (kind, ok) {
+                    (QuantKind::All, Some(false)) => return Ok(Some(Value::Bool(false))),
+                    (QuantKind::Any, Some(true)) => return Ok(Some(Value::Bool(true))),
+                    (_, None) => saw_unknown = true,
+                    _ => {}
+                }
+            }
+            if saw_unknown {
+                return Ok(None);
+            }
+            Value::Bool(matches!(kind, QuantKind::All))
         }
     }))
 }
@@ -750,7 +914,7 @@ pub fn show(e: &Expr) -> String {
             Expr::Not(..) => 2,
             Expr::Eq(..) | Expr::Ne(..) | Expr::Order(..) | Expr::In(..) => 3,
             Expr::Concat(..) => 4,
-            Expr::Lit(_) | Expr::Ref(_) | Expr::Call(..) | Expr::List(_) => 5,
+            Expr::Lit(_) | Expr::Ref(_) | Expr::Call(..) | Expr::List(_) | Expr::Quant(..) => 5,
         }
     }
     fn at(e: &Expr, min: u8) -> String {
@@ -784,6 +948,9 @@ pub fn show(e: &Expr) -> String {
         Expr::Concat(a, b) => format!("{} + {}", at(a, 4), at(b, 5)),
         Expr::Call(f, args) => format!("{}({})", f.name(), list(args)),
         Expr::List(items) => format!("[{}]", list(items)),
+        Expr::Quant(kind, var, list_expr, pred_expr) => {
+            format!("{}({var} in {}: {})", kind.name(), show(list_expr), show(pred_expr))
+        }
     }
 }
 
@@ -843,7 +1010,6 @@ pub fn validate_distinct_by(expr_src: &str) -> Result<Expr, String> {
     }
     Ok(expr)
 }
-
 #[cfg(test)]
 mod truth_tests {
     use super::*;
@@ -915,5 +1081,47 @@ mod truth_tests {
         // A real error is still an error, in either mode.
         assert!(eval_truth(&parse_expr("missing == 'x'").unwrap(), &E, 1 << 20).is_err());
         assert!(eval_truth(&parse_expr("s and t").unwrap(), &E, 1 << 20).is_err());
+    }
+}
+
+#[cfg(test)]
+mod quant_bound_tests {
+    use super::*;
+
+    struct MapEnv(serde_json::Map<String, Value>);
+    impl Env for MapEnv {
+        fn lookup(&self, path: &[String]) -> Result<Value, String> {
+            let first = path.first().ok_or_else(|| "empty path".to_string())?;
+            let root = self
+                .0
+                .get(first)
+                .cloned()
+                .ok_or_else(|| format!("unknown `{first}`"))?;
+            descend(root, &path[1..], path)
+        }
+    }
+
+    #[test]
+    fn quantifier_nesting_depth_is_capped() {
+        let ok3 = parse_expr("all(a in [1]: all(b in [1]: all(c in [1]: a == c)))");
+        assert!(ok3.is_ok(), "{ok3:?}");
+        let bad4 = parse_expr(
+            "all(a in [1]: all(b in [1]: all(c in [1]: all(d in [1]: a == d))))",
+        );
+        let err = bad4.unwrap_err();
+        assert!(err.contains("nest at most 3 levels deep"), "{err}");
+    }
+
+    #[test]
+    fn quantifier_iteration_budget_prevents_blowup() {
+        let expr = parse_expr("all(a in xs: all(b in xs: all(c in xs: a >= 0)))").unwrap();
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "xs".into(),
+            Value::Array((0..25).map(Value::from).collect()),
+        );
+        let env = MapEnv(m);
+        let err = eval(&expr, &env).unwrap_err();
+        assert!(err.contains("10000 iterations"), "{err}");
     }
 }

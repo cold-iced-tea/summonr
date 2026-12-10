@@ -74,6 +74,7 @@ def build():
         'version': nullable(u32), 'hash': nullable(string), 'each': nullable(string), 'steps': nullable(arr(ref('step'))),
         'on_failure': nullable({'enum':['stop','continue']}), 'keep': nullable(arr(string)), 'parallel': nullable({'type':'integer','minimum':1,'maximum':32}),
         'if': nullable(string), 'then': nullable(arr(ref('step'))), 'else': nullable(arr(ref('step'))), 'unknown': nullable(arr(ref('step'))),
+        'match': nullable(string), 'cases': nullable(mapping(arr(ref('step')))),
         'fail': nullable(string), 'assert': nullable(string), 'message': nullable(string),
         'retry': nullable(u32), 'fallback': nullable(arr(ref('step')))}
     variants = []
@@ -82,18 +83,22 @@ def build():
                          ('ritual',['arguments','version','hash']),
                          ('each',['steps','on_failure','keep','parallel']),
                          ('if',['then','else','unknown']),
+                         ('match',['cases','else']),
                          ('fail', []),
                          ('assert', ['message'])]:
         allowed = {'id', kind, *fields}
         branch = {k: ({'type':'null'} if k not in allowed else v) for k,v in properties.items()}
         branch[kind] = ref('model') if kind == 'model' else string
         required = [kind]
-        if kind not in ('if', 'fail', 'assert'):
+        if kind not in ('if', 'match', 'fail', 'assert'):
             branch['id'] = string
             required.append('id')
         if kind == 'if':
             branch['then'] = arr(ref('step'))
             required.append('then')
+        if kind == 'match':
+            branch['cases'] = mapping(arr(ref('step')))
+            required.append('cases')
         variants.append({'properties':branch, 'required':required})
     definitions['step'] = {**obj(properties), 'oneOf': variants}
     return {'$schema':'https://json-schema.org/draft/2020-12/schema',

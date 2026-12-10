@@ -1,7 +1,8 @@
 use crate::grammar::Op;
 use crate::rpc::RpcErr;
 use crate::util::{self, Paths};
-use crate::{core, finish, git_reagent, s};
+use crate::{core, finish, s};
+use summonr_reagents::git_reagent;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -161,7 +162,7 @@ fn run(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr> {
     let config =
         util::load_config(configured_paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
     let model = super::work::demo_model(op.model.as_deref(), &config)?;
-    let (provider, _) = crate::backend::split_model(&model).map_err(RpcErr::invalid)?;
+    let (provider, _) = summonr_backend::backend::split_model(&model).map_err(RpcErr::invalid)?;
     let dir = match &op.demo_repo {
         Some(path) => PathBuf::from(path),
         None => std::env::current_dir().map_err(storage)?,
