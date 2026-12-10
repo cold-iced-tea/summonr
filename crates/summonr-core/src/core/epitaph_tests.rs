@@ -432,7 +432,7 @@ fn post_run_petition_decisions_are_sealed_in_the_epitaph_chain() {
     }), false);
     h.call("grant", json!({"ritual": "held-move", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": root}})).unwrap();
     let run = h.run(json!({"target": "held-move", "args": {}}));
-    assert_eq!(run["outcome"], "returned");
+    assert_eq!(run["outcome"], "held");
     let before = epitaphs(&h.core);
     assert_eq!(before.len(), 1);
 

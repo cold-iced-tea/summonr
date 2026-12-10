@@ -4256,7 +4256,7 @@ fn owner_run_and_apply_use_same_principal() {
     };
     let sid = started["summon"].as_str().unwrap();
     let done = h.wait_run(sid);
-    assert_eq!(done["outcome"], "returned", "{done}");
+    assert_eq!(done["outcome"], "held", "{done}");
 
     let pets = h
         .call("petitions", json!({"status": "pending", "summon": sid}))
@@ -4739,7 +4739,7 @@ fn on_behalf_revocation_stops_revived_run_and_apply() {
     r_held.on_behalf = Some(PrincipalId::Operator("bob".into()));
     let (_, run_held, _) = h.core.make_run(r_held, None, None, None);
     let fin_held = h.core.complete(run_held, false);
-    assert_eq!(fin_held.outcome, Outcome::Returned, "{:?}", fin_held.error);
+    assert_eq!(fin_held.outcome, Outcome::Held, "{:?}", fin_held.error);
 
     let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");

@@ -13,6 +13,9 @@ pub enum Outcome {
     Interrupted,
     Unverified,
     Drifted,
+    /// The run ended with a write waiting for the owner. Only a root run
+    /// ends this way; nothing failed, and nothing held was applied.
+    Held,
 }
 impl Outcome {
     pub fn as_str(self) -> &'static str {
@@ -26,6 +29,7 @@ impl Outcome {
             Self::Interrupted => "interrupted",
             Self::Unverified => "unverified",
             Self::Drifted => "drifted",
+            Self::Held => "held",
         }
     }
     pub fn exit_code(self) -> i32 {
@@ -33,6 +37,7 @@ impl Outcome {
             Self::Returned | Self::Abstained => 0,
             Self::Exhausted => 10,
             Self::Drifted => 12,
+            Self::Held => 6,
             Self::Cancelled
             | Self::Invalid
             | Self::Failed
@@ -59,6 +64,7 @@ impl std::str::FromStr for Outcome {
             "interrupted" => Ok(Self::Interrupted),
             "unverified" => Ok(Self::Unverified),
             "drifted" => Ok(Self::Drifted),
+            "held" => Ok(Self::Held),
             _ => Err(format!("unknown outcome `{s}`")),
         }
     }

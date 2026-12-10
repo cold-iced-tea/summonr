@@ -1174,7 +1174,7 @@ return: {{out: "${{steps.w.output}}"}}
     h.call("petition_decide", json!({"permit": true, "ids": [pid]}))
         .unwrap();
     let done = h.run(json!({"target": "auth-pet"}));
-    assert_eq!(done["outcome"], "returned", "{done}");
+    assert_eq!(done["outcome"], "held", "{done}");
     let write_pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(write_pets.as_array().unwrap().len(), 1, "{write_pets}");
     let wp = write_pets[0]["id"].as_str().unwrap().to_string();

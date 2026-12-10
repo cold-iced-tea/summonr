@@ -98,7 +98,7 @@ fn file_tool(home: &Home, def: Value) -> Value {
     home.inscribe_def(def, false);
     home.call("grant", grant).unwrap();
     let run = home.run(json!({"target":"held-tool"}));
-    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(run["outcome"], "held", "{run}");
     home.call("petitions", json!({})).unwrap()[0].clone()
 }
 
@@ -700,7 +700,7 @@ fn floor_holds_unheld_step() {
     )
     .unwrap();
     let s = h.run(json!({"target": "w-unheld"}));
-    assert_eq!(s["outcome"], "returned", "{s}");
+    assert_eq!(s["outcome"], "held", "{s}");
     assert!(!dir.join("out.txt").exists(), "write must be held by floor");
     let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
@@ -890,7 +890,7 @@ fn mcp_tool_floor_applies() {
     )
     .unwrap();
     let run = h.run(json!({"target": "mcp-w"}));
-    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(run["outcome"], "held", "{run}");
     let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
     assert_eq!(pets[0]["operation"], "ext.send");
@@ -917,7 +917,7 @@ fn wasm_tool_floor_applies() {
     )
     .unwrap();
     let run = h.run(json!({"target": "wasm-w"}));
-    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(run["outcome"], "held", "{run}");
     let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
     assert_eq!(pets[0]["operation"], "wmod.act");
@@ -981,7 +981,7 @@ fn floor_on_undigestable_op_files_unbound_petition() {
     )
     .unwrap();
     let run = h.run(json!({"target": "undigestable"}));
-    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(run["outcome"], "held", "{run}");
     let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(pets.as_array().unwrap().len(), 1, "{pets}");
     assert_eq!(pets[0]["unbound"], true, "{pets}");
@@ -1251,7 +1251,7 @@ fn mail_move_noop_fails_closed_and_live_auth_refuses_always_during_unheld_call()
     )
     .unwrap();
     let run = h.run(json!({"target": "move-same"}));
-    assert_eq!(run["outcome"], "returned", "{run}");
+    assert_eq!(run["outcome"], "held", "{run}");
     let pets = h.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(pets.as_array().unwrap().len(), 1, "any==false write must fail closed as held: {pets}");
     assert_eq!(pets[0]["held_by"], json!(["floor"]), "{pets}");

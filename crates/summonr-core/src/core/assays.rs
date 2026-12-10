@@ -137,7 +137,7 @@ impl Core {
             // are still counted separately so their rate can be tracked. It
             // is expected by outcome (`expect: {outcome: abstained}`): an
             // abstained run returns no data to compare.
-            let decided = matches!(fin.outcome, Outcome::Returned | Outcome::Abstained);
+            let decided = matches!(fin.outcome, Outcome::Returned | Outcome::Abstained | Outcome::Held);
             let matches = decided
                 && expect.iter().all(|(k, want)| {
                     if k == "outcome" {
@@ -155,7 +155,7 @@ impl Core {
                 correct += 1;
             }
             match fin.outcome {
-                Outcome::Returned => {}
+                Outcome::Returned | Outcome::Held => {}
                 Outcome::Abstained => abstained += 1,
                 Outcome::Invalid => invalid += 1,
                 _ => failed += 1,

@@ -2531,7 +2531,7 @@ fn hold_model_floor_holds_model_tainted_writes_and_allows_pure_writes() {
     );
     home.grant_file_write("model-write", root, Some("model"));
     let ended = home.run_to_end("model-write", json!({"text": "invoice #1"}));
-    assert_eq!(ended["outcome"], "returned");
+    assert_eq!(ended["outcome"], "held");
     assert!(!dir.join("tainted.txt").exists(), "model-tainted write must be held");
     let pets = home.call("petitions", json!({"status": "pending"})).unwrap();
     assert_eq!(pets.as_array().unwrap().len(), 1);
@@ -2821,7 +2821,7 @@ fn hold_model_floor_follows_a_model_fallback_into_the_step_output() {
     );
     home.grant_file_write("fallback-write", root, Some("model"));
     let ended = home.run_to_end("fallback-write", json!({"text": "invoice #1"}));
-    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(ended["outcome"], "held", "{ended}");
     assert!(
         !dir.join("fallback.txt").exists(),
         "a write fed by a model fallback must be held under hold: model"
@@ -3001,7 +3001,7 @@ fn hold_model_floor_survives_revive() {
     let done = home
         .call("wait", json!({"summon": revived["summon"], "timeout_ms": 20000}))
         .unwrap();
-    assert_eq!(done["outcome"], "returned", "{done}");
+    assert_eq!(done["outcome"], "held", "{done}");
     assert!(!dir.join("revived.txt").exists(), "a restored model-derived value must still be held");
     assert_eq!(pending_petitions(&home), 1);
 }
@@ -3599,7 +3599,7 @@ fn unknown_branch_runs_and_its_write_is_held_not_denied() {
              "unknown": [withheld_write(root, "w3", "unknown.txt")]},
         ]
     }));
-    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    assert_eq!(ended["outcome"], "held", "{ended}");
     for name in ["then.txt", "else.txt", "unknown.txt"] {
         assert!(!dir.join(name).exists(), "{name} written under a `never` floor: {ended}");
     }
@@ -3778,7 +3778,7 @@ fn abstain_mark_survives_revive() {
     let done = home
         .call("wait", json!({"summon": revived["summon"], "timeout_ms": 20000}))
         .unwrap();
-    assert_eq!(done["outcome"], "returned", "{done}");
+    assert_eq!(done["outcome"], "held", "{done}");
     assert!(!dir.join("revived.txt").exists(), "an abstain-dependent write applied after revive");
     assert_eq!(pending_held_by(&home), vec![json!(["unknown"])], "{done}");
 }
