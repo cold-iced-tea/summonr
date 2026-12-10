@@ -53,7 +53,6 @@ ALLOWLIST = [
     ("src/core.rs", "invoke_spec", "current_actor", 1, "audit attribution: propagate ActorGuard across spawned run thread"),
     ("src/core/server.rs", "handle_unsigned_request", "current_actor", 1, "audit attribution: propagate ActorGuard into cancel-on-drop tether thread"),
     ("src/core/petitions.rs", "petition_decide_as", "current_actor", 1, "audit attribution: decided_by field on petition decision"),
-    ("src/cli/work.rs", "job_command", "familiar_allowed", 1, "CLI flag validation: local allowed option-names slice, not familiars.allowed"),
     ("src/core.rs", "record_run_principals", "familiar_allowed", 1, "schema migration 16: backfill pinned child rituals into legacy familiars.allowed"),
     ("src/core/audit.rs", "audit_export", "host_write", 1, "ruling 51, host writes, phase 2"),
     ("src/core/dataset.rs", "dataset_export", "host_write", 1, "ruling 51, host writes, phase 2"),

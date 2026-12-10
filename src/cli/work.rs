@@ -6,41 +6,28 @@ use crate::{core, finish, row, rubric, s};
 use serde_json::{json, Value};
 
 
+fn validate_job_clauses(op: &Op) -> Result<&str, RpcErr> {
+    // Job options reuse the paired given/--arg grammar, but are not ritual inputs.
+    let verb = op.positionals.first().map(String::as_str).unwrap_or("");
+    let allowed_args: &[&str] = match verb {
+        "work" => &["count", "lease"],
+        "status" => &["offset"],
+        _ => &[],
+    };
+    if op.args.keys().any(|k| !allowed_args.contains(&k.as_str())) {
+        return Err(RpcErr::syntax("unknown option for this job operation"));
+    }
+    if *op != (Op { verb: op.verb.clone(), positionals: op.positionals.clone(), json: op.json, args: op.args.clone(), ..Op::default() }) {
+        return Err(RpcErr::syntax(
+            "job accepts positionals, --json, and its documented --arg options only",
+        ));
+    }
+    Ok(verb)
+}
+
 pub(crate) fn job_command(op: &Op, client: &mut Client) -> i32 {
     let result = (|| -> Result<Value, RpcErr> {
-        // Job options reuse the paired given/--arg grammar, but are not ritual inputs.
-        let verb = op.positionals.first().map(String::as_str).unwrap_or("");
-        let allowed: &[&str] = match verb {
-            "work" => &["count", "lease"],
-            "status" => &["offset"],
-            _ => &[],
-        };
-        if op.args.keys().any(|k| !allowed.contains(&k.as_str())) {
-            return Err(RpcErr::syntax("unknown option for this job operation"));
-        }
-        if op.model.is_some()
-            || !op.settings.is_empty()
-            || op.wait
-            || op.version.is_some()
-            || op.dry_run
-            || op.replace
-            || op.name.is_some()
-            || op.against.is_some()
-            || op.key.is_some()
-            || op.url.is_some()
-            || op.via.is_some()
-            || op.baseline
-            || op.live
-            || op.simulate
-            || op.all
-            || !op.scopes.is_empty()
-            || !op.on.is_empty()
-            || !op.into.is_empty()
-        {
-            return Err(RpcErr::syntax(
-                "job accepts positionals, --json, and its documented --arg options only",
-            ));
-        }
+        let verb = validate_job_clauses(op)?;
         let expected = if matches!(verb, "item" | "retry") {
             3
         } else {
@@ -824,4 +811,40 @@ pub(crate) fn demo_command(op: &Op, configured_paths: &Paths) -> i32 {
         };
         println!("{decision} Evidence verified. Temporary files removed.");
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grammar::parse;
+
+    fn parsed(cmd: &str) -> Op {
+        let args: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+        parse(&args).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+    }
+
+    #[test]
+    fn job_command_whitelist_rejects_undocumented_clauses() {
+        assert!(validate_job_clauses(&parsed("job work sorting --arg count=8 --arg lease=5m --json")).is_ok());
+        assert!(validate_job_clauses(&parsed("job status sorting --arg offset=10 --json")).is_ok());
+        assert!(validate_job_clauses(&parsed("job create items.json --json")).is_ok());
+        assert!(validate_job_clauses(&parsed("job work sorting --arg unknown=1")).is_err());
+
+        for cmd in [
+            "job status sorting --brief",
+            "job status sorting --file ./a.txt",
+            "job status sorting --schema {}",
+            "job status sorting --format json",
+            "job status sorting --arg-file k=./f",
+            "job status sorting --task hello",
+            "job status sorting --session m-1",
+            "job work sorting --model ollama/m",
+        ] {
+            let err = validate_job_clauses(&parsed(cmd)).expect_err(cmd);
+            assert!(
+                err.message.contains("job accepts positionals"),
+                "{cmd}: {err:?}"
+            );
+        }
+    }
 }

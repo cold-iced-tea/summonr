@@ -128,7 +128,7 @@ fn seed_playground(dir: &Path) -> Result<(), RpcErr> {
 }
 
 pub(super) fn command(op: &Op, configured_paths: &Paths) -> i32 {
-    if op.model.is_none() && op.demo_repo.is_none() && op.demo_since.is_none() {
+    if op.model.is_none() && op.demo_repo.is_none() && op.since.is_none() {
         if let Ok(config) = util::Config::load(configured_paths) {
             if super::work::demo_model(None, &config).is_err() {
                 return super::tatqa_demo::command(op, configured_paths, false);
@@ -211,7 +211,7 @@ fn run(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr> {
         .map_err(|e| failed(e.to_string()))?;
     ritual["model"] = serde_yaml::Value::String(model.clone());
     let mut inputs = json!({"root":repo});
-    if let Some(since) = &op.demo_since {
+    if let Some(since) = &op.since {
         ritual["inputs"]["since"] = serde_yaml::Value::String("string".into());
         ritual["steps"][0]["arguments"]["since"] =
             serde_yaml::Value::String("${inputs.since}".into());

@@ -657,7 +657,7 @@ pub(crate) fn dataset_command(op: &Op, client: &mut Client) -> i32 {
     let result = std::path::absolute(file)
         .map_err(|e| RpcErr::invalid(format!("cannot resolve output path: {e}")))
         .and_then(|file| client.call("dataset_export", json!({
-            "file":file, "ritual":op.dataset_ritual, "since":op.dataset_since,
+            "file":file, "ritual":op.dataset_ritual, "since":op.since,
             "until":op.dataset_until, "outcome":op.dataset_outcome,
             "replace":op.replace, "fingerprints_only":op.fingerprints_only,
         })));

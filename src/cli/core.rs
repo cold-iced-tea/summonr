@@ -467,35 +467,26 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
 }
 
 
-const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Run", &["invoke", "rehearse", "circle", "await", "banish", "revive", "recast", "follow", "job", "rite"]),
-    ("Write rituals", &["validate", "inscribe", "efface", "grimoire", "satchel", "reliquary"]),
-    ("Permissions and approvals", &["grant", "revoke", "petition", "offering", "fence", "pool"]),
-    ("Records and evidence", &["graveyard", "elegy", "ledger", "epitaph", "chain", "verify", "audit", "exhume"]),
-    ("Sessions", &["summon", "soul", "bind", "imbue", "bid", "lethe"]),
-    ("Testing and experiments", &["assay", "drill", "glean", "sweep", "judge", "weigh", "attune", "demo"]),
-    ("Agents, peers and pacts", &["familiar", "possess", "mcp", "peer", "pact", "listen", "witness", "presence", "identity", "key"]),
-    ("Organisation", &["org", "operator", "charter", "owner"]),
-    ("The core", &["core", "help", "version"]),
-];
-
 pub(crate) fn help(style: Style, all: bool) {
     println!("{}", bold(Ink::Rubric, &format!("{} SUMMONR", theme::sun())));
-    for (group, verbs) in HELP_GROUPS {
-        rubric(group);
+    for &group in grammar::HelpGroup::ALL {
+        rubric(group.title());
         let mut names = Vec::new();
-        for name in *verbs {
-            let (ritual, plain, _, meaning) = grammar::VERBS.iter()
-                .find(|(ritual, _, _, _)| ritual == name).expect("help group command");
-            let plain = if *ritual == "rehearse" { "run --dry-run" } else { plain };
+        for v in grammar::VERBS.iter().filter(|v| v.group == group) {
+            let plain = if v.ritual == "rehearse" { "run --dry-run" } else { v.plain };
             let (lead, other) = if style == Style::Flag && !plain.is_empty() {
-                (plain, *ritual)
+                (plain, v.ritual)
             } else {
-                (*ritual, plain)
+                (v.ritual, plain)
             };
             if all {
-                println!("  {} {} {meaning}", bold(Ink::Bone, &format!("{lead:<16}")), paint(Ink::Dim, &format!("{other:<16}")));
-            } else if other.is_empty() || *ritual == "rehearse" {
+                println!(
+                    "  {} {} {}",
+                    bold(Ink::Bone, &format!("{lead:<16}")),
+                    paint(Ink::Dim, &format!("{other:<16}")),
+                    v.summary
+                );
+            } else if other.is_empty() || v.ritual == "rehearse" {
                 names.push(lead.to_string());
             } else {
                 names.push(format!("{lead}/{other}"));
@@ -519,12 +510,12 @@ pub(crate) fn help(style: Style, all: bool) {
     println!();
     rubric(if all { "Clauses" } else { "Common clauses" });
     const COMMON: &[&str] = &["through M", "given k=v ...", "returning json", "then return [json]", "from R", "on k=v"];
-    for (kw, flag, meaning) in grammar::CLAUSES {
-        if !all && !COMMON.contains(kw) {
+    for c in grammar::CLAUSE_DEFS.iter().filter(|c| c.is_documented()) {
+        if !all && !COMMON.contains(&c.kw_doc) {
             continue;
         }
-        let (lead, other) = if style == Style::Flag { (*flag, *kw) } else { (*kw, *flag) };
-        println!("  {lead:<22} {} {meaning}", paint(Ink::Dim, &format!("{other:<22}")));
+        let (lead, other) = if style == Style::Flag { (c.flag_doc, c.kw_doc) } else { (c.kw_doc, c.flag_doc) };
+        println!("  {lead:<22} {} {}", paint(Ink::Dim, &format!("{other:<22}")), c.meaning);
     }
     if all {
         let example = "invoke inbox-triage given count=10 then return json within 5m";
@@ -571,9 +562,12 @@ mod tests {
 
     #[test]
     fn help_groups_cover_every_command_once() {
-        let mut grouped: Vec<_> = HELP_GROUPS.iter().flat_map(|(_, names)| names.iter().copied()).collect();
+        let mut grouped: Vec<_> = grammar::HelpGroup::ALL
+            .iter()
+            .flat_map(|&g| grammar::VERBS.iter().filter(move |v| v.group == g).map(|v| v.ritual))
+            .collect();
         grouped.sort_unstable();
-        let mut declared: Vec<_> = grammar::VERBS.iter().map(|(name, _, _, _)| *name).collect();
+        let mut declared: Vec<_> = grammar::VERBS.iter().map(|v| v.ritual).collect();
         declared.sort_unstable();
         assert_eq!(grouped, declared);
     }

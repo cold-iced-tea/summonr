@@ -77,12 +77,12 @@ pub struct Op {
     /// Approve the demo's held write without an interactive prompt.
     pub yes: bool,
     pub demo_repo: Option<String>,
-    pub demo_since: Option<String>,
+    /// Start date for `demo` Git history or `exhume` / `dataset export` window (`since DATE` / `--since DATE`).
+    pub since: Option<String>,
     pub boundaries: bool,
     pub benchmark: bool,
     pub argv: Vec<String>,
     pub dataset_ritual: Option<String>,
-    pub dataset_since: Option<String>,
     pub dataset_until: Option<String>,
     pub dataset_outcome: Option<String>,
     pub fingerprints_only: bool,
@@ -152,329 +152,72 @@ pub enum Style {
     Flag,
 }
 
-/// (ritual name, plain name, takes a target, one-line meaning)
-pub const VERBS: &[(&str, &str, bool, &str)] = &[
-    (
-        "validate",
-        "compile",
-        true,
-        "Check a ritual file offline and return its compiled contract",
-    ),
-    (
-        "invoke",
-        "run",
-        true,
-        "Execute a saved ritual or a ritual file",
-    ),
-    (
-        "rehearse",
-        "",
-        true,
-        "Validate and preview an invocation without executing it",
-    ),
-    (
-        "inscribe",
-        "save",
-        true,
-        "Save a ritual file (or live session) as a new versioned ritual",
-    ),
-    (
-        "efface",
-        "unsave",
-        true,
-        "Remove a saved ritual, or one version of it; its runs stay in history",
-    ),
-    (
-        "summon",
-        "session",
-        true,
-        "Open an interactive summon session (or `list` / `close ID`)",
-    ),
-    (
-        "soul",
-        "system",
-        true,
-        "Set or inspect the system prompt of a live summon session",
-    ),
-    (
-        "bind",
-        "attach",
-        true,
-        "Attach a file or text binding to a live summon session",
-    ),
-    (
-        "imbue",
-        "configure",
-        true,
-        "Set model settings or mana limits on a live summon session",
-    ),
-    (
-        "bid",
-        "ask",
-        true,
-        "Send a bounded prompt turn to a live summon session",
-    ),
-    (
-        "lethe",
-        "forget",
-        true,
-        "Trim or clear conversation turns from a live summon session",
-    ),
-    (
-        "sweep",
-        "experiment",
-        true,
-        "Run a parameter sweep over models, settings, or cases",
-    ),
-    (
-        "judge",
-        "score",
-        true,
-        "Score an experiment's trials against expected outputs or a touchstone",
-    ),
-    (
-        "weigh",
-        "rank",
-        true,
-        "Rank variants in an experiment or compare two experiments",
-    ),
-    (
-        "fence",
-        "reconcile",
-        true,
-        "Review and resolve interrupted external writes",
-    ),
-    (
-        "grimoire",
-        "rituals",
-        false,
-        "List saved rituals; `read NAME` shows one",
-    ),
-    (
-        "grant",
-        "allow",
-        true,
-        "Give a ritual standing permission to use selected tools within a scope until revoked",
-    ),
-    ("revoke", "disallow", true, "Withdraw matching authority"),
-    ("circle", "list", false, "List active summons"),
-    (
-        "job",
-        "queue",
-        false,
-        "Coordinate shared work and its results",
-    ),
-    (
-        "reliquary",
-        "registry",
-        false,
-        "Publish and install signed ritual packs",
-    ),
-    (
-        "rite",
-        "workflow",
-        false,
-        "Run multi-stage rites with gates and assumptions",
-    ),
-    (
-        "audit",
-        "",
-        false,
-        "Inspect or verify the tamper-evident administrative audit log",
-    ),
-    (
-        "operator",
-        "",
-        false,
-        "Manage operator keys and scope templates: new, add, list, revoke",
-    ),
-    (
-        "org",
-        "",
-        false,
-        "Signed org tree: init, charter, admit, activate, tree, show",
-    ),
-    (
-        "charter",
-        "scope",
-        false,
-        "Inspect or set a principal's scope: show PRINCIPAL [effective], set PRINCIPAL FILE",
-    ),
-    (
-        "owner",
-        "",
-        false,
-        "Manage the core owner key channel: key init [key K]",
-    ),
-    ("await", "wait", true, "Block until a summon ends"),
-    (
-        "banish",
-        "stop",
-        true,
-        "Request graceful termination of a summon",
-    ),
-    (
-        "revive",
-        "resume",
-        true,
-        "Resume an exhausted, cancelled, or interrupted summon from its last checkpoint",
-    ),
-    (
-        "recast",
-        "",
-        true,
-        "Branch from an earlier checkpoint of an ended summon: RUN STEP",
-    ),
-    (
-        "follow",
-        "tail",
-        true,
-        "Follow a summon's live events until it ends",
-    ),
-    (
-        "key",
-        "",
-        false,
-        "Manage keys: new FILE, init-root FILE, sign-grant ...",
-    ),
-    (
-        "demo",
-        "",
-        false,
-        "Draft release notes with a model or replay a recorded run offline",
-    ),
-    ("exhume", "dataset", false, "Export ended runs' model steps to a local JSONL dataset"),
-    ("possess", "launch", true, "Run an agent CLI as a familiar's mapped OS user, or list / end / check possessions"),
-    ("graveyard", "history", false, "List ended summons"),
-    (
-        "epitaph",
-        "receipt",
-        true,
-        "A run's signed epitaph: RUN, RUN reveal PART, or export FROM TO FILE",
-    ),
-    (
-        "chain",
-        "",
-        false,
-        "This core's epitaph chain: show the head, or `chain mark` to print a shareable mark",
-    ),
-    (
-        "witness",
-        "",
-        true,
-        "Witnessing: PEER to submit this chain, accept NAME key K, list, drop NAME, tsa URL",
-    ),
-    (
-        "presence",
-        "",
-        false,
-        "Manage hardware-key owner presence: enroll, status, remove, reset",
-    ),
-    (
-        "verify",
-        "",
-        true,
-        "Check this chain, a chain mark, or an exported or revealed file",
-    ),
-    (
-        "listen",
-        "serve-signed",
-        false,
-        "Accept signed requests from other devices: listen ADDRESS:PORT",
-    ),
-    (
-        "identity",
-        "whoami",
-        false,
-        "Show this core's public key and fingerprint",
-    ),
-    ("elegy", "record", true, "Read one summon's complete record"),
-    (
-        "ledger",
-        "logs",
-        true,
-        "Read one summon's chronological events",
-    ),
-    (
-        "assay",
-        "test",
-        true,
-        "Run an assay set; record a baseline or check drift",
-    ),
-    (
-        "drill",
-        "cases",
-        true,
-        "Run scripted drill cases with optional input overrides for every case; writes are simulated",
-    ),
-    ("attune", "probe", true, "Probe a model's declared provider capabilities"),
-    (
-        "satchel",
-        "tools",
-        false,
-        "List available reagents and their tools",
-    ),
-    (
-        "familiar",
-        "agent",
-        false,
-        "Manage signing identities and their grants for rituals, pacts, and provider probes",
-    ),
-    (
-        "peer",
-        "peers",
-        false,
-        "Pinned remote cores: add NAME url URL key K, list, remove NAME",
-    ),
-    (
-        "pool",
-        "pools",
-        false,
-        "Spending pools from config.yaml: list, draws, and kill",
-    ),
-    (
-        "pact",
-        "contract",
-        false,
-        "Manage and call agent-to-agent contracts",
-    ),
-    (
-        "petition",
-        "approval",
-        false,
-        "Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer",
-    ),
-    (
-        "offering",
-        "proposal",
-        false,
-        "Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID",
-    ),
-    (
-        "glean",
-        "sample",
-        true,
-        "Sample real runs of a ritual as unlabeled assay cases",
-    ),
-    (
-        "mcp",
-        "",
-        false,
-        "Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`",
-    ),
-    (
-        "core",
-        "",
-        false,
-        "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it",
-    ),
-    ("help", "", false, "Show this help"),
-    ("version", "", false, "Print the version"),
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpGroup {
+    Run,
+    WriteRituals,
+    Permissions,
+    Records,
+    Sessions,
+    Testing,
+    AgentsPeersPacts,
+    Organisation,
+    TheCore,
+}
+
+impl HelpGroup {
+    pub const ALL: &'static [Self] = &[
+        Self::Run,
+        Self::WriteRituals,
+        Self::Permissions,
+        Self::Records,
+        Self::Sessions,
+        Self::Testing,
+        Self::AgentsPeersPacts,
+        Self::Organisation,
+        Self::TheCore,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Run => "Run",
+            Self::WriteRituals => "Write rituals",
+            Self::Permissions => "Permissions and approvals",
+            Self::Records => "Records and evidence",
+            Self::Sessions => "Sessions",
+            Self::Testing => "Testing and experiments",
+            Self::AgentsPeersPacts => "Agents, peers and pacts",
+            Self::Organisation => "Organisation",
+            Self::TheCore => "The core",
+        }
+    }
+}
+
+/// Whether a verb takes a target operand in position 1, and what to call it
+/// when a clause keyword appears before the required target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetKind {
+    None,
+    Optional,
+    Required(&'static str),
+}
+
+impl TargetKind {
+    pub const fn takes_target(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn required_label(self) -> Option<&'static str> {
+        match self {
+            Self::Required(label) => Some(label),
+            Self::None | Self::Optional => None,
+        }
+    }
+}
 
 /// Positional arity for every canonical verb in `VERBS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arity {
+pub enum Arity {
     /// At most `n` positionals; anything past `n` is refused with this explanation.
     Max(usize, &'static str),
     /// Arity depends on a subcommand or on clauses that replace positionals.
@@ -483,78 +226,103 @@ enum Arity {
     Dispatcher,
 }
 
-/// One entry per canonical verb in `VERBS`, kept in lockstep by a unit test.
-/// `Arity::Max` messages omit the leading verb; `positional_limit` prepends the
-/// spelling the caller actually typed.
-const ARITY: &[(&str, Arity)] = &[
-    ("validate", Arity::Max(1, "takes one ritual file")),
-    ("invoke", Arity::Max(1, "takes one ritual name or file")),
-    ("rehearse", Arity::Max(1, "takes one ritual name or file")),
-    ("inscribe", Arity::Max(1, "takes one ritual file, directory, or name")),
-    ("efface", Arity::Max(1, "takes one ritual name; add `version N` to remove one version")),
-    ("summon", Arity::Contextual),
-    ("soul", Arity::Contextual),
-    ("bind", Arity::Contextual),
-    (
-        "imbue",
-        Arity::Max(
-            1,
-            "takes one session ID; use `at k=v` (`--set`) or `given requests=N` (`--arg`)",
-        ),
-    ),
-    ("bid", Arity::Contextual),
-    ("lethe", Arity::Contextual),
-    ("sweep", Arity::Max(1, "takes one ritual name")),
-    ("judge", Arity::Max(1, "takes one experiment ID")),
-    ("weigh", Arity::Max(1, "takes one experiment ID")),
-    ("fence", Arity::Max(2, "takes an action and at most one target")),
-    ("grimoire", Arity::Contextual),
-    ("grant", Arity::Contextual),
-    ("revoke", Arity::Max(1, "takes one ritual name")),
-    ("circle", Arity::Max(0, "takes no positional arguments")),
-    ("job", Arity::Dispatcher),
-    ("reliquary", Arity::Dispatcher),
-    ("rite", Arity::Dispatcher),
-    ("audit", Arity::Dispatcher),
-    ("operator", Arity::Dispatcher),
-    ("org", Arity::Dispatcher),
-    ("charter", Arity::Dispatcher),
-    ("owner", Arity::Dispatcher),
-    ("await", Arity::Max(1, "takes one summon")),
-    ("banish", Arity::Contextual),
-    ("revive", Arity::Max(1, "takes one summon")),
-    ("recast", Arity::Max(2, "takes a run ID and a step ID")),
-    ("follow", Arity::Max(1, "takes one summon")),
-    ("key", Arity::Dispatcher),
-    ("demo", Arity::Max(0, "takes no positional arguments")),
-    ("exhume", Arity::Max(1, "takes one output file")),
-    ("possess", Arity::Dispatcher),
-    ("graveyard", Arity::Max(0, "takes no positional arguments; use `--children RUN` to list a run's children")),
-    ("epitaph", Arity::Contextual),
-    ("chain", Arity::Max(1, "takes no arguments or `mark`")),
-    ("witness", Arity::Dispatcher),
-    ("presence", Arity::Dispatcher),
-    ("verify", Arity::Max(2, "takes at most a file and a chain mark")),
-    ("listen", Arity::Max(1, "takes one address")),
-    ("identity", Arity::Max(0, "takes no positional arguments")),
-    ("elegy", Arity::Max(1, "takes one summon")),
-    ("ledger", Arity::Max(1, "takes one summon")),
-    ("assay", Arity::Contextual),
-    ("drill", Arity::Max(1, "takes one ritual name")),
-    ("attune", Arity::Max(1, "takes one <provider>/<model>")),
-    ("satchel", Arity::Max(0, "takes no positional arguments")),
-    ("familiar", Arity::Dispatcher),
-    ("peer", Arity::Dispatcher),
-    ("pool", Arity::Max(2, "takes `list`, `draws`, or `kill <name>`")),
-    ("pact", Arity::Dispatcher),
-    ("petition", Arity::Contextual),
-    ("offering", Arity::Max(2, "commands act on one ID at a time")),
-    ("glean", Arity::Max(2, "takes a ritual name and an optional count")),
-    ("mcp", Arity::Contextual),
-    ("core", Arity::Max(1, "takes at most one action: status, stop, or restart")),
-    ("help", Arity::Max(1, "takes at most one command name")),
-    ("version", Arity::Max(0, "takes no positional arguments")),
+/// Single declarative metadata record for one canonical command verb.
+#[derive(Clone, Copy, Debug)]
+pub struct VerbDef {
+    pub ritual: &'static str,
+    pub plain: &'static str,
+    pub group: HelpGroup,
+    pub target: TargetKind,
+    pub arity: Arity,
+    pub takes_clauses: bool,
+    pub summary: &'static str,
+}
+
+impl VerbDef {
+    const fn new(
+        ritual: &'static str,
+        plain: &'static str,
+        group: HelpGroup,
+        target: TargetKind,
+        arity: Arity,
+        summary: &'static str,
+    ) -> Self {
+        Self { ritual, plain, group, target, arity, takes_clauses: true, summary }
+    }
+
+    const fn no_clauses(mut self) -> Self {
+        self.takes_clauses = false;
+        self
+    }
+}
+
+pub const VERBS: &[VerbDef] = &[
+    VerbDef::new("validate", "compile", HelpGroup::WriteRituals, TargetKind::Required("a ritual name or file"), Arity::Max(1, "takes one ritual file"), "Check a ritual file offline and return its compiled contract"),
+    VerbDef::new("invoke", "run", HelpGroup::Run, TargetKind::Required("a ritual name"), Arity::Max(1, "takes one ritual name or file"), "Execute a saved ritual or a ritual file"),
+    VerbDef::new("rehearse", "", HelpGroup::Run, TargetKind::Required("a ritual name"), Arity::Max(1, "takes one ritual name or file"), "Validate and preview an invocation without executing it"),
+    VerbDef::new("inscribe", "save", HelpGroup::WriteRituals, TargetKind::Required("a ritual name or file"), Arity::Max(1, "takes one ritual file, directory, or name"), "Save a ritual file (or live session) as a new versioned ritual"),
+    VerbDef::new("efface", "unsave", HelpGroup::WriteRituals, TargetKind::Required("a ritual name"), Arity::Max(1, "takes one ritual name; add `version N` to remove one version"), "Remove a saved ritual, or one version of it; its runs stay in history"),
+    VerbDef::new("summon", "session", HelpGroup::Sessions, TargetKind::Optional, Arity::Contextual, "Open an interactive summon session (or `list` / `close ID`)"),
+    VerbDef::new("soul", "system", HelpGroup::Sessions, TargetKind::Required("a session ID"), Arity::Contextual, "Set or inspect the system prompt of a live summon session"),
+    VerbDef::new("bind", "attach", HelpGroup::Sessions, TargetKind::Required("a session ID"), Arity::Contextual, "Attach a file or text binding to a live summon session"),
+    VerbDef::new("imbue", "configure", HelpGroup::Sessions, TargetKind::Required("a session ID"), Arity::Max(1, "takes one session ID; use `at k=v` (`--set`) or `given requests=N` (`--arg`)"), "Set model settings or mana limits on a live summon session"),
+    VerbDef::new("bid", "ask", HelpGroup::Sessions, TargetKind::Required("a session ID"), Arity::Contextual, "Send a bounded prompt turn to a live summon session"),
+    VerbDef::new("lethe", "forget", HelpGroup::Sessions, TargetKind::Required("a session ID"), Arity::Contextual, "Trim or clear conversation turns from a live summon session"),
+    VerbDef::new("sweep", "experiment", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(1, "takes one ritual name"), "Run a parameter sweep over models, settings, or cases"),
+    VerbDef::new("judge", "score", HelpGroup::Testing, TargetKind::Required("an experiment ID"), Arity::Max(1, "takes one experiment ID"), "Score an experiment's trials against expected outputs or a touchstone"),
+    VerbDef::new("weigh", "rank", HelpGroup::Testing, TargetKind::Required("an experiment ID"), Arity::Max(1, "takes one experiment ID"), "Rank variants in an experiment or compare two experiments"),
+    VerbDef::new("fence", "reconcile", HelpGroup::Permissions, TargetKind::Optional, Arity::Max(2, "takes an action and at most one target"), "Review and resolve interrupted external writes"),
+    VerbDef::new("grimoire", "rituals", HelpGroup::WriteRituals, TargetKind::None, Arity::Contextual, "List saved rituals; `read NAME` shows one"),
+    VerbDef::new("grant", "allow", HelpGroup::Permissions, TargetKind::Required("a ritual name"), Arity::Contextual, "Give a ritual standing permission to use selected tools within a scope until revoked"),
+    VerbDef::new("revoke", "disallow", HelpGroup::Permissions, TargetKind::Required("a ritual name"), Arity::Max(1, "takes one ritual name"), "Withdraw matching authority"),
+    VerbDef::new("circle", "list", HelpGroup::Run, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "List active summons").no_clauses(),
+    VerbDef::new("job", "queue", HelpGroup::Run, TargetKind::None, Arity::Dispatcher, "Coordinate shared work and its results"),
+    VerbDef::new("reliquary", "registry", HelpGroup::WriteRituals, TargetKind::None, Arity::Dispatcher, "Publish and install signed ritual packs"),
+    VerbDef::new("rite", "workflow", HelpGroup::Run, TargetKind::None, Arity::Dispatcher, "Run multi-stage rites with gates and assumptions"),
+    VerbDef::new("audit", "", HelpGroup::Records, TargetKind::None, Arity::Dispatcher, "Inspect or verify the tamper-evident administrative audit log"),
+    VerbDef::new("operator", "", HelpGroup::Organisation, TargetKind::None, Arity::Dispatcher, "Manage operator keys and scope templates: new, add, list, revoke"),
+    VerbDef::new("org", "", HelpGroup::Organisation, TargetKind::None, Arity::Dispatcher, "Signed org tree: init, charter, admit, activate, tree, show"),
+    VerbDef::new("charter", "scope", HelpGroup::Organisation, TargetKind::None, Arity::Dispatcher, "Inspect or set a principal's scope: show PRINCIPAL [effective], set PRINCIPAL FILE"),
+    VerbDef::new("owner", "", HelpGroup::Organisation, TargetKind::None, Arity::Dispatcher, "Manage the core owner key channel: key init [key K]"),
+    VerbDef::new("await", "wait", HelpGroup::Run, TargetKind::Required("a summon ID"), Arity::Max(1, "takes one summon"), "Block until a summon ends"),
+    VerbDef::new("banish", "stop", HelpGroup::Run, TargetKind::Required("a summon ID"), Arity::Contextual, "Request graceful termination of a summon"),
+    VerbDef::new("revive", "resume", HelpGroup::Run, TargetKind::Required("a summon ID"), Arity::Max(1, "takes one summon"), "Resume an exhausted, cancelled, or interrupted summon from its last checkpoint"),
+    VerbDef::new("recast", "", HelpGroup::Run, TargetKind::Required("a summon ID"), Arity::Max(2, "takes a run ID and a step ID"), "Branch from an earlier checkpoint of an ended summon: RUN STEP"),
+    VerbDef::new("follow", "tail", HelpGroup::Run, TargetKind::Required("a summon ID"), Arity::Max(1, "takes one summon"), "Follow a summon's live events until it ends"),
+    VerbDef::new("key", "", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Manage keys: new FILE, init-root FILE, sign-grant ..."),
+    VerbDef::new("demo", "", HelpGroup::Testing, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "Draft release notes with a model or replay a recorded run offline"),
+    VerbDef::new("exhume", "dataset", HelpGroup::Records, TargetKind::None, Arity::Max(1, "takes one output file"), "Export ended runs' model steps to a local JSONL dataset"),
+    VerbDef::new("possess", "launch", HelpGroup::AgentsPeersPacts, TargetKind::Optional, Arity::Dispatcher, "Run an agent CLI as a familiar's mapped OS user, or list / end / check possessions"),
+    VerbDef::new("graveyard", "history", HelpGroup::Records, TargetKind::None, Arity::Max(0, "takes no positional arguments; use `--children RUN` to list a run's children"), "List ended summons"),
+    VerbDef::new("epitaph", "receipt", HelpGroup::Records, TargetKind::Required("a summon ID"), Arity::Contextual, "A run's signed epitaph: RUN, RUN reveal PART, or export FROM TO FILE"),
+    VerbDef::new("chain", "", HelpGroup::Records, TargetKind::None, Arity::Max(1, "takes no arguments or `mark`"), "This core's epitaph chain: show the head, or `chain mark` to print a shareable mark"),
+    VerbDef::new("witness", "", HelpGroup::AgentsPeersPacts, TargetKind::Optional, Arity::Dispatcher, "Witnessing: PEER to submit this chain, accept NAME key K, list, drop NAME, tsa URL"),
+    VerbDef::new("presence", "", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Manage hardware-key owner presence: enroll, status, remove, reset"),
+    VerbDef::new("verify", "", HelpGroup::Records, TargetKind::Optional, Arity::Max(2, "takes at most a file and a chain mark"), "Check this chain, a chain mark, or an exported or revealed file"),
+    VerbDef::new("listen", "serve-signed", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Max(1, "takes one address"), "Accept signed requests from other devices: listen ADDRESS:PORT"),
+    VerbDef::new("identity", "whoami", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "Show this core's public key and fingerprint").no_clauses(),
+    VerbDef::new("elegy", "record", HelpGroup::Records, TargetKind::Required("a summon ID"), Arity::Max(1, "takes one summon"), "Read one summon's complete record"),
+    VerbDef::new("ledger", "logs", HelpGroup::Records, TargetKind::Required("a summon ID"), Arity::Max(1, "takes one summon"), "Read one summon's chronological events"),
+    VerbDef::new("assay", "test", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Contextual, "Run an assay set; record a baseline or check drift"),
+    VerbDef::new("drill", "cases", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(1, "takes one ritual name"), "Run scripted drill cases with optional input overrides for every case; writes are simulated"),
+    VerbDef::new("attune", "probe", HelpGroup::Testing, TargetKind::Required("a <provider>/<model>"), Arity::Max(1, "takes one <provider>/<model>"), "Probe a model's declared provider capabilities"),
+    VerbDef::new("satchel", "tools", HelpGroup::WriteRituals, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "List available reagents and their tools").no_clauses(),
+    VerbDef::new("familiar", "agent", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Manage signing identities and their grants for rituals, pacts, and provider probes"),
+    VerbDef::new("peer", "peers", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Pinned remote cores: add NAME url URL key K, list, remove NAME"),
+    VerbDef::new("pool", "pools", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "takes `list`, `draws`, or `kill <name>`"), "Spending pools from config.yaml: list, draws, and kill"),
+    VerbDef::new("pact", "contract", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Manage and call agent-to-agent contracts"),
+    VerbDef::new("petition", "approval", HelpGroup::Permissions, TargetKind::None, Arity::Contextual, "Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer"),
+    VerbDef::new("offering", "proposal", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "commands act on one ID at a time"), "Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID"),
+    VerbDef::new("glean", "sample", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(2, "takes a ritual name and an optional count"), "Sample real runs of a ritual as unlabeled assay cases"),
+    VerbDef::new("mcp", "", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Contextual, "Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`"),
+    VerbDef::new("core", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one action: status, stop, or restart"), "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it").no_clauses(),
+    VerbDef::new("help", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one command name"), "Show this help").no_clauses(),
+    VerbDef::new("version", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(0, "takes no positional arguments"), "Print the version").no_clauses(),
 ];
+
+pub fn verb_def(canonical: &str) -> Option<&'static VerbDef> {
+    VERBS.iter().find(|v| v.ritual == canonical)
+}
 
 fn typed_verb<'a>(cur: &'a Cur, verb: &'a str) -> &'a str {
     match cur.a.first().map(String::as_str) {
@@ -567,10 +335,7 @@ fn typed_verb<'a>(cur: &'a Cur, verb: &'a str) -> &'a str {
 }
 
 fn positional_limit(verb: &str, typed: &str, op: &Op) -> Option<(usize, String)> {
-    let arity = ARITY
-        .iter()
-        .find(|(v, _)| *v == verb)
-        .map(|(_, a)| *a)?;
+    let arity = verb_def(verb)?.arity;
     match arity {
         Arity::Max(n, why) => Some((n, format!("{typed} {why}"))),
         Arity::Dispatcher => None,
@@ -640,52 +405,296 @@ fn positional_limit(verb: &str, typed: &str, op: &Op) -> Option<(usize, String)>
 /// What target a targeted verb requires in position 1, when a clause keyword
 /// there is an error rather than an optional omitted target.
 fn required_target_kind(verb: &str) -> Option<&'static str> {
-    match verb {
-        "invoke" | "rehearse" | "grant" | "revoke" | "efface" | "assay" | "drill" | "glean" | "sweep" => {
-            Some("a ritual name")
+    verb_def(verb).and_then(|v| v.target.required_label())
+}
+
+/// Command/subcommand scope where a clause spelling is recognized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClauseScope {
+    Global,
+    Verb(&'static str),
+    Verbs(&'static [&'static str]),
+    VerbSub(&'static str, &'static [&'static str]),
+    VerbSubs(&'static [(&'static str, &'static [&'static str])]),
+}
+
+impl ClauseScope {
+    const fn is_global(self) -> bool {
+        matches!(self, Self::Global)
+    }
+
+    fn matches(self, verb: &str, sub: Option<&str>) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Verb(v) => verb == v,
+            Self::Verbs(vs) => vs.contains(&verb),
+            Self::VerbSub(v, subs) => verb == v && sub.is_some_and(|s| subs.contains(&s)),
+            Self::VerbSubs(pairs) => pairs.iter().any(|(v, subs)| {
+                verb == *v && (subs.is_empty() || sub.is_some_and(|s| subs.contains(&s)))
+            }),
         }
-        "validate" | "inscribe" => Some("a ritual name or file"),
-        "attune" => Some("a <provider>/<model>"),
-        "await" | "banish" | "revive" | "recast" | "follow" | "elegy" | "ledger" | "epitaph" => {
-            Some("a summon ID")
-        }
-        "judge" | "weigh" => Some("an experiment ID"),
-        "soul" | "bind" | "imbue" | "bid" | "lethe" => Some("a session ID"),
-        // Optional-target verbs (`summon`, `fence`, `verify`, `witness`) may
-        // start directly with a clause keyword (e.g. `summon through ...`).
-        _ => None,
     }
 }
+
+/// How a clause parses into and renders from `Op`.
+#[derive(Clone, Copy)]
+pub enum ClauseKind {
+    Value {
+        get: fn(&Op) -> &Option<String>,
+        slot: fn(&mut Op) -> &mut Option<String>,
+        example: &'static str,
+        label: &'static str,
+    },
+    Bool {
+        get: fn(&Op) -> bool,
+        slot: fn(&mut Op) -> &mut bool,
+        label: &'static str,
+    },
+    Map {
+        get: fn(&Op) -> &BTreeMap<String, String>,
+        slot: fn(&mut Op) -> &mut BTreeMap<String, String>,
+        hint: &'static str,
+    },
+    Custom {
+        takes_value: bool,
+    },
+}
+
+/// Single declarative metadata record for one grammar clause.
+#[derive(Clone, Copy)]
+pub struct ClauseDef {
+    /// Canonical clause ID stored in `Cur::clauses` for position tracking.
+    pub id: &'static str,
+    /// Single-token keyword spelling (`None` when flag-only or multi-word).
+    pub keyword: Option<&'static str>,
+    /// Flag name without the leading `--` (`None` when keyword-only).
+    pub flag: Option<&'static str>,
+    /// Command/subcommand scope where this clause is recognized.
+    pub scope: ClauseScope,
+    /// Parsing and rendering behavior.
+    pub kind: ClauseKind,
+    /// Keyword doc string for help output (empty for undocumented meta-flags).
+    pub kw_doc: &'static str,
+    /// Flag doc string for global help output (`help all`, `help --json`).
+    pub flag_doc: &'static str,
+    /// Override for per-command help (`help CMD`); falls back to `flag_doc`.
+    pub help_flag_doc: Option<&'static str>,
+    /// One-line meaning for help output (empty for undocumented meta-flags).
+    pub meaning: &'static str,
+}
+
+impl ClauseDef {
+    #[allow(clippy::too_many_arguments)]
+    const fn value(
+        id: &'static str,
+        keyword: &'static str,
+        flag: &'static str,
+        scope: ClauseScope,
+        get: fn(&Op) -> &Option<String>,
+        slot: fn(&mut Op) -> &mut Option<String>,
+        example: &'static str,
+        label: &'static str,
+        kw_doc: &'static str,
+        flag_doc: &'static str,
+        meaning: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            keyword: Some(keyword),
+            flag: Some(flag),
+            scope,
+            kind: ClauseKind::Value { get, slot, example, label },
+            kw_doc,
+            flag_doc,
+            help_flag_doc: None,
+            meaning,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    const fn bool_flag(
+        id: &'static str,
+        keyword: Option<&'static str>,
+        flag: &'static str,
+        scope: ClauseScope,
+        get: fn(&Op) -> bool,
+        slot: fn(&mut Op) -> &mut bool,
+        label: &'static str,
+        kw_doc: &'static str,
+        flag_doc: &'static str,
+        meaning: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            keyword,
+            flag: Some(flag),
+            scope,
+            kind: ClauseKind::Bool { get, slot, label },
+            kw_doc,
+            flag_doc,
+            help_flag_doc: None,
+            meaning,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    const fn map(
+        id: &'static str,
+        keyword: &'static str,
+        flag: &'static str,
+        get: fn(&Op) -> &BTreeMap<String, String>,
+        slot: fn(&mut Op) -> &mut BTreeMap<String, String>,
+        hint: &'static str,
+        kw_doc: &'static str,
+        flag_doc: &'static str,
+        meaning: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            keyword: Some(keyword),
+            flag: Some(flag),
+            scope: ClauseScope::Global,
+            kind: ClauseKind::Map { get, slot, hint },
+            kw_doc,
+            flag_doc,
+            help_flag_doc: None,
+            meaning,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    const fn custom(
+        id: &'static str,
+        keyword: Option<&'static str>,
+        flag: &'static str,
+        scope: ClauseScope,
+        takes_value: bool,
+        kw_doc: &'static str,
+        flag_doc: &'static str,
+        meaning: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            keyword,
+            flag: Some(flag),
+            scope,
+            kind: ClauseKind::Custom { takes_value },
+            kw_doc,
+            flag_doc,
+            help_flag_doc: None,
+            meaning,
+        }
+    }
+
+    const fn with_help_flag(mut self, doc: &'static str) -> Self {
+        self.help_flag_doc = Some(doc);
+        self
+    }
+
+    pub const fn help_flag_doc(&self) -> &'static str {
+        match self.help_flag_doc {
+            Some(doc) => doc,
+            None => self.flag_doc,
+        }
+    }
+
+    pub const fn is_documented(&self) -> bool {
+        !self.meaning.is_empty()
+    }
+
+    const fn is_no_value_flag(&self) -> bool {
+        matches!(
+            self.kind,
+            ClauseKind::Bool { .. } | ClauseKind::Custom { takes_value: false }
+        )
+    }
+
+    const fn is_value_keyword(&self) -> bool {
+        self.keyword.is_some() && !self.is_no_value_flag()
+    }
+}
+
+pub const CLAUSE_DEFS: &[ClauseDef] = &[
+    ClauseDef::value("through", "through", "model", ClauseScope::Global, |op| &op.model, |op| &mut op.model, "through ollama/model", "the model", "through M", "--model M", "Model override"),
+    ClauseDef::value("through-id", "through", "through", ClauseScope::Verb("petition"), |op| &op.through, |op| &mut op.through, "through p-123", "the snapshot petition ID", "through ID", "--through ID", "Snapshot petition ID for `petition permit/deny all`"),
+    ClauseDef::map("at", "at", "set", |op| &op.settings, |op| &mut op.settings, "at temperature=0.2", "at k=v ...", "--set k=v ...", "Runtime settings"),
+    ClauseDef::map("given", "given", "arg", |op| &op.args, |op| &mut op.args, "given count=100", "given k=v ...", "--arg k=v ...", "Typed ritual inputs"),
+    ClauseDef::map("reading", "reading", "arg-file", |op| &op.arg_files, |op| &mut op.arg_files, "reading gold=./gold.json", "reading k=PATH ...", "--arg-file k=PATH ...", "Ritual inputs whose values are a file's text (at most 1 MiB)"),
+    ClauseDef::value("as", "as", "name", ClauseScope::Global, |op| &op.name, |op| &mut op.name, "as inbox-rite", "the name", "as NAME", "--name NAME", "Assign a name"),
+    ClauseDef::custom("json", Some("returning"), "json", ClauseScope::Global, false, "returning json", "--json", "Respond at acceptance as a JSON envelope"),
+    ClauseDef::custom("wait", Some("then"), "wait", ClauseScope::Global, false, "then return [json]", "--wait [--json]", "Wait for completion"),
+    ClauseDef::value("within", "within", "timeout", ClauseScope::Global, |op| &op.timeout, |op| &mut op.timeout, "within 5m", "the wait timeout", "within 5m", "--timeout 5m", "Bound the wait, not the work"),
+    ClauseDef::custom("from", Some("from"), "from", ClauseScope::Global, true, "from R", "--from R", "Open a reagent scope"),
+    ClauseDef::custom("selecting", Some("selecting"), "select", ClauseScope::Global, true, "selecting a b", "--select a,b", "Select tools in the open scope"),
+    ClauseDef::custom("all", Some("all"), "all", ClauseScope::Global, false, "all", "--all", "Select every tool in scope or show full fence history"),
+    ClauseDef::bool_flag("pending", Some("pending"), "pending", ClauseScope::Verb("fence"), |op| op.pending_fences, |op| &mut op.pending_fences, "pending", "pending", "--pending", "With fence list: show only fences that need attention"),
+    ClauseDef::map("on", "on", "on", |op| &op.on, |op| &mut op.on, "on folder=Inbox", "on k=v", "--on k=v", "Resource scope of a permission"),
+    ClauseDef::custom("under", None, "under", ClauseScope::Global, true, "on under=DIR", "--under DIR", "File or sight roots anywhere beneath DIR"),
+    ClauseDef::map("into", "into", "into", |op| &op.into, |op| &mut op.into, "into folder=Receipts", "into k=v", "--into k=v", "Destination scope of a permission"),
+    ClauseDef::custom("version", Some("version"), "version", ClauseScope::Global, true, "version N", "--version N", "Pin the preceding target or reagent"),
+    ClauseDef::bool_flag("replacement", Some("replacement"), "replace", ClauseScope::Global, |op| op.replace, |op| &mut op.replace, "replacement", "replacement", "--replace", "Explicitly replace the named target"),
+    ClauseDef::bool_flag("confirm", Some("confirm"), "confirm", ClauseScope::Verb("grant"), |op| op.confirm, |op| &mut op.confirm, "confirm", "confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
+    ClauseDef::bool_flag("diff", Some("diff"), "diff", ClauseScope::Verb("grant"), |op| op.diff, |op| &mut op.diff, "diff", "diff", "--diff", "Show the full definition diff on grant confirmation even when long"),
+    ClauseDef::value("hash", "hash", "hash", ClauseScope::Verb("grant"), |op| &op.expected_hash, |op| &mut op.expected_hash, "hash H", "the ritual hash", "hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
+    ClauseDef::value("ritual", "ritual", "ritual", ClauseScope::Verb("exhume"), |op| &op.dataset_ritual, |op| &mut op.dataset_ritual, "ritual NAME / until DATE / outcome STATE", "ritual", "ritual NAME", "--ritual NAME", "Export runs of this ritual"),
+    ClauseDef::value("since", "since", "since", ClauseScope::Verbs(&["demo", "exhume"]), |op| &op.since, |op| &mut op.since, "since DATE", "the start date", "since DATE", "--since DATE", "Start of the Git history or dataset window"),
+    ClauseDef::value("until", "until", "until", ClauseScope::Verb("exhume"), |op| &op.dataset_until, |op| &mut op.dataset_until, "ritual NAME / until DATE / outcome STATE", "until", "until DATE", "--until DATE", "Include runs ended through this UTC date"),
+    ClauseDef::value("outcome", "outcome", "outcome", ClauseScope::Verb("exhume"), |op| &op.dataset_outcome, |op| &mut op.dataset_outcome, "ritual NAME / until DATE / outcome STATE", "outcome", "outcome STATE", "--outcome STATE", "Export runs with this outcome"),
+    ClauseDef::bool_flag("fingerprints-only", Some("fingerprints-only"), "fingerprints-only", ClauseScope::Verb("exhume"), |op| op.fingerprints_only, |op| &mut op.fingerprints_only, "fingerprints-only", "fingerprints-only", "--fingerprints-only", "Replace each recorded request and response with a SHA-256 digest"),
+    ClauseDef::bool_flag("yes", Some("yes"), "yes", ClauseScope::Verb("demo"), |op| op.yes, |op| &mut op.yes, "yes", "yes", "--yes", "Approve the held demo write without prompting"),
+    ClauseDef::value("repo", "repo", "repo", ClauseScope::Verb("demo"), |op| &op.demo_repo, |op| &mut op.demo_repo, "repo PATH", "the demo repository", "repo PATH", "--repo PATH", "Read history from this Git checkout"),
+    ClauseDef::bool_flag("boundaries", Some("boundaries"), "boundaries", ClauseScope::Verb("demo"), |op| op.boundaries, |op| &mut op.boundaries, "boundaries", "boundaries", "--boundaries", "Run the prompt injection and budget demo"),
+    ClauseDef::bool_flag("benchmark", Some("benchmark"), "benchmark", ClauseScope::Verb("demo"), |op| op.benchmark, |op| &mut op.benchmark, "benchmark", "benchmark", "--benchmark", "Run the 5-question TAT-QA arithmetic benchmark live with your model"),
+    ClauseDef::bool_flag("unbound", Some("unbound"), "unbound", ClauseScope::VerbSub("petition", &["permit"]), |op| op.unbound, |op| &mut op.unbound, "unbound", "unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
+    ClauseDef::value("against", "against", "against", ClauseScope::Global, |op| &op.against, |op| &mut op.against, "against ./set.yaml", "the assay set", "against SET", "--against SET", "Assay set or drill file to run"),
+    ClauseDef::value("recording", "recording", "record", ClauseScope::Global, |op| &op.record, |op| &mut op.record, "recording ./c.json", "the cassette path", "recording PATH", "--record PATH", "Record model and tool traffic to a cassette"),
+    ClauseDef::bool_flag("simulating", Some("simulating"), "simulate", ClauseScope::Global, |op| op.simulate, |op| &mut op.simulate, "simulation", "simulating", "--simulate", "Answer writes with what they would do, changing nothing"),
+    ClauseDef::bool_flag("brief", Some("brief"), "brief", ClauseScope::Global, |op| op.brief, |op| &mut op.brief, "brief", "brief", "--brief", "Show only outcome, result, usage and child runs (always fits one reply)"),
+    ClauseDef::bool_flag("tethered", Some("tethered"), "cancel-on-drop", ClauseScope::Global, |op| op.cancel_on_drop, |op| &mut op.cancel_on_drop, "tethered", "tethered", "--cancel-on-drop", "With run --wait: cancel the summon if this client is killed or stops waiting"),
+    ClauseDef::value("key", "key", "key", ClauseScope::Global, |op| &op.key, |op| &mut op.key, "key ed25519:…", "the key", "key K", "--key K", "A public key (ed25519:…) for familiar add or peer add"),
+    ClauseDef::value("presence", "presence", "presence", ClauseScope::Global, |op| &op.presence, |op| &mut op.presence, "presence ~/.ssh/id_ed25519_sk", "the presence key", "presence PATH", "--presence PATH", "Hardware-backed OpenSSH key for owner-presence-gated acts"),
+    ClauseDef::value("url", "url", "url", ClauseScope::Global, |op| &op.url, |op| &mut op.url, "url http://host:port", "the URL", "url U", "--url U", "A peer core's URL for peer add"),
+    ClauseDef::value("pact", "pact", "pact", ClauseScope::Global, |op| &op.pact, |op| &mut op.pact, "pact order-parts", "the pact", "pact P", "--pact P", "With familiar allow: a pact the familiar may call under"),
+    ClauseDef::custom("warded", Some("warded"), "hold", ClauseScope::Verb("grant"), true, "warded FLOOR", "--hold FLOOR", "With allow: approval floor for writes (always or never)"),
+    ClauseDef::custom("targets", Some("targets"), "targets", ClauseScope::Verb("grant"), true, "targets MODE", "--targets MODE", "With allow: allow model-chosen write targets (open or closed)"),
+    ClauseDef::value("attuning", "attuning", "attune", ClauseScope::Global, |op| &op.attune, |op| &mut op.attune, "attuning PROVIDER", "the attunement provider", "attuning PROVIDER", "--attune PROVIDER", "With familiar allow or withdraw: a provider the familiar may probe"),
+    ClauseDef::value("because", "because", "reason", ClauseScope::Global, |op| &op.reason, |op| &mut op.reason, "because \"the reason\"", "the reason", "because TEXT", "--reason TEXT", "With pact decline, reject or end: the reason"),
+    ClauseDef::value("tsa-ca", "tsa-ca", "tsa-ca", ClauseScope::Global, |op| &op.tsa_ca, |op| &mut op.tsa_ca, "tsa-ca ./ca.pem", "the timestamp CA file", "tsa-ca F", "--tsa-ca F", "With verify: check RFC 3161 timestamps against this CA certificate"),
+    ClauseDef::value("via", "via", "via", ClauseScope::Global, |op| &op.via, |op| &mut op.via, "via lab", "the peer", "via PEER", "--via PEER", "With mcp: reach this pinned peer core instead of this device's"),
+    ClauseDef::value("socket", "socket", "socket", ClauseScope::Global, |op| &op.socket, |op| &mut op.socket, "socket /run/summonr-agents/agent.sock", "the agent socket path", "socket PATH", "--socket PATH", "With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)"),
+    ClauseDef::value("children", "children", "children", ClauseScope::Global, |op| &op.children, |op| &mut op.children, "children s-1234", "the parent run", "children RUN", "--children RUN", "With history: list a run's child summons, ended or not"),
+    ClauseDef::bool_flag("recursive", Some("recursive"), "recursive", ClauseScope::Global, |op| op.recursive, |op| &mut op.recursive, "recursive", "recursive", "--recursive", "With history children: the whole tree of descendants, with requests and tokens"),
+    ClauseDef::custom("limit", Some("limit"), "limit", ClauseScope::Verb("graveyard"), true, "limit N", "--limit N", "With history: how many ended summons, 1 to 1000"),
+    ClauseDef::value("before", "before", "before", ClauseScope::Verb("graveyard"), |op| &op.before, |op| &mut op.before, "before s-1234", "the cursor summon", "before ID", "--before ID", "With history: only summons that ended before this one"),
+    ClauseDef::bool_flag("baseline", Some("baseline"), "baseline", ClauseScope::Global, |op| op.baseline, |op| &mut op.baseline, "baseline", "baseline", "--baseline", "Record the account as the baseline"),
+    ClauseDef::bool_flag("live", Some("live"), "live", ClauseScope::Global, |op| op.live, |op| &mut op.live, "live mode", "live", "--live", "Let an assay perform its writes instead of simulating them"),
+    ClauseDef::value("replaying", "replaying", "replay", ClauseScope::Global, |op| &op.replay, |op| &mut op.replay, "replaying ./c.json", "the cassette path", "replaying PATH", "--replay PATH", "Replay a cassette offline instead of calling models and tools"),
+    ClauseDef::bool_flag("strict", Some("strict"), "strict", ClauseScope::Verbs(&["invoke", "rehearse"]), |op| op.strict, |op| &mut op.strict, "strict", "strict", "--strict", "Fail a replay as drifted (exit 12) if recorded entries go unused"),
+    ClauseDef::bool_flag("dry-run", None, "dry-run", ClauseScope::Global, |op| op.dry_run, |op| &mut op.dry_run, "dry-run", "rehearse R", "run R --dry-run", "Preview without executing").with_help_flag("--dry-run"),
+    ClauseDef::value("file", "file", "file", ClauseScope::Global, |op| &op.file, |op| &mut op.file, "file ./notes.txt", "the file path", "file PATH", "--file PATH", "Input file for bind, soul, or inscribe"),
+    ClauseDef::value("schema", "schema", "schema", ClauseScope::Global, |op| &op.schema, |op| &mut op.schema, "schema '{\"type\":\"object\"}'", "the schema", "schema JSON", "--schema JSON", "Output JSON schema for bid"),
+    ClauseDef::value("session", "session", "session", ClauseScope::Global, |op| &op.session, |op| &mut op.session, "session m-1234", "the session ID", "session ID", "--session ID", "Live summon session ID for inscribe"),
+    ClauseDef::bool_flag("check-all", None, "check-all", ClauseScope::Verb("inscribe"), |op| op.check_all, |op| &mut op.check_all, "check all", "check all", "--check-all", "Validate every saved ritual version without changing it"),
+    ClauseDef::value("format", "format", "format", ClauseScope::Global, |op| &op.format, |op| &mut op.format, "--format json", "the output format", "format FMT", "--format FMT", "Output format (json or ndjson) for audit export"),
+    ClauseDef::value("to", "to", "task", ClauseScope::Global, |op| &op.task, |op| &mut op.task, "to \"task text\"", "the task", "to TASK", "--task TASK", "Prompt or task text for an interactive bid"),
+    ClauseDef::value("parent", "parent", "parent", ClauseScope::VerbSubs(&[("org", &["charter"]), ("operator", &["new", "add"])]), |op| &op.parent, |op| &mut op.parent, "parent root", "the parent", "parent P", "--parent P", "With org charter or operator new/add: parent principal name or `root`"),
+    ClauseDef::value("scope", "scope", "scope", ClauseScope::VerbSub("org", &["charter"]), |op| &op.scope, |op| &mut op.scope, "scope scope.json", "the scope file", "scope FILE", "--scope FILE", "With org charter: JSON/YAML scope file"),
+    ClauseDef::value("signing", "signing", "signing", ClauseScope::VerbSub("org", &["charter"]), |op| &op.signing, |op| &mut op.signing, "signing root.key", "the signing key file", "signing KEYFILE", "--signing KEYFILE", "With org charter: parent or root private key file"),
+    ClauseDef::value("custody", "custody", "custody", ClauseScope::VerbSub("org", &["charter"]), |op| &op.custody, |op| &mut op.custody, "custody device", "the custody", "custody C", "--custody C", "With org charter: key custody (device, token, hosted)"),
+    ClauseDef::value("template", "template", "template", ClauseScope::VerbSubs(&[("org", &["charter"]), ("operator", &["new", "add"])]), |op| &op.template, |op| &mut op.template, "template admin", "the template", "template T", "--template T", "With org charter or operator new/add: scope template"),
+    ClauseDef::value("expires", "expires", "expires", ClauseScope::VerbSub("org", &["charter"]), |op| &op.expires, |op| &mut op.expires, "expires 30d", "the expiry duration", "expires DUR", "--expires DUR", "With org charter: charter lifetime duration (e.g. 30d)"),
+    ClauseDef::custom("seq", Some("seq"), "seq", ClauseScope::VerbSub("org", &["charter"]), true, "seq N", "--seq N", "With org charter: charter sequence number (default 1)"),
+    ClauseDef::bool_flag("effective", Some("effective"), "effective", ClauseScope::VerbSub("charter", &["show"]), |op| op.effective, |op| &mut op.effective, "effective", "effective", "--effective", "With scope show (charter show): show effective chain-met scope"),
+    ClauseDef::bool_flag("help", None, "help", ClauseScope::Global, |op| op.help, |op| &mut op.help, "help", "", "", ""),
+];
 
 /// A value-taking keyword in position 1 followed immediately by a non-meta
 /// `--flag` (such as `invoke through --arg x=1`) cannot be a clause and is
 /// unambiguously a flag-escaped target name.
 fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
-    let is_value_kw = matches!(
-        tok,
-        "through"
-            | "as"
-            | "to"
-            | "within"
-            | "from"
-            | "version"
-            | "against"
-            | "recording"
-            | "replaying"
-            | "key"
-            | "presence"
-            | "url"
-            | "via"
-            | "socket"
-            | "children"
-            | "tsa-ca"
-            | "pact"
-            | "because"
-            | "file"
-            | "schema"
-            | "session"
-            | "format"
-    );
+    let is_value_kw = CLAUSE_DEFS
+        .iter()
+        .any(|c| c.scope.is_global() && c.keyword == Some(tok) && c.is_value_keyword());
     is_value_kw
         && matches!(
             next,
@@ -693,227 +702,40 @@ fn is_flag_escaped_target(tok: &str, next: Option<&str>) -> bool {
         )
 }
 
-/// (keyword, flag, meaning)
-pub const CLAUSES: &[(&str, &str, &str)] = &[
-    ("through M", "--model M", "Model override"),
-    ("through ID", "--through ID", "Snapshot petition ID for `petition permit/deny all`"),
-    ("at k=v ...", "--set k=v ...", "Runtime settings"),
-    ("given k=v ...", "--arg k=v ...", "Typed ritual inputs"),
-    (
-        "reading k=PATH ...",
-        "--arg-file k=PATH ...",
-        "Ritual inputs whose values are a file's text (at most 1 MiB)",
-    ),
-    ("as NAME", "--name NAME", "Assign a name"),
-    (
-        "returning json",
-        "--json",
-        "Respond at acceptance as a JSON envelope",
-    ),
-    (
-        "then return [json]",
-        "--wait [--json]",
-        "Wait for completion",
-    ),
-    ("within 5m", "--timeout 5m", "Bound the wait, not the work"),
-    ("from R", "--from R", "Open a reagent scope"),
-    (
-        "selecting a b",
-        "--select a,b",
-        "Select tools in the open scope",
-    ),
-    ("all", "--all", "Select every tool in scope or show full fence history"),
-    ("pending", "--pending", "With fence list: show only fences that need attention"),
-    ("on k=v", "--on k=v", "Resource scope of a permission"),
-    ("on under=DIR", "--under DIR", "File or sight roots anywhere beneath DIR"),
-    (
-        "into k=v",
-        "--into k=v",
-        "Destination scope of a permission",
-    ),
-    (
-        "version N",
-        "--version N",
-        "Pin the preceding target or reagent",
-    ),
-    (
-        "replacement",
-        "--replace",
-        "Explicitly replace the named target",
-    ),
-    ("confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
-    ("diff", "--diff", "Show the full definition diff on grant confirmation even when long"),
-    ("hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
-    ("ritual NAME", "--ritual NAME", "Export runs of this ritual"),
-    ("since DATE", "--since DATE", "Start of the Git history or dataset window"),
-    ("until DATE", "--until DATE", "Include runs ended through this UTC date"),
-    ("outcome STATE", "--outcome STATE", "Export runs with this outcome"),
-    ("fingerprints-only", "--fingerprints-only", "Replace each recorded request and response with a SHA-256 digest"),
-    ("yes", "--yes", "Approve the held demo write without prompting"),
-    ("repo PATH", "--repo PATH", "Read history from this Git checkout"),
-    ("boundaries", "--boundaries", "Run the prompt injection and budget demo"),
-    ("benchmark", "--benchmark", "Run the 5-question TAT-QA arithmetic benchmark live with your model"),
-    ("unbound", "--unbound", "Explicitly permit a legacy petition with no recorded target binding"),
-    (
-        "against SET",
-        "--against SET",
-        "Assay set or drill file to run",
-    ),
-    (
-        "recording PATH",
-        "--record PATH",
-        "Record model and tool traffic to a cassette",
-    ),
-    (
-        "simulating",
-        "--simulate",
-        "Answer writes with what they would do, changing nothing",
-    ),
-    (
-        "brief",
-        "--brief",
-        "Show only outcome, result, usage and child runs (always fits one reply)",
-    ),
-    (
-        "tethered",
-        "--cancel-on-drop",
-        "With run --wait: cancel the summon if this client is killed or stops waiting",
-    ),
-    (
-        "key K",
-        "--key K",
-        "A public key (ed25519:…) for familiar add or peer add",
-    ),
-    (
-        "presence PATH",
-        "--presence PATH",
-        "Hardware-backed OpenSSH key for owner-presence-gated acts",
-    ),
-    ("url U", "--url U", "A peer core's URL for peer add"),
-    ("pact P", "--pact P", "With familiar allow: a pact the familiar may call under"),
-    ("warded FLOOR", "--hold FLOOR", "With allow: approval floor for writes (always or never)"),
-    ("targets MODE", "--targets MODE", "With allow: allow model-chosen write targets (open or closed)"),
-    ("attuning PROVIDER", "--attune PROVIDER", "With familiar allow or withdraw: a provider the familiar may probe"),
-    ("because TEXT", "--reason TEXT", "With pact decline, reject or end: the reason"),
-    (
-        "tsa-ca F",
-        "--tsa-ca F",
-        "With verify: check RFC 3161 timestamps against this CA certificate",
-    ),
-    (
-        "via PEER",
-        "--via PEER",
-        "With mcp: reach this pinned peer core instead of this device's",
-    ),
-    (
-        "socket PATH",
-        "--socket PATH",
-        "With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)",
-    ),
-    (
-        "children RUN",
-        "--children RUN",
-        "With history: list a run's child summons, ended or not",
-    ),
-    (
-        "recursive",
-        "--recursive",
-        "With history children: the whole tree of descendants, with requests and tokens",
-    ),
-    (
-        "limit N",
-        "--limit N",
-        "With history: how many ended summons, 1 to 1000",
-    ),
-    (
-        "before ID",
-        "--before ID",
-        "With history: only summons that ended before this one",
-    ),
-    (
-        "baseline",
-        "--baseline",
-        "Record the account as the baseline",
-    ),
-    (
-        "live",
-        "--live",
-        "Let an assay perform its writes instead of simulating them",
-    ),
-    (
-        "replaying PATH",
-        "--replay PATH",
-        "Replay a cassette offline instead of calling models and tools",
-    ),
-    (
-        "strict",
-        "--strict",
-        "Fail a replay as drifted (exit 12) if recorded entries go unused",
-    ),
-    ("rehearse R", "run R --dry-run", "Preview without executing"),
-    ("file PATH", "--file PATH", "Input file for bind, soul, or inscribe"),
-    ("schema JSON", "--schema JSON", "Output JSON schema for bid"),
-    ("session ID", "--session ID", "Live summon session ID for inscribe"),
-    ("check all", "--check-all", "Validate every saved ritual version without changing it"),
-    ("format FMT", "--format FMT", "Output format (json or ndjson) for audit export"),
-    ("to TASK", "--task TASK", "Prompt or task text for an interactive bid"),
-    ("parent P", "--parent P", "With org charter or operator new/add: parent principal name or `root`"),
-    ("scope FILE", "--scope FILE", "With org charter: JSON/YAML scope file"),
-    ("signing KEYFILE", "--signing KEYFILE", "With org charter: parent or root private key file"),
-    ("custody C", "--custody C", "With org charter: key custody (device, token, hosted)"),
-    ("template T", "--template T", "With org charter or operator new/add: scope template"),
-    ("expires DUR", "--expires DUR", "With org charter: charter lifetime duration (e.g. 30d)"),
-    ("seq N", "--seq N", "With org charter: charter sequence number (default 1)"),
-    ("effective", "--effective", "With scope show (charter show): show effective chain-met scope"),
-];
+fn find_flag(verb: &str, sub: Option<&str>, name: &str) -> Option<&'static ClauseDef> {
+    CLAUSE_DEFS
+        .iter()
+        .find(|c| !c.scope.is_global() && c.scope.matches(verb, sub) && c.flag == Some(name))
+        .or_else(|| {
+            CLAUSE_DEFS
+                .iter()
+                .find(|c| c.scope.is_global() && c.flag == Some(name))
+        })
+}
 
-const KEYWORDS: &[&str] = &[
-    "through",
-    "at",
-    "given",
-    "as",
-    "to",
-    "returning",
-    "then",
-    "within",
-    "from",
-    "selecting",
-    "all",
-    "on",
-    "into",
-    "reading",
-    "version",
-    "replacement",
-    "against",
-    "recording",
-    "replaying",
-    "simulating",
-    "baseline",
-    "live",
-    "brief",
-    "tethered",
-    "key",
-    "presence",
-    "url",
-    "via",
-    "socket",
-    "children",
-    "recursive",
-    "tsa-ca",
-    "pact",
-    "attuning",
-    "because",
-    "file",
-    "schema",
-    "session",
-    "format",
-];
+fn find_keyword(verb: &str, sub: Option<&str>, tok: &str) -> Option<&'static ClauseDef> {
+    CLAUSE_DEFS
+        .iter()
+        .find(|c| !c.scope.is_global() && c.scope.matches(verb, sub) && c.keyword == Some(tok))
+        .or_else(|| {
+            CLAUSE_DEFS
+                .iter()
+                .find(|c| c.scope.is_global() && c.keyword == Some(tok))
+        })
+}
+
+fn clause_by_id(id: &str) -> &'static ClauseDef {
+    CLAUSE_DEFS
+        .iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| unreachable!("missing clause `{id}` in CLAUSE_DEFS"))
+}
 
 pub fn canonical_verb(word: &str) -> Option<&'static str> {
     VERBS
         .iter()
-        .find(|(r, p, _, _)| *r == word || (!p.is_empty() && *p == word))
-        .map(|(r, _, _, _)| *r)
+        .find(|v| v.ritual == word || (!v.plain.is_empty() && v.plain == word))
+        .map(|v| v.ritual)
 }
 
 const SUBCOMMAND_SUGGESTIONS: &[(&str, &str)] = &[
@@ -942,8 +764,8 @@ pub fn suggest_command(input: &str) -> Option<String> {
     if let Some((_, cmd)) = SUBCOMMAND_SUGGESTIONS.iter().find(|(k, _)| *k == lower) {
         return Some((*cmd).to_string());
     }
-    let verb_candidates = VERBS.iter().flat_map(|(r, p, _, _)| {
-        std::iter::once(*r).chain((!p.is_empty()).then_some(*p))
+    let verb_candidates = VERBS.iter().flat_map(|v| {
+        std::iter::once(v.ritual).chain((!v.plain.is_empty()).then_some(v.plain))
     });
     if let Some(verb) = crate::util::did_you_mean(&lower, verb_candidates) {
         return Some(format!("summonr {verb}"));
@@ -957,132 +779,51 @@ pub fn suggest_command(input: &str) -> Option<String> {
     None
 }
 
-const FLAGS: &[&str] = &[
-    "help",
-    "model",
-    "set",
-    "arg",
-    "arg-file",
-    "name",
-    "task",
-    "json",
-    "wait",
-    "timeout",
-    "from",
-    "select",
-    "all",
-    "on",
-    "under",
-    "into",
-    "version",
-    "replace",
-    "dry-run",
-    "against",
-    "record",
-    "replay",
-    "simulate",
-    "baseline",
-    "live",
-    "brief",
-    "cancel-on-drop",
-    "key",
-    "presence",
-    "url",
-    "via",
-    "socket",
-    "children",
-    "recursive",
-    "tsa-ca",
-    "pact",
-    "attune",
-    "reason",
-    "file",
-    "schema",
-    "session",
-    "format",
-];
-
-fn scoped_clauses_for(verb: &str, sub: Option<&str>) -> &'static [&'static str] {
-    match verb {
-        "grant" => &["confirm", "hash", "diff", "hold", "warded", "targets"],
-        "inscribe" => &["check-all"],
-        "fence" => &["pending"],
-        "graveyard" => &["limit", "before"],
-        "invoke" | "rehearse" => &["strict"],
-        "petition" => {
-            if sub == Some("permit") {
-                &["through", "unbound"]
-            } else {
-                &["through"]
-            }
-        }
-        "demo" => &["yes", "repo", "since", "boundaries", "benchmark"],
-        "exhume" => &["ritual", "since", "until", "outcome", "fingerprints-only"],
-        "org" if sub == Some("charter") => ORG_CHARTER_KEYWORDS,
-        "operator" if matches!(sub, Some("new" | "add")) => &["template", "parent"],
-        "charter" if sub == Some("show") => &["effective"],
-        _ => &[],
-    }
-}
-
 fn suggest_flag(verb: &str, sub: Option<&str>, name: &str) -> Option<&'static str> {
-    let candidates = scoped_clauses_for(verb, sub)
+    let scoped = CLAUSE_DEFS
         .iter()
-        .copied()
-        .chain(FLAGS.iter().copied());
-    crate::util::did_you_mean(name, candidates)
+        .filter(|c| !c.scope.is_global() && c.scope.matches(verb, sub))
+        .filter_map(|c| c.flag);
+    let global = CLAUSE_DEFS
+        .iter()
+        .filter(|c| c.scope.is_global())
+        .filter_map(|c| c.flag);
+    crate::util::did_you_mean(name, scoped.chain(global))
 }
 
 fn suggest_keyword(verb: &str, sub: Option<&str>, name: &str) -> Option<&'static str> {
-    let candidates = scoped_clauses_for(verb, sub)
+    let scoped = CLAUSE_DEFS
         .iter()
-        .copied()
-        .chain(KEYWORDS.iter().copied());
-    crate::util::did_you_mean(name, candidates)
+        .filter(|c| !c.scope.is_global() && c.scope.matches(verb, sub))
+        .filter_map(|c| c.keyword);
+    let global = CLAUSE_DEFS
+        .iter()
+        .filter(|c| c.scope.is_global())
+        .filter_map(|c| c.keyword);
+    crate::util::did_you_mean(name, scoped.chain(global))
 }
 
 fn plain_verb(canonical: &str) -> &str {
-    VERBS
-        .iter()
-        .find(|(r, p, _, _)| *r == canonical && !p.is_empty())
-        .map(|(_, p, _, _)| *p)
+    verb_def(canonical)
+        .filter(|v| !v.plain.is_empty())
+        .map(|v| v.plain)
         .unwrap_or(canonical)
 }
 
 fn takes_target(canonical: &str) -> bool {
-    VERBS.iter().any(|(r, _, t, _)| *r == canonical && *t)
+    verb_def(canonical).is_some_and(|v| v.target.takes_target())
 }
-
-const ORG_CHARTER_KEYWORDS: &[&str] = &[
-    "parent", "scope", "signing", "custody", "template", "expires", "seq",
-];
 
 struct Cur<'a> {
     a: &'a [String],
     i: usize,
     verb: &'static str,
-    clauses: BTreeMap<&'a str, usize>,
+    clauses: BTreeMap<&'static str, usize>,
 }
 
 impl<'a> Cur<'a> {
     fn subcommand(&self) -> Option<&str> {
         self.a.get(1).map(String::as_str)
-    }
-
-    fn allows_scoped_clause(&self, tok: &str) -> bool {
-        match self.verb {
-            "grant" => matches!(tok, "confirm" | "hash" | "diff" | "warded" | "targets"),
-            "fence" => tok == "pending",
-            "graveyard" => matches!(tok, "limit" | "before"),
-            "invoke" | "rehearse" => tok == "strict",
-            "petition" => self.subcommand() == Some("permit") && tok == "unbound",
-            "demo" => matches!(tok, "yes" | "repo" | "since" | "boundaries" | "benchmark"),
-            "exhume" => matches!(tok, "ritual" | "since" | "until" | "outcome" | "fingerprints-only"),
-            "org" => self.subcommand() == Some("charter") && ORG_CHARTER_KEYWORDS.contains(&tok),
-            "operator" => matches!(self.subcommand(), Some("new" | "add")) && matches!(tok, "template" | "parent"),
-            "charter" => self.subcommand() == Some("show") && tok == "effective",
-            _ => false,
-        }
     }
 
     fn is_ritual_check(&self, tok: &str, pos: usize) -> bool {
@@ -1093,7 +834,11 @@ impl<'a> Cur<'a> {
         if self.verb == "owner" && pos == 1 && tok == "key" {
             return false;
         }
-        if KEYWORDS.contains(&tok) || self.is_ritual_check(tok, pos) {
+        if self.is_ritual_check(tok, pos)
+            || CLAUSE_DEFS
+                .iter()
+                .any(|c| c.scope.is_global() && c.keyword == Some(tok))
+        {
             return true;
         }
         // A bare word fills the required ritual name before it can be a
@@ -1104,7 +849,12 @@ impl<'a> Cur<'a> {
             "invoke" | "rehearse" => pos == 1,
             _ => false,
         };
-        !name_operand && self.allows_scoped_clause(tok)
+        !name_operand
+            && CLAUSE_DEFS.iter().any(|c| {
+                !c.scope.is_global()
+                    && c.scope.matches(self.verb, self.subcommand())
+                    && c.keyword == Some(tok)
+            })
     }
 
     fn is_clause_start(&self, tok: &str, pos: usize) -> bool {
@@ -1132,6 +882,24 @@ impl<'a> Cur<'a> {
 
     fn clause_index(&self, name: &str) -> usize {
         self.clauses.get(name).copied().unwrap_or(self.i.saturating_sub(1))
+    }
+
+    fn reject_clauses_outside(
+        &self,
+        allowed_clauses: &[&str],
+        msg: &str,
+        hint: &str,
+    ) -> Result<(), ParseError> {
+        if let Some(index) = self
+            .clauses
+            .iter()
+            .filter(|(name, _)| !allowed_clauses.contains(name))
+            .map(|(_, index)| *index)
+            .min()
+        {
+            return Err(self.err(index, msg, hint));
+        }
+        Ok(())
     }
 }
 
@@ -1452,32 +1220,31 @@ fn validate_command_constraints(
     if op.pact.is_some() && op.verb != "familiar" {
         return Err(cur.err(cur.clause_index("pact"), "`pact` names a pact only in `familiar allow`", "familiar allow codex pact order-parts"));
     }
-    if verb == "grant" && op.positionals.first().is_some_and(|s| s == "list")
-        && op.scopes.is_empty() && !op.confirm
-        && *op != (Op { verb: op.verb.clone(), positionals: op.positionals.clone(), json: op.json, ..Op::default() })
+    if verb == "grant"
+        && op.positionals.first().is_some_and(|s| s == "list")
+        && op.scopes.is_empty()
+        && !op.confirm
     {
-        return Err(cur.err(last, "allow list takes only an optional ritual name and JSON output", "allow list [RITUAL] [--json]"));
+        cur.reject_clauses_outside(
+            &["json", "returning"],
+            "allow list takes only an optional ritual name and JSON output",
+            "allow list [RITUAL] [--json]",
+        )?;
     }
-    if op.confirm && (verb != "grant" || *op != (Op {
-        verb: op.verb.clone(),
-        positionals: op.positionals.clone(),
-        json: op.json,
-        confirm: true,
-        hold: op.hold,
-        open_targets: op.open_targets,
-        diff: op.diff,
-        expected_hash: op.expected_hash.clone(),
-        presence: op.presence.clone(),
-        scopes: op.scopes.clone(),
-        on: op.on.clone(),
-        into: op.into.clone(),
-        ..Op::default()
-    })) {
-        return Err(cur.err(
-            cur.clause_index("confirm"),
-            "confirm takes the ritual name, optional grant scopes, optional hash, diff, and JSON output",
-            "allow RITUAL --confirm [--hash H] [--diff]",
-        ));
+    if op.confirm {
+        let msg = "confirm takes the ritual name, optional grant scopes, optional hash, diff, and JSON output";
+        let hint = "allow RITUAL --confirm [--hash H] [--diff]";
+        if verb != "grant" || op.version.is_some() {
+            return Err(cur.err(cur.clause_index("confirm"), msg, hint));
+        }
+        cur.reject_clauses_outside(
+            &[
+                "json", "returning", "confirm", "warded", "targets", "diff", "hash",
+                "presence", "from", "selecting", "all", "version", "on", "under", "into",
+            ],
+            msg,
+            hint,
+        )?;
     }
     if op.diff && (verb != "grant" || !op.confirm) {
         return Err(cur.err(
@@ -1563,10 +1330,7 @@ fn validate_command_constraints(
             // Positionals occupy a contiguous prefix immediately after the verb.
             // Never suggest keyword clauses for commands that don't take them
             // (e.g. `summonr help org tree` must not suggest `then`).
-            let takes_clauses = !matches!(
-                verb,
-                "help" | "version" | "core" | "identity" | "satchel" | "circle"
-            );
+            let takes_clauses = verb_def(verb).is_some_and(|v| v.takes_clauses);
             if takes_clauses {
                 if let Some(cand) = suggest_keyword(verb, cur.subcommand(), word) {
                     return Err(cur.err(
@@ -1584,98 +1348,38 @@ fn validate_command_constraints(
     }
     if verb == "org" {
         let sub = op.positionals.first().map(String::as_str);
-        let is_charter = sub == Some("charter");
-        if sub == Some("init") && op.key.is_none() {
-            return Err(cur.err(last, "`org init` requires `key ed25519:...` (`--key`)", ""));
-        }
         if op.key.is_some() && !matches!(sub, Some("init" | "charter")) {
             return Err(cur.err(cur.clause_index("key"), "key is valid only with org init or org charter", ""));
         }
-        if !is_charter
-            && (op.parent.is_some()
-                || op.scope.is_some()
-                || op.signing.is_some()
-                || op.custody.is_some()
-                || op.template.is_some()
-                || op.expires.is_some()
-                || op.seq.is_some())
-        {
-            return Err(cur.err(
-                last,
-                "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
-                "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
-            ));
+        match sub {
+            Some("init") if op.key.is_none() => {
+                return Err(cur.err(last, "`org init` requires `key ed25519:...` (`--key`)", ""));
+            }
+            Some("charter") => {
+                if op.scope.is_some() && op.template.is_some() {
+                    return Err(cur.err(
+                        last,
+                        "`scope` and `template` cannot both be given",
+                        "use either `scope FILE` or `template T`",
+                    ));
+                }
+                for (missing, msg) in [
+                    (op.key.is_none(), "`org charter` requires `key ed25519:...` (`--key`)"),
+                    (op.parent.is_none(), "`org charter` requires `parent P` (`--parent`)"),
+                    (
+                        op.scope.is_none() && op.template.is_none(),
+                        "`org charter` requires either `scope FILE` (`--scope`) or `template T` (`--template`)",
+                    ),
+                    (op.custody.is_none(), "`org charter` requires `custody device|token|hosted` (`--custody`)"),
+                    (op.signing.is_none(), "`org charter` requires `signing KEYFILE` (`--signing`)"),
+                ] {
+                    if missing {
+                        return Err(cur.err(last, msg, ""));
+                    }
+                }
+            }
+            _ => {}
         }
-        if is_charter {
-            if op.scope.is_some() && op.template.is_some() {
-                return Err(cur.err(
-                    last,
-                    "`scope` and `template` cannot both be given",
-                    "use either `scope FILE` or `template T`",
-                ));
-            }
-            if op.key.is_none() {
-                return Err(cur.err(last, "`org charter` requires `key ed25519:...` (`--key`)", ""));
-            }
-            if op.parent.is_none() {
-                return Err(cur.err(last, "`org charter` requires `parent P` (`--parent`)", ""));
-            }
-            if op.scope.is_none() && op.template.is_none() {
-                return Err(cur.err(
-                    last,
-                    "`org charter` requires either `scope FILE` (`--scope`) or `template T` (`--template`)",
-                    "",
-                ));
-            }
-            if op.custody.is_none() {
-                return Err(cur.err(
-                    last,
-                    "`org charter` requires `custody device|token|hosted` (`--custody`)",
-                    "",
-                ));
-            }
-            if op.signing.is_none() {
-                return Err(cur.err(
-                    last,
-                    "`org charter` requires `signing KEYFILE` (`--signing`)",
-                    "",
-                ));
-            }
-        }
-    } else if verb == "operator" {
-        let sub = op.positionals.first().map(String::as_str);
-        if op.scope.is_some()
-            || op.signing.is_some()
-            || op.custody.is_some()
-            || op.expires.is_some()
-            || op.seq.is_some()
-        {
-            return Err(cur.err(
-                last,
-                "org charter clauses (`scope`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter`",
-                "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
-            ));
-        }
-        if (op.template.is_some() || op.parent.is_some()) && !matches!(sub, Some("new" | "add")) {
-            return Err(cur.err(
-                last,
-                "`template` and `parent` are valid only with `operator new` or `operator add`",
-                "operator new NAME --template T [--parent P]",
-            ));
-        }
-    } else if op.parent.is_some()
-        || op.scope.is_some()
-        || op.signing.is_some()
-        || op.custody.is_some()
-        || op.template.is_some()
-        || op.expires.is_some()
-        || op.seq.is_some()
-    {
-        return Err(cur.err(
-            last,
-            "org charter clauses (`parent`, `scope`, `template`, `custody`, `signing`, `expires`, `seq`) are valid only with `org charter` (or `template`/`parent` with `operator new|add`)",
-            "org charter summoner NAME key K parent P template T custody device signing KEYFILE",
-        ));
     }
     if op.effective && !(verb == "charter" && op.positionals.first().map(String::as_str) == Some("show")) {
         return Err(cur.err(
@@ -1692,28 +1396,19 @@ fn validate_command_constraints(
                 "",
             ));
         }
-        if *op != (Op {
-            verb: op.verb.clone(),
-            positionals: op.positionals.clone(),
-            json: op.json,
-            ..Op::default()
-        }) {
-            let index = cur.clauses.iter()
-                .filter(|(name, _)| !matches!(**name, "json" | "returning"))
-                .map(|(_, index)| *index)
-                .min().unwrap_or(last);
-            return Err(cur.err(index, "attune accepts only the JSON output clause", "probe PROVIDER/MODEL --json"));
-        }
+        cur.reject_clauses_outside(
+            &["json", "returning"],
+            "attune accepts only the JSON output clause",
+            "probe PROVIDER/MODEL --json",
+        )?;
     }
-    if op.check_all && *op != (Op {
-        verb: "inscribe".into(),
-        json: op.json,
-        check_all: true,
-        ..Op::default()
-    }) {
-        return Err(cur.err(cur.clause_index("check-all"),
-            "check all takes only the JSON output clause",
-            "inscribe --check-all [--json]"));
+    if op.check_all {
+        let msg = "check all takes only the JSON output clause";
+        let hint = "inscribe --check-all [--json]";
+        if verb != "inscribe" || !op.positionals.is_empty() {
+            return Err(cur.err(cur.clause_index("check-all"), msg, hint));
+        }
+        cur.reject_clauses_outside(&["json", "returning", "check-all"], msg, hint)?;
     }
     if op.positionals.is_empty() && !op.check_all && !(verb == "banish" && op.all) {
         if let Some(what) = required_target_kind(verb) {
@@ -1785,8 +1480,8 @@ fn check_response_timing(cur: &Cur, op: &Op, returning_seen: bool) -> Result<(),
 
 fn conflicting_demo_clause(cur: &Cur, op: &Op, clause: &str) -> bool {
     cur.verb == "demo" && match clause {
-        "boundaries" => op.benchmark || op.demo_repo.is_some() || op.demo_since.is_some(),
-        "benchmark" => op.boundaries || op.demo_repo.is_some() || op.demo_since.is_some(),
+        "boundaries" => op.benchmark || op.demo_repo.is_some() || op.since.is_some(),
+        "benchmark" => op.boundaries || op.demo_repo.is_some() || op.since.is_some(),
         "repo" | "since" => op.boundaries || op.benchmark,
         _ => false,
     }
@@ -1812,92 +1507,39 @@ fn parse_clauses(
         } else {
             (tok, None, false)
         };
-        // Normalize flag names onto the keyword they spell.
-        let clause = if is_flag {
-            match name {
-                "help" | "json" | "wait" | "dry-run" | "replace" | "confirm" | "diff" | "unbound" | "simulate" | "baseline" | "live" | "brief" | "all" | "cancel-on-drop" | "recursive" | "yes" | "boundaries" | "benchmark" | "fingerprints-only" | "check-all" | "pending"
-                    if attached.is_some() =>
-                {
-                    return Err(cur.err(
-                        pos,
-                        format!("flag `--{name}` does not take a value"),
-                        format!("--{name}"),
-                    ));
-                }
-                "help" => "help",
-                "model" => "through",
-                "through" if cur.verb == "petition" => "through-id",
-                "set" => "at",
-                "arg" => "given",
-                "essence" => {
-                    return Err(cur.err(
-                        pos,
-                        "use `mana:` in ritual definitions or pass session limits with `given` / `--arg`",
-                        "mana: {requests: 2} or --arg requests=2",
-                    ));
-                }
-                "arg-file" => "reading",
-                "name" => "as",
-                "task" => "to",
-                "json" => "json",
-                "wait" => "wait",
-                "timeout" => "within",
-                "from" => "from",
-                "select" => "selecting",
-                "all" => "all",
-                "on" => "on",
-                "under" => "under",
-                "into" => "into",
-                "version" => "version",
-                "replace" => "replacement",
-                "check-all" if cur.verb == "inscribe" => "check-all",
-                "dry-run" => "dry-run",
-                "against" => "against",
-                "record" => "recording",
-                "replay" => "replaying",
-                "simulate" => "simulating",
-                "baseline" => "baseline",
-                "live" => "live",
-                "brief" => "brief",
-                "cancel-on-drop" => "tethered",
-                "key" => "key",
-                "presence" => "presence",
-                "url" => "url",
-                "via" => "via",
-                "socket" => "socket",
-                "children" => "children",
-                "recursive" => "recursive",
-                "tsa-ca" => "tsa-ca",
-                "pact" => "pact",
-                "attune" => "attuning",
-                "reason" => "because",
-                "file" => "file",
-                "schema" => "schema",
-                "session" => "session",
-                "format" => "format",
-                "hold" if cur.verb == "grant" => "warded",
-                name if cur.allows_scoped_clause(name) => name,
-                _ => {
-                    let typed = typed_verb(cur, cur.verb);
-                    let hint = format!("summonr help {typed}");
-                    let msg = match suggest_flag(cur.verb, cur.subcommand(), name) {
-                        Some(cand) => format!("`{tok}` isn't a clause of `{typed}` (did you mean `--{cand}`?)"),
-                        None => format!("`{tok}` isn't a clause of `{typed}`; run `summonr help {typed}` to list its clauses"),
-                    };
-                    return Err(cur.err(pos, msg, hint));
-                }
+        let def = if is_flag {
+            if name == "essence" {
+                return Err(cur.err(
+                    pos,
+                    "use `mana:` in ritual definitions or pass session limits with `given` / `--arg`",
+                    "mana: {requests: 2} or --arg requests=2",
+                ));
             }
+            let Some(def) = find_flag(cur.verb, cur.subcommand(), name) else {
+                let typed = typed_verb(cur, cur.verb);
+                let hint = format!("summonr help {typed}");
+                let msg = match suggest_flag(cur.verb, cur.subcommand(), name) {
+                    Some(cand) => format!("`{tok}` isn't a clause of `{typed}` (did you mean `--{cand}`?)"),
+                    None => format!("`{tok}` isn't a clause of `{typed}`; run `summonr help {typed}` to list its clauses"),
+                };
+                return Err(cur.err(pos, msg, hint));
+            };
+            if def.is_no_value_flag() && attached.is_some() {
+                return Err(cur.err(
+                    pos,
+                    format!("flag `--{name}` does not take a value"),
+                    format!("--{name}"),
+                ));
+            }
+            def
         } else if tok == "-h" {
-            "help"
+            clause_by_id("help")
         } else if cur.is_ritual_check(name, pos) {
             cur.next();
-            "check-all"
+            clause_by_id("check-all")
         } else if cur.is_keyword(name, pos) {
-            if name == "through" && cur.verb == "petition" {
-                "through-id"
-            } else {
-                name
-            }
+            find_keyword(cur.verb, cur.subcommand(), name)
+                .expect("is_keyword matched a clause in CLAUSE_DEFS")
         } else if let Some((_, first)) = after_select.as_ref().filter(|(end, _)| *end == pos) {
             return Err(cur.err(
                 pos,
@@ -1913,96 +1555,116 @@ fn parse_clauses(
             };
             return Err(cur.err(pos, msg, hint));
         };
-        cur.clauses.insert(clause, pos);
 
-        if conflicting_demo_clause(cur, op, clause) {
-            return Err(cur.err(pos, "--boundaries and --benchmark cannot be combined with each other or with --repo / --since", ""));
+        let clause_key = match (def.id, is_flag) {
+            ("json", false) => "returning",
+            ("wait", false) => "then",
+            (id, _) => id,
+        };
+        cur.clauses.insert(clause_key, pos);
+
+        if conflicting_demo_clause(cur, op, clause_key) {
+            return Err(cur.err(
+                pos,
+                "--boundaries and --benchmark cannot be combined with each other or with --repo / --since",
+                "",
+            ));
         }
 
-        if parse_value_clause(clause, cur, pos, attached, is_flag, op)?
-            || parse_flag_clause(clause, cur, pos, op, returning_seen)?
-        {
-            continue;
-        }
-        match clause {
-            "at" => assignments(
-                cur,
-                pos,
-                attached,
-                &mut op.settings,
-                "at temperature=0.2",
-            )?,
-            "given" => assignments(cur, pos, attached, &mut op.args, "given count=100")?,
-            "reading" => assignments(cur, pos, attached, &mut op.arg_files, "reading gold=./gold.json")?,
-            "on" => assignments(cur, pos, attached, &mut op.on, "on folder=Inbox")?,
-            "into" => assignments(
-                cur,
-                pos,
-                attached,
-                &mut op.into,
-                "into folder=Receipts",
-            )?,
-            // `--under DIR` is `--on under=DIR`: a file or sight grant for
-            // any root beneath DIR.
-            "under" => {
-                let v = value(cur, pos, attached, is_flag, "--under /home/me/Work")?;
-                if op.on.insert("under".into(), v).is_some() {
-                    return Err(cur.err(pos, "name one directory with `--under`", "--under /home/me/Work"));
+        match def.kind {
+            ClauseKind::Value { slot, example, label, .. } => {
+                let v = value(cur, pos, attached, is_flag, example)?;
+                set_once(slot(op), v, cur, pos, label)?;
+            }
+            ClauseKind::Bool { slot, label, .. } => {
+                set_flag(slot(op), cur, pos, label)?;
+            }
+            ClauseKind::Map { slot, hint, .. } => {
+                assignments(cur, pos, attached, slot(op), hint)?;
+            }
+            ClauseKind::Custom { .. } => match clause_key {
+                "returning" => {
+                    set_flag(returning_seen, cur, pos, "response timing")?;
+                    if cur.peek() == Some("json") {
+                        set_flag(&mut op.json, cur, cur.i, "JSON output")?;
+                        cur.next();
+                    }
                 }
-            }
-            "seq" => {
-                let v = value(cur, pos, attached, is_flag, "seq 1")?;
-                let n: u64 = v
-                    .parse()
-                    .map_err(|_| cur.err(pos, "seq must be a positive integer", "seq 1"))?;
-                if n == 0 {
-                    return Err(cur.err(pos, "seq must be at least 1", "seq 1"));
+                "then" => {
+                    if cur.peek() != Some("return") {
+                        return Err(cur.err(pos, "`then` must be followed by `return`", "then return json"));
+                    }
+                    cur.next();
+                    set_flag(&mut op.wait, cur, pos, "response timing")?;
+                    if cur.peek() == Some("json") {
+                        set_flag(&mut op.json, cur, cur.i, "JSON output")?;
+                        cur.next();
+                    }
                 }
-                if op.seq.replace(n).is_some() {
-                    return Err(cur.err(pos, "seq is given more than once", ""));
+                "wait" => set_flag(&mut op.wait, cur, pos, "response timing")?,
+                "json" => set_flag(&mut op.json, cur, pos, "JSON output")?,
+                // `--under DIR` is `--on under=DIR`: a file or sight grant for
+                // any root beneath DIR.
+                "under" => {
+                    let v = value(cur, pos, attached, is_flag, "--under /home/me/Work")?;
+                    if op.on.insert("under".into(), v).is_some() {
+                        return Err(cur.err(pos, "name one directory with `--under`", "--under /home/me/Work"));
+                    }
                 }
-            }
-            "limit" => {
-                let v = value(cur, pos, attached, is_flag, "limit 40")?;
-                let n: u32 = v
-                    .parse()
-                    .map_err(|_| cur.err(pos, "limit must be an integer from 1 to 1000", "limit 40"))?;
-                if !(1..=1000).contains(&n) {
-                    return Err(cur.err(pos, "limit must be between 1 and 1000", "limit 40"));
+                "seq" => {
+                    let v = value(cur, pos, attached, is_flag, "seq 1")?;
+                    let n: u64 = v
+                        .parse()
+                        .map_err(|_| cur.err(pos, "seq must be a positive integer", "seq 1"))?;
+                    if n == 0 {
+                        return Err(cur.err(pos, "seq must be at least 1", "seq 1"));
+                    }
+                    if op.seq.replace(n).is_some() {
+                        return Err(cur.err(pos, "seq is given more than once", ""));
+                    }
                 }
-                set_once(&mut op.limit, n, cur, pos, "the limit")?;
-            }
-            "warded" => {
-                let v = value(cur, pos, attached, is_flag, "--hold always")?;
-                let floor = match v.as_str() {
-                    "always" => crate::ritual::Floor::Always,
-                    "never" => crate::ritual::Floor::Never,
-                    _ => return Err(cur.err(pos, "hold must be `always` or `never`", "--hold always")),
-                };
-                set_once(&mut op.hold, floor, cur, pos, "the approval floor")?;
-            }
-            "targets" => {
-                let v = value(cur, pos, attached, is_flag, "--targets open")?;
-                let open = match v.as_str() {
-                    "open" => true,
-                    "closed" => false,
-                    _ => return Err(cur.err(pos, "targets must be `open` or `closed`", "--targets open")),
-                };
-                set_once(&mut op.open_targets, open, cur, pos, "the targets policy")?;
-            }
-            "from" | "selecting" | "all" | "version" => {
-                parse_scope_clause(
-                    clause,
-                    cur,
-                    pos,
-                    attached,
-                    is_flag,
-                    op,
-                    &mut scope_open,
-                    &mut after_select,
-                )?;
-            }
-            _ => unreachable!("clause table and match are out of step"),
+                "limit" => {
+                    let v = value(cur, pos, attached, is_flag, "limit 40")?;
+                    let n: u32 = v
+                        .parse()
+                        .map_err(|_| cur.err(pos, "limit must be an integer from 1 to 1000", "limit 40"))?;
+                    if !(1..=1000).contains(&n) {
+                        return Err(cur.err(pos, "limit must be between 1 and 1000", "limit 40"));
+                    }
+                    set_once(&mut op.limit, n, cur, pos, "the limit")?;
+                }
+                "warded" => {
+                    let v = value(cur, pos, attached, is_flag, "--hold always")?;
+                    let floor = match v.as_str() {
+                        "always" => crate::ritual::Floor::Always,
+                        "never" => crate::ritual::Floor::Never,
+                        _ => return Err(cur.err(pos, "hold must be `always` or `never`", "--hold always")),
+                    };
+                    set_once(&mut op.hold, floor, cur, pos, "the approval floor")?;
+                }
+                "targets" => {
+                    let v = value(cur, pos, attached, is_flag, "--targets open")?;
+                    let open = match v.as_str() {
+                        "open" => true,
+                        "closed" => false,
+                        _ => return Err(cur.err(pos, "targets must be `open` or `closed`", "--targets open")),
+                    };
+                    set_once(&mut op.open_targets, open, cur, pos, "the targets policy")?;
+                }
+                "from" | "selecting" | "all" | "version" => {
+                    parse_scope_clause(
+                        clause_key,
+                        cur,
+                        pos,
+                        attached,
+                        is_flag,
+                        op,
+                        &mut scope_open,
+                        &mut after_select,
+                    )?;
+                }
+                _ => unreachable!("clause table and match are out of step: `{clause_key}`"),
+            },
         }
     }
     Ok(())
@@ -2014,113 +1676,6 @@ fn set_flag(slot: &mut bool, cur: &Cur, pos: usize, label: &str) -> Result<(), P
     }
     *slot = true;
     Ok(())
-}
-
-fn parse_value_clause(
-    clause: &str,
-    cur: &mut Cur,
-    pos: usize,
-    attached: Option<&str>,
-    is_flag: bool,
-    op: &mut Op,
-) -> Result<bool, ParseError> {
-    let (slot, example, label): (&mut Option<String>, &str, &str) = match clause {
-        "through" => (&mut op.model, "through ollama/model", "the model"),
-        "through-id" => (&mut op.through, "through p-123", "the snapshot petition ID"),
-        "as" => (&mut op.name, "as inbox-rite", "the name"),
-        "to" => (&mut op.task, "to \"task text\"", "the task"),
-        "key" => (&mut op.key, "key ed25519:…", "the key"),
-        "presence" => (&mut op.presence, "presence ~/.ssh/id_ed25519_sk", "the presence key"),
-        "tsa-ca" => (&mut op.tsa_ca, "tsa-ca ./ca.pem", "the timestamp CA file"),
-        "via" => (&mut op.via, "via lab", "the peer"),
-        "socket" => (&mut op.socket, "socket /run/summonr-agents/agent.sock", "the agent socket path"),
-        "children" => (&mut op.children, "children s-1234", "the parent run"),
-        "before" => (&mut op.before, "before s-1234", "the cursor summon"),
-        "url" => (&mut op.url, "url http://host:port", "the URL"),
-        "pact" => (&mut op.pact, "pact order-parts", "the pact"),
-        "attuning" => (&mut op.attune, "attuning PROVIDER", "the attunement provider"),
-        "because" => (&mut op.reason, "because \"the reason\"", "the reason"),
-        "file" => (&mut op.file, "file ./notes.txt", "the file path"),
-        "schema" => (&mut op.schema, "schema '{\"type\":\"object\"}'", "the schema"),
-        "session" => (&mut op.session, "session m-1234", "the session ID"),
-        "format" => (&mut op.format, "--format json", "the output format"),
-        "parent" => (&mut op.parent, "parent root", "the parent"),
-        "scope" => (&mut op.scope, "scope scope.json", "the scope file"),
-        "signing" => (&mut op.signing, "signing root.key", "the signing key file"),
-        "custody" => (&mut op.custody, "custody device", "the custody"),
-        "template" => (&mut op.template, "template admin", "the template"),
-        "expires" => (&mut op.expires, "expires 30d", "the expiry duration"),
-        "against" => (&mut op.against, "against ./set.yaml", "the assay set"),
-        "replaying" => (&mut op.replay, "replaying ./c.json", "the cassette path"),
-        "recording" => (&mut op.record, "recording ./c.json", "the cassette path"),
-        "within" => (&mut op.timeout, "within 5m", "the wait timeout"),
-        "hash" => (&mut op.expected_hash, "hash H", "the ritual hash"),
-        "repo" => (&mut op.demo_repo, "repo PATH", "the demo repository"),
-        "since" => {
-            let slot = if op.verb == "exhume" { &mut op.dataset_since } else { &mut op.demo_since };
-            (slot, "since DATE", "the start date")
-        }
-        "ritual" => (&mut op.dataset_ritual, "ritual NAME / until DATE / outcome STATE", "ritual"),
-        "until" => (&mut op.dataset_until, "ritual NAME / until DATE / outcome STATE", "until"),
-        "outcome" => (&mut op.dataset_outcome, "ritual NAME / until DATE / outcome STATE", "outcome"),
-        _ => return Ok(false),
-    };
-    let v = value(cur, pos, attached, is_flag, example)?;
-    set_once(slot, v, cur, pos, label)?;
-    Ok(true)
-}
-
-fn parse_flag_clause(
-    clause: &str,
-    cur: &mut Cur,
-    pos: usize,
-    op: &mut Op,
-    returning_seen: &mut bool,
-) -> Result<bool, ParseError> {
-    match clause {
-        "help" => set_flag(&mut op.help, cur, pos, "help")?,
-        "returning" => {
-            set_flag(returning_seen, cur, pos, "response timing")?;
-            if cur.peek() == Some("json") {
-                set_flag(&mut op.json, cur, cur.i, "JSON output")?;
-                cur.next();
-            }
-        }
-        "then" => {
-            if cur.peek() != Some("return") {
-                return Err(cur.err(pos, "`then` must be followed by `return`", "then return json"));
-            }
-            cur.next();
-            set_flag(&mut op.wait, cur, pos, "response timing")?;
-            if cur.peek() == Some("json") {
-                set_flag(&mut op.json, cur, cur.i, "JSON output")?;
-                cur.next();
-            }
-        }
-        "wait" => set_flag(&mut op.wait, cur, pos, "response timing")?,
-        "json" => set_flag(&mut op.json, cur, pos, "JSON output")?,
-        "dry-run" => set_flag(&mut op.dry_run, cur, pos, "dry-run")?,
-        "check-all" => set_flag(&mut op.check_all, cur, pos, "check all")?,
-        "replacement" => set_flag(&mut op.replace, cur, pos, "replacement")?,
-        "confirm" => set_flag(&mut op.confirm, cur, pos, "confirm")?,
-        "diff" => set_flag(&mut op.diff, cur, pos, "diff")?,
-        "unbound" => set_flag(&mut op.unbound, cur, pos, "unbound")?,
-        "fingerprints-only" => set_flag(&mut op.fingerprints_only, cur, pos, "fingerprints-only")?,
-        "boundaries" => set_flag(&mut op.boundaries, cur, pos, "boundaries")?,
-        "benchmark" => set_flag(&mut op.benchmark, cur, pos, "benchmark")?,
-        "yes" => set_flag(&mut op.yes, cur, pos, "yes")?,
-        "strict" => set_flag(&mut op.strict, cur, pos, "strict")?,
-        "simulating" => set_flag(&mut op.simulate, cur, pos, "simulation")?,
-        "baseline" => set_flag(&mut op.baseline, cur, pos, "baseline")?,
-        "live" => set_flag(&mut op.live, cur, pos, "live mode")?,
-        "brief" => set_flag(&mut op.brief, cur, pos, "brief")?,
-        "recursive" => set_flag(&mut op.recursive, cur, pos, "recursive")?,
-        "tethered" => set_flag(&mut op.cancel_on_drop, cur, pos, "tethered")?,
-        "pending" => set_flag(&mut op.pending_fences, cur, pos, "pending")?,
-        "effective" => set_flag(&mut op.effective, cur, pos, "effective")?,
-        _ => return Ok(false),
-    }
-    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2233,38 +1788,13 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     out.extend(op.positionals.iter().enumerate().map(|(i, w)| {
         if correct && i == 0 { "correct".to_string() } else { w.clone() }
     }));
-    let pair = |out: &mut Vec<String>, k: &str, f: &str, v: &Option<String>| {
-        if let Some(v) = v {
-            if kw {
-                out.push(k.into());
-                out.push(v.clone());
-            } else {
-                out.push(format!("--{f}={v}"));
-            }
-        }
-    };
     if let Some(v) = op.version {
-        out.push(if kw {
-            "version".into()
-        } else {
-            "--version".into()
-        });
+        out.push(if kw { "version".into() } else { "--version".into() });
         out.push(v.to_string());
     }
     if op.all {
         out.push(if kw { "all".into() } else { "--all".into() });
     }
-    if op.pending_fences {
-        out.push(if kw { "pending".into() } else { "--pending".into() });
-    }
-    pair(&mut out, "through", "model", &op.model);
-    pair(&mut out, "through", "through", &op.through);
-    push_assignments(&mut out, if kw { "at" } else { "--set" }, &op.settings);
-    push_assignments(&mut out, if kw { "reading" } else { "--arg-file" }, &op.arg_files);
-    push_assignments(&mut out, if kw { "given" } else { "--arg" }, &op.args);
-    pair(&mut out, "as", "name", &op.name);
-    pair(&mut out, "session", "session", &op.session);
-    pair(&mut out, "to", "task", &op.task);
     for s in &op.scopes {
         if kw {
             out.push("from".into());
@@ -2273,11 +1803,7 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
             out.push(format!("--from={}", s.reagent));
         }
         if let Some(v) = s.version {
-            out.push(if kw {
-                "version".into()
-            } else {
-                "--version".into()
-            });
+            out.push(if kw { "version".into() } else { "--version".into() });
             out.push(v.to_string());
         }
         if s.all {
@@ -2291,116 +1817,82 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
             }
         }
     }
-    push_assignments(&mut out, if kw { "on" } else { "--on" }, &op.on);
-    push_assignments(&mut out, if kw { "into" } else { "--into" }, &op.into);
-    pair(&mut out, "via", "via", &op.via);
-    pair(&mut out, "socket", "socket", &op.socket);
-    pair(&mut out, "children", "children", &op.children);
+    for c in CLAUSE_DEFS {
+        // `within` is rendered after `then return` / `--wait` for natural reading.
+        if c.id == "within" || c.id == "help" {
+            continue;
+        }
+        match c.kind {
+            ClauseKind::Value { get, .. } => {
+                if let Some(v) = get(op) {
+                    if kw {
+                        if let Some(k) = c.keyword {
+                            out.push(k.into());
+                            out.push(v.clone());
+                        }
+                    } else if let Some(f) = c.flag {
+                        out.push(format!("--{f}={v}"));
+                    }
+                }
+            }
+            ClauseKind::Map { get, .. } => {
+                let map = get(op);
+                if !map.is_empty() {
+                    let lead = if kw {
+                        c.keyword.expect("map clause has keyword").to_string()
+                    } else {
+                        format!("--{}", c.flag.expect("map clause has flag"))
+                    };
+                    push_assignments(&mut out, &lead, map);
+                }
+            }
+            ClauseKind::Bool { get, .. } => {
+                if !get(op) || (c.id == "dry-run" && rehearse) {
+                    continue;
+                }
+                if c.id == "check-all" && kw {
+                    out.extend(["check".into(), "all".into()]);
+                } else if kw {
+                    if let Some(k) = c.keyword {
+                        out.push(k.into());
+                    } else if let Some(f) = c.flag {
+                        out.push(format!("--{f}"));
+                    }
+                } else if let Some(f) = c.flag {
+                    out.push(format!("--{f}"));
+                }
+            }
+            ClauseKind::Custom { .. } => {}
+        }
+    }
     if let Some(n) = op.limit {
         out.push(if kw { "limit".into() } else { "--limit".into() });
         out.push(n.to_string());
     }
-    pair(&mut out, "before", "before", &op.before);
-    pair(&mut out, "tsa-ca", "tsa-ca", &op.tsa_ca);
-    pair(&mut out, "url", "url", &op.url);
-    pair(&mut out, "pact", "pact", &op.pact);
-    pair(&mut out, "attuning", "attune", &op.attune);
-    pair(&mut out, "because", "reason", &op.reason);
-    pair(&mut out, "key", "key", &op.key);
-    pair(&mut out, "presence", "presence", &op.presence);
-    pair(&mut out, "parent", "parent", &op.parent);
-    pair(&mut out, "scope", "scope", &op.scope);
-    pair(&mut out, "template", "template", &op.template);
-    pair(&mut out, "custody", "custody", &op.custody);
-    pair(&mut out, "signing", "signing", &op.signing);
-    pair(&mut out, "expires", "expires", &op.expires);
     if let Some(n) = op.seq {
         out.push(if kw { "seq".into() } else { "--seq".into() });
         out.push(n.to_string());
     }
-    pair(&mut out, "against", "against", &op.against);
-    pair(&mut out, "recording", "record", &op.record);
-    pair(&mut out, "replaying", "replay", &op.replay);
-    pair(&mut out, "ritual", "ritual", &op.dataset_ritual);
-    pair(&mut out, "since", "since", &op.dataset_since);
-    pair(&mut out, "until", "until", &op.dataset_until);
-    pair(&mut out, "outcome", "outcome", &op.dataset_outcome);
-    if op.effective {
-        out.push(if kw { "effective".into() } else { "--effective".into() });
-    }
-    if op.fingerprints_only {
-        out.push(if kw { "fingerprints-only".into() } else { "--fingerprints-only".into() });
-    }
-    pair(&mut out, "repo", "repo", &op.demo_repo);
-    pair(&mut out, "since", "since", &op.demo_since);
-    if op.boundaries {
-        out.push(if kw { "boundaries".into() } else { "--boundaries".into() });
-    }
-    if op.benchmark {
-        out.push(if kw { "benchmark".into() } else { "--benchmark".into() });
-    }
-    if op.yes {
-        out.push(if kw { "yes".into() } else { "--yes".into() });
-    }
-    if op.strict {
-        out.push(if kw {
-            "strict".into()
-        } else {
-            "--strict".into()
-        });
-    }
-    if op.simulate {
-        out.push(if kw {
-            "simulating".into()
-        } else {
-            "--simulate".into()
-        });
-    }
-    if op.baseline {
-        out.push(if kw {
-            "baseline".into()
-        } else {
-            "--baseline".into()
-        });
-    }
-    if op.live {
-        out.push(if kw { "live".into() } else { "--live".into() });
-    }
-    if op.brief {
-        out.push(if kw { "brief".into() } else { "--brief".into() });
-    }
-    if op.cancel_on_drop {
-        out.push(if kw { "tethered".into() } else { "--cancel-on-drop".into() });
-    }
-    if op.recursive {
-        out.push(if kw { "recursive".into() } else { "--recursive".into() });
-    }
-    if op.check_all {
+    if let Some(floor) = op.hold {
+        let v = match floor {
+            crate::ritual::Floor::Always => "always",
+            crate::ritual::Floor::Never => "never",
+        };
         if kw {
-            out.extend(["check".into(), "all".into()]);
+            out.push("warded".into());
+            out.push(v.into());
         } else {
-            out.push("--check-all".into());
+            out.push(format!("--hold={v}"));
         }
     }
-    if op.replace {
-        out.push(if kw {
-            "replacement".into()
+    if let Some(open) = op.open_targets {
+        let v = if open { "open" } else { "closed" };
+        if kw {
+            out.push("targets".into());
+            out.push(v.into());
         } else {
-            "--replace".into()
-        });
-    }
-    if op.confirm {
-        out.push(if kw { "confirm".into() } else { "--confirm".into() });
-    }
-    if op.diff {
-        out.push(if kw { "diff".into() } else { "--diff".into() });
-    }
-    if op.unbound {
-        out.push(if kw { "unbound".into() } else { "--unbound".into() });
-    }
-    pair(&mut out, "hash", "hash", &op.expected_hash);
-    if op.dry_run && !rehearse {
-        out.push("--dry-run".into());
+            out.push(format!("--targets={v}"));
+        }
     }
     if op.wait {
         if kw {
@@ -2423,7 +1915,14 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
             out.push("--json".into());
         }
     }
-    pair(&mut out, "within", "timeout", &op.timeout);
+    if let Some(v) = &op.timeout {
+        if kw {
+            out.push("within".into());
+            out.push(v.clone());
+        } else {
+            out.push(format!("--timeout={v}"));
+        }
+    }
     if !op.argv.is_empty() {
         out.push("--".into());
         out.extend(op.argv.iter().cloned());
@@ -2863,10 +2362,22 @@ mod tests {
     }
 
     #[test]
-    fn every_verb_declares_positional_arity() {
-        let verb_names: Vec<&str> = VERBS.iter().map(|(r, _, _, _)| *r).collect();
-        let arity_names: Vec<&str> = ARITY.iter().map(|(r, _)| *r).collect();
-        assert_eq!(verb_names, arity_names);
+    fn every_verb_and_clause_table_is_consistent() {
+        let mut seen_verbs = std::collections::BTreeSet::new();
+        for v in VERBS {
+            assert!(seen_verbs.insert(v.ritual), "duplicate ritual verb {}", v.ritual);
+            if !v.plain.is_empty() {
+                assert!(seen_verbs.insert(v.plain), "duplicate plain verb {}", v.plain);
+            }
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut seen_flags = std::collections::BTreeSet::new();
+        for c in CLAUSE_DEFS {
+            assert!(seen_ids.insert(c.id), "duplicate clause id {}", c.id);
+            if let Some(flag) = c.flag {
+                assert!(seen_flags.insert(flag), "duplicate flag --{flag}");
+            }
+        }
     }
 
     #[test]
@@ -3125,12 +2636,12 @@ mod tests {
         assert_eq!(grant.positionals, ["parent"]);
         assert_eq!(grant.scopes[0].select, ["locate"]);
         assert_eq!(p("run template").unwrap().positionals, ["template"]);
-        for name in ORG_CHARTER_KEYWORDS {
-            assert_eq!(p(&format!("run {name}")).unwrap().positionals, [*name]);
-            assert_eq!(p(&format!("org show {name}")).unwrap().positionals, ["show", *name]);
+        for name in ["parent", "scope", "signing", "custody", "template", "expires", "seq"] {
+            assert_eq!(p(&format!("run {name}")).unwrap().positionals, [name]);
+            assert_eq!(p(&format!("org show {name}")).unwrap().positionals, ["show", name]);
             assert_eq!(p(&format!("familiar allow {name} template")).unwrap().positionals,
-                ["allow", *name, "template"]);
-            assert_eq!(p(&format!("peer remove {name}")).unwrap().positionals, ["remove", *name]);
+                ["allow", name, "template"]);
+            assert_eq!(p(&format!("peer remove {name}")).unwrap().positionals, ["remove", name]);
             assert!(p(&format!("org show alice --{name} unused")).is_err());
         }
     }
@@ -3315,5 +2826,71 @@ mod tests {
 
         // Retired `rbac` verb is no longer accepted.
         assert!(p("rbac list").is_err());
+    }
+
+    #[test]
+    fn render_round_trips_file_schema_format_hold_and_targets() {
+        for cmd in [
+            "bind m-1 as notes file ./notes.txt",
+            "bid m-1 to summarize schema {\"type\":\"object\"}",
+            "audit export ./out.json format ndjson",
+            "grant r from file selecting write_text warded always targets open",
+            "grant r from file selecting write_text warded never targets closed",
+        ] {
+            let op = p(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            for style in [Style::Keyword, Style::Flag] {
+                let rendered = render(&op, style);
+                let again = parse(&rendered)
+                    .unwrap_or_else(|e| panic!("{cmd} rendered as {style:?} ({rendered:?}): {e}"));
+                assert_eq!(op, again, "{cmd} as {style:?} ({rendered:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_and_effective_reject_attached_values() {
+        for cmd in [
+            "run r --replay ./c.json --strict=bogus",
+            "invoke r --replay ./c.json --strict=true",
+            "scope show operator:alice --effective=bogus",
+            "charter show operator:alice --effective=true",
+        ] {
+            let err = p(cmd).expect_err(cmd);
+            assert!(
+                err.msg.contains("does not take a value"),
+                "{cmd}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn suggestions_only_propose_real_flag_and_keyword_spellings() {
+        assert_ne!(suggest_flag("grant", None, "warde"), Some("warded"));
+        assert_ne!(suggest_flag("grant", None, "warded"), Some("warded"));
+        assert_eq!(suggest_flag("grant", None, "hld"), Some("hold"));
+        let err = p("allow r --warde").unwrap_err();
+        assert!(!err.msg.contains("--warded"), "{err:?}");
+
+        assert_ne!(suggest_keyword("grant", None, "hld"), Some("hold"));
+        assert_ne!(suggest_keyword("grant", None, "hold"), Some("hold"));
+        assert_eq!(suggest_keyword("grant", None, "warde"), Some("warded"));
+        let err = p("grant r hld").unwrap_err();
+        assert!(!err.msg.contains("`hold`"), "{err:?}");
+
+        assert_ne!(suggest_keyword("inscribe", None, "check-al"), Some("check-all"));
+        assert_eq!(suggest_flag("inscribe", None, "check-al"), Some("check-all"));
+        let err = p("inscribe r check-al").unwrap_err();
+        assert!(!err.msg.contains("`check-all`"), "{err:?}");
+    }
+
+    #[test]
+    fn attuning_is_a_flag_escaped_target_name() {
+        for cmd in ["invoke attuning --arg x=1", "run attuning --arg x=1"] {
+            let op = p(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            assert_eq!(op.positionals, ["attuning"], "{cmd}");
+            assert_eq!(op.args.get("x").map(String::as_str), Some("1"), "{cmd}");
+        }
+        let err = p("invoke attuning loom").unwrap_err();
+        assert_eq!(err.msg, "give a ritual name before the clause `attuning`");
     }
 }
