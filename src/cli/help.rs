@@ -373,6 +373,20 @@ const SPECS: &[Spec] = &[
         exits: &[(3, "no such proposal"), (5, "the opposite decision was already recorded, confirmation is required, or the reviewed ritual cannot be saved")],
     },
     Spec {
+        verb: "cantrip",
+        usage: "autofix [list | promote NAME RITUAL FAMILIAR [--limit N] [--every WINDOW] | cast NAME [--arg k=v ...] [--wait] | revoke NAME] [--json]",
+        flags: &["--limit", "--every", "--arg", "--wait", "--json"],
+        examples: &[
+            "summonr autofix list --json",
+            "summonr autofix promote trim-fix fix-line fixer --limit 3 --every 24h",
+            "summonr autofix cast trim-fix --arg text=hi --wait",
+        ],
+        data: &[
+            ("[]", "list: registered cantrips with rolling-window usage"),
+        ],
+        exits: &[(3, "no such cantrip or familiar"), (5, "cantrip rolling budget exhausted or pinned ritual changed")],
+    },
+    Spec {
         verb: "job",
         usage: "queue create FILE | work NAME | status NAME | item NAME ITEM | retry NAME ITEM [--json]",
         flags: &["--json"],

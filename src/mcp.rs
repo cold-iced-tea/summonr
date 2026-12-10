@@ -206,6 +206,23 @@ pub fn tools() -> Value {
             &[],
         ),
         tool(
+            "list_cantrips",
+            "List your active standing cantrips (owner-promoted bounded fixes) with remaining rolling-window uses and mana ceilings.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "cast_cantrip",
+            "Apply one of your active standing cantrips within its pinned ritual hash, rolling rate limit, and mana ceiling.",
+            json!({
+                "name": {"type": "string", "description": "Cantrip name from list_cantrips"},
+                "inputs": {"type": "object", "description": "Typed inputs for the cantrip's pinned ritual"},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 300}
+            }),
+            &["name"],
+        ),
+        tool(
             "drill_ritual",
             "Run inline scripted drill cases without real model calls or live writes, against a saved ritual (`ritual`) or a draft definition (`definition`, YAML or JSON string, as for propose_ritual). A draft drill is sealed: model steps are answered only by the cases' scripts, data operations are computed, and every other operation (reads included) is refused; it has no grants, no touchstone, no cassette and no sandbox.",
             json!({
@@ -803,6 +820,25 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 req["min_runs"] = json!(m);
             }
             client.call("transmutation_candidates", req)
+        }
+        "list_cantrips" => client.call("cantrip_list", json!({})),
+        "cast_cantrip" => {
+            let mut req = json!({
+                "name": text("name"),
+                "args": inputs,
+            });
+            if let Some(ik) = args.get("idempotency_key").filter(|v| !v.is_null()) {
+                req["idempotency_key"] = ik.clone();
+            }
+            let cast = client.call("cantrip_cast", req)?;
+            let id = cast["summon"].as_str().unwrap_or("").to_string();
+            let wait_seconds = args["wait_seconds"].as_u64().unwrap_or(60);
+            let mut d = wait(&mut *client, &id, wait_seconds)?;
+            d["warnings"] = cast["warnings"].clone();
+            let mut out = compact(&d);
+            out["cantrip"] = cast["cantrip"].clone();
+            out["remaining_uses"] = cast["remaining_uses"].clone();
+            Ok(out)
         }
         "drill_ritual" if args.get("definition").is_some() => client.call(
             "drill_draft",

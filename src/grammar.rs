@@ -36,6 +36,8 @@ pub struct Op {
     pub confirm: bool,
     /// Base version (or `latest`) for `proposal submit FILE --revises VERSION` (`revising VERSION`).
     pub revises: Option<String>,
+    /// Rolling window duration for `cantrip promote` (`every DURATION` / `--every DURATION`).
+    pub every: Option<String>,
     /// Approval floor on a grant (`warded FLOOR` / `--hold FLOOR`).
     pub hold: Option<crate::ritual::Floor>,
     /// Whether a grant allows model-chosen targets (`targets open|closed` / `--targets open|closed`).
@@ -315,6 +317,7 @@ pub const VERBS: &[VerbDef] = &[
     VerbDef::new("pact", "contract", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Manage and call agent-to-agent contracts"),
     VerbDef::new("petition", "approval", HelpGroup::Permissions, TargetKind::None, Arity::Contextual, "Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer"),
     VerbDef::new("offering", "proposal", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "commands act on one ID or FILE at a time"), "Submit and review proposed rituals: submit FILE [--revises VERSION], list, show ID, accept ID [--confirm], reject ID"),
+    VerbDef::new("cantrip", "autofix", HelpGroup::Permissions, TargetKind::None, Arity::Max(4, "cantrip takes at most 4 positional words"), "Manage bounded standing fixes: list, promote NAME RITUAL FAMILIAR, cast NAME, revoke NAME"),
     VerbDef::new("glean", "sample", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(2, "takes a ritual name and an optional count"), "Sample real runs of a ritual as unlabeled assay cases"),
     VerbDef::new("mcp", "", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Contextual, "Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`"),
     VerbDef::new("core", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one action: status, stop, or restart"), "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it").no_clauses(),
@@ -648,6 +651,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
         meaning: "",
     },
     ClauseDef::value("revising", "revising", "revises", ClauseScope::VerbSub("offering", &["submit"]), |op| &op.revises, |op| &mut op.revises, "revising 1", "the base version", "revising VERSION", "--revises VERSION", "Revise an existing saved ritual version (version number or `latest`)"),
+    ClauseDef::value("every", "every", "every", ClauseScope::VerbSub("cantrip", &["promote"]), |op| &op.every, |op| &mut op.every, "every 24h", "the rolling window", "every DURATION", "--every DURATION", "Rolling window duration for cantrip promote (1m..30d)"),
     ClauseDef::bool_flag("diff", Some("diff"), "diff", ClauseScope::Verb("grant"), |op| op.diff, |op| &mut op.diff, "diff", "diff", "--diff", "Show the full definition diff on grant confirmation even when long"),
     ClauseDef::value("hash", "hash", "hash", ClauseScope::Verb("grant"), |op| &op.expected_hash, |op| &mut op.expected_hash, "hash H", "the ritual hash", "hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
     ClauseDef::value("ritual", "ritual", "ritual", ClauseScope::Verb("exhume"), |op| &op.dataset_ritual, |op| &mut op.dataset_ritual, "ritual NAME / until DATE / outcome STATE", "ritual", "ritual NAME", "--ritual NAME", "Export runs of this ritual"),
@@ -678,7 +682,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::value("socket", "socket", "socket", ClauseScope::Global, |op| &op.socket, |op| &mut op.socket, "socket /run/summonr-agents/agent.sock", "the agent socket path", "socket PATH", "--socket PATH", "With mcp: connect to an owner's agent.sock (Linux SO_PEERCRED familiar boundary)"),
     ClauseDef::value("children", "children", "children", ClauseScope::Global, |op| &op.children, |op| &mut op.children, "children s-1234", "the parent run", "children RUN", "--children RUN", "With history: list a run's child summons, ended or not"),
     ClauseDef::bool_flag("recursive", Some("recursive"), "recursive", ClauseScope::Global, |op| op.recursive, |op| &mut op.recursive, "recursive", "recursive", "--recursive", "With history children: the whole tree of descendants, with requests and tokens"),
-    ClauseDef::custom("limit", Some("limit"), "limit", ClauseScope::Verb("graveyard"), true, "limit N", "--limit N", "With history: how many ended summons, 1 to 1000"),
+    ClauseDef::custom("limit", Some("limit"), "limit", ClauseScope::Verbs(&["graveyard", "cantrip"]), true, "limit N", "--limit N", "With history: how many ended summons (1..1000); with cantrip promote: max uses per window"),
     ClauseDef::value("before", "before", "before", ClauseScope::Verb("graveyard"), |op| &op.before, |op| &mut op.before, "before s-1234", "the cursor summon", "before ID", "--before ID", "With history: only summons that ended before this one"),
     ClauseDef::bool_flag("baseline", Some("baseline"), "baseline", ClauseScope::Global, |op| op.baseline, |op| &mut op.baseline, "baseline", "baseline", "--baseline", "Record the account as the baseline"),
     ClauseDef::bool_flag("live", Some("live"), "live", ClauseScope::Global, |op| op.live, |op| &mut op.live, "live mode", "live", "--live", "Let an assay perform its writes instead of simulating them"),
@@ -2092,6 +2096,10 @@ mod tests {
         ("offering candidates", "proposal candidates"),
         ("offering candidates inbox-triage returning json", "proposal candidates inbox-triage --json"),
         ("offering tighten inbox-triage", "proposal tighten inbox-triage"),
+        ("cantrip list returning json", "autofix list --json"),
+        ("cantrip promote trim-fix fix-line fixer limit 3 every 24h", "autofix promote trim-fix fix-line fixer --limit 3 --every 24h"),
+        ("cantrip cast trim-fix given text=hi then return json", "autofix cast trim-fix --arg text=hi --wait --json"),
+        ("cantrip revoke trim-fix", "autofix revoke trim-fix"),
         ("offering reject pr-1", "proposal reject pr-1"),
         ("glean classify-message 10 against ./set.yaml", "sample classify-message 10 --against ./set.yaml"),
         ("drill route-form against ./d.yaml", "cases route-form --against ./d.yaml"),

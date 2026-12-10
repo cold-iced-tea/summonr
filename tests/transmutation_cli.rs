@@ -221,3 +221,69 @@ return:
     let acc = home.ok_json(&["proposal", "accept", &pid]);
     assert_eq!(acc["data"]["version"], 2);
 }
+
+#[test]
+fn cli_cantrip_promote_cast_and_revoke_both_spellings() {
+    let home = CliHome::new("summonr-cantrip-cli");
+    let fix = home.join("fix.yaml");
+    std::fs::write(
+        &fix,
+        r#"
+ritual: trim-fix
+inputs: {text: string}
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: "${inputs.text}"}
+return:
+  out: "${steps.t.output}"
+"#,
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", fix.to_str().unwrap()]);
+    home.ok_json(&["familiar", "new", "bot"]);
+    home.ok_json(&["familiar", "allow", "bot", "trim-fix"]);
+
+    // Promote using themed spelling (`cantrip promote`).
+    let prom = home.ok_json(&[
+        "cantrip",
+        "promote",
+        "quick-trim",
+        "trim-fix",
+        "bot",
+        "limit",
+        "1",
+        "every",
+        "1h",
+    ]);
+    assert_eq!(prom["data"]["name"], "quick-trim");
+    assert_eq!(prom["data"]["max_uses"], 1);
+
+    // List using plain spelling (`autofix list`).
+    let listed = home.ok_json(&["autofix", "list"]);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["data"][0]["remaining_uses"], 1);
+
+    // Cast using plain spelling (`autofix cast --wait`).
+    let cast = home.ok_json(&[
+        "autofix",
+        "cast",
+        "quick-trim",
+        "--arg",
+        "text=  clean  ",
+        "--wait",
+    ]);
+    assert_eq!(cast["data"]["outcome"], "returned");
+    assert_eq!(cast["data"]["result"]["out"], "clean");
+    assert_eq!(cast["data"]["remaining_uses"], 0);
+
+    // Second cast exceeds rolling limit -> exit 5.
+    let (code, err) = home.run_json(&["cantrip", "cast", "quick-trim", "given", "text=again"]);
+    assert_eq!(code, 5, "expected exit 5, got {code}: {err}");
+    assert_eq!(err["error"]["code"], "state_conflict");
+
+    // Revoke using plain spelling (`autofix revoke`).
+    let rev = home.ok_json(&["autofix", "revoke", "quick-trim"]);
+    assert_eq!(rev["data"]["active"], false);
+}

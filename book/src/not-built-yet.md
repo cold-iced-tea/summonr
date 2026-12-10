@@ -12,7 +12,6 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | --- | --- |
 | Always-on familiar host & scheduled triggers | Familiars run today when invoked over CLI or MCP. A persistent resident familiar that wakes on cron/event triggers is not built yet. |
 | Persistent familiar memory | Context is passed explicitly per run or snapshotted in a live session (`bind`). Cross-run auditable familiar memory is not built yet. |
-| **Cantrips** | Approved bounded fixes a familiar can apply on its own within a tight ceiling are not built yet. |
 | Autonomous escalation scheduling | Evidence-backed revision proposals and Model → Code crystallization proofs (`propose_ritual` with `revises_hash`, `summonr proposal submit --revises`) are built today when submitted by an agent or operator. Proactive core-scheduled proposal generation without a caller is not built yet. |
 | Communion and the owner inbox | Petitions, proposals, and summaries are inspected via CLI and desktop. A unified communion inbox for resident familiars is not built yet. |
 | Live views as panels | Panels: the circle exists (`summonr-panels circle`); run anatomy, petitions, daemon domain, chain/witness, Qliphoth, and hall panels are not built yet. |

@@ -17,6 +17,9 @@ All notable changes to Summonr are documented in this file.
 - **Runtime Provenance & `hold: model` Approval Floor.**
   - Extended `Floor` to the strict lattice `always > model > never` across `summonr-ritual`, `summonr-authority`, `summonr-reagents`, `summonr-core`, and CLI (`--hold model` / `warded model`).
   - Added runtime model-provenance tracking in `exec.rs` across step outputs, transitive `data.*` transforms, child ritual inputs/returns, `if` branch conditions (implicit control-flow taint), `each` loop collections/items, and revived checkpoints. Under `hold: model`, writes whose arguments or enclosing control flow depended on a model step are held as petitions, while deterministic `data.*` / user-supplied writes run unheld.
+- **Cantrips — Bounded Standing Fixes (Schema migration 19).**
+  - Added `cantrips` and `cantrip_uses` tables (`cantrip_promote`, `cantrip_list`, `cantrip_cast`, `cantrip_revoke`) pinned to an exact `(ritual, version, hash)` and single named familiar, with rolling-window rate limits, mana caps, optional `from_petition` lineage verification, owner-presence gating on promotion, and full `audit_log` recording.
+  - Added CLI (`summonr cantrip` / `summonr autofix`: `list`, `promote`, `cast`, `revoke`) and MCP tools (`list_cantrips`, `cast_cantrip`).
 
 ### Security & Integrity
 

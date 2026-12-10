@@ -378,6 +378,7 @@ use cli::core::stop_running_core;
 use cli::core::{connect_core, core_command, help, validate_file};
 use cli::eval::{assay, attune, drill, experiment_judge, experiment_sweep, experiment_weigh};
 use cli::invoke::{fence_command, follow_command, invoke, petition};
+use cli::cantrip::cantrip_command;
 use cli::proposal::proposal_command;
 use cli::session::{session_bid, session_bind, session_imbue, session_lethe, session_soul, session_summon};
 use cli::trust::{audit_command, chain_command, epitaph_command, epitaph_verify_command, familiar_command, key_command, operator_command, owner_command, peer_command, scope_command, verify_command, witness_command};
@@ -470,6 +471,7 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
         "fence" => fence_command(op, client),
         "petition" => petition(op, client),
         "offering" => proposal_command(op, client),
+        "cantrip" => cantrip_command(op, client),
         "familiar" => familiar_command(op, client),
         "epitaph" => epitaph_command(op, client),
         "chain" => chain_command(op, client),
