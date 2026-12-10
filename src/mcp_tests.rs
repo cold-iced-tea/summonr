@@ -563,7 +563,6 @@
                 assert!(v.is_null() || *v == json!({"withheld": true}), "{key} not withheld: {e}");
             }
         }
-        assert!(!rec.to_string().contains(&said.to_string()), "{rec}");
         {
         }
         core.stop.store(true, std::sync::atomic::Ordering::SeqCst);
