@@ -866,7 +866,7 @@ stages:
     fn local_test_lab_rites_produce_receipts() {
         use std::process::Command;
 
-        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/11-test-lab");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("examples/11-test-lab");
         let temp = crate::store::test_support::TempDir::new("summonr-test-lab");
         let home = temp.join("home");
         let setup = Command::new("python3")

@@ -58,7 +58,7 @@ impl CoreLink for SignedLink {
 
 /// Send a signed frame over this device's core socket.
 pub fn socket_send(paths: &Paths, frame: &Value) -> Result<Value, RpcErr> {
-    crate::cli::core::connect_mcp(paths)?.send_frame(json!({"signed": frame["signed"]}))
+    crate::rpc::connect_mcp(paths)?.send_frame(json!({"signed": frame["signed"]}))
 }
 
 /// POST a signed frame to a peer core's `listen` endpoint.
@@ -90,14 +90,14 @@ pub fn link_for(paths: &Paths, name: Option<&str>, peer: Option<&str>) -> Result
         if peer.is_some() {
             return Err("a peer needs a familiar: give `as NAME` too".into());
         }
-        return crate::cli::core::connect_mcp(paths)
+        return crate::rpc::connect_mcp(paths)
             .map(|c| Box::new(c) as Box<dyn CoreLink>)
             .map_err(|e| e.message);
     };
     let key_file = paths.config.join("familiars").join(format!("{name}.key"));
     let key = crate::keys::load(&key_file)?;
     // Pins come from this device's own core, over the owner's socket.
-    let mut owner = crate::cli::core::connect_mcp(paths).map_err(|e| e.message)?;
+    let mut owner = crate::rpc::connect_mcp(paths).map_err(|e| e.message)?;
     match peer {
         None => {
             let me = owner.call("identity", json!({})).map_err(|e| e.message)?;
@@ -231,7 +231,7 @@ mod tests {
         let p = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
         let core = Core::open(p.clone()).unwrap();
         let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
-        let ritual = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals/total-receipt.yaml");
+        let ritual = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("tests/fixtures/rituals/total-receipt.yaml");
         core.dispatch("inscribe", json!({"path": ritual.to_str().unwrap()})).unwrap();
         core.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
         core.dispatch("familiar_allow", json!({"name": "alpha", "rituals": ["total-receipt"]})).unwrap();

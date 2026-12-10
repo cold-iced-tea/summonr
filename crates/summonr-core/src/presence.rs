@@ -27,6 +27,66 @@ pub const SSH_SK_USER_PRESENCE_REQD: u8 = 0x01;
 /// FIDO2 authenticator data flag: user verification (PIN / biometric) verified.
 pub const SSH_SK_USER_VERIFICATION_REQD: u8 = 0x04;
 
+/// Sign `payload` with OpenSSH `ssh-keygen -Y sign -n summonr-presence-v1`.
+pub fn sign_with_ssh_keygen(key_path: &Path, payload: &str) -> Result<String, crate::rpc::RpcErr> {
+    use crate::rpc::RpcErr;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("ssh-keygen")
+        .args([
+            "-Y",
+            "sign",
+            "-f",
+            &key_path.to_string_lossy(),
+            "-n",
+            PRESENCE_NAMESPACE,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            RpcErr::new(
+                "presence_sign_failed",
+                11,
+                format!("cannot run `ssh-keygen -Y sign`: {e}"),
+            )
+        })?;
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.as_bytes()).map_err(|e| {
+            RpcErr::new(
+                "presence_sign_failed",
+                11,
+                format!("failed writing payload to ssh-keygen: {e}"),
+            )
+        })?;
+    }
+    let out = child.wait_with_output().map_err(|e| {
+        RpcErr::new(
+            "presence_sign_failed",
+            11,
+            format!("failed waiting for ssh-keygen: {e}"),
+        )
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(RpcErr::new(
+            "presence_sign_failed",
+            4,
+            format!("`ssh-keygen -Y sign` failed: {}", stderr.trim()),
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|_| {
+        RpcErr::new(
+            "presence_sign_failed",
+            11,
+            "ssh-keygen produced non-UTF-8 signature output",
+        )
+    })
+}
+
 /// Parsed `sk-ssh-ed25519@openssh.com` public key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkEd25519PublicKey {

@@ -1,10 +1,10 @@
 //! The persistent core. It owns every summon; the CLI and the observer are
 //! thin clients of its socket. Closing a client never stops work.
 
-mod agent_socket;
+pub mod agent_socket;
 mod assays;
 mod attune;
-pub(crate) mod audit;
+pub mod audit;
 mod drills;
 mod dataset;
 mod sandbox;
@@ -14,15 +14,15 @@ mod petitions;
 mod possessions;
 mod pools;
 mod presence;
-pub(crate) mod principal;
+pub mod principal;
 mod proposals;
 mod epitaphs;
 mod familiars;
 mod operators;
-pub(crate) mod org;
+pub mod org;
 mod signed;
 mod witness;
-pub(crate) mod pacts;
+pub mod pacts;
 mod reliquary;
 mod rites;
 mod sessions;
@@ -907,9 +907,22 @@ impl Core {
         Ok(core)
     }
 
-    #[cfg(test)]
-    pub(crate) fn clear_supervisor(&self) {
+    pub fn public_key(&self) -> crate::keys::PublicKey {
+        self.key.public()
+    }
+
+    #[doc(hidden)]
+    pub fn clear_supervisor(&self) {
         *self.supervisor.lock().unwrap() = None;
+    }
+
+    #[doc(hidden)]
+    pub fn set_supervisor(&self, kind: &str, unit: &str, user_unit: bool) {
+        *self.supervisor.lock().unwrap() = Some(Supervisor {
+            kind: kind.into(),
+            unit: unit.into(),
+            user_unit,
+        });
     }
 
     pub(super) fn note_storage_error(&self, msg: String) {
@@ -1654,7 +1667,7 @@ impl Core {
         Ok(json!({"summon": root, "requested": true}))
     }
 
-    pub(crate) fn dispatch(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value, RpcErr> {
+    pub fn dispatch(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
         #[cfg(test)]
         self.dispatch_principals
@@ -2080,7 +2093,7 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
     Ok(key)
 }
 
-pub(crate) fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcErr> {
+pub fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcErr> {
     if !paths.db().try_exists().map_err(|e| {
         RpcErr::storage(format!("cannot locate the state database: {e}"))
     })? {
@@ -3552,7 +3565,6 @@ pub(crate) mod repo_tests;
 #[cfg(test)]
 mod supervisor_tests {
     use super::*;
-    use crate::cli::core::{restart_core, stop_running_core, stop_running_core_with_warning};
 
     #[test]
     fn detects_systemd_supervisor_and_unit_from_env_and_cgroup() {
@@ -3642,95 +3654,5 @@ mod supervisor_tests {
         .unwrap();
         assert_eq!(ssh.kind, "unknown");
         assert_eq!(ssh.unit, "sshd.service");
-    }
-
-    #[test]
-    fn unknown_supervisor_allows_stop_with_warning_naming_unit() {
-        let dir = crate::store::test_support::TempDir::new("summonr-sup-unk");
-        let paths = Paths {
-            runtime: dir.join("run"),
-            state: dir.join("state"),
-            config: dir.join("config"),
-        };
-        let core = Core::open(paths.clone()).unwrap();
-        *core.supervisor.lock().unwrap() = Some(Supervisor {
-            kind: "unknown".into(),
-            unit: "app-kitty-1234.scope".into(),
-            user_unit: true,
-        });
-        let serving = core.clone();
-        let handle = std::thread::spawn(move || serving.serve());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        let ping = crate::rpc::Client::connect_existing(&paths).unwrap().call("ping", json!({})).unwrap();
-        assert_eq!(ping["supervisor"]["kind"], "unknown");
-        assert_eq!(ping["supervisor"]["unit"], "app-kitty-1234.scope");
-
-        // Stop succeeds and returns a warning naming the unit.
-        let (stopped, warning) = stop_running_core_with_warning(&paths).unwrap();
-        assert!(stopped);
-        let warning = warning.expect("expected warning for unknown supervisor");
-        assert!(warning.contains("unknown") && warning.contains("app-kitty-1234.scope"), "{warning}");
-        handle.join().unwrap().unwrap();
-    }
-
-    #[test]
-    fn supervised_core_refuses_stop_and_restart_and_reports_supervisor_in_ping() {
-        let dir = crate::store::test_support::TempDir::new("summonr-sup");
-        let paths = Paths {
-            runtime: dir.join("run"),
-            state: dir.join("state"),
-            config: dir.join("config"),
-        };
-        let core = Core::open(paths.clone()).unwrap();
-        *core.supervisor.lock().unwrap() = Some(Supervisor {
-            kind: "systemd".into(),
-            unit: "summonr-core.service".into(),
-            user_unit: false,
-        });
-        let serving = core.clone();
-        let handle = std::thread::spawn(move || serving.serve());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && std::os::unix::net::UnixStream::connect(paths.socket()).is_err() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        // `ping` (used by `core status`) reports the supervisor.
-        let ping = crate::rpc::Client::connect_existing(&paths).unwrap().call("ping", json!({})).unwrap();
-        assert_eq!(ping["supervisor"]["kind"], "systemd");
-        assert_eq!(ping["supervisor"]["unit"], "summonr-core.service");
-        assert_eq!(ping["supervisor"]["restart_command"], "sudo systemctl restart summonr-core");
-        assert_eq!(ping["supervisor"]["stop_command"], "sudo systemctl stop summonr-core");
-
-        // `core restart` refuses and prints the systemctl restart command; core stays running.
-        let err = restart_core(&paths).unwrap_err();
-        assert_eq!(err.code, "state_conflict");
-        assert_eq!(err.exit, 5);
-        assert!(err.message.contains("sudo systemctl restart summonr-core"), "{}", err.message);
-
-        // `core stop` refuses and prints the systemctl stop command; core stays running.
-        let err = stop_running_core(&paths).unwrap_err();
-        assert_eq!(err.code, "state_conflict");
-        assert_eq!(err.exit, 5);
-        assert!(err.message.contains("sudo systemctl stop summonr-core"), "{}", err.message);
-
-        // Direct RPC `shutdown` also refuses.
-        let err = crate::rpc::Client::connect_existing(&paths)
-            .unwrap()
-            .call("shutdown", json!({}))
-            .unwrap_err();
-        assert_eq!(err.code, "state_conflict");
-        assert!(err.message.contains("sudo systemctl restart summonr-core"), "{}", err.message);
-
-        // Core is still alive and answering pings.
-        assert!(crate::rpc::Client::connect_existing(&paths).unwrap().call("ping", json!({})).is_ok());
-
-        // Clear supervisor and stop cleanly so the test thread exits.
-        *core.supervisor.lock().unwrap() = None;
-        assert!(stop_running_core(&paths).unwrap());
-        handle.join().unwrap().unwrap();
     }
 }

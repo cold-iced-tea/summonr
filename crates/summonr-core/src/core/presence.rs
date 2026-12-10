@@ -1007,7 +1007,7 @@ mod tests {
     fn every_core_dispatch_method_is_classified() {
         let src = include_str!("../core.rs");
         let dispatch_start = src
-            .find("pub(crate) fn dispatch(")
+            .find("pub fn dispatch(")
             .expect("Core::dispatch must exist");
         let dispatch_body = &src[dispatch_start..];
         let match_start = dispatch_body
@@ -1501,7 +1501,7 @@ mod tests {
         let cli_line = |s: &str| {
             format!(
                 "presence required — {} — touch your key...",
-                crate::cli::output::sanitize_terminal_strict(s)
+                summonr_proto::util::sanitize_terminal_strict(s)
             )
         };
         assert_eq!(

@@ -534,7 +534,7 @@ fn witness_compare_detects_truncation_behind_witnessed_head() {
         "{wiped}"
     );
 
-    // Verify CLI `--json` exits non-zero (15) with an error envelope (`ok: false`).
+    // Verify live `witness_compare` over the RPC socket reports the wiped truncation.
     b.start_server();
     for _ in 0..200 {
         if std::os::unix::net::UnixStream::connect(b.core.paths.socket()).is_ok() {
@@ -542,16 +542,10 @@ fn witness_compare_detects_truncation_behind_witnessed_head() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let op = crate::grammar::parse(&[
-        "witness".into(),
-        "compare".into(),
-        "--live".into(),
-        "--json".into(),
-    ])
-    .unwrap();
     let mut client = crate::rpc::Client::connect(&b.core.paths).unwrap();
-    let exit_code = crate::cli::trust::witness_command(&op, &mut client);
-    assert_eq!(exit_code, 15);
+    let rpc_wiped = client.call("witness_compare", json!({"live": true})).unwrap();
+    assert_eq!(rpc_wiped["ok"], false, "{rpc_wiped}");
+    assert_eq!(rpc_wiped["truncated"], true, "{rpc_wiped}");
 
     stop(&[&a, &b]);
 }

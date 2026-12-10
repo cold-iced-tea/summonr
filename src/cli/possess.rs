@@ -1003,7 +1003,7 @@ mod tests {
 
     #[test]
     fn env_loader_sh_exports_special_chars_and_unlinks_file() {
-        let dir = crate::store::test_support::TempDir::new("summonr-possess-env-loader");
+        let dir = summonr_test_support::TempDir::new("summonr-possess-env-loader");
         let file = dir.join("staged.env");
         let val = "line1 'quoted' $(echo NO) `echo NO`\nline2";
         let script = format_env_script(&[("SUMMONR_TEST_LOADED".into(), val.into())]).unwrap();

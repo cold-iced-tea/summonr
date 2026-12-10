@@ -79,6 +79,22 @@ impl Proposal {
 pub fn error(e: rusqlite::Error) -> RpcErr {
     RpcErr::storage(e.to_string())
 }
+
+pub fn check_saved_rituals(paths: &crate::util::Paths) -> Result<Value, RpcErr> {
+    let db_path = paths.db();
+    if !db_path
+        .try_exists()
+        .map_err(|e| RpcErr::invalid(format!("cannot locate saved rituals: {e}")))?
+    {
+        return Ok(json!({"checked": 0, "invalid": []}));
+    }
+    let cfg = crate::util::load_config(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
+    let mut db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(error)?;
+    let tx = db.transaction().map_err(error)?;
+    let (checked, invalid) = Store::check_saved_rituals(&tx, &cfg)?;
+    Ok(json!({"checked": checked, "invalid": invalid}))
+}
 pub fn json_value(raw: Option<String>) -> rusqlite::Result<Value> {
     match raw {
         None => Ok(Value::Null),
@@ -106,6 +122,28 @@ impl Store {
         Self {
             connection: Mutex::new(connection),
         }
+    }
+
+    pub fn open_readonly(db_path: &std::path::Path) -> Result<Self, String> {
+        Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map(Self::new)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_saved_ritual(
+        &self,
+        name: &str,
+        version: Option<u32>,
+    ) -> Option<ritual::Resolved> {
+        let db = self.lock().ok()?;
+        let row: (u32, String, String) = db
+            .query_row(
+                "SELECT version,hash,def FROM rituals WHERE name=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1",
+                params![name, version],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()?;
+        Some((row.0, row.1, ritual::decode_stored(&row.2).ok()?))
     }
     /// Explicit transactions and migrations may borrow the connection; ordinary reads use named methods.
     pub(crate) fn lock(&self) -> LockResult<DbGuard<'_>> {

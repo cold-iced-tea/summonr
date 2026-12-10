@@ -885,7 +885,7 @@ impl Core {
 
 /// Offline verification of an exported compliance evidence bundle against an
 /// explicitly trusted core `PublicKey`.
-pub(crate) fn verify_evidence_bundle(
+pub fn verify_evidence_bundle(
     file: &str,
     trusted_key: &crate::keys::PublicKey,
 ) -> Result<Value, RpcErr> {

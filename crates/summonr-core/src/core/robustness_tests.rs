@@ -57,7 +57,7 @@ fn install(core: &Core) {
 }
 fn install_job_ritual(c: &Core, version: u32) {
     let mut def: Ritual =
-        serde_yaml::from_str(include_str!("../../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
+        serde_yaml::from_str(include_str!("../../../../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
     if version == 2 {
         def.ret.insert("total_minor".into(), json!(999));
     }
@@ -2333,7 +2333,7 @@ fn mcp_cold_start_checks_the_recorded_database_writer() {
     let db = Connection::open(paths.db()).unwrap();
     db.execute("UPDATE core_meta SET value='0.2.0-test' WHERE key='last_written_version'", []).unwrap();
     assert!(check_mcp_start_version(&paths, "0.2.0-test").is_ok());
-    let Err(error) = crate::cli::core::connect_mcp(&paths) else {
+    let Err(error) = crate::rpc::connect_mcp(&paths) else {
         panic!("MCP must refuse a cold start with a different writer");
     };
     assert_eq!(error.code, "core_version_mismatch");
@@ -2350,7 +2350,7 @@ fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
     let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
     let (temp, paths) = paths();
     let source = temp.join("receipt.yaml");
-    std::fs::write(&source, include_str!("../../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
+    std::fs::write(&source, include_str!("../../../../tests/fixtures/rituals/total-receipt.yaml")).unwrap();
     let core = Core::open(paths.clone()).unwrap();
     core.dispatch("inscribe", json!({"path": source})).unwrap();
     let raw = {
@@ -2367,7 +2367,7 @@ fn saved_ritual_check_reports_invalid_versions_without_rewriting_them() {
     };
     drop(core);
 
-    let checked = crate::cli::core::check_saved_rituals(&paths).unwrap();
+    let checked = crate::store::check_saved_rituals(&paths).unwrap();
     assert_eq!(checked["checked"], 2);
     assert_eq!(checked["invalid"][0]["source_path"], Value::Null);
     let receipt = &checked["invalid"][1];

@@ -131,7 +131,7 @@ pub fn serve_with(listener: TcpListener, paths: Paths, deadline: Duration) {
     serve_with_tls(listener, paths, deadline, None);
 }
 
-pub(crate) fn serve_tcp<F>(
+pub fn serve_tcp<F>(
     listener: TcpListener,
     tls: Option<Arc<rustls::ServerConfig>>,
     deadline: Duration,
@@ -172,7 +172,7 @@ pub fn serve_with_tls(
     });
 }
 
-pub(crate) fn write_json_response(
+pub fn write_json_response(
     stream: &mut impl Write,
     status: &str,
     body: &[u8],
@@ -197,9 +197,9 @@ fn respond(stream: &mut NetStream, status: &str, body: &str) {
 
 /// Reads that give each call only what is left of the request's deadline,
 /// so a client cannot hold a connection by trickling bytes.
-pub(crate) struct Deadline {
-    pub(crate) stream: NetStream,
-    pub(crate) until: std::time::Instant,
+pub struct Deadline {
+    pub stream: NetStream,
+    pub until: std::time::Instant,
 }
 
 impl Read for Deadline {
@@ -215,19 +215,19 @@ impl Read for Deadline {
     }
 }
 
-pub(crate) struct HttpHead {
-    pub(crate) method: String,
-    pub(crate) target: String,
-    pub(crate) content_length: Option<usize>,
-    pub(crate) host: Option<String>,
-    pub(crate) has_origin: bool,
-    pub(crate) authorization: Option<String>,
-    pub(crate) invalid: bool,
+pub struct HttpHead {
+    pub method: String,
+    pub target: String,
+    pub content_length: Option<usize>,
+    pub host: Option<String>,
+    pub has_origin: bool,
+    pub authorization: Option<String>,
+    pub invalid: bool,
 }
 
 /// Parse an HTTP/1.1 request line and headers without enforcing route, auth,
 /// or status-code precedence so callers keep their own HTTP boundary policy.
-pub(crate) fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHead> {
+pub fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHead> {
     let mut line = String::new();
     if reader.by_ref().take(8193).read_line(&mut line).unwrap_or(0) == 0 || line.len() > 8192 {
         return None;
@@ -294,7 +294,7 @@ pub(crate) fn read_http_head(reader: &mut BufReader<Deadline>) -> Option<HttpHea
     })
 }
 
-pub(crate) fn read_http_body(reader: &mut BufReader<Deadline>, len: usize) -> Option<Vec<u8>> {
+pub fn read_http_body(reader: &mut BufReader<Deadline>, len: usize) -> Option<Vec<u8>> {
     let mut body = vec![0u8; len];
     let mut filled = 0;
     while filled < len {
@@ -363,7 +363,7 @@ mod tests {
         let p = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
         let core = Core::open(p.clone()).unwrap();
         let _principal = crate::core::principal::PrincipalGuard::enter(crate::core::principal::PrincipalId::Owner);
-        let ritual = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rituals/total-receipt.yaml");
+        let ritual = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("tests/fixtures/rituals/total-receipt.yaml");
         core.dispatch("inscribe", json!({"path": ritual.to_str().unwrap()})).unwrap();
         core.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
         core.dispatch("familiar_allow", json!({"name": "alpha", "rituals": ["total-receipt"]})).unwrap();

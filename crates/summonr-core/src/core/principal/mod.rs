@@ -14,7 +14,7 @@ use crate::rpc::RpcErr;
 use std::cell::RefCell;
 use std::os::unix::net::UnixStream;
 
-pub(crate) use summonr_authority::principal::{
+pub use summonr_authority::principal::{
     Act, AuthErr, EffectivePrincipal, PrincipalId, PrincipalRow, VisibilityCheck,
 };
 pub(super) use summonr_authority::principal::normalize_grant;
@@ -71,19 +71,19 @@ pub(crate) fn current_counterparty_key() -> Option<PublicKey> {
 
 /// RAII guard that binds the current thread's `PrincipalId` for the lifetime
 /// of a request and restores the previous value on drop.
-pub(crate) struct PrincipalGuard {
+pub struct PrincipalGuard {
     prev: Option<PrincipalId>,
 }
 
 impl PrincipalGuard {
-    pub(crate) fn enter(principal: PrincipalId) -> Self {
+    pub fn enter(principal: PrincipalId) -> Self {
         #[cfg(test)]
         LAST_ENTERED_PRINCIPAL.with(|c| *c.borrow_mut() = Some(principal.clone()));
         let prev = CURRENT_PRINCIPAL.with(|c| c.borrow_mut().replace(principal));
         Self { prev }
     }
 
-    pub(crate) fn clear() -> Self {
+    pub fn clear() -> Self {
         let prev = CURRENT_PRINCIPAL.with(|c| c.borrow_mut().take());
         Self { prev }
     }

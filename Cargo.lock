@@ -719,24 +719,20 @@ name = "summonr"
 version = "0.5.0"
 dependencies = [
  "base64",
- "ed25519-dalek",
  "libc",
  "rand_core",
  "ring",
- "rusqlite",
- "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2",
  "summonr-authority",
  "summonr-backend",
+ "summonr-core",
  "summonr-proto",
  "summonr-reagents",
  "summonr-ritual",
  "summonr-test-support",
  "unicode-width",
- "ureq",
  "url",
 ]
 
@@ -770,6 +766,31 @@ dependencies = [
  "summonr-ritual",
  "summonr-test-support",
  "ureq",
+]
+
+[[package]]
+name = "summonr-core"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "libc",
+ "rand_core",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "summonr-authority",
+ "summonr-backend",
+ "summonr-proto",
+ "summonr-reagents",
+ "summonr-ritual",
+ "summonr-test-support",
+ "ureq",
+ "url",
 ]
 
 [[package]]

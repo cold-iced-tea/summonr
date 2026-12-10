@@ -1,5 +1,7 @@
 use crate::grammar::{self, Op, Style};
 use crate::rpc::{Client, RpcErr};
+pub(crate) use crate::rpc::{connect_cold, connect_core};
+pub(crate) use crate::store::check_saved_rituals;
 use crate::theme::{self, bold, paint, Ink};
 use crate::util::{Config, Paths};
 use crate::{core, finish, ritual, rubric, s, target};
@@ -19,19 +21,14 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let mut def = ritual::parse_definition(path, &text).map_err(RpcErr::invalid)?;
     let db = if paths.db().exists() {
         Some(
-            rusqlite::Connection::open_with_flags(
-                paths.db(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .map_err(|e| RpcErr::invalid(format!("cannot read saved dependencies: {e}")))?,
+            crate::store::Store::open_readonly(&paths.db())
+                .map_err(|e| RpcErr::invalid(format!("cannot read saved dependencies: {e}")))?,
         )
     } else {
         None
     };
     let resolve = |name: &str, version: Option<u32>| -> Option<ritual::Resolved> {
-        let db = db.as_ref()?;
-        let row: (u32,String,String) = db.query_row("SELECT version,hash,def FROM rituals WHERE name=?1 AND (?2 IS NULL OR version=?2) ORDER BY version DESC LIMIT 1",rusqlite::params![name,version], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok()?;
-        Some((row.0, row.1, ritual::decode_stored(&row.2).ok()?))
+        db.as_ref()?.resolve_saved_ritual(name, version)
     };
     ritual::prepare(
         &mut def,
@@ -57,19 +54,6 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
 
 
 
-pub(crate) fn check_saved_rituals(paths: &Paths) -> Result<Value, RpcErr> {
-    let db_path = paths.db();
-    if !db_path.try_exists().map_err(|e| RpcErr::invalid(format!("cannot locate saved rituals: {e}")))? {
-        return Ok(json!({"checked": 0, "invalid": []}));
-    }
-    let cfg = load_config(paths)?;
-    let mut db = rusqlite::Connection::open_with_flags(
-        db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ).map_err(crate::store::error)?;
-    let tx = db.transaction().map_err(crate::store::error)?;
-    let (checked, invalid) = crate::store::Store::check_saved_rituals(&tx, &cfg)?;
-    Ok(json!({"checked": checked, "invalid": invalid}))
-}
 
 /// Check if the running core reports a supervisor.
 /// - `kind == "systemd"`: refuse `core stop` / `core restart` with the `systemctl` command.
@@ -132,13 +116,6 @@ pub(crate) fn stop_running_core_with_warning(paths: &Paths) -> Result<(bool, Opt
 
 fn load_config(paths: &Paths) -> Result<Config, RpcErr> {
     crate::util::load_config(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))
-}
-
-fn core_lock_held(paths: &Paths) -> bool {
-    matches!(
-        crate::util::try_lock_file(&paths.state.join("core.lock"), false),
-        Ok(None)
-    )
 }
 
 /// Active possession context when the CLI is running inside a possessed session
@@ -235,76 +212,6 @@ pub(crate) fn command_label(op: &Op) -> String {
     }
 }
 
-/// Connect to the core, validating `config.yaml` once before autostart so
-/// config errors report `invalid_config` (exit 2) immediately, and waiting
-/// under one 5 s deadline when another core is already starting.
-pub(crate) fn connect_core(paths: &Paths) -> Result<Client, RpcErr> {
-    connect_core_inner(paths, false)
-}
-
-pub(crate) fn connect_mcp(paths: &Paths) -> Result<Client, RpcErr> {
-    connect_core_inner(paths, true)
-}
-
-fn connect_core_inner(paths: &Paths, mcp: bool) -> Result<Client, RpcErr> {
-    let client = if let Some(client) = Client::try_connect(paths) {
-        client
-    } else {
-        load_config(paths)?;
-        connect_cold_with_timeout(paths, std::time::Duration::from_secs(5), mcp)?
-    };
-    Client::check_core_version(paths);
-    client.with_signer_from_env(paths)
-}
-
-fn connect_cold(paths: &Paths) -> Result<Client, RpcErr> {
-    connect_cold_with_timeout(paths, std::time::Duration::from_secs(5), false)
-}
-
-fn connect_cold_with_timeout(
-    paths: &Paths,
-    timeout: std::time::Duration,
-    mcp: bool,
-) -> Result<Client, RpcErr> {
-    let sock = paths.socket();
-    let deadline = std::time::Instant::now() + timeout;
-    let _ = crate::util::ensure_private_dir(&paths.state);
-    // `core.lock` is acquired by the spawned `summonr core` child only after
-    // exec, so a separate `core.start.lock` serializes cold-start callers
-    // during the spawn window without blocking the child from taking `core.lock`.
-    let start_lock = paths.state.join("core.start.lock");
-    let mut start_guard = None;
-    while std::time::Instant::now() < deadline {
-        if let Some(client) = Client::try_connect(paths) {
-            return Ok(client);
-        }
-        if start_guard.is_none() {
-            if let Ok(Some(g)) = crate::util::try_lock_file(&start_lock, true) {
-                start_guard = Some(g);
-            }
-        }
-        if start_guard.is_some() && !core_lock_held(paths) {
-            if mcp {
-                core::check_mcp_start_version(paths, env!("CARGO_PKG_VERSION"))?;
-            }
-            return Client::spawn_and_connect(paths, deadline, mcp);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    if let Some(client) = Client::try_connect(paths) {
-        return Ok(client);
-    }
-    Err(RpcErr::new(
-        "backend_unavailable",
-        8,
-        format!(
-            "the core did not answer on {}; see {}",
-            sock.display(),
-            paths.state.join("core.log").display()
-        ),
-    ))
-}
-
 pub(crate) fn restart_core(paths: &Paths) -> Result<Value, RpcErr> {
     load_config(paths)?;
     let warning = check_supervisor(paths, "restart")?;
@@ -326,7 +233,7 @@ pub(crate) fn core_command(op: &Op, paths: &Paths) -> i32 {
             core::Core::open_mcp(paths.clone())
         } else {
             core::Core::open(paths.clone())
-        }.and_then(super::super::core::Core::serve) {
+        }.and_then(core::Core::serve) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("summonr core: {e}");
@@ -532,6 +439,7 @@ pub(crate) fn help(style: Style, all: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::connect_cold_with_timeout;
     use crate::util::new_id;
 
     fn familiar_allowed(line: &str) -> bool {

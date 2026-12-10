@@ -639,7 +639,7 @@ steps:
     let link: LinkFactory = Arc::new(move || {
         let key = crate::keys::load(&key_path).map_err(storage_err)?;
         let receiver = signing_core.clone();
-        Ok(Box::new(SignedLink::new(key, signing_core.key.public(),
+        Ok(Box::new(SignedLink::new(key, signing_core.public_key(),
             Box::new(move |frame| Ok(receiver.handle_signed(frame))),
         )))
     });

@@ -3,73 +3,16 @@
 
 use crate::grammar::Op;
 use crate::presence::{
-    self, EnrolledKey, PolicyLoad, PolicySource, PresencePolicy, SkEd25519PublicKey,
-    POLICY_PATH, PRESENCE_NAMESPACE,
+    self, sign_with_ssh_keygen, EnrolledKey, PolicyLoad, PolicySource, PresencePolicy,
+    SkEd25519PublicKey, POLICY_PATH, PRESENCE_NAMESPACE,
 };
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{bold, paint, Ink};
 use crate::{finish, row, rubric, s};
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-/// Sign `payload` with OpenSSH `ssh-keygen -Y sign -n summonr-presence-v1`.
-pub(crate) fn sign_with_ssh_keygen(key_path: &Path, payload: &str) -> Result<String, RpcErr> {
-    let mut child = Command::new("ssh-keygen")
-        .args([
-            "-Y",
-            "sign",
-            "-f",
-            &key_path.to_string_lossy(),
-            "-n",
-            PRESENCE_NAMESPACE,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            RpcErr::new(
-                "presence_sign_failed",
-                11,
-                format!("cannot run `ssh-keygen -Y sign`: {e}"),
-            )
-        })?;
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(payload.as_bytes()).map_err(|e| {
-            RpcErr::new(
-                "presence_sign_failed",
-                11,
-                format!("failed writing payload to ssh-keygen: {e}"),
-            )
-        })?;
-    }
-    let out = child.wait_with_output().map_err(|e| {
-        RpcErr::new(
-            "presence_sign_failed",
-            11,
-            format!("failed waiting for ssh-keygen: {e}"),
-        )
-    })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(RpcErr::new(
-            "presence_sign_failed",
-            4,
-            format!("`ssh-keygen -Y sign` failed: {}", stderr.trim()),
-        ));
-    }
-    String::from_utf8(out.stdout).map_err(|_| {
-        RpcErr::new(
-            "presence_sign_failed",
-            11,
-            "ssh-keygen produced non-UTF-8 signature output",
-        )
-    })
-}
+use std::process::Command;
 
 /// Handle offline root-helper subcommands (`reset`, `write-policy`) without
 /// connecting to or auto-starting a core.
