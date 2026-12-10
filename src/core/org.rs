@@ -27,10 +27,6 @@ struct OrgAdmit {
 #[serde(deny_unknown_fields)]
 struct OrgActivate {}
 
-fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
-}
-
 fn decode_charter(payload: &str, sig: &str) -> Result<Charter, RpcErr> {
     let mut val: Value = serde_json::from_str(payload)
         .map_err(|e| RpcErr::storage(format!("corrupt charter payload: {e}")))?;
@@ -165,7 +161,7 @@ impl Core {
     }
 
     pub(super) fn org_init(&self, p: Value) -> Result<Value, RpcErr> {
-        let OrgInit { root_key } = parse(p)?;
+        let OrgInit { root_key } = requests::decode_raw(p)?;
         let root_pub = PublicKey::parse(&root_key).map_err(RpcErr::invalid)?;
 
         let pinned_path = self.paths.config.join("root.pub");
@@ -244,7 +240,7 @@ impl Core {
     }
 
     pub(super) fn org_admit(&self, p: Value) -> Result<Value, RpcErr> {
-        let OrgAdmit { charter } = parse(p)?;
+        let OrgAdmit { charter } = requests::decode_raw(p)?;
         super::familiars::valid_name(&charter.name)?;
         if charter.name == "root" {
             return Err(RpcErr::invalid("`root` is reserved and cannot be chartered"));
@@ -541,7 +537,7 @@ impl Core {
     }
 
     pub(super) fn org_activate(&self, p: Value) -> Result<Value, RpcErr> {
-        let OrgActivate {} = parse(p)?;
+        let OrgActivate {} = requests::decode_raw(p)?;
         let activated = self.db.tx(|tx| {
             let status: String = tx
                 .query_row("SELECT status FROM org_state WHERE id=1", [], |r| r.get(0))

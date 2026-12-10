@@ -3,7 +3,8 @@
 //! Private keys only ever live in key files.
 use super::*;
 use crate::core::principal::{
-    key_conflict_in, principal_row_in, principal_upsert_in, PrincipalId, PrincipalRow,
+    key_conflict_in, principal_exists, principal_row_in, principal_upsert_in, LocalPrincipalSpec,
+    PrincipalId, PrincipalRow,
 };
 use crate::keys::{self, PublicKey};
 use crate::scope::{familiar_scope, LocalScope, Scope};
@@ -17,12 +18,6 @@ pub(super) fn not_for_familiar(caller: &str, kind: &str, name: &str) -> RpcErr {
     RpcErr::not_found(format!(
         "no {kind} `{name}` that familiar `{familiar}` may use: it isn't saved, or `{familiar}` isn't allowed to call it (the owner allows it with `summonr familiar allow {familiar} {name}`)"
     ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Named {
-    name: String,
 }
 
 #[derive(Deserialize)]
@@ -62,10 +57,6 @@ struct AddPeer {
     key: String,
 }
 
-fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
-}
-
 /// Names become file names, so they are kept to a small, safe alphabet.
 pub(crate) fn valid_name(name: &str) -> Result<(), RpcErr> {
     let ok = !name.is_empty()
@@ -97,95 +88,33 @@ fn combined_allow_list(scope: &Scope, local: &LocalScope) -> Vec<String> {
 }
 
 impl Core {
-    fn familiar_exists(&self, name: &str, key_id: &str) -> Result<bool, RpcErr> {
-        let id = format!("familiar:{name}");
-        let n: i64 = self.db.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
-            params![id, key_id],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    }
-
-    fn insert_familiar(
-        &self,
-        tx: &rusqlite::Transaction,
-        name: &str,
-        custody: &str,
-        key: &PublicKey,
-        action: &str,
-    ) -> Result<(), RpcErr> {
-        if let Some(reason) = key_conflict_in(tx, &key.id(), None)? {
-            return Err(RpcErr::conflict(reason));
-        }
-        let id = format!("familiar:{name}");
-        let exists: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM principals WHERE id=?1",
-            params![id],
-            |r| r.get(0),
-        )?;
-        if exists > 0 {
-            return Err(RpcErr::conflict(format!(
-                "a familiar named `{name}` already exists; names are never reused"
-            )));
-        }
+    pub(super) fn familiar_new(&self, request: Value) -> Result<Value, RpcErr> {
+        let requests::Named { name } = requests::decode_raw(request)?;
+        valid_name(&name)?;
+        let familiar_dir = self.paths.config.join("familiars");
+        let key_file_display = familiar_dir.join(format!("{name}.key"));
         let (scope, local_scope) = familiar_scope(Vec::new(), Vec::new(), Vec::new());
-        principal_upsert_in(
-            tx,
-            &PrincipalRow {
-                id,
-                kind: "familiar".into(),
-                parent: Some("owner".into()),
-                key: Some(key.text()),
-                key_id: Some(key.id()),
+        let (public, key_file) = self.create_local_principal_with_key(
+            LocalPrincipalSpec {
+                kind: "familiar",
+                name: &name,
+                key_dir: familiar_dir,
+                parent: "owner".into(),
                 scope,
                 local_scope,
                 template: None,
-                charter_name: None,
-                custody: Some(custody.to_string()),
-                created: now_ms(),
-                expires: None,
-                revoked: None,
+                custody: Some("local".into()),
+                audit_action: "familiar.new",
+                exists_err: format!(
+                    "a familiar named `{name}` already exists; names are never reused"
+                ),
+                key_file_exists_err: format!(
+                    "{} exists but is not registered as a familiar; move it away (or delete it if you are sure it is unused), then try again",
+                    key_file_display.display()
+                ),
             },
+            |pk| json!({"id": pk.id(), "kind": "local"}),
         )?;
-        self.audit_mutation(tx, action, name, json!({"id": key.id(), "kind": custody}))
-    }
-
-    pub(super) fn familiar_new(&self, request: Value) -> Result<Value, RpcErr> {
-        let Named { name } = parse(request)?;
-        valid_name(&name)?;
-        let familiar_dir = self.paths.config.join("familiars");
-        let key_file = familiar_dir.join(format!("{name}.key"));
-        if self.familiar_exists(&name, "")? {
-            return Err(RpcErr::conflict(format!(
-                "a familiar named `{name}` already exists; names are never reused"
-            )));
-        }
-        if key_file.exists() {
-            return Err(RpcErr::conflict(format!(
-                "{} exists but is not registered as a familiar; move it away (or delete it if you are sure it is unused), then try again",
-                key_file.display()
-            )));
-        }
-        let signing_key = keys::generate();
-        let staged_key = familiar_dir.join(format!(".{name}.key.{}", new_id("tmp")));
-        keys::save_new(&staged_key, &signing_key).map_err(RpcErr::storage)?;
-        let public = signing_key.public();
-        let mut linked = false;
-        let registered = self.db.tx(|tx| {
-            self.insert_familiar(tx, &name, "local", &public, "familiar.new")?;
-            std::fs::hard_link(&staged_key, &key_file).map_err(|e| {
-                RpcErr::storage(format!("cannot place key file {}: {e}", key_file.display()))
-            })?;
-            linked = true;
-            Ok(())
-        });
-        if registered.is_err() && linked {
-            let _ = std::fs::remove_file(&key_file);
-        }
-        let _ = std::fs::remove_file(&staged_key);
-        registered?;
-        self.invalidate_principal_cache();
         Ok(json!({
             "name": name,
             "key": public.text(),
@@ -195,16 +124,44 @@ impl Core {
     }
 
     pub(super) fn familiar_add(&self, p: Value) -> Result<Value, RpcErr> {
-        let AddKey { name, key } = parse(p)?;
+        let AddKey { name, key } = requests::decode_raw(p)?;
         valid_name(&name)?;
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        if self.familiar_exists(&name, &key.id())? {
-            return Err(RpcErr::conflict(format!(
-                "a familiar named `{name}` or with this key already exists; names and keys are never reused"
-            )));
-        }
+        let id = format!("familiar:{name}");
         self.db.tx(|tx| {
-            self.insert_familiar(tx, &name, "remote", &key, "familiar.add")
+            if principal_exists(tx, &id)? {
+                return Err(RpcErr::conflict(format!(
+                    "a familiar named `{name}` already exists; names are never reused"
+                )));
+            }
+            if let Some(reason) = key_conflict_in(tx, &key.id(), None)? {
+                return Err(RpcErr::conflict(reason));
+            }
+            let (scope, local_scope) = familiar_scope(Vec::new(), Vec::new(), Vec::new());
+            principal_upsert_in(
+                tx,
+                &PrincipalRow {
+                    id,
+                    kind: "familiar".into(),
+                    parent: Some("owner".into()),
+                    key: Some(key.text()),
+                    key_id: Some(key.id()),
+                    scope,
+                    local_scope,
+                    template: None,
+                    charter_name: None,
+                    custody: Some("remote".into()),
+                    created: now_ms(),
+                    expires: None,
+                    revoked: None,
+                },
+            )?;
+            self.audit_mutation(
+                tx,
+                "familiar.add",
+                &name,
+                json!({"id": key.id(), "kind": "remote"}),
+            )
         })?;
         self.invalidate_principal_cache();
         Ok(json!({"name": name, "id": key.id()}))
@@ -212,7 +169,7 @@ impl Core {
 
     /// Register a remote familiar from an offline-root-signed [`keys::FamiliarGrant`].
     pub(crate) fn familiar_register_grant(&self, params: Value) -> Result<Value, RpcErr> {
-        let RegisterGrant { grant, root_key } = parse(params)?;
+        let RegisterGrant { grant, root_key } = requests::decode_raw(params)?;
         let pinned_path = self.paths.config.join("root.pub");
         let pinned_pub = if pinned_path.exists() {
             let text = std::fs::read_to_string(&pinned_path)
@@ -246,11 +203,18 @@ impl Core {
             .verify(&root_pub, now_ms())
             .map_err(|e| RpcErr::new("not_authenticated", 4, e))?;
         valid_name(&grant.name)?;
-        if self.familiar_exists(&grant.name, &familiar_pub.id())? {
-            return Err(RpcErr::conflict(format!(
-                "a familiar named `{}` or with this key already exists; names and keys are never reused",
-                grant.name
-            )));
+        let id = format!("familiar:{}", grant.name);
+        {
+            let db = self.db.lock().unwrap();
+            if principal_exists(&db, &id)? {
+                return Err(RpcErr::conflict(format!(
+                    "a familiar named `{}` already exists; names are never reused",
+                    grant.name
+                )));
+            }
+            if let Some(reason) = key_conflict_in(&db, &familiar_pub.id(), None)? {
+                return Err(RpcErr::conflict(reason));
+            }
         }
         let mut pacts: Vec<String> = Vec::new();
         for pact in &grant.pacts {
@@ -282,15 +246,9 @@ impl Core {
         let (scope, local_scope) = familiar_scope(rituals, pacts, Vec::new());
         let allowed_view = combined_allow_list(&scope, &local_scope);
         self.db.tx(|tx| {
-            let id = format!("familiar:{}", grant.name);
-            let exists: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM principals WHERE id=?1 OR key_id=?2",
-                params![id, familiar_pub.id()],
-                |r| r.get(0),
-            )?;
-            if exists > 0 {
+            if principal_exists(tx, &id)? {
                 return Err(RpcErr::conflict(format!(
-                    "a familiar named `{}` or with this key already exists; names and keys are never reused",
+                    "a familiar named `{}` already exists; names are never reused",
                     grant.name
                 )));
             }
@@ -396,7 +354,7 @@ impl Core {
             rituals,
             pacts,
             providers,
-        } = parse(p)?;
+        } = requests::decode_raw(p)?;
         let mut resolved_pacts: Vec<String> = Vec::new();
         for pact in &pacts {
             if allow {
@@ -523,25 +481,14 @@ impl Core {
     }
 
     pub(super) fn familiar_revoke(&self, p: Value) -> Result<Value, RpcErr> {
-        let Named { name } = parse(p)?;
-        let id = format!("familiar:{name}");
-        self.db.tx(|tx| {
-            let n = tx.execute(
-                "UPDATE principals SET revoked=?2 WHERE id=?1 AND kind='familiar' AND revoked IS NULL",
-                params![id, now_ms()],
-            )?;
-            if n == 0 {
-                return Err(Self::no_familiar_err_in(tx, &name));
-            }
-            self.audit_mutation(tx, "familiar.revoke", &name, json!({"revoked": true}))?;
-            Ok(())
-        })?;
-        self.invalidate_principal_cache();
-        Ok(json!({"name": name, "revoked": true}))
+        let requests::Named { name } = requests::decode_raw(p)?;
+        self.revoke_principal("familiar", &name, "familiar.revoke", |tx| {
+            Self::no_familiar_err_in(tx, &name)
+        })
     }
 
     pub(super) fn peer_add(&self, p: Value) -> Result<Value, RpcErr> {
-        let AddPeer { name, url, key } = parse(p)?;
+        let AddPeer { name, url, key } = requests::decode_raw(p)?;
         valid_name(&name)?;
         if !(url.starts_with("http://") || url.starts_with("https://")) || url::Url::parse(&url).is_err() {
             return Err(RpcErr::invalid(format!("`{url}` is not an http:// or https:// URL")));
@@ -573,7 +520,7 @@ impl Core {
     }
 
     pub(super) fn peer_remove(&self, p: Value) -> Result<Value, RpcErr> {
-        let Named { name } = parse(p)?;
+        let requests::Named { name } = requests::decode_raw(p)?;
         self.db.tx(|tx| {
             let n = tx.execute("DELETE FROM peers WHERE name=?1", params![name])?;
             if n == 0 {

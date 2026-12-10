@@ -17,18 +17,6 @@ struct Accept {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Named {
-    name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Peer {
-    peer: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Head {
     seq: i64,
     #[serde(default)]
@@ -50,15 +38,11 @@ struct Submit {
     links: Vec<OfferedLink>,
 }
 
-fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
-}
-
 impl Core {
     // ------------------------------------------------------------ witness side
 
     pub(super) fn witness_accept(&self, p: Value) -> Result<Value, RpcErr> {
-        let Accept { name, key } = parse(p)?;
+        let Accept { name, key } = requests::decode_raw(p)?;
         super::familiars::valid_name(&name)?;
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
         self.db.tx(|tx| {
@@ -97,7 +81,7 @@ impl Core {
     }
 
     pub(super) fn witness_drop(&self, p: Value) -> Result<Value, RpcErr> {
-        let Named { name } = parse(p)?;
+        let requests::Named { name } = requests::decode_raw(p)?;
         self.db.tx(|tx| {
             let key_id: String = tx
                 .query_row(
@@ -145,7 +129,7 @@ impl Core {
                     None => json!({"seq": 0}),
                 })
             }
-            "witness_submit" => self.witness_submit(name, key, parse(params)?),
+            "witness_submit" => self.witness_submit(name, key, requests::decode_raw(params)?),
             other => Err(RpcErr::new("not_authorized", 4, format!("a ward may only submit to its witness, not call `{other}`"))),
         }
     }
@@ -238,7 +222,7 @@ impl Core {
     /// Submit this core's new links to pinned peer `peer` and keep its
     /// countersignature.
     pub(super) fn witness_to(&self, p: Value) -> Result<Value, RpcErr> {
-        let Peer { peer } = parse(p)?;
+        let requests::Peer { peer } = requests::decode_raw(p)?;
         let _one_at_a_time = self.witnessing.lock().unwrap();
         let (url, peer_key, mut link) = self.peer_link(&peer)?;
         let unreachable = |e: RpcErr| RpcErr::new(&e.code, e.exit, format!("witness `{peer}` ({url}): {}", e.message));
@@ -296,7 +280,7 @@ impl Core {
         struct Url {
             url: String,
         }
-        let Url { url } = parse(p)?;
+        let Url { url } = requests::decode_raw(p)?;
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(RpcErr::invalid(format!("`{url}` is not an http:// or https:// URL")));
         }
@@ -409,7 +393,7 @@ impl Core {
         let p: WitnessCompareParams = if params.is_null() {
             WitnessCompareParams::default()
         } else {
-            parse(params)?
+            requests::decode_raw(params)?
         };
 
         let explicit_peers = p.peers.is_some();

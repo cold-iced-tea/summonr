@@ -323,10 +323,6 @@ struct VerifyArgs {
     tsa_ca: Option<String>,
 }
 
-fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
-}
-
 /// One stored epitaph row.
 struct Row {
     seq: i64,
@@ -579,7 +575,7 @@ impl Core {
 
     pub(super) fn epitaph_get(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let Run { run } = parse(p)?;
+        let Run { run } = requests::decode_raw(p)?;
         let run = self.resolve_epitaph_run(
             &run,
             &who,
@@ -600,7 +596,7 @@ impl Core {
 
     pub(super) fn epitaph_reveal(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let Reveal { run, part } = parse(p)?;
+        let Reveal { run, part } = requests::decode_raw(p)?;
         let run = self.resolve_epitaph_run(
             &run,
             &who,
@@ -643,7 +639,7 @@ impl Core {
 
     pub(super) fn epitaph_export(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let Range { from, to } = parse(p)?;
+        let Range { from, to } = requests::decode_raw(p)?;
         if from < 1 || to < from {
             return Err(RpcErr::invalid("give a range FROM TO with 1 <= FROM <= TO"));
         }
@@ -751,7 +747,7 @@ impl Core {
     /// Generate a short Merkle inclusion proof for `run` against the current chain's Merkle root.
     pub(super) fn epitaph_prove(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let Run { run } = parse(p)?;
+        let Run { run } = requests::decode_raw(p)?;
         let run = self.resolve_epitaph_run(&run, &who, &format!("no epitaph for `{run}`"))?;
         let db = self.db.lock().unwrap();
         let all = rows(&db, "", &[])?;
@@ -774,7 +770,7 @@ impl Core {
 
     /// Check this core's whole chain against its key and its elegies.
     pub(super) fn chain_verify(&self, p: Value) -> Result<Value, RpcErr> {
-        let args: VerifyArgs = if p.as_object().is_some_and(serde_json::Map::is_empty) { VerifyArgs::default() } else { parse(p)? };
+        let args: VerifyArgs = if p.as_object().is_some_and(serde_json::Map::is_empty) { VerifyArgs::default() } else { requests::decode_raw(p)? };
         let key = self.key.public();
         // WAL gives the verifier one consistent read snapshot while runs continue writing.
         let mut reader =

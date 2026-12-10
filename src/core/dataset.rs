@@ -44,7 +44,7 @@ fn date_ms(db: &Connection, date: Option<&str>) -> Result<Option<i64>, RpcErr> {
 impl Core {
     pub(super) fn dataset_export(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let args: Export = serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
+        let args: Export = requests::decode_raw(p)?;
         if !args.file.is_absolute() || args.file.file_name().is_none() {
             return Err(RpcErr::invalid(
                 "dataset export requires an absolute local file path",
