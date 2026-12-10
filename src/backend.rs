@@ -448,14 +448,7 @@ fn resolve_protocol(backend: &str) -> Result<(Protocol, Option<String>), String>
     }
 }
 
-pub fn split_model(id: &str) -> Result<(&str, &str), String> {
-    match id.split_once('/') {
-        Some((b, m)) if !b.is_empty() && !m.is_empty() => Ok((b, m)),
-        _ => Err(format!(
-            "model `{id}` must be written backend/model, such as ollama/qwen3 or openai/gpt-4o-mini"
-        )),
-    }
-}
+pub use summonr_proto::util::{split_model, validate_settings};
 
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
     let timeout = timeout.unwrap_or(Duration::from_secs(1800));
@@ -961,20 +954,6 @@ fn http_chat(
     resp.constrained = schema_carried == "decoder";
     resp.provider_cost_microusd = provider_cost_microusd;
     Ok(resp)
-}
-
-pub fn validate_settings(settings: &BTreeMap<String, Value>) -> Result<(), String> {
-    crate::schema::check(
-        &json!({"type":"object","additionalProperties":false,"properties":{
-            "think":{"type":"boolean"},"temperature":{"type":"number","minimum":0},
-            "seed":{"type":"integer"},"num_predict":{"type":"integer","minimum":-2},
-            "max_tokens":{"type":"integer","minimum":1},
-            "num_ctx":{"type":"integer","minimum":1},"top_k":{"type":"integer","minimum":0},
-            "top_p":{"type":"number","minimum":0,"maximum":1}
-        }}),
-        &serde_json::to_value(settings).map_err(|e| e.to_string())?,
-        "settings",
-    )
 }
 
 #[derive(Clone, Copy)]

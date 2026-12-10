@@ -448,3 +448,25 @@ pub fn descend(mut v: Value, path: &[String], full: &[String]) -> Result<Value, 
     }
     Ok(v)
 }
+
+/// Parse and validate a `lot.draw` `distinct_by` expression (must reference only `item` or `index`).
+pub fn validate_distinct_by(expr_src: &str) -> Result<Expr, String> {
+    if expr_src.contains("${") {
+        return Err(
+            "`distinct_by` cannot contain `${...}`: write an expression over `item` (for example `item.family`)"
+                .into(),
+        );
+    }
+    let expr = parse_expr(expr_src)?;
+    let mut refs = Vec::new();
+    expr_refs(&expr, &mut refs);
+    for path in &refs {
+        if !matches!(path.first().map(String::as_str), Some("item" | "index")) {
+            return Err(format!(
+                "`distinct_by` references `{}`; only `item` and `index` are in scope",
+                path.join(".")
+            ));
+        }
+    }
+    Ok(expr)
+}

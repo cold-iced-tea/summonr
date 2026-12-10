@@ -1,0 +1,19 @@
+[package]
+name = "summonr-ritual"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+summonr-proto = { path = "../summonr-proto" }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+summonr-test-support = { path = "../summonr-test-support" }
+
+[lints]
+workspace = true

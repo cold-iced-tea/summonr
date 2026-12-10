@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 /// Cleanup time when a ritual does not set `mana.cleanup_time`.
 pub const DEFAULT_CLEANUP_MS: u64 = 30_000;
 /// The most `mana.cleanup_time` may ask for.
-pub const MAX_CLEANUP_MS: u64 = 600_000;
+pub use summonr_proto::util::MAX_CLEANUP_MS;
 
 pub struct Meter {
     limit_error: Option<String>,

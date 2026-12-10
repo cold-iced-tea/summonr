@@ -5,12 +5,12 @@ use super::*;
 /// The subset of JSON Schema that output contracts use: type, enum, required,
 /// properties, items.
 pub fn check_schema(schema: &Value, v: &Value, path: &str) -> Result<(), String> {
-    crate::schema::check(schema, v, path)
+    summonr_proto::schema::check(schema, v, path)
 }
 
 // --------------------------------------------------------------------- inputs
 
-pub(super) fn coerce(name: &str, decl: &InputDecl, raw: &Value) -> Result<Value, String> {
+pub fn coerce(name: &str, decl: &InputDecl, raw: &Value) -> Result<Value, String> {
     let bad = |want: &str| format!("input `{name}` must be {want}, found {raw}");
     let v = match (decl.ty.as_str(), raw) {
         ("integer", Value::Number(n)) if n.is_i64() || n.is_u64() => raw.clone(),
@@ -295,7 +295,7 @@ fn expand_schema_depth(v: Value, depth: usize) -> Result<Value, String> {
                     "type": "array",
                     "items": expand_schema_depth(item, depth + 1)?
                 }))
-            } else if crate::schema::nullable_type_pair(&arr).is_some() {
+            } else if summonr_proto::schema::nullable_type_pair(&arr).is_some() {
                 Ok(json!({"type": arr}))
             } else if arr.iter().all(serde_json::Value::is_string) {
                 Ok(json!({"type": "string", "enum": arr}))

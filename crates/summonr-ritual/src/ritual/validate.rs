@@ -1,9 +1,70 @@
 use super::*;
 use super::template::{scan_template, single_template_ref, TemplatePart};
 use super::inputs::coerce;
-use super::types::{closed_obj, coalesce_type, image_handle_type, list_of, nullable, operation_output_type};
+use super::types::{closed_obj, coalesce_type, image_handle_type, list_of, nullable};
+use summonr_proto::tool::{default_write_target_values, ToolMeta, ToolTargets, EXEC_EFFECT};
 
-type ToolMetaLookup<'a> = &'a dyn Fn(&str, &str) -> Option<crate::reagent::ToolMeta>;
+/// Read-only view of available tools and host configuration needed to
+/// statically validate a ritual definition without depending on live reagents,
+/// I/O, or runtime config types.
+pub trait ToolCatalog {
+    fn tool_meta(&self, reagent: &str, tool: &str) -> Option<ToolMeta>;
+
+    fn input_schema(&self, _op: &str) -> Option<Value> {
+        None
+    }
+
+    fn validate_arguments(&self, _op: &str, _args: &Value, _rendered: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn output_type(
+        &self,
+        _op: &str,
+        _args: Option<&BTreeMap<String, Value>>,
+        _arg_types: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        None
+    }
+
+    fn is_segment_target(&self, _op: &str, _arg_name: &str) -> bool {
+        false
+    }
+
+    fn write_target_values<'a>(
+        &self,
+        _op: &str,
+        spec: &ToolMeta,
+        args: &'a Value,
+    ) -> Vec<(String, &'a Value, bool)> {
+        default_write_target_values(spec, args)
+    }
+
+    fn can_bind(&self, _op: &str, _args: &Value) -> bool {
+        false
+    }
+
+    fn is_external_reagent(&self, _reagent: &str) -> bool {
+        false
+    }
+
+    fn petition_ttl_ms(&self) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
+    fn petition_ttl_raw(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// An empty catalog with no tools and no configured limits.
+pub struct EmptyCatalog;
+
+impl ToolCatalog for EmptyCatalog {
+    fn tool_meta(&self, _: &str, _: &str) -> Option<ToolMeta> {
+        None
+    }
+}
 
 // Bound the stack used by scoped validation across blocks and child rituals.
 const MAX_STEP_NESTING: u32 = 64;
@@ -15,8 +76,7 @@ struct Dependency {
 
 struct Validation<'a> {
     resolve: Resolver<'a>,
-    tools: ToolMetaLookup<'a>,
-    config: Option<&'a crate::util::Config>,
+    catalog: &'a dyn ToolCatalog,
     max_depth: u32,
     // Store one path back to a model per value so long chains need no
     // recursive traversal or copied paths during validation.
@@ -247,7 +307,7 @@ impl V<'_, '_> {
     }
 
     fn valid_segment_target_value(&self, op: &str, arg_name: &str, val: &Value) -> bool {
-        if !crate::reagent::is_segment_target(op, arg_name) {
+        if !self.context.catalog.is_segment_target(op, arg_name) {
             return false;
         }
         match val {
@@ -326,7 +386,7 @@ impl V<'_, '_> {
                     Some(f) => f.clone(),
                     None if closed => {
                         let known: Vec<&str> = fields.keys().map(String::as_str).collect();
-                        let hint = crate::util::did_you_mean(seg, known.iter().copied())
+                        let hint = summonr_proto::util::did_you_mean(seg, known.iter().copied())
                             .map(|s| format!("; did you mean `{s}`?"))
                             .unwrap_or_default();
                         self.errors.push(format!(
@@ -376,7 +436,7 @@ impl V<'_, '_> {
                         self.descend_type(base, &path[2..], path, at)
                     }
                     None => {
-                        let hint = crate::util::did_you_mean(n, self.def.inputs.keys().map(String::as_str))
+                        let hint = summonr_proto::util::did_you_mean(n, self.def.inputs.keys().map(String::as_str))
                             .map(|s| format!("; did you mean `{s}`?"))
                             .unwrap_or_default();
                         self.errors.push(format!(
@@ -446,7 +506,7 @@ impl V<'_, '_> {
                             }
                         },
                         None => {
-                            let hint = crate::util::did_you_mean(
+                            let hint = summonr_proto::util::did_you_mean(
                                 n,
                                 self.ids.iter().flat_map(|f| f.keys().map(String::as_str)),
                             )
@@ -976,7 +1036,7 @@ impl V<'_, '_> {
                 "step {at}: tool `{tool}` is not selected from reagent `{reagent}`"
             ));
         }
-        let Some(spec) = (self.context.tools)(reagent, tool) else {
+        let Some(spec) = self.context.catalog.tool_meta(reagent, tool) else {
             self.errors.push(format!(
                 "step {at}: reagent `{reagent}` has no tool `{tool}`"
             ));
@@ -998,13 +1058,13 @@ impl V<'_, '_> {
         }
         if op == "lot.draw" {
             if let Some(Value::String(expr_src)) = s.arguments.as_ref().and_then(|a| a.get("distinct_by")) {
-                if let Err(e) = crate::lot_reagent::validate_distinct_by(expr_src) {
+                if let Err(e) = super::validate_distinct_by(expr_src) {
                     self.errors.push(format!("step {at} arguments.distinct_by: {e}"));
                 }
             }
         }
         let mut coalesced = None;
-        let schema_opt = crate::reagent::input_schema(op);
+        let schema_opt = self.context.catalog.input_schema(op);
         let step_at = format!("step {at}");
         let skip_key = if matches!(op, "data.map" | "data.fold") {
             Some("arguments")
@@ -1033,7 +1093,7 @@ impl V<'_, '_> {
         }
         let args = serde_json::to_value(s.arguments.clone().unwrap_or_default()).unwrap();
         if schema_opt.is_some() {
-            if let Err(e) = crate::reagent::validate_arguments(op, &args, false) {
+            if let Err(e) = self.context.catalog.validate_arguments(op, &args, false) {
                 self.errors.push(format!("step {at}: {e}"));
             }
         }
@@ -1074,7 +1134,7 @@ impl V<'_, '_> {
                     if inner == "get" {
                         self.check_get_path(inner_args.get("path"), at);
                     }
-                    let inner_schema = crate::reagent::input_schema(&inner_op);
+                    let inner_schema = self.context.catalog.input_schema(&inner_op);
                     self.vars.push(("item".into(), elem_ty, None));
                     self.vars.push(("index".into(), Ty::Int, None));
                     if op == "data.fold" {
@@ -1098,9 +1158,9 @@ impl V<'_, '_> {
             }
         }
         if let Some(v) = &s.verify {
-            let obs_schema = crate::reagent::input_schema(&v.observe);
+            let obs_schema = self.context.catalog.input_schema(&v.observe);
             if obs_schema.is_some() {
-                if let Err(e) = crate::reagent::validate_arguments(
+                if let Err(e) = self.context.catalog.validate_arguments(
                     &v.observe,
                     &serde_json::to_value(&v.arguments).unwrap(),
                     false,
@@ -1115,7 +1175,11 @@ impl V<'_, '_> {
                 &format!("step {at} verify"),
                 None,
             );
-            let obs_out = operation_output_type(&v.observe, Some(&v.arguments), &obs_arg_types);
+            let obs_out = self
+                .context
+                .catalog
+                .output_type(&v.observe, Some(&v.arguments), &obs_arg_types)
+                .unwrap_or(Ty::Any);
             for (ek, eval) in &v.expect {
                 let actual = self.check_values(eval, &format!("step {at} verify"));
                 if let Ty::Obj { ref fields, closed } = obs_out {
@@ -1145,7 +1209,7 @@ impl V<'_, '_> {
                         .reagents
                         .get(vr)
                         .is_some_and(|d| d.select.iter().any(|t| t == vt));
-                    match (self.context.tools)(vr, vt) {
+                    match self.context.catalog.tool_meta(vr, vt) {
                         Some(spec) if spec.effect != "read" => self.errors.push(format!(
                             "step {at}: verify must observe with a read tool; `{}` is {}", v.observe, spec.effect
                         )),
@@ -1173,7 +1237,7 @@ impl V<'_, '_> {
         } else if !matches!(effect, "read" | "pure") {
             notes.push("not observed afterward; the tool's own report is the only evidence".into());
         }
-        if effect == crate::reagent::EXEC_EFFECT {
+        if effect == EXEC_EFFECT {
             notes.push("simulation and replay refuse this exec effect".into());
         }
         if op == "data.choose" {
@@ -1200,11 +1264,8 @@ impl V<'_, '_> {
                     "step {at}: unwarded write target (`open_target: true` / `unwarded_target: true`); write target may depend on model output"
                 ));
             } else {
-                if let crate::reagent::ToolTargets::Named(names) = &spec.targets {
-                    let is_external = self
-                        .context
-                        .config
-                        .is_some_and(|c| c.mcp_reagents.contains_key(reagent) || c.wasm_reagents.contains_key(reagent));
+                if let ToolTargets::Named(names) = &spec.targets {
+                    let is_external = self.context.catalog.is_external_reagent(reagent);
                     if is_external {
                         for target_name in names {
                             if let Some(props) = schema_opt.as_ref().and_then(|sc| sc["properties"].as_object()) {
@@ -1222,7 +1283,7 @@ impl V<'_, '_> {
                     }
                 }
                 for (arg_name, val, config_hint) in
-                    crate::reagent::write_target_values(self.context.config, op, &spec, &args)
+                    self.context.catalog.write_target_values(op, &spec, &args)
                 {
                     if self.valid_segment_target_value(op, &arg_name, val) {
                         continue;
@@ -1249,7 +1310,7 @@ impl V<'_, '_> {
                 }
             }
         }
-        let can_bind = crate::reagent::can_bind(self.context.config, op, &args);
+        let can_bind = self.context.catalog.can_bind(op, &args);
         if let Some(h) = &s.hold {
             if matches!(effect, "read" | "pure") {
                 self.errors.push(format!(
@@ -1293,13 +1354,13 @@ impl V<'_, '_> {
                     "step {at}: `petition_ttl` applies only to a step that can hold (`hold: true` or a boolean reference)"
                 ));
             }
-            match crate::util::parse_step_petition_ttl(raw) {
+            match summonr_proto::util::parse_step_petition_ttl(raw) {
                 Err(e) => self.errors.push(format!("step {at} petition_ttl: {e}")),
-                Ok(ttl) => match self.context.config.map(crate::util::Config::petition_ttl_ms).transpose() {
+                Ok(ttl) => match self.context.catalog.petition_ttl_ms() {
                     Err(e) => self.errors.push(format!("step {at} petition_ttl: {e}")),
-                    Ok(Some(Some(ceiling))) if ttl > ceiling => self.errors.push(format!(
+                    Ok(Some(ceiling)) if ttl > ceiling => self.errors.push(format!(
                         "step {at} petition_ttl: `{raw}` exceeds the configured global petition_ttl ceiling (`{}`)",
-                        self.context.config.and_then(|c| c.petition_ttl.as_deref()).unwrap_or_default()
+                        self.context.catalog.petition_ttl_raw().unwrap_or_default()
                     )),
                     Ok(_) => notes.push(format!("its petition expires {raw} after it is filed")),
                 },
@@ -1318,7 +1379,12 @@ impl V<'_, '_> {
             open_target: s.open_target,
             notes,
         });
-        coalesced.unwrap_or_else(|| operation_output_type(op, s.arguments.as_ref(), &arg_types))
+        coalesced.unwrap_or_else(|| {
+            self.context
+                .catalog
+                .output_type(op, s.arguments.as_ref(), &arg_types)
+                .unwrap_or(Ty::Any)
+        })
     }
 
     fn check_images(&mut self, images: &Images, at: &str) {
@@ -1388,7 +1454,7 @@ impl V<'_, '_> {
         }
         let mut seen = BTreeSet::new();
         for model in set {
-            if let Err(e) = crate::backend::split_model(model) {
+            if let Err(e) = summonr_proto::util::split_model(model) {
                 self.errors.push(format!("step {at}: `one_of`: {e}"));
             }
             if !seen.insert(model) {
@@ -1420,12 +1486,12 @@ impl V<'_, '_> {
         let m = s.model.as_ref().unwrap();
         let out_ty = match &m.schema {
             Some(schema) => {
-                if let Err(e) = crate::schema::validate(schema) {
+                if let Err(e) = summonr_proto::schema::validate(schema) {
                     self.errors.push(format!("step {at} schema: {e}"));
                     Ty::Any
                 } else {
                     if let Some(order) = &m.schema_order {
-                        if let Err(e) = crate::schema::validate_order(schema, order) {
+                        if let Err(e) = summonr_proto::schema::validate_order(schema, order) {
                             self.errors.push(format!("step {at} schema_order: {e}"));
                         }
                     }
@@ -1442,7 +1508,7 @@ impl V<'_, '_> {
         };
         let mut settings = self.def.settings.clone();
         settings.extend(m.settings.clone());
-        if let Err(e) = crate::backend::validate_settings(&settings) {
+        if let Err(e) = summonr_proto::util::validate_settings(&settings) {
             self.errors.push(format!("step {at} settings: {e}"));
         }
         let name = match &m.one_of {
@@ -1459,7 +1525,7 @@ impl V<'_, '_> {
                         self.errors.push(format!(
                             "step {at}: `name` cannot be a template (`{n}`); declare a closed set with `one_of` and pick from it with `choose`"
                         ));
-                    } else if let Err(e) = crate::backend::split_model(n) {
+                    } else if let Err(e) = summonr_proto::util::split_model(n) {
                         self.errors.push(format!("step {at}: `name`: {e}"));
                     }
                 } else if let Some(dm) = &self.def.model {
@@ -1467,7 +1533,7 @@ impl V<'_, '_> {
                         self.errors.push(format!(
                             "step {at}: ritual `model` cannot be a template (`{dm}`); declare a closed set with `one_of` and pick from it with `choose`"
                         ));
-                    } else if let Err(e) = crate::backend::split_model(dm) {
+                    } else if let Err(e) = summonr_proto::util::split_model(dm) {
                         self.errors.push(format!("step {at}: ritual `model`: {e}"));
                     }
                 }
@@ -1826,7 +1892,7 @@ fn validate_inner(
         ));
     }
     let expected_out = match &def.output_schema {
-        Some(schema) => match crate::schema::validate(schema) {
+        Some(schema) => match summonr_proto::schema::validate(schema) {
             Ok(()) => Some(Ty::from_schema(schema)),
             Err(e) => {
                 v.errors.push(format!("output_schema: {e}"));
@@ -1884,7 +1950,7 @@ fn validate_inner(
             ));
         }
         if let Some(schema) = &d.schema {
-            if let Err(e) = crate::schema::validate(schema) {
+            if let Err(e) = summonr_proto::schema::validate(schema) {
                 v.errors.push(format!("inputs.{name}.schema: {e}"));
             }
         }
@@ -1895,13 +1961,13 @@ fn validate_inner(
         }
     }
     if let Some(t) = &def.mana.time {
-        if let Err(e) = crate::util::parse_duration(t) {
+        if let Err(e) = summonr_proto::util::parse_duration(t) {
             v.errors.push(format!("mana time: {e}"));
         }
     }
     if let Some(t) = &def.mana.cleanup_time {
-        match crate::util::parse_duration(t) {
-            Ok(ms) if ms > crate::exec::MAX_CLEANUP_MS => {
+        match summonr_proto::util::parse_duration(t) {
+            Ok(ms) if ms > summonr_proto::util::MAX_CLEANUP_MS => {
                 v.errors.push(format!("mana cleanup_time: at most 10m, not {t}"));
             }
             Ok(_) if def.finally.is_empty() => {
@@ -1912,7 +1978,7 @@ fn validate_inner(
         }
     }
     if let Some(c) = &def.mana.cost {
-        if let Err(e) = crate::util::parse_cost_microusd(c) {
+        if let Err(e) = summonr_proto::util::parse_cost_microusd(c) {
             v.errors.push(format!("mana cost: {e}"));
         }
     }
@@ -2017,14 +2083,12 @@ fn validate_inner(
 fn validate_root(
     def: &Ritual,
     resolve: Resolver,
-    tools: ToolMetaLookup<'_>,
-    config: Option<&crate::util::Config>,
+    catalog: &dyn ToolCatalog,
     max_depth: u32,
 ) -> Result<Validated, Vec<String>> {
     let mut context = Validation {
         resolve,
-        tools,
-        config,
+        catalog,
         max_depth,
         dependencies: Vec::new(),
     };
@@ -2033,28 +2097,24 @@ fn validate_root(
 
 /// Static validation outcome: declared effects, non-fatal warnings, and
 /// statically inferred return field type labels.
+#[derive(Debug)]
 pub struct ValidationReport {
     pub effects: Vec<Effect>,
     pub warnings: Vec<String>,
     pub return_types: BTreeMap<String, String>,
 }
 
-/// Validate the complete definition before anything runs, returning every
-/// declared effect (including those of rituals it calls), any compile warnings,
-/// and statically inferred type labels for each field under `return:`.
-pub fn validate_ritual(
+/// Validate the complete definition against `catalog` before anything runs,
+/// returning every declared effect (including those of rituals it calls), any
+/// compile warnings, and statically inferred type labels for each field under
+/// `return:`.
+pub fn validate_with_catalog(
     def: &Ritual,
     resolve: Resolver,
-    cfg: Option<&crate::util::Config>,
+    catalog: &dyn ToolCatalog,
     max_depth: u32,
 ) -> Result<ValidationReport, Vec<String>> {
-    let validated = validate_root(
-        def,
-        resolve,
-        &|r, t| crate::reagent::tool_meta(cfg, r, t),
-        cfg,
-        max_depth,
-    )?;
+    let validated = validate_root(def, resolve, catalog, max_depth)?;
     let mut return_types = BTreeMap::new();
     if let Ty::Obj { fields, .. } = validated.return_type {
         for (k, t) in fields {
@@ -2066,52 +2126,6 @@ pub fn validate_ritual(
         warnings: validated.warnings,
         return_types,
     })
-}
-
-#[cfg(test)]
-pub fn validate(
-    def: &Ritual,
-    resolve: Resolver,
-    tools: &ToolLookup,
-    max_depth: u32,
-) -> Result<Vec<Effect>, Vec<String>> {
-    validate_root(def, resolve, &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from), None, max_depth)
-        .map(|validated| validated.effects)
-}
-
-#[cfg(test)]
-pub fn validate_with_warnings(
-    def: &Ritual,
-    resolve: Resolver,
-    tools: &ToolLookup,
-    max_depth: u32,
-) -> Result<(Vec<Effect>, Vec<String>), Vec<String>> {
-    validate_root(def, resolve, &|r, t| tools(r, t).map(crate::reagent::ToolMeta::from), None, max_depth)
-        .map(|validated| (validated.effects, validated.warnings))
-}
-
-#[cfg(test)]
-pub fn validate_with_cfg(
-    def: &Ritual,
-    resolve: Resolver,
-    cfg: &crate::util::Config,
-    max_depth: u32,
-) -> Result<Vec<Effect>, Vec<String>> {
-    validate_ritual(def, resolve, Some(cfg), max_depth).map(|report| report.effects)
-}
-
-#[cfg(test)]
-pub type ValidatedWithTypes = (Vec<Effect>, BTreeMap<String, String>, Vec<String>);
-
-#[cfg(test)]
-pub fn validate_with_return_types_cfg(
-    def: &Ritual,
-    resolve: Resolver,
-    cfg: &crate::util::Config,
-    max_depth: u32,
-) -> Result<ValidatedWithTypes, Vec<String>> {
-    validate_ritual(def, resolve, Some(cfg), max_depth)
-        .map(|report| (report.effects, report.return_types, report.warnings))
 }
 
 /// Every model a run of `def` could call: each model step's pinned name, or

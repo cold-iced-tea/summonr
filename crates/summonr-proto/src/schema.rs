@@ -1,8 +1,70 @@
 //! A deliberately specified JSON Schema subset, checked before execution.
 //! Unsupported assertions are errors, never silently ignored.
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
+
+/// Closed JSON Schema for a tool's object arguments (`additionalProperties: false`).
+pub fn object_schema(props: &[(&str, Value)], required: &[&str]) -> Value {
+    let mut map = Map::with_capacity(props.len());
+    for (k, v) in props {
+        map.insert((*k).to_string(), v.clone());
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(map),
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+/// Whether `v` contains a `${...}` template placeholder anywhere inside.
+pub fn contains_template(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains("${"),
+        Value::Array(a) => a.iter().any(contains_template),
+        Value::Object(m) => m.values().any(contains_template),
+        _ => false,
+    }
+}
+
+/// Validate tool arguments against `schema`. When `reject_templates` is true
+/// (after template rendering), checks the entire object against `schema`; when
+/// false (at compile time), validates required/known keys and checks every
+/// literal value while skipping values containing `${...}`. Also validates the
+/// nested `schema` argument for `data.parse_json`, `file.read_json`, and
+/// `http.get_json`.
+pub fn validate_arguments_against_schema(
+    op: &str,
+    schema: &Value,
+    arguments: &Value,
+    reject_templates: bool,
+) -> Result<(), String> {
+    if matches!(op, "data.parse_json" | "file.read_json" | "http.get_json") {
+        if let Some(s) = arguments.get("schema") {
+            validate(s)?;
+        }
+    }
+    if reject_templates {
+        return check(schema, arguments, "arguments");
+    }
+    let args = arguments.as_object().ok_or("arguments must be an object")?;
+    for name in schema["required"].as_array().unwrap() {
+        if !args.contains_key(name.as_str().unwrap()) {
+            return Err(format!("missing required argument {name}"));
+        }
+    }
+    for (name, v) in args {
+        let sub = schema["properties"]
+            .get(name)
+            .ok_or_else(|| format!("unknown argument {name}"))?;
+        if contains_template(v) {
+            continue;
+        }
+        check(sub, v, name)?;
+    }
+    Ok(())
+}
 
 const MAX_REF_DEPTH: usize = 32;
 const MAX_SCHEMA_NODES: usize = 10_000;

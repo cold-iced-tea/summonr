@@ -46,15 +46,7 @@ const TOOLS: &[ToolSpec] = &[
     .with_segments(&["path"])
     .bindable(),
 ];
-pub(crate) fn validate_root(root: &str) -> Result<(), String> {
-    if !Path::new(root).is_absolute()
-        || root.contains('\0')
-        || root.split('/').any(|x| x == ".." || x == ".")
-    {
-        return Err("file root must be an absolute directory without dot components".into());
-    }
-    Ok(())
-}
+pub(crate) use summonr_proto::util::validate_root;
 pub(crate) fn segments(path: &str) -> Result<Vec<&str>, Fail> {
     if path.contains('\0')
         || Path::new(path).is_absolute()

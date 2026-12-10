@@ -1,27 +1,19 @@
 //! Reagents: tool capabilities whose authority the core enforces outside the
 //! model. Built-ins provide pure data, scoped file/HTTP reads, and fixture mail.
 
-use crate::outcome::Outcome;
 use crate::records::Evidence;
 use crate::ritual::{closed_obj, nullable, Grant, Ty};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub(crate) const EXEC_EFFECT: &str = "exec";
-
-#[derive(Debug)]
-pub enum Fail {
-    Exhausted(String),
-    Cancelled,
-    Invalid(String),
-    Denied(String),
-    Failed(String),
-    Stale { current: Option<String>, message: String },
-    /// An effect was attempted but the runtime did not observe the expected
-    /// state afterward.
-    Unverified(String),
-}
+pub(crate) use summonr_proto::schema::object_schema;
+pub use summonr_proto::tool::{
+    default_write_target_values, external_tool_meta, Fail, ScopeKind, ToolMeta, ToolSpec,
+    EXEC_EFFECT,
+};
+#[allow(unused_imports)]
+pub use summonr_proto::tool::ToolTargets;
 
 /// A server reagent's error: `Cancelled` when the run was stopped under it.
 fn stopped_or_failed(e: String) -> Fail {
@@ -30,139 +22,6 @@ fn stopped_or_failed(e: String) -> Fail {
     } else {
         Fail::Failed(e)
     }
-}
-
-impl Fail {
-    pub fn outcome(&self) -> Outcome {
-        match self {
-            Fail::Exhausted(_) => Outcome::Exhausted,
-            Fail::Cancelled => Outcome::Cancelled,
-            Fail::Invalid(_) => Outcome::Invalid,
-            Fail::Denied(_) | Fail::Failed(_) | Fail::Stale { .. } => Outcome::Failed,
-            Fail::Unverified(_) => Outcome::Unverified,
-        }
-    }
-    pub fn message(&self) -> String {
-        match self {
-            Fail::Exhausted(what) => format!("mana exhausted: {what}"),
-            Fail::Cancelled => "cancelled by a caller".into(),
-            Fail::Invalid(m) => format!("invalid output: {m}"),
-            Fail::Denied(m) => format!("not authorized: {m}"),
-            Fail::Failed(m) => m.clone(),
-            Fail::Stale { message, .. } => message.clone(),
-            Fail::Unverified(m) => format!("not verified: {m}"),
-        }
-    }
-}
-
-/// Metadata used by validation, contracts and execution.
-#[derive(Clone, Copy, Debug)]
-pub struct ToolSpec {
-    pub reagent: &'static str,
-    pub name: &'static str,
-    pub effect: &'static str,
-    pub determinism: &'static str,
-    pub description: &'static str,
-    /// Target argument names for writing/exec tools; empty for read/pure tools.
-    pub targets: &'static [&'static str],
-    /// Subset of `targets` that accept a single `data.name_segment` inside a literal path template.
-    pub segment_targets: &'static [&'static str],
-    /// Whether this tool has a static target-binding adapter for held petitions.
-    pub bindable: bool,
-}
-
-impl ToolSpec {
-    pub const fn pure(reagent: &'static str, name: &'static str, description: &'static str) -> Self {
-        Self {
-            reagent,
-            name,
-            effect: "pure",
-            determinism: "deterministic",
-            description,
-            targets: &[],
-            segment_targets: &[],
-            bindable: false,
-        }
-    }
-
-    pub const fn read(reagent: &'static str, name: &'static str, description: &'static str) -> Self {
-        Self {
-            reagent,
-            name,
-            effect: "read",
-            determinism: "deterministic over live state",
-            description,
-            targets: &[],
-            segment_targets: &[],
-            bindable: false,
-        }
-    }
-
-    pub const fn write(
-        reagent: &'static str,
-        name: &'static str,
-        description: &'static str,
-        targets: &'static [&'static str],
-    ) -> Self {
-        Self {
-            reagent,
-            name,
-            effect: "write",
-            determinism: "deterministic over live state",
-            description,
-            targets,
-            segment_targets: &[],
-            bindable: false,
-        }
-    }
-
-    pub const fn idempotent_write(
-        reagent: &'static str,
-        name: &'static str,
-        description: &'static str,
-        targets: &'static [&'static str],
-    ) -> Self {
-        Self {
-            reagent,
-            name,
-            effect: "idempotent write",
-            determinism: "deterministic over live state",
-            description,
-            targets,
-            segment_targets: &[],
-            bindable: false,
-        }
-    }
-
-    pub const fn with_effect(mut self, effect: &'static str) -> Self {
-        self.effect = effect;
-        self
-    }
-
-    pub const fn with_determinism(mut self, determinism: &'static str) -> Self {
-        self.determinism = determinism;
-        self
-    }
-
-    pub const fn with_segments(mut self, segment_targets: &'static [&'static str]) -> Self {
-        self.segment_targets = segment_targets;
-        self
-    }
-
-    pub const fn bindable(mut self) -> Self {
-        self.bindable = true;
-        self
-    }
-}
-
-/// How a built-in reagent scopes its grants and maps step arguments to scope keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScopeKind {
-    None,
-    DirectoryRoot,
-    Origin,
-    Named(&'static str),
-    MailFolder,
 }
 
 const MAIL_TOOLS: &[ToolSpec] = &[
@@ -424,30 +283,6 @@ pub(crate) fn output_type(
     reagent(r)?.output_type(t, args, arg_types)
 }
 
-pub(crate) fn default_write_target_values<'a>(
-    spec: &ToolMeta,
-    args: &'a Value,
-) -> Vec<(String, &'a Value, bool)> {
-    let mut out = Vec::new();
-    match &spec.targets {
-        ToolTargets::Named(names) => {
-            for arg_name in names {
-                if let Some(v) = args.get(arg_name.as_str()) {
-                    out.push((arg_name.clone(), v, false));
-                }
-            }
-        }
-        ToolTargets::All => {
-            if let Some(map) = args.as_object() {
-                for (arg_name, v) in map {
-                    out.push((arg_name.clone(), v, true));
-                }
-            }
-        }
-    }
-    out
-}
-
 pub(crate) fn write_target_values<'a>(
     cfg: Option<&crate::util::Config>,
     op: &str,
@@ -465,68 +300,12 @@ pub(crate) fn write_target_values<'a>(
 pub fn all_tools() -> impl Iterator<Item = &'static ToolSpec> {
     REAGENTS.iter().flat_map(|r| r.tools())
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ToolTargets {
-    /// Specific top-level argument names that are write targets.
-    Named(Vec<String>),
-    /// Every argument is a target (safe default for undeclared MCP/Wasm writes).
-    All,
-}
-
-#[derive(Clone, Debug)]
-pub struct ToolMeta {
-    pub effect: &'static str,
-    pub determinism: &'static str,
-    pub targets: ToolTargets,
-}
-
-impl From<&'static ToolSpec> for ToolMeta {
-    fn from(s: &'static ToolSpec) -> Self {
-        Self {
-            effect: s.effect,
-            determinism: s.determinism,
-            targets: ToolTargets::Named(s.targets.iter().map(|&t| t.to_string()).collect()),
-        }
-    }
-}
 
 pub fn tool(reagent_name: &str, name: &str) -> Option<&'static ToolSpec> {
     reagent(reagent_name)?
         .tools()
         .iter()
         .find(|t| t.name == name)
-}
-
-fn external_tool_meta(
-    raw_effect: &str,
-    declared_targets: Option<&[String]>,
-    allow_pure: bool,
-) -> ToolMeta {
-    let (effect, determinism) = match raw_effect {
-        "pure" if allow_pure => ("pure", "deterministic"),
-        "read" => (
-            "read",
-            if allow_pure {
-                "deterministic over live state"
-            } else {
-                "external"
-            },
-        ),
-        _ => ("write", "external"),
-    };
-    let targets = if matches!(effect, "pure" | "read") {
-        ToolTargets::Named(Vec::new())
-    } else {
-        match declared_targets {
-            Some(list) => ToolTargets::Named(list.to_vec()),
-            None => ToolTargets::All,
-        }
-    };
-    ToolMeta {
-        effect,
-        determinism,
-        targets,
-    }
 }
 
 pub fn tool_meta(
@@ -580,19 +359,6 @@ pub fn input_schema(operation: &str) -> Option<Value> {
     let (r, t) = operation.split_once('.')?;
     reagent(r)?.schema(t)
 }
-/// Closed JSON Schema for a tool's object arguments (`additionalProperties: false`).
-pub(crate) fn object_schema(props: &[(&str, Value)], required: &[&str]) -> Value {
-    let mut map = serde_json::Map::with_capacity(props.len());
-    for (k, v) in props {
-        map.insert((*k).to_string(), v.clone());
-    }
-    json!({
-        "type": "object",
-        "properties": Value::Object(map),
-        "required": required,
-        "additionalProperties": false,
-    })
-}
 
 fn mail_schema(operation: &str) -> Option<Value> {
     let text = json!({"type":"string","minLength":1});
@@ -611,15 +377,6 @@ fn mail_schema(operation: &str) -> Option<Value> {
     })
 }
 
-fn contains_template(v: &Value) -> bool {
-    match v {
-        Value::String(s) => s.contains("${"),
-        Value::Array(a) => a.iter().any(contains_template),
-        Value::Object(m) => m.values().any(contains_template),
-        _ => false,
-    }
-}
-
 fn validate_arguments_with_limit(
     operation: &str,
     arguments: &Value,
@@ -628,14 +385,6 @@ fn validate_arguments_with_limit(
 ) -> Result<(), String> {
     if matches!(operation, "data.map" | "data.filter" | "data.fold") {
         crate::stdlib::validate_collection(operation, arguments)?;
-    }
-    if matches!(
-        operation,
-        "data.parse_json" | "file.read_json" | "http.get_json"
-    ) {
-        if let Some(s) = arguments.get("schema") {
-            crate::schema::validate(s)?;
-        }
     }
     let schema = match (data_limit, operation.strip_prefix("data.")) {
         (Some(limit), Some(tool)) => crate::stdlib::schema_with_limit(tool, limit),
@@ -647,25 +396,7 @@ fn validate_arguments_with_limit(
         // report the actual encoded size, ceiling, and owner-config guidance.
         crate::stdlib::check_bounds(arguments, limit)?;
     }
-    if rendered {
-        return crate::schema::check(&schema, arguments, "arguments");
-    }
-    let args = arguments.as_object().ok_or("arguments must be an object")?;
-    for name in schema["required"].as_array().unwrap() {
-        if !args.contains_key(name.as_str().unwrap()) {
-            return Err(format!("missing required argument {name}"));
-        }
-    }
-    for (name, v) in args {
-        let sub = schema["properties"]
-            .get(name)
-            .ok_or_else(|| format!("unknown argument {name}"))?;
-        if contains_template(v) {
-            continue;
-        }
-        crate::schema::check(sub, v, name)?;
-    }
-    Ok(())
+    crate::schema::validate_arguments_against_schema(operation, &schema, arguments, rendered)
 }
 
 /// Validate literal arguments at compilation; templates are checked after rendering.
@@ -2038,5 +1769,18 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_file(&outside).ok();
+    }
+
+    #[test]
+    fn builtin_scope_kind_matches_every_registered_reagent() {
+        for r in REAGENTS {
+            assert_eq!(
+                summonr_proto::tool::builtin_scope_kind(r.name()),
+                Some(r.scope_kind()),
+                "builtin_scope_kind drift for reagent `{}`",
+                r.name()
+            );
+        }
+        assert_eq!(summonr_proto::tool::builtin_scope_kind("unknown"), None);
     }
 }
