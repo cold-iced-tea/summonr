@@ -9,7 +9,7 @@ struct Spec {
     verb: &'static str,
     /// Usage in flag spelling, after `summonr `.
     usage: &'static str,
-    /// Flag names (as in `grammar::CLAUSES`, without the value) it accepts.
+    /// Flag names (as in `grammar::CLAUSE_DEFS`, without the value) it accepts.
     flags: &'static [&'static str],
     examples: &'static [&'static str],
     /// The fields of `data` in its JSON envelope.
@@ -541,21 +541,19 @@ fn spec(verb: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|s| s.verb == verb)
 }
 
-fn verb_row(verb: &str) -> Option<&'static (&'static str, &'static str, bool, &'static str)> {
-    grammar::VERBS.iter().find(|(r, _, _, _)| *r == verb)
+fn verb_row(verb: &str) -> Option<&'static grammar::VerbDef> {
+    grammar::verb_def(verb)
 }
 
 /// The clause rows for a command's flags, in its order.
-fn clause_rows(flags: &[&str]) -> Vec<&'static (&'static str, &'static str, &'static str)> {
-    // `--dry-run` is listed in CLAUSES as `run R --dry-run`.
-    const EXTRA: &[(&str, &str, &str)] = &[("rehearse R", "--dry-run", "Preview without executing")];
+fn clause_rows(flags: &[&str]) -> Vec<&'static grammar::ClauseDef> {
     flags
         .iter()
         .filter_map(|f| {
-            grammar::CLAUSES
+            let bare = f.strip_prefix("--")?;
+            grammar::CLAUSE_DEFS
                 .iter()
-                .chain(EXTRA)
-                .find(|(_, flag, _)| flag.split_whitespace().next() == Some(f))
+                .find(|c| c.is_documented() && c.flag == Some(bare))
         })
         .collect()
 }
@@ -566,7 +564,7 @@ pub(crate) struct CommandHelp {
     aliases: Vec<&'static str>,
     summary: &'static str,
     usage: String,
-    rows: Vec<&'static (&'static str, &'static str, &'static str)>,
+    rows: Vec<&'static grammar::ClauseDef>,
     examples: &'static [&'static str],
     exit_codes: std::collections::BTreeMap<i32, &'static str>,
     data: &'static [(&'static str, &'static str)],
@@ -574,24 +572,30 @@ pub(crate) struct CommandHelp {
 
 /// Resolve one command's help metadata (by canonical verb).
 pub(crate) fn resolve(verb: &str) -> Option<CommandHelp> {
-    let (keyword, plain, takes_target, summary) = verb_row(verb)?;
+    let verb_def = verb_row(verb)?;
     let sp = spec(verb);
     let rows = clause_rows(sp.map(|s| s.flags).unwrap_or(&["--json"]));
     let mut exit_codes: std::collections::BTreeMap<i32, &'static str> = COMMON_EXITS.iter().copied().collect();
     for (code, why) in sp.map(|s| s.exits).unwrap_or_default() {
         exit_codes.insert(*code, why);
     }
-    let command = if plain.is_empty() { *keyword } else { *plain };
-    let aliases = [*keyword, *plain].into_iter().filter(|a| !a.is_empty() && *a != command).collect();
+    let command = if verb_def.plain.is_empty() { verb_def.ritual } else { verb_def.plain };
+    let aliases = [verb_def.ritual, verb_def.plain]
+        .into_iter()
+        .filter(|a| !a.is_empty() && *a != command)
+        .collect();
     let usage = format!(
         "summonr {}",
         sp.map(|s| s.usage.to_string())
-            .unwrap_or_else(|| format!("{command}{} [--json]", if *takes_target { " TARGET" } else { "" }))
+            .unwrap_or_else(|| format!(
+                "{command}{} [--json]",
+                if verb_def.target.takes_target() { " TARGET" } else { "" }
+            ))
     );
     Some(CommandHelp {
         command,
         aliases,
-        summary,
+        summary: verb_def.summary,
         usage,
         rows,
         examples: sp.map(|s| s.examples).unwrap_or_default(),
@@ -608,10 +612,10 @@ impl CommandHelp {
             "aliases": self.aliases,
             "summary": self.summary,
             "usage": self.usage,
-            "flags": self.rows.iter().map(|(kw, flag, meaning)| json!({"flag": flag, "keyword": kw, "meaning": meaning}))
+            "flags": self.rows.iter().map(|c| json!({"flag": c.help_flag_doc(), "keyword": c.kw_doc, "meaning": c.meaning}))
                 .chain(GLOBAL_FLAGS.iter().map(|(flag, meaning)| json!({"flag": flag, "keyword": null, "meaning": meaning, "global": true})))
                 .collect::<Vec<_>>(),
-            "clauses": self.rows.iter().map(|(kw, _, _)| kw).collect::<Vec<_>>(),
+            "clauses": self.rows.iter().map(|c| c.kw_doc).collect::<Vec<_>>(),
             "examples": self.examples,
             "exit_codes": self.exit_codes.iter().map(|(c, why)| (c.to_string(), json!(why))).collect::<serde_json::Map<_, _>>(),
             "data_shape": (!self.data.is_empty()).then(|| {
@@ -636,12 +640,13 @@ impl CommandHelp {
         out.push(format!("usage: {}", self.usage));
         out.push(String::new());
         out.push("flags:".into());
-        for (kw, flag, meaning) in &self.rows {
+        for c in &self.rows {
+            let flag = c.help_flag_doc();
             let (lead, other) = match style {
-                Style::Keyword => (*kw, *flag),
-                Style::Flag => (*flag, *kw),
+                Style::Keyword => (c.kw_doc, flag),
+                Style::Flag => (flag, c.kw_doc),
             };
-            out.push(format!("  {lead:<22} {other:<20} {meaning}"));
+            out.push(format!("  {lead:<22} {other:<20} {}", c.meaning));
         }
         for (flag, meaning) in GLOBAL_FLAGS {
             out.push(format!("  {flag:<22} {:<20} {meaning}", ""));
@@ -680,8 +685,8 @@ mod tests {
 
     #[test]
     fn every_command_and_alias_takes_help() {
-        for (keyword, plain, _, _) in grammar::VERBS {
-            for name in [keyword, plain].into_iter().filter(|n| !n.is_empty()) {
+        for v in grammar::VERBS {
+            for name in [v.ritual, v.plain].into_iter().filter(|n| !n.is_empty()) {
                 for flag in ["--help", "-h"] {
                     let op = grammar::parse(&args(&format!("{name} {flag}"))).unwrap_or_else(|e| panic!("{name} {flag}: {e}"));
                     assert!(op.help, "{name} {flag}");
@@ -724,7 +729,7 @@ mod tests {
             for f in s.flags {
                 assert!(
                     clause_rows(&[f]).len() == 1,
-                    "{}: `{f}` is not in grammar::CLAUSES",
+                    "{}: `{f}` is not in grammar::CLAUSE_DEFS",
                     s.verb
                 );
             }

@@ -625,11 +625,12 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
             if json_out {
                 let verbs: Vec<Value> = grammar::VERBS
                     .iter()
-                    .map(|(r, p, _, m)| json!({"ritual": r, "plain": p, "meaning": m}))
+                    .map(|v| json!({"ritual": v.ritual, "plain": v.plain, "meaning": v.summary}))
                     .collect();
-                let clauses: Vec<Value> = grammar::CLAUSES
+                let clauses: Vec<Value> = grammar::CLAUSE_DEFS
                     .iter()
-                    .map(|(k, f, m)| json!({"keyword": k, "flag": f, "meaning": m}))
+                    .filter(|c| c.is_documented())
+                    .map(|c| json!({"keyword": c.kw_doc, "flag": c.flag_doc, "meaning": c.meaning}))
                     .collect();
                 return finish(Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commands": verbs, "clauses": clauses})), true, |_| {});
             }
