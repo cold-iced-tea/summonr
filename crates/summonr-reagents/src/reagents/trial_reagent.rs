@@ -19,7 +19,7 @@ const TOOLS: &[ToolSpec] = &[ToolSpec::write(
 .with_effect(reagent::EXEC_EFFECT)];
 
 /// The most a tail may hold, so it fits in a 1024-byte message with room for a prefix.
-pub(crate) const TAIL_BYTES: usize = 900;
+pub const TAIL_BYTES: usize = 900;
 
 /// How much of each stream is kept while the tests run.
 const KEEP_BYTES: usize = 64 * 1024;
@@ -28,7 +28,7 @@ const STDOUT_MARK: &str = "\n--- stdout ---\n";
 
 /// The last `n` lines, then at most the last `max` bytes of those, cut on a
 /// character boundary. The end of a test log is where the failure is.
-pub(crate) fn tail_within(text: &str, n: usize, max: usize) -> String {
+pub fn tail_within(text: &str, n: usize, max: usize) -> String {
     let joined = crate::util::tail_lines(text.trim_end(), n);
     let mut start = joined.len().saturating_sub(max);
     while !joined.is_char_boundary(start) {
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn trial_tail_keeps_output_order_and_stays_short() {
         let f = fixture();
-        std::fs::write(f.main().join("loud.sh"), crate::core::repo_tests::LOUD_FAILURE).unwrap();
+        std::fs::write(f.main().join("loud.sh"), summonr_test_support::LOUD_FAILURE).unwrap();
         let out = run(&f, Some("sh loud.sh"), None).unwrap();
         assert_eq!(out["code"], 101);
         let tail = out["tail"].as_str().unwrap();

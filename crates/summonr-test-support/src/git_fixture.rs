@@ -1,10 +1,10 @@
 //! Throwaway git repositories for tests: a bare `origin.git`, a clone `main`
 //! on master with one commit, and a worktree `wt-feature` on branch
 //! `feature` one commit ahead. Built with the real git, no network.
-use crate::store::test_support::TempDir;
-use crate::util::{Config, RepoConfig};
+use crate::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use summonr_proto::config::{Config, RepoConfig};
 
 pub struct Fixture {
     pub root: PathBuf,
@@ -35,7 +35,11 @@ pub fn sh(cwd: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .output()
         .expect("git is installed");
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -73,7 +77,19 @@ pub fn fixture_at(sub: &str) -> Fixture {
     let mut cfg = Config::default();
     cfg.repos.insert(
         "demo".into(),
-        RepoConfig { path: main.to_string_lossy().into_owned(), trunk: "master".into(), remote: "origin".into(), test: Some("true".into()), test_env: vec![], disposable: vec![], worktree_root: None },
+        RepoConfig {
+            path: main.to_string_lossy().into_owned(),
+            trunk: "master".into(),
+            remote: "origin".into(),
+            test: Some("true".into()),
+            test_env: vec![],
+            disposable: vec![],
+            worktree_root: None,
+        },
     );
-    Fixture { root, cfg, _temp: temp }
+    Fixture {
+        root,
+        cfg,
+        _temp: temp,
+    }
 }

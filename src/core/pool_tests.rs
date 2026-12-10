@@ -131,7 +131,7 @@ fn malformed_pools_fail_config_load() {
         let (_t, p) = paths();
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::write(p.config.join("config.yaml"), bad).unwrap();
-        let err = Config::load(&p).unwrap_err();
+        let err = crate::util::load_config(&p).unwrap_err();
         assert!(err.contains("pools") || err.contains("unknown field"), "{bad}: {err}");
     }
 }
@@ -510,7 +510,7 @@ fn pool_config_rejects_empty_budgets_and_bad_warn_at() {
         let (_t, p) = paths();
         std::fs::create_dir_all(&p.config).unwrap();
         std::fs::write(p.config.join("config.yaml"), bad).unwrap();
-        let err = Config::load(&p).unwrap_err();
+        let err = crate::util::load_config(&p).unwrap_err();
         assert!(err.contains("pools.p"), "{bad}: {err}");
     }
 }

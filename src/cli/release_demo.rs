@@ -129,7 +129,7 @@ fn seed_playground(dir: &Path) -> Result<(), RpcErr> {
 
 pub(super) fn command(op: &Op, configured_paths: &Paths) -> i32 {
     if op.model.is_none() && op.demo_repo.is_none() && op.since.is_none() {
-        if let Ok(config) = util::Config::load(configured_paths) {
+        if let Ok(config) = util::load_config(configured_paths) {
             if super::work::demo_model(None, &config).is_err() {
                 return super::tatqa_demo::command(op, configured_paths, false);
             }
@@ -159,7 +159,7 @@ pub(super) fn command(op: &Op, configured_paths: &Paths) -> i32 {
 
 fn run(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr> {
     let config =
-        util::Config::load(configured_paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
+        util::load_config(configured_paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
     let model = super::work::demo_model(op.model.as_deref(), &config)?;
     let (provider, _) = crate::backend::split_model(&model).map_err(RpcErr::invalid)?;
     let dir = match &op.demo_repo {

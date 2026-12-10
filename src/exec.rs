@@ -1275,7 +1275,7 @@ impl Run {
             &args,
             check.as_ref(),
             &auth,
-            self.io.as_ref(),
+            &self.io.as_ref(),
         ) {
             Ok((out, evidence)) => self.record_operation_ok(
                 sid, op, tool, effect, &args, check.as_ref(), would_hold,

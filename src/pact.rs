@@ -131,29 +131,7 @@ pub fn pact_id(t: &Terms) -> String {
     sha256_hex(terms_bytes(t).as_bytes())
 }
 
-/// The end of `date` (YYYY-MM-DD), UTC, in milliseconds.
-pub fn expires_ms(date: &str) -> Result<i64, String> {
-    let bad = || format!("`expires` must be a date such as 2027-11-16, found `{date}`");
-    let parts: Vec<&str> = date.split('-').collect();
-    let [ys, ms, ds] = parts.as_slice() else { return Err(bad()) };
-    if ys.len() != 4 || ms.len() != 2 || ds.len() != 2 {
-        return Err(bad());
-    }
-    let (y, m, d): (i64, i64, i64) = (ys.parse().map_err(|_| bad())?, ms.parse().map_err(|_| bad())?, ds.parse().map_err(|_| bad())?);
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let days_in = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !(1..=12).contains(&m) || d < 1 || d > days_in[(m - 1) as usize] || !(1970..=9999).contains(&y) {
-        return Err(bad());
-    }
-    // Days from the civil date (Howard Hinnant's algorithm), then the day's last millisecond.
-    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let doy = (153 * mm + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Ok((days + 1) * 86_400_000 - 1)
-}
+pub use summonr_proto::util::expires_ms;
 
 /// Problems with the terms' shape, before either side looks at its rituals.
 pub fn check_shape(t: &Terms) -> Vec<String> {

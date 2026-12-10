@@ -8,8 +8,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub struct Sight;
-pub(crate) const DEFAULT_MAX_BYTES: u64 = 10_485_760;
-pub(crate) const DEFAULT_MAX_PER_STEP: usize = 8;
+pub use summonr_proto::config::{
+    DEFAULT_SIGHT_MAX_BYTES as DEFAULT_MAX_BYTES,
+    DEFAULT_SIGHT_MAX_PER_STEP as DEFAULT_MAX_PER_STEP,
+};
 
 const TOOLS: &[ToolSpec] = &[ToolSpec::read(
     "sight",
@@ -19,7 +21,7 @@ const TOOLS: &[ToolSpec] = &[ToolSpec::read(
 
 /// The key a handle's issue puts in `Authority::selected`. Mail ids contain no
 /// `/` and roots always do, so the two kinds of key cannot collide.
-pub(crate) fn issue_key(handle: &Value) -> Option<String> {
+pub fn issue_key(handle: &Value) -> Option<String> {
     Some(format!(
         "sight:{}:{}/{}",
         handle.get("sha256")?.as_str()?,
@@ -34,7 +36,7 @@ fn unsupported() -> Fail {
 
 /// Identify an image by its magic bytes (never its extension) and read its
 /// dimensions from the header: `(mime, width, height)`.
-pub(crate) fn sniff(b: &[u8]) -> Result<(&'static str, u32, u32), Fail> {
+pub fn sniff(b: &[u8]) -> Result<(&'static str, u32, u32), Fail> {
     let be32 = |i: usize| b.get(i..i + 4).map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]));
     let le24 = |i: usize| b.get(i..i + 3).map(|x| u32::from(x[0]) | u32::from(x[1]) << 8 | u32::from(x[2]) << 16);
     let (mime, w, h) = if b.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -133,7 +135,7 @@ fn read_image_bytes(root: &str, path: &str, max: u64, auth: Option<&Authority>) 
 
 /// Reopen the file a handle names and return its bytes, provided they are
 /// still the bytes the handle was issued for.
-pub(crate) fn load_verified(handle: &Value, max_bytes: u64) -> Result<Vec<u8>, Fail> {
+pub fn load_verified(handle: &Value, max_bytes: u64) -> Result<Vec<u8>, Fail> {
     let field = |k: &str| {
         handle
             .get(k)
@@ -260,8 +262,8 @@ pub(crate) mod tests {
         0x0f, 0xd2, 0xe0, 0xff, 0xd2, 0x90, 0x00, 0x00,
     ];
 
-    fn tmp() -> crate::store::test_support::TempDir {
-        let d = crate::store::test_support::TempDir::new("summonr-sight");
+    fn tmp() -> summonr_test_support::TempDir {
+        let d = summonr_test_support::TempDir::new("summonr-sight");
         std::fs::create_dir_all(&d).unwrap();
         d
     }

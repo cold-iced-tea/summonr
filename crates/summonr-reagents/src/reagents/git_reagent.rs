@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 // Re-exported for callers outside `reagents/` (`cli/*`, `core/sandbox.rs`, `util.rs`).
-pub(crate) use crate::reagents::proc::{command, is_sensitive_env};
+pub use crate::reagents::proc::{command, is_sensitive_env};
 
 pub struct Git;
 

@@ -51,31 +51,7 @@ impl StepRecord {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "class")]
-pub enum Evidence {
-    #[serde(rename = "computed by the runtime")]
-    Computed { observed: Value },
-    #[serde(rename = "reported by the tool")]
-    Reported { observed: Value },
-    #[serde(rename = "observed by the runtime")]
-    Observed {
-        by: String,
-        observed: Value,
-        expected: Value,
-    },
-    /// The write was authorized but not performed.
-    #[serde(rename = "simulated by the runtime")]
-    Simulated { would: Value },
-}
-impl Evidence {
-    pub fn observation(&self) -> Option<(&str, &Value)> {
-        match self {
-            Self::Observed { by, observed, .. } => Some((by, observed)),
-            _ => None,
-        }
-    }
-}
+pub use summonr_proto::tool::Evidence;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum EffectRecord {

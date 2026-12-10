@@ -2,9 +2,46 @@
 //! across Summonr crates (no filesystem, SQLite, or HTTP client dependencies).
 
 use crate::outcome::Outcome;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const EXEC_EFFECT: &str = "exec";
+
+/// A verification with its references already resolved, so it can travel
+/// with a held operation and run when that operation is approved.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Check {
+    pub observe: String,
+    pub arguments: Value,
+    pub expect: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "class")]
+pub enum Evidence {
+    #[serde(rename = "computed by the runtime")]
+    Computed { observed: Value },
+    #[serde(rename = "reported by the tool")]
+    Reported { observed: Value },
+    #[serde(rename = "observed by the runtime")]
+    Observed {
+        by: String,
+        observed: Value,
+        expected: Value,
+    },
+    /// The write was authorized but not performed.
+    #[serde(rename = "simulated by the runtime")]
+    Simulated { would: Value },
+}
+
+impl Evidence {
+    pub fn observation(&self) -> Option<(&str, &Value)> {
+        match self {
+            Self::Observed { by, observed, .. } => Some((by, observed)),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Fail {

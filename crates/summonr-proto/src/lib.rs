@@ -2,6 +2,7 @@
 //! shared across Summonr crates (no filesystem, SQLite, or HTTP client dependencies).
 
 pub mod cancel;
+pub mod config;
 pub mod ipc_frame;
 pub mod outcome;
 pub mod schema;

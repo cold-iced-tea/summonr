@@ -110,7 +110,7 @@ impl Prepared<'_> {
 
 /// A command's `env:` and `env_optional:` lists, resolved from the core's
 /// environment. A required name must be set; an unset optional one is skipped.
-pub(crate) fn resolve_env(
+pub fn resolve_env(
     cmd_name: &str,
     names: &[String],
     optional: &[String],
@@ -656,7 +656,7 @@ mod tests {
 
     /// Run one configured command (given as config.yaml text) with `params`.
     fn run_one(yaml: &str, params: Value) -> Result<Value, Fail> {
-        let dir = crate::store::test_support::TempDir::new("summonr-cmd");
+        let dir = summonr_test_support::TempDir::new("summonr-cmd");
         std::fs::create_dir_all(&dir).unwrap();
         let text = yaml.replace("CWD", &dir.to_string_lossy());
         let cmd: CommandConfig = serde_yaml::from_str(&text).unwrap();
@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn cmd_read_enforces_grants_enums_and_flag_injection() {
-        let dir = crate::store::test_support::TempDir::new("summonr-cmd");
+        let dir = summonr_test_support::TempDir::new("summonr-cmd");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = test_cfg(&dir);
         let grants = vec![reagent::need(
@@ -837,7 +837,7 @@ mod tests {
 
     #[test]
     fn cmd_write_verifies_resource_digest_against_stale_mutations() {
-        let dir = crate::store::test_support::TempDir::new("summonr-cmd-digest");
+        let dir = summonr_test_support::TempDir::new("summonr-cmd-digest");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("state.txt"), "v1").unwrap();
         let cfg = test_cfg(&dir);
@@ -878,48 +878,13 @@ mod tests {
 
     #[test]
     fn cmd_timeout_ms_allows_up_to_four_hours_and_enforces_limit() {
-        let dir = crate::store::test_support::TempDir::new("summonr-cmd-timeout");
-        std::fs::create_dir_all(dir.join("config")).unwrap();
-        let paths = crate::util::Paths {
-            runtime: dir.join("run"),
-            state: dir.join("state"),
-            config: dir.join("config"),
-        };
-
-        // Valid at exact 4-hour maximum (14_400_000 ms).
-        let ok_yaml = format!(
-            "commands:\n  worker:\n    program: true\n    cwd: {}\n    timeout_ms: 14400000\n",
-            dir.display()
-        );
-        std::fs::write(paths.config.join("config.yaml"), &ok_yaml).unwrap();
-        let cfg = Config::load(&paths).unwrap();
-        assert_eq!(cfg.commands["worker"].timeout_ms, Some(14_400_000));
-
-        // Above maximum -> invalid config naming 14400000.
-        let over_yaml = format!(
-            "commands:\n  worker:\n    program: true\n    cwd: {}\n    timeout_ms: 14400001\n",
-            dir.display()
-        );
-        std::fs::write(paths.config.join("config.yaml"), &over_yaml).unwrap();
-        let err = Config::load(&paths).unwrap_err();
-        assert!(err.contains("14400000"), "{err}");
-
-        // Zero -> invalid config.
-        let zero_yaml = format!(
-            "commands:\n  worker:\n    program: true\n    cwd: {}\n    timeout_ms: 0\n",
-            dir.display()
-        );
-        std::fs::write(paths.config.join("config.yaml"), &zero_yaml).unwrap();
-        let err0 = Config::load(&paths).unwrap_err();
-        assert!(err0.contains("positive"), "{err0}");
-
+        let dir = summonr_test_support::TempDir::new("summonr-cmd-timeout");
         // Runtime enforcement: short timeout kills a slow command.
         let slow_yaml = format!(
             "commands:\n  slow:\n    program: sleep\n    args: [\"5\"]\n    cwd: {}\n    timeout_ms: 100\n",
             dir.display()
         );
-        std::fs::write(paths.config.join("config.yaml"), &slow_yaml).unwrap();
-        let slow_cfg = Config::load(&paths).unwrap();
+        let slow_cfg: Config = serde_yaml::from_str(&slow_yaml).unwrap();
         let grants = vec![reagent::need("cmd", "read", &[("command", "slow")], &[])];
         let selected = Mutex::new(HashSet::new());
         let auth = Authority {

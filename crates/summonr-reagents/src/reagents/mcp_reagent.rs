@@ -616,7 +616,7 @@ return:
         )
         .unwrap();
         let none = |_: &str, _: Option<u32>| None;
-        crate::ritual::validate_with_cfg(&def, &none, &cfg, 3).unwrap();
+        crate::reagent::validate_ritual(&def, &none, Some(&cfg), 3).unwrap();
     }
 
     #[test]
@@ -756,7 +756,7 @@ return:
             }
         });
 
-        let dir = crate::store::test_support::TempDir::new("summonr-mcp-tok");
+        let dir = summonr_test_support::TempDir::new("summonr-mcp-tok");
         let counter = dir.join("tok-count");
         let tok_script = dir.join("tok.sh");
         crate::util::write_executable(

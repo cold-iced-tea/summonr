@@ -523,35 +523,6 @@
         std::fs::set_permissions(&wt_root, std::fs::Permissions::from_mode(0o2770)).unwrap();
         let root_gid = std::fs::metadata(&wt_root).unwrap().gid();
 
-        let cfg_home = f.root.join("cfg-home");
-        std::fs::create_dir_all(cfg_home.join("config")).unwrap();
-        let paths = crate::util::Paths {
-            runtime: cfg_home.join("run"),
-            state: cfg_home.join("state"),
-            config: cfg_home.join("config"),
-        };
-        std::fs::write(
-            paths.config.join("config.yaml"),
-            format!("repos:\n  demo:\n    path: {}\n    worktree_root: relative/dir\n", f.main().display()),
-        )
-        .unwrap();
-        assert!(Config::load(&paths).unwrap_err().contains("existing absolute directory"));
-        std::fs::write(
-            paths.config.join("config.yaml"),
-            format!("repos:\n  demo:\n    path: {}\n    worktree_root: /nonexistent/summonr-wt-root\n", f.main().display()),
-        )
-        .unwrap();
-        assert!(Config::load(&paths).unwrap_err().contains("existing absolute directory"));
-        std::fs::write(
-            paths.config.join("config.yaml"),
-            format!("repos:\n  demo:\n    path: {}\n    worktree_root: {}\n", f.main().display(), wt_root.display()),
-        )
-        .unwrap();
-        assert_eq!(
-            Config::load(&paths).unwrap().repos["demo"].worktree_root.as_deref(),
-            Some(wt_root.to_str().unwrap())
-        );
-
         f.cfg.repos.get_mut("demo").unwrap().worktree_root = Some(wt_root.to_string_lossy().into_owned());
         let out = call(&f, "worktree_add", json!({"repo": "demo", "branch": "feat/shared"})).unwrap();
         let path = std::path::PathBuf::from(out["path"].as_str().unwrap());

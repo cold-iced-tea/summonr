@@ -4,11 +4,13 @@
 
 pub(crate) use summonr_authority::{charter, scope};
 pub(crate) use summonr_proto::{cancel, ipc_frame, outcome, schema, window_design};
-pub(crate) use summonr_ritual::{stdlib, touchstone};
+pub(crate) use summonr_reagents::{
+    cancellable_http, cmd_reagent, file_reagent, git_reagent, reagent, reagents, trial_reagent,
+};
+pub(crate) use summonr_ritual::touchstone;
 
 mod attune;
 mod backend;
-mod cancellable_http;
 mod command_backend;
 mod cassette;
 mod cli;
@@ -18,7 +20,7 @@ mod envelope;
 mod epitaph;
 mod exec;
 #[cfg(test)]
-mod git_fixture;
+pub(crate) use summonr_test_support::git_fixture;
 mod grammar;
 mod io;
 mod jobs;
@@ -29,8 +31,6 @@ mod mcp;
 mod pact;
 mod presence;
 mod plan;
-mod reagent;
-mod reagents;
 mod records;
 mod reliquary;
 mod requests;
@@ -43,17 +43,12 @@ mod tls;
 mod tsa;
 mod util;
 
-pub(crate) use reagents::{
-    cmd_reagent, colab_reagent, file_reagent, gh_reagent, git_reagent, http_reagent, lot_reagent, mcp_reagent,
-    sight_reagent, trial_reagent, wasm_reagent,
-};
-
 use grammar::{Op, Style};
 use rpc::RpcErr;
 use cli::output::count;
 use serde_json::{json, Value};
 use theme::{bold, paint, Ink};
-use util::{fmt_ago, fmt_dur, now_ms, Config, Paths};
+use util::{fmt_ago, fmt_dur, now_ms, Paths};
 
 fn main() {
     // Let a closed pipe end the process quietly, as other CLI tools do.
@@ -72,7 +67,7 @@ fn main() {
         }
         Err(e) => std::process::exit(finish(Err(e), wants_json, |_| {})),
     }
-    let paths = match Paths::resolve() {
+    let paths = match util::resolve_paths() {
         Ok(paths) => paths,
         Err(e) => std::process::exit(finish(Err(e), wants_json, |_| {})),
     };
@@ -110,7 +105,7 @@ fn main() {
     let style = if typed_flags {
         Style::Flag
     } else {
-        match Config::load(&paths).ok().and_then(|c| c.style).as_deref() {
+        match util::load_config(&paths).ok().and_then(|c| c.style).as_deref() {
             Some("flag") => Style::Flag,
             _ => Style::Keyword,
         }

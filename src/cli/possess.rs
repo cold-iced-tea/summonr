@@ -627,7 +627,7 @@ pub(crate) fn command(op: &Op, paths: &Paths, client: &mut Client) -> Result<i32
             }))
         }
         Some(familiar) => {
-            let cfg = Config::load(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
+            let cfg = crate::util::load_config(paths).map_err(|e| RpcErr::new("invalid_config", 2, e))?;
             let owner = current_username();
             run_possession(
                 familiar,

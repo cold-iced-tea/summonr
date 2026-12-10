@@ -768,7 +768,7 @@ impl Core {
         if mcp {
             check_mcp_start_version(&paths, env!("CARGO_PKG_VERSION")).map_err(|e| e.message)?;
         }
-        let cfg = Config::load(&paths)?;
+        let cfg = crate::util::load_config(&paths)?;
         let db_path = paths.db();
         if !db_path.exists() {
             let _ = std::fs::OpenOptions::new()

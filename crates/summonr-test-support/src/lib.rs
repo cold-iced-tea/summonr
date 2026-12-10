@@ -1,5 +1,7 @@
 //! Shared dev-only test helpers and fixtures for Summonr workspace crates.
 
+pub mod git_fixture;
+
 use std::fs;
 use std::ops::Deref;
 use std::os::unix::fs::DirBuilderExt;

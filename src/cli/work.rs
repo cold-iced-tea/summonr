@@ -651,7 +651,7 @@ fn run_boundary_demo(op: &Op, configured_paths: &Paths) -> Result<Value, RpcErr>
     use std::io::{self, Write};
     use std::os::unix::fs::DirBuilderExt;
 
-    let config = util::Config::load(configured_paths)
+    let config = util::load_config(configured_paths)
         .map_err(|e| RpcErr::new("invalid_config", 2, e))?;
     let model = demo_model(op.model.as_deref(), &config)?;
     let root = std::env::temp_dir().join(util::new_id("summonr-demo"));
