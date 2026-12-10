@@ -207,7 +207,7 @@ Read the book online at **https://cold-iced-tea.github.io/summonr/** (or in this
 5. **The eight schools — built today:**
    - **[Conjuration, the art of calling helpers](book/src/schools/conjuration/index.md)** — familiars, sessions, pacts, reliquaries, MCP/Wasm *(an always-on assistant is next)*.
    - **[Abjuration, the study of wards](book/src/schools/abjuration/index.md)** — grants, petitions, mana, fences, RBAC, org charters, agent isolation.
-   - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — desktop, `follow`, audit log, chain marks, `verify`.
+   - **[Divination, the art of seeing](book/src/schools/divination/index.md)** — `summonr-panels`, `follow`, audit log, chain marks, `verify`.
    - **[Necromancy, the art of raising the dead](book/src/schools/necromancy/index.md)** — records, receipts, cassettes/replay, `revive`/`recast`, `glean`, `exhume`.
    - **[Alchemy, the craft of testing and refining](book/src/schools/alchemy/index.md)** — `compile`, drills, assays, experiments (`sweep`/`judge`/`weigh`), `attune`.
 6. **The eight schools — next:**

@@ -1,6 +1,6 @@
 # Contributing: architecture, source map, and tests
 
-Summonr is a single Rust binary (edition 2021, Rust 1.88+, bundled SQLite) plus an optional GPUI desktop crate under `desktop/`.
+Summonr is a single Rust binary (edition 2021, Rust 1.88+, bundled SQLite) plus an optional GPUI panels workspace under `panels/`.
 
 ## Architecture overview
 
@@ -8,7 +8,7 @@ Summonr is a single Rust binary (edition 2021, Rust 1.88+, bundled SQLite) plus 
 2. **Ritual language (`src/ritual/*`, `src/stdlib.rs`, `src/schema.rs`):** offline parser, static type-checker, expression evaluator, template engine, JSON Schema validator, `mana.requests: 0` reachability checker, and pure `data.*` standard library.
 3. **Execution engine (`src/exec.rs`, `src/backend.rs`, `src/command_backend.rs`, `src/cassette.rs`):** executes steps, `each`, `if`, `retry`, `fallback`, `finally`, child rituals, mana metering, cassette recording/replay, and model backend adapters (Ollama, OpenAI-compatible, Anthropic, `kind: command`).
 4. **Reagents (`src/reagent.rs`, `src/reagents/*`):** scoped tool dispatch, grant matching (`src/scope.rs`), target digesting, and write fences.
-5. **Clients (`src/main.rs`, `src/cli/*`, `src/mcp.rs`, `desktop/`):** thin CLI, MCP stdio/HTTP server, and GPUI desktop client.
+5. **Clients (`src/main.rs`, `src/cli/*`, `src/mcp.rs`, `panels/`):** thin CLI, MCP stdio/HTTP server, and standalone GPUI panels client (`summonr-panels`).
 
 ## Source map
 
@@ -21,7 +21,7 @@ Summonr is a single Rust binary (edition 2021, Rust 1.88+, bundled SQLite) plus 
 | `src/exec.rs`, `src/backend.rs`, `src/command_backend.rs` | Step execution, mana enforcement, model backends, cancellation (`src/cancel.rs`, `src/cancellable_http.rs`) |
 | `src/core.rs`, `src/core/` | SQLite schema, startup integrity verification (`audit.rs`), receipts (`epitaphs.rs`), petitions (`petitions.rs`), proposals (`proposals.rs`), RBAC (`operators.rs`, `rbac.rs`), org tree (`org.rs`, `src/charter.rs`), familiars (`familiars.rs`), sessions (`sessions.rs`), jobs (`job_service.rs`, `src/jobs.rs`), rites (`rites.rs`, `src/rite.rs`), pacts (`pacts/`, `src/pact.rs`), reliquary (`reliquary.rs`, `src/reliquary.rs`), assays/drills/experiments (`assays.rs`, `drills.rs`, `experiments.rs`), attune (`attune.rs`, `src/attune.rs`), witnesses (`witness.rs`, `src/tsa.rs`) |
 | `src/mcp.rs` | MCP stdio and Streamable HTTP server (20 built-in tools + `ritual_<name>`), familiar Ed25519 signing, OAuth 2.1 verification |
-| `desktop/` | Optional GPUI desktop client (separate `Cargo.lock`) |
+| `panels/` | Optional GPUI panels workspace (`panels-model` + `summonr-panels`, separate `Cargo.lock`) |
 
 ## Running tests and verification scripts
 
@@ -40,8 +40,9 @@ python3 -B scripts/check_reference_ops.py
 # Build the book (requires mdbook)
 mdbook build book
 
-# Build the optional GPUI desktop client
-cargo build --manifest-path desktop/Cargo.toml --locked
+# Test and build the optional GPUI panels workspace
+cargo test --manifest-path panels/Cargo.toml -p panels-model --locked
+cargo build --manifest-path panels/Cargo.toml --locked
 ```
 
 Always use a temporary `SUMMONR_HOME` (`export SUMMONR_HOME="$(mktemp -d)"`) when running manual CLI checks so your personal grimoire is untouched.

@@ -85,4 +85,4 @@ summonr-panels circle --demo
 
 Set `SUMMONR_REDUCED_MOTION=1` to freeze all animation; souls then do not fall, and embers appear where they rest.
 
-Next: [Desktop client](desktop.md) · [Audit log and evidence](audit-and-evidence.md) · Back to [Divination, the art of seeing](index.md).
+Next: [Audit log and evidence](audit-and-evidence.md) · Back to [Divination, the art of seeing](index.md).
