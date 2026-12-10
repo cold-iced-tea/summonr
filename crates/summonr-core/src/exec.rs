@@ -261,6 +261,13 @@ pub struct Frame {
     /// True while executing inside a branch or loop chosen by something
     /// that depends on an abstention.
     pub abstain_control: bool,
+    /// Set once a step in this frame has read something that depends on an
+    /// abstention, and never cleared: whether a later step runs at all then
+    /// depends on it too (the reading step could have failed or stopped).
+    pub abstain_sticky: bool,
+    /// A step abstained here and left no `abstained` step record (a child
+    /// or fallback that abstained and then failed): no condition can name it.
+    pub abstain_unrecorded: bool,
     /// True inside the `unknown:` branch of an `if` that read every step
     /// which abstained in this frame: a write there is held, not denied.
     pub unknown_branch: bool,
@@ -313,7 +320,7 @@ impl Scope {
     }
 
     pub(crate) fn is_abstain_control(&self) -> bool {
-        self.frames.iter().any(|f| f.abstain_control)
+        self.frames.iter().any(|f| f.abstain_control || f.abstain_sticky)
     }
 
     /// Whether a reference depends on an abstention: the abstain mark.
@@ -983,6 +990,7 @@ impl Run {
                 if !scope.frames[0].steps.is_empty() && may_abstain(&steps) {
                     let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
                     scope.frames[0].abstain_steps.extend(restored);
+                    scope.frames[0].abstain_sticky = true;
                     self.mark_abstain_work();
                 }
                 let ran = self.run_steps(&steps, &mut scope).and_then(|_| self.check_live());
@@ -1278,7 +1286,9 @@ impl Run {
                         // Recorded where it happens: a fallback that
                         // abstains and then fails still abstained.
                         if frame.abstained {
-                            scope.frames.last_mut().unwrap().note_abstained();
+                            let parent = scope.frames.last_mut().unwrap();
+                            parent.note_abstained();
+                            parent.abstain_unrecorded |= ran.is_err();
                         }
                         ran?;
                         let last_out = fallback
@@ -1399,6 +1409,7 @@ impl Run {
                     if (step_abstain || fallback_abstain || abstained) && !id.is_empty() {
                         frame.abstain_steps.insert(id.clone());
                     }
+                    frame.abstain_sticky |= step_abstain || fallback_abstain;
                     let mut rec = if abstained {
                         // Its output came from a fallback that abstained.
                         StepRecord::new(StepStatus::Abstained, kind, Value::Null)
@@ -1439,11 +1450,13 @@ impl Run {
                             frame.abstain_steps.insert(id.clone());
                         }
                     }
+                    frame.abstain_sticky |= step_abstain || fallback_abstain;
                     frame.steps.insert(id, abstainable_record(abstained, StepKind::Model, out));
                 }
                 Step::Ritual(s) => {
                     let work_before = self.model_work_count();
                     let abstain_before = self.abstain_work_count();
+                    let marked_call = s.arguments.values().any(|raw| scope.value_is_abstain_marked(raw));
                     let called = self.child(s, step_idx, scope);
                     // A child that did abstain-dependent work, whatever it
                     // ended as, or that was called from marked control or
@@ -1451,6 +1464,7 @@ impl Run {
                     if self.abstain_work_count() != abstain_before && !id.is_empty() {
                         scope.frames.last_mut().unwrap().abstain_steps.insert(id.clone());
                     }
+                    scope.frames.last_mut().unwrap().abstain_sticky |= marked_call;
                     let (out, abstained, child_tainted) = called?;
                     // A child that consulted a model depends on it in its
                     // status too (it may have abstained), whatever it returned.
@@ -1523,7 +1537,7 @@ impl Run {
                     // In the `unknown:` branch of a condition that read
                     // every step which abstained in this frame, a write is
                     // held for the owner instead of denied.
-                    let reads_every_abstention = selected == "unknown" && {
+                    let reads_every_abstention = selected == "unknown" && !scope.frames.last().unwrap().abstain_unrecorded && {
                         let mut refs = Vec::new();
                         ritual::expr_refs(&s.condition, &mut refs);
                         scope.frames.last().unwrap().steps.iter().filter(|(_, r)| r.status == StepStatus::Abstained).all(|(sid, _)| {
@@ -1539,6 +1553,9 @@ impl Run {
                     let frame = scope.frames.last_mut().unwrap();
                     frame.control_tainted = prev_taint;
                     frame.abstain_control = prev_abstain;
+                    // Whether anything after this `if` runs depends on the
+                    // condition too: a branch can fail or stop the frame.
+                    frame.abstain_sticky |= cond_abstain;
                     // A step that abstained inside the branch ended it early.
                     frame.unknown_branch &= prev_unknown;
                     branch_res?;
@@ -2527,7 +2544,9 @@ impl Run {
                 .filter(|(_, raw)| scope.is_abstain_control() || scope.value_is_abstain_marked(raw))
                 .map(|(k, _)| k.clone())
                 .collect(),
-            abstain_control: scope.is_abstain_control(),
+            // A marked argument marks the whole child run: what it does with
+            // the value (an assertion, a branch) decides which writes run.
+            abstain_control: scope.is_abstain_control() || s.arguments.values().any(|raw| scope.value_is_abstain_marked(raw)),
             output_model_tainted: false,
             body_abstained: false,
             ..self.fork_worker()
@@ -2551,7 +2570,9 @@ impl Run {
         // Recorded where it happens: a child that abstains and then fails
         // still abstained.
         if run.body_abstained {
-            scope.frames.last_mut().unwrap().note_abstained();
+            let parent = scope.frames.last_mut().unwrap();
+            parent.note_abstained();
+            parent.abstain_unrecorded |= fin.outcome != Outcome::Abstained;
         }
         match fin.outcome {
             Outcome::Returned => Ok((fin.result, false, child_tainted)),
@@ -2602,7 +2623,7 @@ impl Run {
         // The impure count also sees inside child rituals.
         let durable = ran.is_err() || !frame.effects.is_empty() || self.impure_count() != impure_before;
         // An abstained item keeps its status and nothing it produced.
-        let outputs = if frame.abstained && ran.is_ok() { Map::new() } else { outputs };
+        let outputs = if frame.abstained { Map::new() } else { outputs };
         let (status, error) = match &ran {
             Ok(()) if frame.abstained => (Outcome::Abstained, None),
             Ok(()) => (Outcome::Returned, None),
@@ -2688,7 +2709,7 @@ impl Run {
             Err(Fail::Withheld(_)) if frame.abstained => Ok(()),
             other => other,
         };
-        let label = if frame.abstained && ran.is_ok() { i.to_string() } else { label };
+        let label = if frame.abstained { i.to_string() } else { label };
         (label, frame, ran)
     }
 
@@ -2767,6 +2788,11 @@ impl Run {
         // depends on any item that abstained.
         let abstain_before_items = self.abstain_work_count();
         let resumed_abstain = resume_from > 0 && may_abstain(body);
+        if resumed_abstain {
+            // So a `finally` after a failure sees it, as it would have in
+            // the run that was interrupted.
+            self.mark_abstain_work();
+        }
         let mut stop: Option<Fail> = None;
         if s.parallel <= 1 {
             for (i, item) in list.into_iter().enumerate() {
@@ -2913,6 +2939,7 @@ impl Run {
         );
         scope.frames.last_mut().unwrap().control_tainted = prev_each_taint;
         scope.frames.last_mut().unwrap().abstain_control = prev_each_abstain;
+        scope.frames.last_mut().unwrap().abstain_sticky |= source_abstain;
         if (source_abstain || resumed_abstain || self.abstain_work_count() != abstain_before_items) && !id.is_empty() {
             scope.frames.last_mut().unwrap().abstain_steps.insert(id.clone());
         }
@@ -3055,9 +3082,14 @@ pub(crate) fn checkpointed_top(map: &BTreeMap<String, Value>) -> (BTreeMap<Strin
     }
     abstained |= steps.values().any(|r| r.status == StepStatus::Abstained);
     // Older cores checkpointed an abstained step with its output.
-    for record in steps.values_mut().filter(|r| r.status == StepStatus::Abstained) {
-        record.output = Value::Null;
-        record.direct = false;
+    for record in steps.values_mut() {
+        if record.status == StepStatus::Abstained {
+            record.output = Value::Null;
+            record.direct = false;
+        } else {
+            // A finished loop keeps its item envelopes in its output.
+            strip_abstained_items(&mut record.output);
+        }
     }
     (steps, abstained)
 }
@@ -3083,10 +3115,39 @@ fn checkpointed_items(map: &BTreeMap<String, Value>, id: &str) -> Vec<BatchItem>
         }
     }
     // Older cores checkpointed an abstained item with its outputs.
-    for item in items.iter_mut().filter(|item| item.status == Outcome::Abstained) {
-        item.outputs.clear();
+    for (i, item) in items.iter_mut().enumerate() {
+        if item.status == Outcome::Abstained {
+            item.outputs.clear();
+            item.item = i.to_string();
+        } else {
+            // A nested loop's envelopes sit in the outer item's outputs.
+            item.outputs.values_mut().for_each(strip_abstained_items);
+        }
     }
     items
+}
+
+/// Strips what older cores kept on abstained loop items, at any depth of
+/// `v`: an item envelope with the status `abstained` loses its outputs and
+/// is named by its index.
+fn strip_abstained_items(v: &mut Value) {
+    match v {
+        Value::Array(list) => {
+            for (i, entry) in list.iter_mut().enumerate() {
+                let envelope = entry.as_object().is_some_and(|o| {
+                    o.contains_key("item") && o.contains_key("outputs") && o.get("status").and_then(Value::as_str) == Some("abstained")
+                });
+                if envelope {
+                    entry["outputs"] = json!({});
+                    entry["item"] = json!(i.to_string());
+                } else {
+                    strip_abstained_items(entry);
+                }
+            }
+        }
+        Value::Object(map) => map.values_mut().for_each(strip_abstained_items),
+        _ => {}
+    }
 }
 
 /// Pure values up to this many bytes of JSON are recorded whole.

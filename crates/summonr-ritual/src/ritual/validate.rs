@@ -2373,7 +2373,10 @@ fn check_withheld_reads(def: &Ritual, resolve: Resolver, errors: &mut Vec<String
             // `- assert:` desugars to an `if` around one `data.assert`; an
             // assertion that cannot be decided does not pass.
             let is_assert = s.then.as_deref().is_some_and(|t| {
-                t.len() == 1 && t[0].id.as_deref().is_some_and(|id| id.starts_with("_assert_"))
+                t.len() == 1
+                    && t[0].operation.as_deref() == Some("data.assert")
+                    && t[0].id.as_deref().is_some_and(|id| id.starts_with("_assert_"))
+                    && s.otherwise.is_none()
             });
             if let (Some(cond), None, false) = (&s.cond, &s.unknown, is_assert) {
                 if let Ok(expr) = super::parse_expr(cond) {
@@ -2397,6 +2400,8 @@ fn check_withheld_reads(def: &Ritual, resolve: Resolver, errors: &mut Vec<String
                 s.model.as_ref().and_then(|m| serde_json::to_value(m).ok()),
                 s.verify.as_ref().and_then(|v| serde_json::to_value(v).ok()),
             ];
+            // A loop over one item's outputs reads them too.
+            data.push(s.each.as_deref().and_then(|e| e.split_once(" in ")).map(|(_, src)| Value::String(format!("${{{}}}", src.trim()))));
             data.retain(Option::is_some);
             if let Some(path) = data.iter().flatten().find_map(|v| template_reads_withheld_item(v, scope)) {
                 errors.push(format!(

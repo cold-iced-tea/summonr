@@ -318,10 +318,25 @@ impl Core {
                         "UPDATE rite_stages SET status='failed', summon_id=?3, gate_status='rejected', accepted=0 WHERE rite=?1 AND stage=?2",
                         params![id, sid, summon_id],
                     ));
+                    // A stage that ends `held` fails like any other that did
+                    // not return. Its petitions end with it: none may apply
+                    // a write for a stage recorded as failed, or sit beside
+                    // the petition of a later run of the stage.
+                    let mut cancelled = Vec::new();
+                    if outcome == "held" {
+                        let reason = json!({"reason": format!("rite `{id}` stage `{sid}` failed: its run ended held")}).to_string();
+                        for pid in self.pending_held_writes(&summon_id) {
+                            self.persisted(self.db.lock().unwrap().execute(
+                                "UPDATE petitions SET status='cancelled', decided=?2, result=?3 WHERE id=?1 AND status='pending'",
+                                params![pid, now_ms(), reason],
+                            ));
+                            cancelled.push(pid);
+                        }
+                    }
                     self.record_rite_event(
                         &id,
                         "stage_failed",
-                        json!({"stage": sid, "summon": summon_id, "outcome": outcome}),
+                        json!({"stage": sid, "summon": summon_id, "outcome": outcome, "cancelled_petitions": cancelled}),
                     );
                     continue;
                 }
@@ -858,13 +873,19 @@ stages:
         let pending = |h: &crate::core::test_home::Home| {
             h.call("petitions", json!({"status":"pending"})).unwrap().as_array().unwrap().len()
         };
-        assert_eq!(pending(&home), 1);
+        // The stage's petition ended with it: nothing is left to permit.
+        assert_eq!(pending(&home), 0);
+        let all = home.call("petitions", json!({"status":"all"})).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+        assert_eq!(all[0]["status"], "cancelled", "{all}");
+        let pid = all[0]["id"].as_str().unwrap().to_string();
+        assert!(home.call("petition_decide", json!({"permit": true, "ids": [pid]})).is_err());
         // Advancing again neither reruns the stage nor files a second petition.
         for _ in 0..2 {
             let again = home.call("rite_advance", json!({"rite":"held"})).unwrap();
             assert_eq!(again["stages"][0]["status"], "failed", "{again}");
         }
-        assert_eq!(pending(&home), 1);
+        assert_eq!(pending(&home), 0);
         let events = home.call("rite_events", json!({"rite":"held"})).unwrap().to_string();
         assert_eq!(events.matches("stage_started").count(), 1, "{events}");
         assert!(events.contains("\"outcome\":\"held\""), "{events}");

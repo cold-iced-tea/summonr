@@ -1085,6 +1085,10 @@ return: {kept: "${steps.kept.output}"}
         let map: BTreeMap<String, Value> = BTreeMap::from([
             ("top#ask".to_string(), json!({"status": "abstained", "kind": "model", "output": {"category": "injected"}})),
             ("top#plain".to_string(), json!({"status": "returned", "kind": "pure", "output": "kept"})),
+            ("top#done".to_string(), json!({"status": "returned", "kind": "each", "output": [
+                {"item": "sender-chosen", "status": "abstained", "error": null,
+                 "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},
+                 "effects": [], "interrupted": false}]})),
             ("each:loop#00000000".to_string(), json!({
                 "item": "sender-chosen", "status": "abstained", "error": null,
                 "outputs": {"ask": {"category": "injected"}}, "steps": {"ask": "abstained"},
@@ -1102,7 +1106,10 @@ return: {kept: "${steps.kept.output}"}
         assert_eq!(items.len(), 2);
         assert!(items[0].outputs.is_empty());
         assert_eq!(items[1].outputs["ask"]["category"], "kept");
-        assert!(!serde_json::to_string(&(&steps, &items)).unwrap().contains("injected"));
+        assert_eq!(items[0].item, "0");
+        assert_eq!(steps["done"].output[0]["item"], "0");
+        let all = serde_json::to_string(&(&steps, &items)).unwrap();
+        assert!(!all.contains("injected") && !all.contains("sender-chosen"), "{all}");
     }
 
     #[test]

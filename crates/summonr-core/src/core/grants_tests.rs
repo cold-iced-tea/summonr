@@ -3842,3 +3842,43 @@ fn compile_refuses_conditions_and_reads_an_abstention_can_withhold() {
     let why = refused("c2-return", json!([one_abstains_loop()]), json!({"v": "${steps.loop.output.1.outputs.ask}"}));
     assert!(why.contains("return:") && why.contains("steps.loop.values"), "{why}");
 }
+
+#[test]
+fn an_abstention_that_decides_whether_a_write_runs_holds_it() {
+    let home = Home::new("");
+    let dir = home.root.join("unknown-sticky");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let unknown_holds = |home: &Home| pending_held_by(home).iter().filter(|h| **h == json!(["unknown"])).count();
+
+    // An assertion that passes only because an item abstained, then a
+    // write with literal arguments.
+    abstain_flow_run(&home, "assert-then-write", root, json!({"steps": [
+        one_abstains_loop(),
+        {"assert": "steps.loop.counts.abstained > 0"},
+        withheld_write(root, "w1", "asserted.txt"),
+    ]}));
+    assert!(!dir.join("asserted.txt").exists());
+    assert_eq!(unknown_holds(&home), 1);
+
+    // A child given a marked argument outside any branch: what the child
+    // does with it decides whether its literal write runs.
+    home.inscribe_def(json!({
+        "ritual": "assert-writer",
+        "inputs": {"text": "string"},
+        "reagents": {"file": {"select": ["write_text"]}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "mana": {"requests": 0},
+        "steps": [
+            {"assert": "inputs.text != 'n=0'"},
+            withheld_write(root, "w", "child-arg.txt"),
+        ]
+    }), false);
+    home.grant_file_write("assert-writer", root, Some("never"));
+    abstain_flow_run(&home, "marked-argument", root, json!({"steps": [
+        one_abstains_loop(),
+        abstain_call("assert-writer", json!({"text": "n=${steps.loop.counts.abstained}"})),
+    ]}));
+    assert!(!dir.join("child-arg.txt").exists());
+    assert_eq!(unknown_holds(&home), 2);
+}
