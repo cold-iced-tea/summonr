@@ -182,15 +182,15 @@ impl Core {
             .map_err(storage_error)?
             .ok_or_else(|| RpcErr::not_found(format!("no experiment `{id}`")))?;
         let spec: Value = serde_json::from_str(&row.1)
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+            .map_err(|e| RpcErr::storage(e.to_string()))?;
         let trials: Vec<Value> = serde_json::from_str(&row.2)
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+            .map_err(|e| RpcErr::storage(e.to_string()))?;
         let judged: Option<Value> = row
             .3
             .as_deref()
             .map(serde_json::from_str)
             .transpose()
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+            .map_err(|e| RpcErr::storage(e.to_string()))?;
         Ok((row.0, spec, trials, judged))
     }
 

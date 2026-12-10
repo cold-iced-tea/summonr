@@ -76,7 +76,7 @@ impl Proposal {
     }
 }
 pub fn error(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
+    RpcErr::storage(e.to_string())
 }
 pub fn json_value(raw: Option<String>) -> rusqlite::Result<Value> {
     match raw {
@@ -88,7 +88,7 @@ pub fn json_value(raw: Option<String>) -> rusqlite::Result<Value> {
 }
 fn decode<T: DeserializeOwned>(raw: &str) -> Result<T, RpcErr> {
     serde_json::from_str(raw)
-        .map_err(|e| RpcErr::new("storage_failed", 11, format!("invalid stored record: {e}")))
+        .map_err(|e| RpcErr::storage(format!("invalid stored record: {e}")))
 }
 #[derive(Serialize)]
 pub(crate) struct StandingGrant {
@@ -109,6 +109,32 @@ impl Store {
     /// Explicit transactions and migrations may borrow the connection; ordinary reads use named methods.
     pub(crate) fn lock(&self) -> LockResult<DbGuard<'_>> {
         self.connection.lock().map(DbGuard).map_err(|e| PoisonError::new(DbGuard(e.into_inner())))
+    }
+
+    /// Run `f` inside a SQLite transaction, committing on `Ok`.
+    /// Locks via `self.lock()` so `DbGuard`'s panic-exit-70 invariant is preserved.
+    pub(crate) fn tx<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
+        let mut db = self.lock().unwrap();
+        let tx = db.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Run `f` inside an IMMEDIATE SQLite transaction, committing on `Ok`.
+    /// Locks via `self.lock()` so `DbGuard`'s panic-exit-70 invariant is preserved.
+    pub(crate) fn tx_immediate<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
+        let mut db = self.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
     }
     pub fn ritual(
         &self,
@@ -139,7 +165,7 @@ impl Store {
         .map_err(error)?;
         row.map(|(v, h, raw)| {
             let def = ritual::decode_stored(&raw).map_err(|e| {
-                RpcErr::new("storage_failed", 11, format!("invalid stored ritual: {e}"))
+                RpcErr::storage(format!("invalid stored ritual: {e}"))
             })?;
             Ok((v, h, def))
         }).transpose()
@@ -343,7 +369,7 @@ impl Store {
         ).optional().map_err(error)?;
         raw.map(|raw| {
             ritual::decode_stored(&raw).map_err(|e| {
-                RpcErr::new("storage_failed", 11, format!("invalid stored ritual: {e}"))
+                RpcErr::storage(format!("invalid stored ritual: {e}"))
             })
         })
         .transpose()

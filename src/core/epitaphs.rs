@@ -211,10 +211,10 @@ enum Recheck {
 fn recheck_pact(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck, RpcErr> {
     let (pact, n) = (body["pact"].as_str().unwrap_or(""), body["n"].as_i64().unwrap_or(0));
     let bytes: Option<String> =
-        db.query_row("SELECT bytes FROM pact_entries WHERE pact=?1 AND n=?2", params![pact, n], |r| r.get(0)).optional().map_err(sql)?;
+        db.query_row("SELECT bytes FROM pact_entries WHERE pact=?1 AND n=?2", params![pact, n], |r| r.get(0)).optional()?;
     let Some(bytes) = bytes else { return Ok(Recheck::Changed(format!("pact entry {n} was removed"))) };
     let salt: Option<String> =
-        db.query_row("SELECT salt FROM epitaph_salts WHERE run=?1 AND part='entry'", params![run], |r| r.get(0)).optional().map_err(sql)?;
+        db.query_row("SELECT salt FROM epitaph_salts WHERE run=?1 AND part='entry'", params![run], |r| r.get(0)).optional()?;
     match salt.as_deref().and_then(epitaph::unhex16) {
         Some(salt) if body["fingerprint"].as_str() == Some(epitaph::fingerprint(&salt, bytes.as_bytes()).as_str()) => Ok(Recheck::Matches),
         _ => Ok(Recheck::Changed(format!("pact entry {n} differs from its fingerprint"))),
@@ -247,8 +247,7 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
                 })
             },
         )
-        .optional()
-        .map_err(sql)?;
+        .optional()?;
     let Some(PetitionRow { summon, status, decided, result_raw, decided_by, correction }) = row else {
         return Ok(Recheck::Changed(format!("petition {petition_id} was removed")));
     };
@@ -288,8 +287,7 @@ fn recheck_petition(db: &rusqlite::Connection, run: &str, body: &Value) -> Resul
             params![run],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(sql)?;
+        .optional()?;
     match salt.as_deref().and_then(epitaph::unhex16) {
         Some(salt) if body["fingerprint"].as_str() == Some(epitaph::fingerprint(&salt, payload.as_bytes()).as_str()) => Ok(Recheck::Matches),
         _ => Ok(Recheck::Changed(format!("petition {petition_id} differs from its fingerprint"))),
@@ -329,10 +327,6 @@ fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
     serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
 }
 
-fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 /// One stored epitaph row.
 struct Row {
     seq: i64,
@@ -344,13 +338,11 @@ struct Row {
 }
 
 fn rows(db: &rusqlite::Connection, filter: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Row>, RpcErr> {
-    let mut q = db.prepare(&format!("SELECT seq, run, link, body, sig, hash FROM epitaphs {filter} ORDER BY seq")).map_err(sql)?;
+    let mut q = db.prepare(&format!("SELECT seq, run, link, body, sig, hash FROM epitaphs {filter} ORDER BY seq"))?;
     let out = q
-        .query_map(args, |r| Ok(Row { seq: r.get(0)?, run: r.get(1)?, link: r.get(2)?, body: r.get(3)?, sig: r.get(4)?, hash: r.get(5)? }))
-        .map_err(sql)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sql);
-    out
+        .query_map(args, |r| Ok(Row { seq: r.get(0)?, run: r.get(1)?, link: r.get(2)?, body: r.get(3)?, sig: r.get(4)?, hash: r.get(5)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(out)
 }
 
 fn shown(r: &Row) -> Value {
@@ -371,8 +363,7 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck
                     (10..15).map(|i| r.get::<_, Option<String>>(i)).collect::<rusqlite::Result<Vec<_>>>()?))
             },
         )
-        .optional()
-        .map_err(sql)?;
+        .optional()?;
     let Some((parent, ritual, version, hash, started, ended, outcome, requests, tokens, cost_microusd, pieces)) = row else {
         return Ok(Recheck::Missing);
     };
@@ -398,13 +389,13 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck
             return differs("usage");
         }
     }
-    if Some(root_caller(db, run).map_err(sql)?.as_str()) != body["caller"].as_str() {
+    if Some(root_caller(db, run)?.as_str()) != body["caller"].as_str() {
         return differs("caller");
     }
     let salt_of = |part: &str| -> Result<Option<Option<[u8; 16]>>, RpcErr> {
         let hex: Option<String> = db.query_row(
             "SELECT salt FROM epitaph_salts WHERE run=?1 AND part=?2", params![run, part], |r| r.get(0),
-        ).optional().map_err(sql)?;
+        ).optional()?;
         // Outer None: no salt row. Inner None: a malformed salt.
         Ok(hex.map(|hex| epitaph::unhex16(&hex)))
     };
@@ -427,9 +418,9 @@ fn recheck(db: &rusqlite::Connection, run: &str, body: &Value) -> Result<Recheck
         }
     }
     let events: Vec<(i64, String, Option<String>)> = {
-        let mut q = db.prepare("SELECT seq, kind, data FROM events WHERE summon=?1 ORDER BY seq").map_err(sql)?;
-        let rows = q.query_map(params![run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(sql)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+        let mut q = db.prepare("SELECT seq, kind, data FROM events WHERE summon=?1 ORDER BY seq")?;
+        let rows = q.query_map(params![run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let count = body["fingerprints"]["events"]["count"].as_u64().unwrap_or(0);
     if events.is_empty() && count > 0 {
@@ -547,8 +538,7 @@ impl Core {
                 params![raw],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()
-            .map_err(sql)?
+            .optional()?
         };
         if let Some((id, body)) = exact {
             return if self.epitaph_run_visible_to(who, &id, Some(&body)) {
@@ -565,15 +555,11 @@ impl Core {
         let upper = format!("{prefix}\x7f");
         let candidates: Vec<(String, String)> = {
             let db = self.db.lock().unwrap();
-            let mut st = db
-                .prepare("SELECT run, body FROM epitaphs WHERE run >= ?1 AND run < ?2 ORDER BY run")
-                .map_err(sql)?;
-            let rows = st
-                .query_map(params![prefix, upper], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(sql)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+            let mut st = db.prepare("SELECT run, body FROM epitaphs WHERE run >= ?1 AND run < ?2 ORDER BY run")?;
+            let rows = st.query_map(params![prefix, upper], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
         };
         let matches: Vec<String> = candidates
             .into_iter()
@@ -624,8 +610,7 @@ impl Core {
         let db = self.db.lock().unwrap();
         let salt: String = db
             .query_row("SELECT salt FROM epitaph_salts WHERE run=?1 AND part=?2", params![run, part], |r| r.get(0))
-            .optional()
-            .map_err(sql)?
+            .optional()?
             .ok_or_else(|| RpcErr::not_found(format!("`{run}` has no part `{part}`; parts are {} and event:N", PIECES.join(", "))))?;
         let mut reveal = json!({"run": run, "part": part, "salt": salt});
         if let Some(n) = part.strip_prefix("event:") {
@@ -634,10 +619,9 @@ impl Core {
                 .query_row("SELECT kind, data FROM events WHERE summon=?1 AND seq=?2", params![run, n], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|_| RpcErr::not_found(format!("`{run}` has no event {n} on disk")))?;
             reveal["bytes"] = json!(String::from_utf8_lossy(&epitaph::event_bytes(n, &kind, data.as_deref().unwrap_or(""))));
-            let mut q = db.prepare("SELECT part, fp FROM epitaph_salts WHERE run=?1 AND part LIKE 'event:%'").map_err(sql)?;
+            let mut q = db.prepare("SELECT part, fp FROM epitaph_salts WHERE run=?1 AND part LIKE 'event:%'")?;
             let mut fps: Vec<(i64, String)> = q
-                .query_map(params![run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(sql)?
+                .query_map(params![run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .filter_map(Result::ok)
                 .filter_map(|(p, f)| p.strip_prefix("event:").and_then(|n| n.parse().ok()).map(|n| (n, f)))
                 .collect();
@@ -688,7 +672,7 @@ impl Core {
                          WHERE e.seq BETWEEN ?1 AND ?2
                          ORDER BY e.seq"
                     );
-                    let mut st = db.prepare(&sql_q).map_err(sql)?;
+                    let mut st = db.prepare(&sql_q)?;
                     let mut all_params: Vec<&dyn rusqlite::ToSql> =
                         Vec::with_capacity(2 + s_params.len());
                     all_params.push(&from);
@@ -696,22 +680,20 @@ impl Core {
                     for sp in &s_params {
                         all_params.push(sp);
                     }
-                    let mapped = st
-                        .query_map(rusqlite::params_from_iter(all_params), |r| {
-                            let row = Row {
-                                seq: r.get(0)?,
-                                run: r.get(1)?,
-                                link: r.get(2)?,
-                                body: r.get(3)?,
-                                sig: r.get(4)?,
-                                hash: r.get(5)?,
-                            };
-                            let summon_vis: Option<i64> = r.get(6)?;
-                            let pet_pid: Option<String> = r.get(7)?;
-                            Ok((row, summon_vis, pet_pid))
-                        })
-                        .map_err(sql)?;
-                    mapped.collect::<Result<Vec<_>, _>>().map_err(sql)?
+                    let mapped = st.query_map(rusqlite::params_from_iter(all_params), |r| {
+                        let row = Row {
+                            seq: r.get(0)?,
+                            run: r.get(1)?,
+                            link: r.get(2)?,
+                            body: r.get(3)?,
+                            sig: r.get(4)?,
+                            hash: r.get(5)?,
+                        };
+                        let summon_vis: Option<i64> = r.get(6)?;
+                        let pet_pid: Option<String> = r.get(7)?;
+                        Ok((row, summon_vis, pet_pid))
+                    })?;
+                    mapped.collect::<Result<Vec<_>, _>>()?
                 };
                 raw_rows
                     .into_iter()
@@ -795,29 +777,21 @@ impl Core {
         let args: VerifyArgs = if p.as_object().is_some_and(serde_json::Map::is_empty) { VerifyArgs::default() } else { parse(p)? };
         let key = self.key.public();
         // WAL gives the verifier one consistent read snapshot while runs continue writing.
-        let mut reader = Connection::open_with_flags(self.paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(sql)?;
-        let db = reader.transaction().map_err(sql)?;
+        let mut reader =
+            Connection::open_with_flags(self.paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = reader.transaction()?;
         let all = rows(&db, "", &[])?;
         let audit_hashes: HashMap<i64, String> = {
-            let mut st = db
-                .prepare("SELECT seq, hash FROM audit_log")
-                .map_err(sql)?;
-            let mapped = st
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                .map_err(sql)?;
-            mapped.collect::<rusqlite::Result<HashMap<_, _>>>().map_err(sql)?
+            let mut st = db.prepare("SELECT seq, hash FROM audit_log")?;
+            let mapped = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            mapped.collect::<rusqlite::Result<HashMap<_, _>>>()?
         };
         let pruned_runs: HashSet<String> = {
-            let mut st = db
-                .prepare("SELECT detail FROM audit_log WHERE action='elegy.pruned'")
-                .map_err(sql)?;
-            let mapped = st
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(sql)?;
+            let mut st = db.prepare("SELECT detail FROM audit_log WHERE action='elegy.pruned'")?;
+            let mapped = st.query_map([], |r| r.get::<_, String>(0))?;
             let mut set = HashSet::new();
             for row in mapped {
-                let raw = row.map_err(sql)?;
+                let raw = row?;
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                     if let Some(arr) = v["runs"].as_array() {
                         for id in arr.iter().filter_map(Value::as_str) {
@@ -932,7 +906,7 @@ impl Core {
         }
         let witnesses = self.witness_status(&db)?;
         let timestamps = self.timestamp_status(&db, args.tsa_ca.as_deref())?;
-        db.commit().map_err(sql)?;
+        db.commit()?;
         let pruned_missing: Vec<String> = unchecked
             .iter()
             .filter(|id| pruned_runs.contains(id.as_str()))

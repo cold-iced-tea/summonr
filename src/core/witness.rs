@@ -54,10 +54,6 @@ fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
     serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
 }
 
-fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 impl Core {
     // ------------------------------------------------------------ witness side
 
@@ -65,56 +61,57 @@ impl Core {
         let Accept { name, key } = parse(p)?;
         super::familiars::valid_name(&name)?;
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let principal_conflict: i64 = tx
-            .query_row("SELECT COUNT(*) FROM principals WHERE key_id=?1", params![key.id()], |r| r.get(0))
-            .map_err(sql)?;
-        if principal_conflict > 0 {
-            return Err(RpcErr::conflict("that key is already registered to a principal here; one key cannot be both a principal and a ward"));
-        }
-        let n = tx
-            .execute(
+        self.db.tx(|tx| {
+            let principal_conflict: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM principals WHERE key_id=?1",
+                params![key.id()],
+                |r| r.get(0),
+            )?;
+            if principal_conflict > 0 {
+                return Err(RpcErr::conflict("that key is already registered to a principal here; one key cannot be both a principal and a ward"));
+            }
+            let n = tx.execute(
                 "INSERT OR IGNORE INTO wards (name, key, key_id, created) VALUES (?1, ?2, ?3, ?4)",
                 params![name, key.text(), key.id(), now_ms()],
-            )
-            .map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::conflict(format!("a ward named `{name}` or with this key already exists")));
-        }
-        self.audit_mutation(&tx, "witness.accept", &name, json!({"key_id":key.id()}))?;
-        tx.commit().map_err(sql)?;
+            )?;
+            if n == 0 {
+                return Err(RpcErr::conflict(format!("a ward named `{name}` or with this key already exists")));
+            }
+            self.audit_mutation(tx, "witness.accept", &name, json!({"key_id":key.id()}))?;
+            Ok(())
+        })?;
         Ok(json!({"name": name, "id": key.id()}))
     }
 
     pub(super) fn witness_list(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut q = db
-            .prepare(
-                "SELECT w.name, w.key_id, h.seq, h.hash, h.time, (SELECT COUNT(*) FROM forks f WHERE f.ward_key = w.key_id)
-                 FROM wards w LEFT JOIN witnessed h ON h.ward = w.name ORDER BY w.name",
-            )
-            .map_err(sql)?;
-        let rows = q
-            .query_map([], |r| {
-                Ok(json!({"name": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "seq": r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                          "hash": r.get::<_, Option<String>>(3)?, "time": r.get::<_, Option<i64>>(4)?, "forks": r.get::<_, i64>(5)?}))
-            })
-            .map_err(sql)?;
-        rows.collect::<Result<Vec<_>, _>>().map(Value::Array).map_err(sql)
+        let mut q = db.prepare(
+            "SELECT w.name, w.key_id, h.seq, h.hash, h.time, (SELECT COUNT(*) FROM forks f WHERE f.ward_key = w.key_id)
+             FROM wards w LEFT JOIN witnessed h ON h.ward = w.name ORDER BY w.name",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(json!({"name": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "seq": r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                      "hash": r.get::<_, Option<String>>(3)?, "time": r.get::<_, Option<i64>>(4)?, "forks": r.get::<_, i64>(5)?}))
+        })?;
+        Ok(Value::Array(rows.collect::<Result<Vec<_>, _>>()?))
     }
 
     pub(super) fn witness_drop(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let key_id: String = tx.query_row(
-            "DELETE FROM wards WHERE name=?1 RETURNING key_id", params![name], |r| r.get(0),
-        ).optional().map_err(sql)?.ok_or_else(|| RpcErr::not_found(format!("no ward `{name}`")))?;
-        // Forget its witnessed head; its forks stay as evidence, under its key.
-        tx.execute("DELETE FROM witnessed WHERE ward=?1", params![name]).map_err(sql)?;
-        self.audit_mutation(&tx, "witness.drop", &name, json!({"key_id":key_id}))?;
-        tx.commit().map_err(sql)?;
+        self.db.tx(|tx| {
+            let key_id: String = tx
+                .query_row(
+                    "DELETE FROM wards WHERE name=?1 RETURNING key_id",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| RpcErr::not_found(format!("no ward `{name}`")))?;
+            // Forget its witnessed head; its forks stay as evidence, under its key.
+            tx.execute("DELETE FROM witnessed WHERE ward=?1", params![name])?;
+            self.audit_mutation(tx, "witness.drop", &name, json!({"key_id":key_id}))?;
+            Ok(())
+        })?;
         Ok(json!({"name": name, "dropped": true}))
     }
 
@@ -142,8 +139,7 @@ impl Core {
                     .lock()
                     .unwrap()
                     .query_row("SELECT seq, hash FROM witnessed WHERE ward=?1", params![name], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()
-                    .map_err(sql)?;
+                    .optional()?;
                 Ok(match held {
                     Some((seq, hash)) => json!({"seq": seq, "hash": hash}),
                     None => json!({"seq": 0}),
@@ -160,8 +156,7 @@ impl Core {
             .query_row("SELECT seq, hash, time, sig FROM witnessed WHERE ward=?1", params![ward], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
-            .optional()
-            .map_err(sql)?;
+            .optional()?;
         let (held_seq, held_hash) = held.as_ref().map(|h| (h.0, h.1.clone())).unwrap_or((0, String::new()));
         let offered = json!(s.links.iter().map(|l| json!({"seq": l.seq, "link": l.link, "sig": l.sig})).collect::<Vec<_>>());
         // A fork keeps the ward's own signed links, so it proves itself.
@@ -234,8 +229,7 @@ impl Core {
         db.execute(
             "INSERT OR REPLACE INTO witnessed (ward, seq, hash, time, sig) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![ward, prev_seq, hash, time, sig],
-        )
-        .map_err(sql)?;
+        )?;
         Ok(json!({"seq": prev_seq, "hash": hash, "time": time, "sig": sig}))
     }
 
@@ -252,12 +246,12 @@ impl Core {
         let held_seq = held["seq"].as_i64().unwrap_or(0);
         let (links, from) = {
             let db = self.db.lock().unwrap();
-            let local_head: i64 = db.query_row("SELECT COALESCE(MAX(seq), 0) FROM epitaphs", [], |r| r.get(0)).map_err(sql)?;
+            let local_head: i64 = db.query_row("SELECT COALESCE(MAX(seq), 0) FROM epitaphs", [], |r| r.get(0))?;
             if local_head == 0 {
                 return Err(RpcErr::conflict("the chain is empty; there is nothing to witness yet"));
             }
             if held_seq > 0 {
-                let ours: Option<String> = db.query_row("SELECT hash FROM epitaphs WHERE seq=?1", params![held_seq], |r| r.get(0)).optional().map_err(sql)?;
+                let ours: Option<String> = db.query_row("SELECT hash FROM epitaphs WHERE seq=?1", params![held_seq], |r| r.get(0)).optional()?;
                 if ours.as_deref() != held["hash"].as_str() {
                     return Err(RpcErr::conflict(format!(
                         "witness `{peer}` holds a head this chain does not contain (#{held_seq}): this core's history differs from what it witnessed"
@@ -265,10 +259,9 @@ impl Core {
                 }
             }
             let first = if held_seq == 0 { local_head } else { held_seq + 1 };
-            let mut q = db.prepare("SELECT seq, link, sig FROM epitaphs WHERE seq >= ?1 ORDER BY seq").map_err(sql)?;
+            let mut q = db.prepare("SELECT seq, link, sig FROM epitaphs WHERE seq >= ?1 ORDER BY seq")?;
             let links: Vec<Value> = q
-                .query_map(params![first], |r| Ok(json!({"seq": r.get::<_, i64>(0)?, "link": r.get::<_, String>(1)?, "sig": r.get::<_, String>(2)?})))
-                .map_err(sql)?
+                .query_map(params![first], |r| Ok(json!({"seq": r.get::<_, i64>(0)?, "link": r.get::<_, String>(1)?, "sig": r.get::<_, String>(2)?})))?
                 .filter_map(Result::ok)
                 .collect();
             (links, json!({"seq": held_seq, "hash": held["hash"].as_str().unwrap_or("")}))
@@ -292,8 +285,7 @@ impl Core {
             .execute(
                 "INSERT OR REPLACE INTO witnessings (peer, seq, hash, time, sig) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![peer, seq, hash, time, sig],
-            )
-            .map_err(sql)?;
+            )?;
         Ok(json!({"peer": peer, "seq": seq, "hash": hash, "time": time}))
     }
 
@@ -327,8 +319,7 @@ impl Core {
             .execute(
                 "INSERT INTO timestamps (seq, hash, url, response, time) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![seq, hash, url, response, now_ms()],
-            )
-            .map_err(sql)?;
+            )?;
         Ok(json!({"url": url, "seq": seq, "hash": hash}))
     }
 
@@ -339,10 +330,9 @@ impl Core {
         let rows: Vec<Stamp> = {
             let mut q = db.prepare(
                 "SELECT t.seq, t.hash, t.url, t.response, e.hash FROM timestamps t LEFT JOIN epitaphs e ON e.seq = t.seq ORDER BY t.seq",
-            ).map_err(sql)?;
-            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?)))
-                .map_err(sql)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+            )?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let prog = crate::tsa::program(self.cfg.openssl.as_deref());
         let have = !rows.is_empty() && ca.is_some() && crate::tsa::available(&prog);
@@ -368,7 +358,7 @@ impl Core {
             "SELECT w.peer, w.seq, w.hash, w.time, w.sig, p.key, e.hash FROM witnessings w LEFT JOIN peers p ON p.name = w.peer
              LEFT JOIN epitaphs e ON e.seq = w.seq
              WHERE w.seq = (SELECT MAX(seq) FROM witnessings x WHERE x.peer = w.peer) ORDER BY w.peer",
-        ).map_err(sql)?;
+        )?;
         let me = self.key.public().id();
         let now = now_ms();
         let rows = q.query_map([], |r| {
@@ -380,8 +370,8 @@ impl Core {
                 .and_then(|k| PublicKey::parse(&k).ok())
                 .is_some_and(|k| epitaph::check_countersign(&k, &me, seq, &hash, time, &sig));
             Ok(json!({"peer": peer, "seq": seq, "time": time, "age_ms": now - time, "valid": valid, "matches": matches}))
-        }).map_err(sql)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn peer_link(&self, peer: &str) -> Result<(String, PublicKey, SignedLink), RpcErr> {
@@ -390,13 +380,12 @@ impl Core {
             .lock()
             .unwrap()
             .query_row("SELECT url, key FROM peers WHERE name=?1", params![peer], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(sql)?;
+            .optional()?;
         let (url, peer_key) = pinned.ok_or_else(|| {
             RpcErr::not_found(format!("no pinned peer `{peer}`; add it with `summonr peer add {peer} url URL key K`"))
         })?;
         let peer_key = PublicKey::parse(&peer_key).map_err(RpcErr::invalid)?;
-        let me = crate::keys::load(&self.paths.config.join("core.key")).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+        let me = crate::keys::load(&self.paths.config.join("core.key")).map_err(RpcErr::storage)?;
         let target = url.clone();
         let link = SignedLink::new(me, peer_key, Box::new(move |f: &Value| crate::link::http_send(&target, f)));
         Ok((url, peer_key, link))
@@ -432,14 +421,14 @@ impl Core {
             None => {
                 let db = self.db.lock().unwrap();
                 let mut names = BTreeSet::new();
-                let mut q1 = db.prepare("SELECT name FROM peers").map_err(sql)?;
-                for row in q1.query_map([], |r| r.get::<_, String>(0)).map_err(sql)? {
-                    names.insert(row.map_err(sql)?);
+                let mut q1 = db.prepare("SELECT name FROM peers")?;
+                for row in q1.query_map([], |r| r.get::<_, String>(0))? {
+                    names.insert(row?);
                 }
                 if !p.live {
-                    let mut q2 = db.prepare("SELECT DISTINCT peer FROM witnessings").map_err(sql)?;
-                    for row in q2.query_map([], |r| r.get::<_, String>(0)).map_err(sql)? {
-                        names.insert(row.map_err(sql)?);
+                    let mut q2 = db.prepare("SELECT DISTINCT peer FROM witnessings")?;
+                    for row in q2.query_map([], |r| r.get::<_, String>(0))? {
+                        names.insert(row?);
                     }
                 }
                 names.into_iter().collect()
@@ -471,13 +460,11 @@ impl Core {
             let me = self.key.public().id();
             for peer in peer_names {
                 if explicit_peers {
-                    let known: i64 = db
-                        .query_row(
-                            "SELECT (SELECT COUNT(*) FROM peers WHERE name=?1) + (SELECT COUNT(*) FROM witnessings WHERE peer=?1)",
-                            params![peer],
-                            |r| r.get(0),
-                        )
-                        .map_err(sql)?;
+                    let known: i64 = db.query_row(
+                        "SELECT (SELECT COUNT(*) FROM peers WHERE name=?1) + (SELECT COUNT(*) FROM witnessings WHERE peer=?1)",
+                        params![peer],
+                        |r| r.get(0),
+                    )?;
                     if known == 0 {
                         return Err(RpcErr::not_found(format!("no pinned peer or witnessing for `{peer}`")));
                     }
@@ -490,8 +477,7 @@ impl Core {
                         params![peer],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
-                    .optional()
-                    .map_err(sql)?;
+                    .optional()?;
                 if let Some((seq, hash, time, sig, key)) = row {
                     let valid = key
                         .and_then(|k| PublicKey::parse(&k).ok())
@@ -518,8 +504,7 @@ impl Core {
             for seq in &peer_seqs {
                 let local_hash: Option<String> = db
                     .query_row("SELECT hash FROM epitaphs WHERE seq = ?1", params![seq], |r| r.get(0))
-                    .optional()
-                    .map_err(sql)?;
+                    .optional()?;
                 if let Some(hash) = local_hash {
                     records.push(WitnessRecord {
                         label: "local".to_string(),

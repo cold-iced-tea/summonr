@@ -70,8 +70,7 @@ impl Core {
                     })
                 },
             )
-            .optional()
-            .map_err(sql)?
+            .optional()?
             .ok_or_else(|| RpcErr::not_found(format!("no pact `{which}`")))
     }
 
@@ -103,13 +102,9 @@ impl Core {
         }
         let callers: Vec<Option<String>> = {
             let db = self.db.lock().unwrap();
-            let mut q = db
-                .prepare("SELECT asked_by FROM pact_calls WHERE pact=?1")
-                .map_err(sql)?;
-            let rows = q
-                .query_map(params![row.id], |r| r.get::<_, Option<String>>(0))
-                .map_err(sql)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+            let mut q = db.prepare("SELECT asked_by FROM pact_calls WHERE pact=?1")?;
+            let rows = q.query_map(params![row.id], |r| r.get::<_, Option<String>>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let visible = if require_all_calls {
             !callers.is_empty()
@@ -134,8 +129,7 @@ impl Core {
             .lock()
             .unwrap()
             .query_row("SELECT key FROM peers WHERE name=?1", params![peer], |r| r.get(0))
-            .optional()
-            .map_err(sql)?
+            .optional()?
             .ok_or_else(|| RpcErr::not_found(format!("no pinned peer `{peer}`; add it with `summonr peer add {peer} url URL key K`")))?;
         crate::keys::PublicKey::parse(&key).map_err(RpcErr::invalid)
     }
@@ -160,12 +154,11 @@ impl Core {
             .lock()
             .unwrap()
             .query_row("SELECT version, def FROM rituals WHERE name=?1 AND hash=?2", params![t.ritual.name, t.ritual.hash], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(sql)?;
+            .optional()?;
         let (version, def) = row.ok_or_else(|| {
             RpcErr::invalid(format!("no ritual `{}` with hash {} in this grimoire; the pact must pin a version saved here", t.ritual.name, t.ritual.hash))
         })?;
-        let def = ritual::decode_stored(&def).map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        let def = ritual::decode_stored(&def).map_err(|e| RpcErr::storage(e.to_string()))?;
         let mut problems = Vec::new();
         for (name, decl) in &def.inputs {
             let given = t.fixed.contains_key(name) || t.inputs.contains(name);
@@ -262,7 +255,7 @@ impl Core {
             )
             .map_err(|e| match e {
                 rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => RpcErr::conflict("this pact or its name already exists here"),
-                e => sql(e),
+                e => RpcErr::from(e),
             })?;
         Ok(())
     }
@@ -300,15 +293,11 @@ impl Core {
         self.insert_pact(&id, &name, &peer, side, &t, agreed_by.as_deref())?;
         let data = serde_json::to_value(&t).expect("terms serialise");
         let entry = if side == "callee" {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            let s = append_own(&tx, &self.key, &id, Kind::Offer, None, data)?;
-            tx.commit().map_err(sql)?;
-            s
+            self.db.tx(|tx| append_own(tx, &self.key, &id, Kind::Offer, None, data))?
         } else {
             let s = pact::seal_entry(&self.key, &id, 1, epitaph::ZEROS, Kind::Offer, None, now_ms(), data);
             if let Err(e) = self.pact_send(&peer, "pact_offer", json!({"entry": s})) {
-                self.db.lock().unwrap().execute("DELETE FROM pacts WHERE id=?1", params![id]).map_err(sql)?;
+                self.db.lock().unwrap().execute("DELETE FROM pacts WHERE id=?1", params![id])?;
                 return Err(e);
             }
             self.confirm_own(&id, &s)?;
@@ -355,12 +344,10 @@ impl Core {
     /// Offers this core made to `key`'s core that are still open.
     pub(super) fn offers_for(&self, key: &crate::keys::PublicKey) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT p.id, p.terms, e.bytes, e.sig, e.hash FROM pacts p JOIN pact_entries e ON e.pact=p.id AND e.n=1 WHERE p.side='callee' AND p.state='offered'").map_err(sql)?;
+        let mut q = db.prepare("SELECT p.id, p.terms, e.bytes, e.sig, e.hash FROM pacts p JOIN pact_entries e ON e.pact=p.id AND e.n=1 WHERE p.side='callee' AND p.state='offered'")?;
         let rows = q
-            .query_map([], |r| Ok((r.get::<_, String>(1)?, Signed { bytes: r.get(2)?, sig: r.get(3)?, hash: r.get(4)? })))
-            .map_err(sql)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql)?;
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, Signed { bytes: r.get(2)?, sig: r.get(3)?, hash: r.get(4)? })))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mine = self.key.public().id();
         let offers: Vec<Signed> = rows
             .into_iter()
@@ -432,20 +419,19 @@ impl Core {
         };
         let state = if agree { "agreed" } else { "declined" };
         if row.side == "callee" {
-            let s = {
-                let mut db = self.db.lock().unwrap();
-                let tx = db.transaction().map_err(sql)?;
+            let s = self.db.tx(|tx| {
                 let current: String = tx.query_row(
-                    "SELECT state FROM pacts WHERE id=?1", params![row.id], |r| r.get(0),
-                ).map_err(sql)?;
+                    "SELECT state FROM pacts WHERE id=?1",
+                    params![row.id],
+                    |r| r.get(0),
+                )?;
                 if current != "offered" {
                     return Err(RpcErr::conflict(format!("pact `{}` is {current}, not offered", row.name)));
                 }
-                let s = append_own(&tx, &self.key, &row.id, kind, None, data)?;
-                self.apply_pact_agreement(&tx, &row.id, kind, &s.hash, &audit::current_actor(), agreed_by.as_deref())?;
-                tx.commit().map_err(sql)?;
-                s
-            };
+                let s = append_own(tx, &self.key, &row.id, kind, None, data)?;
+                self.apply_pact_agreement(tx, &row.id, kind, &s.hash, &audit::current_actor(), agreed_by.as_deref())?;
+                Ok(s)
+            })?;
             self.push_to_peers_async(&row.id, s);
         } else {
             self.caller_append(&row, kind, None, data)?;
@@ -459,17 +445,15 @@ impl Core {
 
     pub(in crate::core) fn pact_list(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut q = db
-            .prepare("SELECT p.name, p.id, p.peer, p.side, p.state, (SELECT COUNT(*) FROM pact_calls c WHERE c.pact=p.id AND c.state NOT IN ('accepted','rejected','closed')) FROM pacts p ORDER BY p.created, p.name")
-            .map_err(sql)?;
+        let mut q = db.prepare(
+            "SELECT p.name, p.id, p.peer, p.side, p.state, (SELECT COUNT(*) FROM pact_calls c WHERE c.pact=p.id AND c.state NOT IN ('accepted','rejected','closed')) FROM pacts p ORDER BY p.created, p.name",
+        )?;
         let rows = q
             .query_map([], |r| {
                 Ok(json!({"name": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "peer": r.get::<_, String>(2)?,
                     "side": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "calls_open": r.get::<_, i64>(5)?}))
-            })
-            .map_err(sql)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql)?;
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Value::Array(rows))
     }
 
@@ -479,11 +463,11 @@ impl Core {
         let row = self.pact_row_visible(&who, &pact, false)?;
         let (t, thread, forks) = {
             let db = self.db.lock().unwrap();
-            let forks: i64 = db.query_row("SELECT COUNT(*) FROM pact_forks WHERE pact=?1", params![row.id], |r| r.get(0)).map_err(sql)?;
+            let forks: i64 = db.query_row("SELECT COUNT(*) FROM pact_forks WHERE pact=?1", params![row.id], |r| r.get(0))?;
             (terms_of(&db, &row.id)?, thread_of(&db, &row.id)?, forks)
         };
         let mut warnings = Vec::new();
-        let problem: Option<String> = self.db.lock().unwrap().query_row("SELECT problem FROM pacts WHERE id=?1", params![row.id], |r| r.get(0)).map_err(sql)?;
+        let problem: Option<String> = self.db.lock().unwrap().query_row("SELECT problem FROM pacts WHERE id=?1", params![row.id], |r| r.get(0))?;
         warnings.extend(problem);
         match self.pinned_peer(&row.peer) {
             Ok(k) if k.id() == self.other_key(&t)?.id() => {}
@@ -501,15 +485,13 @@ impl Core {
         let acceptance = self.validate_acceptance(&t).unwrap_or_else(|e| json!({"error": e.message}));
         let (calls, used_totals): (Vec<Value>, (u64, u64, u64, u64, u64)) = {
             let db = self.db.lock().unwrap();
-            let mut q = db.prepare("SELECT call, state, run, asked_by, deadline FROM pact_calls WHERE pact=?1 ORDER BY call").map_err(sql)?;
+            let mut q = db.prepare("SELECT call, state, run, asked_by, deadline FROM pact_calls WHERE pact=?1 ORDER BY call")?;
             type CallSummary = (i64, String, Option<String>, Option<String>, i64);
             let rows: Vec<CallSummary> = q
                 .query_map(params![row.id], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .map_err(sql)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql)?;
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             let totals = used(&db, &row.id)?;
             drop(q);
             drop(db);
@@ -553,7 +535,7 @@ impl Core {
         let changed = tx.execute(
             "UPDATE pacts SET state=?2, agreed_by=COALESCE(?3, agreed_by) WHERE id=?1 AND state='offered'",
             params![pact, state, agreed_by],
-        ).map_err(sql)?;
+        )?;
         if changed != 0 {
             if state == "agreed" {
                 let row_meta: Option<(String, String, Option<String>)> = tx
@@ -562,8 +544,7 @@ impl Core {
                         params![pact],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
-                    .optional()
-                    .map_err(sql)?;
+                    .optional()?;
                 if let Some((pname, side, agreer)) = row_meta {
                     if side == "callee" {
                         if let Ok(t) = terms_of(tx, pact) {
@@ -602,36 +583,43 @@ impl Core {
                 }
             }
             audit::append_audit_tx(tx, &self.key, actor, action, pact, "ok",
-                &json!({"state":state,"entry_hash":hash})).map_err(sql)?;
+                &json!({"state":state,"entry_hash":hash}))?;
         }
         Ok(())
     }
 
     /// Move an own entry the callee has stored into the thread, anchored.
     pub(super) fn confirm_own(&self, pact: &str, s: &Signed) -> Result<(), RpcErr> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let known: i64 = tx.query_row("SELECT COUNT(*) FROM pact_entries WHERE pact=?1 AND hash=?2", params![pact, s.hash], |r| r.get(0)).map_err(sql)?;
-        let mut e = pact::open_entry(s, &self.key.public()).map_err(RpcErr::invalid)?;
-        e.hash = s.hash.clone();
-        if known == 0 {
-            let terms = terms_of(&tx, pact)?;
-            let thread: Vec<Entry> = thread_of(&tx, pact)?.into_iter().map(|(x, _)| x).collect();
-            pact::check_next(&thread, &e, &terms).map_err(RpcErr::conflict)?;
-            insert(&tx, pact, &e, s).map_err(sql)?;
-            super::epitaphs::write_pact_epitaph(&tx, &self.key, pact, e.n, s.bytes.as_bytes()).map_err(sql)?;
-        }
-        if matches!(e.kind, Kind::Agree | Kind::Decline) {
-            let requested_by: Option<String> = tx.query_row(
-                "SELECT actor FROM pact_outbox WHERE pact=?1 AND hash=?2",
-                params![pact, s.hash], |r| r.get(0),
-            ).optional().map_err(sql)?.flatten();
-            let actor = requested_by.unwrap_or_else(|| format!("core:{}", e.by));
-            self.apply_pact_agreement(&tx, pact, e.kind, &s.hash, &actor, None)?;
-        }
-        tx.execute("DELETE FROM pact_outbox WHERE pact=?1 AND hash=?2", params![pact, s.hash]).map_err(sql)?;
-        tx.commit().map_err(sql)?;
-        Ok(())
+        self.db.tx(|tx| {
+            let known: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pact_entries WHERE pact=?1 AND hash=?2",
+                params![pact, s.hash],
+                |r| r.get(0),
+            )?;
+            let mut e = pact::open_entry(s, &self.key.public()).map_err(RpcErr::invalid)?;
+            e.hash = s.hash.clone();
+            if known == 0 {
+                let terms = terms_of(tx, pact)?;
+                let thread: Vec<Entry> = thread_of(tx, pact)?.into_iter().map(|(x, _)| x).collect();
+                pact::check_next(&thread, &e, &terms).map_err(RpcErr::conflict)?;
+                insert(tx, pact, &e, s)?;
+                super::epitaphs::write_pact_epitaph(tx, &self.key, pact, e.n, s.bytes.as_bytes())?;
+            }
+            if matches!(e.kind, Kind::Agree | Kind::Decline) {
+                let requested_by: Option<String> = tx
+                    .query_row(
+                        "SELECT actor FROM pact_outbox WHERE pact=?1 AND hash=?2",
+                        params![pact, s.hash],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let actor = requested_by.unwrap_or_else(|| format!("core:{}", e.by));
+                self.apply_pact_agreement(tx, pact, e.kind, &s.hash, &actor, None)?;
+            }
+            tx.execute("DELETE FROM pact_outbox WHERE pact=?1 AND hash=?2", params![pact, s.hash])?;
+            Ok(())
+        })
     }
 
     pub(super) fn local_head(&self, pact: &str) -> Result<(i64, String), RpcErr> {
@@ -645,7 +633,7 @@ impl Core {
     pub(in crate::core) fn caller_append(self: &Arc<Self>, row: &Row, kind: Kind, call: Option<i64>, data: Value) -> Result<Signed, RpcErr> {
         static OUTBOX: Mutex<()> = Mutex::new(());
         let _guard = OUTBOX.lock().unwrap();
-        let waiting: i64 = self.db.lock().unwrap().query_row("SELECT COUNT(*) FROM pact_outbox WHERE pact=?1", params![row.id], |r| r.get(0)).map_err(sql)?;
+        let waiting: i64 = self.db.lock().unwrap().query_row("SELECT COUNT(*) FROM pact_outbox WHERE pact=?1", params![row.id], |r| r.get(0))?;
         let initial = if waiting == 0 {
             let (n, prev) = self.local_head(&row.id)?;
             pact::seal_entry(&self.key, &row.id, n + 1, &prev, kind, call, now_ms(), data.clone())
@@ -657,12 +645,11 @@ impl Core {
             db.execute(
                 "INSERT INTO pact_outbox (pact, kind, call, data, bytes, sig, hash, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![row.id, serde_json::to_string(&kind).unwrap(), call, data.to_string(), initial.bytes, initial.sig, initial.hash, audit::current_actor()],
-            )
-            .map_err(sql)?;
+            )?;
             db.last_insert_rowid()
         };
         self.flush(row)?;
-        let still: i64 = self.db.lock().unwrap().query_row("SELECT COUNT(*) FROM pact_outbox WHERE pact=?1 AND ord=?2", params![row.id, ord], |r| r.get(0)).map_err(sql)?;
+        let still: i64 = self.db.lock().unwrap().query_row("SELECT COUNT(*) FROM pact_outbox WHERE pact=?1 AND ord=?2", params![row.id, ord], |r| r.get(0))?;
         if still > 0 {
             return Err(RpcErr::new("unavailable", 8, format!("the entry is signed and waiting to reach peer `{}`; it will be sent on the next poll", row.peer)));
         }
@@ -680,8 +667,7 @@ impl Core {
                 .query_row("SELECT ord, kind, call, data, bytes, sig, hash FROM pact_outbox WHERE pact=?1 ORDER BY ord LIMIT 1", params![row.id], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, Signed { bytes: r.get(4)?, sig: r.get(5)?, hash: r.get(6)? }))
                 })
-                .optional()
-                .map_err(sql)?;
+                .optional()?;
             let Some((ord, kind, call, data, mut s)) = next else { return Ok(()) };
             let (head_n, head_prev) = self.local_head(&row.id)?;
             let matches_head = !s.bytes.is_empty()
@@ -693,8 +679,7 @@ impl Core {
                 self.db
                     .lock()
                     .unwrap()
-                    .execute("UPDATE pact_outbox SET bytes=?2, sig=?3, hash=?4 WHERE ord=?1", params![ord, s.bytes, s.sig, s.hash])
-                    .map_err(sql)?;
+                    .execute("UPDATE pact_outbox SET bytes=?2, sig=?3, hash=?4 WHERE ord=?1", params![ord, s.bytes, s.sig, s.hash])?;
             }
             match self.pact_send(&row.peer, "pact_post", json!({"pact": row.id, "entry": s})) {
                 Ok(_) => self.confirm_own(&row.id, &s)?,
@@ -705,7 +690,7 @@ impl Core {
                 Err(e) if e.exit == 8 || e.code == "storage_failed" => return Err(e),
                 Err(e) => {
                     // The callee refused it outright; it will never be stored.
-                    self.db.lock().unwrap().execute("DELETE FROM pact_outbox WHERE ord=?1", params![ord]).map_err(sql)?;
+                    self.db.lock().unwrap().execute("DELETE FROM pact_outbox WHERE ord=?1", params![ord])?;
                     return Err(e);
                 }
             }
@@ -747,11 +732,9 @@ impl Core {
     pub(in crate::core) fn pact_poll(self: &Arc<Self>) -> Result<Value, RpcErr> {
         let rows: Vec<Row> = {
             let db = self.db.lock().unwrap();
-            let mut q = db.prepare("SELECT id, name, peer, side, state, agreed_by FROM pacts WHERE side='caller' AND state IN ('offered','agreed','superseded')").map_err(sql)?;
-            let rows = q
-                .query_map([], |r| Ok(Row { id: r.get(0)?, name: r.get(1)?, peer: r.get(2)?, side: r.get(3)?, state: r.get(4)?, agreed_by: r.get(5)? }))
-                .map_err(sql)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+            let mut q = db.prepare("SELECT id, name, peer, side, state, agreed_by FROM pacts WHERE side='caller' AND state IN ('offered','agreed','superseded')")?;
+            let rows = q.query_map([], |r| Ok(Row { id: r.get(0)?, name: r.get(1)?, peer: r.get(2)?, side: r.get(3)?, state: r.get(4)?, agreed_by: r.get(5)? }))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut errors = Vec::new();
         for row in &rows {

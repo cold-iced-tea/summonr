@@ -336,11 +336,7 @@ impl Core {
         // race), finalize non-relayed denies in the same transaction (so a
         // failed epitaph or audit write rolls the petition back to `pending`),
         // and claim ready local permits as `executing`.
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db
-                .transaction()
-                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        let denied_in_tx = self.db.tx(|tx| {
             let mut denied_in_tx = Vec::new();
             for (pet, part) in chosen.into_iter().zip(parts) {
                 let is_relayed = pet.operation == "pact.decide"
@@ -348,12 +344,10 @@ impl Core {
                     || pet.operation == "rite.gate";
                 if let Some(_part) = part {
                     let column = if by_caller { "caller_decision" } else { "callee_decision" };
-                    let n = tx
-                        .execute(
-                            &format!("UPDATE petitions SET {column}=?2 WHERE id=?1 AND status='pending'"),
-                            params![pet.id.as_str(), if permit { "permit" } else { "deny" }],
-                        )
-                        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    let n = tx.execute(
+                        &format!("UPDATE petitions SET {column}=?2 WHERE id=?1 AND status='pending'"),
+                        params![pet.id.as_str(), if permit { "permit" } else { "deny" }],
+                    )?;
                     if n != 1 {
                         return Err(RpcErr::conflict(
                             "petition already claimed; nothing was decided",
@@ -364,8 +358,7 @@ impl Core {
                             "SELECT needs_callee, needs_caller, callee_decision, caller_decision FROM petitions WHERE id=?1",
                             params![pet.id.as_str()],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )
-                        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                        )?;
                     let other_permitted = if by_caller {
                         needs_callee == 0 || callee_dec.as_deref() == Some("permit")
                     } else {
@@ -388,20 +381,18 @@ impl Core {
                         c["at"] = json!(decided_ms);
                         c
                     });
-                    let n = tx
-                        .execute(
-                            "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6 WHERE id=?1 AND status='pending'",
-                            params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str(),
-                                correction.as_ref().map(Value::to_string)],
-                        )
-                        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    let n = tx.execute(
+                        "UPDATE petitions SET status=?2, decided=?3, result=?4, decided_by=?5, correction=?6 WHERE id=?1 AND status='pending'",
+                        params![id, status.as_str(), decided_ms, result.to_string(), decided_by.as_str(),
+                            correction.as_ref().map(Value::to_string)],
+                    )?;
                     if n != 1 {
                         return Err(RpcErr::conflict(
                             "petition already claimed; nothing was decided",
                         ));
                     }
                     super::epitaphs::write_petition_epitaph(
-                        &tx,
+                        tx,
                         &self.key,
                         &id,
                         &pet.summon,
@@ -410,8 +401,7 @@ impl Core {
                         &decided_by,
                         &result,
                         correction.as_ref(),
-                    )
-                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    )?;
                     let mut detail = json!({
                         "summon": pet.summon,
                         "ritual": pet.ritual,
@@ -423,15 +413,14 @@ impl Core {
                         detail["correction"] = c.clone();
                     }
                     super::audit::append_audit_tx(
-                        &tx,
+                        tx,
                         &self.key,
                         &decided_by,
                         if correction.is_some() { "petition.emended" } else { "petition.decide" },
                         &id,
                         status.as_str(),
                         &detail,
-                    )
-                    .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    )?;
                     let mut entry = json!({
                         "id": id,
                         "status": status,
@@ -446,12 +435,10 @@ impl Core {
                     }
                     denied_in_tx.push(entry);
                 } else {
-                    let n = tx
-                        .execute(
-                            "UPDATE petitions SET status='executing' WHERE id=?1 AND status='pending'",
-                            params![pet.id.as_str()],
-                        )
-                        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                    let n = tx.execute(
+                        "UPDATE petitions SET status='executing' WHERE id=?1 AND status='pending'",
+                        params![pet.id.as_str()],
+                    )?;
                     if n != 1 {
                         return Err(RpcErr::conflict(
                             "petition already claimed; nothing was decided",
@@ -460,10 +447,9 @@ impl Core {
                     ready.push(pet);
                 }
             }
-            tx.commit()
-                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-            decided.extend(denied_in_tx);
-        }
+            Ok(denied_in_tx)
+        })?;
+        decided.extend(denied_in_tx);
         let chosen = ready;
         for pet in relayed {
             decided.push(if pet.operation == "pact.accept" {

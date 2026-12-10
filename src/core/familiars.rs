@@ -81,10 +81,6 @@ pub(crate) fn valid_name(name: &str) -> Result<(), RpcErr> {
     }
 }
 
-fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 /// Render a familiar's combined legacy-style allow list (`rituals`, `pact:P`,
 /// `attune:X`) from its `Scope` and `LocalScope`.
 fn combined_allow_list(scope: &Scope, local: &LocalScope) -> Vec<String> {
@@ -103,16 +99,12 @@ fn combined_allow_list(scope: &Scope, local: &LocalScope) -> Vec<String> {
 impl Core {
     fn familiar_exists(&self, name: &str, key_id: &str) -> Result<bool, RpcErr> {
         let id = format!("familiar:{name}");
-        self.db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
-                params![id, key_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)
-            .map_err(sql)
+        let n: i64 = self.db.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
+            params![id, key_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     fn insert_familiar(
@@ -127,13 +119,11 @@ impl Core {
             return Err(RpcErr::conflict(reason));
         }
         let id = format!("familiar:{name}");
-        let exists: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM principals WHERE id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(sql)?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM principals WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )?;
         if exists > 0 {
             return Err(RpcErr::conflict(format!(
                 "a familiar named `{name}` already exists; names are never reused"
@@ -179,26 +169,20 @@ impl Core {
         }
         let signing_key = keys::generate();
         let staged_key = familiar_dir.join(format!(".{name}.key.{}", new_id("tmp")));
-        keys::save_new(&staged_key, &signing_key)
-            .map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+        keys::save_new(&staged_key, &signing_key).map_err(RpcErr::storage)?;
         let public = signing_key.public();
-        let registered = (|| {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            self.insert_familiar(&tx, &name, "local", &public, "familiar.new")?;
+        let mut linked = false;
+        let registered = self.db.tx(|tx| {
+            self.insert_familiar(tx, &name, "local", &public, "familiar.new")?;
             std::fs::hard_link(&staged_key, &key_file).map_err(|e| {
-                RpcErr::new(
-                    "storage_failed",
-                    11,
-                    format!("cannot place key file {}: {e}", key_file.display()),
-                )
+                RpcErr::storage(format!("cannot place key file {}: {e}", key_file.display()))
             })?;
-            if let Err(e) = tx.commit() {
-                let _ = std::fs::remove_file(&key_file);
-                return Err(sql(e));
-            }
+            linked = true;
             Ok(())
-        })();
+        });
+        if registered.is_err() && linked {
+            let _ = std::fs::remove_file(&key_file);
+        }
         let _ = std::fs::remove_file(&staged_key);
         registered?;
         self.invalidate_principal_cache();
@@ -219,11 +203,9 @@ impl Core {
                 "a familiar named `{name}` or with this key already exists; names and keys are never reused"
             )));
         }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        self.insert_familiar(&tx, &name, "remote", &key, "familiar.add")?;
-        tx.commit().map_err(sql)?;
-        drop(db);
+        self.db.tx(|tx| {
+            self.insert_familiar(tx, &name, "remote", &key, "familiar.add")
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({"name": name, "id": key.id()}))
     }
@@ -299,28 +281,24 @@ impl Core {
         pacts.sort();
         let (scope, local_scope) = familiar_scope(rituals, pacts, Vec::new());
         let allowed_view = combined_allow_list(&scope, &local_scope);
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
+        self.db.tx(|tx| {
             let id = format!("familiar:{}", grant.name);
-            let exists: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM principals WHERE id=?1 OR key_id=?2",
-                    params![id, familiar_pub.id()],
-                    |r| r.get(0),
-                )
-                .map_err(sql)?;
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM principals WHERE id=?1 OR key_id=?2",
+                params![id, familiar_pub.id()],
+                |r| r.get(0),
+            )?;
             if exists > 0 {
                 return Err(RpcErr::conflict(format!(
                     "a familiar named `{}` or with this key already exists; names and keys are never reused",
                     grant.name
                 )));
             }
-            if let Some(reason) = key_conflict_in(&tx, &familiar_pub.id(), None)? {
+            if let Some(reason) = key_conflict_in(tx, &familiar_pub.id(), None)? {
                 return Err(RpcErr::conflict(reason));
             }
             principal_upsert_in(
-                &tx,
+                tx,
                 &PrincipalRow {
                     id,
                     kind: "familiar".into(),
@@ -338,7 +316,7 @@ impl Core {
                 },
             )?;
             self.audit_mutation(
-                &tx,
+                tx,
                 "familiar.register_grant",
                 &grant.name,
                 json!({
@@ -348,8 +326,8 @@ impl Core {
                     "expires_at": grant.expires_at_ms,
                 }),
             )?;
-            tx.commit().map_err(sql)?;
-        }
+            Ok(())
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({
             "name": grant.name,
@@ -363,38 +341,32 @@ impl Core {
 
     pub(super) fn familiar_list(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut q = db
-            .prepare(
-                "SELECT id, custody, key, key_id, created, revoked, scope_json, local_scope_json, parent
-                 FROM principals WHERE kind='familiar' ORDER BY created, id",
-            )
-            .map_err(sql)?;
-        let rows = q
-            .query_map([], |r| {
-                let id: String = r.get(0)?;
-                let name = id.strip_prefix("familiar:").unwrap_or(&id).to_string();
-                let custody: String = r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "local".into());
-                let scope: Scope = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
-                let local: LocalScope =
-                    serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default();
-                let allowed_view = combined_allow_list(&scope, &local);
-                Ok(json!({
-                    "name": name,
-                    "kind": custody,
-                    "parent": r.get::<_, Option<String>>(8)?,
-                    "key": r.get::<_, Option<String>>(2)?,
-                    "id": r.get::<_, Option<String>>(3)?,
-                    "created": r.get::<_, i64>(4)?,
-                    "revoked": r.get::<_, Option<i64>>(5)?,
-                    "allowed": allowed_view,
-                    "scope": scope,
-                    "local_scope": local,
-                }))
-            })
-            .map_err(sql)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map(Value::Array)
-            .map_err(sql)
+        let mut q = db.prepare(
+            "SELECT id, custody, key, key_id, created, revoked, scope_json, local_scope_json, parent
+             FROM principals WHERE kind='familiar' ORDER BY created, id",
+        )?;
+        let rows = q.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let name = id.strip_prefix("familiar:").unwrap_or(&id).to_string();
+            let custody: String = r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "local".into());
+            let scope: Scope = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+            let local: LocalScope =
+                serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default();
+            let allowed_view = combined_allow_list(&scope, &local);
+            Ok(json!({
+                "name": name,
+                "kind": custody,
+                "parent": r.get::<_, Option<String>>(8)?,
+                "key": r.get::<_, Option<String>>(2)?,
+                "id": r.get::<_, Option<String>>(3)?,
+                "created": r.get::<_, i64>(4)?,
+                "revoked": r.get::<_, Option<i64>>(5)?,
+                "allowed": allowed_view,
+                "scope": scope,
+                "local_scope": local,
+            }))
+        })?;
+        Ok(Value::Array(rows.collect::<Result<Vec<_>, _>>()?))
     }
 
     fn no_familiar_err_in(db: &Connection, name: &str) -> RpcErr {
@@ -526,18 +498,16 @@ impl Core {
         }
 
         let allowed_view = combined_allow_list(&new_scope, &new_local);
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            let mut row = match principal_row_in(&tx, &id)? {
+        self.db.tx(|tx| {
+            let mut row = match principal_row_in(tx, &id)? {
                 Some(r) if r.revoked.is_none() => r,
-                _ => return Err(Self::no_familiar_err_in(&tx, &name)),
+                _ => return Err(Self::no_familiar_err_in(tx, &name)),
             };
             row.scope = new_scope;
             row.local_scope = new_local;
-            principal_upsert_in(&tx, &row)?;
+            principal_upsert_in(tx, &row)?;
             self.audit_mutation(
-                &tx,
+                tx,
                 if allow {
                     "familiar.allow"
                 } else {
@@ -546,8 +516,8 @@ impl Core {
                 &name,
                 json!({"allowed": allowed_view}),
             )?;
-            tx.commit().map_err(sql)?;
-        }
+            Ok(())
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({"name": name, "allowed": allowed_view}))
     }
@@ -555,20 +525,17 @@ impl Core {
     pub(super) fn familiar_revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
         let id = format!("familiar:{name}");
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let n = tx
-            .execute(
+        self.db.tx(|tx| {
+            let n = tx.execute(
                 "UPDATE principals SET revoked=?2 WHERE id=?1 AND kind='familiar' AND revoked IS NULL",
                 params![id, now_ms()],
-            )
-            .map_err(sql)?;
-        if n == 0 {
-            return Err(Self::no_familiar_err_in(&tx, &name));
-        }
-        self.audit_mutation(&tx, "familiar.revoke", &name, json!({"revoked": true}))?;
-        tx.commit().map_err(sql)?;
-        drop(db);
+            )?;
+            if n == 0 {
+                return Err(Self::no_familiar_err_in(tx, &name));
+            }
+            self.audit_mutation(tx, "familiar.revoke", &name, json!({"revoked": true}))?;
+            Ok(())
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({"name": name, "revoked": true}))
     }
@@ -581,44 +548,40 @@ impl Core {
         }
         let url = url.trim_end_matches('/').to_string();
         let key = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let n = tx
-            .execute(
+        self.db.tx(|tx| {
+            let n = tx.execute(
                 "INSERT OR IGNORE INTO peers (name, url, key, key_id, created) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![name, url, key.text(), key.id(), now_ms()],
-            )
-            .map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::conflict(format!("a peer named `{name}` already exists; remove it first")));
-        }
-        self.audit_mutation(&tx, "peer.add", &name, json!({"url": url, "id": key.id()}))?;
-        tx.commit().map_err(sql)?;
+            )?;
+            if n == 0 {
+                return Err(RpcErr::conflict(format!("a peer named `{name}` already exists; remove it first")));
+            }
+            self.audit_mutation(tx, "peer.add", &name, json!({"url": url, "id": key.id()}))?;
+            Ok(())
+        })?;
         Ok(json!({"name": name, "url": url, "id": key.id()}))
     }
 
     pub(super) fn peer_list(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut q = db.prepare("SELECT name, url, key, key_id, created FROM peers ORDER BY name").map_err(sql)?;
-        let rows = q
-            .query_map([], |r| {
-                Ok(json!({"name": r.get::<_, String>(0)?, "url": r.get::<_, String>(1)?, "key": r.get::<_, String>(2)?,
-                          "id": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)?}))
-            })
-            .map_err(sql)?;
-        rows.collect::<Result<Vec<_>, _>>().map(Value::Array).map_err(sql)
+        let mut q = db.prepare("SELECT name, url, key, key_id, created FROM peers ORDER BY name")?;
+        let rows = q.query_map([], |r| {
+            Ok(json!({"name": r.get::<_, String>(0)?, "url": r.get::<_, String>(1)?, "key": r.get::<_, String>(2)?,
+                      "id": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)?}))
+        })?;
+        Ok(Value::Array(rows.collect::<Result<Vec<_>, _>>()?))
     }
 
     pub(super) fn peer_remove(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let n = tx.execute("DELETE FROM peers WHERE name=?1", params![name]).map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::not_found(format!("no peer `{name}`")));
-        }
-        self.audit_mutation(&tx, "peer.remove", &name, json!({"removed": true}))?;
-        tx.commit().map_err(sql)?;
+        self.db.tx(|tx| {
+            let n = tx.execute("DELETE FROM peers WHERE name=?1", params![name])?;
+            if n == 0 {
+                return Err(RpcErr::not_found(format!("no peer `{name}`")));
+            }
+            self.audit_mutation(tx, "peer.remove", &name, json!({"removed": true}))?;
+            Ok(())
+        })?;
         Ok(json!({"name": name, "removed": true}))
     }
 }

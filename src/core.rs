@@ -867,59 +867,21 @@ impl Core {
         for id in lost {
             // The end event, the ended row and the epitaph commit together, so
             // a second crash cannot leave an ended run without its epitaph.
-            let mut db = core.db.lock().unwrap();
-            let tx = db.transaction().map_err(|e| e.to_string())?;
-            let ended_ms = now_ms();
-            let (ritual_name, familiar): (String, Option<String>) = tx
-                .query_row(
-                    "SELECT ritual, familiar FROM summons WHERE id=?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or_else(|_| (String::new(), None));
-            let actor = familiar.unwrap_or_else(|| "local:core".to_string());
-            // Evaluate pool watermarks BEFORE status='ended' so pool.watermark
-            // events can be appended to this run and sealed into its epitaph.
-            pools::check_watermarks_tx(&tx, &core.key, &core.cfg, &id, &actor, ended_ms)
-                .map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE summon = ?1), ?2, 'summon.end', ?3, ?4)",
-                params![id, ended_ms, "interrupted: the core stopped while this summon was running", json!({"outcome": "interrupted"}).to_string()],
-            ).map_err(|e| e.to_string())?;
-            tx.execute(
-                "UPDATE summons SET status='ended', outcome='interrupted', ended=?2, error='the core stopped while this summon was running; completion cannot be established' WHERE id=?1",
-                params![id, ended_ms],
-            ).map_err(|e| e.to_string())?;
-            epitaphs::write_epitaph(&tx, &core.key, &id).map_err(|e| e.to_string())?;
-            let (ep_seq, ep_hash): (i64, String) = tx
-                .query_row(
-                    "SELECT seq, hash FROM epitaphs WHERE run=?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or_else(|_| (0, String::new()));
-            let (petitions, retries) =
-                pools::summon_transaction_metrics_tx(&tx, &id).map_err(|e| e.to_string())?;
-            let shadow_cost_microusd = core.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
-            pools::finalize_draw_tx(&tx, &id, &ep_hash, shadow_cost_microusd)
-                .map_err(|e| e.to_string())?;
-            audit::append_audit_tx(
-                &tx,
-                &core.key,
-                &actor,
-                "summon.finished",
-                &id,
-                "interrupted",
-                &json!({
-                    "ritual": ritual_name,
-                    "epitaph_seq": ep_seq,
-                    "epitaph_hash": ep_hash,
-                    "error": "the core stopped while this summon was running; completion cannot be established",
-                }),
-            )
-            .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-            drop(db);
+            core.db
+                .tx(|tx| {
+                    core.seal_summon_end_tx(
+                        tx,
+                        &id,
+                        "interrupted",
+                        "interrupted: the core stopped while this summon was running",
+                        &json!({"outcome": "interrupted"}),
+                        Some("the core stopped while this summon was running; completion cannot be established"),
+                        None,
+                        || "local:core".to_string(),
+                    )?;
+                    Ok(())
+                })
+                .map_err(|e| e.message)?;
             // An interrupted run started for a pact call is delivered as failed.
             core.on_run_end(&id);
         }
@@ -986,7 +948,7 @@ impl Core {
 
     pub fn storage_health(&self) -> Result<(), RpcErr> {
         match self.storage_error.lock().unwrap().as_ref() {
-            Some(e) => Err(RpcErr::new("storage_failed", 11, e.clone())),
+            Some(e) => Err(RpcErr::storage(e.clone())),
             None => Ok(()),
         }
     }
@@ -1054,11 +1016,16 @@ impl Core {
             .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", path.display())))
     }
 
-    fn revive(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
-        let who = principal::require_principal()?;
-        let req: requests::Summon = decode(p)?;
-        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
-        let _admission = self.admission.lock().unwrap();
+    /// Shared setup for `revive` and `recast`: load and validate the prior root
+    /// summon, resolve its original principal, re-resolve the ritual against its
+    /// pinned hash, and authorize the run tree under the original principal.
+    fn prepare_replay_run(
+        &self,
+        old_id: &str,
+        verb: &str,
+        require_recoverable_outcome: bool,
+        model_override: Option<String>,
+    ) -> Result<(Resolved, Option<String>), RpcErr> {
         self.storage_health()?;
         #[allow(clippy::type_complexity)]
         let row: Option<(
@@ -1096,146 +1063,38 @@ impl Core {
                     ))
                 },
             )
-            .optional()
-            .map_err(storage_error)?;
+            .optional()?;
         let (parent, ritual, version, hash, inputs_raw, status, outcome, mana_raw, familiar, old_principal_id, old_on_behalf) =
             row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
         if parent.is_some() {
-            return Err(RpcErr::invalid("only a root summon can be revived"));
+            return Err(RpcErr::invalid(format!("only a root summon can be {verb}")));
         }
         if status != "ended" {
             return Err(RpcErr::conflict(format!(
                 "summon `{old_id}` is still running"
             )));
         }
-        if !matches!(
-            outcome.as_deref(),
-            Some("exhausted" | "cancelled" | "interrupted")
-        ) {
+        if require_recoverable_outcome
+            && !matches!(
+                outcome.as_deref(),
+                Some("exhausted" | "cancelled" | "interrupted")
+            )
+        {
             return Err(RpcErr::conflict(format!(
                 "summon `{old_id}` ended as {}; only exhausted, cancelled, or interrupted runs can be revived",
                 outcome.as_deref().unwrap_or("ended")
             )));
         }
-        let args: Map<String, Value> = serde_json::from_str(&inputs_raw).map_err(|e| {
-            RpcErr::new("storage_failed", 11, format!("corrupt inputs for `{old_id}`: {e}"))
-        })?;
+        let args: Map<String, Value> = serde_json::from_str(&inputs_raw)
+            .map_err(|e| RpcErr::storage(format!("corrupt inputs for `{old_id}`: {e}")))?;
         let stored_limits: Mana = mana_raw
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
-        let (orig_model_override, orig_settings) = self.load_start_overrides(&old_id);
+        let (orig_model_override, orig_settings) = self.load_start_overrides(old_id);
+        let chosen_model = model_override.or(orig_model_override);
         let original = Self::resolve_original_principal(
-            &old_id,
-            old_on_behalf.as_deref(),
-            old_principal_id.as_deref(),
-            familiar.as_deref(),
-        )?;
-        let spec = Spec {
-            target: ritual,
-            version: Some(version as u32),
-            model: orig_model_override.clone(),
-            settings: orig_settings,
-            limits: stored_limits,
-            args,
-            expected_hash: Some(hash),
-            caller: familiar.unwrap_or_default(),
-            ..Default::default()
-        };
-        let mut r = self.resolve(&spec)?;
-        self.authorize_run_tree(&original, &r.def)?;
-        r.on_behalf = Some(original);
-        Self::check_authority(&r)?;
-        self.admit()?;
-        let (id, run, _cancel) = self.make_run(r, orig_model_override, None, None);
-        if let Err(e) = self
-            .copy_checkpoints(&old_id, &id)
-            .and_then(|_| self.copy_fences(&old_id, &id, None))
-            .and_then(|_| self.storage_health())
-        {
-            self.fail_unstarted(&id, &e);
-            return Err(e);
-        }
-        self.emit(
-            &id,
-            "revive",
-            &format!("revived from {old_id}"),
-            json!({"revived_from": old_id}),
-        );
-        let core = self.clone();
-        let spawn_actor = audit::current_actor();
-        let spawn_principal = principal::current_principal();
-        std::thread::spawn(move || {
-            let _actor = audit::ActorGuard::enter(spawn_actor);
-            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
-            core.complete(run, false);
-        });
-        Ok(json!({"summon": id, "revived_from": old_id}))
-    }
-
-    fn recast(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
-        let who = principal::require_principal()?;
-        let req: requests::Recast = decode(p)?;
-        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
-        let _admission = self.admission.lock().unwrap();
-        self.storage_health()?;
-        #[allow(clippy::type_complexity)]
-        let row: Option<(
-            Option<String>,
-            String,
-            i64,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT parent, ritual, version, hash, inputs, status, essence, familiar, principal_id, on_behalf FROM summons WHERE id=?1",
-                params![old_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(storage_error)?;
-        let (parent, ritual, version, hash, inputs_raw, status, mana_raw, familiar, old_principal_id, old_on_behalf) =
-            row.ok_or_else(|| RpcErr::not_found(format!("no summon `{old_id}`")))?;
-        if parent.is_some() {
-            return Err(RpcErr::invalid("only a root summon can be recast"));
-        }
-        if status != "ended" {
-            return Err(RpcErr::conflict(format!(
-                "summon `{old_id}` is still running"
-            )));
-        }
-        let args: Map<String, Value> = serde_json::from_str(&inputs_raw).map_err(|e| {
-            RpcErr::new("storage_failed", 11, format!("corrupt inputs for `{old_id}`: {e}"))
-        })?;
-        let stored_limits: Mana = mana_raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let (orig_model_override, orig_settings) = self.load_start_overrides(&old_id);
-        let chosen_model = req.model.or(orig_model_override);
-        let original = Self::resolve_original_principal(
-            &old_id,
+            old_id,
             old_on_behalf.as_deref(),
             old_principal_id.as_deref(),
             familiar.as_deref(),
@@ -1254,6 +1113,60 @@ impl Core {
         let mut r = self.resolve(&spec)?;
         self.authorize_run_tree(&original, &r.def)?;
         r.on_behalf = Some(original);
+        Ok((r, chosen_model))
+    }
+
+    /// Spawn a background run thread propagating the caller's `ActorGuard` and
+    /// `PrincipalGuard`.
+    fn spawn_run(
+        self: &Arc<Self>,
+        run: Run,
+        replay: Option<Arc<crate::io::Replay>>,
+        strict: bool,
+    ) {
+        let core = self.clone();
+        let spawn_actor = audit::current_actor();
+        let spawn_principal = principal::current_principal();
+        std::thread::spawn(move || {
+            let _actor = audit::ActorGuard::enter(spawn_actor);
+            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
+            core.complete_with_replay(run, false, replay, strict);
+        });
+    }
+
+    fn revive(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let req: requests::Summon = decode(p)?;
+        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
+        let _admission = self.admission.lock().unwrap();
+        let (r, orig_model_override) = self.prepare_replay_run(&old_id, "revived", true, None)?;
+        Self::check_authority(&r)?;
+        self.admit()?;
+        let (id, run, _cancel) = self.make_run(r, orig_model_override, None, None);
+        if let Err(e) = self
+            .copy_checkpoints(&old_id, &id)
+            .and_then(|_| self.copy_fences(&old_id, &id, None))
+            .and_then(|_| self.storage_health())
+        {
+            self.fail_unstarted(&id, &e);
+            return Err(e);
+        }
+        self.emit(
+            &id,
+            "revive",
+            &format!("revived from {old_id}"),
+            json!({"revived_from": old_id}),
+        );
+        self.spawn_run(run, None, false);
+        Ok(json!({"summon": id, "revived_from": old_id}))
+    }
+
+    fn recast(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
+        let who = principal::require_principal()?;
+        let req: requests::Recast = decode(p)?;
+        let old_id = self.resolve_summon_id_visible(&req.summon, &who)?;
+        let _admission = self.admission.lock().unwrap();
+        let (r, chosen_model) = self.prepare_replay_run(&old_id, "recast", false, req.model)?;
         let step_idx = r
             .def
             .steps
@@ -1317,14 +1230,7 @@ impl Core {
             &format!("recast from {old_id} at step {}", req.from_step),
             json!({"recast_from": old_id, "from_step": req.from_step, "kept_steps": keep.len()}),
         );
-        let core = self.clone();
-        let spawn_actor = audit::current_actor();
-        let spawn_principal = principal::current_principal();
-        std::thread::spawn(move || {
-            let _actor = audit::ActorGuard::enter(spawn_actor);
-            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
-            core.complete(run, false);
-        });
+        self.spawn_run(run, None, false);
         Ok(json!({"summon": id, "recast_from": old_id, "from_step": req.from_step}))
     }
 
@@ -1386,8 +1292,7 @@ impl Core {
                     params![spec.caller, key],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()
-                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                .optional()?;
             if let Some((hash, id)) = prior {
                 if hash != request_hash {
                     return Err(RpcErr::conflict(
@@ -1426,7 +1331,7 @@ impl Core {
         } else if let Some(name) = &spec.cassette_record {
             let dir = self.cassette_dir(&spec.caller);
             std::fs::create_dir_all(&dir)
-                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+                .map_err(|e| RpcErr::storage(e.to_string()))?;
             Some(dir.join(format!("{name}.json")))
         } else {
             None
@@ -1484,15 +1389,7 @@ impl Core {
             self.persisted(saved);
             self.storage_health()?;
         }
-        let core = self.clone();
-        let spawn_actor = audit::current_actor();
-        let spawn_principal = principal::current_principal();
-        let replay_strict = spec.strict;
-        std::thread::spawn(move || {
-            let _actor = audit::ActorGuard::enter(spawn_actor);
-            let _principal = spawn_principal.map(principal::PrincipalGuard::enter);
-            core.complete_with_replay(run, false, replay_handle, replay_strict);
-        });
+        self.spawn_run(run, replay_handle, spec.strict);
         let mut out = out;
         out["summon"] = json!(id);
         Ok(out)
@@ -1779,39 +1676,9 @@ impl Core {
         let result = match method {
             "job_create" => self.job_create(p),
             "job_work" => self.job_work(p),
-            "job_status" => {
-                let p: requests::JobStatus = decode(p)?;
-                let creator = {
-                    let db = self.db.lock().unwrap();
-                    jobs::creator(&db, &p.job)?
-                };
-                if !self.principal_visible_to(&who, creator.as_deref(), false) {
-                    return Err(RpcErr::not_found("no such job"));
-                }
-                jobs::status(&self.db.lock().unwrap(), &p.job, p.offset as usize)
-            }
-            "job_item" => {
-                let p: requests::JobItem = decode(p)?;
-                let creator = {
-                    let db = self.db.lock().unwrap();
-                    jobs::creator(&db, &p.job).map_err(|_| RpcErr::not_found("no such job item"))?
-                };
-                if !self.principal_visible_to(&who, creator.as_deref(), false) {
-                    return Err(RpcErr::not_found("no such job item"));
-                }
-                jobs::attempts(&self.db.lock().unwrap(), &p.job, &p.item)
-            }
-            "job_retry" => {
-                let p: requests::JobItem = decode(p)?;
-                let creator = {
-                    let db = self.db.lock().unwrap();
-                    jobs::creator(&db, &p.job).map_err(|_| RpcErr::not_found("no such job item"))?
-                };
-                if !self.principal_visible_to(&who, creator.as_deref(), false) {
-                    return Err(RpcErr::not_found("no such job item"));
-                }
-                jobs::retry(&self.db.lock().unwrap(), &p.job, &p.item)
-            }
+            "job_status" => self.job_status(&who, p),
+            "job_item" => self.job_item(&who, p),
+            "job_retry" => self.job_retry(&who, p),
             "ping" => {
                 let _: requests::Empty = decode(p)?;
                 let ended: i64 = self
@@ -2215,7 +2082,7 @@ fn load_or_create_core_key(paths: &Paths) -> Result<crate::keys::Keypair, String
 
 pub(crate) fn check_mcp_start_version(paths: &Paths, version: &str) -> Result<(), RpcErr> {
     if !paths.db().try_exists().map_err(|e| {
-        RpcErr::new("storage_failed", 11, format!("cannot locate the state database: {e}"))
+        RpcErr::storage(format!("cannot locate the state database: {e}"))
     })? {
         return Ok(());
     }
@@ -2257,22 +2124,36 @@ fn migrate_schema(
     cfg: &Config,
 ) -> Result<(), String> {
     let err = |e: rusqlite::Error| startup_recovery(format!("state migration failed: {e}"));
-    for (version, migrate) in [
-        (1, initialize_schema as fn(&rusqlite::Transaction<'_>) -> Result<(), String>),
-        (2, record_pact_tool_usage),
-        (3, record_assay_dataset_metadata),
-        (4, create_possessions_table),
-        (5, create_core_meta),
-        (6, record_ritual_source_paths),
-        (7, create_presence_counters_table),
-        (8, create_pool_draws_table),
-        (9, extend_pools_and_shadow_costs),
-        (10, add_pool_resources_and_watermarks),
-        (11, create_ritual_removals_table),
-        (12, record_petition_corrections),
-    ] {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
+    type Step = fn(&rusqlite::Transaction<'_>, &crate::keys::Keypair, &Config) -> Result<(), String>;
+    let steps: &[(i64, Step)] = &[
+        (1, |tx, _, _| initialize_schema(tx)),
+        (2, |tx, _, _| record_pact_tool_usage(tx)),
+        (3, |tx, _, _| record_assay_dataset_metadata(tx)),
+        (4, |tx, _, _| create_possessions_table(tx)),
+        (5, |tx, _, _| create_core_meta(tx)),
+        (6, |tx, _, _| record_ritual_source_paths(tx)),
+        (7, |tx, _, _| create_presence_counters_table(tx)),
+        (8, |tx, _, _| create_pool_draws_table(tx)),
+        (9, |tx, _, _| extend_pools_and_shadow_costs(tx)),
+        (10, |tx, _, _| add_pool_resources_and_watermarks(tx)),
+        (11, |tx, _, _| create_ritual_removals_table(tx)),
+        (12, |tx, _, _| record_petition_corrections(tx)),
+        // Migration 13 needs the core signing key (chained audit entries) and config (MCP/Wasm tool effects).
+        (13, |tx, key, cfg| add_grant_floors(tx, key, cfg)),
+        // Migrations 14..=15 are reserved for parallel branches; migration 16
+        // records canonical principal attribution on summons, jobs, rites, and pacts.
+        (16, |tx, _, _| record_run_principals(tx)),
+        // Migration 17: unify operators, familiars, RBAC bindings, and live callee
+        // pacts into a single `principals` table and drop legacy RBAC/role tables.
+        (17, |tx, key, _| unify_principals_store(tx, key)),
+    ];
+    for &(version, migrate) in steps {
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let current: i64 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(err)?;
         if current > SCHEMA_VERSION {
             let writer = recorded_writer_version(&tx).map_err(err)?;
             return Err(format!(
@@ -2283,43 +2164,9 @@ fn migrate_schema(
             ));
         }
         if current < version {
-            migrate(&tx).map_err(|e| startup_recovery(format!("state migration {version} failed: {e}")))?;
+            migrate(&tx, key, cfg)
+                .map_err(|e| startup_recovery(format!("state migration {version} failed: {e}")))?;
             tx.pragma_update(None, "user_version", version).map_err(err)?;
-        }
-        tx.commit().map_err(err)?;
-    }
-    // Migration 13 needs the core signing key (chained audit entries) and config (MCP/Wasm tool effects).
-    {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
-        if current < 13 {
-            add_grant_floors(&tx, key, cfg)
-                .map_err(|e| startup_recovery(format!("state migration 13 failed: {e}")))?;
-            tx.pragma_update(None, "user_version", 13i64).map_err(err)?;
-        }
-        tx.commit().map_err(err)?;
-    }
-    // Migrations 14..=15 are reserved for parallel branches; migration 16
-    // records canonical principal attribution on summons, jobs, rites, and pacts.
-    {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
-        if current < 16 {
-            record_run_principals(&tx)
-                .map_err(|e| startup_recovery(format!("state migration 16 failed: {e}")))?;
-            tx.pragma_update(None, "user_version", 16i64).map_err(err)?;
-        }
-        tx.commit().map_err(err)?;
-    }
-    // Migration 17: unify operators, familiars, RBAC bindings, and live callee
-    // pacts into a single `principals` table and drop legacy RBAC/role tables.
-    {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-        let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(err)?;
-        if current < 17 {
-            unify_principals_store(&tx, key)
-                .map_err(|e| startup_recovery(format!("state migration 17 failed: {e}")))?;
-            tx.pragma_update(None, "user_version", 17i64).map_err(err)?;
         }
         tx.commit().map_err(err)?;
     }

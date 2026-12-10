@@ -749,17 +749,14 @@ impl Core {
                 req.key_id
             )));
         }
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(storage_error)?;
+        self.db.tx(|tx| {
             self.audit_mutation(
-                &tx,
+                tx,
                 "presence.remove",
                 &req.key_id,
                 json!({"remaining_keys": policy.keys.len()}),
-            )?;
-            tx.commit().map_err(storage_error)?;
-        }
+            )
+        })?;
         Ok(json!({
             "removed": req.key_id,
             "remaining_keys": policy.keys.len(),
@@ -971,37 +968,35 @@ impl Core {
         .map_err(|e| RpcErr::new("not_authorized", 4, format!("presence verification failed: {e}")))?;
 
         // Check and persist monotonic counter atomically + record audit row.
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(storage_error)?;
-        let last_counter: Option<u32> = tx
-            .query_row(
-                "SELECT last_counter FROM presence_counters WHERE key_id = ?1",
-                params![verified.key_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(storage_error)?;
-        presence::check_counter(verified.counter, last_counter, enrolled.counter_supported)
-            .map_err(|e| {
-                RpcErr::new("not_authorized", 4, format!("presence counter rejected: {e}"))
-            })?;
-        tx.execute(
-            "INSERT OR REPLACE INTO presence_counters (key_id, last_counter) VALUES (?1, ?2)",
-            params![verified.key_id, verified.counter],
-        )
-        .map_err(storage_error)?;
-        self.audit_mutation(
-            &tx,
-            "presence.verified",
-            method,
-            json!({
-                "key_id": verified.key_id,
-                "counter": verified.counter,
-                "flags": verified.flags,
-                "manifest_hash": challenge.manifest_hash,
-            }),
-        )?;
-        tx.commit().map_err(storage_error)?;
+        self.db.tx(|tx| {
+            let last_counter: Option<u32> = tx
+                .query_row(
+                    "SELECT last_counter FROM presence_counters WHERE key_id = ?1",
+                    params![verified.key_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            presence::check_counter(verified.counter, last_counter, enrolled.counter_supported)
+                .map_err(|e| {
+                    RpcErr::new("not_authorized", 4, format!("presence counter rejected: {e}"))
+                })?;
+            tx.execute(
+                "INSERT OR REPLACE INTO presence_counters (key_id, last_counter) VALUES (?1, ?2)",
+                params![verified.key_id, verified.counter],
+            )?;
+            self.audit_mutation(
+                tx,
+                "presence.verified",
+                method,
+                json!({
+                    "key_id": verified.key_id,
+                    "counter": verified.counter,
+                    "flags": verified.flags,
+                    "manifest_hash": challenge.manifest_hash,
+                }),
+            )?;
+            Ok(())
+        })?;
         Ok(false)
     }
 }

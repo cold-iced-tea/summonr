@@ -759,12 +759,7 @@ impl Core {
                 "epitaph_merkle_root": merkle_root,
             }))
         } else {
-            {
-                let mut db = self.db.lock().unwrap();
-                let tx = db.transaction().map_err(storage_error)?;
-                self.audit_mutation(&tx, "audit.export", "stdout", export_detail)?;
-                tx.commit().map_err(storage_error)?;
-            }
+            self.db.tx(|tx| self.audit_mutation(tx, "audit.export", "stdout", export_detail))?;
             if let Some(nd) = rendered_ndjson {
                 Ok(json!({
                     "format": "ndjson",
@@ -822,35 +817,27 @@ impl Core {
             }));
         }
 
-        let victims: Vec<String> = {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(storage_error)?;
+        let victims: Vec<String> = self.db.tx(|tx| {
             let victims: Vec<String> = {
-                let mut st = tx.prepare(PRUNE_CANDIDATES_SQL).map_err(storage_error)?;
-                let rows = st
-                    .query_map(params![cutoff_ms], |r| r.get::<_, String>(0))
-                    .map_err(storage_error)?;
-                rows.collect::<Result<_, _>>().map_err(storage_error)?
+                let mut st = tx.prepare(PRUNE_CANDIDATES_SQL)?;
+                let rows = st.query_map(params![cutoff_ms], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<_, _>>()?
             };
             for id in &victims {
-                tx.execute("DELETE FROM events WHERE summon=?1", params![id])
-                    .map_err(storage_error)?;
-                tx.execute("DELETE FROM epitaph_salts WHERE run=?1", params![id])
-                    .map_err(storage_error)?;
-                tx.execute("DELETE FROM summons WHERE id=?1", params![id])
-                    .map_err(storage_error)?;
+                tx.execute("DELETE FROM events WHERE summon=?1", params![id])?;
+                tx.execute("DELETE FROM epitaph_salts WHERE run=?1", params![id])?;
+                tx.execute("DELETE FROM summons WHERE id=?1", params![id])?;
             }
             let mut pruned_ids = victims.clone();
             pruned_ids.sort();
             self.audit_mutation(
-                &tx,
+                tx,
                 "elegy.pruned",
                 "summons",
                 json!({"days": args.days, "cutoff_ms": cutoff_ms, "pruned": victims.len(), "runs": pruned_ids}),
             )?;
-            tx.commit().map_err(storage_error)?;
-            victims
-        };
+            Ok(victims)
+        })?;
         Ok(json!({
             "dry_run": false,
             "cutoff_ms": cutoff_ms,

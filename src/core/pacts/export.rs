@@ -38,13 +38,7 @@ impl Core {
     pub(super) fn end_pact(self: &Arc<Self>, row: &Row, data: Value) -> Result<(), RpcErr> {
         let to = if data["superseded_by"].is_string() { "superseded" } else { "ended" };
         if row.side == "callee" {
-            let s = {
-                let mut db = self.db.lock().unwrap();
-                let tx = db.transaction().map_err(sql)?;
-                let s = append_own(&tx, &self.key, &row.id, Kind::End, None, data)?;
-                tx.commit().map_err(sql)?;
-                s
-            };
+            let s = self.db.tx(|tx| append_own(tx, &self.key, &row.id, Kind::End, None, data))?;
             self.push_to_peers_async(&row.id, s);
         } else {
             match self.caller_append(row, Kind::End, None, data) {
@@ -53,7 +47,7 @@ impl Core {
                 Err(e) => return Err(e),
             }
         }
-        self.db.lock().unwrap().execute("UPDATE pacts SET state=?2 WHERE id=?1 AND state IN ('offered','agreed')", params![row.id, to]).map_err(sql)?;
+        self.db.lock().unwrap().execute("UPDATE pacts SET state=?2 WHERE id=?1 AND state IN ('offered','agreed')", params![row.id, to])?;
         Ok(())
     }
 
@@ -89,13 +83,11 @@ impl Core {
     }
 
     pub(super) fn forks_of(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>, RpcErr> {
-        let mut q = db.prepare("SELECT a, b, seen FROM pact_forks WHERE pact=?1").map_err(sql)?;
-        let rows = q
-            .query_map(params![id], |r| {
-                Ok(json!({"a": serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap_or_default(), "b": serde_json::from_str::<Value>(&r.get::<_, String>(1)?).unwrap_or_default(), "seen": r.get::<_, i64>(2)?}))
-            })
-            .map_err(sql)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
+        let mut q = db.prepare("SELECT a, b, seen FROM pact_forks WHERE pact=?1")?;
+        let rows = q.query_map(params![id], |r| {
+            Ok(json!({"a": serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap_or_default(), "b": serde_json::from_str::<Value>(&r.get::<_, String>(1)?).unwrap_or_default(), "seen": r.get::<_, i64>(2)?}))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Write the thread for offline checking by anyone holding both keys.
@@ -158,7 +150,7 @@ impl Core {
             if let Some(k) = given.as_ref().filter(|k| k.id() == id) {
                 return Ok(*k);
             }
-            let pinned: Option<String> = self.db.lock().unwrap().query_row("SELECT key FROM peers WHERE key_id=?1", params![id], |r| r.get(0)).optional().map_err(sql)?;
+            let pinned: Option<String> = self.db.lock().unwrap().query_row("SELECT key FROM peers WHERE key_id=?1", params![id], |r| r.get(0)).optional()?;
             let pinned = pinned.ok_or_else(|| RpcErr::not_found(format!("the core {} is not pinned here; pin it with `peer add` after comparing fingerprints, or give its key", &id[..16.min(id.len())])))?;
             crate::keys::PublicKey::parse(&pinned).map_err(RpcErr::invalid)
         };

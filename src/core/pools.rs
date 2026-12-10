@@ -343,9 +343,7 @@ impl Core {
             if pool.kind != kind {
                 continue;
             }
-            if Self::is_pool_killed(&db, name)
-                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?
-            {
+            if Self::is_pool_killed(&db, name)? {
                 return Err(RpcErr::conflict(format!(
                     "spending pool `{name}` has been killed; no new draws are permitted"
                 )));
@@ -692,19 +690,15 @@ impl Core {
         }
         let now = crate::util::now_ms();
         let actor = audit::current_actor();
-        let mut db = self.db.lock().unwrap();
-        let tx = db
-            .transaction()
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        tx.execute(
-            "INSERT INTO pool_kills (pool, killed_at, killed_by) VALUES (?1, ?2, ?3)
-             ON CONFLICT(pool) DO UPDATE SET killed_at=excluded.killed_at, killed_by=excluded.killed_by",
-            params![pool, now, actor],
-        )
-        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        self.audit_mutation(&tx, "pool.kill", &pool, json!({"killed": true}))?;
-        tx.commit()
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        self.db.tx(|tx| {
+            tx.execute(
+                "INSERT INTO pool_kills (pool, killed_at, killed_by) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(pool) DO UPDATE SET killed_at=excluded.killed_at, killed_by=excluded.killed_by",
+                params![pool, now, actor],
+            )?;
+            self.audit_mutation(tx, "pool.kill", &pool, json!({"killed": true}))?;
+            Ok(())
+        })?;
         Ok(json!({"pool": pool, "killed": true, "killed_at": now, "killed_by": actor}))
     }
 
@@ -737,9 +731,7 @@ impl Core {
                AND ({vis_clause})
              ORDER BY d.at DESC, d.rowid DESC LIMIT ?5"
         );
-        let mut st = db
-            .prepare(&sql)
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        let mut st = db.prepare(&sql)?;
         let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + vis_params.len());
         bind.push(args.pool.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
         bind.push(args.cost_center.map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text));
@@ -772,30 +764,24 @@ impl Core {
                         "requests": r.get::<_, Option<i64>>(17)?.map(|v| v.max(0) as u64),
                     }))
                 },
-            )
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Value::Array(rows))
     }
 
     /// Count petitions and step retries for a finished summon (read-only helper).
     pub(super) fn summon_transaction_metrics(&self, summon: &str) -> Result<(u64, u64), RpcErr> {
         let db = self.db.lock().unwrap();
-        let petitions: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM petitions WHERE summon=?1",
-                params![summon],
-                |r| r.get(0),
-            )
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
-        let retries: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM events WHERE summon=?1 AND kind='step.retry'",
-                params![summon],
-                |r| r.get(0),
-            )
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        let petitions: i64 = db.query_row(
+            "SELECT COUNT(*) FROM petitions WHERE summon=?1",
+            params![summon],
+            |r| r.get(0),
+        )?;
+        let retries: i64 = db.query_row(
+            "SELECT COUNT(*) FROM events WHERE summon=?1 AND kind='step.retry'",
+            params![summon],
+            |r| r.get(0),
+        )?;
         Ok((petitions.max(0) as u64, retries.max(0) as u64))
     }
 }

@@ -15,31 +15,24 @@ pub(crate) enum StoreOutcome {
     Stale { head: i64 },
 }
 
-pub(super) fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 /// The stored terms of a pact.
 pub(in crate::core) fn terms_of(conn: &rusqlite::Connection, id: &str) -> Result<Terms, RpcErr> {
     let text: String = conn
         .query_row("SELECT terms FROM pacts WHERE id=?1", params![id], |r| r.get(0))
-        .optional()
-        .map_err(sql)?
+        .optional()?
         .ok_or_else(|| RpcErr::not_found(format!("no pact `{id}`")))?;
-    serde_json::from_str(&text).map_err(|e| RpcErr::new("storage_failed", 11, format!("stored terms are damaged: {e}")))
+    serde_json::from_str(&text).map_err(|e| RpcErr::storage(format!("stored terms are damaged: {e}")))
 }
 
 /// The thread as stored, parsed (signatures were checked when stored).
 pub(super) fn thread_of(conn: &rusqlite::Connection, id: &str) -> Result<Vec<(Entry, Signed)>, RpcErr> {
-    let mut q = conn.prepare("SELECT bytes, sig, hash FROM pact_entries WHERE pact=?1 ORDER BY n").map_err(sql)?;
+    let mut q = conn.prepare("SELECT bytes, sig, hash FROM pact_entries WHERE pact=?1 ORDER BY n")?;
     let rows = q
-        .query_map(params![id], |r| Ok(Signed { bytes: r.get(0)?, sig: r.get(1)?, hash: r.get(2)? }))
-        .map_err(sql)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql)?;
+        .query_map(params![id], |r| Ok(Signed { bytes: r.get(0)?, sig: r.get(1)?, hash: r.get(2)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(|s| {
-            let mut e: Entry = serde_json::from_str(&s.bytes).map_err(|e| RpcErr::new("storage_failed", 11, format!("stored entry is damaged: {e}")))?;
+            let mut e: Entry = serde_json::from_str(&s.bytes).map_err(|e| RpcErr::storage(format!("stored entry is damaged: {e}")))?;
             e.hash = s.hash.clone();
             Ok((e, s))
         })
@@ -64,8 +57,8 @@ pub(super) fn append_own(tx: &rusqlite::Transaction, core: &crate::keys::Keypair
     let mut e = pact::open_entry(&s, &core.public()).map_err(RpcErr::invalid)?;
     e.hash = s.hash.clone();
     pact::check_next(&thread, &e, &terms).map_err(RpcErr::conflict)?;
-    insert(tx, id, &e, &s).map_err(sql)?;
-    super::epitaphs::write_pact_epitaph(tx, core, id, n, s.bytes.as_bytes()).map_err(sql)?;
+    insert(tx, id, &e, &s)?;
+    super::epitaphs::write_pact_epitaph(tx, core, id, n, s.bytes.as_bytes())?;
     Ok(s)
 }
 
@@ -76,8 +69,7 @@ pub(super) fn append_own(tx: &rusqlite::Transaction, core: &crate::keys::Keypair
 pub(super) fn store_received(tx: &rusqlite::Transaction, id: &str, s: &Signed, by: &crate::keys::PublicKey) -> Result<StoreOutcome, RpcErr> {
     let (state, side): (String, String) = tx
         .query_row("SELECT state, side FROM pacts WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()
-        .map_err(sql)?
+        .optional()?
         .ok_or_else(|| RpcErr::not_found(format!("no pact `{id}`")))?;
     let terms = terms_of(tx, id)?;
     // On a witness, the callee forwards caller-signed entries too; verify the
@@ -114,9 +106,8 @@ pub(super) fn store_received(tx: &rusqlite::Transaction, id: &str, s: &Signed, b
         tx.execute(
             "INSERT INTO pact_forks (pact, a, b, seen) VALUES (?1, ?2, ?3, ?4)",
             params![id, serde_json::to_string(twin).unwrap_or_default(), serde_json::to_string(s).unwrap_or_default(), now_ms()],
-        )
-        .map_err(sql)?;
-        tx.execute("UPDATE pacts SET state='frozen' WHERE id=?1", params![id]).map_err(sql)?;
+        )?;
+        tx.execute("UPDATE pacts SET state='frozen' WHERE id=?1", params![id])?;
         return Err(RpcErr::conflict("this entry forks the pact's thread: the same core signed two different entries on the same previous entry; both are kept as evidence and the pact is frozen"));
     }
     let thread: Vec<Entry> = stored.into_iter().map(|(e, _)| e).collect();
@@ -132,11 +123,11 @@ pub(super) fn store_received(tx: &rusqlite::Transaction, id: &str, s: &Signed, b
         let callee_k = crate::keys::PublicKey::parse(&terms.callee).map_err(RpcErr::invalid)?;
         if let Err(why) = pact::check_delivery_epitaph(&e.data, &callee_k, &terms.ritual.hash) {
             let problem = format!("entry {}: {why}; the pact is frozen", e.n);
-            tx.execute("UPDATE pacts SET state='frozen', problem=?2 WHERE id=?1", params![id, problem]).map_err(sql)?;
+            tx.execute("UPDATE pacts SET state='frozen', problem=?2 WHERE id=?1", params![id, problem])?;
             return Err(RpcErr::conflict(problem));
         }
     }
-    insert(tx, id, &e, s).map_err(sql)?;
+    insert(tx, id, &e, s)?;
     Ok(StoreOutcome::Stored)
 }
 
