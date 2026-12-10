@@ -427,6 +427,13 @@ impl V<'_, '_> {
             Expr::Call(_, args) | Expr::List(args) => args
                 .iter()
                 .fold(None, |acc, arg| Source::combine(acc, self.expr_source(arg))),
+            Expr::Quant(_, _, list, pred) => {
+                let mut refs = Vec::new();
+                expr_refs(expr, &mut refs);
+                let _ = (list, pred);
+                refs.iter()
+                    .fold(None, |acc, r| Source::combine(acc, self.ref_source(r)))
+            }
         }
     }
 
@@ -824,6 +831,46 @@ impl V<'_, '_> {
                 }
                 Ty::Bool
             }
+            Expr::Quant(kind, var, list_expr, pred_expr) => {
+                let list_ty = self.expr_type(list_expr, at, allow_output);
+                let elem_ty = match list_ty {
+                    Ty::List(elem) => *elem,
+                    Ty::Nullable(inner) => match *inner {
+                        Ty::List(elem) => *elem,
+                        Ty::Any => Ty::Any,
+                        other => {
+                            self.errors.push(format!(
+                                "{at}: `{}` needs a list; `{}` has type {}",
+                                kind.name(),
+                                show(list_expr),
+                                type_with_fields(&other)
+                            ));
+                            Ty::Any
+                        }
+                    },
+                    Ty::Any => Ty::Any,
+                    other => {
+                        self.errors.push(format!(
+                            "{at}: `{}` needs a list; `{}` has type {}",
+                            kind.name(),
+                            show(list_expr),
+                            type_with_fields(&other)
+                        ));
+                        Ty::Any
+                    }
+                };
+                self.vars.push((var.clone(), elem_ty, None));
+                let pred_ty = self.expr_type(pred_expr, at, allow_output);
+                self.vars.pop();
+                if !pred_ty.compatible_with(&Ty::Bool) {
+                    self.errors.push(format!(
+                        "{at}: `{}` condition has type {}, expected boolean",
+                        kind.name(),
+                        pred_ty.label()
+                    ));
+                }
+                Ty::Bool
+            }
             Expr::Eq(a, b) | Expr::Ne(a, b) => {
                 let lt = self.expr_type(a, at, allow_output);
                 let rt = self.expr_type(b, at, allow_output);
@@ -930,7 +977,7 @@ impl V<'_, '_> {
                     self.errors
                         .push(format!("step {at}: id `{id}` is already used in scope"));
                 }
-            } else if kind != Kind::If {
+            } else if !matches!(kind, Kind::If | Kind::Match) {
                 self.errors.push(format!(
                     "step {at}: needs an `id` so its output can be referenced"
                 ));
@@ -988,6 +1035,7 @@ impl V<'_, '_> {
                     (ty, Sources { whole: source, ..Sources::default() })
                 }
                 Kind::If => (self.branch(s, &at), Sources::default()),
+                Kind::Match => (self.match_branch(s, &at), Sources::default()),
             };
             if kind != Kind::Operation {
                 sources.whole = Source::combine(sources.whole, self.branch_source);
@@ -1107,6 +1155,61 @@ impl V<'_, '_> {
             // A branch's ids are visible afterwards; a branch not
             // taken leaves them skipped with a null output.
             self.steps(branch, at);
+        }
+        self.branch_source = outer_source;
+        let frame = self.ids.last_mut().unwrap();
+        for (k, (ty, _)) in frame.iter_mut() {
+            if !existing.contains(k) {
+                *ty = nullable(ty.clone());
+            }
+        }
+        Ty::Null
+    }
+
+    fn match_branch(&mut self, s: &Step, at: &str) -> Ty {
+        let src_expr = s.match_expr.as_deref().unwrap_or("");
+        let scrutinee_source = match parse_expr(src_expr) {
+            Ok(e) => {
+                let ty = self.expr_type(&e, &format!("step {at} match"), None);
+                if matches!(ty, Ty::List(_) | Ty::Obj { .. }) {
+                    self.errors.push(format!(
+                        "step {at}: `match` expression has type {}, expected a string, boolean, integer, or null",
+                        type_with_fields(&ty)
+                    ));
+                }
+                let mut refs = Vec::new();
+                expr_refs(&e, &mut refs);
+                refs.iter()
+                    .fold(None, |acc, r| Source::combine(acc, self.ref_source(r)))
+            }
+            Err(err) => {
+                self.errors.push(format!("step {at} match: {err}"));
+                None
+            }
+        };
+        let Some(cases) = &s.cases else {
+            self.errors.push(format!("step {at}: `match` needs `cases`"));
+            return Ty::Null;
+        };
+        if cases.is_empty() {
+            self.errors
+                .push(format!("step {at}: `match` `cases` must have at least one case"));
+        }
+        for key in cases.keys() {
+            if key.contains("${") {
+                self.errors.push(format!(
+                    "step {at}: `match` case key `{key}` must be a literal, not a `${{...}}` template"
+                ));
+            }
+        }
+        let outer_source = self.branch_source;
+        self.branch_source = Source::combine(scrutinee_source, outer_source);
+        let existing: BTreeSet<_> = self.ids.last().unwrap().keys().cloned().collect();
+        for branch in cases.values() {
+            self.steps(branch, at);
+        }
+        if let Some(otherwise) = &s.otherwise {
+            self.steps(otherwise, at);
         }
         self.branch_source = outer_source;
         let frame = self.ids.last_mut().unwrap();
@@ -1971,6 +2074,11 @@ impl V<'_, '_> {
                 for branch in [&st.then, &st.otherwise].into_iter().flatten() {
                     pending.extend(branch);
                 }
+                if let Some(cases) = &st.cases {
+                    for branch in cases.values() {
+                        pending.extend(branch);
+                    }
+                }
             }
         }
         if let Some(keep) = &s.keep {
@@ -2249,6 +2357,9 @@ fn step_tree_has_abstain_if(steps: &[Step]) -> bool {
             || s.steps.as_deref().is_some_and(step_tree_has_abstain_if)
             || s.then.as_deref().is_some_and(step_tree_has_abstain_if)
             || s.otherwise.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.cases
+                .as_ref()
+                .is_some_and(|c| c.values().any(|b| step_tree_has_abstain_if(b)))
     })
 }
 

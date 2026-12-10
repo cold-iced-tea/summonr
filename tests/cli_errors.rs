@@ -1697,3 +1697,330 @@ return:
         "widened authority should return confirm command: {widened}"
     );
 }
+
+#[test]
+fn match_and_quantifiers_semantics_and_ward_isolation() {
+    let home = CliHome::new("summonr-match-quant");
+    let out_dir = home.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.display().to_string();
+
+    // 1. Quantifiers `all(...)` and `any(...)` + `match:` with literal cases and `else`.
+    let good = home.join("route-and-quant.yaml");
+    std::fs::write(
+        &good,
+        format!(
+            r#"ritual: route-and-quant
+language_version: 1
+inputs:
+  files: {{type: list}}
+  matter: {{type: string}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - if: 'all(f in inputs.files: f.bytes < 8000)'
+    then:
+      - id: small_ok
+        operation: data.value
+        arguments: {{value: true}}
+    else:
+      - id: small_no
+        operation: data.value
+        arguments: {{value: false}}
+  - id: small_res
+    operation: data.coalesce
+    arguments: {{values: ["${{steps.small_ok.output}}", "${{steps.small_no.output}}"]}}
+  - if: 'any(f in inputs.files: starts_with(f.path, "/srv"))'
+    then:
+      - id: has_srv
+        operation: data.value
+        arguments: {{value: true}}
+    else:
+      - id: no_srv
+        operation: data.value
+        arguments: {{value: false}}
+  - id: srv_res
+    operation: data.coalesce
+    arguments: {{values: ["${{steps.has_srv.output}}", "${{steps.no_srv.output}}"]}}
+  - match: inputs.matter
+    cases:
+      ho-2026-014-kestrel-lease:
+        - id: kestrel
+          operation: data.value
+          arguments: {{value: "kestrel-selected"}}
+      ho-2026-021-bramble-estate:
+        - id: bramble
+          operation: data.value
+          arguments: {{value: "bramble-selected"}}
+    else:
+      - id: fallback_case
+        operation: data.value
+        arguments: {{value: "other-selected"}}
+  - id: chosen
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${{steps.kestrel.output}}"
+        - "${{steps.bramble.output}}"
+        - "${{steps.fallback_case.output}}"
+return:
+  small_ok: "${{steps.small_res.output}}"
+  has_srv: "${{steps.srv_res.output}}"
+  chosen: "${{steps.chosen.output}}"
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["save", good.to_str().unwrap(), "--json"]);
+    assert!(
+        home.cmd()
+            .args(["allow", "route-and-quant", "--from", "file", "--select", "write_text", "--on", &format!("root={root}")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let r1 = home.ok_json(&[
+        "run",
+        "route-and-quant",
+        "--arg",
+        r#"files=[{"path":"/srv/a.md","bytes":1200},{"path":"/tmp/b.md","bytes":4000}]"#,
+        "--arg",
+        "matter=ho-2026-014-kestrel-lease",
+        "--wait",
+        "--json",
+    ]);
+    assert_eq!(r1["data"]["result"]["small_ok"], true, "{r1}");
+    assert_eq!(r1["data"]["result"]["has_srv"], true, "{r1}");
+    assert_eq!(r1["data"]["result"]["chosen"], "kestrel-selected", "{r1}");
+
+    let r2 = home.ok_json(&[
+        "run",
+        "route-and-quant",
+        "--arg",
+        r#"files=[{"path":"/tmp/a.md","bytes":9000}]"#,
+        "--arg",
+        "matter=unknown-matter",
+        "--wait",
+        "--json",
+    ]);
+    assert_eq!(r2["data"]["result"]["small_ok"], false, "{r2}");
+    assert_eq!(r2["data"]["result"]["has_srv"], false, "{r2}");
+    assert_eq!(r2["data"]["result"]["chosen"], "other-selected", "{r2}");
+
+    // 2. Write-target ward positive: model output chooses among literal `match` cases with literal write targets.
+    let ward_ok = home.join("ward-ok.yaml");
+    std::fs::write(
+        &ward_ok,
+        format!(
+            r#"ritual: ward-ok
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 2, tool_calls: 4}}
+steps:
+  - id: proposal
+    model:
+      name: mock/keyword
+      prompt: "pick matter"
+      schema:
+        type: object
+        required: [matter]
+        additionalProperties: false
+        properties:
+          matter: {{type: string}}
+  - match: steps.proposal.output.matter
+    cases:
+      kestrel:
+        - id: w_kestrel
+          operation: file.write_text
+          hold: true
+          arguments: {{root: "{root}", path: "kestrel.txt", text: "ok"}}
+      bramble:
+        - id: w_bramble
+          operation: file.write_text
+          hold: true
+          arguments: {{root: "{root}", path: "bramble.txt", text: "ok"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    let ok_compiled = home.ok_json(&["compile", ward_ok.to_str().unwrap(), "--json"]);
+    assert_eq!(ok_compiled["data"]["valid"], true, "{ok_compiled}");
+
+    // 3. Write-target ward negative A: model output inside a `match` case write target is REFUSED.
+    let ward_bad1 = home.join("ward-bad1.yaml");
+    std::fs::write(
+        &ward_bad1,
+        format!(
+            r#"ritual: ward-bad1
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 2, tool_calls: 4}}
+steps:
+  - id: proposal
+    model:
+      name: mock/keyword
+      prompt: "pick matter"
+      schema:
+        type: object
+        required: [matter, path]
+        additionalProperties: false
+        properties:
+          matter: {{type: string}}
+          path: {{type: string}}
+  - match: steps.proposal.output.matter
+    cases:
+      kestrel:
+        - id: w_kestrel
+          operation: file.write_text
+          hold: true
+          arguments: {{root: "{root}", path: "${{steps.proposal.output.path}}", text: "ok"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    let bad1 = home.cmd().args(["compile", ward_bad1.to_str().unwrap(), "--json"]).output().unwrap();
+    assert_eq!(bad1.status.code(), Some(2), "{bad1:?}");
+    assert!(
+        String::from_utf8_lossy(&bad1.stdout).contains("write target depends on model output"),
+        "{bad1:?}"
+    );
+
+    // 4. Write-target ward negative B: template in a `match` case key is REFUSED.
+    let ward_bad2 = home.join("ward-bad2.yaml");
+    std::fs::write(
+        &ward_bad2,
+        r#"ritual: ward-bad2
+language_version: 1
+inputs:
+  x: {type: string}
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - match: inputs.x
+    cases:
+      "${inputs.x}":
+        - id: a
+          operation: data.value
+          arguments: {value: 1}
+return:
+  ok: true
+"#,
+    )
+    .unwrap();
+    let bad2 = home.cmd().args(["compile", ward_bad2.to_str().unwrap(), "--json"]).output().unwrap();
+    assert_eq!(bad2.status.code(), Some(2), "{bad2:?}");
+    assert!(
+        String::from_utf8_lossy(&bad2.stdout).contains("must be a literal"),
+        "{bad2:?}"
+    );
+
+    // 5. `each` `keep:` may name a step inside a `match` case branch.
+    let keep_match = home.join("keep-match.yaml");
+    std::fs::write(
+        &keep_match,
+        r#"ritual: keep-match
+language_version: 1
+mana: {requests: 0, tool_calls: 10, items: 10}
+steps:
+  - id: loop1
+    each: x in ["a", "b"]
+    keep: [picked_a]
+    steps:
+      - match: x
+        cases:
+          a:
+            - id: picked_a
+              operation: data.value
+              arguments: {value: 1}
+        else:
+          - id: picked_else
+            operation: data.value
+            arguments: {value: 2}
+return:
+  rows: "${steps.loop1.output}"
+"#,
+    )
+    .unwrap();
+    let keep_compiled = home.ok_json(&["compile", keep_match.to_str().unwrap(), "--json"]);
+    assert_eq!(keep_compiled["data"]["valid"], true, "{keep_compiled}");
+
+    // 6. Adversarial regression (hold: model floor): a model-driven `match` that fails
+    // inside `each` (`on_failure: continue`) with an empty case branch must still taint
+    // the loop result so a downstream `hold: model` write is held rather than applied.
+    let floor_yaml = home.join("match-floor-each.yaml");
+    std::fs::write(
+        &floor_yaml,
+        format!(
+            r#"ritual: match-floor-each
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 2, tool_calls: 10, items: 10}}
+steps:
+  - id: m
+    model:
+      name: mock/keyword
+      prompt: "return list"
+      schema:
+        type: object
+        required: [items]
+        additionalProperties: false
+        properties:
+          items: {{type: array, items: {{type: string}}}}
+  - id: loop1
+    each: x in ["one"]
+    on_failure: continue
+    steps:
+      - match: steps.m.output.items.99
+        cases:
+          ok: []
+  - if: steps.loop1.output.0.status == "failed"
+    then:
+      - id: w
+        operation: file.write_text
+        arguments: {{root: "{root}", path: "laundered.txt", text: "should-be-held"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", floor_yaml.to_str().unwrap(), "--json"]);
+    home.ok_json(&[
+        "allow",
+        "match-floor-each",
+        "--from",
+        "file",
+        "--select",
+        "write_text",
+        "--on",
+        &format!("root={root}"),
+        "--json",
+    ]);
+    let floor_run = home.ok_json(&["run", "match-floor-each", "--wait", "--json"]);
+    assert_eq!(floor_run["outcome"], "held", "{floor_run}");
+    assert_eq!(
+        floor_run["data"]["petitions"][0]["status"], "pending",
+        "{floor_run}"
+    );
+    assert!(
+        !std::path::Path::new(&root).join("laundered.txt").exists(),
+        "hold: model write must not execute unheld after model-driven match failure"
+    );
+}
