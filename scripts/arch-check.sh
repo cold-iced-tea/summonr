@@ -82,3 +82,21 @@ if errors:
 
 print("arch-check: PASS (ward purity OK, zero non-dev test-support leaks, zero crate cycles, zero glob facade leaks)")
 PY
+
+# Soft advisory: surface ranked co-change omens for the current branch diff (never fails the gate).
+BASE_REF="${ARCH_CHECK_BASE:-origin/master}"
+if git -C "$REPO_ROOT" rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
+  CHECK_DIFF="$("$SCRY_BIN" dom check-diff "$REPO_ROOT" --base "$BASE_REF" --commits 300 --min-weight 8 2>/dev/null || true)"
+  if [[ -n "$CHECK_DIFF" ]]; then
+    python3 - "$CHECK_DIFF" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+omens = d.get("omens", [])
+if omens:
+    print(f"arch-check: {len(omens)} omen(s) outside diff (base {d.get('base')}, {d.get('touched_files')} touched):")
+    for o in omens[:5]:
+        drivers = ", ".join(f"{x['touched']}({x['co_commits']})" for x in o.get("drivers", [])[:2])
+        print(f"  omen [{o['score']:>2}] {o['file']}  ← {drivers}")
+PY
+  fi
+fi
