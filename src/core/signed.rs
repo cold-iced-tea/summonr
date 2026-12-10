@@ -204,7 +204,7 @@ impl Core {
                 }
                 Err(e) => {
                     if org_active {
-                        let (audit_target, detail) = if self.org_chain_live(caller).is_err() {
+                        let (audit_target, detail) = if self.effective_principal(&who).is_err() {
                             (m, json!({"ritual": name, "reason": &e.message}))
                         } else {
                             (name, json!({"method": m, "reason": &e.message}))

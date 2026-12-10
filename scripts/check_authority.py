@@ -20,12 +20,6 @@ LOW_LEVEL_DECISION_CALLS = {
 
 # (path, function, pattern, count, reason)
 ALLOWLIST = [
-    ("src/core/org_tests.rs", "expired_parent_charter_refuses_child", "org_allows", 2, "unit test of Core::org_allows charter expiry"),
-    ("src/core/org_tests.rs", "org_state_read_error_fails_closed", "org_allows", 1, "unit test of Core::org_allows fail-closed on DB error"),
-    ("src/core/org.rs", "org_chain_live", "org_chain_live_in", 1, "org decision helper: Core::org_chain_live delegates to org_chain_live_in under DB lock"),
-    ("src/core/org.rs", "org_allows_in", "org_chain_live_in", 1, "org decision helper: Core::org_allows_in resolves live charter chain before org_scope_allows"),
-    ("src/core/org.rs", "org_allows_in", "org_scope_allows", 1, "org decision helper: Core::org_allows_in checks OrgPerm against resolved charter chain"),
-    ("src/core/signed.rs", "dispatch_as", "org_chain_live", 1, "post-denial audit detail: distinguish broken charter chain from out-of-scope ritual after Core::authorize denies"),
     ("src/core/principal/mod.rs", "core_owner_uid", "geteuid", 1, "socket peer-UID binding: core.sock owner UID comparison"),
     ("src/core/agent_socket.rs", "owner_uid", "geteuid", 1, "socket peer-UID binding: prevent mapping owner UID onto agent.sock"),
     ("src/cli/possess.rs", "current_username", "geteuid", 1, "CLI helper: resolve invoking OS username for summonr possess"),

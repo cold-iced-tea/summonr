@@ -4,25 +4,11 @@ use super::*;
 use crate::charter::{Charter, Custody, Kind};
 use crate::keys::PublicKey;
 
-#[cfg(test)]
-pub(crate) enum OrgPerm<'a> {
-    Rpc(&'a str),
-    Ritual(&'a str),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OrgMode {
     Off,
     Initialized,
     Active,
-}
-
-pub(crate) fn strip_principal_prefix(principal: &str) -> &str {
-    let base = principal
-        .strip_prefix("operator:")
-        .or_else(|| principal.strip_prefix("familiar:"))
-        .unwrap_or(principal);
-    base.split('(').next().unwrap_or(base)
 }
 
 #[derive(Deserialize)]
@@ -185,124 +171,6 @@ impl Core {
             Some("active") => Ok(OrgMode::Active),
             Some(other) => Err(format!("unknown org_state status `{other}`")),
         }
-    }
-
-    /// Return the active charter chain for `principal`: self first, then each
-    /// ancestor up to (but excluding) `"root"`.
-    #[cfg(test)]
-    pub(crate) fn org_chain(&self, principal: &str) -> Result<Vec<Charter>, RpcErr> {
-        Self::org_chain_in(&self.db.lock().unwrap(), principal)
-    }
-
-    fn org_chain_in(db: &Connection, principal: &str) -> Result<Vec<Charter>, RpcErr> {
-        let mut chain = Vec::new();
-        let mut seen = HashSet::new();
-        let mut current = principal.to_string();
-        loop {
-            if !seen.insert(current.clone()) {
-                return Err(RpcErr::new(
-                    "storage_failed",
-                    11,
-                    format!("cycle detected in org charter chain at `{current}`"),
-                ));
-            }
-            let Some(row) = latest_charter_row(db, &current)? else {
-                return Err(RpcErr::not_found(format!(
-                    "no charter found for `{current}`"
-                )));
-            };
-            let charter = decode_charter(&row.payload, &row.sig)?;
-            let parent = charter.parent.clone();
-            chain.push(charter);
-            if parent == "root" {
-                break;
-            }
-            current = parent;
-        }
-        Ok(chain)
-    }
-
-    fn principal_is_revoked(db: &Connection, name: &str, kind: Kind) -> bool {
-        let id = match kind {
-            Kind::Summoner => format!("operator:{name}"),
-            Kind::Familiar => format!("familiar:{name}"),
-        };
-        db.query_row(
-            "SELECT revoked IS NOT NULL FROM principals WHERE id=?1",
-            params![id],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(true)
-    }
-
-    /// Walk `principal`'s whole latest charter chain to `"root"`, refusing if
-    /// any charter in the chain is missing, revoked, or expired.
-    pub(crate) fn org_chain_live(&self, principal: &str) -> Result<Vec<Charter>, String> {
-        Self::org_chain_live_in(&self.db.lock().unwrap(), principal)
-    }
-
-    pub(super) fn org_chain_live_in(db: &Connection, principal: &str) -> Result<Vec<Charter>, String> {
-        let name = strip_principal_prefix(principal);
-        let chain = Self::org_chain_in(db, name)
-            .map_err(|_| format!("outside your scope: limited by {name}"))?;
-        let kind = if principal.starts_with("operator:") {
-            Kind::Summoner
-        } else if principal.starts_with("familiar:") {
-            Kind::Familiar
-        } else {
-            return Err(format!("outside your scope: `{principal}` is not a chartered principal"));
-        };
-        if chain.first().is_none_or(|c| c.kind != kind) {
-            return Err(format!("outside your scope: limited by {name}"));
-        }
-        let now = now_ms();
-        for c in &chain {
-            if Self::principal_is_revoked(db, &c.name, c.kind) {
-                return Err(format!("outside your scope: limited by {}", c.name));
-            }
-            if let Some(exp) = c.expires {
-                if exp <= now {
-                    return Err(format!(
-                        "outside your scope: limited by {} (charter expired)",
-                        c.name
-                    ));
-                }
-            }
-        }
-        Ok(chain)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn org_allows(&self, principal: &str, perm: OrgPerm<'_>) -> Result<(), String> {
-        Self::org_allows_in(&self.db.lock().unwrap(), principal, perm)
-    }
-
-    #[cfg(test)]
-    pub(super) fn org_allows_in(db: &Connection, principal: &str, perm: OrgPerm<'_>) -> Result<(), String> {
-        match Self::org_mode_in(db) {
-            Ok(OrgMode::Off | OrgMode::Initialized) => return Ok(()),
-            Ok(OrgMode::Active) => {}
-            Err(e) => return Err(format!("org state unavailable: {e}")),
-        }
-        let chain = Self::org_chain_live_in(db, principal)?;
-        Self::org_scope_allows(&chain, perm)
-    }
-
-    #[cfg(test)]
-    pub(super) fn org_scope_allows(chain: &[Charter], perm: OrgPerm<'_>) -> Result<(), String> {
-        for c in chain {
-            let ok = match perm {
-                OrgPerm::Rpc(method) => c.scope.allows_rpc(method),
-                OrgPerm::Ritual(ritual) => c.scope.allows_ritual(ritual),
-            };
-            if !ok {
-                return Err(format!("outside your scope: limited by {}", c.name));
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn org_init(&self, p: Value) -> Result<Value, RpcErr> {
