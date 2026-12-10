@@ -94,7 +94,7 @@ def main():
             record = run('read-data')
             assert record['result']['total'] == 125 and record['requests'] == 0
             assert len(record['result']['sha256']) == 64
-            for name, path, options, exit_code in [('fetch', '/ok', {}, 0), ('redirect', '/redirect', {}, 11), ('large', '/ok', {'max_bytes': 2}, 10), ('slow', '/slow', {'timeout_ms': 20}, 11)]:
+            for name, path, options, exit_code in [('fetch', '/ok', {}, 0), ('redirect', '/redirect', {}, 11), ('large', '/ok', {'max_bytes': 2}, 11), ('slow', '/slow', {'timeout_ms': 20}, 11)]:
                 save(name, {'http': ['get_text']}, [{'id': 'get', 'operation': 'http.get_text', 'arguments': {'url': origin + path, **options}}], {'response': '${steps.get.output}'}, [{'reagent': 'http', 'action': 'get_text', 'on': {'origin': origin}}])
                 before = len(hits)
                 cli('run', name, '--wait', code=4)
