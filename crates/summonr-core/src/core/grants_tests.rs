@@ -2529,22 +2529,8 @@ fn hold_model_floor_holds_model_tainted_writes_and_allows_pure_writes() {
         }),
         false,
     );
-    home.call(
-        "grant",
-        json!({
-            "ritual": "model-write",
-            "scopes": [{"reagent": "file", "select": ["write_text"]}],
-            "on": {"root": root},
-            "hold": "model"
-        }),
-    )
-    .unwrap();
-    let started = home
-        .call("invoke", json!({"target": "model-write", "args": {"text": "invoice #1"}}))
-        .unwrap();
-    let ended = home
-        .call("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
-        .unwrap();
+    home.grant_file_write("model-write", root, Some("model"));
+    let ended = home.run_to_end("model-write", json!({"text": "invoice #1"}));
     assert_eq!(ended["outcome"], "returned");
     assert!(!dir.join("tainted.txt").exists(), "model-tainted write must be held");
     let pets = home.call("petitions", json!({"status": "pending"})).unwrap();
@@ -2583,21 +2569,8 @@ fn hold_model_floor_holds_model_tainted_writes_and_allows_pure_writes() {
         }),
         false,
     );
-    home.call(
-        "grant",
-        json!({
-            "ritual": "branch-taint-write",
-            "scopes": [{"reagent": "file", "select": ["write_text"]}],
-            "on": {"root": root},
-            "hold": "model"
-        }),
-    )
-    .unwrap();
-    let started = home
-        .call("invoke", json!({"target": "branch-taint-write", "args": {"text": "invoice #1"}}))
-        .unwrap();
-    home.call("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
-        .unwrap();
+    home.grant_file_write("branch-taint-write", root, Some("model"));
+    home.run_to_end("branch-taint-write", json!({"text": "invoice #1"}));
     assert!(
         !dir.join("branched.txt").exists(),
         "model-conditioned branch write must be held under hold: model"
@@ -2626,22 +2599,8 @@ fn hold_model_floor_holds_model_tainted_writes_and_allows_pure_writes() {
         }),
         false,
     );
-    home.call(
-        "grant",
-        json!({
-            "ritual": "pure-write",
-            "scopes": [{"reagent": "file", "select": ["write_text"]}],
-            "on": {"root": root},
-            "hold": "model"
-        }),
-    )
-    .unwrap();
-    let started = home
-        .call("invoke", json!({"target": "pure-write", "args": {"text": "  hello  "}}))
-        .unwrap();
-    let ended = home
-        .call("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
-        .unwrap();
+    home.grant_file_write("pure-write", root, Some("model"));
+    let ended = home.run_to_end("pure-write", json!({"text": "  hello  "}));
     assert_eq!(ended["outcome"], "returned");
     assert_eq!(std::fs::read_to_string(dir.join("pure.txt")).unwrap(), "hello");
 }

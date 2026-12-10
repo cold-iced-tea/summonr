@@ -1308,26 +1308,6 @@ steps:
         assert_eq!(home.call("proposal_list", json!({})).unwrap(), json!([]));
     }
 
-    fn inscribe_yaml(home: &Home, filename: &str, yaml: &str, replace: bool) -> (u32, String) {
-        let p = home.root.join(filename);
-        std::fs::write(&p, yaml).unwrap();
-        home.inscribe(&p, replace);
-        let def = ritual::parse_file(yaml).unwrap();
-        let (v, h, _) = home.core.load_ritual(&def.ritual, None).unwrap().unwrap();
-        (v, h)
-    }
-
-    fn run_to_end(home: &Home, target: &str, args: Value) -> Value {
-        let started = home
-            .call("invoke", json!({"target": target, "args": args}))
-            .unwrap();
-        home.call(
-            "wait",
-            json!({"summon": started["summon"], "timeout_ms": 10_000}),
-        )
-        .unwrap()
-    }
-
     #[test]
     fn end_to_end_model_to_code_crystallization_with_baseline_and_familiar() {
         let home = Home::new("");
@@ -1350,13 +1330,13 @@ steps:
 return:
   category: "${steps.ask.output.category}"
 "#;
-        let (v1, v1_hash) = inscribe_yaml(&home, "route-v1.yaml", v1_yaml, false);
+        let (v1, v1_hash) = home.inscribe_yaml_version("route-v1.yaml", v1_yaml, false);
         assert_eq!(v1, 1);
 
         // Run v1 on multiple inputs so historical `Returned` runs exist in SQLite.
-        let r1 = run_to_end(&home, "route-item", json!({"text": "invoice #101"}));
-        let r2 = run_to_end(&home, "route-item", json!({"text": "receipt for lunch"}));
-        let r3 = run_to_end(&home, "route-item", json!({"text": "weekly newsletter"}));
+        let r1 = home.run_to_end("route-item", json!({"text": "invoice #101"}));
+        let r2 = home.run_to_end("route-item", json!({"text": "receipt for lunch"}));
+        let r3 = home.run_to_end("route-item", json!({"text": "weekly newsletter"}));
         assert_eq!(r1["outcome"], "returned");
         assert_eq!(r2["outcome"], "returned");
         assert_eq!(r3["outcome"], "returned");
@@ -1398,15 +1378,7 @@ cases:
         assert_eq!(assay_res["baseline"], "recorded");
 
         // Create a familiar allowed to run `route-item`.
-        home.call("familiar_new", json!({"name": "alchemist"}))
-            .unwrap();
-        home.call(
-            "familiar_allow",
-            json!({"name": "alchemist", "rituals": ["route-item"]}),
-        )
-        .unwrap();
-        let fam_key =
-            crate::keys::load(&home.core.paths.config.join("familiars/alchemist.key")).unwrap();
+        let fam_key = home.familiar_with_key("alchemist", &["route-item"]);
 
         // Pure deterministic v2 replacing `mock/keyword` with `data.*` rules.
         let v2_yaml = format!(
@@ -1517,7 +1489,7 @@ return:
         assert_eq!(replayed["status"], "accepted");
 
         // Verify v2 runs with 0 model requests and exact expected output.
-        let run_v2 = run_to_end(&home, "route-item", json!({"text": "invoice #101"}));
+        let run_v2 = home.run_to_end("route-item", json!({"text": "invoice #101"}));
         assert_eq!(run_v2["version"], 2);
         assert_eq!(run_v2["outcome"], "returned");
         assert_eq!(run_v2["requests"], 0);
@@ -1541,13 +1513,13 @@ steps:
 return:
   out: "${steps.t.output}"
 "#;
-        let (_v1, v1_hash) = inscribe_yaml(&home, "echo-v1.yaml", v1_yaml, false);
+        let (_v1, v1_hash) = home.inscribe_yaml_version("echo-v1.yaml", v1_yaml, false);
         assert_eq!(
-            run_to_end(&home, "echo-trim", json!({"text": "  hello  "}))["result"]["out"],
+            home.run_to_end("echo-trim", json!({"text": "  hello  "}))["result"]["out"],
             "hello"
         );
         assert_eq!(
-            run_to_end(&home, "echo-trim", json!({"text": "  world  "}))["result"]["out"],
+            home.run_to_end("echo-trim", json!({"text": "  world  "}))["result"]["out"],
             "world"
         );
 
@@ -1602,8 +1574,8 @@ steps:
 return:
   category: "${steps.ask.output.category}"
 "#;
-        let (_v1, v1_hash) = inscribe_yaml(&home, "ask-v1.yaml", v1_yaml, false);
-        let ran = run_to_end(&home, "ask-once", json!({"text": "invoice #1"}));
+        let (_v1, v1_hash) = home.inscribe_yaml_version("ask-v1.yaml", v1_yaml, false);
+        let ran = home.run_to_end("ask-once", json!({"text": "invoice #1"}));
         assert_eq!(ran["outcome"], "returned");
         assert_eq!(ran["requests"], 1);
 
@@ -1648,10 +1620,8 @@ return:
     fn familiar_probing_unallowed_or_unknown_ritual_gets_not_for_familiar() {
         let home = Home::new("");
         let secret_yaml = format!("ritual: secret-ritual\n{TRIM}");
-        let (_v1, secret_hash) = inscribe_yaml(&home, "secret.yaml", &secret_yaml, false);
-        home.call("familiar_new", json!({"name": "probe"})).unwrap();
-        let fam_key =
-            crate::keys::load(&home.core.paths.config.join("familiars/probe.key")).unwrap();
+        let (_v1, secret_hash) = home.inscribe_yaml_version("secret.yaml", &secret_yaml, false);
+        let fam_key = home.familiar_with_key("probe", &[]);
 
         let err_secret = home
             .signed_call(
@@ -1692,7 +1662,7 @@ return:
     fn stale_base_race_fails_accept_with_state_conflict() {
         let home = Home::new("");
         let v1_yaml = format!("ritual: race-rite\nmana: {{requests: 0, tool_calls: 10}}\n{TRIM}");
-        let (_v1, v1_hash) = inscribe_yaml(&home, "race-v1.yaml", &v1_yaml, false);
+        let (_v1, v1_hash) = home.inscribe_yaml_version("race-v1.yaml", &v1_yaml, false);
 
         let cand_a = format!("ritual: race-rite\nmana: {{requests: 0, tool_calls: 5}}\n{TRIM}");
         let cand_b = format!("ritual: race-rite\nmana: {{requests: 0, tool_calls: 4}}\n{TRIM}");
@@ -1747,19 +1717,10 @@ steps:
     arguments: {{root: "{root_str}", path: out.txt, text: '${{inputs.text}}'}}
 "#
         );
-        let (_v1, v1_hash) = inscribe_yaml(&home, "gw-v1.yaml", &v1_yaml, false);
+        let (_v1, v1_hash) = home.inscribe_yaml_version("gw-v1.yaml", &v1_yaml, false);
 
         // Grant write_text on v1 with approval floor `hold: always`.
-        home.call(
-            "grant",
-            json!({
-                "ritual": "guarded-write",
-                "scopes": [{"reagent": "file", "select": ["write_text"], "all": false}],
-                "on": {"root": root_str},
-                "hold": "always",
-            }),
-        )
-        .unwrap();
+        home.grant_file_write("guarded-write", &root_str, Some("always"));
         let v1_grants = home.core.grants_for("guarded-write", &v1_hash).unwrap();
         assert_eq!(v1_grants.len(), 1);
         assert_eq!(v1_grants[0].hold, ritual::Floor::Always);

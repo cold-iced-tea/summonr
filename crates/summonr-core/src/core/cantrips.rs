@@ -358,12 +358,8 @@ return:
     #[test]
     fn familiar_learns_casts_and_forgets_pure_cantrip_with_zero_grants() {
         let home = Home::new("");
-        home.call("familiar_new", json!({"name": "scribe"})).unwrap();
-        let scribe_key =
-            crate::keys::load(&home.core.paths.config.join("familiars/scribe.key")).unwrap();
-        home.call("familiar_new", json!({"name": "other"})).unwrap();
-        let other_key =
-            crate::keys::load(&home.core.paths.config.join("familiars/other.key")).unwrap();
+        let scribe_key = home.familiar_with_key("scribe", &[]);
+        let other_key = home.familiar_with_key("other", &[]);
 
         // Scribe has ZERO ritual allowances and ZERO grants, yet can learn and cast a pure cantrip!
         let learned = home

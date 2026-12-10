@@ -273,6 +273,48 @@ impl Home {
     pub(super) fn path(&self, name: &str) -> String {
         self.root.join(name).to_str().unwrap().to_string()
     }
+
+    pub(super) fn inscribe_yaml_version(
+        &self,
+        filename: &str,
+        yaml: &str,
+        replace: bool,
+    ) -> (u32, String) {
+        let p = self.root.join(filename);
+        std::fs::write(&p, yaml).unwrap();
+        self.inscribe(&p, replace);
+        let def = ritual::parse_file(yaml).unwrap();
+        let (v, h, _) = self.core.load_ritual(&def.ritual, None).unwrap().unwrap();
+        (v, h)
+    }
+
+    pub(super) fn run_to_end(&self, target: &str, args: Value) -> Value {
+        let started = self
+            .call("invoke", json!({"target": target, "args": args}))
+            .unwrap();
+        self.wait_run(started["summon"].as_str().unwrap())
+    }
+
+    pub(super) fn familiar_with_key(&self, name: &str, allow: &[&str]) -> Keypair {
+        self.call("familiar_new", json!({"name": name})).unwrap();
+        if !allow.is_empty() {
+            self.call("familiar_allow", json!({"name": name, "rituals": allow}))
+                .unwrap();
+        }
+        keys::load(&self.core.paths.config.join(format!("familiars/{name}.key"))).unwrap()
+    }
+
+    pub(super) fn grant_file_write(&self, ritual: &str, root: &str, hold: Option<&str>) -> Value {
+        let mut req = json!({
+            "ritual": ritual,
+            "scopes": [{"reagent": "file", "select": ["write_text"], "all": false}],
+            "on": {"root": root},
+        });
+        if let Some(h) = hold {
+            req["hold"] = json!(h);
+        }
+        self.call("grant", req).unwrap()
+    }
 }
 
 impl Drop for Home {

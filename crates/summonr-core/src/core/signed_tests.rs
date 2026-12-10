@@ -9,12 +9,9 @@ struct Agent {
 }
 
 fn agent(h: &Home, name: &str, allow: &[&str]) -> Agent {
-    h.call("familiar_new", json!({"name": name})).unwrap();
-    if !allow.is_empty() {
-        h.call("familiar_allow", json!({"name": name, "rituals": allow})).unwrap();
+    Agent {
+        key: h.familiar_with_key(name, allow),
     }
-    let file = h.core.paths.config.join(format!("familiars/{name}.key"));
-    Agent { key: crate::keys::load(&file).unwrap() }
 }
 
 /// Send one signed request through the core and open its signed reply.

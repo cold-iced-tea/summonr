@@ -433,29 +433,10 @@ mod tests {
     use super::super::test_home::Home;
     use super::*;
 
-    fn inscribe_yaml(home: &Home, filename: &str, yaml: &str) {
-        let p = home.root.join(filename);
-        std::fs::write(&p, yaml).unwrap();
-        home.inscribe(&p, false);
-    }
-
-    fn run_to_end(home: &Home, target: &str, args: Value) -> Value {
-        let started = home
-            .call("invoke", json!({"target": target, "args": args}))
-            .unwrap();
-        home.call(
-            "wait",
-            json!({"summon": started["summon"], "timeout_ms": 10_000}),
-        )
-        .unwrap()
-    }
-
     #[test]
     fn detects_mana_tightening_and_crystallization_and_auto_drafts_proposal() {
         let home = Home::new("");
-        inscribe_yaml(
-            &home,
-            "loose.yaml",
+        home.inscribe_yaml(
             r#"
 ritual: loose-classifier
 model: mock/keyword
@@ -474,7 +455,7 @@ return:
 "#,
         );
         for text in ["invoice #1", "invoice #1", "receipt #2"] {
-            let r = run_to_end(&home, "loose-classifier", json!({"text": text}));
+            let r = home.run_to_end("loose-classifier", json!({"text": text}));
             assert_eq!(r["outcome"], "returned");
         }
 
@@ -513,9 +494,7 @@ return:
     #[test]
     fn familiar_only_sees_allowed_rituals_in_transmutation_candidates() {
         let home = Home::new("");
-        inscribe_yaml(
-            &home,
-            "secret.yaml",
+        home.inscribe_yaml(
             r#"
 ritual: secret-loose
 model: mock/keyword
@@ -534,12 +513,10 @@ return:
 "#,
         );
         for _ in 0..3 {
-            run_to_end(&home, "secret-loose", json!({"text": "invoice #1"}));
+            home.run_to_end("secret-loose", json!({"text": "invoice #1"}));
         }
 
-        home.call("familiar_new", json!({"name": "scout"})).unwrap();
-        let fam_key =
-            crate::keys::load(&home.core.paths.config.join("familiars/scout.key")).unwrap();
+        let fam_key = home.familiar_with_key("scout", &[]);
 
         let scan = home
             .signed_call(&fam_key, "transmutation_candidates", json!({}))
