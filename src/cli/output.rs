@@ -1,6 +1,82 @@
-use crate::theme::{self, paint, Ink};
+use crate::rpc::RpcErr;
+use crate::theme::{self, bold, paint, Ink};
 use crate::util::fmt_offset;
 use serde_json::Value;
+
+/// Print one result via [`crate::finish`], overriding a `0` exit code with
+/// `exit_of(&data)` when the RPC succeeded.
+pub(crate) fn finish_with_exit(
+    res: Result<Value, RpcErr>,
+    as_json: bool,
+    exit_of: impl FnOnce(&Value) -> i32,
+    human: impl FnOnce(&Value),
+) -> i32 {
+    let code = res.as_ref().map(exit_of).unwrap_or(0);
+    let shown = crate::finish(res, as_json, human);
+    if shown != 0 {
+        shown
+    } else {
+        code
+    }
+}
+
+/// Resolve `path` to an absolute path string: canonicalize if it already
+/// exists on disk, otherwise join relative paths against `cwd()`.
+pub(crate) fn resolve_path(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|x| x.display().to_string())
+        .unwrap_or_else(|_| {
+            let p = std::path::Path::new(path);
+            if p.is_absolute() {
+                path.to_string()
+            } else {
+                std::path::Path::new(&crate::cwd())
+                    .join(p)
+                    .display()
+                    .to_string()
+            }
+        })
+}
+
+/// Render a hash's visual seal when stdout is a terminal.
+pub(crate) fn print_seal(hash: &str, indent: &str) {
+    if theme::tty() {
+        for line in theme::seal(hash).into_iter().flatten() {
+            println!("{indent}{}", paint(Ink::Gold, &line));
+        }
+    }
+}
+
+/// Read and parse a JSON file (or `-` for stdin). When `unwrap_envelope` is
+/// true, unwraps a CLI JSON envelope (`{"data": ...}`) if present.
+pub(crate) fn read_json_file(path: &str, unwrap_envelope: bool) -> Result<Value, RpcErr> {
+    let text = if path == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| RpcErr::invalid(format!("stdin: {e}")))?;
+        buf
+    } else {
+        std::fs::read_to_string(path)
+            .map_err(|e| RpcErr::invalid(format!("cannot read {path}: {e}")))?
+    };
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| RpcErr::invalid(format!("invalid JSON in {path}: {e}")))?;
+    if unwrap_envelope {
+        Ok(parsed.get("data").cloned().unwrap_or(parsed))
+    } else {
+        Ok(parsed)
+    }
+}
+
+pub(crate) fn format_rubric(s: &str) -> String {
+    bold(Ink::Rubric, &format!("{} {s}", theme::ornament()))
+}
+
+pub(crate) fn format_row(key: &str, value: &str) -> String {
+    format!("  {} {value}", paint(Ink::Dim, &format!("{key:<10}")))
+}
 
 pub(crate) fn print_ledger_event(event: &Value, started: i64) {
     let (mark, ink) = theme::event_mark(crate::s(event, "kind"));
@@ -154,5 +230,43 @@ mod tests {
         assert_eq!(fit_column("cafe\u{0301}", 5), "cafe\u{0301} ");
         assert_eq!(fit_column("cafe\u{0301}s", 5), "cafe\u{0301}s");
         assert_eq!(fit_column("cafe\u{0301}shop", 5), "cafe\u{0301}…");
+    }
+
+    #[test]
+    fn resolve_path_handles_existing_and_nonexistent_paths() {
+        let dir = std::env::temp_dir().join(crate::util::new_id("summonr-resolve"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.json");
+        std::fs::write(&file, "{}").unwrap();
+        let got = resolve_path(&file.display().to_string());
+        assert_eq!(got, std::fs::canonicalize(&file).unwrap().display().to_string());
+
+        let missing_abs = dir.join("missing.json");
+        assert_eq!(
+            resolve_path(&missing_abs.display().to_string()),
+            missing_abs.display().to_string()
+        );
+        let missing_rel = resolve_path("summonr-definitely-missing-rel.json");
+        assert!(std::path::Path::new(&missing_rel).is_absolute());
+        assert!(missing_rel.ends_with("summonr-definitely-missing-rel.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_file_reads_raw_and_unwraps_envelopes() {
+        let dir = std::env::temp_dir().join(crate::util::new_id("summonr-jsonfile"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_path = dir.join("env.json");
+        std::fs::write(&env_path, r#"{"schema_version":1,"ok":true,"data":{"a":42}}"#).unwrap();
+        let p = env_path.display().to_string();
+        assert_eq!(read_json_file(&p, true).unwrap(), json!({"a": 42}));
+        assert_eq!(read_json_file(&p, false).unwrap()["ok"], json!(true));
+
+        let plain_path = dir.join("plain.json");
+        std::fs::write(&plain_path, r#"{"b":7}"#).unwrap();
+        let p2 = plain_path.display().to_string();
+        assert_eq!(read_json_file(&p2, true).unwrap(), json!({"b": 7}));
+        assert!(read_json_file(&dir.join("nope.json").display().to_string(), false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

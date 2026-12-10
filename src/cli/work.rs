@@ -1,3 +1,4 @@
+use super::output::resolve_path;
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{bold, paint, Ink};
@@ -103,11 +104,10 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
     let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
     let call_no = |i: usize| p.get(i).and_then(|c| c.parse::<i64>().ok());
-    let abs = |f: &str| std::fs::canonicalize(f).map(|x| x.display().to_string()).unwrap_or_else(|_| f.to_string());
     let usage = "use: pact list | offer PEER FILE [as NAME] | fetch PEER | show P | agree P | decline P [because T] | call P given k=v... [then return] | status P CALL | accept P CALL | reject P CALL [because T] | history P | export P [FILE] | admit NAME key K | unadmit NAME | limit P k=v... | end P [because T] | poll";
     let res = match (p.first().map(String::as_str), p.len()) {
         (None | Some("list"), 0 | 1) => client.call("pact_list", json!({})),
-        (Some("offer"), 3) => client.call("pact_offer", json!({"peer": arg(1), "file": abs(&arg(2)), "name": op.name})),
+        (Some("offer"), 3) => client.call("pact_offer", json!({"peer": arg(1), "file": resolve_path(&arg(2)), "name": op.name})),
         (Some("fetch"), 2) => client.call("pact_fetch", json!({"peer": arg(1)})),
         (Some("show"), 2) => client.call("pact_show", json!({"pact": arg(1)})),
         (Some("agree"), 2) => client.call("pact_agree", json!({"pact": arg(1)})),
@@ -131,7 +131,7 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
         (Some("history"), 2) => client.call("pact_history", json!({"pact": arg(1)})),
         (Some("export"), 2 | 3) => client.call(
             "pact_export",
-            json!({"pact": arg(1), "file": (p.len() == 3).then(|| abs(&arg(2)))}),
+            json!({"pact": arg(1), "file": (p.len() == 3).then(|| resolve_path(&arg(2)))}),
         ),
         (Some("admit"), 2) => match &op.key {
             Some(k) => client.call("pact_admit", json!({"name": arg(1), "key": k})),
@@ -210,20 +210,6 @@ pub(crate) fn pact_command(op: &Op, client: &mut Client) -> i32 {
 pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
     let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
-    let abs = |f: &str| {
-        std::fs::canonicalize(f)
-            .map(|x| x.display().to_string())
-            .unwrap_or_else(|_| {
-                let path = std::path::Path::new(f);
-                if path.is_absolute() {
-                    f.to_string()
-                } else {
-                    std::env::current_dir()
-                        .map(|d| d.join(path).display().to_string())
-                        .unwrap_or_else(|_| f.to_string())
-                }
-            })
-    };
     let usage = "use: reliquary list [PEER] | publish RITUAL [version N] | retract NAME [version N] [because T] | add PEER | remove PEER | show [PEER] NAME [version N] | inscribe [PEER] NAME [version N] [replacement] | export NAME [FILE] [version N] | import FILE [key K] [replacement]";
     let res = match (p.first().map(String::as_str), p.len()) {
         (None | Some("list"), 0 | 1) => client.call("reliquary_list", json!({})),
@@ -254,11 +240,11 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
         ),
         (Some("export"), 2 | 3) => client.call(
             "reliquary_export",
-            json!({"name": arg(1), "file": (p.len() == 3).then(|| abs(&arg(2))), "version": op.version}),
+            json!({"name": arg(1), "file": (p.len() == 3).then(|| resolve_path(&arg(2))), "version": op.version}),
         ),
         (Some("import"), 2) => client.call(
             "reliquary_import",
-            json!({"file": abs(&arg(1)), "key": op.key, "peer": op.via, "replace": op.replace}),
+            json!({"file": resolve_path(&arg(1)), "key": op.key, "peer": op.via, "replace": op.replace}),
         ),
         _ => Err(RpcErr::syntax(usage)),
     };
@@ -341,19 +327,14 @@ pub(crate) fn reliquary_command(op: &Op, client: &mut Client) -> i32 {
 pub(crate) fn rite_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
     let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
-    let abs = |f: &str| {
-        std::fs::canonicalize(f)
-            .map(|x| x.display().to_string())
-            .unwrap_or_else(|_| f.to_string())
-    };
     let usage = "use: rite list | rehearse FILE [given k=v...] | start FILE [given k=v...] | advance ID | show ID | events ID | falsify ID ASSUMPTION [because T] | assert ID ASSUMPTION [because T]";
     let res = match (p.first().map(String::as_str), p.len()) {
         (None | Some("list"), 0 | 1) => client.call("rite_list", json!({})),
         (Some("rehearse"), 2) => {
-            client.call("rite_rehearse", json!({"file": abs(&arg(1)), "args": op.args}))
+            client.call("rite_rehearse", json!({"file": resolve_path(&arg(1)), "args": op.args}))
         }
         (Some("start"), 2) => {
-            client.call("rite_start", json!({"file": abs(&arg(1)), "args": op.args}))
+            client.call("rite_start", json!({"file": resolve_path(&arg(1)), "args": op.args}))
         }
         (Some("advance" | "resume"), 2) => {
             client.call("rite_advance", json!({"rite": arg(1)}))

@@ -1,10 +1,10 @@
-use super::output::count;
+use super::output::{count, finish_with_exit, resolve_path};
 use super::runs::finish_completed_run;
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{self, bold, paint, Ink};
 use crate::util::{self, fmt_ago, fmt_dur};
-use crate::{cwd, effects, finish, outcome_exit, row, rubric, s, target};
+use crate::{cwd, effects, finish, outcome_exit, print_warnings, row, rubric, s, target};
 use serde_json::{json, Value};
 
 
@@ -141,6 +141,21 @@ pub(crate) fn progress_line(root: &Value, tree: Option<&[Value]>, elapsed_ms: i6
     parts.join(" · ")
 }
 
+fn eprint_warnings(list: &Value, skip: Option<&Value>) {
+    let skipped: std::collections::HashSet<&str> = skip
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for w in list.as_array().into_iter().flatten() {
+        let text = w.as_str().unwrap_or("");
+        if skip.is_none() || (w.is_string() && !skipped.contains(text)) {
+            eprintln!("  {} {text}", paint(Ink::Ember, "warning"));
+        }
+    }
+}
+
 pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
     let name = match target(op, "a ritual name or file") {
         Ok(n) => n,
@@ -151,19 +166,8 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
-    let absolute = |r: &String| {
-        let p = std::path::Path::new(r);
-        if p.is_absolute() {
-            r.clone()
-        } else {
-            std::path::Path::new(&cwd())
-                .join(p)
-                .to_string_lossy()
-                .into_owned()
-        }
-    };
-    let record = op.record.as_ref().map(absolute);
-    let replay = op.replay.as_ref().map(absolute);
+    let record = op.record.as_deref().map(resolve_path);
+    let replay = op.replay.as_deref().map(resolve_path);
     let mut params = json!({"target": name, "version": op.version, "model": op.model, "args": args, "cwd": cwd(), "record": record, "replay": replay, "strict": op.strict, "simulate": op.simulate});
     if !op.settings.is_empty() {
         params["settings"] = json!(op.settings);
@@ -236,13 +240,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
                     super::output::grant_scope(&m)
                 );
             }
-            for w in d["warnings"].as_array().into_iter().flatten() {
-                println!(
-                    "  {} {}",
-                    paint(Ink::Ember, "warning"),
-                    w.as_str().unwrap_or("")
-                );
-            }
+            print_warnings(&d["warnings"]);
             if let Some(r) = d["refused"].as_str() {
                 println!("  {} {r}", paint(Ink::Rubric, "would refuse"));
             }
@@ -262,13 +260,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
                 s(d, "ritual"),
                 d["version"]
             );
-            for w in d["warnings"].as_array().into_iter().flatten() {
-                println!(
-                    "  {} {}",
-                    paint(Ink::Ember, "warning"),
-                    w.as_str().unwrap_or("")
-                );
-            }
+            print_warnings(&d["warnings"]);
             println!(
                 "{}",
                 paint(
@@ -279,13 +271,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
         });
     }
     if !op.json {
-        for w in accepted["warnings"].as_array().into_iter().flatten() {
-            eprintln!(
-                "  {} {}",
-                paint(Ink::Ember, "warning"),
-                w.as_str().unwrap_or("")
-            );
-        }
+        eprint_warnings(&accepted["warnings"], None);
     }
     let res = wait_for(client, &id, op).map(|mut d| {
         if d.get("warnings").and_then(Value::as_array).is_none_or(Vec::is_empty) {
@@ -295,22 +281,7 @@ pub(crate) fn invoke(op: &Op, client: &mut Client) -> i32 {
     });
     if !op.json {
         if let Ok(d) = &res {
-            let printed: std::collections::HashSet<&str> = accepted["warnings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            for w in d["warnings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if !printed.contains(w) {
-                    eprintln!("  {} {w}", paint(Ink::Ember, "warning"));
-                }
-            }
+            eprint_warnings(&d["warnings"], Some(&accepted["warnings"]));
         }
     }
     finish_completed_run(res, op.json)
@@ -407,17 +378,34 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
             let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound, "through": op.through}));
-            // A permitted action that failed or could not be verified is not a success.
-            let count = |states: &[&str]| res.as_ref().ok().map(|d| d["decided"].as_array().into_iter().flatten().filter(|x| states.contains(&s(x, "status"))).count()).unwrap_or(0);
-            let bad = count(&["failed", "unverified"]);
-            // A stale petition was refused because its resource changed: a conflict.
-            let stale = count(&["stale"]);
-            let shown = finish(res, op.json, |d| {
-                for line in petition_decision_lines(d) {
-                    println!("{line}");
-                }
-            });
-            if shown != 0 { shown } else if bad > 0 { 11 } else if stale > 0 { 5 } else { 0 }
+            // A permitted action that failed or could not be verified is not a success;
+            // a stale petition was refused because its resource changed (conflict).
+            finish_with_exit(
+                res,
+                op.json,
+                |d| {
+                    let count = |states: &[&str]| {
+                        d["decided"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|x| states.contains(&s(x, "status")))
+                            .count()
+                    };
+                    if count(&["failed", "unverified"]) > 0 {
+                        11
+                    } else if count(&["stale"]) > 0 {
+                        5
+                    } else {
+                        0
+                    }
+                },
+                |d| {
+                    for line in petition_decision_lines(d) {
+                        println!("{line}");
+                    }
+                },
+            )
         }
         Some("emend") => {
             // IDs first, then FIELD=VALUE (or STEP.FIELD=VALUE) corrections.

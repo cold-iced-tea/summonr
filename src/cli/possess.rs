@@ -3,7 +3,7 @@ use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::util::{Config, Paths};
 use serde_json::{json, Value};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -73,19 +73,18 @@ impl Runner for RealRunner {
     }
 
     fn stage_env_file(&self, target_user: &str, script: &str) -> Result<String, RpcErr> {
-        let mut child = Command::new("sudo")
-            .args([
-                "-n",
-                "-u",
-                target_user,
-                "--",
-                "/usr/bin/env",
+        let argv = build_sudo_env_argv(
+            target_user,
+            &[
                 "-i",
                 "PATH=/usr/local/bin:/usr/bin:/bin",
                 "/bin/sh",
                 "-c",
                 "umask 077 && f=$(mktemp /tmp/.summonr-env.XXXXXX) && cat > \"$f\" && printf '%s' \"$f\"",
-            ])
+            ],
+        );
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -132,8 +131,9 @@ impl Runner for RealRunner {
     }
 
     fn cleanup_env_file(&self, target_user: &str, path: &str) {
-        let _ = Command::new("sudo")
-            .args(["-n", "-u", target_user, "--", "/usr/bin/env", "rm", "-f", "--", path])
+        let argv = build_sudo_env_argv(target_user, &["rm", "-f", "--", path]);
+        let _ = Command::new(&argv[0])
+            .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -230,21 +230,25 @@ pub(crate) fn sudo_rule_hint(owner: &str, user: &str, _cmd0: &str) -> String {
     format!("{owner} ALL=({user}) NOPASSWD: /usr/bin/env  # lets {owner} run any command as less-privileged user {user}")
 }
 
-/// Build the exact argv used by `launch end` to terminate a possessed process group
-/// under the same `NOPASSWD: /usr/bin/env` sudoers rule (avoiding EPERM from direct kill).
-pub(crate) fn build_terminate_argv(target_user: &str, pgid: i32) -> Vec<String> {
-    vec![
+/// Build `sudo -n -u USER -- /usr/bin/env ARGS...` (matches the sudoers rule possession needs).
+pub(crate) fn build_sudo_env_argv(user: &str, env_args: &[&str]) -> Vec<String> {
+    let mut out = vec![
         "sudo".to_string(),
         "-n".to_string(),
         "-u".to_string(),
-        target_user.to_string(),
+        user.to_string(),
         "--".to_string(),
         "/usr/bin/env".to_string(),
-        "kill".to_string(),
-        "-TERM".to_string(),
-        "--".to_string(),
-        format!("-{pgid}"),
-    ]
+    ];
+    out.extend(env_args.iter().map(|s| (*s).to_string()));
+    out
+}
+
+/// Build the exact argv used by `launch end` to terminate a possessed process group
+/// under the same `NOPASSWD: /usr/bin/env` sudoers rule (avoiding EPERM from direct kill).
+pub(crate) fn build_terminate_argv(target_user: &str, pgid: i32) -> Vec<String> {
+    let neg_pgid = format!("-{pgid}");
+    build_sudo_env_argv(target_user, &["kill", "-TERM", "--", &neg_pgid])
 }
 
 pub(crate) fn current_username() -> String {
@@ -272,27 +276,7 @@ pub(crate) fn current_username() -> String {
 }
 
 fn passwd_home(user: &str) -> Option<String> {
-    let cname = CString::new(user).ok()?;
-    let mut buf = vec![0u8; 4096];
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut res: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: `getpwnam_r` writes into our owned `pwd` and `buf`.
-    let rc = unsafe {
-        libc::getpwnam_r(
-            cname.as_ptr(),
-            pwd.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut res,
-        )
-    };
-    if rc == 0 && !res.is_null() {
-        // SAFETY: `res` is non-null and `pw_dir` is a valid C string.
-        let dir = unsafe { CStr::from_ptr((*res).pw_dir) };
-        Some(dir.to_string_lossy().into_owned())
-    } else {
-        None
-    }
+    crate::util::lookup_passwd(user).ok().flatten().map(|e| e.home)
 }
 
 pub(crate) type EnvPairs = Vec<(String, String)>;
@@ -496,26 +480,7 @@ pub(crate) trait ProcessControl {
 struct RealProcessControl;
 
 fn passwd_uid(user: &str) -> Option<u32> {
-    let cname = CString::new(user).ok()?;
-    let mut buf = vec![0u8; 4096];
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut res: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: `getpwnam_r` writes into our owned `pwd` and `buf`.
-    let rc = unsafe {
-        libc::getpwnam_r(
-            cname.as_ptr(),
-            pwd.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut res,
-        )
-    };
-    if rc == 0 && !res.is_null() {
-        // SAFETY: `res` is valid.
-        Some(unsafe { (*res).pw_uid })
-    } else {
-        None
-    }
+    crate::util::lookup_passwd(user).ok().flatten().map(|e| e.uid)
 }
 
 impl ProcessControl for RealProcessControl {

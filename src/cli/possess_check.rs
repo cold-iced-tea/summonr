@@ -1,5 +1,5 @@
 //! `summonr launch check` / `summonr possess check`: read-only possession setup doctor.
-use crate::cli::possess::{current_username, sudo_rule_hint};
+use crate::cli::possess::{build_sudo_env_argv, current_username, sudo_rule_hint};
 use crate::grammar::Op;
 use crate::rpc::Client;
 use crate::util::{Config, Paths};
@@ -144,20 +144,6 @@ pub(crate) trait CheckProbe {
     fn run_cmd(&self, argv: &[String]) -> CmdOutput;
     fn possession_path(&self) -> String;
     fn owner_version(&self) -> String;
-}
-
-/// Build `sudo -n -u USER -- /usr/bin/env ARGS...` (matches the sudoers rule possession needs).
-pub(crate) fn build_sudo_env_argv(user: &str, env_args: &[&str]) -> Vec<String> {
-    let mut out = vec![
-        "sudo".to_string(),
-        "-n".to_string(),
-        "-u".to_string(),
-        user.to_string(),
-        "--".to_string(),
-        "/usr/bin/env".to_string(),
-    ];
-    out.extend(env_args.iter().map(|s| (*s).to_string()));
-    out
 }
 
 fn config_yaml_fix(paths: &Paths, owner: &str, familiar: Option<&str>) -> String {
@@ -499,32 +485,46 @@ fn check_user(
     let mut chmod_dirs: Vec<String> = Vec::new();
 
     let state_str = paths.state.to_string_lossy().into_owned();
-    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &state_str])).success {
-        exposed.push(format!("state dir ({state_str}) is readable"));
-        chmod_dirs.push(format!("chmod 0700 {state_str}"));
-    }
-
     let config_str = paths.config.to_string_lossy().into_owned();
-    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &config_str])).success {
-        exposed.push(format!("config dir ({config_str}) is readable"));
-        chmod_dirs.push(format!("chmod 0700 {config_str}"));
-    }
-
     let key_str = paths.config.join("core.key").to_string_lossy().into_owned();
-    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-r", &key_str])).success {
-        exposed.push(format!("core.key ({key_str}) is readable"));
-        let dir_cmd = format!("chmod 0700 {config_str}");
-        if !chmod_dirs.contains(&dir_cmd) {
-            chmod_dirs.push(dir_cmd);
-        }
-        chmod_dirs.push(format!("chmod 0600 {key_str}"));
-    }
-
     let sock_str = paths.socket().to_string_lossy().into_owned();
-    if probe.run_cmd(&build_sudo_env_argv(user, &["test", "-w", &sock_str])).success {
-        exposed.push(format!("core.sock ({sock_str}) is connectable"));
-        let rt_str = paths.runtime.to_string_lossy().into_owned();
-        chmod_dirs.push(format!("chmod 0700 {rt_str}"));
+    let rt_str = paths.runtime.to_string_lossy().into_owned();
+
+    let boundary_probes: [(&str, &str, String, Vec<String>); 4] = [
+        (
+            "-r",
+            &state_str,
+            format!("state dir ({state_str}) is readable"),
+            vec![format!("chmod 0700 {state_str}")],
+        ),
+        (
+            "-r",
+            &config_str,
+            format!("config dir ({config_str}) is readable"),
+            vec![format!("chmod 0700 {config_str}")],
+        ),
+        (
+            "-r",
+            &key_str,
+            format!("core.key ({key_str}) is readable"),
+            vec![format!("chmod 0700 {config_str}"), format!("chmod 0600 {key_str}")],
+        ),
+        (
+            "-w",
+            &sock_str,
+            format!("core.sock ({sock_str}) is connectable"),
+            vec![format!("chmod 0700 {rt_str}")],
+        ),
+    ];
+    for (flag, path_str, breach, fixes) in boundary_probes {
+        if probe.run_cmd(&build_sudo_env_argv(user, &["test", flag, path_str])).success {
+            exposed.push(breach);
+            for fix in fixes {
+                if !chmod_dirs.contains(&fix) {
+                    chmod_dirs.push(fix);
+                }
+            }
+        }
     }
 
     if exposed.is_empty() {
@@ -710,31 +710,13 @@ impl CheckProbe for RealProbe {
     }
 
     fn lookup_user(&self, name: &str) -> Option<UserInfo> {
-        let cname = CString::new(name).ok()?;
-        let mut buf = vec![0u8; 4096];
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut res: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: `getpwnam_r` writes into our owned `pwd` and `buf`.
-        let rc = unsafe {
-            libc::getpwnam_r(
-                cname.as_ptr(),
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut res,
-            )
-        };
-        if rc == 0 && !res.is_null() {
-            // SAFETY: `res` is valid.
-            Some(unsafe {
-                UserInfo {
-                    uid: (*res).pw_uid,
-                    gid: (*res).pw_gid,
-                }
+        crate::util::lookup_passwd(name)
+            .ok()
+            .flatten()
+            .map(|e| UserInfo {
+                uid: e.uid,
+                gid: e.gid,
             })
-        } else {
-            None
-        }
     }
 
     fn stat_path(&self, path: &Path) -> Option<PathStat> {
@@ -845,12 +827,13 @@ pub(crate) fn command(op: &Op, paths: &Paths) -> i32 {
     {
         let filter = op.positionals.get(1).map(String::as_str);
         let results = run_checks(paths, filter, &RealProbe);
-        let any_fail = results.iter().any(|r| r.status == CheckStatus::Fail);
         let data = results_to_json(&results);
-        let _ = crate::finish(Ok(data), op.json, |_| {
-            println!("{}", format_human(&results));
-        });
-        if any_fail { 15 } else { 0 }
+        super::output::finish_with_exit(
+            Ok(data),
+            op.json,
+            |d| if d["ok"] == true { 0 } else { 15 },
+            |_| println!("{}", format_human(&results)),
+        )
     }
 }
 

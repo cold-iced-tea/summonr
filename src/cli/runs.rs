@@ -2,7 +2,7 @@
 
 use crate::cli;
 use crate::cli::invoke::wait_for;
-use crate::cli::output::count;
+use crate::cli::output::{count, finish_with_exit};
 use crate::grammar::Op;
 use crate::rpc::{self, RpcErr};
 use crate::theme::{self, bold, paint, Ink};
@@ -91,19 +91,15 @@ pub(crate) fn banish_command(op: &Op, client: &mut rpc::Client) -> i32 {
 }
 
 pub(crate) fn finish_completed_run(res: Result<Value, RpcErr>, json_out: bool) -> i32 {
-    let code = res
-        .as_ref()
-        .map(|d| outcome_exit(s(d, "outcome")))
-        .unwrap_or(0);
-    let shown = finish(res, json_out, |d| {
-        print_result(d);
-        elegy_summary(d);
-    });
-    if shown != 0 {
-        shown
-    } else {
-        code
-    }
+    finish_with_exit(
+        res,
+        json_out,
+        |d| outcome_exit(s(d, "outcome")),
+        |d| {
+            print_result(d);
+            elegy_summary(d);
+        },
+    )
 }
 
 pub(crate) fn revive_command(op: &Op, client: &mut rpc::Client) -> i32 {
@@ -269,6 +265,17 @@ pub(crate) fn glean_command(op: &Op, client: &mut rpc::Client) -> i32 {
 
 /// `pool [list | draws | kill <name>]`: inspect or kill owner-declared spending pools.
 pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
+    struct PoolDim {
+        key: Option<&'static str>,
+        label: &'static str,
+        fmt: fn(u64) -> String,
+    }
+    const POOL_DIMS: &[PoolDim] = &[
+        PoolDim { key: None, label: "", fmt: crate::util::fmt_cost_microusd },
+        PoolDim { key: Some("tokens"), label: "tokens", fmt: |v| v.to_string() },
+        PoolDim { key: Some("requests"), label: "requests", fmt: |v| v.to_string() },
+        PoolDim { key: Some("time_ms"), label: "time", fmt: crate::util::fmt_duration_ms },
+    ];
     match op.positionals.first().map(String::as_str) {
         None | Some("list") => {
             finish(client.call("pool_list", json!({})), op.json, |d| {
@@ -276,7 +283,6 @@ pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
                 if pools.is_empty() {
                     println!("{}", paint(Ink::Dim, "No spending pools. Declare them under `pools:` in config.yaml."));
                 }
-                let usd = |v: &Value| crate::util::fmt_cost_microusd(v.as_u64().unwrap_or(0));
                 for p in pools {
                     let mut tags = Vec::new();
                     if p["kind"].as_str() == Some("exploration") {
@@ -296,33 +302,37 @@ pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
                         format!(" [{}]", tags.join(", "))
                     };
                     let mut headline_parts = Vec::new();
-                    if p.get("budget_microusd").is_some() {
-                        headline_parts.push(format!(
-                            "{} left of {}",
-                            usd(&p["remaining_microusd"]),
-                            usd(&p["budget_microusd"]),
-                        ));
-                    }
-                    if let Some(tok) = p.get("tokens").and_then(Value::as_object) {
-                        headline_parts.push(format!(
-                            "{} / {} tokens left",
-                            tok["remaining"].as_u64().unwrap_or(0),
-                            tok["budget"].as_u64().unwrap_or(0),
-                        ));
-                    }
-                    if let Some(req) = p.get("requests").and_then(Value::as_object) {
-                        headline_parts.push(format!(
-                            "{} / {} requests left",
-                            req["remaining"].as_u64().unwrap_or(0),
-                            req["budget"].as_u64().unwrap_or(0),
-                        ));
-                    }
-                    if let Some(tm) = p.get("time_ms").and_then(Value::as_object) {
-                        headline_parts.push(format!(
-                            "{} / {} time left",
-                            crate::util::fmt_duration_ms(tm["remaining"].as_u64().unwrap_or(0)),
-                            crate::util::fmt_duration_ms(tm["budget"].as_u64().unwrap_or(0)),
-                        ));
+                    let mut detail_parts = Vec::new();
+                    for dim in POOL_DIMS {
+                        let vals = match dim.key {
+                            None => p.get("budget_microusd").map(|_| (
+                                p["remaining_microusd"].as_u64().unwrap_or(0),
+                                p["budget_microusd"].as_u64().unwrap_or(0),
+                                p["spent_microusd"].as_u64().unwrap_or(0),
+                                p["reserved_microusd"].as_u64().unwrap_or(0),
+                            )),
+                            Some(k) => p.get(k).and_then(Value::as_object).map(|obj| (
+                                obj["remaining"].as_u64().unwrap_or(0),
+                                obj["budget"].as_u64().unwrap_or(0),
+                                obj["spent"].as_u64().unwrap_or(0),
+                                obj["reserved"].as_u64().unwrap_or(0),
+                            )),
+                        };
+                        if let Some((rem, bud, spent, res)) = vals {
+                            let (rem_s, bud_s, spent_s, res_s) = (
+                                (dim.fmt)(rem),
+                                (dim.fmt)(bud),
+                                (dim.fmt)(spent),
+                                (dim.fmt)(res),
+                            );
+                            if dim.label.is_empty() {
+                                headline_parts.push(format!("{rem_s} left of {bud_s}"));
+                                detail_parts.push(format!("spent {spent_s} · reserved {res_s}"));
+                            } else {
+                                headline_parts.push(format!("{rem_s} / {bud_s} {} left", dim.label));
+                                detail_parts.push(format!("{} spent {spent_s} · reserved {res_s}", dim.label));
+                            }
+                        }
                     }
                     println!(
                         "  {}  {} every {}{}",
@@ -331,35 +341,6 @@ pub(crate) fn pool_command(op: &Op, client: &mut rpc::Client) -> i32 {
                         s(&p, "every"),
                         tag_str,
                     );
-                    let mut detail_parts = Vec::new();
-                    if p.get("budget_microusd").is_some() {
-                        detail_parts.push(format!(
-                            "spent {} · reserved {}",
-                            usd(&p["spent_microusd"]),
-                            usd(&p["reserved_microusd"]),
-                        ));
-                    }
-                    if let Some(tok) = p.get("tokens").and_then(Value::as_object) {
-                        detail_parts.push(format!(
-                            "tokens spent {} · reserved {}",
-                            tok["spent"].as_u64().unwrap_or(0),
-                            tok["reserved"].as_u64().unwrap_or(0),
-                        ));
-                    }
-                    if let Some(req) = p.get("requests").and_then(Value::as_object) {
-                        detail_parts.push(format!(
-                            "requests spent {} · reserved {}",
-                            req["spent"].as_u64().unwrap_or(0),
-                            req["reserved"].as_u64().unwrap_or(0),
-                        ));
-                    }
-                    if let Some(tm) = p.get("time_ms").and_then(Value::as_object) {
-                        detail_parts.push(format!(
-                            "time spent {} · reserved {}",
-                            crate::util::fmt_duration_ms(tm["spent"].as_u64().unwrap_or(0)),
-                            crate::util::fmt_duration_ms(tm["reserved"].as_u64().unwrap_or(0)),
-                        ));
-                    }
                     let shadow = p["shadow_cost_microusd"].as_u64().unwrap_or(0);
                     if shadow > 0 {
                         detail_parts.push(format!(

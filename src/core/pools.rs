@@ -365,7 +365,7 @@ impl Core {
     }
 
     /// Draws a new root production run from the pools that match it (cost-only helper for tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn draw_pools(
         &self,
         summon: &str,
