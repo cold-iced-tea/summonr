@@ -180,10 +180,13 @@ fn admit_familiar_signed_by_its_summoner() {
     assert_eq!(row.parent.as_deref(), Some("operator:kash"));
     assert_eq!(row.scope.rituals, vec!["repo-status", "commit-work"]);
 
-    let chain = h.core.org_chain("codex").unwrap();
-    assert_eq!(chain.len(), 2);
-    assert_eq!(chain[0].name, "codex");
-    assert_eq!(chain[1].name, "kash");
+    let eff = h
+        .core
+        .effective_principal(&principal::PrincipalId::Familiar("codex".into()))
+        .unwrap();
+    assert_eq!(eff.chain.len(), 2);
+    assert_eq!(eff.chain[0].0, "codex");
+    assert_eq!(eff.chain[1].0, "kash");
 
     let tree = h.core.dispatch("org_tree", json!({})).unwrap();
     assert_eq!(tree["nodes"].as_array().unwrap().len(), 2);
@@ -1325,23 +1328,24 @@ fn expired_parent_charter_refuses_child() {
         .unwrap();
     h.core.dispatch("org_activate", json!({})).unwrap();
 
+    let scribe_id = principal::PrincipalId::Familiar("scribe".into());
+    let run_status = principal::Act::Run {
+        ritual: "repo-status",
+    };
+
     // Before Maria's charter expires, Scribe is allowed.
-    assert!(h
-        .core
-        .org_allows("familiar:scribe", super::org::OrgPerm::Ritual("repo-status"))
-        .is_ok());
+    assert!(h.core.authorize(&scribe_id, &run_status).is_ok());
 
     // Wait for Maria's charter to expire.
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     // Scribe's own charter has no expiry, but its parent's charter expired -> refused naming maria.
-    let err = h
-        .core
-        .org_allows("familiar:scribe", super::org::OrgPerm::Ritual("repo-status"))
-        .unwrap_err();
+    let err = h.core.authorize(&scribe_id, &run_status).unwrap_err();
+    assert_eq!(err.code, "not_authorized");
     assert!(
-        err.contains("maria") && err.contains("expired"),
-        "expected expired maria error, got: {err}"
+        err.message.contains("maria") && err.message.contains("expired"),
+        "expected expired maria error, got: {}",
+        err.message
     );
 
     let rpc_err = signed_call(
@@ -1412,11 +1416,15 @@ fn org_state_read_error_fails_closed() {
     // 1. org_mode() returns Err (not Off).
     assert!(h.core.org_mode().is_err());
 
-    // 2. org_allows fails closed.
-    assert!(h
+    // 2. Core::authorize fails closed for operator RPC.
+    let grant_err = h
         .core
-        .org_allows("operator:kash", super::org::OrgPerm::Rpc("grant"))
-        .is_err());
+        .authorize(
+            &principal::PrincipalId::Operator("kash".into()),
+            &principal::Act::Rpc { method: "grant" },
+        )
+        .unwrap_err();
+    assert_eq!(grant_err.code, "not_authorized");
 
     // 3. Operator signed RPC fails closed.
     let op_err = signed_call(&h.core, &kash, "rituals", json!({})).unwrap_err();
@@ -1636,7 +1644,8 @@ fn org_mutations_commit_with_their_audit() {
 
     fault("org.admit");
     assert_eq!(h.call("org_admit", json!({"charter":charter})).unwrap_err().code, "storage_failed");
-    assert!(h.core.org_chain("admin").is_err());
+    assert_eq!(h.call("org_tree", json!({})).unwrap()["nodes"], json!([]));
+    assert!(h.core.effective_principal(&principal::PrincipalId::Operator("admin".into())).is_err());
     assert_eq!(h.call("operator_list", json!({})).unwrap(), json!([]));
     repair();
     h.call("org_admit", json!({"charter":charter})).unwrap();
