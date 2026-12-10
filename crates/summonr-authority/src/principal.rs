@@ -249,7 +249,7 @@ pub fn floor_lowered_or_opened(
 ) -> bool {
     let lowers_floor = match eff_prior {
         Some((eff_hold, _)) => eff_hold > atom.hold,
-        None => is_write && atom.hold == Floor::Never,
+        None => is_write && atom.hold < Floor::Always,
     };
     let opens_targets = atom.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
     lowers_floor || opens_targets

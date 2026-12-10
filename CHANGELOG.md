@@ -14,6 +14,9 @@ All notable changes to Summonr are documented in this file.
 - **Transmutation Phase 2: Proactive Candidates & Auto-Tightening Proposals.**
   - Added read-only `transmutation_candidates` RPC, CLI (`summonr proposal candidates [RITUAL]` / `offering candidates [RITUAL]`), and MCP tool (`transmutation_candidates`) that scan authorized saved rituals for excess `mana` headroom, deterministic model outputs ready for crystallization, and clean `hold: true` approval streaks.
   - Added `transmutation_propose_tightening` RPC and CLI (`summonr proposal tighten RITUAL` / `offering tighten RITUAL`) to auto-draft and queue a telemetry-backed `mana_tightening` revision proposal through the standard owner-approval workflow.
+- **Runtime Provenance & `hold: model` Approval Floor.**
+  - Extended `Floor` to the strict lattice `always > model > never` across `summonr-ritual`, `summonr-authority`, `summonr-reagents`, `summonr-core`, and CLI (`--hold model` / `warded model`).
+  - Added runtime model-provenance tracking in `exec.rs` across step outputs, transitive `data.*` transforms, child ritual inputs/returns, `if` branch conditions (implicit control-flow taint), `each` loop collections/items, and revived checkpoints. Under `hold: model`, writes whose arguments or enclosing control flow depended on a model step are held as petitions, while deterministic `data.*` / user-supplied writes run unheld.
 
 ### Security & Integrity
 

@@ -231,7 +231,7 @@ pub(super) fn removal_lowers_floor(
     removed.iter().any(|r| {
         reagent::is_write_effect(Some(cfg), &r.reagent, &r.action)
             && remaining.iter().any(|k| {
-                let lowers_hold = r.hold == ritual::Floor::Always && k.hold < ritual::Floor::Always;
+                let lowers_hold = r.hold > k.hold;
                 let opens_targets = !r.open_targets && k.open_targets;
                 (lowers_hold || opens_targets)
                     && !ritual::intersect_grants(
@@ -310,7 +310,7 @@ impl Core {
                     )));
                 }
                 let is_write = reagent::is_write_effect(Some(&self.cfg), &reagent, &t);
-                if !is_write && p.hold == Some(ritual::Floor::Always) && !s.all {
+                if !is_write && p.hold.is_some_and(|h| h > ritual::Floor::Never) && !s.all {
                     return Err(RpcErr::invalid(format!(
                         "read or pure operation `{reagent}.{t}` cannot take an approval floor"
                     )));

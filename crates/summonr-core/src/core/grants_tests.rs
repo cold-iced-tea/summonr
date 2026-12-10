@@ -2487,3 +2487,161 @@ fn operator_cannot_lower_when_current_hash_is_never_and_other_hash_is_always() {
     assert_eq!(err.exit, 4, "{err:?}");
     assert!(err.message.contains("requires the owner"), "{err:?}");
 }
+
+#[test]
+fn hold_model_floor_holds_model_tainted_writes_and_allows_pure_writes() {
+    let home = Home::new("");
+    let dir = home.root.join("model-floor-root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // 1. Model-tainted argument (transitive through `data.trim`) MUST be held under `hold: model`.
+    home.inscribe_def(
+        json!({
+            "ritual": "model-write",
+            "model": "mock/keyword",
+            "inputs": {"text": "string"},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {
+                    "id": "ask",
+                    "model": {
+                        "prompt": "${inputs.text}",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"category": {"type": "string"}},
+                            "required": ["category"]
+                        }
+                    }
+                },
+                {
+                    "id": "clean",
+                    "operation": "data.trim",
+                    "arguments": {"text": "${steps.ask.output.category}"}
+                },
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "tainted.txt", "text": "${steps.clean.output}"}
+                }
+            ]
+        }),
+        false,
+    );
+    home.call(
+        "grant",
+        json!({
+            "ritual": "model-write",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "model"
+        }),
+    )
+    .unwrap();
+    let started = home
+        .call("invoke", json!({"target": "model-write", "args": {"text": "invoice #1"}}))
+        .unwrap();
+    let ended = home
+        .call("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
+        .unwrap();
+    assert_eq!(ended["outcome"], "returned");
+    assert!(!dir.join("tainted.txt").exists(), "model-tainted write must be held");
+    let pets = home.call("petitions", json!({"status": "pending"})).unwrap();
+    assert_eq!(pets.as_array().unwrap().len(), 1);
+    assert_eq!(pets[0]["ritual"], "model-write");
+
+    // 2. Implicit control-flow taint (write literal inside `if` branched on model output) MUST be held.
+    home.inscribe_def(
+        json!({
+            "ritual": "branch-taint-write",
+            "model": "mock/keyword",
+            "inputs": {"text": "string"},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {
+                    "id": "ask",
+                    "model": {
+                        "prompt": "${inputs.text}",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"category": {"type": "string"}},
+                            "required": ["category"]
+                        }
+                    }
+                },
+                {
+                    "if": "steps.ask.output.category != ''",
+                    "then": [{
+                        "id": "w",
+                        "operation": "file.write_text",
+                        "arguments": {"root": root, "path": "branched.txt", "text": "literal"}
+                    }]
+                }
+            ]
+        }),
+        false,
+    );
+    home.call(
+        "grant",
+        json!({
+            "ritual": "branch-taint-write",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "model"
+        }),
+    )
+    .unwrap();
+    let started = home
+        .call("invoke", json!({"target": "branch-taint-write", "args": {"text": "invoice #1"}}))
+        .unwrap();
+    home.call("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
+        .unwrap();
+    assert!(
+        !dir.join("branched.txt").exists(),
+        "model-conditioned branch write must be held under hold: model"
+    );
+
+    // 3. Pure deterministic write (inputs + data.trim, zero model steps) runs UNHELD under `hold: model`!
+    home.inscribe_def(
+        json!({
+            "ritual": "pure-write",
+            "inputs": {"text": "string"},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0},
+            "steps": [
+                {
+                    "id": "clean",
+                    "operation": "data.trim",
+                    "arguments": {"text": "${inputs.text}"}
+                },
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "pure.txt", "text": "${steps.clean.output}"}
+                }
+            ]
+        }),
+        false,
+    );
+    home.call(
+        "grant",
+        json!({
+            "ritual": "pure-write",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "model"
+        }),
+    )
+    .unwrap();
+    let started = home
+        .call("invoke", json!({"target": "pure-write", "args": {"text": "  hello  "}}))
+        .unwrap();
+    let ended = home
+        .call("wait", json!({"summon": started["summon"], "timeout_ms": 10_000}))
+        .unwrap();
+    assert_eq!(ended["outcome"], "returned");
+    assert_eq!(std::fs::read_to_string(dir.join("pure.txt")).unwrap(), "hello");
+}

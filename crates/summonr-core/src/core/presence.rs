@@ -776,7 +776,10 @@ impl Core {
         let Ok(p) = decode::<requests::Grant>(params.clone()) else {
             return false;
         };
-        if p.confirm || p.open_targets == Some(true) || p.hold != Some(ritual::Floor::Always) {
+        if p.confirm
+            || p.open_targets == Some(true)
+            || p.hold.is_none_or(|h| h == ritual::Floor::Never)
+        {
             return false;
         }
         let Ok(atoms) = self.grant_atoms(&p) else {

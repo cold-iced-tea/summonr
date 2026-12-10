@@ -434,6 +434,9 @@ pub struct FloorSeen {
     /// When true, `FloorSeen::record_grant` refuses immediately if any covering
     /// grant has `hold == Floor::Always`.
     pub refuse_always: bool,
+    /// When true, `FloorSeen::record_grant` refuses immediately if any covering
+    /// grant has `hold >= Floor::Model` (for model-tainted unheld execution).
+    pub refuse_model: bool,
 }
 
 impl Default for FloorSeen {
@@ -443,6 +446,7 @@ impl Default for FloorSeen {
             all_open: true,
             any: false,
             refuse_always: false,
+            refuse_model: false,
         }
     }
 }
@@ -455,7 +459,7 @@ impl FloorSeen {
     }
 
     /// Record a covering grant in `collector` if attached, refusing immediately
-    /// when `refuse_always` is set and the grant carries `Floor::Always`.
+    /// when `refuse_always` / `refuse_model` is violated.
     pub fn record_grant(
         collector: Option<&std::sync::Mutex<FloorSeen>>,
         g: &Grant,
@@ -466,6 +470,11 @@ impl FloorSeen {
             if seen.refuse_always && g.hold == crate::ritual::Floor::Always {
                 return Err(Fail::Denied(
                     "operation matched a grant with hold=always during unheld execution".into(),
+                ));
+            }
+            if seen.refuse_model && g.hold >= crate::ritual::Floor::Model {
+                return Err(Fail::Denied(
+                    "model-tainted operation matched a grant with hold=model during unheld execution".into(),
                 ));
             }
         }

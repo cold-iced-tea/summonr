@@ -23,7 +23,6 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | --- | --- |
 | Exact total-token ceilings on backends | Prompt tokens are known only after inference. Generation is capped and overruns stop dependent work, but one request can exceed the budget. Unknown usage fails closed. |
 | External reads as write-target taint sources | The compile-time write-target ward blocks raw model output from reaching write targets. Values read from external files, logs, or HTTP responses are not treated as tainted sources in v1 (candidate for a v2 owner-declared trusted-read mark). |
-| `model` approval floor (provenance-driven holds) | Grant approval floors support `always` and `never` in v1. A `model` floor that holds only when an argument depends on model output is planned with runtime provenance labels. |
 | Per-ritual `data.*` size ceilings | `data.*` values are capped by owner-only `limits.data_bytes` in `config.yaml` (default 1 MiB, configurable between 64 KiB and 16 MiB). Rituals, `mana`, and familiars cannot raise it. |
 | Server-side PR base precondition | Held GitHub merges check the base branch and available base SHA during approval; GitHub enforces head SHA on merge, so the base can still change between approval and merge. See [The `gh` reagent](reagents/gh.md). |
 | Local detection of rollback and tail truncation | Detecting whole-database rollback or tail truncation requires an external anchor (`summonr chain mark`, peer `witness`, or RFC 3161 TSA). See [What Summonr does not claim](schools/abjuration/limits.md). |

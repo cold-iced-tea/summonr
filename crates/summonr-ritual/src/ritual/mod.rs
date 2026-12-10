@@ -264,12 +264,13 @@ pub struct Requirement {
 }
 
 /// The owner's approval floor on a grant atom.
-/// Variant order matters: `Always > Never` so `max` picks the strictest floor.
+/// Variant order matters: `Always > Model > Never` so `max` picks the strictest floor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Floor {
     #[default]
     Never,
+    Model,
     Always,
 }
 
@@ -277,6 +278,7 @@ impl Floor {
     pub fn as_str(self) -> &'static str {
         match self {
             Floor::Never => "never",
+            Floor::Model => "model",
             Floor::Always => "always",
         }
     }
@@ -532,8 +534,8 @@ impl Grant {
         for (k, v) in &self.into {
             s.push_str(&format!(" into {k}={v}"));
         }
-        if self.hold == Floor::Always {
-            s.push_str(" hold=always");
+        if self.hold != Floor::Never {
+            s.push_str(&format!(" hold={}", self.hold));
         }
         if self.open_targets {
             s.push_str(" targets=open");

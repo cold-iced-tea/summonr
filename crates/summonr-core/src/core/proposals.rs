@@ -519,7 +519,7 @@ impl Core {
         let unpinned_grants = bindings.iter().filter(|(_, h)| h.is_none()).count();
         let approval_floors = bindings
             .iter()
-            .filter(|(g, _)| g.hold == ritual::Floor::Always)
+            .filter(|(g, _)| g.hold > ritual::Floor::Never)
             .count();
         Ok(json!({
             "pinned_grants": pinned_grants,

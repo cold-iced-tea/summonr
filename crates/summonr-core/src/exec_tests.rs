@@ -83,6 +83,8 @@
                 done: 0,
                 total: 0,
                 finally_report: None,
+                input_tainted: HashSet::new(),
+                output_model_tainted: false,
             }
         }
 

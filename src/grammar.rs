@@ -669,7 +669,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::value("presence", "presence", "presence", ClauseScope::Global, |op| &op.presence, |op| &mut op.presence, "presence ~/.ssh/id_ed25519_sk", "the presence key", "presence PATH", "--presence PATH", "Hardware-backed OpenSSH key for owner-presence-gated acts"),
     ClauseDef::value("url", "url", "url", ClauseScope::Global, |op| &op.url, |op| &mut op.url, "url http://host:port", "the URL", "url U", "--url U", "A peer core's URL for peer add"),
     ClauseDef::value("pact", "pact", "pact", ClauseScope::Global, |op| &op.pact, |op| &mut op.pact, "pact order-parts", "the pact", "pact P", "--pact P", "With familiar allow: a pact the familiar may call under"),
-    ClauseDef::custom("warded", Some("warded"), "hold", ClauseScope::Verb("grant"), true, "warded FLOOR", "--hold FLOOR", "With allow: approval floor for writes (always or never)"),
+    ClauseDef::custom("warded", Some("warded"), "hold", ClauseScope::Verb("grant"), true, "warded FLOOR", "--hold FLOOR", "With allow: approval floor for writes (always, model, or never)"),
     ClauseDef::custom("targets", Some("targets"), "targets", ClauseScope::Verb("grant"), true, "targets MODE", "--targets MODE", "With allow: allow model-chosen write targets (open or closed)"),
     ClauseDef::value("attuning", "attuning", "attune", ClauseScope::Global, |op| &op.attune, |op| &mut op.attune, "attuning PROVIDER", "the attunement provider", "attuning PROVIDER", "--attune PROVIDER", "With familiar allow or withdraw: a provider the familiar may probe"),
     ClauseDef::value("because", "because", "reason", ClauseScope::Global, |op| &op.reason, |op| &mut op.reason, "because \"the reason\"", "the reason", "because TEXT", "--reason TEXT", "With pact decline, reject or end: the reason"),
@@ -1672,6 +1672,7 @@ fn parse_clauses(
                     let v = value(cur, pos, attached, is_flag, "--hold always")?;
                     let floor = match v.as_str() {
                         "always" => crate::ritual::Floor::Always,
+                        "model" => crate::ritual::Floor::Model,
                         "never" => crate::ritual::Floor::Never,
                         _ => return Err(cur.err(pos, "hold must be `always` or `never`", "--hold always")),
                     };
@@ -1913,6 +1914,7 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
     if let Some(floor) = op.hold {
         let v = match floor {
             crate::ritual::Floor::Always => "always",
+            crate::ritual::Floor::Model => "model",
             crate::ritual::Floor::Never => "never",
         };
         if kw {
@@ -2811,6 +2813,11 @@ mod tests {
                 Some(crate::ritual::Floor::Always),
             ),
             (
+                "grant inbox-triage from mail selecting move on folder=Inbox warded model",
+                "allow inbox-triage --from mail --select move --on folder=Inbox --hold model",
+                Some(crate::ritual::Floor::Model),
+            ),
+            (
                 "grant inbox-triage from mail selecting move on folder=Inbox warded never",
                 "allow inbox-triage --from mail --select move --on folder=Inbox --hold never",
                 Some(crate::ritual::Floor::Never),
@@ -2834,7 +2841,7 @@ mod tests {
     #[test]
     fn allow_hold_rejects_unknown_value() {
         assert!(p("allow r --from file --select write_text --hold maybe").is_err());
-        assert!(p("grant r from file selecting write_text warded model").is_err());
+        assert!(p("grant r from file selecting write_text warded sometimes").is_err());
         assert!(p("allow r --from file --select write_text --targets maybe").is_err());
         assert!(p("run r --hold always").is_err());
     }

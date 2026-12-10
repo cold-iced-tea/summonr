@@ -244,12 +244,67 @@ pub struct Frame {
     /// What happened to each write in this frame: applied (with the evidence
     /// class), held as a petition, or unverified.
     pub effects: Vec<EffectRecord>,
+    /// Runtime provenance: step IDs in this frame whose output depended on a
+    /// model step (directly or transitively).
+    pub model_tainted_steps: HashSet<String>,
+    /// Runtime provenance: loop variables in this frame bound from a
+    /// model-tainted collection.
+    pub model_tainted_vars: HashSet<String>,
+    /// Runtime provenance: true while executing inside a branch or loop whose
+    /// condition or collection depended on a model step.
+    pub control_tainted: bool,
 }
 
 #[derive(Clone)]
 pub struct Scope {
     pub inputs: Value,
     pub frames: Vec<Frame>,
+    /// Input names passed from a parent ritual with model-tainted values.
+    pub input_tainted: HashSet<String>,
+}
+
+impl Scope {
+    pub(crate) fn is_control_tainted(&self) -> bool {
+        self.frames.iter().any(|f| f.control_tainted)
+    }
+
+    pub(crate) fn path_is_model_tainted(&self, path: &[String]) -> bool {
+        match path.first().map(String::as_str) {
+            Some("inputs") => path
+                .get(1)
+                .is_some_and(|k| self.input_tainted.contains(k)),
+            Some("steps") => path.get(1).is_some_and(|id| {
+                self.frames
+                    .iter()
+                    .rev()
+                    .any(|f| f.model_tainted_steps.contains(id))
+            }),
+            Some(var) => self
+                .frames
+                .iter()
+                .rev()
+                .any(|f| f.model_tainted_vars.contains(var)),
+            None => false,
+        }
+    }
+
+    pub(crate) fn value_is_model_tainted(&self, raw: &Value) -> bool {
+        match raw {
+            Value::String(s) => ritual::template_refs(s)
+                .unwrap_or_default()
+                .iter()
+                .any(|p| self.path_is_model_tainted(p)),
+            Value::Array(a) => a.iter().any(|v| self.value_is_model_tainted(v)),
+            Value::Object(m) => m.values().any(|v| self.value_is_model_tainted(v)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn expr_is_model_tainted(&self, expr: &ritual::Expr) -> bool {
+        let mut refs = Vec::new();
+        ritual::expr_refs(expr, &mut refs);
+        refs.iter().any(|p| self.path_is_model_tainted(p))
+    }
 }
 
 impl Env for Scope {
@@ -328,6 +383,11 @@ pub struct Run {
     pub total: u64,
     /// What the ritual's `finally` steps did, once they have run.
     pub finally_report: Option<Value>,
+    /// Input names passed from a parent ritual with model-tainted values.
+    pub input_tainted: HashSet<String>,
+    /// Set during `finish_main` when this run's returned result depended on a
+    /// model step (directly or via tainted inputs/control flow).
+    pub output_model_tainted: bool,
 }
 
 /// At most `max` characters of `s`, marked when cut.
@@ -611,6 +671,8 @@ impl Run {
             done: 0,
             total: 0,
             finally_report: None,
+            input_tainted: self.input_tainted.clone(),
+            output_model_tainted: false,
         }
     }
 
@@ -655,6 +717,7 @@ impl Run {
         let mut scope = Scope {
             inputs: self.inputs.clone(),
             frames: vec![Frame::default()],
+            input_tainted: self.input_tainted.clone(),
         };
         for meter in &self.meters {
             if let Err(error) = meter.check_limits() {
@@ -665,6 +728,13 @@ impl Run {
             match self.core.load_checkpoints(&self.id) {
                 Ok(map) => {
                     let (steps, abstained) = checkpointed_top(&map);
+                    // Fail closed on revive: restored model and child-ritual
+                    // steps are conservatively marked model-tainted.
+                    for (sid, rec) in &steps {
+                        if matches!(rec.kind, StepKind::Model | StepKind::Ritual) {
+                            scope.frames[0].model_tainted_steps.insert(sid.clone());
+                        }
+                    }
                     scope.frames[0].steps = steps;
                     scope.frames[0].abstained = abstained;
                 }
@@ -685,6 +755,20 @@ impl Run {
             Err(e) => (None, Err(Fail::Failed(e))),
         };
         let fin = self.finish_main(ran, &scope);
+        let ret_raw = Value::Object(
+            self.def
+                .ret
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        self.output_model_tainted = scope.is_control_tainted()
+            || scope.value_is_model_tainted(&ret_raw)
+            || (self.def.ret.is_empty()
+                && scope
+                    .frames
+                    .iter()
+                    .any(|f| !f.model_tainted_steps.is_empty()));
         if self.def.finally.is_empty() {
             return fin;
         }
@@ -961,13 +1045,16 @@ impl Run {
             match s {
                 Step::Operation(s) => {
                     let mut direct = false;
+                    let raw_args = Value::Object(s.arguments.clone().into_iter().collect());
+                    let step_tainted =
+                        scope.is_control_tainted() || scope.value_is_model_tainted(&raw_args);
                     let (out, abstained) = self.run_with_recovery(
                         s.id.as_deref().unwrap_or(&s.operation),
                         s.retry,
                         &s.fallback,
                         scope,
                         |this, sc| {
-                            let v = this.operation(s, step_idx, sc)?;
+                            let v = this.operation(s, step_idx, sc, step_tainted)?;
                             direct = true;
                             Ok((v, false))
                         },
@@ -979,6 +1066,9 @@ impl Run {
                     };
                     let frame = scope.frames.last_mut().unwrap();
                     frame.abstained |= abstained;
+                    if step_tainted && !id.is_empty() {
+                        frame.model_tainted_steps.insert(id.clone());
+                    }
                     let mut rec = StepRecord::new(StepStatus::Returned, kind, out);
                     rec.direct = direct;
                     frame.steps.insert(id, rec);
@@ -993,6 +1083,9 @@ impl Run {
                     )?;
                     let frame = scope.frames.last_mut().unwrap();
                     frame.abstained |= abstained;
+                    if !id.is_empty() {
+                        frame.model_tainted_steps.insert(id.clone());
+                    }
                     frame.steps.insert(
                         id,
                         StepRecord::new(
@@ -1007,9 +1100,13 @@ impl Run {
                     );
                 }
                 Step::Ritual(s) => {
-                    let (out, abstained) = self.child(s, step_idx, scope)?;
+                    let (out, abstained, child_tainted) = self.child(s, step_idx, scope)?;
+                    let ctrl_tainted = scope.is_control_tainted();
                     let frame = scope.frames.last_mut().unwrap();
                     frame.abstained |= abstained;
+                    if (child_tainted || ctrl_tainted) && !id.is_empty() {
+                        frame.model_tainted_steps.insert(id.clone());
+                    }
                     frame.steps.insert(
                         id,
                         StepRecord::new(
@@ -1025,6 +1122,7 @@ impl Run {
                 }
                 Step::Each(s) => self.each(s, step_idx, scope)?,
                 Step::If(s) => {
+                    let cond_tainted = scope.expr_is_model_tainted(&s.condition);
                     let taken = ritual::eval(&s.condition, scope)
                         .map_err(Fail::Failed)?
                         .as_bool()
@@ -1040,7 +1138,13 @@ impl Run {
                         (&s.otherwise, &s.then)
                     };
                     mark_skipped(skip, &mut scope.frames.last_mut().unwrap().steps);
-                    self.run_steps(run, scope)?;
+                    let prev_taint = scope.frames.last().unwrap().control_tainted;
+                    if cond_tainted {
+                        scope.frames.last_mut().unwrap().control_tainted = true;
+                    }
+                    let branch_res = self.run_steps(run, scope);
+                    scope.frames.last_mut().unwrap().control_tainted = prev_taint;
+                    branch_res?;
                 }
             }
             if top_level {
@@ -1082,7 +1186,13 @@ impl Run {
         Ok(())
     }
 
-    fn operation(&mut self, s: &plan::Operation, step_idx: usize, scope: &mut Scope) -> Result<Value, Fail> {
+    fn operation(
+        &mut self,
+        s: &plan::Operation,
+        step_idx: usize,
+        scope: &mut Scope,
+        step_tainted: bool,
+    ) -> Result<Value, Fail> {
         let op = s.operation.as_str();
         let sid = s.id.as_deref().unwrap_or(op);
         let fence_step = self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:{op}"));
@@ -1161,10 +1271,13 @@ impl Run {
             ));
         }
         // Fail closed: a write whose floor probe recorded no covering grant
-        // (`!any`) is held rather than treated as `never`.
+        // (`!any`) is held rather than treated as `never`. A `model` floor
+        // holds whenever runtime provenance indicates model dependency.
         let floor_hold = is_write
             && !floor_denied_in_sim
-            && (floor_seen.hold == crate::ritual::Floor::Always || !floor_seen.any);
+            && (floor_seen.hold == crate::ritual::Floor::Always
+                || (floor_seen.hold == crate::ritual::Floor::Model && step_tainted)
+                || !floor_seen.any);
         let mut held_by: Vec<&'static str> = Vec::new();
         if floor_hold {
             held_by.push("floor");
@@ -1203,6 +1316,7 @@ impl Run {
         };
         let live_floor = std::sync::Mutex::new(reagent::FloorSeen {
             refuse_always: is_write && !hold && !simulated_io,
+            refuse_model: is_write && !hold && !simulated_io && step_tainted,
             ..reagent::FloorSeen::default()
         });
         let auth = Authority {
@@ -1904,7 +2018,12 @@ impl Run {
     /// A ritual step: a pinned child ritual run as its own linked summon in a
     /// fresh context, with explicit inputs, no more authority than this
     /// summon holds, and mana drawn from this summon's.
-    fn child(&mut self, s: &plan::Ritual, step_idx: usize, scope: &Scope) -> Result<(Value, bool), Fail> {
+    fn child(
+        &mut self,
+        s: &plan::Ritual,
+        step_idx: usize,
+        scope: &Scope,
+    ) -> Result<(Value, bool, bool), Fail> {
         let name = s.ritual.as_str();
         let sid = s.id.as_deref().unwrap_or(name);
         let fence_prefix = format!("{}>", self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:{name}")));
@@ -1964,6 +2083,12 @@ impl Run {
         // it takes as an input narrows to the directory it was given.
         let child_requires = crate::core::Core::render_requires(&def.requires, &inputs).map_err(|e| Fail::Invalid(e.message))?;
         let child_grants = ritual::narrow_grants(&self.grants, &child_requires);
+        let mut child_input_tainted = HashSet::new();
+        for (k, raw_v) in &s.arguments {
+            if scope.is_control_tainted() || scope.value_is_model_tainted(raw_v) {
+                child_input_tainted.insert(k.clone());
+            }
+        }
         let mut run = Run {
             id: child_id.clone(),
             fence_prefix,
@@ -1972,6 +2097,8 @@ impl Run {
             meters,
             grants: Arc::new(child_grants),
             depth: self.depth + 1,
+            input_tainted: child_input_tainted,
+            output_model_tainted: false,
             ..self.fork_worker()
         };
         self.core.emit_with(
@@ -1989,9 +2116,10 @@ impl Run {
         self.core.finish_summon(&child_id, &fin, cleanup);
         // Usage only changes with model calls, which are impure.
         self.persist_usage(self.impure_count() != impure_before);
+        let child_tainted = run.output_model_tainted;
         match fin.outcome {
-            Outcome::Returned => Ok((fin.result, false)),
-            Outcome::Abstained => Ok((fin.result, true)),
+            Outcome::Returned => Ok((fin.result, false, child_tainted)),
+            Outcome::Abstained => Ok((fin.result, true, child_tainted)),
             Outcome::Exhausted => Err(Fail::Exhausted(format!(
                 "in {name} ({child_id}): {}",
                 fin.error.unwrap_or_default()
@@ -2097,8 +2225,15 @@ impl Run {
             .get("id")
             .map(ritual::plain_string)
             .unwrap_or_else(|| i.to_string());
+        let var_tainted = scope.is_control_tainted();
+        let mut model_tainted_vars = HashSet::new();
+        if var_tainted {
+            model_tainted_vars.insert(var.to_string());
+        }
         scope.frames.push(Frame {
             vars: BTreeMap::from([(var.to_string(), item)]),
+            model_tainted_vars,
+            control_tainted: var_tainted,
             ..Default::default()
         });
         let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
@@ -2119,6 +2254,20 @@ impl Run {
         let var = &s.variable;
         let path = &s.source;
         let source = path.join(".");
+        let source_tainted =
+            scope.is_control_tainted() || (s.literal.is_none() && scope.path_is_model_tainted(path));
+        if source_tainted && !id.is_empty() {
+            scope
+                .frames
+                .last_mut()
+                .unwrap()
+                .model_tainted_steps
+                .insert(id.clone());
+        }
+        let prev_each_taint = scope.frames.last().unwrap().control_tainted;
+        if source_tainted {
+            scope.frames.last_mut().unwrap().control_tainted = true;
+        }
         let list = if let Some(items) = &s.literal {
             items.clone()
         } else {
@@ -2150,6 +2299,7 @@ impl Run {
             self.done += resume_from as u64;
             self.core.progress(&self.id, self.done, self.total);
         }
+        let mut any_item_tainted = source_tainted;
         let mut stop: Option<Fail> = None;
         if s.parallel <= 1 {
             for (i, item) in list.into_iter().enumerate() {
@@ -2167,6 +2317,9 @@ impl Run {
                 let impure_before = self.impure_count();
                 let (label, frame, ran) =
                     self.run_each_item(&each_site, var, body, i, item, scope);
+                if !frame.model_tainted_steps.is_empty() {
+                    any_item_tainted = true;
+                }
                 if let Some(f) = self.record_batch_item(
                     impure_before, &id, s.keep.as_deref(), top_level, keep_going, &mut items, label, frame, ran,
                 ) {
@@ -2241,6 +2394,9 @@ impl Run {
                     let Some((label, frame, ran)) = slot.take() else {
                         continue;
                     };
+                    if !frame.model_tainted_steps.is_empty() {
+                        any_item_tainted = true;
+                    }
                     if let Some(f) = self.record_batch_item(
                         impure_before,
                         &id,
@@ -2284,6 +2440,15 @@ impl Run {
             StepKind::Each,
             serde_json::to_value(items).expect("batch records serialize"),
         );
+        scope.frames.last_mut().unwrap().control_tainted = prev_each_taint;
+        if any_item_tainted && !id.is_empty() {
+            scope
+                .frames
+                .last_mut()
+                .unwrap()
+                .model_tainted_steps
+                .insert(id.clone());
+        }
         marked.counts = Some(counts);
         scope.frames.last_mut().unwrap().steps.insert(id, marked);
         match stop {

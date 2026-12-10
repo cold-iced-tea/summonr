@@ -416,6 +416,7 @@ impl Core {
         let input_scope = crate::exec::Scope {
             inputs: inputs.clone(),
             frames: vec![],
+            input_tainted: HashSet::new(),
         };
         let mut out = Vec::with_capacity(requires.len());
         for req in requires {
@@ -604,6 +605,8 @@ impl Core {
             done: 0,
             total: 0,
             finally_report: None,
+            input_tainted: HashSet::new(),
+            output_model_tainted: false,
         };
         (id, run, cancel)
     }
