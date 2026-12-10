@@ -730,6 +730,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "summonr-proto",
+ "summonr-ritual",
  "summonr-test-support",
  "unicode-width",
  "ureq",
@@ -744,6 +745,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "summonr-ritual"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "summonr-proto",
+ "summonr-test-support",
 ]
 
 [[package]]

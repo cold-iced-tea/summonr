@@ -6,8 +6,8 @@ use std::path::PathBuf;
 pub use summonr_proto::util::{
     canonical_json, canonical_sha256, did_you_mean, fmt_ago, fmt_cost_microusd, fmt_dur,
     fmt_duration_ms, fmt_offset, hex, is_commit_sha, new_id, now_iso, now_ms, parse_cost_microusd,
-    parse_duration, parse_window, sha256_hex, short_hash, thousands, truncate_bytes,
-    truncate_chars,
+    parse_duration, parse_step_petition_ttl, parse_window, sha256_hex, short_hash, thousands,
+    truncate_bytes, truncate_chars,
 };
 
 #[derive(Clone, Debug)]
@@ -1015,14 +1015,6 @@ fn normalize_url(raw: &str) -> String {
         raw
     } else {
         format!("http://{raw}")
-    }
-}
-
-/// A step's own `petition_ttl`: a duration greater than zero.
-pub(crate) fn parse_step_petition_ttl(raw: &str) -> Result<u64, String> {
-    match parse_duration(raw)? {
-        0 => Err(format!("duration `{}` must be greater than zero", raw.trim())),
-        ttl => Ok(ttl),
     }
 }
 

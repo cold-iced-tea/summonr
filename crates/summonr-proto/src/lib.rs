@@ -5,5 +5,6 @@ pub mod cancel;
 pub mod ipc_frame;
 pub mod outcome;
 pub mod schema;
+pub mod tool;
 pub mod util;
 pub mod window_design;

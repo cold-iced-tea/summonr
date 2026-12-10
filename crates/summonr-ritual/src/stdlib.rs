@@ -1,10 +1,8 @@
 //! Bounded, deterministic standard data operations. No filesystem, network, clock, model, or ambient authority.
-use crate::{
-    reagent::{Fail, ToolSpec},
-    ritual::{self, closed_obj, nullable, Env, Ty},
-};
+use crate::ritual::{self, closed_obj, nullable, Env, Ty};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use summonr_proto::tool::{Fail, ToolSpec};
 
 pub const DEFAULT_DATA_BYTES: usize = 1_048_576;
 pub const MIN_DATA_BYTES: usize = 65_536;
@@ -272,7 +270,7 @@ fn equality_key(value: &Value) -> String {
 }
 
 /// Check JSON pointer syntax before attempting to resolve it against a value.
-pub(crate) fn validate_json_pointer(path: &str) -> Result<(), &'static str> {
+pub fn validate_json_pointer(path: &str) -> Result<(), &'static str> {
     if !path.is_empty() && !path.starts_with('/') {
         return Err("path must be an empty or slash-prefixed JSON pointer");
     }
@@ -308,13 +306,13 @@ pub fn call_with_limit(name: &str, a: &Value, limit: usize) -> Result<Value, Str
     let schema =
         schema_with_limit(name, limit).ok_or_else(|| format!("unknown data operation {name}"))?;
     check_bounds(a, limit)?;
-    crate::schema::check(&schema, a, "arguments")?;
+    summonr_proto::schema::check(&schema, a, "arguments")?;
     call_checked(name, a, limit)
 }
 
 /// Run a primitive `data.*` operation whose input bounds and argument schema
 /// have already been checked. Checks output bounds once before returning.
-pub(crate) fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String> {
+pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap();
     let values = || a["values"].as_array().unwrap();
     let out = match name {
@@ -322,7 +320,7 @@ pub(crate) fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value,
             let result: Value =
                 serde_json::from_str(s("text")).map_err(|e| format!("invalid JSON: {e}"))?;
             if let Some(schema) = a.get("schema") {
-                crate::schema::check(schema, &result, "parsed")?;
+                summonr_proto::schema::check(schema, &result, "parsed")?;
             }
             result
         }
@@ -624,8 +622,8 @@ pub(crate) fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value,
             }
             Value::Object(out)
         }
-        "sha256" => json!(crate::util::sha256_hex(s("text").as_bytes())),
-        "canonical_json" => json!(crate::util::canonical_json(&a["value"])),
+        "sha256" => json!(summonr_proto::util::sha256_hex(s("text").as_bytes())),
+        "canonical_json" => json!(summonr_proto::util::canonical_json(&a["value"])),
         "contains" => match (&a["value"], &a["needle"]) {
             (Value::String(hay), Value::String(needle)) => json!(hay.contains(needle.as_str())),
             (Value::Array(arr), needle) => {
@@ -926,12 +924,13 @@ pub fn validate_collection(op: &str, args: &Value) -> Result<(), String> {
         let short = name
             .strip_prefix("data.")
             .ok_or("collections accept only data operations")?;
-        if matches!(short, "map" | "filter" | "fold") || schema(short).is_none() {
-            return Err("unknown primitive or nested collection operation".into());
-        }
+        let inner_schema = (!matches!(short, "map" | "filter" | "fold"))
+            .then(|| schema(short))
+            .flatten()
+            .ok_or("unknown primitive or nested collection operation")?;
         let body = args.get("arguments").ok_or("collection needs arguments")?;
         refs(body, op == "data.fold")?;
-        crate::reagent::validate_arguments(name, body, false)?;
+        summonr_proto::schema::validate_arguments_against_schema(name, &inner_schema, body, false)?;
     }
     Ok(())
 }
@@ -1052,7 +1051,7 @@ fn decode_tagged_result(text: &str, prefix: &str, max_bytes: usize) -> Value {
     })
 }
 
-pub(crate) struct PatchInspection {
+pub struct PatchInspection {
     pub safe: bool,
     pub files: Vec<String>,
     pub reason: Option<String>,
@@ -1297,7 +1296,7 @@ fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
 /// Inspect a unified / git diff for unsafe target paths or modes.
 /// Refuses absolute paths, `..`, `.git`, and any invalid or non-regular file mode
 /// (including symlink `0o120000` and submodule `0o160000` modes in any octal form).
-pub(crate) fn inspect_patch(patch: &str) -> PatchInspection {
+pub fn inspect_patch(patch: &str) -> PatchInspection {
     let mut files = std::collections::BTreeSet::new();
     let reject = |reason: String| PatchInspection {
         safe: false,
@@ -1589,7 +1588,7 @@ fn flag_diff_claims(patch: &str, limit: usize) -> Result<Value, String> {
     }))
 }
 
-pub(crate) fn output_type(
+pub fn output_type(
     tool: &str,
     args: Option<&BTreeMap<String, Value>>,
     arg_types: &BTreeMap<String, Ty>,
@@ -1698,14 +1697,16 @@ pub(crate) fn output_type(
             let elem = args
                 .and_then(|m| m.get("operation"))
                 .and_then(Value::as_str)
-                .and_then(|inner| crate::reagent::output_type(inner, None, &BTreeMap::new()))
+                .and_then(|inner| inner.strip_prefix("data."))
+                .and_then(|s| output_type(s, None, &BTreeMap::new()))
                 .unwrap_or(Ty::Any);
             Ty::List(Box::new(elem))
         }
         "fold" => args
             .and_then(|m| m.get("operation"))
             .and_then(Value::as_str)
-            .and_then(|inner| crate::reagent::output_type(inner, None, &BTreeMap::new()))
+            .and_then(|inner| inner.strip_prefix("data."))
+            .and_then(|s| output_type(s, None, &BTreeMap::new()))
             .unwrap_or(Ty::Any),
         "parse_json" => args
             .and_then(|m| m.get("schema"))
@@ -2117,7 +2118,7 @@ mod tests {
         assert_eq!(canon, "{\"a\":1,\"b\":2}");
         assert_eq!(
             run("sha256", json!({"text":canon})).unwrap(),
-            crate::util::sha256_hex(b"{\"a\":1,\"b\":2}")
+            summonr_proto::util::sha256_hex(b"{\"a\":1,\"b\":2}")
         );
         assert_eq!(
             run("contains", json!({"value":"hello world","needle":"world"})).unwrap(),
@@ -2402,7 +2403,7 @@ mod tests {
             _ => return,
         }
 
-        let temp = crate::store::test_support::TempDir::new("summonr-inspect-patch-modes");
+        let temp = summonr_test_support::TempDir::new("summonr-inspect-patch-modes");
         let init = Command::new("git")
             .args(["init", "-q"])
             .current_dir(&temp)
@@ -2543,7 +2544,7 @@ mod tests {
             _ => return,
         }
 
-        let temp = crate::store::test_support::TempDir::new("summonr-inspect-patch-renames");
+        let temp = summonr_test_support::TempDir::new("summonr-inspect-patch-renames");
         let init = Command::new("git")
             .args(["init", "-q"])
             .current_dir(&temp)
@@ -2711,7 +2712,7 @@ mod tests {
             Ok(out) if out.status.success() => {}
             _ => return,
         }
-        let temp = crate::store::test_support::TempDir::new("summonr-inspect-patch-timestamps");
+        let temp = summonr_test_support::TempDir::new("summonr-inspect-patch-timestamps");
         let init = Command::new("git")
             .args(["init", "-q"])
             .current_dir(&temp)

@@ -160,7 +160,7 @@ pub fn lint(def: &Ritual) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ritual::{model_sites, parse_file, validate};
+    use crate::ritual::{model_sites, parse_file, validate_with_catalog, EmptyCatalog};
 
     #[test]
     fn deep_step_tree_is_safe_on_a_two_mib_stack() {
@@ -187,7 +187,7 @@ mod tests {
                 }
                 assert!(lint(&def).is_empty());
                 assert_eq!(model_sites(&def, &|_, _| None, None), BTreeSet::from(["mock/keyword".into()]));
-                let result = validate(&def, &|_, _| None, &|_, _| None, 3);
+                let result = validate_with_catalog(&def, &|_, _| None, &EmptyCatalog, 3);
                 // Dispose of the deliberately deep, unvalidated AST iteratively.
                 let mut pending = std::mem::take(&mut def.steps);
                 while let Some(mut step) = pending.pop() {

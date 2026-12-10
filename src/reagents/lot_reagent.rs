@@ -22,7 +22,7 @@
 //! source list without changing the draw algorithm or output shape.
 
 use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
-use crate::ritual::{self, closed_obj, Env, Expr, Ty};
+use crate::ritual::{self, closed_obj, Env, Ty};
 use crate::util::canonical_json;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
@@ -160,27 +160,7 @@ impl SeedStream {
     }
 }
 
-/// Parse and validate a `distinct_by` expression (must reference only `item` or `index`).
-pub(crate) fn validate_distinct_by(expr_src: &str) -> Result<Expr, String> {
-    if expr_src.contains("${") {
-        return Err(
-            "`distinct_by` cannot contain `${...}`: write an expression over `item` (for example `item.family`)"
-                .into(),
-        );
-    }
-    let expr = ritual::parse_expr(expr_src)?;
-    let mut refs = Vec::new();
-    ritual::expr_refs(&expr, &mut refs);
-    for path in &refs {
-        if !matches!(path.first().map(String::as_str), Some("item" | "index")) {
-            return Err(format!(
-                "`distinct_by` references `{}`; only `item` and `index` are in scope",
-                path.join(".")
-            ));
-        }
-    }
-    Ok(expr)
-}
+pub(crate) use crate::ritual::validate_distinct_by;
 
 struct ItemEnv(Value);
 impl Env for ItemEnv {

@@ -1,14 +1,13 @@
 //! Ritual definitions: the structured file format, references and
 //! conditions, typed inputs, whole-definition validation, and the effect plan.
 
-use crate::util::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use summonr_proto::util::sha256_hex;
 
-#[cfg(test)]
-pub type ToolLookup = dyn Fn(&str, &str) -> Option<&'static crate::reagent::ToolSpec>;
+pub type ToolLookup = dyn Fn(&str, &str) -> Option<&'static summonr_proto::tool::ToolSpec>;
 
 fn language_v1() -> u32 {
     1
@@ -28,7 +27,7 @@ pub struct Ritual {
     pub output_schema: Option<Value>,
     pub ritual: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window: Option<crate::window_design::WindowDesign>,
+    pub window: Option<summonr_proto::window_design::WindowDesign>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     #[serde(default)]
@@ -325,15 +324,16 @@ pub fn narrow_grants(have: &[Grant], requirements: &[Requirement]) -> Vec<Grant>
 
 /// Reagents whose `root` scope is a directory, so a grant may name a
 /// directory it lies `under` instead of the root itself.
-pub(crate) fn has_directory_roots(reagent: &str) -> bool {
-    crate::reagent::scope_kind(reagent) == Some(crate::reagent::ScopeKind::DirectoryRoot)
+pub fn has_directory_roots(reagent: &str) -> bool {
+    summonr_proto::tool::builtin_scope_kind(reagent)
+        == Some(summonr_proto::tool::ScopeKind::DirectoryRoot)
 }
 
 /// Normalize a lexical absolute directory path by collapsing repeated `/`
 /// separators and stripping trailing slashes (except for `"/"`). Relative
 /// paths, NUL-containing paths, and paths containing `.` or `..` segments are
-/// returned unchanged so `file_reagent::validate_root` still rejects them.
-pub(crate) fn normalize_grant_path(path: &str) -> String {
+/// returned unchanged so `validate_root` still rejects them.
+pub fn normalize_grant_path(path: &str) -> String {
     if !path.starts_with('/') || path.contains('\0') {
         return path.to_string();
     }
@@ -362,7 +362,7 @@ pub(crate) fn normalize_grant_path(path: &str) -> String {
 pub fn root_is_under(root: &str, dir: &str) -> bool {
     let parts = |p: &str| -> Option<Vec<String>> {
         let norm = normalize_grant_path(p);
-        crate::file_reagent::validate_root(&norm).ok()?;
+        summonr_proto::util::validate_root(&norm).ok()?;
         Some(norm.split('/').filter(|x| !x.is_empty()).map(String::from).collect())
     };
     match (parts(root), parts(dir)) {
@@ -385,7 +385,7 @@ pub fn root_is_under(root: &str, dir: &str) -> bool {
 ///   normalized equality.
 /// - Non-directory keys (and all keys on non-directory-rooted reagents)
 ///   require exact equality.
-pub(crate) fn meet_scope_maps(
+pub fn meet_scope_maps(
     reagent: &str,
     is_on: bool,
     a: &BTreeMap<String, String>,
@@ -601,13 +601,19 @@ pub struct Mana {
 }
 
 impl Mana {
-    pub(crate) fn time_ms(&self) -> Result<Option<u64>, String> {
-        self.time.as_deref().map(crate::util::parse_duration).transpose()
+    pub fn time_ms(&self) -> Result<Option<u64>, String> {
+        self.time
+            .as_deref()
+            .map(summonr_proto::util::parse_duration)
+            .transpose()
             .map_err(|e| format!("mana.time: {e}"))
     }
 
-    pub(crate) fn cost_microusd(&self) -> Result<Option<u64>, String> {
-        self.cost.as_deref().map(crate::util::parse_cost_microusd).transpose()
+    pub fn cost_microusd(&self) -> Result<Option<u64>, String> {
+        self.cost
+            .as_deref()
+            .map(summonr_proto::util::parse_cost_microusd)
+            .transpose()
             .map_err(|e| format!("mana.cost: {e}"))
     }
 }
@@ -734,9 +740,9 @@ pub struct ModelStep {
         default,
         skip_serializing_if = "Option::is_none",
         alias = "inscribed_order",
-        deserialize_with = "crate::schema::deserialize_opt_schema_order"
+        deserialize_with = "summonr_proto::schema::deserialize_opt_schema_order"
     )]
-    pub schema_order: Option<crate::schema::SchemaOrder>,
+    pub schema_order: Option<summonr_proto::schema::SchemaOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abstain_if: Option<String>,
     /// Image handles shown to the model: references only, never literals.
@@ -860,28 +866,25 @@ mod parse;
 mod template;
 mod types;
 mod validate;
-#[cfg(test)]
-mod tests;
 
 pub use expr::{
-    compare_values, descend, eval, eval_condition, expr_refs, parse_expr, values_equal,
-    Env, Expr,
+    compare_values, descend, eval, eval_condition, expr_refs, parse_expr, validate_distinct_by,
+    values_equal, Env, Expr,
 };
 pub use inputs::{
-    check_schema, expand_schema, resolve_authority_inputs, resolve_inputs, user_only_changes,
+    check_schema, coerce, expand_schema, resolve_authority_inputs, resolve_inputs,
+    user_only_changes,
 };
 pub use parse::{
-    canonical_json, collect_schema_orders, content_hash, parse_definition, parse_file,
-    prepare, Resolved, Resolver,
+    canonical_json, canonical_value, collect_schema_orders, content_hash, decode_stored,
+    decode_stored_value, definition_error, legacy_content_hash, parse_definition, parse_file,
+    prepare_with_reader, Resolved, Resolver,
 };
 pub use lint::lint;
 pub use template::{render_template, render_value, template_refs};
-pub use types::{Effect, Ty};
-pub(crate) use types::{closed_obj, image_handle_type, nullable};
-pub use validate::{model_sites, validate_ritual, ValidationReport};
-#[cfg(test)]
+pub use types::{closed_obj, image_handle_type, nullable, Effect, Ty};
 pub use validate::{
-    validate, validate_with_cfg, validate_with_return_types_cfg, validate_with_warnings,
+    model_sites, validate_with_catalog, EmptyCatalog, ToolCatalog, ValidationReport,
 };
 
 /// The error message for a definition that fails validation: the first
@@ -896,5 +899,3 @@ pub fn contract_message(errors: &[String]) -> String {
         ),
     }
 }
-
-pub(crate) use parse::{canonical_value, decode_stored, decode_stored_value, definition_error, legacy_content_hash};

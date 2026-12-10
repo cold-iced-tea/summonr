@@ -287,6 +287,55 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
     }
 }
 
+/// Upper bound on a ritual's `cleanup_time` budget (10 minutes).
+pub const MAX_CLEANUP_MS: u64 = 600_000;
+
+/// A step's own `petition_ttl`: a duration greater than zero.
+pub fn parse_step_petition_ttl(raw: &str) -> Result<u64, String> {
+    match parse_duration(raw)? {
+        0 => Err(format!("duration `{}` must be greater than zero", raw.trim())),
+        ttl => Ok(ttl),
+    }
+}
+
+/// Pure lexical check that a file/sight `root` is an absolute path without NUL or dot segments.
+pub fn validate_root(root: &str) -> Result<(), String> {
+    if !std::path::Path::new(root).is_absolute()
+        || root.contains('\0')
+        || root.split('/').any(|x| x == ".." || x == ".")
+    {
+        return Err("file root must be an absolute directory without dot components".into());
+    }
+    Ok(())
+}
+
+/// Split a `backend/model` identifier into `(backend, model)`.
+pub fn split_model(id: &str) -> Result<(&str, &str), String> {
+    match id.split_once('/') {
+        Some((b, m)) if !b.is_empty() && !m.is_empty() => Ok((b, m)),
+        _ => Err(format!(
+            "model `{id}` must be written backend/model, such as ollama/qwen3 or openai/gpt-4o-mini"
+        )),
+    }
+}
+
+/// Validate a model step's or ritual's `settings` map against the allowed keys and bounds.
+pub fn validate_settings(
+    settings: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    crate::schema::check(
+        &serde_json::json!({"type":"object","additionalProperties":false,"properties":{
+            "think":{"type":"boolean"},"temperature":{"type":"number","minimum":0},
+            "seed":{"type":"integer"},"num_predict":{"type":"integer","minimum":-2},
+            "max_tokens":{"type":"integer","minimum":1},
+            "num_ctx":{"type":"integer","minimum":1},"top_k":{"type":"integer","minimum":0},
+            "top_p":{"type":"number","minimum":0,"maximum":1}
+        }}),
+        &serde_json::to_value(settings).map_err(|e| e.to_string())?,
+        "settings",
+    )
+}
+
 /// A pool window: a duration (`12h`) or whole days (`30d`), never zero.
 pub fn parse_window(s: &str) -> Result<u64, String> {
     let t = s.trim();

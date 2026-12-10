@@ -35,7 +35,7 @@ pub enum Ty {
     Nullable(Box<Ty>),
 }
 
-pub(crate) fn closed_obj<const N: usize>(entries: [(&str, Ty); N]) -> Ty {
+pub fn closed_obj<const N: usize>(entries: [(&str, Ty); N]) -> Ty {
     Ty::Obj {
         fields: entries
             .into_iter()
@@ -46,7 +46,7 @@ pub(crate) fn closed_obj<const N: usize>(entries: [(&str, Ty); N]) -> Ty {
 }
 
 /// The handle `sight.read_image` returns.
-pub(crate) fn image_handle_type() -> Ty {
+pub fn image_handle_type() -> Ty {
     closed_obj([
         ("kind", Ty::Str),
         ("root", Ty::Str),
@@ -59,7 +59,7 @@ pub(crate) fn image_handle_type() -> Ty {
     ])
 }
 
-pub(crate) fn nullable(ty: Ty) -> Ty {
+pub fn nullable(ty: Ty) -> Ty {
     match ty {
         Ty::Any | Ty::Null | Ty::Nullable(_) => ty,
         other => Ty::Nullable(Box::new(other)),
@@ -108,7 +108,9 @@ impl Ty {
     }
 
     pub fn from_schema(s: &Value) -> Ty {
-        let parsed = s.get("type").and_then(|v| crate::schema::parse_type(v).ok());
+        let parsed = s
+            .get("type")
+            .and_then(|v| summonr_proto::schema::parse_type(v).ok());
         let base = match parsed.map(|(t, _)| t) {
             Some("integer") => Ty::Int,
             Some("number") => Ty::Num,
@@ -297,13 +299,5 @@ pub(super) fn list_of(elems: impl IntoIterator<Item = Ty>) -> Ty {
         });
     }
     Ty::List(Box::new(elem.unwrap_or(Ty::Any)))
-}
-
-pub(super) fn operation_output_type(
-    op: &str,
-    args: Option<&BTreeMap<String, Value>>,
-    arg_types: &BTreeMap<String, Ty>,
-) -> Ty {
-    crate::reagent::output_type(op, args, arg_types).unwrap_or(Ty::Any)
 }
 

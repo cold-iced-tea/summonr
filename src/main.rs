@@ -3,6 +3,7 @@
 //! every other command is a thin client of its socket.
 
 pub(crate) use summonr_proto::{cancel, ipc_frame, outcome, schema, window_design};
+pub(crate) use summonr_ritual::{stdlib, touchstone};
 
 mod attune;
 mod backend;
@@ -37,11 +38,9 @@ mod rite;
 mod ritual;
 mod rpc;
 mod scope;
-mod stdlib;
 mod store;
 mod theme;
 mod tls;
-mod touchstone;
 mod tsa;
 mod util;
 

@@ -36,7 +36,9 @@ mod core_tests {
     }
 
     use super::*;
-    use super::super::inputs::coerce;
+    use super::coerce;
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
 
     struct E(Value);
     impl Env for E {
@@ -923,6 +925,7 @@ return: {out: "${steps.c.output}"}
 #[cfg(test)]
 mod model_site_tests {
     use super::*;
+    use serde_json::{json, Value};
 
     fn def(v: Value) -> Ritual {
         serde_json::from_value(v).unwrap()
@@ -1254,9 +1257,9 @@ steps:
         // coalesce of an empty or all-null list is null, so its type is nullable.
         let args = std::collections::BTreeMap::from([(
             "values".to_string(),
-            crate::ritual::types::Ty::List(Box::new(crate::ritual::types::Ty::Str)),
+            crate::ritual::Ty::List(Box::new(crate::ritual::Ty::Str)),
         )]);
-        let ty = crate::ritual::types::operation_output_type("data.coalesce", None, &args);
+        let ty = crate::reagent::output_type("data.coalesce", None, &args).unwrap_or(Ty::Any);
         assert_eq!(ty.label(), "nullable string");
         let errs = validate_yaml(
             r#"
@@ -1587,6 +1590,7 @@ return:
 #[cfg(test)]
 mod ergonomics_tests {
     use super::*;
+    use serde_json::{json, Map, Value};
 
     #[test]
     fn compact_inputs_schemas_refs_assert_fail_and_auto_reagents_normalize_and_validate() {
@@ -2398,7 +2402,7 @@ return:
 
         // classify-message.yaml (with its bound rules.md prepared)
         let mut classify = parse_file(include_str!(
-            "../../tests/fixtures/rituals/classify-message.yaml"
+            "../tests/fixtures/rituals/classify-message.yaml"
         ))
         .unwrap();
         prepare(
@@ -2414,7 +2418,7 @@ return:
 
         // total-receipt.yaml
         let total = parse_file(include_str!(
-            "../../tests/fixtures/rituals/total-receipt.yaml"
+            "../tests/fixtures/rituals/total-receipt.yaml"
         ))
         .unwrap();
         assert_eq!(
@@ -2424,7 +2428,7 @@ return:
 
         // triage-ticket.yaml lists `team` before `reason` (non-alphabetical) without schema_order
         let mut triage = parse_file(include_str!(
-            "../../examples/02-triage-ticket/triage-ticket.yaml"
+            "../examples/02-triage-ticket/triage-ticket.yaml"
         ))
         .unwrap();
         prepare(
@@ -2440,7 +2444,7 @@ return:
 
         // label-review.yaml
         let label = parse_file(include_str!(
-            "../../examples/05-label-reviews/label-review.yaml"
+            "../examples/05-label-reviews/label-review.yaml"
         ))
         .unwrap();
         assert_eq!(

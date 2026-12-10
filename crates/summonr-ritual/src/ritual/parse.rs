@@ -192,7 +192,7 @@ fn resolve_ritual_schema(sc: Value, defs: &BTreeMap<String, Value>) -> Result<Va
         }
         obj.insert("$defs".into(), Value::Object(merged));
     }
-    crate::schema::inline_refs(&expanded)
+    summonr_proto::schema::inline_refs(&expanded)
 }
 
 fn normalize_steps(
@@ -367,7 +367,7 @@ pub fn normalize(def: &mut Ritual) -> Result<(), String> {
             .into_iter()
             .collect(),
         );
-        crate::schema::validate(&defs_root).map_err(|e| format!("$defs: {e}"))?;
+        summonr_proto::schema::validate(&defs_root).map_err(|e| format!("$defs: {e}"))?;
         def.defs = expanded_defs;
     }
     for decl in def.inputs.values_mut() {
@@ -491,7 +491,7 @@ pub fn format_yaml_error(e: &serde_yaml::Error) -> String {
     }
 }
 
-pub(crate) fn definition_error(error: &impl std::fmt::Display) -> String {
+pub fn definition_error(error: &impl std::fmt::Display) -> String {
     let message = error.to_string();
     if message.contains("unknown field `essence`") {
         format!("{message}. Rename `essence:` to `mana:`.")
@@ -599,7 +599,7 @@ fn steps_have_pending_schema_order(steps: &[Step]) -> bool {
     lint::walk(steps).any(|s| {
         s.model
             .as_ref()
-            .is_some_and(|m| m.schema_order == Some(crate::schema::SchemaOrder::Pending))
+            .is_some_and(|m| m.schema_order == Some(summonr_proto::schema::SchemaOrder::Pending))
     })
 }
 
@@ -653,7 +653,7 @@ fn extract_order_from_schema(
                     for (pk, pv) in props {
                         let child_ptr = format!(
                             "{ptr}/properties/{}",
-                            crate::schema::escape_pointer_segment(pk)
+                            summonr_proto::schema::escape_pointer_segment(pk)
                         );
                         extract_order_from_schema(pv, defs, &child_ptr, depth + 1, out, compact_paths);
                     }
@@ -668,7 +668,7 @@ fn extract_order_from_schema(
                     let name = k.strip_suffix('?').unwrap_or(k).to_string();
                     let child_ptr = format!(
                         "{ptr}/properties/{}",
-                        crate::schema::escape_pointer_segment(&name)
+                        summonr_proto::schema::escape_pointer_segment(&name)
                     );
                     extract_order_from_schema(v, defs, &child_ptr, depth + 1, out, compact_paths);
                     names.push(name);
@@ -723,7 +723,7 @@ fn apply_schema_orders_to_steps(
     };
     for (step, raw_step) in steps.iter_mut().zip(raw_steps.iter()) {
         if let Some(m) = &mut step.model {
-            if m.schema_order == Some(crate::schema::SchemaOrder::Pending) {
+            if m.schema_order == Some(summonr_proto::schema::SchemaOrder::Pending) {
                 if let Some(raw_schema) = raw_step.get("model").and_then(|rm| rm.get("schema")) {
                     let mut defs = top_defs.clone();
                     if let Some(local_defs) =
@@ -746,9 +746,9 @@ fn apply_schema_orders_to_steps(
                     if let Some(schema) = &mut m.schema {
                         reorder_compact_required(schema, &order, &compact_paths);
                     }
-                    m.schema_order = Some(crate::schema::SchemaOrder::Map(order));
+                    m.schema_order = Some(summonr_proto::schema::SchemaOrder::Map(order));
                 } else {
-                    m.schema_order = Some(crate::schema::SchemaOrder::Map(BTreeMap::new()));
+                    m.schema_order = Some(summonr_proto::schema::SchemaOrder::Map(BTreeMap::new()));
                 }
             }
         }
@@ -799,7 +799,7 @@ fn apply_pending_schema_orders(def: &mut Ritual, raw: &OrderedValue) {
 fn collect_step_schema_orders(
     steps: &[Step],
     prefix: &str,
-    out: &mut BTreeMap<String, crate::schema::SchemaOrder>,
+    out: &mut BTreeMap<String, summonr_proto::schema::SchemaOrder>,
 ) {
     for (idx, s) in steps.iter().enumerate() {
         let label = s
@@ -821,7 +821,7 @@ fn collect_step_schema_orders(
 }
 
 /// Collect every model step's explicit `schema_order` in a ritual, keyed by step path.
-pub fn collect_schema_orders(def: &Ritual) -> BTreeMap<String, crate::schema::SchemaOrder> {
+pub fn collect_schema_orders(def: &Ritual) -> BTreeMap<String, summonr_proto::schema::SchemaOrder> {
     let mut out = BTreeMap::new();
     collect_step_schema_orders(&def.steps, "", &mut out);
     collect_step_schema_orders(&def.finally, "finally", &mut out);
@@ -886,7 +886,7 @@ pub fn canonical_json(def: &Ritual) -> String {
     canonical_value(def, false).to_string()
 }
 
-pub(crate) fn canonical_value(def: &Ritual, legacy: bool) -> Value {
+pub fn canonical_value(def: &Ritual, legacy: bool) -> Value {
     // serde_json maps are ordered by key, so this form is stable.
     let mut value = serde_json::to_value(def).expect("Ritual is serializable");
     if legacy {
@@ -901,13 +901,13 @@ pub fn content_hash(def: &Ritual) -> String {
     sha256_hex(canonical_json(def).as_bytes())
 }
 
-pub(crate) fn legacy_content_hash(def: &Ritual) -> String {
+pub fn legacy_content_hash(def: &Ritual) -> String {
     sha256_hex(canonical_value(def, true).to_string().as_bytes())
 }
 
 /// Decode persisted definitions and signed-pack definitions without changing their stored bytes.
 /// Authoring routes deserialize Ritual directly and reject the old spelling.
-pub(crate) fn decode_stored_value(mut value: Value) -> serde_json::Result<(Ritual, bool)> {
+pub fn decode_stored_value(mut value: Value) -> serde_json::Result<(Ritual, bool)> {
     let mut legacy = false;
     if let Some(fields) = value.as_object_mut() {
         if fields.contains_key("mana") && fields.contains_key("essence") {
@@ -923,7 +923,7 @@ pub(crate) fn decode_stored_value(mut value: Value) -> serde_json::Result<(Ritua
     serde_json::from_value(value).map(|definition| (definition, legacy))
 }
 
-pub(crate) fn decode_stored(text: &str) -> serde_json::Result<Ritual> {
+pub fn decode_stored(text: &str) -> serde_json::Result<Ritual> {
     decode_stored_value(serde_json::from_str(text)?).map(|(definition, _)| definition)
 }
 
@@ -948,18 +948,20 @@ fn pin_steps(steps: &mut [Step], resolve: Resolver) -> Result<(), String> {
     Ok(())
 }
 
-/// Embed bound documents and pin child rituals, so the saved definition no
-/// longer depends on files or on later versions of anything it calls.
-pub fn prepare(def: &mut Ritual, base: &Path, resolve: Resolver) -> Result<(), String> {
+/// Embed bound documents using `read_doc` and pin child rituals, so the saved
+/// definition no longer depends on files or on later versions of anything it calls.
+pub fn prepare_with_reader(
+    def: &mut Ritual,
+    resolve: Resolver,
+    read_doc: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
     for (name, b) in def.bindings.iter_mut() {
         if b.content.is_none() {
             let rel = b
                 .document
                 .clone()
                 .ok_or_else(|| format!("binding `{name}` needs `document` or `content`"))?;
-            let path = base.join(&rel);
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("binding `{name}`: cannot read {}: {e}", path.display()))?;
+            let text = read_doc(&rel).map_err(|e| format!("binding `{name}`: {e}"))?;
             b.content = Some(text);
         }
         b.hash = Some(sha256_hex(b.content.as_deref().unwrap_or("").as_bytes()));
