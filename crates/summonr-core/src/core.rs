@@ -1526,10 +1526,37 @@ impl Core {
             "ended", "done", "total", "requests", "tokens", "inputs", "mana", "result", "error",
             "warnings", "petitions", "familiar", "cost_microusd", "shadow_cost_microusd",
         ];
+        const MAX_BRIEF_INPUT_BYTES: usize = 200;
+        fn compact_brief_inputs(v: &Value) -> Value {
+            let Some(map) = v.as_object() else {
+                return v.clone();
+            };
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                let raw = match val.as_str() {
+                    Some(s) => s.as_bytes().to_vec(),
+                    None => val.to_string().into_bytes(),
+                };
+                if raw.len() > MAX_BRIEF_INPUT_BYTES {
+                    out.insert(
+                        k.clone(),
+                        json!({"bytes": raw.len(), "sha256": sha256_hex(&raw)}),
+                    );
+                } else {
+                    out.insert(k.clone(), val.clone());
+                }
+            }
+            Value::Object(out)
+        }
         let mut out = serde_json::Map::new();
         for k in KEEP {
             if let Some(v) = s.get(*k) {
-                out.insert((*k).to_string(), v.clone());
+                let val = if *k == "inputs" {
+                    compact_brief_inputs(v)
+                } else {
+                    v.clone()
+                };
+                out.insert((*k).to_string(), val);
             }
         }
         let id = s["id"].as_str().unwrap_or_default();

@@ -210,9 +210,12 @@ fn ok_envelope(verb: &str, data: Value, warnings: Value) -> Value {
 /// diagnostics go to stderr.
 pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOnce(&Value)) -> i32 {
     match res {
-        Ok(data) => {
+        Ok(mut data) => {
             if as_json {
                 let warnings = merged_warnings(data.get("warnings"));
+                if let Some(obj) = data.as_object_mut() {
+                    obj.remove("warnings");
+                }
                 println!("{}", ok_envelope(VERB.get().map(String::as_str).unwrap_or(""), data, warnings));
             } else {
                 human(&data);

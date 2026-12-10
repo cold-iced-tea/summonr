@@ -94,6 +94,8 @@ pub struct Op {
     pub live: bool,
     /// Only the outcome, result, usage and child runs (`brief` / `--brief`).
     pub brief: bool,
+    /// Include full events, effects, inputs, and definitions (`full` / `--full`).
+    pub full: bool,
     /// Cancel the summon if this waiting client goes away
     /// (`tethered` / `--cancel-on-drop`).
     pub cancel_on_drop: bool,
@@ -665,6 +667,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::value("recording", "recording", "record", ClauseScope::Global, |op| &op.record, |op| &mut op.record, "recording ./c.json", "the cassette path", "recording PATH", "--record PATH", "Record model and tool traffic to a cassette"),
     ClauseDef::bool_flag("simulating", Some("simulating"), "simulate", ClauseScope::Global, |op| op.simulate, |op| &mut op.simulate, "simulation", "simulating", "--simulate", "Answer writes with what they would do, changing nothing"),
     ClauseDef::bool_flag("brief", Some("brief"), "brief", ClauseScope::Global, |op| op.brief, |op| &mut op.brief, "brief", "brief", "--brief", "Show only outcome, result, usage and child runs (always fits one reply)"),
+    ClauseDef::bool_flag("full", Some("full"), "full", ClauseScope::Global, |op| op.full, |op| &mut op.full, "full", "full", "--full", "Include full events, effects, inputs, and definitions in output"),
     ClauseDef::bool_flag("tethered", Some("tethered"), "cancel-on-drop", ClauseScope::Global, |op| op.cancel_on_drop, |op| &mut op.cancel_on_drop, "tethered", "tethered", "--cancel-on-drop", "With run --wait: cancel the summon if this client is killed or stops waiting"),
     ClauseDef::value("key", "key", "key", ClauseScope::Global, |op| &op.key, |op| &mut op.key, "key ed25519:…", "the key", "key K", "--key K", "A public key (ed25519:…) for familiar add or peer add"),
     ClauseDef::value("presence", "presence", "presence", ClauseScope::Global, |op| &op.presence, |op| &mut op.presence, "presence ~/.ssh/id_ed25519_sk", "the presence key", "presence PATH", "--presence PATH", "Hardware-backed OpenSSH key for owner-presence-gated acts"),
@@ -2105,7 +2108,10 @@ mod tests {
         ("drill scan against ./d.yaml given root=/home/me/Work", "cases scan --against ./d.yaml --arg root=/home/me/Work"),
         ("invoke bench reading gold=./g.json", "run bench --arg-file gold=./g.json"),
         ("invoke bench then return json brief", "run bench --wait --json --brief"),
+        ("invoke bench then return json full", "run bench --wait --json --full"),
         ("elegy s-1 brief returning json", "record s-1 --brief --json"),
+        ("elegy s-1 full returning json", "record s-1 --full --json"),
+        ("validate ./r.yaml full returning json", "compile ./r.yaml --full --json"),
         ("rite start ./r.yaml reading hunts=./h.json given n=2", "workflow start ./r.yaml --arg-file hunts=./h.json --arg n=2"),
         ("graveyard children s-1 returning json", "history --children s-1 --json"),
         ("grant check bughunt-bench", "allow check bughunt-bench"),

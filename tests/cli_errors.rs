@@ -279,7 +279,7 @@ fn help_json_and_human_snapshots_are_byte_identical() {
 
     // JSON descriptors: aliases, exit_codes string key order, null fields (data_shape, global keyword).
     let expected_run_json = concat!(
-        r#"{"data":{"command":{"aliases":["invoke"],"clauses":["given k=v ...","reading k=PATH ...","through M","at k=v ...","version N","then return [json]","within 5m","returning json","rehearse R","recording PATH","replaying PATH","strict","simulating","brief","tethered"],"command":"run","data_shape":{"error":"why the run did not return, or null","id":"the summon id (s-…)","outcome":"with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level","result":"the return value, or {partial: …} when the run did not return","ritual":"the ritual's name","status":"`running` or `ended`","usage":"requests, tokens and time used"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr run inbox-triage --arg count=10 --wait --json","summonr run route-form --arg-file form=./form.txt --simulate --wait","summonr run r --dry-run --json","summonr invoke inbox-triage given count=10 then return json","summonr invoke route-form reading form=./form.txt simulating then return"],"exit_codes":{"0":"returned or abstained (or accepted, without --wait)","1":"unexpected error","10":"exhausted","11":"failed, invalid, cancelled, interrupted or unverified","12":"drifted (with --replay --strict)","2":"invalid: bad syntax, ritual or input","3":"not found","4":"missing grants; `data.grant_commands` lists the `allow` commands","5":"conflict","7":"--timeout passed; the summon is still running","8":"the core is unavailable"},"flags":[{"flag":"--arg k=v ...","keyword":"given k=v ...","meaning":"Typed ritual inputs"},{"flag":"--arg-file k=PATH ...","keyword":"reading k=PATH ...","meaning":"Ritual inputs whose values are a file's text (at most 1 MiB)"},{"flag":"--model M","keyword":"through M","meaning":"Model override"},{"flag":"--set k=v ...","keyword":"at k=v ...","meaning":"Runtime settings"},{"flag":"--version N","keyword":"version N","meaning":"Pin the preceding target or reagent"},{"flag":"--wait [--json]","keyword":"then return [json]","meaning":"Wait for completion"},{"flag":"--timeout 5m","keyword":"within 5m","meaning":"Bound the wait, not the work"},{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--dry-run","keyword":"rehearse R","meaning":"Preview without executing"},{"flag":"--record PATH","keyword":"recording PATH","meaning":"Record model and tool traffic to a cassette"},{"flag":"--replay PATH","keyword":"replaying PATH","meaning":"Replay a cassette offline instead of calling models and tools"},{"flag":"--strict","keyword":"strict","meaning":"Fail a replay as drifted (exit 12) if recorded entries go unused"},{"flag":"--simulate","keyword":"simulating","meaning":"Answer writes with what they would do, changing nothing"},{"flag":"--brief","keyword":"brief","meaning":"Show only outcome, result, usage and child runs (always fits one reply)"},{"flag":"--cancel-on-drop","keyword":"tethered","meaning":"With run --wait: cancel the summon if this client is killed or stops waiting"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Execute a saved ritual or a ritual file","usage":"summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        r#"{"data":{"command":{"aliases":["invoke"],"clauses":["given k=v ...","reading k=PATH ...","through M","at k=v ...","version N","then return [json]","within 5m","returning json","rehearse R","recording PATH","replaying PATH","strict","simulating","brief","full","tethered"],"command":"run","data_shape":{"error":"why the run did not return, or null","id":"the summon id (s-…)","outcome":"with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level","result":"the return value, or {partial: …} when the run did not return","ritual":"the ritual's name","status":"`running` or `ended`","usage":"requests, tokens and time used"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr run inbox-triage --arg count=10 --wait --json","summonr run route-form --arg-file form=./form.txt --simulate --wait","summonr run r --dry-run --json","summonr invoke inbox-triage given count=10 then return json","summonr invoke route-form reading form=./form.txt simulating then return"],"exit_codes":{"0":"returned or abstained (or accepted, without --wait)","1":"unexpected error","10":"exhausted","11":"failed, invalid, cancelled, interrupted or unverified","12":"drifted (with --replay --strict)","2":"invalid: bad syntax, ritual or input","3":"not found","4":"missing grants; `data.grant_commands` lists the `allow` commands","5":"conflict","7":"--timeout passed; the summon is still running","8":"the core is unavailable"},"flags":[{"flag":"--arg k=v ...","keyword":"given k=v ...","meaning":"Typed ritual inputs"},{"flag":"--arg-file k=PATH ...","keyword":"reading k=PATH ...","meaning":"Ritual inputs whose values are a file's text (at most 1 MiB)"},{"flag":"--model M","keyword":"through M","meaning":"Model override"},{"flag":"--set k=v ...","keyword":"at k=v ...","meaning":"Runtime settings"},{"flag":"--version N","keyword":"version N","meaning":"Pin the preceding target or reagent"},{"flag":"--wait [--json]","keyword":"then return [json]","meaning":"Wait for completion"},{"flag":"--timeout 5m","keyword":"within 5m","meaning":"Bound the wait, not the work"},{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--dry-run","keyword":"rehearse R","meaning":"Preview without executing"},{"flag":"--record PATH","keyword":"recording PATH","meaning":"Record model and tool traffic to a cassette"},{"flag":"--replay PATH","keyword":"replaying PATH","meaning":"Replay a cassette offline instead of calling models and tools"},{"flag":"--strict","keyword":"strict","meaning":"Fail a replay as drifted (exit 12) if recorded entries go unused"},{"flag":"--simulate","keyword":"simulating","meaning":"Answer writes with what they would do, changing nothing"},{"flag":"--brief","keyword":"brief","meaning":"Show only outcome, result, usage and child runs (always fits one reply)"},{"flag":"--full","keyword":"full","meaning":"Include full events, effects, inputs, and definitions in output"},{"flag":"--cancel-on-drop","keyword":"tethered","meaning":"With run --wait: cancel the summon if this client is killed or stops waiting"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Execute a saved ritual or a ritual file","usage":"summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
         "\n"
     );
     assert_eq!(run_cli(&["help", "run", "--json"]), expected_run_json);
@@ -348,6 +348,7 @@ flags:
   --strict               strict               Fail a replay as drifted (exit 12) if recorded entries go unused
   --simulate             simulating           Answer writes with what they would do, changing nothing
   --brief                brief                Show only outcome, result, usage and child runs (always fits one reply)
+  --full                 full                 Include full events, effects, inputs, and definitions in output
   --cancel-on-drop       tethered             With run --wait: cancel the summon if this client is killed or stops waiting
   --help                                      Show this command's help (with --json, as a descriptor)
   --home PATH                                 Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line
@@ -1023,7 +1024,11 @@ return:
     assert!(cli_run["data"].get("state").is_none(), "{cli_run}");
     let run_id = cli_run["data"]["id"].as_str().unwrap().to_string();
 
-    let cli_rec = home.ok_json(&["record", &run_id, "--json"]);
+    let cli_rec_brief = home.ok_json(&["record", &run_id, "--json"]);
+    assert_eq!(cli_rec_brief["outcome"], "returned", "{cli_rec_brief}");
+    assert!(cli_rec_brief["data"].get("events").is_none(), "{cli_rec_brief}");
+
+    let cli_rec = home.ok_json(&["record", &run_id, "--full", "--json"]);
     assert_eq!(cli_rec["outcome"], "returned", "{cli_rec}");
     assert!(cli_rec["data"]["events"].is_array(), "{cli_rec}");
 
@@ -1080,4 +1085,122 @@ return:
         cli_md.contains("`state`") && cli_md.contains("mcp.md"),
         "cli.md JSON envelope section must cross-reference MCP's `state` mapping"
     );
+}
+
+#[test]
+fn ax_json_hygiene_and_compact_defaults() {
+    let home = CliHome::new("summonr-ax-json-hygiene");
+    let out_dir = home.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let ritual_path = home.join("write-big.yaml");
+    let root = out_dir.display().to_string();
+    std::fs::write(
+        &ritual_path,
+        format!(
+            r#"ritual: write-big
+language_version: 1
+inputs:
+  payload: {{type: string}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: report.txt
+      text: "${{inputs.payload}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. compile --json omits `definition` by default and never duplicates `warnings`.
+    let compiled = home.ok_json(&["compile", ritual_path.to_str().unwrap(), "--json"]);
+    assert_eq!(compiled["data"]["valid"], true, "{compiled}");
+    assert!(compiled["data"].get("definition").is_none(), "compile --json should omit definition by default: {compiled}");
+    assert!(compiled["data"].get("warnings").is_none(), "warnings should only appear at top-level envelope: {compiled}");
+    assert!(compiled["warnings"].is_array(), "{compiled}");
+
+    let compiled_full = home.ok_json(&["compile", ritual_path.to_str().unwrap(), "--full", "--json"]);
+    assert!(compiled_full["data"]["definition"].is_object(), "compile --full --json should include definition: {compiled_full}");
+
+    // Save and grant.
+    assert!(home.cmd().args(["inscribe", ritual_path.to_str().unwrap()]).output().unwrap().status.success());
+    assert!(
+        home.cmd()
+            .args([
+                "allow",
+                "write-big",
+                "--from",
+                "file",
+                "--select",
+                "write_text",
+                "--on",
+                &format!("root={}", out_dir.display()),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 2. Large input (>200 bytes) is compacted in default brief `--json` for `run --wait` and `record`.
+    let big_payload = "x".repeat(4096);
+    let run_out = home
+        .cmd()
+        .args(["run", "write-big", "--arg", &format!("payload={big_payload}"), "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert!(run_out.status.success(), "{run_out:?}");
+    assert!(
+        !run_out.stderr.contains(&b'\r') && !run_out.stdout.contains(&b'\r'),
+        "no spinner frames allowed under --json"
+    );
+    let run_json: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert!(run_json["data"].get("effects").is_none(), "run --wait --json should default to brief: {run_json}");
+    assert_eq!(run_json["data"]["inputs"]["payload"]["bytes"], 4096, "{run_json}");
+    assert!(run_json["data"]["inputs"]["payload"]["sha256"].is_string(), "{run_json}");
+    assert!(run_out.stdout.len() < 1500, "run --wait --json should stay compact (got {} bytes)", run_out.stdout.len());
+
+    let run_id = run_json["data"]["id"].as_str().unwrap().to_string();
+    let rec_brief_out = home.cmd().args(["record", &run_id, "--json"]).output().unwrap();
+    assert!(rec_brief_out.status.success(), "{rec_brief_out:?}");
+    assert!(rec_brief_out.stdout.len() < 1500, "record --json should stay compact (got {} bytes)", rec_brief_out.stdout.len());
+
+    let rec_full = home.ok_json(&["record", &run_id, "--full", "--json"]);
+    assert!(rec_full["data"]["events"].is_array(), "{rec_full}");
+    assert_eq!(rec_full["data"]["inputs"]["payload"], big_payload);
+
+    // Human `record --brief` should not print a stray `null` for petitions.
+    let rec_human = home.cmd().args(["record", &run_id, "--brief"]).output().unwrap();
+    let rec_human_str = String::from_utf8_lossy(&rec_human.stdout);
+    assert!(!rec_human_str.contains("file.write_text null"), "stray null in record --brief:\n{rec_human_str}");
+
+    // 3. `petition deny --json` omits the 4 KB `arguments` payload.
+    let pid = run_json["data"]["petitions"][0]["id"].as_str().unwrap().to_string();
+    let deny_out = home.cmd().args(["petition", "deny", &pid, "--json"]).output().unwrap();
+    assert!(deny_out.status.success(), "{deny_out:?}");
+    let deny_json: Value = serde_json::from_slice(&deny_out.stdout).unwrap();
+    assert_eq!(deny_json["data"]["decided"][0]["status"], "denied", "{deny_json}");
+    assert!(deny_json["data"]["decided"][0].get("arguments").is_none(), "deny --json should omit write arguments: {deny_json}");
+    assert!(deny_out.stdout.len() < 500, "petition deny --json should stay compact (got {} bytes)", deny_out.stdout.len());
+
+    // 4. `petition permit --json` returns digest + bytes without echoing `arguments`.
+    let run2 = home.ok_json(&["run", "write-big", "--arg", &format!("payload={big_payload}"), "--wait", "--json"]);
+    let pid2 = run2["data"]["petitions"][0]["id"].as_str().unwrap().to_string();
+    let permit_out = home.cmd().args(["petition", "permit", &pid2, "--json"]).output().unwrap();
+    assert!(permit_out.status.success(), "{permit_out:?}");
+    let permit_json: Value = serde_json::from_slice(&permit_out.stdout).unwrap();
+    assert_eq!(permit_json["data"]["decided"][0]["status"], "applied", "{permit_json}");
+    assert!(permit_json["data"]["decided"][0].get("arguments").is_none(), "permit --json should omit write arguments: {permit_json}");
+    assert!(permit_json["data"]["decided"][0]["sha256"].is_string(), "{permit_json}");
+    assert_eq!(permit_json["data"]["decided"][0]["bytes"], 4096, "{permit_json}");
+    assert!(permit_out.stdout.len() < 600, "petition permit --json should stay compact (got {} bytes)", permit_out.stdout.len());
 }
