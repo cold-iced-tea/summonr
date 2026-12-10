@@ -2604,3 +2604,473 @@ fn hold_model_floor_holds_model_tainted_writes_and_allows_pure_writes() {
     assert_eq!(ended["outcome"], "returned");
     assert_eq!(std::fs::read_to_string(dir.join("pure.txt")).unwrap(), "hello");
 }
+
+fn floor_flow_ask() -> Value {
+    json!({
+        "id": "ask",
+        "model": {
+            "prompt": "${inputs.text}",
+            "schema": {
+                "type": "object",
+                "properties": {"category": {"type": "string"}},
+                "required": ["category"]
+            }
+        }
+    })
+}
+
+fn floor_flow_literal_writer(home: &Home, name: &str, root: &str, path: &str) {
+    home.inscribe_def(
+        json!({
+            "ritual": name,
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0},
+            "steps": [{"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": path, "text": "literal"}}]
+        }),
+        false,
+    );
+    home.grant_file_write(name, root, Some("model"));
+}
+
+fn pending_petitions(home: &Home) -> usize {
+    home.call("petitions", json!({"status": "pending"}))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn hold_model_floor_follows_model_control_into_child_rituals() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-child");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    floor_flow_literal_writer(&home, "lit-write", root, "child.txt");
+    // A middle ritual with no model step and no arguments of its own.
+    home.inscribe_def(
+        json!({
+            "ritual": "lit-middle",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0},
+            "steps": [{"id": "sub", "ritual": "lit-write", "version": 1, "arguments": {}}]
+        }),
+        false,
+    );
+    home.grant_file_write("lit-middle", root, Some("model"));
+
+    // The child's write has literal arguments and the child takes no inputs:
+    // only the call site depends on the model.
+    for (parent, child) in [("branch-child", "lit-write"), ("branch-grandchild", "lit-middle")] {
+        home.inscribe_def(
+            json!({
+                "ritual": parent,
+                "model": "mock/keyword",
+                "inputs": {"text": "string"},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [
+                    floor_flow_ask(),
+                    {
+                        "if": "steps.ask.output.category != ''",
+                        "then": [{"id": "sub", "ritual": child, "version": 1, "arguments": {}}]
+                    }
+                ]
+            }),
+            false,
+        );
+        home.grant_file_write(parent, root, Some("model"));
+        let before = pending_petitions(&home);
+        home.run_to_end(parent, json!({"text": "invoice #1"}));
+        assert!(
+            !dir.join("child.txt").exists(),
+            "{parent}: a write in a child called from a model-conditioned branch must be held"
+        );
+        assert_eq!(pending_petitions(&home), before + 1, "{parent}: one petition filed");
+    }
+
+    // A child called with no model in sight still writes unheld.
+    home.inscribe_def(
+        json!({
+            "ritual": "plain-parent",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0},
+            "steps": [{"id": "sub", "ritual": "lit-middle", "version": 1, "arguments": {}}]
+        }),
+        false,
+    );
+    home.grant_file_write("plain-parent", root, Some("model"));
+    let ended = home.run_to_end("plain-parent", json!({}));
+    assert_eq!(ended["outcome"], "returned");
+    assert_eq!(std::fs::read_to_string(dir.join("child.txt")).unwrap(), "literal");
+}
+
+#[test]
+fn hold_model_floor_follows_model_control_through_step_status() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-skipped");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // The marker's status says which way a model-conditioned branch went; a
+    // write gated on it after the block depends on the model. Both the
+    // skipped and the taken direction are covered.
+    for (name, condition, probe) in [
+        ("skip-probe", "steps.ask.output.category == 'nope'", "steps.marker.status == 'skipped'"),
+        ("skip-probe-output", "steps.ask.output.category == 'nope'", "steps.marker.output == null"),
+        ("taken-probe", "steps.ask.output.category != 'nope'", "steps.marker.status == 'returned'"),
+    ] {
+        let path = format!("{name}.txt");
+        home.inscribe_def(
+            json!({
+                "ritual": name,
+                "model": "mock/keyword",
+                "inputs": {"text": "string"},
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "steps": [
+                    floor_flow_ask(),
+                    {
+                        "if": condition,
+                        "then": [{"id": "marker", "operation": "data.trim", "arguments": {"text": " x "}}]
+                    },
+                    {
+                        "if": probe,
+                        "then": [{"id": "w", "operation": "file.write_text",
+                                  "arguments": {"root": root, "path": path, "text": "literal"}}]
+                    }
+                ]
+            }),
+            false,
+        );
+        home.grant_file_write(name, root, Some("model"));
+        let before = pending_petitions(&home);
+        home.run_to_end(name, json!({"text": "invoice #1"}));
+        assert!(
+            !dir.join(&path).exists(),
+            "{name}: a write gated on a model-conditioned step's status must be held"
+        );
+        assert_eq!(pending_petitions(&home), before + 1, "{name}: one petition filed");
+    }
+
+    // The same shape with a condition on an input, and no model, stays unheld.
+    home.inscribe_def(
+        json!({
+            "ritual": "input-probe",
+            "inputs": {"text": "string"},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0},
+            "steps": [
+                {
+                    "if": "inputs.text == 'nope'",
+                    "then": [{"id": "marker", "operation": "data.trim", "arguments": {"text": " x "}}]
+                },
+                {
+                    "if": "steps.marker.status == 'skipped'",
+                    "then": [{"id": "w", "operation": "file.write_text",
+                              "arguments": {"root": root, "path": "input-probe.txt", "text": "literal"}}]
+                }
+            ]
+        }),
+        false,
+    );
+    home.grant_file_write("input-probe", root, Some("model"));
+    let ended = home.run_to_end("input-probe", json!({"text": "hello"}));
+    assert_eq!(ended["outcome"], "returned");
+    assert_eq!(std::fs::read_to_string(dir.join("input-probe.txt")).unwrap(), "literal");
+}
+
+#[test]
+fn hold_model_floor_follows_a_model_fallback_into_the_step_output() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-fallback");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // `parse` has no model in its arguments, but it fails and its output is
+    // then the fallback's, which a model produced.
+    home.inscribe_def(
+        json!({
+            "ritual": "fallback-write",
+            "model": "mock/keyword",
+            "inputs": {"text": "string"},
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "steps": [
+                {
+                    "id": "parse",
+                    "operation": "data.parse_json",
+                    "arguments": {"text": "not json"},
+                    "fallback": [floor_flow_ask()]
+                },
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": root, "path": "fallback.txt",
+                                  "text": "${steps.parse.output.category}"}
+                }
+            ]
+        }),
+        false,
+    );
+    home.grant_file_write("fallback-write", root, Some("model"));
+    let ended = home.run_to_end("fallback-write", json!({"text": "invoice #1"}));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert!(
+        !dir.join("fallback.txt").exists(),
+        "a write fed by a model fallback must be held under hold: model"
+    );
+    assert_eq!(pending_petitions(&home), 1);
+}
+
+/// A ritual under a `hold: model` grant on `root`, run to its end. Returns the
+/// ended record; the caller checks what was written and what was held.
+fn floor_flow_run(home: &Home, name: &str, root: &str, extra: Value) -> Value {
+    let mut def = json!({
+        "ritual": name,
+        "model": "mock/keyword",
+        "inputs": {"text": "string"},
+        "reagents": {"file": {"select": ["write_text"]}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        def[k] = v.clone();
+    }
+    home.inscribe_def(def, false);
+    home.grant_file_write(name, root, Some("model"));
+    home.run_to_end(name, json!({"text": "invoice #1"}))
+}
+
+fn floor_flow_write(root: &str, path: &str, text: &str) -> Value {
+    json!({"id": "w", "operation": "file.write_text",
+           "arguments": {"root": root, "path": path, "text": text}})
+}
+
+/// Fails whenever the model's category is not JSON, which it never is.
+fn floor_flow_model_dependent_failure(fallback: Value) -> Value {
+    json!({
+        "id": "parse",
+        "operation": "data.parse_json",
+        "arguments": {"text": "${steps.ask.output.category}"},
+        "fallback": fallback
+    })
+}
+
+#[test]
+fn hold_model_floor_holds_writes_in_the_fallback_of_a_model_dependent_failure() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-fail-fallback");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    floor_flow_literal_writer(&home, "lit-write", root, "child.txt");
+
+    // A literal write directly in the fallback.
+    floor_flow_run(&home, "fallback-direct", root, json!({"steps": [
+        floor_flow_ask(),
+        floor_flow_model_dependent_failure(json!([floor_flow_write(root, "direct.txt", "literal")])),
+    ]}));
+    assert!(!dir.join("direct.txt").exists(), "fallback write after a model-dependent failure");
+    assert_eq!(pending_petitions(&home), 1);
+
+    // The same through a child ritual.
+    floor_flow_run(&home, "fallback-child", root, json!({"steps": [
+        floor_flow_ask(),
+        floor_flow_model_dependent_failure(
+            json!([{"id": "sub", "ritual": "lit-write", "version": 1, "arguments": {}}])),
+    ]}));
+    assert!(!dir.join("child.txt").exists(), "child write in such a fallback");
+    assert_eq!(pending_petitions(&home), 2);
+
+    // A fallback after a failure no model had a part in stays unheld.
+    home.inscribe_def(
+        json!({
+            "ritual": "fallback-plain",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0},
+            "steps": [{
+                "id": "parse",
+                "operation": "data.parse_json",
+                "arguments": {"text": "not json"},
+                "fallback": [floor_flow_write(root, "plain.txt", "literal")]
+            }]
+        }),
+        false,
+    );
+    home.grant_file_write("fallback-plain", root, Some("model"));
+    let ended = home.run_to_end("fallback-plain", json!({}));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("plain.txt")).unwrap(), "literal");
+}
+
+#[test]
+fn hold_model_floor_holds_cleanup_writes_after_a_model_dependent_failure() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-finally");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    let ended = floor_flow_run(&home, "finally-probe", root, json!({
+        "steps": [
+            floor_flow_ask(),
+            {"id": "parse", "operation": "data.parse_json",
+             "arguments": {"text": "${steps.ask.output.category}"}},
+            {"id": "after", "operation": "data.trim", "arguments": {"text": " x "}},
+        ],
+        "finally": [{
+            "if": "steps.after.status == 'skipped'",
+            "then": [floor_flow_write(root, "cleanup.txt", "literal")]
+        }]
+    }));
+    assert_ne!(ended["outcome"], "returned", "{ended}");
+    assert!(!dir.join("cleanup.txt").exists(), "cleanup write gated on a model-dependent failure");
+    assert_eq!(pending_petitions(&home), 1);
+}
+
+#[test]
+fn hold_model_floor_holds_writes_fed_by_loop_counts_after_model_dependent_items() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-each");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // Items fail because of the model; nothing tainted is left in their frames.
+    floor_flow_run(&home, "each-failures", root, json!({"steps": [
+        {"id": "loop", "each": "t in [\"a\", \"b\"]", "on_failure": "continue", "steps": [
+            floor_flow_ask(),
+            {"id": "parse", "operation": "data.parse_json",
+             "arguments": {"text": "${steps.ask.output.category}"}},
+        ]},
+        {"if": "steps.loop.counts.returned == 0",
+         "then": [floor_flow_write(root, "counts.txt", "literal")]},
+    ]}));
+    assert!(!dir.join("counts.txt").exists(), "loop counts after model-dependent item failures");
+    assert_eq!(pending_petitions(&home), 1);
+
+    // A child abstains through its model but returns a literal.
+    home.inscribe_def(
+        json!({
+            "ritual": "quiet-child",
+            "model": "mock/keyword",
+            "steps": [
+                {"id": "a", "model": {"prompt": "x", "abstain_if": "true"}},
+                {"id": "v", "operation": "data.trim", "arguments": {"text": " fixed "}}
+            ],
+            "return": {"value": "${steps.v.output}"}
+        }),
+        false,
+    );
+    floor_flow_run(&home, "each-abstains", root, json!({"steps": [
+        {"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
+            {"id": "sub", "ritual": "quiet-child", "version": 1, "arguments": {}},
+        ]},
+        {"if": "steps.loop.counts.abstained > 0",
+         "then": [floor_flow_write(root, "abstained.txt", "literal")]},
+    ]}));
+    assert!(!dir.join("abstained.txt").exists(), "loop counts after a child abstained by its model");
+    assert_eq!(pending_petitions(&home), 2);
+}
+
+#[test]
+fn hold_model_floor_survives_revive() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-revive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // `clean` spends the only tool call, so `pad` exhausts the first run;
+    // the revived run restores `clean` from a checkpoint.
+    let first = floor_flow_run(&home, "revive-write", root, json!({
+        "mana": {"tool_calls": 1, "time": "10s"},
+        "steps": [
+            floor_flow_ask(),
+            {"id": "clean", "operation": "data.trim",
+             "arguments": {"text": "${steps.ask.output.category}"}},
+            {"id": "pad", "operation": "data.trim", "arguments": {"text": " x "}},
+            floor_flow_write(root, "revived.txt", "${steps.clean.output}"),
+        ]
+    }));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home
+        .call("wait", json!({"summon": revived["summon"], "timeout_ms": 20000}))
+        .unwrap();
+    assert_eq!(done["outcome"], "returned", "{done}");
+    assert!(!dir.join("revived.txt").exists(), "a restored model-derived value must still be held");
+    assert_eq!(pending_petitions(&home), 1);
+}
+
+#[test]
+fn hold_model_floor_holds_after_failures_on_model_values_outside_operations() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-consult");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    // A model-derived value whose type the checker cannot see.
+    let parsed = json!({"id": "j", "operation": "data.parse_json",
+                        "arguments": {"text": "\"${steps.ask.output.category}\""}});
+
+    // An `if` whose condition fails on a model-derived value, inside a
+    // lenient loop: no operation ran, yet the counts depend on the model.
+    floor_flow_run(&home, "if-fails", root, json!({"steps": [
+        floor_flow_ask(),
+        parsed.clone(),
+        {"id": "loop", "each": "t in [\"a\"]", "on_failure": "continue", "steps": [
+            {"if": "steps.j.output", "then": [
+                {"id": "m", "operation": "data.trim", "arguments": {"text": " x "}}]},
+        ]},
+        {"if": "steps.loop.counts.returned == 0",
+         "then": [floor_flow_write(root, "if-fails.txt", "literal")]},
+    ]}));
+    assert!(!dir.join("if-fails.txt").exists(), "counts after a condition failed on a model value");
+    assert_eq!(pending_petitions(&home), 1);
+
+    // A child that refuses a model-derived input the same way.
+    home.inscribe_def(
+        json!({
+            "ritual": "wants-bool",
+            "inputs": {"flag": "boolean"},
+            "mana": {"requests": 0},
+            "steps": [{"id": "v", "operation": "data.trim", "arguments": {"text": " x "}}]
+        }),
+        false,
+    );
+    floor_flow_run(&home, "input-refused", root, json!({"steps": [
+        floor_flow_ask(),
+        parsed,
+        {"id": "loop", "each": "t in [\"a\"]", "on_failure": "continue", "steps": [
+            {"id": "sub", "ritual": "wants-bool", "version": 1,
+             "arguments": {"flag": "${steps.j.output}"}},
+        ]},
+        {"if": "steps.loop.counts.returned == 0",
+         "then": [floor_flow_write(root, "input-refused.txt", "literal")]},
+    ]}));
+    assert!(!dir.join("input-refused.txt").exists(), "counts after a child refused a model value");
+    assert_eq!(pending_petitions(&home), 2);
+}
+
+#[test]
+fn hold_model_floor_leaves_cleanup_unheld_after_a_deterministic_failure() {
+    let home = Home::new("");
+    let dir = home.root.join("floor-cleanup-plain");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // The model ran earlier, but the step that ended the run had no part of it.
+    let ended = floor_flow_run(&home, "cleanup-plain", root, json!({
+        "steps": [
+            floor_flow_ask(),
+            {"id": "parse", "operation": "data.parse_json", "arguments": {"text": "not json"}},
+        ],
+        "finally": [floor_flow_write(root, "cleanup.txt", "literal")]
+    }));
+    assert_ne!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("cleanup.txt")).unwrap(), "literal");
+    assert_eq!(pending_petitions(&home), 0);
+}

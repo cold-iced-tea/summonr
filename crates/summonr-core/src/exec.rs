@@ -385,6 +385,23 @@ pub struct Run {
     pub finally_report: Option<Value>,
     /// Input names passed from a parent ritual with model-tainted values.
     pub input_tainted: HashSet<String>,
+    /// Runtime provenance: this run was called from a branch or loop that
+    /// depended on a model step, so everything it does depends on the model,
+    /// whatever its own arguments are.
+    pub control_tainted: bool,
+    /// Runtime provenance: how many model-dependent pieces of work (a model
+    /// step, or an operation with model-dependent arguments) have started
+    /// anywhere in this run tree. A region during which it moved may have
+    /// failed, abstained or been skipped because of a model, even when no
+    /// step record survives to say so. Shared with children and workers, so
+    /// it can only over-count.
+    pub model_work: Arc<AtomicU64>,
+    /// `model_work` as it stood when the current outermost step of this run
+    /// began: if it has moved when the main body fails, the failure followed
+    /// model-dependent work.
+    pub(crate) step_work_mark: u64,
+    /// How deep `run_steps` is nested in this run.
+    pub(crate) steps_nesting: u32,
     /// Set during `finish_main` when this run's returned result depended on a
     /// model step (directly or via tainted inputs/control flow).
     pub output_model_tainted: bool,
@@ -420,6 +437,14 @@ impl Run {
         if let Some(root) = self.meters.last() {
             root.impure.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    fn mark_model_work(&self) {
+        self.model_work.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn model_work_count(&self) -> u64 {
+        self.model_work.load(Ordering::SeqCst)
     }
 
     fn impure_count(&self) -> u64 {
@@ -672,6 +697,10 @@ impl Run {
             total: 0,
             finally_report: None,
             input_tainted: self.input_tainted.clone(),
+            control_tainted: self.control_tainted,
+            model_work: self.model_work.clone(),
+            step_work_mark: self.step_work_mark,
+            steps_nesting: self.steps_nesting,
             output_model_tainted: false,
         }
     }
@@ -716,7 +745,10 @@ impl Run {
         let _cancel = crate::cancel::enter(self.cancel.clone());
         let mut scope = Scope {
             inputs: self.inputs.clone(),
-            frames: vec![Frame::default()],
+            frames: vec![Frame {
+                control_tainted: self.control_tainted,
+                ..Default::default()
+            }],
             input_tainted: self.input_tainted.clone(),
         };
         for meter in &self.meters {
@@ -749,6 +781,16 @@ impl Run {
         }
         let (main_steps, ran) = match plan::compile(&self.def.steps) {
             Ok(steps) => {
+                // Fail closed on revive: checkpoints carry no provenance, so
+                // when this ritual could consult a model at all, every
+                // restored step is treated as model-dependent.
+                if !scope.frames[0].steps.is_empty() && may_consult_model(&steps) {
+                    let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
+                    scope.frames[0].model_tainted_steps.extend(restored);
+                    // So a resumed loop and later regions see that model
+                    // work happened before this process took over.
+                    self.mark_model_work();
+                }
                 let ran = self.run_steps(&steps, &mut scope).and_then(|_| self.check_live());
                 (Some(steps), ran)
             }
@@ -898,6 +940,18 @@ impl Run {
             // Anything that never ran reads as skipped, so a cleanup step can
             // test `steps.X.status` for a step the failure never reached.
             scope.frames.truncate(1);
+            // After a main body that did not return, which steps ran and
+            // which read as skipped may depend on a model. Cleanup is
+            // model-dependent when the step that ended the body did
+            // model-dependent work, or the body abstained (only a model
+            // abstains). A deterministic failure after earlier model work
+            // leaves cleanup unheld.
+            let ended_on_model_work = self.model_work_count() != self.step_work_mark;
+            if fin.outcome == Outcome::Abstained
+                || (fin.outcome != Outcome::Returned && ended_on_model_work)
+            {
+                scope.frames[0].control_tainted = true;
+            }
             if let Some(main) = main_steps {
                 let mut ids = Vec::new();
                 main.iter().for_each(|s| frame_ids(s, &mut ids));
@@ -966,6 +1020,9 @@ impl Run {
         }
     }
 
+    /// Runs a step with its retries and fallback. A fallback that runs
+    /// because model-dependent work failed is itself model-dependent: its
+    /// frame is control-tainted, and so is the output it supplies.
     fn run_with_recovery<F>(
         &mut self,
         sid: &str,
@@ -973,14 +1030,17 @@ impl Run {
         fallback: &[Step],
         scope: &mut Scope,
         mut attempt: F,
-    ) -> Result<(Value, bool), Fail>
+    ) -> Result<Recovered, Fail>
     where
         F: FnMut(&mut Self, &mut Scope) -> Result<(Value, bool), Fail>,
     {
+        let work_before = self.model_work_count();
         for try_idx in 0..=retry {
             self.check_live()?;
             match attempt(self, scope) {
-                Ok(res) => return Ok(res),
+                Ok((output, abstained)) => {
+                    return Ok(Recovered { output, abstained, model_tainted: false })
+                }
                 Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_) | Fail::Stale { .. })) => {
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
                     return Err(f);
@@ -1000,7 +1060,11 @@ impl Run {
                             format!("{sid}: running fallback after {}", f.message()),
                             json!({"step": sid}),
                         );
-                        scope.frames.push(Frame::default());
+                        let failure_tainted = self.model_work_count() != work_before;
+                        scope.frames.push(Frame {
+                            control_tainted: failure_tainted,
+                            ..Default::default()
+                        });
                         let ran = self.run_steps(fallback, scope);
                         let frame = scope.frames.pop().unwrap();
                         ran?;
@@ -1010,7 +1074,11 @@ impl Run {
                             .and_then(|id| frame.steps.get(id))
                             .map(|rec| rec.output.clone())
                             .unwrap_or(Value::Null);
-                        return Ok((last_out, frame.abstained));
+                        return Ok(Recovered {
+                            output: last_out,
+                            abstained: frame.abstained,
+                            model_tainted: failure_tainted || !frame.model_tainted_steps.is_empty(),
+                        });
                     }
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
                     return Err(f);
@@ -1021,7 +1089,17 @@ impl Run {
     }
 
     fn run_steps(&mut self, steps: &[Step], scope: &mut Scope) -> Result<(), Fail> {
+        self.steps_nesting += 1;
+        let ran = self.run_steps_nested(steps, scope);
+        self.steps_nesting -= 1;
+        ran
+    }
+
+    fn run_steps_nested(&mut self, steps: &[Step], scope: &mut Scope) -> Result<(), Fail> {
         for (step_idx, s) in steps.iter().enumerate() {
+            if self.steps_nesting == 1 {
+                self.step_work_mark = self.model_work_count();
+            }
             self.check_live()?;
             let id = s.id().cloned().unwrap_or_default();
             let top_level = self.depth == 0 && scope.frames.len() == 1;
@@ -1046,14 +1124,24 @@ impl Run {
                 Step::Operation(s) => {
                     let mut direct = false;
                     let raw_args = Value::Object(s.arguments.clone().into_iter().collect());
-                    let step_tainted =
-                        scope.is_control_tainted() || scope.value_is_model_tainted(&raw_args);
-                    let (out, abstained) = self.run_with_recovery(
+                    let verify_tainted = s.verify.as_ref().is_some_and(|v| {
+                        v.arguments
+                            .values()
+                            .chain(v.expect.values())
+                            .any(|raw| scope.value_is_model_tainted(raw))
+                    });
+                    let step_tainted = scope.is_control_tainted()
+                        || scope.value_is_model_tainted(&raw_args)
+                        || verify_tainted;
+                    let Recovered { output: out, abstained, model_tainted: fallback_tainted } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or(&s.operation),
                         s.retry,
                         &s.fallback,
                         scope,
                         |this, sc| {
+                            if step_tainted {
+                                this.mark_model_work();
+                            }
                             let v = this.operation(s, step_idx, sc, step_tainted)?;
                             direct = true;
                             Ok((v, false))
@@ -1066,7 +1154,7 @@ impl Run {
                     };
                     let frame = scope.frames.last_mut().unwrap();
                     frame.abstained |= abstained;
-                    if step_tainted && !id.is_empty() {
+                    if (step_tainted || fallback_tainted) && !id.is_empty() {
                         frame.model_tainted_steps.insert(id.clone());
                     }
                     let mut rec = StepRecord::new(StepStatus::Returned, kind, out);
@@ -1074,7 +1162,7 @@ impl Run {
                     frame.steps.insert(id, rec);
                 }
                 Step::Model(s) => {
-                    let (out, abstained) = self.run_with_recovery(
+                    let Recovered { output: out, abstained, .. } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or("model"),
                         s.retry,
                         &s.fallback,
@@ -1100,7 +1188,11 @@ impl Run {
                     );
                 }
                 Step::Ritual(s) => {
+                    let work_before = self.model_work_count();
                     let (out, abstained, child_tainted) = self.child(s, step_idx, scope)?;
+                    // A child that consulted a model depends on it in its
+                    // status too (it may have abstained), whatever it returned.
+                    let child_tainted = child_tainted || self.model_work_count() != work_before;
                     let ctrl_tainted = scope.is_control_tainted();
                     let frame = scope.frames.last_mut().unwrap();
                     frame.abstained |= abstained;
@@ -1123,6 +1215,11 @@ impl Run {
                 Step::Each(s) => self.each(s, step_idx, scope)?,
                 Step::If(s) => {
                     let cond_tainted = scope.expr_is_model_tainted(&s.condition);
+                    if cond_tainted {
+                        // Before evaluating: the condition can also fail on
+                        // a model value.
+                        self.mark_model_work();
+                    }
                     let taken = ritual::eval_with_limit(&s.condition, scope, self.core.cfg.data_bytes())
                         .map_err(Fail::Failed)?
                         .as_bool()
@@ -1138,6 +1235,14 @@ impl Run {
                         (&s.otherwise, &s.then)
                     };
                     mark_skipped(skip, &mut scope.frames.last_mut().unwrap().steps);
+                    if cond_tainted {
+                        // Which branch ran, and so every step record in
+                        // either branch (a skipped step's status as much as
+                        // a taken step's output), depends on the model.
+                        let mut ids = Vec::new();
+                        s.then.iter().chain(&s.otherwise).for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().model_tainted_steps.extend(ids);
+                    }
                     let prev_taint = scope.frames.last().unwrap().control_tainted;
                     if cond_tainted {
                         scope.frames.last_mut().unwrap().control_tainted = true;
@@ -1742,6 +1847,7 @@ impl Run {
 
     fn model(&mut self, s: &plan::Model, scope: &Scope) -> Result<(Value, bool), Fail> {
         self.mark_impure();
+        self.mark_model_work();
         let m = &s.model;
         let sid = s.id.as_deref().unwrap_or("model");
         let model = match (&m.one_of, &m.choose) {
@@ -2026,6 +2132,11 @@ impl Run {
     ) -> Result<(Value, bool, bool), Fail> {
         let name = s.ritual.as_str();
         let sid = s.id.as_deref().unwrap_or(name);
+        if scope.is_control_tainted() || s.arguments.values().any(|raw| scope.value_is_model_tainted(raw)) {
+            // Before the inputs are rendered and checked: a model value can
+            // be refused as an input.
+            self.mark_model_work();
+        }
         let fence_prefix = format!("{}>", self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:{name}")));
         let (version, hash, def) = self
             .core
@@ -2098,6 +2209,9 @@ impl Run {
             grants: Arc::new(child_grants),
             depth: self.depth + 1,
             input_tainted: child_input_tainted,
+            // The parent's root frame carries the parent's own mark, so this
+            // passes down through any depth of calls.
+            control_tainted: scope.is_control_tainted(),
             output_model_tainted: false,
             ..self.fork_worker()
         };
@@ -2267,6 +2381,7 @@ impl Run {
         let prev_each_taint = scope.frames.last().unwrap().control_tainted;
         if source_tainted {
             scope.frames.last_mut().unwrap().control_tainted = true;
+            self.mark_model_work();
         }
         let list = if let Some(items) = &s.literal {
             items.clone()
@@ -2299,7 +2414,11 @@ impl Run {
             self.done += resume_from as u64;
             self.core.progress(&self.id, self.done, self.total);
         }
-        let mut any_item_tainted = source_tainted;
+        // Items restored from checkpoints carry no provenance: fail closed
+        // when their body could have consulted a model, or the revived run
+        // could have at all (which `execute` records as model work).
+        let mut any_item_tainted = source_tainted
+            || (resume_from > 0 && (may_consult_model(body) || self.model_work_count() > 0));
         let mut stop: Option<Fail> = None;
         if s.parallel <= 1 {
             for (i, item) in list.into_iter().enumerate() {
@@ -2315,9 +2434,12 @@ impl Run {
                     break;
                 }
                 let impure_before = self.impure_count();
+                let work_before = self.model_work_count();
                 let (label, frame, ran) =
                     self.run_each_item(&each_site, var, body, i, item, scope);
-                if !frame.model_tainted_steps.is_empty() {
+                // A failed or abstained item leaves no tainted step record,
+                // so the count of model-dependent work is consulted too.
+                if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
                     any_item_tainted = true;
                 }
                 if let Some(f) = self.record_batch_item(
@@ -2336,6 +2458,7 @@ impl Run {
             let rem_len = remaining.len();
             // Workers share the count, so one count for the whole batch.
             let impure_before = self.impure_count();
+            let work_before = self.model_work_count();
             if rem_len > 0 {
                 let workers = (s.parallel as usize).min(rem_len).clamp(1, 32);
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -2394,7 +2517,7 @@ impl Run {
                     let Some((label, frame, ran)) = slot.take() else {
                         continue;
                     };
-                    if !frame.model_tainted_steps.is_empty() {
+                    if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
                         any_item_tainted = true;
                     }
                     if let Some(f) = self.record_batch_item(
@@ -2489,6 +2612,26 @@ fn chat_failure(sid: &str, e: &str) -> Fail {
     } else {
         Fail::Failed(format!("step {sid}: {e}"))
     }
+}
+
+/// What a step produced after retries and fallback.
+struct Recovered {
+    output: Value,
+    abstained: bool,
+    /// The output came from a fallback that ran because model-dependent
+    /// work failed, or that itself held model-dependent steps.
+    model_tainted: bool,
+}
+
+/// Whether any step here, at any depth, is a model step or calls a child
+/// ritual (which may hold one).
+fn may_consult_model(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Model(_) | Step::Ritual(_) => true,
+        Step::Operation(o) => may_consult_model(&o.fallback),
+        Step::If(b) => may_consult_model(&b.then) || may_consult_model(&b.otherwise),
+        Step::Each(e) => may_consult_model(&e.steps),
+    })
 }
 
 /// The ids a step can add to its frame: its own, and those of steps in its

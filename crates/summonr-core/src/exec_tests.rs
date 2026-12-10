@@ -84,6 +84,10 @@
                 total: 0,
                 finally_report: None,
                 input_tainted: HashSet::new(),
+                control_tainted: false,
+                model_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                step_work_mark: 0,
+                steps_nesting: 0,
                 output_model_tainted: false,
             }
         }
