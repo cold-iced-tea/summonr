@@ -4,10 +4,6 @@
 use super::*;
 use crate::rite::{self, GateKind, RiteDef};
 
-fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RiteStartArgs {
@@ -59,12 +55,11 @@ impl Core {
             let parsed = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
             supplied.insert(k.clone(), parsed);
         }
-        let shell: Ritual = serde_json::from_value(json!({
+        let shell: Ritual = requests::decode_raw(json!({
             "ritual": def.rite,
             "inputs": def.inputs,
             "steps": [],
-        }))
-        .map_err(|e| RpcErr::invalid(e.to_string()))?;
+        }))?;
         ritual::resolve_inputs(&shell, &supplied).map_err(RpcErr::invalid)
     }
 
@@ -131,7 +126,7 @@ impl Core {
 
     pub(super) fn rite_rehearse(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: RiteStartArgs = parse(p)?;
+        let p: RiteStartArgs = requests::decode_raw(p)?;
         let text = self.read_host_file(&who, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
         let plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
@@ -167,7 +162,7 @@ impl Core {
 
     pub(super) fn rite_start(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let starter = principal::require_principal()?;
-        let p: RiteStartArgs = parse(p)?;
+        let p: RiteStartArgs = requests::decode_raw(p)?;
         let text = self.read_host_file(&starter, Path::new(&p.file))?;
         let mut def = rite::parse_rite_file(&text).map_err(RpcErr::invalid)?;
         let _plan = rite::prepare_and_validate_rite(&mut def, &self.resolver(), &self.cfg)
@@ -219,7 +214,7 @@ impl Core {
 
     pub(super) fn rite_advance(self: &Arc<Self>, p: Value) -> Result<Value, RpcErr> {
         let advancer = principal::require_principal()?;
-        let p: RiteIdArgs = parse(p)?;
+        let p: RiteIdArgs = requests::decode_raw(p)?;
         let id = self.resolve_rite_id_visible(&p.rite, &advancer)?;
         let (def, inputs, _, starter_raw) = self.load_rite_row(&id)?;
         let starter: Option<principal::PrincipalId> = match starter_raw.as_deref() {
@@ -515,7 +510,7 @@ impl Core {
 
     pub(super) fn rite_falsify(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: AssumptionChangeArgs = parse(p)?;
+        let p: AssumptionChangeArgs = requests::decode_raw(p)?;
         let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let (def, _, _, _) = self.load_rite_row(&id)?;
         if !def.assumptions.iter().any(|a| a.id == p.assumption) {
@@ -581,7 +576,7 @@ impl Core {
 
     pub(super) fn rite_assert(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: AssumptionChangeArgs = parse(p)?;
+        let p: AssumptionChangeArgs = requests::decode_raw(p)?;
         let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let now = now_ms();
         let n = self.db.lock().unwrap().execute(
@@ -658,7 +653,7 @@ impl Core {
 
     pub(super) fn rite_show(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: RiteIdArgs = parse(p)?;
+        let p: RiteIdArgs = requests::decode_raw(p)?;
         let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         self.rite_show_by_id(&id)
     }
@@ -736,7 +731,7 @@ impl Core {
 
     pub(super) fn rite_events(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: RiteIdArgs = parse(p)?;
+        let p: RiteIdArgs = requests::decode_raw(p)?;
         let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let db = self.db.lock().unwrap();
         let mut st =

@@ -4,13 +4,15 @@
 use super::*;
 use crate::core::org::OrgMode;
 use crate::core::Core;
-use crate::keys::PublicKey;
+use crate::keys::{self, PublicKey};
+use crate::requests::decode_raw;
 use crate::scope::{LocalScope, Scope};
-use crate::util::now_ms;
+use crate::util::{new_id, now_ms};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 pub(crate) const PRINCIPALS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS principals (
@@ -129,6 +131,29 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
         expires: r.get(11)?,
         revoked: r.get(12)?,
     })
+}
+
+pub(crate) fn principal_exists(db: &Connection, id: &str) -> Result<bool, RpcErr> {
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM principals WHERE id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+pub(crate) struct LocalPrincipalSpec<'a> {
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub key_dir: PathBuf,
+    pub parent: String,
+    pub scope: Scope,
+    pub local_scope: LocalScope,
+    pub template: Option<String>,
+    pub custody: Option<String>,
+    pub audit_action: &'a str,
+    pub exists_err: String,
+    pub key_file_exists_err: String,
 }
 
 pub(crate) fn principal_row_in(
@@ -575,8 +600,7 @@ impl Core {
 
     /// RPC `scope_show`: inspect a principal's stored or effective scope.
     pub(crate) fn scope_show(&self, p: Value) -> Result<Value, RpcErr> {
-        let req: ScopeShowReq =
-            serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
+        let req: ScopeShowReq = decode_raw(p)?;
         let pid = PrincipalId::parse(&req.principal).ok_or_else(|| {
             RpcErr::invalid(format!(
                 "invalid principal `{}`; use owner, agent, operator:NAME, familiar:NAME, or pact:NAME",
@@ -659,8 +683,7 @@ impl Core {
     ///   parent's current effective scope and local scope (and the caller's
     ///   own effective scope if caller is not `owner`).
     pub(crate) fn scope_set(&self, p: Value) -> Result<Value, RpcErr> {
-        let req: ScopeSetReq =
-            serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
+        let req: ScopeSetReq = decode_raw(p)?;
         if req.scope.is_none() && req.local_scope.is_none() {
             return Err(RpcErr::invalid(
                 "scope_set requires `scope`, `local_scope`, or both",
@@ -754,8 +777,7 @@ impl Core {
     /// RPC `owner_key_init`: bind a public key to the `owner` principal for
     /// `core.owner_channel: key` deployments (Settled #1).
     pub(crate) fn owner_key_init(&self, p: Value) -> Result<Value, RpcErr> {
-        let req: OwnerKeyInitReq =
-            serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
+        let req: OwnerKeyInitReq = decode_raw(p)?;
         let pk = PublicKey::parse(&req.key).map_err(RpcErr::invalid)?;
         self.db.tx(|tx| {
             let Some(mut owner_row) = principal_row_in(tx, "owner")? else {
@@ -781,5 +803,111 @@ impl Core {
             "key": pk.text(),
             "id": pk.id(),
         }))
+    }
+
+    /// Generate a fresh Ed25519 keypair, stage it at `0o600` as `.{name}.key.{tmp}`,
+    /// atomically register the principal + audit row alongside `hard_link` to
+    /// `{key_dir}/{name}.key` (cleaning up on failure), and invalidate the
+    /// principal cache.
+    pub(crate) fn create_local_principal_with_key(
+        &self,
+        spec: LocalPrincipalSpec<'_>,
+        audit_detail: impl FnOnce(&PublicKey) -> Value,
+    ) -> Result<(PublicKey, PathBuf), RpcErr> {
+        let LocalPrincipalSpec {
+            kind,
+            name,
+            key_dir,
+            parent,
+            scope,
+            local_scope,
+            template,
+            custody,
+            audit_action,
+            exists_err,
+            key_file_exists_err,
+        } = spec;
+        let id = format!("{kind}:{name}");
+        let key_file = key_dir.join(format!("{name}.key"));
+        {
+            let db = self.db.lock().unwrap();
+            if principal_exists(&db, &id)? {
+                return Err(RpcErr::conflict(exists_err));
+            }
+        }
+        if key_file.exists() {
+            return Err(RpcErr::conflict(key_file_exists_err));
+        }
+        let signing_key = keys::generate();
+        let staged_key = key_dir.join(format!(".{name}.key.{}", new_id("tmp")));
+        keys::save_new(&staged_key, &signing_key).map_err(RpcErr::storage)?;
+        let public = signing_key.public();
+        let detail = audit_detail(&public);
+        let mut linked = false;
+        let registered = self.db.tx(|tx| {
+            if let Some(reason) = key_conflict_in(tx, &public.id(), None)? {
+                return Err(RpcErr::conflict(reason));
+            }
+            if principal_exists(tx, &id)? {
+                return Err(RpcErr::conflict(exists_err));
+            }
+            principal_upsert_in(
+                tx,
+                &PrincipalRow {
+                    id,
+                    kind: kind.into(),
+                    parent: Some(parent),
+                    key: Some(public.text()),
+                    key_id: Some(public.id()),
+                    scope,
+                    local_scope,
+                    template,
+                    charter_name: None,
+                    custody,
+                    created: now_ms(),
+                    expires: None,
+                    revoked: None,
+                },
+            )?;
+            self.audit_mutation(tx, audit_action, name, detail)?;
+            std::fs::hard_link(&staged_key, &key_file).map_err(|e| {
+                RpcErr::storage(format!("cannot place key file {}: {e}", key_file.display()))
+            })?;
+            linked = true;
+            Ok(())
+        });
+        if registered.is_err() && linked {
+            let _ = std::fs::remove_file(&key_file);
+        }
+        let _ = std::fs::remove_file(&staged_key);
+        registered?;
+        self.invalidate_principal_cache();
+        Ok((public, key_file))
+    }
+
+    /// Revoke an active principal of `kind` named `name`, record `audit_action`,
+    /// and invalidate the principal cache. If no active row matches, `not_found`
+    /// builds the caller-specific error using the active transaction connection.
+    pub(crate) fn revoke_principal(
+        &self,
+        kind: &str,
+        name: &str,
+        audit_action: &str,
+        not_found: impl FnOnce(&Connection) -> RpcErr,
+    ) -> Result<Value, RpcErr> {
+        let id = format!("{kind}:{name}");
+        self.db.tx(|tx| {
+            let n = tx.execute(
+                "UPDATE principals SET revoked=?2 WHERE id=?1 AND kind=?3 AND revoked IS NULL",
+                params![id, now_ms(), kind],
+            )?;
+            if n == 0 {
+                return Err(not_found(tx));
+            }
+            self.audit_mutation(tx, audit_action, name, json!({"revoked": true}))?;
+            Ok(())
+        })?;
+        self.invalidate_principal_cache();
+        Ok(json!({"name": name, "revoked": true}))
     }
 }

@@ -1,8 +1,11 @@
 //! Ed25519-authenticated human/service operators backed by the unified
 //! `principals` table.
 use super::*;
-use crate::core::principal::{key_conflict_in, principal_upsert_in, PrincipalId, PrincipalRow};
-use crate::keys::{self, PublicKey};
+use crate::core::principal::{
+    key_conflict_in, principal_exists, principal_upsert_in, LocalPrincipalSpec, PrincipalId,
+    PrincipalRow,
+};
+use crate::keys::PublicKey;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,16 +24,6 @@ struct AddOp {
     key: String,
     #[serde(default)]
     parent: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamedOp {
-    name: String,
-}
-
-fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
 }
 
 fn resolve_parent_id(parent: Option<&str>) -> Result<PrincipalId, RpcErr> {
@@ -53,16 +46,6 @@ fn resolve_parent_id(parent: Option<&str>) -> Result<PrincipalId, RpcErr> {
 }
 
 impl Core {
-    fn operator_exists(&self, name: &str, key_id: &str) -> Result<bool, RpcErr> {
-        let id = format!("operator:{name}");
-        let n: i64 = self.db.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
-            params![id, key_id],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    }
-
     fn validate_operator_creation(
         &self,
         template_name: &str,
@@ -125,55 +108,38 @@ impl Core {
             name,
             template,
             parent,
-        } = parse(p)?;
+        } = requests::decode_raw(p)?;
         super::familiars::valid_name(&name)?;
         let (parent_id, scope, local_scope) =
             self.validate_operator_creation(&template, parent.as_deref())?;
         let dir = self.paths.config.join("operators");
-        let file = dir.join(format!("{name}.key"));
-        if self.operator_exists(&name, "")? {
-            return Err(RpcErr::conflict(format!(
-                "an operator named `{name}` already exists; names are never reused"
-            )));
-        }
-        if file.exists() {
-            return Err(RpcErr::conflict(format!(
-                "{} already exists on disk; remove or move it first",
-                file.display()
-            )));
-        }
-        let k = keys::generate();
-        let pubkey = k.public();
-        let tmp = dir.join(format!(".{name}.key.{}", new_id("tmp")));
-        keys::save_new(&tmp, &k).map_err(RpcErr::storage)?;
-        let mut linked = false;
-        let registered = self.db.tx(|tx| {
-            self.insert_operator(
-                tx,
-                &name,
-                &template,
-                &parent_id,
+        let file_display = dir.join(format!("{name}.key"));
+        let parent_str = parent_id.to_string();
+        let (pubkey, file) = self.create_local_principal_with_key(
+            LocalPrincipalSpec {
+                kind: "operator",
+                name: &name,
+                key_dir: dir,
+                parent: parent_str.clone(),
                 scope,
                 local_scope,
-                &pubkey,
-                "operator.new",
-            )?;
-            std::fs::hard_link(&tmp, &file).map_err(|e| {
-                RpcErr::storage(format!("cannot place key file {}: {e}", file.display()))
-            })?;
-            linked = true;
-            Ok(())
-        });
-        if registered.is_err() && linked {
-            let _ = std::fs::remove_file(&file);
-        }
-        let _ = std::fs::remove_file(&tmp);
-        registered?;
-        self.invalidate_principal_cache();
+                template: Some(template.clone()),
+                custody: None,
+                audit_action: "operator.new",
+                exists_err: format!(
+                    "an operator named `{name}` already exists; names are never reused"
+                ),
+                key_file_exists_err: format!(
+                    "{} already exists on disk; remove or move it first",
+                    file_display.display()
+                ),
+            },
+            |pk| json!({"template": template, "parent": parent_str, "id": pk.id()}),
+        )?;
         Ok(json!({
             "name": name,
             "template": template,
-            "parent": parent_id.to_string(),
+            "parent": parent_str,
             "key": pubkey.text(),
             "id": pubkey.id(),
             "key_file": file,
@@ -197,88 +163,55 @@ impl Core {
             template,
             key,
             parent,
-        } = parse(p)?;
+        } = requests::decode_raw(p)?;
         super::familiars::valid_name(&name)?;
         let (parent_id, scope, local_scope) =
             self.validate_operator_creation(&template, parent.as_deref())?;
         let pubkey = PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        if self.operator_exists(&name, &pubkey.id())? {
-            return Err(RpcErr::conflict(format!(
-                "an operator named `{name}` or with this key already exists"
-            )));
-        }
+        let key_id = pubkey.id();
+        let id = format!("operator:{name}");
+        let parent_str = parent_id.to_string();
         self.db.tx(|tx| {
-            self.insert_operator(
+            if principal_exists(tx, &id)? {
+                return Err(RpcErr::conflict(format!(
+                    "an operator named `{name}` already exists; names are never reused"
+                )));
+            }
+            if let Some(reason) = key_conflict_in(tx, &key_id, None)? {
+                return Err(RpcErr::conflict(reason));
+            }
+            principal_upsert_in(
                 tx,
-                &name,
-                &template,
-                &parent_id,
-                scope,
-                local_scope,
-                &pubkey,
+                &PrincipalRow {
+                    id,
+                    kind: "operator".into(),
+                    parent: Some(parent_str.clone()),
+                    key: Some(pubkey.text()),
+                    key_id: Some(key_id.clone()),
+                    scope,
+                    local_scope,
+                    template: Some(template.clone()),
+                    charter_name: None,
+                    custody: None,
+                    created: now_ms(),
+                    expires: None,
+                    revoked: None,
+                },
+            )?;
+            self.audit_mutation(
+                tx,
                 "operator.add",
+                &name,
+                json!({"template": template, "parent": parent_str, "id": key_id}),
             )
         })?;
         self.invalidate_principal_cache();
         Ok(json!({
             "name": name,
             "template": template,
-            "parent": parent_id.to_string(),
-            "id": pubkey.id(),
+            "parent": parent_str,
+            "id": key_id,
         }))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_operator(
-        &self,
-        tx: &rusqlite::Transaction,
-        name: &str,
-        template: &str,
-        parent: &PrincipalId,
-        scope: crate::scope::Scope,
-        local_scope: crate::scope::LocalScope,
-        pubkey: &PublicKey,
-        action: &str,
-    ) -> Result<(), RpcErr> {
-        let key_id = pubkey.id();
-        if let Some(reason) = key_conflict_in(tx, &key_id, None)? {
-            return Err(RpcErr::conflict(reason));
-        }
-        let id = format!("operator:{name}");
-        let exists: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM principals WHERE id=?1",
-            params![id],
-            |r| r.get(0),
-        )?;
-        if exists > 0 {
-            return Err(RpcErr::conflict(format!(
-                "an operator named `{name}` already exists; names are never reused"
-            )));
-        }
-        principal_upsert_in(
-            tx,
-            &PrincipalRow {
-                id,
-                kind: "operator".into(),
-                parent: Some(parent.to_string()),
-                key: Some(pubkey.text()),
-                key_id: Some(key_id.clone()),
-                scope,
-                local_scope,
-                template: Some(template.to_string()),
-                charter_name: None,
-                custody: None,
-                created: now_ms(),
-                expires: None,
-                revoked: None,
-            },
-        )?;
-        self.audit_mutation(
-            tx,
-            action,
-            name,
-            json!({"template": template, "parent": parent.to_string(), "id": key_id}),
-        )
     }
 
     pub(super) fn operator_list(&self) -> Result<Value, RpcErr> {
@@ -312,21 +245,10 @@ impl Core {
     }
 
     pub(super) fn operator_revoke(&self, p: Value) -> Result<Value, RpcErr> {
-        let NamedOp { name } = parse(p)?;
-        let id = format!("operator:{name}");
-        self.db.tx(|tx| {
-            let n = tx.execute(
-                "UPDATE principals SET revoked=?2 WHERE id=?1 AND kind='operator' AND revoked IS NULL",
-                params![id, now_ms()],
-            )?;
-            if n == 0 {
-                return Err(RpcErr::not_found(format!("no active operator `{name}`")));
-            }
-            self.audit_mutation(tx, "operator.revoke", &name, json!({"revoked": true}))?;
-            Ok(())
-        })?;
-        self.invalidate_principal_cache();
-        Ok(json!({"name": name, "revoked": true}))
+        let requests::Named { name } = requests::decode_raw(p)?;
+        self.revoke_principal("operator", &name, "operator.revoke", |_| {
+            RpcErr::not_found(format!("no active operator `{name}`"))
+        })
     }
 
     /// Dispatch a signed RPC from an authenticated operator under its effective
@@ -362,6 +284,7 @@ impl Core {
 mod tests {
     use super::*;
     use crate::envelope::{new_nonce, open_reply, seal_request};
+    use crate::keys;
 
     fn test_paths(label: &str) -> (crate::store::test_support::TempDir, Paths) {
         let dir = crate::store::test_support::TempDir::new(&format!("summonr-op-{label}"));

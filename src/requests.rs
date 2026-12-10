@@ -21,6 +21,9 @@ pub fn decode<T: DeserializeOwned + Validate>(value: Value) -> Result<T, RpcErr>
     request.validate().map_err(RpcErr::invalid)?;
     Ok(request)
 }
+pub(crate) fn decode_raw<T: DeserializeOwned>(value: Value) -> Result<T, RpcErr> {
+    serde_json::from_value(value).map_err(|e| RpcErr::invalid(e.to_string()))
+}
 fn nonempty<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let s = String::deserialize(d)?;
     if s.trim().is_empty() {
@@ -156,6 +159,16 @@ impl Validate for PetitionRequest {}
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 impl Validate for Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Named {
+    pub name: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peer {
+    pub peer: String,
+}
 pub const MAX_PROPOSAL_DEFINITION_BYTES: usize = 128 * 1024;
 
 #[derive(Deserialize)]

@@ -279,7 +279,7 @@ mod store;
 mod visibility;
 
 pub(crate) use store::{
-    key_conflict_in, principal_row_in, principal_upsert_in, PrincipalCache, PrincipalRow,
-    PRINCIPALS_SCHEMA,
+    key_conflict_in, principal_exists, principal_row_in, principal_upsert_in, LocalPrincipalSpec,
+    PrincipalCache, PrincipalRow, PRINCIPALS_SCHEMA,
 };
 pub(crate) use visibility::SqlVisibility;

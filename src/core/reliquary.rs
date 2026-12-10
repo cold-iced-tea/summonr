@@ -7,10 +7,6 @@ use crate::reliquary::{
     PACK_FORMAT_V1,
 };
 
-fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishArgs {
@@ -27,12 +23,6 @@ struct RetractArgs {
     version: Option<u32>,
     #[serde(default)]
     reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PeerNameArgs {
-    peer: String,
 }
 
 #[derive(Deserialize)]
@@ -218,7 +208,7 @@ impl Core {
     }
 
     pub(super) fn reliquary_publish(&self, p: Value) -> Result<Value, RpcErr> {
-        let p: PublishArgs = parse(p)?;
+        let p: PublishArgs = requests::decode_raw(p)?;
         let (v, h, def) = self
             .load_ritual(&p.ritual, p.version)?
             .ok_or_else(|| self.no_ritual_err(&p.ritual, ""))?;
@@ -273,7 +263,7 @@ impl Core {
     }
 
     pub(super) fn reliquary_retract(&self, p: Value) -> Result<Value, RpcErr> {
-        let p: RetractArgs = parse(p)?;
+        let p: RetractArgs = requests::decode_raw(p)?;
         let mut pack = self.load_local_pack(&p.name, p.version)?;
         let reason = p.reason.unwrap_or_else(|| "retracted by author".into());
         pack.manifest.retracted = Some(reason.clone());
@@ -298,7 +288,7 @@ impl Core {
     }
 
     pub(super) fn reliquary_add_peer(&self, p: Value) -> Result<Value, RpcErr> {
-        let p: PeerNameArgs = parse(p)?;
+        let p: requests::Peer = requests::decode_raw(p)?;
         let (url, key) = self.db.tx(|tx| {
             let (url, key) = Self::peer_endpoint_in(tx, &p.peer)?;
             tx.execute(
@@ -316,7 +306,7 @@ impl Core {
     }
 
     pub(super) fn reliquary_remove_peer(&self, p: Value) -> Result<Value, RpcErr> {
-        let p: PeerNameArgs = parse(p)?;
+        let p: requests::Peer = requests::decode_raw(p)?;
         self.db.tx(|tx| {
             let n = tx.execute("DELETE FROM reliquary_peers WHERE peer=?1", params![p.peer])?;
             if n == 0 {
@@ -366,7 +356,7 @@ impl Core {
     }
 
     pub(super) fn reliquary_list(&self, p: Value) -> Result<Value, RpcErr> {
-        let p: ListArgs = parse(p)?;
+        let p: ListArgs = requests::decode_raw(p)?;
         match p.peer {
             None => {
                 let packs = self.reliquary_local_catalog()?;
@@ -419,7 +409,7 @@ impl Core {
     }
 
     pub(super) fn reliquary_show(&self, p: Value) -> Result<Value, RpcErr> {
-        let p: PackRefArgs = parse(p)?;
+        let p: PackRefArgs = requests::decode_raw(p)?;
         let (pack, key) = self.fetch_verified_pack(p.peer.as_deref(), &p.name, p.version)?;
         let effects = self.preview_pack_effects(&pack)?;
         Ok(json!({
@@ -440,7 +430,7 @@ impl Core {
 
     pub(super) fn reliquary_export(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: ExportArgs = parse(p)?;
+        let p: ExportArgs = requests::decode_raw(p)?;
         let pack = self.load_local_pack(&p.name, p.version)?;
         reliquary::verify_pack(&pack, &self.key.public())
             .map_err(|e| RpcErr::new("verification_failed", 15, e))?;
@@ -479,7 +469,7 @@ impl Core {
 
     pub(super) fn reliquary_import(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: ImportArgs = parse(p)?;
+        let p: ImportArgs = requests::decode_raw(p)?;
         let text = self.read_host_file(&who, std::path::Path::new(&p.file))?;
         let pack: SignedPack = serde_json::from_str(&text)
             .map_err(|e| RpcErr::invalid(format!("invalid pack file {}: {e}", p.file)))?;
@@ -517,7 +507,7 @@ impl Core {
 
     pub(super) fn reliquary_inscribe(&self, p: Value) -> Result<Value, RpcErr> {
         let who = principal::require_principal()?;
-        let p: InscribePackArgs = parse(p)?;
+        let p: InscribePackArgs = requests::decode_raw(p)?;
         let (pack, key) = self.fetch_verified_pack(p.peer.as_deref(), &p.name, p.version)?;
         self.save_ritual_as(
             &who,
@@ -679,7 +669,7 @@ impl Core {
                     #[serde(default)]
                     version: Option<u32>,
                 }
-                let p: FetchArgs = parse(params)?;
+                let p: FetchArgs = requests::decode_raw(params)?;
                 let pack = self.load_local_pack(&p.name, p.version)?;
                 serde_json::to_value(pack).map_err(|e| RpcErr::invalid(e.to_string()))
             }

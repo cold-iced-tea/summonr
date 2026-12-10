@@ -138,11 +138,7 @@ pub(super) struct Admit {
     key: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Named {
-    name: String,
-}
+use crate::requests::{decode_raw as parse, Named};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,10 +152,6 @@ pub(super) struct Post {
 pub(super) struct Sync {
     pact: String,
     after: i64,
-}
-
-pub(super) fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
-    serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
 }
 
 pub(super) fn key_id_of(text: &str) -> String {

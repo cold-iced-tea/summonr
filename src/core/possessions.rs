@@ -25,8 +25,7 @@ struct PossessionEnd {
 
 impl Core {
     pub(super) fn possession_start(&self, p: Value) -> Result<Value, RpcErr> {
-        let req: PossessionStart =
-            serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
+        let req: PossessionStart = requests::decode_raw(p)?;
         if req.familiar.trim().is_empty() {
             return Err(RpcErr::invalid("`familiar` is required"));
         }
@@ -68,8 +67,7 @@ impl Core {
     }
 
     pub(super) fn possession_end(&self, p: Value) -> Result<Value, RpcErr> {
-        let req: PossessionEnd =
-            serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
+        let req: PossessionEnd = requests::decode_raw(p)?;
         let ended_ms = now_ms();
         let detail = json!({
             "exit_code": req.exit_code,
