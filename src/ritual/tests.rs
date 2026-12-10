@@ -3979,6 +3979,61 @@ return:
     }
 
     #[test]
+    fn meet_scope_maps_unifies_on_into_and_non_directory_semantics() {
+        use crate::ritual::meet_scope_maps;
+        use std::collections::BTreeMap;
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+        };
+
+        // Directory-rooted `on`: `under` subtree meet, `under` + `root` narrowing,
+        // trailing-slash / `//` normalization, and invalid `under` refusal.
+        assert_eq!(
+            meet_scope_maps("file", true, &map(&[("under", "/work/")]), &map(&[("under", "/work//sub/")])),
+            Some(map(&[("under", "/work/sub")]))
+        );
+        assert_eq!(
+            meet_scope_maps("sight", true, &map(&[("under", "/work/")]), &map(&[("root", "/work/sub/")])),
+            Some(map(&[("root", "/work/sub")]))
+        );
+        assert_eq!(
+            meet_scope_maps("file", true, &map(&[("under", "/work")]), &map(&[("root", "/work-other")])),
+            None
+        );
+        for bad in ["*", "work", "/work/./sub", "/work/../etc"] {
+            assert_eq!(
+                meet_scope_maps("file", true, &map(&[("under", bad)]), &map(&[])),
+                None,
+                "expected None for bad under `{bad}`"
+            );
+        }
+
+        // Directory-rooted `into`: exact normalized equality only (no subtree meet).
+        assert_eq!(
+            meet_scope_maps("file", false, &map(&[("under", "/work/")]), &map(&[("under", "/work")])),
+            Some(map(&[("under", "/work")]))
+        );
+        assert_eq!(
+            meet_scope_maps("file", false, &map(&[("under", "/work")]), &map(&[("under", "/work/sub")])),
+            None
+        );
+        assert_eq!(
+            meet_scope_maps("file", false, &map(&[("root", "/work/")]), &map(&[("root", "//work")])),
+            Some(map(&[("root", "/work")]))
+        );
+
+        // Non-directory reagents: exact equality on all keys, no path normalization.
+        assert_eq!(
+            meet_scope_maps("http", true, &map(&[("under", "/work/")]), &map(&[("under", "/work")])),
+            None
+        );
+        assert_eq!(
+            meet_scope_maps("mail", true, &map(&[("folder", "Inbox")]), &map(&[("folder", "Inbox")])),
+            Some(map(&[("folder", "Inbox")]))
+        );
+    }
+
+    #[test]
     fn legacy_grant_json_round_trips_identically() {
         use crate::ritual::{Floor, Grant};
         let old = r#"{"reagent":"file","action":"write_text","on":{"root":"/a"},"into":{}}"#;

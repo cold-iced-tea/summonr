@@ -215,36 +215,8 @@ fn grant_matches_step_scope(
     step_on: &BTreeMap<String, String>,
     step_into: &BTreeMap<String, String>,
 ) -> bool {
-    let dir_roots = ritual::has_directory_roots(&g.reagent);
-    let on_ok = g.on.iter().all(|(k, v)| {
-        if k == "under" && dir_roots {
-            match step_on.get("root") {
-                Some(r) => ritual::root_is_under(r, v),
-                None => true,
-            }
-        } else if k == "root" && dir_roots {
-            match step_on.get(k) {
-                Some(sv) => ritual::normalize_grant_path(sv) == ritual::normalize_grant_path(v),
-                None => true,
-            }
-        } else {
-            match step_on.get(k) {
-                Some(sv) => sv == v,
-                None => true,
-            }
-        }
-    });
-    let into_ok = g.into.iter().all(|(k, v)| match step_into.get(k) {
-        Some(sv) => {
-            if dir_roots && (k == "root" || k == "under") {
-                ritual::normalize_grant_path(sv) == ritual::normalize_grant_path(v)
-            } else {
-                sv == v
-            }
-        }
-        None => true,
-    });
-    on_ok && into_ok
+    ritual::meet_scope_maps(&g.reagent, true, &g.on, step_on).is_some()
+        && ritual::meet_scope_maps(&g.reagent, false, &g.into, step_into).is_some()
 }
 
 pub(super) fn effect_floor(

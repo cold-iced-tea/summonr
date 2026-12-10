@@ -10,7 +10,7 @@
 //! `Scope` in the `principals` table so signed charter payloads remain
 //! byte-identical.
 
-use crate::ritual::{self, has_directory_roots, normalize_grant_path};
+use crate::ritual;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -345,68 +345,6 @@ fn meet_path_lists(a: &[String], b: &[String]) -> Vec<String> {
     out
 }
 
-fn meet_constraint_maps(
-    reagent: &str,
-    is_on: bool,
-    a: &BTreeMap<String, String>,
-    b: &BTreeMap<String, String>,
-) -> Option<BTreeMap<String, String>> {
-    let dir_rooted = has_directory_roots(reagent);
-    let mut out = BTreeMap::new();
-    for (k, va) in a {
-        let is_dir_key = dir_rooted && matches!(k.as_str(), "root" | "under");
-        match b.get(k) {
-            None => {
-                let v = if is_dir_key {
-                    normalize_grant_path(va)
-                } else {
-                    va.clone()
-                };
-                out.insert(k.clone(), v);
-            }
-            Some(vb) => {
-                if is_on && dir_rooted && k == "under" {
-                    let narrower = path_pattern_meet(va, vb)?;
-                    out.insert(k.clone(), narrower);
-                } else if is_dir_key {
-                    let (na, nb) = (normalize_grant_path(va), normalize_grant_path(vb));
-                    if na == nb {
-                        out.insert(k.clone(), na);
-                    } else {
-                        return None;
-                    }
-                } else if va == vb {
-                    out.insert(k.clone(), va.clone());
-                } else {
-                    return None;
-                }
-            }
-        }
-    }
-    for (k, vb) in b {
-        if !out.contains_key(k) {
-            let is_dir_key = dir_rooted && matches!(k.as_str(), "root" | "under");
-            let v = if is_dir_key {
-                normalize_grant_path(vb)
-            } else {
-                vb.clone()
-            };
-            out.insert(k.clone(), v);
-        }
-    }
-    // On directory-rooted `on` maps, if both `under` and `root` are present,
-    // `root` must lie under `under`, and keeping only `root` satisfies both.
-    if is_on && dir_rooted {
-        if let (Some(under), Some(root)) = (out.get("under").cloned(), out.get("root").cloned()) {
-            if !path_pattern_covers(&under, &root) {
-                return None;
-            }
-            out.remove("under");
-        }
-    }
-    Some(out)
-}
-
 impl GrantPattern {
     /// Wildcard grant pattern covering every ritual, reagent, and action.
     pub fn all() -> Self {
@@ -450,8 +388,8 @@ impl GrantPattern {
         let ritual = pattern_meet(&self.ritual, &other.ritual)?;
         let reagent = pattern_meet(&self.reagent, &other.reagent)?;
         let action = pattern_meet(&self.action, &other.action)?;
-        let on = meet_constraint_maps(&reagent, true, &self.on, &other.on)?;
-        let into = meet_constraint_maps(&reagent, false, &self.into, &other.into)?;
+        let on = ritual::meet_scope_maps(&reagent, true, &self.on, &other.on)?;
+        let into = ritual::meet_scope_maps(&reagent, false, &self.into, &other.into)?;
         Some(GrantPattern {
             ritual,
             reagent,
@@ -1149,6 +1087,101 @@ mod tests {
         assert!(!aud.allows_rpc("graveyard"));
         assert!(aud.allows_rpc("audit_verify"));
         assert!(aud.allows_rpc("grant_list"));
+    }
+
+    #[test]
+    fn grant_pattern_meet_is_sound_lattice_lower_bound() {
+        let gp = |reagent: &str, on: &[(&str, &str)], into: &[(&str, &str)]| GrantPattern {
+            ritual: "*".into(),
+            reagent: reagent.into(),
+            action: "read_text".into(),
+            on: on.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            into: into.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+        };
+
+        // Invalid `on["under"]` values (relative paths, `.`, `..`, `*`) must
+        // be refused on directory-rooted reagents (`file`, `sight`), whether
+        // paired with another `under`, a `root`, or an unconstrained grant.
+        for reagent in ["file", "sight"] {
+            let empty = gp(reagent, &[], &[]);
+            let valid_under = gp(reagent, &[("under", "/work")], &[]);
+            let valid_root = gp(reagent, &[("root", "/work/sub")], &[]);
+            for bad in ["*", "work", "work/sub", "./work", "/work/./sub", "/work/.", "/work/../etc"] {
+                let bad_under = gp(reagent, &[("under", bad)], &[]);
+                for other in [&empty, &valid_under, &valid_root, &bad_under] {
+                    assert_eq!(
+                        bad_under.meet(other),
+                        None,
+                        "expected None for {reagent} on[under]={bad:?} meet {other:?}"
+                    );
+                    assert_eq!(
+                        other.meet(&bad_under),
+                        None,
+                        "expected None for {other:?} meet {reagent} on[under]={bad:?}"
+                    );
+                }
+            }
+            // Wildcard reagent narrowed to a directory-rooted reagent must also
+            // refuse invalid `on["under"]`.
+            let wild_star = gp("*", &[("under", "*")], &[]);
+            assert_eq!(wild_star.meet(&empty), None);
+            assert_eq!(empty.meet(&wild_star), None);
+        }
+
+        // Pairwise lattice soundness check: whenever `a.meet(&b)` is `Some(m)`,
+        // BOTH `a.covers(&m)` AND `b.covers(&m)` hold, `meet` is commutative,
+        // and `m.meet(&m) == Some(m)`.
+        let corpus = vec![
+            gp("file", &[], &[]),
+            gp("file", &[("under", "/work")], &[]),
+            gp("file", &[("under", "/work/")], &[]),
+            gp("file", &[("under", "/work//sub/")], &[]),
+            gp("file", &[("under", "/other")], &[]),
+            gp("file", &[("under", "*")], &[]),
+            gp("file", &[("under", "rel/dir")], &[]),
+            gp("file", &[("under", "/work/./sub")], &[]),
+            gp("file", &[("under", "/work/../etc")], &[]),
+            gp("file", &[("root", "/work/sub")], &[]),
+            gp("file", &[("root", "/work//sub/")], &[]),
+            gp("file", &[("root", "/other/sub")], &[]),
+            gp("file", &[("root", "/work/./sub")], &[]),
+            gp("file", &[("under", "/work"), ("root", "/work/sub")], &[]),
+            gp("file", &[("under", "/other"), ("root", "/work/sub")], &[]),
+            gp("file", &[], &[("under", "/work/")]),
+            gp("file", &[], &[("under", "/work/sub")]),
+            gp("file", &[], &[("root", "/work/sub/")]),
+            gp("sight", &[("under", "/work")], &[]),
+            gp("sight", &[("root", "/work/sub")], &[]),
+            gp("sight", &[("under", "*")], &[]),
+            gp("*", &[("under", "/work")], &[]),
+            gp("*", &[("under", "*")], &[]),
+            gp("mail", &[("folder", "Inbox")], &[]),
+            gp("mail", &[("folder", "Inbox")], &[("folder", "Receipts")]),
+            gp("mail", &[("under", "relative")], &[("under", "relative")]),
+        ];
+
+        for a in &corpus {
+            for b in &corpus {
+                let ab = a.meet(b);
+                let ba = b.meet(a);
+                assert_eq!(ab, ba, "meet must be commutative for {a:?} and {b:?}");
+                if let Some(m) = ab {
+                    assert!(
+                        a.covers(&m),
+                        "soundness violated: a={a:?} does not cover m={m:?} (from b={b:?})"
+                    );
+                    assert!(
+                        b.covers(&m),
+                        "soundness violated: b={b:?} does not cover m={m:?} (from a={a:?})"
+                    );
+                    assert_eq!(
+                        m.meet(&m).as_ref(),
+                        Some(&m),
+                        "meet result must be idempotent: {m:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

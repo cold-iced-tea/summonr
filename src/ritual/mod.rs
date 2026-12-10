@@ -370,11 +370,23 @@ pub fn root_is_under(root: &str, dir: &str) -> bool {
     }
 }
 
-/// The resource scope two grants share, or `None` when they do not overlap.
-/// `under` (on file and sight grants) meets `root` when the root lies under
-/// it, and the result names the root: the narrower scope wins.
-fn meet_on(
+/// Greatest lower bound (intersection) of two `on` or `into` scope maps, or
+/// `None` when they are disjoint (or contain an invalid directory `under`
+/// constraint on a directory-rooted `on` map).
+///
+/// For directory-rooted reagents (`file`, `sight`):
+/// - `root` and `under` are normalized via [`normalize_grant_path`].
+/// - When `is_on` is `true`, `under` is a directory subtree constraint checked
+///   via [`root_is_under`]; two `under` values meet at the deeper directory (or
+///   are disjoint), and `under` + `root` narrows to `root` when
+///   `root_is_under(root, under)` holds (disjoint otherwise).
+/// - When `is_on` is `false` (`into`), `root` and `under` require exact
+///   normalized equality.
+/// - Non-directory keys (and all keys on non-directory-rooted reagents)
+///   require exact equality.
+pub(crate) fn meet_scope_maps(
     reagent: &str,
+    is_on: bool,
     a: &BTreeMap<String, String>,
     b: &BTreeMap<String, String>,
 ) -> Option<BTreeMap<String, String>> {
@@ -388,20 +400,28 @@ fn meet_on(
                 }
             }
         }
-        let dirs: Vec<String> = [a.remove("under"), b.remove("under")].into_iter().flatten().collect();
-        match a.get("root").or(b.get("root")) {
-            // A root (equal on both sides, checked below) under every directory.
-            Some(r) => {
-                if !dirs.iter().all(|d| root_is_under(r, d)) {
-                    return None;
+        if is_on {
+            let dirs: Vec<String> = [a.remove("under"), b.remove("under")]
+                .into_iter()
+                .flatten()
+                .collect();
+            match a.get("root").or(b.get("root")) {
+                // A root (equal on both sides, checked below) under every directory.
+                Some(r) => {
+                    if !dirs.iter().all(|d| root_is_under(r, d)) {
+                        return None;
+                    }
                 }
-            }
-            // Only directories: the deeper one, if one contains the other.
-            None => {
-                if let Some(deepest) = dirs.iter().find(|d| dirs.iter().all(|o| root_is_under(d, o))) {
-                    a.insert("under".into(), deepest.clone());
-                } else if !dirs.is_empty() {
-                    return None;
+                // Only directories: the deeper one, if one contains the other.
+                None => {
+                    if let Some(deepest) = dirs
+                        .iter()
+                        .find(|d| dirs.iter().all(|o| root_is_under(d, o)))
+                    {
+                        a.insert("under".into(), deepest.clone());
+                    } else if !dirs.is_empty() {
+                        return None;
+                    }
                 }
             }
         }
@@ -420,30 +440,9 @@ pub fn intersect_grants(left: &[Grant], right: &[Grant]) -> Vec<Grant> {
             if a.reagent != b.reagent || a.action != b.action {
                 continue;
             }
-            let merge = |reagent: &str,
-                         a: &BTreeMap<String, String>,
-                         b: &BTreeMap<String, String>|
-             -> Option<BTreeMap<String, String>> {
-                let mut a = a.clone();
-                let mut b = b.clone();
-                if has_directory_roots(reagent) {
-                    for map in [&mut a, &mut b] {
-                        for key in ["root", "under"] {
-                            if let Some(val) = map.get_mut(key) {
-                                *val = normalize_grant_path(val);
-                            }
-                        }
-                    }
-                }
-                if a.iter().any(|(k, v)| b.get(k).is_some_and(|w| w != v)) {
-                    return None;
-                }
-                a.extend(b);
-                Some(a)
-            };
             if let (Some(on), Some(into)) = (
-                meet_on(&a.reagent, &a.on, &b.on),
-                merge(&a.reagent, &a.into, &b.into),
+                meet_scope_maps(&a.reagent, true, &a.on, &b.on),
+                meet_scope_maps(&a.reagent, false, &a.into, &b.into),
             ) {
                 let g = Grant {
                     reagent: a.reagent.clone(),
