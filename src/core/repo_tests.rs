@@ -211,7 +211,7 @@ fn land_branch_refuses_failing_tests_and_merges_nothing() {
 }
 
 /// Like cargo: a long build log on stderr, then the failure on stdout.
-pub(crate) const LOUD_FAILURE: &str = "i=0\nwhile [ $i -lt 40 ]; do echo \"   Compiling crate-$i v1.0.0 (a long line of build noise that pads the log out)\" >&2; i=$((i+1)); done\necho 'test widget::spins ... FAILED'\nexit 101\n";
+pub(crate) use summonr_test_support::LOUD_FAILURE;
 
 #[test]
 fn land_branch_reports_a_loud_test_failure() {

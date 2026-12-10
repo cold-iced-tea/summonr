@@ -13,7 +13,7 @@ const NON_NULL_TYPES: &[&str] = &["object", "array", "string", "boolean", "integ
 /// non-null supported type and `"null"` (in either order). Every other union
 /// (e.g. `["string", "integer"]`, three elements, `["null", "null"]`, unknown
 /// type names) is refused.
-pub(crate) fn parse_type(v: &Value) -> Result<(&str, bool), String> {
+pub fn parse_type(v: &Value) -> Result<(&str, bool), String> {
     if let Some(t) = v.as_str().filter(|t| NON_NULL_TYPES.contains(t) || *t == "null") {
         return Ok((t, false));
     }
@@ -23,7 +23,7 @@ pub(crate) fn parse_type(v: &Value) -> Result<(&str, bool), String> {
     Err("schema type must be a supported single type or [type, \"null\"]".into())
 }
 
-pub(crate) fn nullable_type_pair(types: &[Value]) -> Option<&str> {
+pub fn nullable_type_pair(types: &[Value]) -> Option<&str> {
     let [a, b] = types else { return None };
     match (a.as_str()?, b.as_str()?) {
         (t, "null") | ("null", t) if NON_NULL_TYPES.contains(&t) => Some(t),

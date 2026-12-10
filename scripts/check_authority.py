@@ -213,8 +213,13 @@ def scan_source(rel, text):
         if kind != "IDENT":
             continue
         cur_fn = fn_stack[-1][0] if fn_stack else "<module>"
-        in_test, in_principal = is_test_file or bool(test_depths), (rel == "src/core/principal.rs" or rel.startswith("src/core/principal/"))
-        in_decision_core = in_principal
+        in_test = is_test_file or bool(test_depths)
+        in_principal = (
+            rel == "src/core/principal.rs"
+            or rel.startswith("src/core/principal/")
+            or rel.startswith("crates/summonr-core/src/principal/")
+        )
+        in_decision_core = in_principal or rel.startswith("crates/summonr-authority/src/")
         prev, nxt = tok(idx - 1)[:2], window[1]
 
         if val == "org_allows" and nxt == ("PUNCT", "(") and prev != ("IDENT", "fn") and not in_principal:
@@ -236,7 +241,7 @@ def scan_source(rel, text):
             or (val in ("familiar_allowed_by_name", "allowed_of") and nxt == ("PUNCT", "(") and prev != ("IDENT", "fn"))
         ):
             hits.append((rel, cur_fn, "familiar_allowed", line))
-        elif not in_test and not in_principal and rel.startswith("src/core/") and (
+        elif not in_test and not in_principal and (rel.startswith("src/core/") or rel.startswith("crates/summonr-core/src/")) and (
             (val == "operator_role_by_name" and nxt == ("PUNCT", "(") and prev != ("IDENT", "fn"))
             or window[:5] in (
                 [("IDENT", "fs"), ("PUNCT", ":"), ("PUNCT", ":"), ("IDENT", "write"), ("PUNCT", "(")],
@@ -279,7 +284,9 @@ def main():
     if sys.argv[1:]:
         print(f"usage: {sys.argv[0]} [--self-test]", file=sys.stderr)
         sys.exit(2)
-    files = sorted((ROOT / "src").rglob("*.rs"))
+    files = sorted(
+        p for base in (ROOT / "src", ROOT / "crates") if base.exists() for p in base.rglob("*.rs")
+    )
     sources = [(p.relative_to(ROOT).as_posix(), p.read_text(encoding="utf-8")) for p in files]
     violations, stale, errors = evaluate(sources, ALLOWLIST)
     if errors or violations or stale:
@@ -346,6 +353,26 @@ def run_self_test():
     assert evaluate([("src/core/principal/authorize.rs", principal_ok)], []) == ([], [], [])
     v, _, _ = evaluate([("src/core/principal/authorize.rs", 'fn authorize_x(a: &str) -> bool { a.ends_with("(admin)") }')], [])
     assert len(v) == 1 and v[0][2] == "role_suffix", v
+
+    # Workspace crate enforcement: proto, core (including host_write), core/principal, and authority.
+    v, stale, err = evaluate([("crates/summonr-proto/src/x.rs", SELF_TEST_BANNED[0][2])], [])
+    assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-proto/src/x.rs", "handle", "org_allows"), v
+    v, stale, err = evaluate([("crates/summonr-core/src/h.rs", 'fn handle(p: &str) { let _ = std::fs::write(p, b"x"); }')], [])
+    assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-core/src/h.rs", "handle", "host_write"), v
+    v, stale, err = evaluate([("crates/summonr-core/src/h.rs", "impl Core { fn handle(&self) { let _ = self.operator_role_by_name(n); } }")], [])
+    assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-core/src/h.rs", "handle", "host_write"), v
+    assert evaluate([("crates/summonr-core/src/principal/authorize.rs", principal_ok)], []) == ([], [], [])
+    v, _, _ = evaluate([("crates/summonr-core/src/principal/authorize.rs", 'fn authorize_x(a: &str) -> bool { a.ends_with("(admin)") }')], [])
+    assert len(v) == 1 and v[0][2] == "role_suffix", v
+    authority_ok = "impl Auth { fn decide(&self) { let _ = Self::org_scope_allows(c, perm); let _ = self.org_chain_live(p); let _ = Self::org_chain_live_in(db, p); let _ = self.authorize_model(c, r, m); let _ = self.authorize_reagent(c, o, a); let _ = self.authorize_reagent_in_ritual(c, r, o, e, g, a); } }"
+    assert evaluate([("crates/summonr-authority/src/decide.rs", authority_ok)], []) == ([], [], [])
+    for pat, snippet in [
+        ("role_suffix", 'fn decide(a: &str) -> bool { a.ends_with("(admin)") }'),
+        ("geteuid", "fn decide() -> u32 { unsafe { libc::geteuid() } }"),
+        ("current_actor", "fn decide() { let _ = audit::current_actor(); }"),
+    ]:
+        v, stale, err = evaluate([("crates/summonr-authority/src/decide.rs", snippet)], [])
+        assert not stale and not err and len(v) == 1 and v[0][:3] == ("crates/summonr-authority/src/decide.rs", "decide", pat), (pat, v)
 
     # Exact count passes; extra banned call in an allowlisted function fails; count drop or disappearance fails as stale.
     allow1 = [("src/core/h.rs", "handle", "org_allows", 1, "ledgered test reason")]

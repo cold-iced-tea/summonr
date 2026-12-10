@@ -2,11 +2,10 @@
 //! capabilities. One binary: `summonr core` is the persistent core, and
 //! every other command is a thin client of its socket.
 
-mod window_design;
-mod ipc_frame;
+pub(crate) use summonr_proto::{cancel, ipc_frame, outcome, schema, window_design};
+
 mod attune;
 mod backend;
-mod cancel;
 mod cancellable_http;
 mod command_backend;
 mod cassette;
@@ -26,7 +25,6 @@ mod keys;
 mod link;
 mod listen;
 mod mcp;
-mod outcome;
 mod pact;
 mod presence;
 mod plan;
@@ -38,7 +36,6 @@ mod requests;
 mod rite;
 mod ritual;
 mod rpc;
-mod schema;
 mod scope;
 mod stdlib;
 mod store;
