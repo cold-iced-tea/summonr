@@ -478,7 +478,8 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
                             .map(String::from)
                             .unwrap_or_else(|| v.to_string());
                         let clipped = if rendered.len() > 140 {
-                            format!("{}…", &rendered[..rendered.floor_char_boundary(140)])
+                            let end = rendered.char_indices().take_while(|(i, _)| *i <= 140).last().map(|(i, _)| i).unwrap_or(0);
+                            format!("{}…", &rendered[..end])
                         } else {
                             rendered
                         };
@@ -584,7 +585,8 @@ fn format_petition_arguments(op: &str, args: &Value) -> String {
                 format!("{}/{}", root.trim_end_matches('/'), path)
             };
             let preview = if body.len() > 160 {
-                format!("{}…", &body[..body.floor_char_boundary(160)])
+                let end = body.char_indices().take_while(|(i, _)| *i <= 160).last().map(|(i, _)| i).unwrap_or(0);
+                format!("{}…", &body[..end])
             } else {
                 body.to_string()
             };
@@ -593,7 +595,8 @@ fn format_petition_arguments(op: &str, args: &Value) -> String {
     }
     let raw = args.to_string();
     if raw.len() > 240 {
-        format!("{}… ({} bytes)", &raw[..raw.floor_char_boundary(240)], raw.len())
+        let end = raw.char_indices().take_while(|(i, _)| *i <= 240).last().map(|(i, _)| i).unwrap_or(0);
+        format!("{}… ({} bytes)", &raw[..end], raw.len())
     } else {
         raw
     }
