@@ -3074,3 +3074,283 @@ fn hold_model_floor_leaves_cleanup_unheld_after_a_deterministic_failure() {
     assert_eq!(std::fs::read_to_string(dir.join("cleanup.txt")).unwrap(), "literal");
     assert_eq!(pending_petitions(&home), 0);
 }
+
+/// A model step that always abstains.
+fn abstain_ask() -> Value {
+    json!({"id": "ask", "model": {"prompt": "x", "abstain_if": "true"}})
+}
+
+fn abstain_call(child: &str, arguments: Value) -> Value {
+    json!({"id": "sub", "ritual": child, "version": 1, "arguments": arguments})
+}
+
+/// A ritual whose write has literal arguments, or the path it is given,
+/// under a `never` grant unless `hold` says otherwise.
+fn abstain_writer(home: &Home, name: &str, root: &str, path: Option<&str>, hold: &str, step: Value) {
+    let mut w = json!({"id": "w", "operation": "file.write_text",
+                       "arguments": {"root": root, "path": path.unwrap_or("${inputs.path}"), "text": "literal"}});
+    for (k, v) in step.as_object().unwrap() {
+        w[k] = v.clone();
+    }
+    let mut def = json!({
+        "ritual": name,
+        "reagents": {"file": {"select": ["write_text"]}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "mana": {"requests": 0},
+        "steps": [w]
+    });
+    if path.is_none() {
+        def["inputs"] = json!({"path": "string"});
+    }
+    home.inscribe_def(def, false);
+    home.grant_file_write(name, root, Some(hold));
+}
+
+/// A ritual under a `hold: never` grant on `root`, run to its end.
+fn abstain_flow_run(home: &Home, name: &str, root: &str, extra: Value) -> Value {
+    abstain_flow_run_held(home, name, root, "never", extra)
+}
+
+fn abstain_flow_run_held(home: &Home, name: &str, root: &str, hold: &str, extra: Value) -> Value {
+    let mut def = json!({
+        "ritual": name,
+        "model": "mock/keyword",
+        "reagents": {"file": {"select": ["write_text"]}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        def[k] = v.clone();
+    }
+    home.inscribe_def(def, false);
+    home.grant_file_write(name, root, Some(hold));
+    home.run_to_end(name, json!({}))
+}
+
+fn assert_denied(ended: &Value, what: &str) {
+    assert!(
+        ended.to_string().contains("an abstained result cannot authorize a write"),
+        "{what}: expected the abstention denial, got {ended}"
+    );
+}
+
+#[test]
+fn abstention_denies_writes_in_child_and_grandchild_rituals() {
+    let home = Home::new("");
+    let dir = home.root.join("abstain-child");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    abstain_writer(&home, "lit-write", root, Some("child.txt"), "never", json!({}));
+    home.inscribe_def(
+        json!({
+            "ritual": "lit-middle",
+            "reagents": {"file": {"select": ["write_text"]}},
+            "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+            "mana": {"requests": 0},
+            "steps": [abstain_call("lit-write", json!({}))]
+        }),
+        false,
+    );
+    home.grant_file_write("lit-middle", root, Some("never"));
+
+    for (parent, child) in [("abstain-then-child", "lit-write"), ("abstain-then-grandchild", "lit-middle")] {
+        let ended = abstain_flow_run(&home, parent, root, json!({"steps": [
+            abstain_ask(),
+            abstain_call(child, json!({})),
+        ]}));
+        assert!(!dir.join("child.txt").exists(), "{parent}: the write must not be applied");
+        assert_denied(&ended, parent);
+    }
+    assert_eq!(pending_petitions(&home), 0);
+}
+
+#[test]
+fn abstention_denies_child_writes_from_loop_items_fallbacks_and_cleanup() {
+    let home = Home::new("");
+    let dir = home.root.join("abstain-regions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    abstain_writer(&home, "path-write", root, None, "never", json!({}));
+
+    // Item `a` abstains before calling the child; item `b` does not, and
+    // its child still writes.
+    let ended = abstain_flow_run(&home, "item-abstains", root, json!({"steps": [
+        {"id": "loop", "each": "t in [\"a\", \"b\"]", "on_failure": "continue", "steps": [
+            {"id": "ask", "model": {"prompt": "x", "abstain_if": "t == 'a'"}},
+            abstain_call("path-write", json!({"path": "item-${t}.txt"})),
+        ]},
+    ]}));
+    assert!(!dir.join("item-a.txt").exists(), "a child called after its item abstained: {ended}");
+    assert_denied(&ended, "item-abstains");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("item-b.txt")).unwrap(),
+        "literal",
+        "a sibling item's abstention must not deny this item's child"
+    );
+
+    // A fallback in a frame that abstained, and a fallback that abstained.
+    for (name, steps) in [
+        ("fallback-after-abstain", json!([
+            abstain_ask(),
+            {"id": "parse", "operation": "data.parse_json", "arguments": {"text": "not json"},
+             "fallback": [abstain_call("path-write", json!({"path": "fallback-after-abstain.txt"}))]},
+        ])),
+        ("abstain-in-fallback", json!([
+            {"id": "parse", "operation": "data.parse_json", "arguments": {"text": "not json"},
+             "fallback": [abstain_ask(), abstain_call("path-write", json!({"path": "abstain-in-fallback.txt"}))]},
+        ])),
+    ] {
+        let ended = abstain_flow_run(&home, name, root, json!({"steps": steps}));
+        assert!(!dir.join(format!("{name}.txt")).exists(), "{name}: {ended}");
+        assert_denied(&ended, name);
+    }
+
+    // Cleanup after a body that abstained.
+    let ended = abstain_flow_run(&home, "finally-after-abstain", root, json!({
+        "steps": [abstain_ask()],
+        "finally": [abstain_call("path-write", json!({"path": "finally.txt"}))]
+    }));
+    assert!(!dir.join("finally.txt").exists(), "cleanup child after an abstention: {ended}");
+    assert_denied(&ended, "finally-after-abstain");
+    assert_eq!(pending_petitions(&home), 0);
+}
+
+#[test]
+fn abstention_denies_held_child_writes_without_a_petition() {
+    let home = Home::new("");
+    let dir = home.root.join("abstain-held");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    // One write is held by the floor of the grant the run uses (the
+    // caller's), the other by `hold: true`.
+    abstain_writer(&home, "floor-write", root, Some("floor.txt"), "always", json!({}));
+    abstain_writer(&home, "step-held-write", root, Some("step.txt"), "never", json!({"hold": true}));
+
+    for (child, floor) in [("floor-write", "always"), ("step-held-write", "never")] {
+        let parent = format!("abstain-then-{child}");
+        let ended = abstain_flow_run_held(&home, &parent, root, floor, json!({"steps": [
+            abstain_ask(),
+            abstain_call(child, json!({})),
+        ]}));
+        assert_denied(&ended, &parent);
+        assert_eq!(pending_petitions(&home), 0, "{parent}: no petition may be filed");
+    }
+    assert!(!dir.join("floor.txt").exists() && !dir.join("step.txt").exists());
+}
+
+#[test]
+fn abstention_denies_child_writes_in_parallel_loops() {
+    let home = Home::new("");
+    let dir = home.root.join("abstain-parallel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    abstain_writer(&home, "path-write", root, None, "never", json!({}));
+    let loop_of = |prefix: &str, body: Value| {
+        json!({"id": "loop", "each": "t in [\"1\", \"2\", \"3\"]", "parallel": 2, "steps": [body]})
+            .to_string()
+            .replace("PREFIX", prefix)
+            .parse::<Value>()
+            .unwrap()
+    };
+    // Children whose own parallel loop writes, directly or through a grandchild.
+    for (child, body) in [
+        ("par-direct", json!({"id": "w", "operation": "file.write_text",
+                              "arguments": {"root": root, "path": "PREFIX-${t}.txt", "text": "literal"}})),
+        ("par-nested", abstain_call("path-write", json!({"path": "PREFIX-${t}.txt"}))),
+    ] {
+        home.inscribe_def(
+            json!({
+                "ritual": child,
+                "reagents": {"file": {"select": ["write_text"]}},
+                "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+                "mana": {"requests": 0},
+                "steps": [loop_of(child, body)]
+            }),
+            false,
+        );
+        home.grant_file_write(child, root, Some("never"));
+        let parent = format!("abstain-then-{child}");
+        let ended = abstain_flow_run(&home, &parent, root, json!({"steps": [
+            abstain_ask(),
+            abstain_call(child, json!({})),
+        ]}));
+        assert_denied(&ended, &parent);
+    }
+    // A parallel loop in the abstaining frame itself, calling a child.
+    let ended = abstain_flow_run(&home, "abstain-then-par-loop", root, json!({"steps": [
+        abstain_ask(),
+        loop_of("par-loop", abstain_call("path-write", json!({"path": "PREFIX-${t}.txt"}))),
+    ]}));
+    assert_denied(&ended, "abstain-then-par-loop");
+    let written: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(written.is_empty(), "no parallel worker may write after an abstention: {written:?}");
+}
+
+#[test]
+fn abstention_leaves_child_writes_before_it_or_without_it_and_pure_children() {
+    let home = Home::new("");
+    let dir = home.root.join("abstain-unchanged");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    abstain_writer(&home, "path-write", root, None, "never", json!({}));
+    home.inscribe_def(
+        json!({
+            "ritual": "pure-child",
+            "mana": {"requests": 0},
+            "steps": [{"id": "v", "operation": "data.trim", "arguments": {"text": " fixed "}}],
+            "return": {"value": "${steps.v.output}"}
+        }),
+        false,
+    );
+
+    // Called before the abstaining step: writes as today.
+    let ended = abstain_flow_run(&home, "child-then-abstain", root, json!({"steps": [
+        abstain_call("path-write", json!({"path": "before.txt"})),
+        abstain_ask(),
+    ]}));
+    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("before.txt")).unwrap(), "literal");
+
+    // Nothing abstained: writes as today.
+    let ended = abstain_flow_run(&home, "no-abstain", root, json!({"steps": [
+        {"id": "ask", "model": {"prompt": "x", "abstain_if": "false"}},
+        abstain_call("path-write", json!({"path": "plain.txt"})),
+    ]}));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(std::fs::read_to_string(dir.join("plain.txt")).unwrap(), "literal");
+
+    // Pure steps in a child still run after an abstention.
+    let ended = abstain_flow_run(&home, "abstain-then-pure", root, json!({
+        "steps": [abstain_ask(), abstain_call("pure-child", json!({}))],
+        "return": {"value": "${steps.sub.output.value}"}
+    }));
+    assert_eq!(ended["outcome"], "abstained", "{ended}");
+    assert!(ended.to_string().contains("fixed"), "{ended}");
+    assert_eq!(pending_petitions(&home), 0);
+}
+
+#[test]
+fn abstention_denies_child_writes_after_revive() {
+    let home = Home::new("");
+    let dir = home.root.join("abstain-revive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    abstain_writer(&home, "lit-write", root, Some("revived.txt"), "never", json!({}));
+
+    // The loop's second item exhausts the first run; the revived run
+    // restores the abstained `ask` from a checkpoint and finishes the loop.
+    let first = abstain_flow_run(&home, "abstain-revive", root, json!({
+        "mana": {"items": 1, "time": "10s"},
+        "steps": [
+            abstain_ask(),
+            {"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
+                {"id": "v", "operation": "data.trim", "arguments": {"text": "${t}"}}]},
+            abstain_call("lit-write", json!({})),
+        ]
+    }));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = home.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = home.wait_run(revived["summon"].as_str().unwrap());
+    assert!(!dir.join("revived.txt").exists(), "a restored abstention must still deny: {done}");
+    assert_denied(&done, "revived");
+    assert_eq!(pending_petitions(&home), 0);
+}

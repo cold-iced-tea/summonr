@@ -1002,6 +1002,7 @@ impl Core {
                     inputs: inputs.clone(),
                     frames: vec![],
                     input_tainted: HashSet::new(),
+                    caller_abstained: false,
                 };
                 let raw = Value::Object(step.arguments.clone().unwrap_or_default().into_iter().collect());
                 let args = ritual::render_value(&raw, &scope).ok()?;
