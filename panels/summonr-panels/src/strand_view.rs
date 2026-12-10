@@ -476,15 +476,18 @@ impl StrandView {
             .collect();
 
         let mut col = div()
+            .id("strand-rail")
             .w(px(390.0))
             .h_full()
             .flex()
             .flex_col()
+            .overflow_y_scroll()
             .border_l_1()
             .border_color(rgb(Ink::Rule.hex()))
             .bg(rgb(Ink::Panel.hex()))
-            .p_4()
-            .gap_4();
+            .px_5()
+            .py_5()
+            .gap_5();
 
         // 1. Selected bead or outpost evidence
         let mut sel_box = div()
@@ -532,12 +535,13 @@ impl StrandView {
                         )
                         .child(
                             div()
-                                .p_2()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(rgb(Ink::Rule.hex()))
+                                .p_3()
+                                .bg(rgb(Ink::Paper.hex()))
+                                .border_l_2()
+                                .border_color(rgb(Ink::Violet.hex()))
                                 .font_family(fonts.mono.clone())
                                 .text_size(px(11.0))
+                                .line_height(px(17.0))
                                 .text_color(rgb(Ink::Ink2.hex()))
                                 .child(b.detail.clone()),
                         );

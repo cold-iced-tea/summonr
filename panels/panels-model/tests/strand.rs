@@ -134,3 +134,29 @@ fn navigation_helpers_find_failures_knots_and_effects() {
     assert_eq!(strand.next_effect_bead(None), Some(1));
     assert_eq!(strand.next_effect_bead(Some(1)), Some(7));
 }
+
+#[test]
+fn parses_nested_logs_events_skips_intents_and_bundles_code_ops() {
+    let record = json!({
+        "ok": true,
+        "data": { "id": "s-99", "ritual": "marbas-prove", "status": "ended", "outcome": "returned" }
+    });
+    let logs = json!({
+        "ok": true,
+        "data": {
+            "summon": "s-99",
+            "events": [
+                { "seq": 1, "ts": 1000, "kind": "summon.start", "text": "invoked", "data": {} },
+                { "seq": 2, "ts": 1010, "kind": "op.intent", "text": "dispatch", "data": { "step": "a" } },
+                { "seq": 3, "ts": 1020, "kind": "op", "text": "a", "data": { "step": "a", "operation": "data.count" } },
+                { "seq": 4, "ts": 1030, "kind": "op", "text": "b", "data": { "step": "b", "operation": "data.clamp" } },
+                { "seq": 5, "ts": 1040, "kind": "op", "text": "c", "data": { "step": "c", "operation": "data.slice" } },
+                { "seq": 6, "ts": 1100, "kind": "summon.end", "text": "done", "data": {} }
+            ]
+        }
+    });
+    let strand = build_strand(&record, &logs);
+    assert_eq!(strand.beads.len(), 3); // Root + bundled code ops (x3) + Tip
+    assert_eq!(strand.beads[1].kind, BeadKind::Bundle);
+    assert_eq!(strand.beads[1].bundle_count, Some(3));
+}

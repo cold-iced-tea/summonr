@@ -1,5 +1,6 @@
 use crate::paint::PanelFonts;
 use gpui::{prelude::*, *};
+use panels_model::art::seal_with_initial;
 use panels_model::nucleus::Ink;
 use panels_model::petitions::{
     build_inbox, decide_petition, decide_proposal, demo_inbox, fetch_inbox_envelopes, format_age,
@@ -19,6 +20,73 @@ fn ink_rgba(ink: Ink, alpha: f32) -> Rgba {
         a: alpha,
         ..rgb(ink.hex())
     }
+}
+
+fn render_seal(name: &str, ink: Ink, fonts: &PanelFonts) -> impl IntoElement {
+    let initial = name
+        .chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .unwrap_or('S')
+        .to_ascii_uppercase();
+    let lines = seal_with_initial(None, initial);
+    div()
+        .flex()
+        .flex_col()
+        .px_2()
+        .py_1()
+        .bg(rgb(Ink::Panel.hex()))
+        .border_1()
+        .border_color(rgb(Ink::Rule.hex()))
+        .rounded_sm()
+        .font_family(fonts.mono.clone())
+        .text_size(px(10.0))
+        .line_height(px(12.0))
+        .text_color(rgb(ink.hex()))
+        .children(lines.into_iter().map(|row| div().child(row)))
+}
+
+fn render_code_block(text: &str, fonts: &PanelFonts) -> impl IntoElement {
+    let mut box_el = div()
+        .flex()
+        .flex_col()
+        .bg(rgb(Ink::Paper.hex()))
+        .border_l_2()
+        .border_color(rgb(Ink::Rule.hex()))
+        .px_3()
+        .py_2()
+        .font_family(fonts.mono.clone())
+        .text_size(px(12.0))
+        .line_height(px(18.0));
+
+    for (i, raw_line) in text.lines().take(120).enumerate() {
+        let trimmed = raw_line.trim_start();
+        let line_color = if trimmed.starts_with('#') {
+            Ink::Faint
+        } else if trimmed.contains("hold: model") || trimmed.contains("model:") {
+            Ink::Violet
+        } else if trimmed.starts_with("ritual:") || trimmed.starts_with("version:") || trimmed.starts_with("op:") {
+            Ink::Apricot
+        } else {
+            Ink::Ink2
+        };
+        box_el = box_el.child(
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(24.0))
+                        .text_color(rgb(Ink::Faint.hex()))
+                        .child(format!("{:>2}", i + 1)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(line_color.hex()))
+                        .child(raw_line.to_string()),
+                ),
+        );
+    }
+    box_el
 }
 
 pub struct PetitionsView {
@@ -487,13 +555,16 @@ impl PetitionsView {
     fn render_list(&self, fonts: &PanelFonts, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
         let mut list = div()
-            .w(px(380.0))
+            .id("inbox-list")
+            .w(px(390.0))
             .h_full()
             .flex()
             .flex_col()
+            .overflow_y_scroll()
+            .bg(rgb(Ink::Panel.hex()))
             .border_r_1()
             .border_color(rgb(Ink::Rule.hex()))
-            .p_3()
+            .p_4()
             .gap_2();
 
         match self.tab {
@@ -702,12 +773,14 @@ impl PetitionsView {
 
     fn render_detail(&self, fonts: &PanelFonts, cx: &mut Context<Self>) -> impl IntoElement {
         let mut pane = div()
+            .id("inbox-detail")
             .flex_1()
             .h_full()
             .flex()
             .flex_col()
+            .overflow_y_scroll()
             .p_6()
-            .gap_4();
+            .gap_5();
 
         match self.tab {
             InboxTab::Petitions => {
@@ -729,24 +802,39 @@ impl PetitionsView {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(render_seal(
+                                        &p.ritual,
+                                        if p.is_model_held {
+                                            Ink::Violet
+                                        } else {
+                                            Ink::Apricot
+                                        },
+                                        fonts,
+                                    ))
                                     .child(
                                         div()
-                                            .font_family(fonts.display.clone())
-                                            .text_size(px(22.0))
-                                            .text_color(rgb(Ink::Ink.hex()))
-                                            .child(format!("{} · {}", p.ritual, p.operation)),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(fonts.mono.clone())
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(Ink::Dim.hex()))
-                                            .child(format!(
-                                                "petition {} · run {} · step {} · effect {}",
-                                                p.id, p.summon, p.step, p.effect
-                                            )),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_family(fonts.display.clone())
+                                                    .text_size(px(24.0))
+                                                    .text_color(rgb(Ink::Ink.hex()))
+                                                    .child(format!("{} · {}", p.ritual, p.operation)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(fonts.mono.clone())
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(Ink::Dim.hex()))
+                                                    .child(format!(
+                                                        "petition {} · run {} · step {} · effect {}",
+                                                        p.id, p.summon, p.step, p.effect
+                                                    )),
+                                            ),
                                     ),
                             )
                             .when(p.is_model_held, |el| {
@@ -811,27 +899,22 @@ impl PetitionsView {
                     })
                     .child(
                         div()
-                            .p_3()
+                            .p_4()
                             .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(Ink::Rule.hex()))
+                            .bg(rgb(Ink::Panel.hex()))
+                            .border_l_2()
+                            .border_color(rgb(Ink::Apricot.hex()))
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_2()
                             .child(
                                 div()
                                     .font_family(fonts.small_caps.clone())
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(rgb(Ink::Dim.hex()))
                                     .child("ARGUMENTS"),
                             )
-                            .child(
-                                div()
-                                    .font_family(fonts.mono.clone())
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(Ink::Ink.hex()))
-                                    .child(p.arguments_pretty.clone()),
-                            ),
+                            .child(render_code_block(&p.arguments_pretty, fonts)),
                     )
                     .child(
                         div()
@@ -920,24 +1003,39 @@ impl PetitionsView {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(render_seal(
+                                        &p.name,
+                                        if p.crystallized {
+                                            Ink::Violet
+                                        } else {
+                                            Ink::Ink2
+                                        },
+                                        fonts,
+                                    ))
                                     .child(
                                         div()
-                                            .font_family(fonts.display.clone())
-                                            .text_size(px(22.0))
-                                            .text_color(rgb(Ink::Ink.hex()))
-                                            .child(p.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(fonts.mono.clone())
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(Ink::Dim.hex()))
-                                            .child(format!(
-                                                "proposal {} · by {} · hash {}",
-                                                p.id, p.submitter, p.hash
-                                            )),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_family(fonts.display.clone())
+                                                    .text_size(px(24.0))
+                                                    .text_color(rgb(Ink::Ink.hex()))
+                                                    .child(p.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(fonts.mono.clone())
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(Ink::Dim.hex()))
+                                                    .child(format!(
+                                                        "proposal {} · by {} · hash {}",
+                                                        p.id, p.submitter, p.hash
+                                                    )),
+                                            ),
                                     ),
                             )
                             .when(p.crystallized, |el| {
@@ -995,31 +1093,27 @@ impl PetitionsView {
                     })
                     .child(
                         div()
-                            .p_3()
+                            .p_4()
                             .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(Ink::Rule.hex()))
+                            .bg(rgb(Ink::Panel.hex()))
+                            .border_l_2()
+                            .border_color(rgb(Ink::Violet.hex()))
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_2()
                             .child(
                                 div()
                                     .font_family(fonts.small_caps.clone())
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(rgb(Ink::Dim.hex()))
                                     .child("RITUAL DEFINITION"),
                             )
-                            .child(
-                                div()
-                                    .font_family(fonts.mono.clone())
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(Ink::Ink.hex()))
-                                    .child(
-                                        p.definition
-                                            .clone()
-                                            .unwrap_or_else(|| "(definition not loaded)".into()),
-                                    ),
-                            ),
+                            .child(render_code_block(
+                                p.definition
+                                    .as_deref()
+                                    .unwrap_or("(definition not loaded)"),
+                                fonts,
+                            )),
                     )
                     .child(
                         div()

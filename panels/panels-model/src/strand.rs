@@ -1,5 +1,5 @@
 use crate::nucleus::{Drawing, Font, Ink};
-use crate::space::{project, Camera, LOOK_Y};
+use crate::space::{project, Camera, LOOK_Y, PLAIN_Y};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -258,8 +258,9 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
         .as_bool()
         .or_else(|| epitaph_hash.as_ref().map(|_| true));
 
-    let events: Vec<&Value> = logs_env["data"]
+    let events: Vec<&Value> = logs_env["data"]["events"]
         .as_array()
+        .or_else(|| logs_env["data"].as_array())
         .or_else(|| rec["events"].as_array())
         .map(|a| a.iter().collect())
         .unwrap_or_default();
@@ -276,6 +277,9 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
         let seq = ev["seq"].as_u64().unwrap_or(beads.len() as u64 + 1);
         let ts = ev["ts"].as_i64().unwrap_or(0);
         let kind_str = ev["kind"].as_str().unwrap_or("step");
+        if kind_str == "op.intent" {
+            continue;
+        }
         let text = ev["text"].as_str().unwrap_or("").to_string();
         let data = &ev["data"];
         let dt = prev_ts
@@ -325,6 +329,28 @@ pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
                     last.duration_ms = last.duration_ms.saturating_add(duration_ms);
                     last.tokens = last.tokens.saturating_add(tokens);
                     last.failed = failed;
+                    continue;
+                }
+            }
+        }
+
+        // Collapse consecutive routine pure code/data ops into a single Bundle bead.
+        let has_outpost = infer_outpost_target(data).is_some();
+        if bead_kind == BeadKind::Code && !failed && !has_outpost {
+            if let Some(last) = beads.last_mut() {
+                if matches!(last.kind, BeadKind::Code | BeadKind::Bundle)
+                    && !last.failed
+                    && !tethers.iter().any(|t| t.bead_id == last.id)
+                {
+                    let n = last.bundle_count.unwrap_or(1) + 1;
+                    last.kind = BeadKind::Bundle;
+                    last.bundle_count = Some(n);
+                    last.duration_ms = last.duration_ms.saturating_add(duration_ms);
+                    last.tokens = last.tokens.saturating_add(tokens);
+                    last.label = format!("code ops ×{n}");
+                    if last.detail.len() < 1200 {
+                        last.detail.push_str(&format!("\n• #{seq} {step}"));
+                    }
                     continue;
                 }
             }
@@ -760,6 +786,42 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
         .max()
         .unwrap_or(1);
 
+    // 0. Subtle 3D graveyard shore grid below the strand (grounds depth & camera motion).
+    let shore_alpha = if frame.scan.is_some() { 0.12 } else { 0.24 };
+    let grid_x = [-1200.0_f32, -800.0, -400.0, 0.0, 400.0, 800.0, 1200.0];
+    let grid_z = [-900.0_f32, -600.0, -300.0, 0.0, 300.0, 600.0, 900.0];
+    let mut shore_drawings = Vec::new();
+    for &gx in &grid_x {
+        let p0 = project(camera, [gx, PLAIN_Y, -900.0], frame.w, frame.h);
+        let p1 = project(camera, [gx, PLAIN_Y, 900.0], frame.w, frame.h);
+        shore_drawings.push(Drawing::Path {
+            points: vec![[p0.x, p0.y], [p1.x, p1.y]],
+            ink: Ink::Rule,
+            alpha: 0.75,
+            width: 0.9,
+            dash: None,
+        });
+    }
+    for &gz in &grid_z {
+        let p0 = project(camera, [-1200.0, PLAIN_Y, gz], frame.w, frame.h);
+        let p1 = project(camera, [1200.0, PLAIN_Y, gz], frame.w, frame.h);
+        shore_drawings.push(Drawing::Path {
+            points: vec![[p0.x, p0.y], [p1.x, p1.y]],
+            ink: Ink::Rule,
+            alpha: 0.75,
+            width: 0.9,
+            dash: None,
+        });
+    }
+    items.push(StrandItem {
+        target: None,
+        depth: 10_000.0,
+        alpha: shore_alpha,
+        centre: [frame.w * 0.5, frame.h * 0.85],
+        hit_radius: 0.0,
+        drawings: shore_drawings,
+    });
+
     // 1. Place main-strand beads on a gentle 3D catenary curve (earlier further back in Z).
     let mut positions: HashMap<usize, [f32; 3]> = HashMap::new();
     for (idx, &bead_id) in main_ids.iter().enumerate() {
@@ -880,27 +942,44 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
 
         // Failure fray: 3 split fibres!
         if b_bead.failed {
-            for &(oy, oz) in &[(60.0, 38.0), (0.0, 0.0), (-60.0, -38.0)] {
+            for &(oy, oz) in &[(72.0, 44.0), (0.0, 0.0), (-72.0, -44.0)] {
                 let (fpts, _) = sample_catenary(oy, oz);
                 drawings.push(Drawing::Path {
                     points: fpts,
                     ink: Ink::Rubric,
-                    alpha: 0.9,
-                    width: 1.3,
+                    alpha: 0.92,
+                    width: 1.5,
                     dash: None,
                 });
             }
         } else {
+            // Soft ambient halo underlay + core weighted cord + delicate companion braided fibre.
+            let (glow_pts, _) = sample_catenary(0.0, 0.0);
+            drawings.push(Drawing::Path {
+                points: glow_pts,
+                ink,
+                alpha: 0.16,
+                width: width + 6.5,
+                dash: None,
+            });
             drawings.push(Drawing::Path {
                 points: pts,
                 ink,
-                alpha: 0.9,
+                alpha: 0.92,
                 width,
                 dash: if b_bead.simulated {
                     Some([5.0, 4.0])
                 } else {
                     None
                 },
+            });
+            let (braid_pts, _) = sample_catenary(18.0, -14.0);
+            drawings.push(Drawing::Path {
+                points: braid_pts,
+                ink,
+                alpha: 0.35,
+                width: 0.9,
+                dash: Some([2.0, 4.0]),
             });
         }
 
@@ -1009,16 +1088,35 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
     for outpost in &strand.outposts {
         let pos = outpost_positions[&outpost.id];
         let proj = project(camera, pos, frame.w, frame.h);
+        let floor_proj = project(camera, [pos[0], PLAIN_Y, pos[2]], frame.w, frame.h);
         let mut drawings = vec![
+            // Vertical drop-tether anchoring the outpost beacon to the shore plain.
+            Drawing::Path {
+                points: vec![[proj.x, proj.y], [floor_proj.x, floor_proj.y]],
+                ink: Ink::Faint,
+                alpha: 0.45,
+                width: 1.0,
+                dash: Some([2.0, 4.0]),
+            },
+            Drawing::Dot {
+                at: [floor_proj.x, floor_proj.y],
+                radius: 2.2,
+                ink: Ink::Faint,
+            },
+            Drawing::Dot {
+                at: [proj.x, proj.y],
+                radius: 10.0,
+                ink: Ink::VioletDeep,
+            },
             Drawing::Dot {
                 at: [proj.x, proj.y],
                 radius: 4.5,
                 ink: Ink::Apricot,
             },
             Drawing::Text {
-                at: [proj.x, proj.y + 18.0],
+                at: [proj.x, proj.y + 20.0],
                 text: format!("[{}] {}", outpost.kind, outpost.target),
-                ink: Ink::Dim,
+                ink: Ink::Ink2,
                 font: Font::Mono,
                 size: 11.0,
                 centered: true,
@@ -1094,17 +1192,24 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             });
         }
 
-        // Waiting knot pulse halo.
-        let pulse_r = if bead.waiting && !frame.reduced_motion {
-            7.0 + 2.5 * (frame.t * 2.4).sin().abs()
-        } else {
-            6.0
-        };
-        if bead.waiting {
+        // Soft luminous backdrop behind key beads (Model, Knot, Failed, Root, Tip).
+        if bead.failed || matches!(bead.kind, BeadKind::Model | BeadKind::Knot | BeadKind::Root | BeadKind::Tip | BeadKind::Bundle) {
+            let halo_ink = if bead.failed {
+                Ink::Rubric
+            } else if bead.waiting {
+                Ink::Apricot
+            } else {
+                Ink::VioletDeep
+            };
+            let halo_r = if bead.waiting && !frame.reduced_motion {
+                13.0 + 3.0 * (frame.t * 2.4).sin().abs()
+            } else {
+                12.0
+            };
             drawings.push(Drawing::Dot {
                 at: [proj.x, proj.y],
-                radius: pulse_r,
-                ink: Ink::Apricot,
+                radius: halo_r,
+                ink: halo_ink,
             });
         }
 
@@ -1117,25 +1222,35 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             centered: true,
         });
 
-        let tag = if let Some(n) = bead.bundle_count {
-            format!("{} ×{n}", bead.step)
-        } else {
-            bead.step.clone()
-        };
-        drawings.push(Drawing::Text {
-            at: [proj.x, proj.y - glyph_size * 0.75],
-            text: tag,
-            ink: if bead.failed {
-                Ink::Rubric
-            } else if bead.waiting {
-                Ink::Apricot
+        let show_label = n_main <= 14
+            || bead.failed
+            || bead.waiting
+            || bead.outlier
+            || matches!(
+                bead.kind,
+                BeadKind::Root | BeadKind::Tip | BeadKind::Model | BeadKind::Knot | BeadKind::Bundle
+            );
+        if show_label {
+            let tag = if let Some(n) = bead.bundle_count {
+                format!("{} ×{n}", bead.step)
             } else {
-                Ink::Ink
-            },
-            font: Font::Mono,
-            size: 11.0,
-            centered: true,
-        });
+                bead.step.clone()
+            };
+            drawings.push(Drawing::Text {
+                at: [proj.x, proj.y - glyph_size * 0.85],
+                text: tag,
+                ink: if bead.failed {
+                    Ink::Rubric
+                } else if bead.waiting {
+                    Ink::Apricot
+                } else {
+                    Ink::Ink
+                },
+                font: Font::Mono,
+                size: 11.0,
+                centered: true,
+            });
+        }
 
         items.push(StrandItem {
             target: Some(StrandTarget::Bead(bead.id)),
