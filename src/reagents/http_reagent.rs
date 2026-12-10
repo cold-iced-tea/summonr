@@ -292,26 +292,25 @@ impl Reagent for Http {
         })
     }
     fn schema(&self, name: &str) -> Option<Value> {
-        let mut props = json!({"url":{"type":"string","minLength":1,"maxLength":8192},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576},"timeout_ms":{"type":"integer","minimum":1,"maximum":30000}});
+        let mut props = vec![
+            ("url", json!({"type":"string","minLength":1,"maxLength":8192})),
+            ("max_bytes", json!({"type":"integer","minimum":1,"maximum":1048576})),
+            ("timeout_ms", json!({"type":"integer","minimum":1,"maximum":30000})),
+        ];
         match name {
             "get_text" => {}
-            "get_json" => {
-                props["schema"] = json!({"type":"object"});
-            }
-            "post" | "put" | "patch" => {
-                props["body"] = json!({});
-                props["headers"] = json!({"type":"object"});
-                props["auth"] = json!({"type":"string","minLength":1,"maxLength":64});
-                props["idempotency_key"] = json!({"type":"string","minLength":1,"maxLength":200});
-            }
-            "delete" => {
-                props["headers"] = json!({"type":"object"});
-                props["auth"] = json!({"type":"string","minLength":1,"maxLength":64});
-                props["idempotency_key"] = json!({"type":"string","minLength":1,"maxLength":200});
+            "get_json" => props.push(("schema", json!({"type":"object"}))),
+            "post" | "put" | "patch" | "delete" => {
+                if name != "delete" {
+                    props.push(("body", json!({})));
+                }
+                props.push(("headers", json!({"type":"object"})));
+                props.push(("auth", json!({"type":"string","minLength":1,"maxLength":64})));
+                props.push(("idempotency_key", json!({"type":"string","minLength":1,"maxLength":200})));
             }
             _ => return None,
         }
-        Some(json!({"type":"object","properties":props,"required":["url"],"additionalProperties":false}))
+        Some(reagent::object_schema(&props, &["url"]))
     }
     fn authorize(
         &self,
@@ -371,7 +370,6 @@ impl Reagent for Http {
         self.authorize(mail_root, name, args, auth)?;
         // The same parse `authorize` just accepted; the request uses it.
         let u = request_url(args)?;
-        let pinned_addrs = resolve_egress(auth.config, &u)?;
         let is_write = matches!(name, "post" | "put" | "patch" | "delete");
         if is_write {
             if let Some(want) = auth.expected_digest {
@@ -382,36 +380,21 @@ impl Reagent for Http {
                 )?;
             }
         }
-        let mut timeout = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000));
-        if let Some(d) = auth.deadline {
-            timeout = timeout.min(d.saturating_duration_since(Instant::now()));
-        }
-        if timeout.is_zero() {
-            return Err(Fail::Exhausted("HTTP deadline".into()));
-        }
-        let deadline = Instant::now() + timeout;
-        let mut builder = ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .redirects(0)
-            .timeout(timeout);
-        if let Some(addrs) = pinned_addrs {
-            builder = builder.resolver(PinnedResolver(addrs));
-        }
-        let agent = builder.build();
+        let prep = build_agent_and_auth(auth.config, &u, args, auth.deadline)?;
+        let deadline = Instant::now() + prep.timeout;
         let mut req = match name {
-            "get_text" | "get_json" => agent
+            "get_text" | "get_json" => prep
+                .agent
                 .get(u.as_str())
                 .set("Accept", "text/plain, application/json, text/*;q=0.9"),
-            "post" => agent.post(u.as_str()),
-            "put" => agent.put(u.as_str()),
-            "patch" => agent.patch(u.as_str()),
-            "delete" => agent.delete(u.as_str()),
+            "post" => prep.agent.post(u.as_str()),
+            "put" => prep.agent.put(u.as_str()),
+            "patch" => prep.agent.patch(u.as_str()),
+            "delete" => prep.agent.delete(u.as_str()),
             other => return Err(Fail::Failed(format!("reagent `http` has no tool `{other}`"))),
         };
-        if let Some(auth_name) = args.get("auth").and_then(Value::as_str) {
-            let entry = &auth.config.expect("authorize checked config").http_auth[auth_name];
-            let token = std::env::var(&entry.token_env).unwrap_or_default();
-            req = req.set(&entry.header, &format!("{}{}", entry.prefix, token));
+        if let Some((header, value)) = &prep.auth_header {
+            req = req.set(header, value);
         }
         if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
             for (k, v) in hdrs {
@@ -443,25 +426,7 @@ impl Reagent for Http {
         let content_type = response.header("Content-Type").unwrap_or("").to_string();
         let max = args["max_bytes"].as_u64().unwrap_or(1048576) as usize;
         let mut body = response.into_reader();
-        let mut data = Vec::new();
-        let mut chunk = [0; 8192];
-        loop {
-            if Instant::now() >= deadline {
-                return Err(Fail::Exhausted("HTTP deadline".into()));
-            }
-            let n = body
-                .read(&mut chunk)
-                .map_err(|e| Fail::Failed(format!("HTTP body read failed: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            if data.len() + n > max {
-                return Err(Fail::Exhausted(
-                    "HTTP body exceeds max_bytes; no partial text returned".into(),
-                ));
-            }
-            data.extend_from_slice(&chunk[..n]);
-        }
+        let data = crate::file_reagent::read_bounded_stream(&mut body, max, Some(deadline), "HTTP body")?;
         let hash = crate::util::sha256_hex(&data);
         let bytes = data.len();
         let text = String::from_utf8(data)
@@ -493,13 +458,20 @@ impl Reagent for Http {
     }
 }
 
-pub fn target_digest(
+struct PreparedHttp {
+    agent: ureq::Agent,
+    auth_header: Option<(String, String)>,
+    timeout: Duration,
+    clamped_by_deadline: bool,
+}
+
+fn build_agent_and_auth(
     cfg: Option<&crate::util::Config>,
+    u: &url::Url,
     args: &Value,
     deadline: Option<Instant>,
-) -> Result<Option<String>, Fail> {
-    let u = request_url(args)?;
-    let pinned_addrs = resolve_egress(cfg, &u)?;
+) -> Result<PreparedHttp, Fail> {
+    let pinned_addrs = resolve_egress(cfg, u)?;
     let mut timeout = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(5000));
     let mut clamped_by_deadline = false;
     if let Some(d) = deadline {
@@ -519,19 +491,34 @@ pub fn target_digest(
     if let Some(addrs) = pinned_addrs {
         builder = builder.resolver(PinnedResolver(addrs));
     }
-    let agent = builder.build();
-    let mut req = agent.get(u.as_str());
-    if let Some(auth_name) = args.get("auth").and_then(Value::as_str) {
-        if let Some(entry) = cfg.and_then(|c| c.http_auth.get(auth_name)) {
-            if entry.origin == u.origin().ascii_serialization() {
-                if let Ok(token) = std::env::var(&entry.token_env) {
-                    if !token.trim().is_empty() {
-                        req = req.set(&entry.header, &format!("{}{}", entry.prefix, token));
-                    }
-                }
-            }
+    let auth_header = args.get("auth").and_then(Value::as_str).and_then(|auth_name| {
+        let entry = cfg?.http_auth.get(auth_name)?;
+        if entry.origin != u.origin().ascii_serialization() {
+            return None;
         }
+        let token = std::env::var(&entry.token_env).ok()?;
+        (!token.trim().is_empty()).then(|| (entry.header.clone(), format!("{}{}", entry.prefix, token)))
+    });
+    Ok(PreparedHttp {
+        agent: builder.build(),
+        auth_header,
+        timeout,
+        clamped_by_deadline,
+    })
+}
+
+pub fn target_digest(
+    cfg: Option<&crate::util::Config>,
+    args: &Value,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, Fail> {
+    let u = request_url(args)?;
+    let prep = build_agent_and_auth(cfg, &u, args, deadline)?;
+    let mut req = prep.agent.get(u.as_str());
+    if let Some((header, value)) = &prep.auth_header {
+        req = req.set(header, value);
     }
+    let clamped_by_deadline = prep.clamped_by_deadline;
     // Any answer is a version of the target (a POST endpoint that answers
     // GET with 405 still answers the same way until it changes); only a
     // failure to get an answer leaves the target unknown.

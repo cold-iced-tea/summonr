@@ -4,7 +4,7 @@
 //! Never invokes a shell.
 
 use crate::file_reagent::validate_root;
-use crate::git_reagent::{is_sensitive_env, run_bounded_launch, Launch};
+use crate::reagents::proc::{is_sensitive_env, last_error_line, run_bounded_launch, Launch};
 
 /// The most output a command keeps (its end); the rest is read and dropped.
 const KEEP_BYTES: usize = 1 << 20;
@@ -352,12 +352,7 @@ pub fn target_digest(
     let digest = prepare_command(cfg, "read", &dargs)?;
     let (code, out, err) = digest.run(deadline, cfg)?;
     if code != 0 && !digest.cfg.allow_nonzero {
-        let last = err
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim();
+        let last = last_error_line(&err);
         return Err(Fail::Failed(format!(
             "digest_command `{dname}` failed (exit {code}): {last}"
         )));
@@ -465,21 +460,14 @@ impl Reagent for Cmd {
     }
     fn schema(&self, name: &str) -> Option<Value> {
         match name {
-            "list" => Some(json!({
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": false
-            })),
-            "read" | "write" => Some(json!({
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "minLength": 1, "maxLength": 64},
-                    "params": {"type": "object"}
-                },
-                "required": ["command"],
-                "additionalProperties": false
-            })),
+            "list" => Some(reagent::object_schema(&[], &[])),
+            "read" | "write" => Some(reagent::object_schema(
+                &[
+                    ("command", json!({"type": "string", "minLength": 1, "maxLength": 64})),
+                    ("params", json!({"type": "object"})),
+                ],
+                &["command"],
+            )),
             _ => None,
         }
     }

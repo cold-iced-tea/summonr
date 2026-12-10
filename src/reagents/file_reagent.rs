@@ -66,14 +66,14 @@ pub(crate) fn segments(path: &str) -> Result<Vec<&str>, Fail> {
     }
     Ok(path.split('/').filter(|s| !s.is_empty()).collect())
 }
-pub(crate) fn open_at(parent: &File, name: &str, directory: bool) -> Result<File, Fail> {
-    let name = CString::new(name).map_err(|_| Fail::Invalid("NUL in path".into()))?;
+pub(crate) fn open_at_optional(parent: &File, name: &str, directory: bool) -> Result<Option<File>, Fail> {
+    let cname = CString::new(name).map_err(|_| Fail::Invalid("NUL in path".into()))?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
         | libc::O_NOFOLLOW
         | libc::O_NONBLOCK
         | if directory { libc::O_DIRECTORY } else { 0 };
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), cname.as_ptr(), flags) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         // O_NOFOLLOW reports a symlink as ELOOP, or ENOTDIR when a
@@ -81,20 +81,30 @@ pub(crate) fn open_at(parent: &File, name: &str, directory: bool) -> Result<File
         // directory, so it is an authority refusal.
         let is_symlink = || {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+            let rc = unsafe { libc::fstatat(parent.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
             rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
         };
         if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) && is_symlink() {
             return Err(Fail::Denied(format!(
                 "`{}` is a symlink, and symlinks are never followed",
-                name.to_string_lossy()
+                cname.to_string_lossy()
             )));
+        }
+        if err.raw_os_error() == Some(libc::ENOENT)
+            || (directory && err.raw_os_error() == Some(libc::ENOTDIR))
+        {
+            return Ok(None);
         }
         return Err(Fail::Failed(format!(
             "cannot open path component (symlinks forbidden): {err}"
         )));
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+}
+pub(crate) fn open_at(parent: &File, name: &str, directory: bool) -> Result<File, Fail> {
+    open_at_optional(parent, name, directory)?.ok_or_else(|| {
+        Fail::Failed(format!("cannot open path component `{name}` (missing or not a directory)"))
+    })
 }
 fn open_root_dir(root: &str) -> Result<File, Fail> {
     validate_root(root).map_err(Fail::Denied)?;
@@ -133,6 +143,33 @@ fn open(root: &str, path: &str, directory: bool) -> Result<File, Fail> {
     }
     Ok(fd)
 }
+pub(crate) fn read_bounded_stream<R: Read>(
+    reader: &mut R,
+    max: usize,
+    deadline: Option<Instant>,
+    what: &str,
+) -> Result<Vec<u8>, Fail> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Fail::Exhausted(format!("{what} deadline")));
+        }
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| Fail::Failed(format!("{what} read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if data.len() + n > max {
+            return Err(Fail::Exhausted(format!(
+                "{what} exceeds max_bytes; no partial text returned"
+            )));
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    Ok(data)
+}
 pub(crate) fn read_bounded_bytes(file: &mut File, max: usize, auth: Option<&Authority>) -> Result<Vec<u8>, Fail> {
     if !file
         .metadata()
@@ -141,26 +178,7 @@ pub(crate) fn read_bounded_bytes(file: &mut File, max: usize, auth: Option<&Auth
     {
         return Err(Fail::Denied("operation accepts only regular files".into()));
     }
-    let mut data = Vec::new();
-    let mut chunk = [0; 8192];
-    loop {
-        if let Some(a) = auth {
-            live(a)?;
-        }
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| Fail::Failed(e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        if data.len() + n > max {
-            return Err(Fail::Exhausted(
-                "file exceeds max_bytes; no partial text returned".into(),
-            ));
-        }
-        data.extend_from_slice(&chunk[..n]);
-    }
-    Ok(data)
+    read_bounded_stream(file, max, auth.and_then(|a| a.deadline), "file")
 }
 fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
     let cname = CString::new(leaf).map_err(|_| Fail::Invalid("NUL in path".into()))?;
@@ -192,30 +210,7 @@ fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
 pub fn target_digest(args: &Value) -> Result<Option<String>, Fail> {
     let (root, path) = root_and_path(args)?;
     let (parent, leaf) = open_parent_and_leaf(root, path)?;
-    match stat_leaf(&parent, leaf)? {
-        None => Ok(Some("missing".into())),
-        Some((kind, _)) if kind != "file" => Err(Fail::Denied(format!(
-            "target `{path}` is a {kind}, not a regular file"
-        ))),
-        Some(_) => {
-            // Hashed as it is read, so a file of any size binds its petition.
-            use sha2::{Digest, Sha256};
-            let mut f = open_at(&parent, leaf, false)?;
-            if !f.metadata().map_err(|e| Fail::Failed(e.to_string()))?.is_file() {
-                return Err(Fail::Denied("operation accepts only regular files".into()));
-            }
-            let mut hasher = Sha256::new();
-            let mut chunk = [0; 65536];
-            loop {
-                let n = f.read(&mut chunk).map_err(|e| Fail::Failed(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&chunk[..n]);
-            }
-            Ok(Some(format!("sha256:{}", crate::util::hex(hasher.finalize().as_slice()))))
-        }
-    }
+    digest_of_open_parent(&parent, leaf).map(Some)
 }
 
 pub(crate) fn fstat_fd(f: &File, leaf: &str) -> Result<libc::stat, Fail> {
@@ -518,39 +513,36 @@ impl Reagent for Files {
         })
     }
     fn schema(&self, name: &str) -> Option<Value> {
-        let mut properties = json!({"root":{"type":"string","minLength":1,"maxLength":4096},"path":{"type":"string","maxLength":4096}});
+        let mut props = vec![
+            ("root", json!({"type":"string","minLength":1,"maxLength":4096})),
+            ("path", json!({"type":"string","maxLength":4096})),
+        ];
         let mut required = vec!["root", "path"];
         match name {
-            "read_text" => {
-                properties["max_bytes"] = json!({"type":"integer","minimum":1,"maximum":1048576});
-            }
+            "read_text" => props.push(("max_bytes", json!({"type":"integer","minimum":1,"maximum":1048576}))),
             "read_json" => {
-                properties["max_bytes"] = json!({"type":"integer","minimum":1,"maximum":1048576});
-                properties["schema"] = json!({"type":"object"});
+                props.push(("max_bytes", json!({"type":"integer","minimum":1,"maximum":1048576})));
+                props.push(("schema", json!({"type":"object"})));
             }
             "stat" | "delete" => {}
             "walk" => {
                 required.pop();
-                properties["max_entries"] = json!({"type":"integer","minimum":1,"maximum":10000});
-                properties["max_depth"] = json!({"type":"integer","minimum":0,"maximum":32});
-                properties["ext"] = json!({"type":"string","maxLength":255});
+                props.push(("max_entries", json!({"type":"integer","minimum":1,"maximum":10000})));
+                props.push(("max_depth", json!({"type":"integer","minimum":0,"maximum":32})));
+                props.push(("ext", json!({"type":"string","maxLength":255})));
             }
-            "list" => {
-                properties["max_entries"] = json!({"type":"integer","minimum":1,"maximum":10000});
-            }
+            "list" => props.push(("max_entries", json!({"type":"integer","minimum":1,"maximum":10000}))),
             "write_text" => {
-                properties["text"] = json!({"type":"string","maxLength":1048576});
+                props.push(("text", json!({"type":"string","maxLength":1048576})));
                 required.push("text");
             }
             "append_jsonl" => {
-                properties["record"] = json!({});
+                props.push(("record", json!({})));
                 required.push("record");
             }
             _ => return None,
         }
-        Some(
-            json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-        )
+        Some(reagent::object_schema(&props, &required))
     }
     fn authorize(
         &self,

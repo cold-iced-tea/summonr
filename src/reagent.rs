@@ -580,27 +580,35 @@ pub fn input_schema(operation: &str) -> Option<Value> {
     let (r, t) = operation.split_once('.')?;
     reagent(r)?.schema(t)
 }
+/// Closed JSON Schema for a tool's object arguments (`additionalProperties: false`).
+pub(crate) fn object_schema(props: &[(&str, Value)], required: &[&str]) -> Value {
+    let mut map = serde_json::Map::with_capacity(props.len());
+    for (k, v) in props {
+        map.insert((*k).to_string(), v.clone());
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(map),
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
 fn mail_schema(operation: &str) -> Option<Value> {
     let text = json!({"type":"string","minLength":1});
-    let (properties, required) = match operation {
-        "mail.search" => (
-            json!({"folder":text,"newest":{"type":"integer","minimum":0,"maximum":10000}}),
-            vec!["folder"],
+    Some(match operation {
+        "mail.search" => object_schema(
+            &[("folder", text), ("newest", json!({"type":"integer","minimum":0,"maximum":10000}))],
+            &["folder"],
         ),
-        "mail.read" => (
-            json!({"message":text,"max_chars":{"type":"integer","minimum":0,"maximum":1048576}}),
-            vec!["message"],
+        "mail.read" => object_schema(
+            &[("message", text), ("max_chars", json!({"type":"integer","minimum":0,"maximum":1048576}))],
+            &["message"],
         ),
-        "mail.move" => (
-            json!({"message":text,"folder":text}),
-            vec!["message", "folder"],
-        ),
-        "mail.locate" => (json!({"message":text}), vec!["message"]),
+        "mail.move" => object_schema(&[("message", text.clone()), ("folder", text)], &["message", "folder"]),
+        "mail.locate" => object_schema(&[("message", text)], &["message"]),
         _ => return None,
-    };
-    Some(
-        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-    )
+    })
 }
 
 fn contains_template(v: &Value) -> bool {

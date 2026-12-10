@@ -11,8 +11,8 @@
 //! `on_failure` treat as they do for any model. The program runs without a
 //! shell, in its own process group, which is killed on timeout or cancel.
 use crate::backend::{ChatReq, ChatResp};
-use crate::git_reagent::{run_bounded_launch, Launch};
 use crate::reagent::Fail;
+use crate::reagents::proc::{is_sensitive_env, run_bounded_launch, Launch};
 use crate::util::{Config, ProviderConfig};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -73,7 +73,7 @@ pub(crate) fn validate(name: &str, p: &ProviderConfig, cfg: &Config) -> Result<(
             if n.is_empty() || n.contains(['=', '\0']) {
                 return Err(format!("invalid `env` name `{n}`; list variable names, not NAME=value"));
             }
-            if crate::git_reagent::is_sensitive_env(n, Some(cfg)) {
+            if is_sensitive_env(n, Some(cfg)) {
                 return Err(format!("`env` lists `{n}`, a credential Summonr never passes to programs"));
             }
         }

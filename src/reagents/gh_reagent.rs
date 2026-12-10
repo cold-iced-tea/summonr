@@ -1,8 +1,11 @@
 //! The `gh` reagent: find or open a pull request with the user's own `gh`
 //! login. Summonr stores no GitHub token.
 
-use crate::git_reagent::{allowlisted_env, config, repo, run_bounded_launch, valid_ref_name, Launch};
+use crate::git_reagent::{config, repo, valid_ref_name};
 use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::reagents::proc::{
+    allowlisted_env, last_error_line, run_bounded_launch, sleep_until_or_cancel, Launch,
+};
 use crate::ritual::{closed_obj, nullable, Ty};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -45,7 +48,7 @@ fn gh_command(cfg: &Config, cwd: &Path, args: &[&str], deadline: Option<Instant>
     };
     let (code, out, err) = run_bounded_launch(&prog, args, cwd, deadline, 1 << 20, Some(cfg), &launch)?;
     if code != 0 {
-        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        let last = last_error_line(&err);
         return Err(Fail::Failed(format!("gh {}: {last}", args.first().unwrap_or(&""))));
     }
     Ok(out)
@@ -292,16 +295,7 @@ fn pr_checks_wait(auth: &Authority, main: &Path, args: &Value) -> Result<Value, 
             }));
         }
         let sleep_until = (now + Duration::from_millis(interval_ms)).min(effective_deadline);
-        loop {
-            if crate::cancel::requested() {
-                return Err(Fail::Cancelled);
-            }
-            let cur = Instant::now();
-            if cur >= sleep_until {
-                break;
-            }
-            std::thread::sleep((sleep_until - cur).min(Duration::from_millis(25)));
-        }
+        sleep_until_or_cancel(sleep_until)?;
         if Instant::now() >= effective_deadline {
             return Ok(json!({
                 "state": "timed_out",
@@ -617,45 +611,50 @@ impl Reagent for Gh {
     fn schema(&self, name: &str) -> Option<Value> {
         let repo = json!({"type": "string", "minLength": 1, "maxLength": 32});
         let branch = json!({"type": "string", "minLength": 1, "maxLength": 200});
+        let num = json!({"type": "integer", "minimum": 1});
+        let sha = json!({"type": "string", "minLength": 40, "maxLength": 64});
+        let body = json!({"type": "string", "maxLength": 65536});
         Some(match name {
-            "pr_open" => json!({"type": "object", "properties": {"repo": repo, "branch": branch,
-                "title": {"type": "string", "maxLength": 256}, "body": {"type": "string", "maxLength": 65536}},
-                "required": ["repo", "branch"], "additionalProperties": false}),
-            "pr_for" => json!({"type": "object", "properties": {"repo": repo, "branch": branch}, "required": ["repo", "branch"], "additionalProperties": false}),
-            "pr_checks" => json!({"type": "object", "properties": {
-                "repo": repo, "branch": branch, "number": {"type": "integer", "minimum": 1}
-            }, "required": ["repo"], "additionalProperties": false}),
-            "pr_checks_wait" => json!({"type": "object", "properties": {
-                "repo": repo,
-                "branch": branch,
-                "number": {"type": "integer", "minimum": 1},
-                "expect_head": {"type": "string", "minLength": 40, "maxLength": 64},
-                "interval_ms": {"type": "integer", "minimum": 1, "maximum": MAX_CHECKS_INTERVAL_MS},
-                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_CHECKS_TIMEOUT_MS}
-            }, "required": ["repo"], "additionalProperties": false}),
-            "pr_create" => json!({"type": "object", "properties": {"repo": repo, "branch": branch,
-                "title": {"type": "string", "minLength": 1, "maxLength": 256}, "body": {"type": "string", "maxLength": 65536}},
-                "required": ["repo", "branch", "title", "body"], "additionalProperties": false}),
-            "pr_merge" => json!({"type":"object", "properties":{
-                "repo":repo, "branch":branch, "number":{"type":"integer","minimum":1},
-                "expect_head":{"type":"string","minLength":40,"maxLength":64}
-            }, "required":["repo"], "additionalProperties":false}),
-            "issue_list" => json!({"type": "object", "properties": {
-                "repo": repo,
-                "state": {"type": "string", "enum": ["open", "closed", "all"]},
-                "labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100}, "maxItems": 20},
-                "since": {"type": "string", "minLength": 1, "maxLength": 64},
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ISSUE_LIST_LIMIT}
-            }, "required": ["repo"], "additionalProperties": false}),
-            "issue_read" => json!({"type": "object", "properties": {
-                "repo": repo,
-                "number": {"type": "integer", "minimum": 1}
-            }, "required": ["repo", "number"], "additionalProperties": false}),
-            "issue_comment" => json!({"type": "object", "properties": {
-                "repo": repo,
-                "number": {"type": "integer", "minimum": 1},
-                "body": {"type": "string", "minLength": 1, "maxLength": 65536}
-            }, "required": ["repo", "number", "body"], "additionalProperties": false}),
+            "pr_open" => reagent::object_schema(
+                &[("repo", repo), ("branch", branch), ("title", json!({"type": "string", "maxLength": 256})), ("body", body)],
+                &["repo", "branch"],
+            ),
+            "pr_for" => reagent::object_schema(&[("repo", repo), ("branch", branch)], &["repo", "branch"]),
+            "pr_checks" => reagent::object_schema(&[("repo", repo), ("branch", branch), ("number", num)], &["repo"]),
+            "pr_checks_wait" => reagent::object_schema(
+                &[
+                    ("repo", repo),
+                    ("branch", branch),
+                    ("number", num),
+                    ("expect_head", sha),
+                    ("interval_ms", json!({"type": "integer", "minimum": 1, "maximum": MAX_CHECKS_INTERVAL_MS})),
+                    ("timeout_ms", json!({"type": "integer", "minimum": 1, "maximum": MAX_CHECKS_TIMEOUT_MS})),
+                ],
+                &["repo"],
+            ),
+            "pr_create" => reagent::object_schema(
+                &[("repo", repo), ("branch", branch), ("title", json!({"type": "string", "minLength": 1, "maxLength": 256})), ("body", body)],
+                &["repo", "branch", "title", "body"],
+            ),
+            "pr_merge" => reagent::object_schema(
+                &[("repo", repo), ("branch", branch), ("number", num), ("expect_head", sha)],
+                &["repo"],
+            ),
+            "issue_list" => reagent::object_schema(
+                &[
+                    ("repo", repo),
+                    ("state", json!({"type": "string", "enum": ["open", "closed", "all"]})),
+                    ("labels", json!({"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100}, "maxItems": 20})),
+                    ("since", json!({"type": "string", "minLength": 1, "maxLength": 64})),
+                    ("limit", json!({"type": "integer", "minimum": 1, "maximum": MAX_ISSUE_LIST_LIMIT})),
+                ],
+                &["repo"],
+            ),
+            "issue_read" => reagent::object_schema(&[("repo", repo), ("number", num)], &["repo", "number"]),
+            "issue_comment" => reagent::object_schema(
+                &[("repo", repo), ("number", num), ("body", json!({"type": "string", "minLength": 1, "maxLength": 65536}))],
+                &["repo", "number", "body"],
+            ),
             _ => return None,
         })
     }

@@ -3,7 +3,7 @@
 //! MCP servers with optional bearer tokens from an owner-configured
 //! `token_command`.
 
-use crate::git_reagent::{allowlisted_env, run_bounded_launch, Launch};
+use crate::reagents::proc::{allowlisted_env, apply_base_env, run_bounded_launch, Launch, PgidGuard};
 use crate::util::McpReagentConfig;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -306,18 +306,23 @@ fn call_tool_http(
     parse_tool_call_response(tool_name, &call_resp)
 }
 
-struct ChildGuard(Child);
+struct ChildGuard {
+    child: Child,
+    pgid: PgidGuard,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        let pgid = PgidGuard::new(child.id() as libc::pid_t);
+        Self { child, pgid }
+    }
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let pgid = self.0.id() as i32;
-        if pgid > 0 {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.pgid.kill_once();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -407,7 +412,7 @@ pub fn call_tool(
         .ok_or_else(|| "mcp reagent `command` must not be empty".to_string())?;
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(prog);
-    crate::git_reagent::apply_base_env(&mut cmd, root_cfg);
+    apply_base_env(&mut cmd, root_cfg);
     cmd.args(rest)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -422,14 +427,14 @@ pub fn call_tool(
     let child = cmd
         .spawn()
         .map_err(|e| format!("cannot start mcp reagent `{prog}`: {e}"))?;
-    let mut guard = ChildGuard(child);
+    let mut guard = ChildGuard::new(child);
     let mut stdin = guard
-        .0
+        .child
         .stdin
         .take()
         .ok_or_else(|| "mcp reagent stdin unavailable".to_string())?;
     let stdout = guard
-        .0
+        .child
         .stdout
         .take()
         .ok_or_else(|| "mcp reagent stdout unavailable".to_string())?;

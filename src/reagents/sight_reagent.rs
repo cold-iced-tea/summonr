@@ -198,11 +198,14 @@ impl Reagent for Sight {
     }
     fn schema(&self, name: &str) -> Option<Value> {
         (name == "read_image").then(|| {
-            json!({"type":"object","properties":{
-                "root":{"type":"string","minLength":1,"maxLength":4096},
-                "path":{"type":"string","maxLength":4096},
-                "max_bytes":{"type":"integer","minimum":1,"maximum":DEFAULT_MAX_BYTES}
-            },"required":["root","path"],"additionalProperties":false})
+            reagent::object_schema(
+                &[
+                    ("root", json!({"type":"string","minLength":1,"maxLength":4096})),
+                    ("path", json!({"type":"string","maxLength":4096})),
+                    ("max_bytes", json!({"type":"integer","minimum":1,"maximum":DEFAULT_MAX_BYTES})),
+                ],
+                &["root", "path"],
+            )
         })
     }
     fn authorize(&self, _: Option<&str>, name: &str, args: &Value, auth: &Authority) -> Result<(), Fail> {

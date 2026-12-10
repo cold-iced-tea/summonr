@@ -1,9 +1,9 @@
 //! RFC 3161 timestamps, entirely through the system's `openssl`: it builds
 //! requests and checks tokens. Summonr parses no certificate formats itself.
 
+use crate::reagents::proc::{self, EnvPolicy, OutputPolicy, ProcSpec};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 const MAX_RESPONSE: u64 = 1_048_576;
 
@@ -12,20 +12,30 @@ pub fn program(configured: Option<&str>) -> String {
     configured.unwrap_or("openssl").to_string()
 }
 
+fn openssl_spec<'a>(prog: &'a str, args: &'a [&'a str], output: OutputPolicy) -> ProcSpec<'a> {
+    ProcSpec {
+        prog,
+        args,
+        cwd: None,
+        deadline: None,
+        env: EnvPolicy::Base,
+        extra_env: &[],
+        no_prompts: false,
+        stdin: None,
+        output,
+        detach_session: false,
+        cfg: None,
+    }
+}
+
 pub fn available(prog: &str) -> bool {
-    let mut c = Command::new(prog);
-    crate::git_reagent::apply_base_env(&mut c, None);
-    c.arg("version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    proc::run_process(&openssl_spec(prog, &["version"], OutputPolicy::KeepTail(0)))
+        .is_ok_and(|out| out.status.success())
 }
 
 fn run(prog: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut c = Command::new(prog);
-    crate::git_reagent::apply_base_env(&mut c, None);
-    let out = c
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("openssl not found ({prog}): {e}"))?;
+    let out = proc::run_process(&openssl_spec(prog, args, OutputPolicy::Unbounded))
+        .map_err(|e| format!("openssl not found ({prog}): {}", e.message()))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }

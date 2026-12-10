@@ -7,13 +7,10 @@
 //! wall-clock timeout and bounded stdout cap, and exchanges JSON over WASI
 //! stdin/stdout (`{"tool": "...", "arguments": {...}}`).
 
+use crate::reagent::Fail;
+use crate::reagents::proc;
 use crate::util::{sha256_hex, WasmReagentConfig};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WASM_MAGIC_V1: &[u8; 8] = b"\0asm\x01\0\0\0";
@@ -65,183 +62,78 @@ pub(crate) fn call_tool(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("wasmtime");
 
-    let mut cmd = Command::new(runtime);
-    // Completely scrub host environment so API keys and passphrases never leak.
-    cmd.env_clear();
+    let mut args_owned: Vec<String> = Vec::new();
     if runtime.ends_with("wasmtime") {
-        cmd.arg("run");
+        args_owned.push("run".into());
         for dir in &cfg.preopen_dirs {
             if dir.starts_with('-') {
                 return Err(format!("invalid wasm preopen_dirs entry `{dir}`: must not start with `-`"));
             }
-            cmd.arg("--dir").arg(dir);
+            args_owned.push("--dir".into());
+            args_owned.push(dir.clone());
         }
         if let Some(fuel) = cfg.fuel {
-            cmd.arg("-W").arg("consume-fuel=y").arg("--fuel").arg(fuel.to_string());
+            args_owned.push("-W".into());
+            args_owned.push("consume-fuel=y".into());
+            args_owned.push("--fuel".into());
+            args_owned.push(fuel.to_string());
         }
         if let Some(mb) = cfg.max_memory_mb {
             let bytes = mb.saturating_mul(1024 * 1024);
-            cmd.arg("-W").arg(format!("memory-reservation={bytes}"));
+            args_owned.push("-W".into());
+            args_owned.push(format!("memory-reservation={bytes}"));
         }
-        cmd.arg("--").arg(&cfg.module);
+        args_owned.push("--".into());
+        args_owned.push(cfg.module.clone());
     } else {
         // Custom WASI runner receives `<module>` as its sole positional argument.
-        cmd.arg(&cfg.module);
+        args_owned.push(cfg.module.clone());
     }
-
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // Place the WASI runner in its own process group so timeout kills the whole tree.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot spawn wasm runtime `{runtime}`: {e}"))?;
-    let pid = child.id() as libc::pid_t;
-    struct PgidGuard(Option<libc::pid_t>);
-    impl PgidGuard {
-        fn kill_once(&mut self) {
-            if let Some(pid) = self.0.take() {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-    impl Drop for PgidGuard {
-        fn drop(&mut self) {
-            self.kill_once();
-        }
-    }
-    let mut pgid_guard = PgidGuard(Some(pid));
-
+    let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
     let req_payload = json!({"tool": tool, "arguments": args}).to_string();
-    let stdin = child.stdin.take();
-    let _in_handle = std::thread::spawn(move || {
-        if let Some(mut stdin) = stdin {
-            let _ = stdin.write_all(req_payload.as_bytes());
-        }
-    });
-
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-
-    // stderr gets the same cap as stdout, never more than 16 KiB. A stream
-    // that passes its cap raises `overflow`, and the wait loop below kills
-    // the runner at once instead of leaving it blocked on a full pipe.
+    // stderr gets the same cap as stdout, never more than 16 KiB. Passing
+    // either cap kills the runner immediately via `OutputPolicy::FailOver`.
     let max_err = max_out.min(16_384);
-    let overflow = Arc::new(AtomicBool::new(false));
-    let out_handle = {
-        let overflow = overflow.clone();
-        std::thread::spawn(move || read_bounded(&mut stdout, max_out, "stdout", &overflow))
-    };
-    let err_handle = {
-        let overflow = overflow.clone();
-        std::thread::spawn(move || read_bounded(&mut stderr, max_err, "stderr", &overflow))
-    };
 
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                // Kill any lingering descendants in the runner's process group
-                // so inherited stdout/stderr pipes close promptly, then disarm
-                // the guard so Drop never signals a reused PID.
-                pgid_guard.kill_once();
-                break st;
-            }
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    pgid_guard.kill_once();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "wasm reagent timed out after {}ms (process group killed)",
-                        timeout.as_millis()
-                    ));
-                }
-                if overflow.load(Ordering::SeqCst) {
-                    pgid_guard.kill_once();
-                    let _ = child.wait();
-                    let out = join_bounded(out_handle, "stdout");
-                    let err = join_bounded(err_handle, "stderr");
-                    out?;
-                    err?;
-                    return Err("wasm reagent output exceeded its cap (process group killed)".into());
-                }
-                if crate::cancel::requested() {
-                    pgid_guard.kill_once();
-                    let _ = child.wait();
-                    return Err("wasm reagent stopped: the run was cancelled (process group killed)".into());
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                pgid_guard.kill_once();
-                let _ = child.wait();
-                return Err(format!("wait failed on wasm reagent: {e}"));
-            }
-        }
-    };
+    // Completely scrub host environment (`EnvPolicy::Empty`) and detach into a
+    // new session via `setsid()` (`detach_session: true`) so the WASI runner has
+    // neither host secrets nor a controlling `/dev/tty`.
+    let out = proc::run_process(&proc::ProcSpec {
+        prog: runtime,
+        args: &arg_refs,
+        cwd: None,
+        deadline: Some(Instant::now() + timeout),
+        env: proc::EnvPolicy::Empty,
+        extra_env: &[],
+        no_prompts: false,
+        stdin: Some(req_payload.as_bytes()),
+        output: proc::OutputPolicy::FailOver { stdout: max_out, stderr: max_err },
+        detach_session: true,
+        cfg: None,
+    })
+    .map_err(|e| match e {
+        Fail::Exhausted(_) => format!(
+            "wasm reagent timed out after {}ms (process group killed)",
+            timeout.as_millis()
+        ),
+        Fail::Cancelled => "wasm reagent stopped: the run was cancelled (process group killed)".into(),
+        Fail::Failed(msg) => format!("wasm reagent {msg}"),
+        other => format!("wasm reagent {}", other.message()),
+    })?;
 
-    let out_bytes = join_bounded(out_handle, "stdout")?;
-    let err_bytes = join_bounded(err_handle, "stderr")?;
-
-    if !status.success() {
-        let err_s = String::from_utf8_lossy(&err_bytes);
+    if !out.status.success() {
+        let err_s = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
             "wasm reagent exited with {}: {}",
-            status,
+            out.status,
             err_s.trim()
         ));
     }
 
-    let out_str = String::from_utf8(out_bytes)
+    let out_str = String::from_utf8(out.stdout)
         .map_err(|_| "wasm reagent stdout was not valid UTF-8".to_string())?;
     serde_json::from_str::<Value>(out_str.trim())
         .map_err(|e| format!("wasm reagent stdout was not valid JSON: {e}"))
-}
-
-const OUTPUT_GRACE: Duration = Duration::from_secs(1);
-
-fn join_bounded<T>(
-    handle: std::thread::JoinHandle<Result<T, String>>,
-    stream: &str,
-) -> Result<T, String> {
-    let deadline = Instant::now() + OUTPUT_GRACE;
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            return Err(format!("wasm reagent {stream} did not close after exit"));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    handle
-        .join()
-        .map_err(|_| format!("{stream} reader panicked"))?
-}
-
-/// Read `r` to its end, refusing more than `limit` bytes. Going over sets
-/// `overflow` so the caller can stop the writer.
-fn read_bounded(r: &mut impl Read, limit: usize, stream: &str, overflow: &AtomicBool) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = r.read(&mut chunk).map_err(|e| format!("reading wasm reagent {stream}: {e}"))?;
-        if n == 0 {
-            return Ok(buf);
-        }
-        if buf.len().saturating_add(n) > limit {
-            overflow.store(true, Ordering::SeqCst);
-            return Err(format!("wasm reagent {stream} exceeded {limit} bytes"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
 }
 
 #[cfg(test)]
@@ -457,5 +349,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!alive, "background child {bg_pid} survived normal runner exit");
+    }
+
+    #[test]
+    fn wasm_runner_detaches_session_and_clears_all_env() {
+        let dir = crate::store::test_support::TempDir::new("summonr-wasm-setsid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_file = dir.join("calc.wasm");
+        std::fs::write(&wasm_file, WASM_MAGIC_V1).unwrap();
+        let digest = sha256_hex(WASM_MAGIC_V1);
+
+        let probe = dir.join("probe.sh");
+        crate::util::write_executable(
+            &probe,
+            "#!/bin/sh\nread -r line < /proc/$$/stat\nrest=${line##*) }\nset -- $rest\nprintf '{\"pid\":%s,\"sid\":%s,\"home\":\"%s\",\"prompt\":\"%s\",\"ssh\":\"%s\"}\\n' \"$$\" \"$4\" \"$HOME\" \"$GIT_TERMINAL_PROMPT\" \"$SSH_ASKPASS_REQUIRE\"\n",
+        );
+        let cfg = make_wasm_cfg(&wasm_file, digest, probe.display().to_string());
+        let out = call_tool(&cfg, "calc", &json!({}), None).unwrap();
+        let child_pid = out["pid"].as_i64().unwrap() as libc::pid_t;
+        let child_sid = out["sid"].as_i64().unwrap() as libc::pid_t;
+        let parent_sid = unsafe { libc::getsid(0) };
+        assert_eq!(child_pid, child_sid, "wasm runner must be session leader via setsid()");
+        assert_ne!(child_sid, parent_sid, "wasm runner must detach from parent session");
+        assert_eq!(out["home"], "", "EnvPolicy::Empty must not pass HOME");
+        assert_eq!(out["prompt"], "", "EnvPolicy::Empty must not pass GIT_TERMINAL_PROMPT");
+        assert_eq!(out["ssh"], "", "EnvPolicy::Empty must not pass SSH_ASKPASS_REQUIRE");
     }
 }
