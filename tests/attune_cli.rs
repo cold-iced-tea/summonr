@@ -1,71 +1,33 @@
+mod common;
+use common::CliHome;
 use serde_json::{json, Value};
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::Stdio;
 use std::time::Duration;
 
-struct Home(PathBuf);
-
-impl Home {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "summonr-attune-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(path.join("config")).unwrap();
-        Self(path)
-    }
-
-    fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_summonr"));
-        cmd.env("SUMMONR_HOME", &self.0).current_dir(&self.0);
-        cmd
-    }
-
-    fn run(&self, args: &[&str]) -> (i32, Value) {
-        let output = self.command().args(args).arg("--json").output().unwrap();
-        let envelope = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-            panic!("{error}: {output:?}");
-        });
-        (output.status.code().unwrap(), envelope)
-    }
-
-    fn mcp(&self, args: &[&str], method: &str, params: Value) -> Value {
-        let mut child = self
-            .command()
-            .arg("mcp")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(
-            child.stdin.take().unwrap(),
-            "{}",
-            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-        )
+fn mcp(home: &CliHome, args: &[&str], method: &str, params: Value) -> Value {
+    let mut child = home
+        .cmd()
+        .arg("mcp")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|error| {
-            panic!("{error}: {output:?}");
-        })["result"]
-            .clone()
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = self.command().args(["core", "stop"]).output();
-        let _ = fs::remove_dir_all(&self.0);
-    }
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice::<Value>(&output.stdout).unwrap_or_else(|error| {
+        panic!("{error}: {output:?}");
+    })["result"]
+        .clone()
 }
 
 fn handle_request(mut stream: TcpStream, prompt_tokens: u64) -> Option<Value> {
@@ -128,16 +90,15 @@ fn handle_request(mut stream: TcpStream, prompt_tokens: u64) -> Option<Value> {
 }
 
 fn fake_engine(
-    home: &Home,
+    home: &CliHome,
     prompt_tokens: u64,
     cap: usize,
 ) -> (std::thread::JoinHandle<Vec<Value>>, usize) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    fs::write(
-        home.0.join("config/config.yaml"),
-        format!("providers:\n  fake:\n    kind: openai\n    url: {url}\n    max_output_tokens: {cap}\n    attunement: {{schema: enforced, seed: honored}}\npricing:\n  fake/m: {{input_per_mtok_usd: 1, output_per_mtok_usd: 2}}\n"),
-    ).unwrap();
+    home.write_config(&format!(
+        "providers:\n  fake:\n    kind: openai\n    url: {url}\n    max_output_tokens: {cap}\n    attunement: {{schema: enforced, seed: honored}}\npricing:\n  fake/m: {{input_per_mtok_usd: 1, output_per_mtok_usd: 2}}\n"
+    ));
     listener.set_nonblocking(true).unwrap();
     let expected = if prompt_tokens > 4000 { 1 } else { 10 };
     let handle = std::thread::spawn(move || {
@@ -167,9 +128,9 @@ fn fake_engine(
 
 #[test]
 fn attune_cli_records_schema_drift_and_accounting() {
-    let home = Home::new();
+    let home = CliHome::new("summonr-attune");
     let (server, expected) = fake_engine(&home, 10, 128);
-    let (code, envelope) = home.run(&["attune", "fake/m"]);
+    let (code, envelope) = home.run_json(&["attune", "fake/m"]);
     assert_eq!(code, 12, "{envelope}");
     assert_eq!(envelope["ok"], true);
     let data = &envelope["data"];
@@ -186,7 +147,7 @@ fn attune_cli_records_schema_drift_and_accounting() {
         json!({"requests": expected, "tokens": 140, "cost_microusd": 180})
     );
     let id = data["summon"].as_str().unwrap();
-    let (code, record) = home.run(&["elegy", id]);
+    let (code, record) = home.run_json(&["elegy", id]);
     assert_eq!(code, 0, "{record}");
     assert_eq!(record["data"]["ritual"], "attune");
     assert_eq!(record["data"]["result"], *data);
@@ -214,16 +175,16 @@ fn attune_cli_records_schema_drift_and_accounting() {
 
 #[test]
 fn attune_exhausted_returns_and_records_partial_report() {
-    let home = Home::new();
+    let home = CliHome::new("summonr-attune");
     let (server, _) = fake_engine(&home, 5000, 128);
-    let (code, envelope) = home.run(&["probe", "fake/m"]);
+    let (code, envelope) = home.run_json(&["probe", "fake/m"]);
     assert_eq!(code, 10, "{envelope}");
     let data = &envelope["data"];
     assert_eq!(data["cost"]["requests"], 1);
     for cap in data["capabilities"].as_array().unwrap() {
         assert_eq!(cap["observed"], "inconclusive");
     }
-    let (code, record) = home.run(&["record", data["summon"].as_str().unwrap()]);
+    let (code, record) = home.run_json(&["record", data["summon"].as_str().unwrap()]);
     assert_eq!(code, 0, "{record}");
     assert_eq!(record["data"]["outcome"], "exhausted");
     assert_eq!(record["data"]["result"], *data);
@@ -232,30 +193,26 @@ fn attune_exhausted_returns_and_records_partial_report() {
 
 #[test]
 fn attune_unknown_provider_exit_3() {
-    let home = Home::new();
-    let (code, envelope) = home.run(&["attune", "unknown/m"]);
+    let home = CliHome::new("summonr-attune");
+    let (code, envelope) = home.run_json(&["attune", "unknown/m"]);
     assert_eq!(code, 3, "{envelope}");
     assert_eq!(envelope["error"]["code"], "not_found");
 }
 
 #[test]
 fn attune_builtin_provider_unreachable_is_retained() {
-    let home = Home::new();
+    let home = CliHome::new("summonr-attune");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    fs::write(
-        home.0.join("config/config.yaml"),
-        format!("openai_url: {url}\n"),
-    )
-    .unwrap();
+    home.write_config(&format!("openai_url: {url}\n"));
 
-    let (code, envelope) = home.run(&["probe", "openai/m"]);
+    let (code, envelope) = home.run_json(&["probe", "openai/m"]);
     assert_eq!(code, 8, "{envelope}");
     let data = &envelope["data"];
     assert_eq!(data["engine"]["attunement"], "undeclared");
     assert_eq!(data["cost"]["requests"], 1);
-    let (code, record) = home.run(&["record", data["summon"].as_str().unwrap()]);
+    let (code, record) = home.run_json(&["record", data["summon"].as_str().unwrap()]);
     assert_eq!(code, 0, "{record}");
     assert_eq!(record["data"]["outcome"], "failed");
     assert_eq!(record["data"]["result"], *data);
@@ -263,12 +220,12 @@ fn attune_builtin_provider_unreachable_is_retained() {
 
 #[test]
 fn familiar_with_attune_grant_probes() {
-    let home = Home::new();
+    let home = CliHome::new("summonr-attune");
     let (server, expected) = fake_engine(&home, 10, 128);
-    let (code, created) = home.run(&["familiar", "new", "alpha"]);
+    let (code, created) = home.run_json(&["familiar", "new", "alpha"]);
     assert_eq!(code, 0, "{created}");
     for args in [&[][..], &["as", "alpha"][..]] {
-        let listed = home.mcp(args, "tools/list", json!({}));
+        let listed = mcp(&home, args, "tools/list", json!({}));
         let tool = listed["tools"]
             .as_array()
             .unwrap()
@@ -281,7 +238,8 @@ fn familiar_with_attune_grant_probes() {
 
     let args = &["as", "alpha"];
     let tool_call = || {
-        home.mcp(
+        mcp(
+            &home,
             args,
             "tools/call",
             json!({
@@ -293,10 +251,11 @@ fn familiar_with_attune_grant_probes() {
     assert_eq!(denied["isError"], true, "{denied}");
     assert_eq!(denied["structuredContent"]["error"], "not_authorized");
 
-    let (code, grant) = home.run(&["familiar", "allow", "alpha", "attuning", "fake"]);
+    let (code, grant) = home.run_json(&["familiar", "allow", "alpha", "attuning", "fake"]);
     assert_eq!(code, 0, "{grant}");
     assert_eq!(grant["data"]["allowed"], json!(["attune:fake"]));
-    let other_provider = home.mcp(
+    let other_provider = mcp(
+        &home,
         args,
         "tools/call",
         json!({
@@ -314,11 +273,12 @@ fn familiar_with_attune_grant_probes() {
     assert_eq!(report["exit_code"], 12, "{report}");
     assert_eq!(report["cost"]["requests"], expected);
     let id = report["summon"].as_str().unwrap();
-    let (code, record) = home.run(&["elegy", id]);
+    let (code, record) = home.run_json(&["elegy", id]);
     assert_eq!(code, 0, "{record}");
     assert_eq!(record["data"]["familiar"], "familiar:alpha");
     assert_eq!(record["data"]["result"], *report);
-    let checked = home.mcp(
+    let checked = mcp(
+        &home,
         args,
         "tools/call",
         json!({
@@ -327,7 +287,7 @@ fn familiar_with_attune_grant_probes() {
     );
     assert_eq!(checked["isError"], false, "{checked}");
 
-    let (code, withdrawn) = home.run(&["familiar", "withdraw", "alpha", "--attune", "fake"]);
+    let (code, withdrawn) = home.run_json(&["familiar", "withdraw", "alpha", "--attune", "fake"]);
     assert_eq!(code, 0, "{withdrawn}");
     assert_eq!(withdrawn["data"]["allowed"], json!([]));
     assert_eq!(tool_call()["structuredContent"]["error"], "not_authorized");

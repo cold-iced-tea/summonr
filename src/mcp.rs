@@ -994,16 +994,6 @@ pub fn token(paths: &Paths) -> Result<String, String> {
     Ok(t)
 }
 
-fn respond(stream: &mut impl Write, status: &str, body: &[u8], extra: &str) -> std::io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n",
-        body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
     let tag = ring::hmac::sign(&k, msg);
@@ -1233,77 +1223,20 @@ fn serve_connection_with_hosts(
     });
     loop {
         reader.get_mut().until = std::time::Instant::now() + request_deadline;
-        let mut request_line = String::new();
-        if reader
-            .by_ref()
-            .take(8193)
-            .read_line(&mut request_line)
-            .unwrap_or(0)
-            == 0
-            || request_line.len() > 8192
-        {
+        let Some(head) = crate::listen::read_http_head(&mut reader) else {
             return;
-        }
-        let mut parts = request_line.split_whitespace();
-        let (method, target) = (
-            parts.next().unwrap_or("").to_string(),
-            parts.next().unwrap_or("").to_string(),
-        );
-        let mut length = 0usize;
-        let mut browser = false;
-        let mut header_bytes = 0;
-        let mut length_seen = false;
-        let mut invalid = false;
-        let mut host_ok = false;
-        let mut authorization: Option<String> = None;
-        loop {
-            let mut h = String::new();
-            let n = reader.by_ref().take(8193).read_line(&mut h).unwrap_or(0);
-            header_bytes += n;
-            if n == 0 || h.len() > 8192 || header_bytes > 16384 {
-                return;
-            }
-            if h.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = h.split_once(':') {
-                if k.chars().any(char::is_whitespace) {
-                    invalid = true;
-                }
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "content-length" => {
-                        if length_seen {
-                            invalid = true;
-                        }
-                        length_seen = true;
-                        match v.trim().parse() {
-                            Ok(n) => length = n,
-                            Err(_) => invalid = true,
-                        }
-                    }
-                    "transfer-encoding" => invalid = true,
-                    "host" => {
-                        host_ok = host_allowed(v, local, auth.as_deref(), &allowed_hosts);
-                    }
-                    // Refuse browser-origin requests. Absence of Origin is not authentication.
-                    "origin" => browser = true,
-                    "authorization" => {
-                        if authorization.is_some() {
-                            invalid = true;
-                        }
-                        authorization = Some(v.trim().to_string());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if invalid || !host_ok {
+        };
+        let host_ok = head
+            .host
+            .as_deref()
+            .is_some_and(|v| host_allowed(v, local, auth.as_deref(), &allowed_hosts));
+        if head.invalid || !host_ok {
             let body = if !host_ok {
                 b"{\"error\":\"invalid Host header\"}" as &[u8]
             } else {
                 b"{\"error\":\"bad request\"}"
             };
-            let _ = respond(
+            let _ = crate::listen::write_json_response(
                 &mut reader.get_mut().stream,
                 "400 Bad Request",
                 body,
@@ -1311,13 +1244,13 @@ fn serve_connection_with_hosts(
             );
             return;
         }
-        let req_path = target.split('?').next().unwrap_or("");
+        let req_path = head.target.split('?').next().unwrap_or("");
         let is_metadata = auth.is_some() && req_path == "/.well-known/oauth-protected-resource";
         let is_mcp_path =
             ct_eq(req_path.as_bytes(), path.as_bytes()) || (auth.is_some() && req_path == "/mcp");
         // Check browser origin, route, and auth BEFORE allocating or reading any body.
-        if browser {
-            let _ = respond(
+        if head.has_origin {
+            let _ = crate::listen::write_json_response(
                 &mut reader.get_mut().stream,
                 "403 Forbidden",
                 b"{\"error\":\"browser requests are refused\"}",
@@ -1327,7 +1260,7 @@ fn serve_connection_with_hosts(
         }
         if is_metadata {
             let out_stream = &mut reader.get_mut().stream;
-            let sent = match method.as_str() {
+            let sent = match head.method.as_str() {
                 "GET" => {
                     let cfg = auth.as_ref().unwrap();
                     let meta = json!({
@@ -1336,9 +1269,9 @@ fn serve_connection_with_hosts(
                         "scopes_supported": cfg.required_scopes,
                         "bearer_methods_supported": ["header"],
                     });
-                    respond(out_stream, "200 OK", meta.to_string().as_bytes(), "")
+                    crate::listen::write_json_response(out_stream, "200 OK", meta.to_string().as_bytes(), "")
                 }
-                _ => respond(out_stream, "405 Method Not Allowed", b"", "Allow: GET\r\n"),
+                _ => crate::listen::write_json_response(out_stream, "405 Method Not Allowed", b"", "Allow: GET\r\n"),
             };
             if sent.is_err() {
                 return;
@@ -1346,7 +1279,7 @@ fn serve_connection_with_hosts(
             continue;
         }
         if !is_mcp_path {
-            let _ = respond(
+            let _ = crate::listen::write_json_response(
                 &mut reader.get_mut().stream,
                 "404 Not Found",
                 b"{\"error\":\"not found\"}",
@@ -1359,22 +1292,22 @@ fn serve_connection_with_hosts(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            verify_bearer_jwt(authorization.as_deref(), cfg, now_secs).err()
+            verify_bearer_jwt(head.authorization.as_deref(), cfg, now_secs).err()
         });
         if let Some((status, code, desc)) = auth_err {
             let hdr = format!(
                 "Connection: close\r\nWWW-Authenticate: Bearer resource_metadata=\"/.well-known/oauth-protected-resource\", error=\"{code}\", error_description=\"{desc}\"\r\n"
             );
             let body = json!({"error": code, "error_description": desc}).to_string();
-            let _ = respond(&mut reader.get_mut().stream, status, body.as_bytes(), &hdr);
+            let _ = crate::listen::write_json_response(&mut reader.get_mut().stream, status, body.as_bytes(), &hdr);
             return;
         }
-        if method != "POST" {
+        if head.method != "POST" {
             let out_stream = &mut reader.get_mut().stream;
-            let sent = match method.as_str() {
-                "DELETE" => respond(out_stream, "200 OK", b"{}", ""),
+            let sent = match head.method.as_str() {
+                "DELETE" => crate::listen::write_json_response(out_stream, "200 OK", b"{}", ""),
                 // No server-initiated stream is offered (GET and other methods return 405).
-                _ => respond(
+                _ => crate::listen::write_json_response(
                     out_stream,
                     "405 Method Not Allowed",
                     b"",
@@ -1386,8 +1319,9 @@ fn serve_connection_with_hosts(
             }
             continue;
         }
+        let length = head.content_length.unwrap_or(0);
         if length > 8 * 1024 * 1024 {
-            let _ = respond(
+            let _ = crate::listen::write_json_response(
                 &mut reader.get_mut().stream,
                 "413 Payload Too Large",
                 b"{}",
@@ -1395,22 +1329,17 @@ fn serve_connection_with_hosts(
             );
             return;
         }
-        let mut body = vec![0u8; length];
-        let mut filled = 0;
-        while filled < length {
-            match reader.read(&mut body[filled..]) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => filled += n,
-            }
-        }
+        let Some(body) = crate::listen::read_http_body(&mut reader, length) else {
+            return;
+        };
         let out_stream = &mut reader.get_mut().stream;
         let sent = match serde_json::from_slice::<Value>(&body) {
             Ok(Value::Array(batch)) => {
                 let replies: Vec<Value> = batch.iter().filter_map(|r| handle_mcp(&link, r, true)).collect();
                 if replies.is_empty() {
-                    respond(out_stream, "202 Accepted", b"", "")
+                    crate::listen::write_json_response(out_stream, "202 Accepted", b"", "")
                 } else {
-                    respond(
+                    crate::listen::write_json_response(
                         out_stream,
                         "200 OK",
                         Value::Array(replies).to_string().as_bytes(),
@@ -1419,12 +1348,12 @@ fn serve_connection_with_hosts(
                 }
             }
             Ok(req) => match handle_mcp(&link, &req, true) {
-                Some(r) => respond(out_stream, "200 OK", r.to_string().as_bytes(), ""),
-                None => respond(out_stream, "202 Accepted", b"", ""),
+                Some(r) => crate::listen::write_json_response(out_stream, "200 OK", r.to_string().as_bytes(), ""),
+                None => crate::listen::write_json_response(out_stream, "202 Accepted", b"", ""),
             },
             Err(e) => {
                 let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}});
-                respond(
+                crate::listen::write_json_response(
                     out_stream,
                     "400 Bad Request",
                     err.to_string().as_bytes(),
@@ -1486,42 +1415,18 @@ pub fn http(paths: &Paths, addr: &str) -> i32 {
     }
     println!("  Every caller here is the same anonymous agent. To give agents their own identities, use `summonr listen` with familiars (see the Identity page of the book).");
     println!("  Callers can discover, preview, run, check and stop. They cannot grant authority or approve held actions.");
-    let limiter = crate::listen::ConnectionLimiter::new(
-        crate::listen::MAX_CONNECTIONS,
-        crate::listen::MAX_CONNECTIONS_PER_IP,
-    );
-    for stream in listener.incoming().flatten() {
-        let Ok(peer) = stream.peer_addr() else {
-            continue;
-        };
-        let Some(permit) = limiter.try_acquire(peer.ip()) else {
-            continue;
-        };
-        let (link, path, auth, allowed_hosts, tls) = (
-            crate::link::factory(paths, None, None).expect("an unsigned link always builds"),
+    let link = crate::link::factory(paths, None, None).expect("an unsigned link always builds");
+    crate::listen::serve_tcp(listener, tls, crate::listen::REQUEST_DEADLINE, move |net, local| {
+        serve_connection_with_hosts(
+            net,
+            local,
+            link.clone(),
             path.clone(),
             auth.clone(),
             allowed_hosts.clone(),
-            tls.clone(),
+            crate::listen::REQUEST_DEADLINE,
         );
-        std::thread::spawn(move || {
-            let _permit = permit;
-            let _ = stream.set_read_timeout(Some(crate::listen::REQUEST_DEADLINE));
-            let _ = stream.set_write_timeout(Some(crate::listen::REQUEST_DEADLINE));
-            let local = stream.local_addr().ok();
-            if let Ok(net) = crate::tls::NetStream::wrap(stream, tls.as_ref()) {
-                serve_connection_with_hosts(
-                    net,
-                    local,
-                    link,
-                    path,
-                    auth,
-                    allowed_hosts,
-                    crate::listen::REQUEST_DEADLINE,
-                );
-            }
-        });
-    }
+    });
     0
 }
 

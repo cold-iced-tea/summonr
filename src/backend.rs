@@ -1505,6 +1505,63 @@ fn mock_chat(req: ChatReq) -> ChatResp {
 mod tests {
     use super::*;
 
+    fn test_req<'a>(settings: &'a BTreeMap<String, Value>) -> ChatReq<'a> {
+        ChatReq {
+            model: "test",
+            system: "",
+            user: "hello",
+            schema: None,
+            schema_order: None,
+            settings,
+            timeout: None,
+            max_output_tokens: None,
+            provider_output_tokens: None,
+            context_window: None,
+            images: &[],
+            resident: false,
+        }
+    }
+
+    fn canned_http_server<F>(handler: F) -> String
+    where
+        F: Fn(&str, &str) -> (&'static str, String) + Send + 'static,
+    {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let mut line = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = r.read_exact(&mut body);
+                let body = String::from_utf8_lossy(&body);
+                let (status, out) = handler(&line, &body);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        url
+    }
+
     #[test]
     fn provider_output_cap_uses_the_smallest_limit_in_every_http_payload() {
         for (mana, provider, ritual, expected, source) in [
@@ -1521,12 +1578,9 @@ mod tests {
                     .map(|n| BTreeMap::from([(setting.into(), json!(n))]))
                     .unwrap_or_default();
                 let req = ChatReq {
-                    model: "test", system: "", user: "hello", schema: None, schema_order: None,
-                    settings: &settings, timeout: None, max_output_tokens: mana,
+                    max_output_tokens: mana,
                     provider_output_tokens: provider,
-                    context_window: None,
-                    images: &[],
-                    resident: false,
+                    ..test_req(&settings)
                 };
                 let cap = req.generation_cap(Protocol::Http(HttpProto::OpenAi)).unwrap().unwrap();
                 assert_eq!((cap.tokens, cap.source), (expected, source));
@@ -1542,20 +1596,8 @@ mod tests {
 
     #[test]
     fn absent_output_caps_keep_protocol_defaults() {
-        let req = ChatReq {
-            model: "test",
-            system: "",
-            user: "hello",
-            schema: None,
-            schema_order: None,
-            settings: &BTreeMap::new(),
-            timeout: None,
-            max_output_tokens: None,
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
-        };
+        let settings = BTreeMap::new();
+        let req = test_req(&settings);
         assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap()["options"]
             .get("num_predict").is_none());
         assert!(openai_payload("openai", "test", &req, ImageMode::Inline, None).unwrap()
@@ -1570,18 +1612,9 @@ mod tests {
                 .map(|n| BTreeMap::from([("num_predict".into(), json!(n))]))
                 .unwrap_or_default();
             let req = ChatReq {
-                model: "test",
-                system: "",
-                user: "hello",
-                schema: None,
-                schema_order: None,
-                settings: &settings,
                 timeout: Some(Duration::from_millis(10)),
                 max_output_tokens: Some(7),
-                provider_output_tokens: None,
-                context_window: None,
-                images: &[],
-                resident: false,
+                ..test_req(&settings)
             };
             let body = ollama_payload("ollama", "test", &req, ImageMode::Inline, None).unwrap();
             assert_eq!(body["options"]["num_predict"], expected);
@@ -1595,10 +1628,7 @@ mod tests {
     #[test]
     fn think_is_forwarded_to_ollama_ignored_when_false_elsewhere_and_refused_when_true() {
         let req_with = |settings: &BTreeMap<String, Value>, f: &dyn Fn(&ChatReq)| {
-            f(&ChatReq {
-                model: "m", system: "", user: "hi", schema: None, schema_order: None, settings,
-                timeout: None, max_output_tokens: None, provider_output_tokens: None, context_window: None, images: &[], resident: false,
-            });
+            f(&ChatReq { model: "m", user: "hi", ..test_req(settings) });
         };
         let on = BTreeMap::from([("think".to_string(), json!(true))]);
         let off = BTreeMap::from([("think".to_string(), json!(false))]);
@@ -1620,20 +1650,7 @@ mod tests {
     #[test]
     fn exhausted_generation_is_rejected_before_dispatch() {
         let settings = BTreeMap::new();
-        let req = ChatReq {
-            model: "test",
-            system: "",
-            user: "hello",
-            schema: None,
-            schema_order: None,
-            settings: &settings,
-            timeout: None,
-            max_output_tokens: Some(0),
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
-        };
+        let req = ChatReq { max_output_tokens: Some(0), ..test_req(&settings) };
         assert!(ollama_payload("ollama", "test", &req, ImageMode::Inline, None)
             .unwrap_err()
             .contains("no token mana"));
@@ -1647,41 +1664,15 @@ mod tests {
 
     #[test]
     fn openai_and_anthropic_chat_round_trip_and_enforced_schemas() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", server.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for mut s in server.incoming().flatten() {
-                let mut line = String::new();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                r.read_line(&mut line).unwrap();
-                let mut content_len = 0usize;
-                loop {
-                    let mut h = String::new();
-                    if r.read_line(&mut h).unwrap() <= 2 {
-                        break;
-                    }
-                    if let Some((k, v)) = h.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut req_body = vec![0u8; content_len];
-                let _ = r.read_exact(&mut req_body);
-                let body = if line.contains("/v1/chat/completions") {
-                    r#"{"choices":[{"message":{"content":"{\"intent\":\"receipt\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":5}}"#
-                } else if line.contains("/v1/messages") {
-                    r#"{"content":[{"type":"text","text":"{\"intent\":\"receipt\"}"}],"stop_reason":"end_turn","usage":{"input_tokens":14,"output_tokens":6}}"#
-                } else {
-                    r#"{"data":[{"id":"gpt-4o-mini","owned_by":"openai","created":123}]}"#
-                };
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
+        let url = canned_http_server(|line, _| {
+            let body = if line.contains("/v1/chat/completions") {
+                r#"{"choices":[{"message":{"content":"{\"intent\":\"receipt\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":5}}"#
+            } else if line.contains("/v1/messages") {
+                r#"{"content":[{"type":"text","text":"{\"intent\":\"receipt\"}"}],"stop_reason":"end_turn","usage":{"input_tokens":14,"output_tokens":6}}"#
+            } else {
+                r#"{"data":[{"id":"gpt-4o-mini","owned_by":"openai","created":123}]}"#
+            };
+            ("200 OK", body.to_string())
         });
 
         let schema = json!({"type": "object", "required": ["intent"], "properties": {"intent": {"type": "string"}}});
@@ -1691,14 +1682,9 @@ mod tests {
             system: "be concise",
             user: "receipt #1",
             schema: Some(&schema),
-            schema_order: None,
-            settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(50),
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
+            ..test_req(&settings)
         };
         let oai = chat(&url, "openai/gpt-4o-mini", req).unwrap();
         assert_eq!(oai.content, r#"{"intent":"receipt"}"#);
@@ -1713,14 +1699,9 @@ mod tests {
             system: "be concise",
             user: "receipt #1",
             schema: Some(&schema),
-            schema_order: None,
-            settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(64),
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
+            ..test_req(&settings)
         };
         let ant = chat(&url, "anthropic/claude-sonnet-4", req_ant).unwrap();
         assert_eq!(ant.content, r#"{"intent":"receipt"}"#);
@@ -1750,15 +1731,8 @@ mod tests {
             model: "qwen3-8b",
             system: "sys",
             user: "usr",
-            schema: None,
-            schema_order: None,
-            settings: &settings,
-            timeout: None,
             max_output_tokens: Some(32),
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
+            ..test_req(&settings)
         };
         let p = payload("vllm/qwen3-8b", &req).unwrap();
         assert_eq!(p["model"], "qwen3-8b");
@@ -1767,34 +1741,16 @@ mod tests {
 
     #[test]
     fn fingerprints_ask_the_server_once_for_every_site() {
-        use std::io::{BufRead, BufReader, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", server.local_addr().unwrap());
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = hits.clone();
-        std::thread::spawn(move || {
-            for mut s in server.incoming().flatten() {
-                let mut line = String::new();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                r.read_line(&mut line).unwrap();
-                loop {
-                    let mut h = String::new();
-                    if r.read_line(&mut h).unwrap() <= 2 {
-                        break;
-                    }
-                }
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let body = if line.contains("/api/tags") {
-                    r#"{"models":[{"name":"a:latest","digest":"da","details":{}},{"name":"b","digest":"db","details":{}}]}"#
-                } else {
-                    r#"{"version":"0.9"}"#
-                };
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
+        let url = canned_http_server(move |line, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = if line.contains("/api/tags") {
+                r#"{"models":[{"name":"a:latest","digest":"da","details":{}},{"name":"b","digest":"db","details":{}}]}"#
+            } else {
+                r#"{"version":"0.9"}"#
+            };
+            ("200 OK", body.to_string())
         });
         let sites: std::collections::BTreeSet<String> = ["ollama/a", "ollama/b", "mock/x"]
             .into_iter()
@@ -1837,14 +1793,9 @@ mod tests {
             system: "sys",
             user: "usr",
             schema: Some(&schema),
-            schema_order: None,
-            settings: &settings,
-            timeout: None,
             max_output_tokens: Some(50),
-            provider_output_tokens: None,
-            context_window: None,
             images,
-            resident: false,
+            ..test_req(&settings)
         };
         f(&req)
     }
@@ -2072,17 +2023,9 @@ mod tests {
         let mk = |images: &[ImagePart]| {
             mock_chat(ChatReq {
                 model: "keyword",
-                system: "",
                 user: "hi",
-                schema: None,
-                schema_order: None,
-                settings: &settings,
-                timeout: None,
-                max_output_tokens: None,
-                provider_output_tokens: None,
-                context_window: None,
                 images,
-                resident: false,
+                ..test_req(&settings)
             })
         };
         let plain = mk(&[]);
@@ -2098,40 +2041,13 @@ mod tests {
 
     /// Serves `/api/show` with the given capabilities; counts requests.
     fn show_server(caps: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", server.local_addr().unwrap());
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = hits.clone();
-        std::thread::spawn(move || {
-            for mut s in server.incoming().flatten() {
-                let mut line = String::new();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                r.read_line(&mut line).unwrap();
-                let mut len = 0usize;
-                loop {
-                    let mut h = String::new();
-                    if r.read_line(&mut h).unwrap() <= 2 {
-                        break;
-                    }
-                    if let Some((k, v)) = h.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut body = vec![0u8; len];
-                let _ = r.read_exact(&mut body);
-                if line.starts_with("POST /api/show") {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                let out = format!(r#"{{"capabilities":{caps}}}"#);
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                    out.len()
-                );
+        let url = canned_http_server(move |line, _| {
+            if line.starts_with("POST /api/show") {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
+            ("200 OK", format!(r#"{{"capabilities":{caps}}}"#))
         });
         (url, hits)
     }
@@ -2161,39 +2077,12 @@ mod tests {
         status: &'static str,
         reply: Option<&'static str>,
     ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", server.local_addr().unwrap());
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        std::thread::spawn(move || {
-            for mut s in server.incoming().flatten() {
-                let mut line = String::new();
-                let mut r = BufReader::new(s.try_clone().unwrap());
-                r.read_line(&mut line).unwrap();
-                let mut len = 0usize;
-                loop {
-                    let mut h = String::new();
-                    if r.read_line(&mut h).unwrap() <= 2 {
-                        break;
-                    }
-                    if let Some((k, v)) = h.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                let mut body = vec![0u8; len];
-                let _ = r.read_exact(&mut body);
-                let body = String::from_utf8(body).unwrap();
-                let out = reply.map(String::from).unwrap_or_else(|| body.clone());
-                log.lock().unwrap().push(body);
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
-                    out.len()
-                );
-            }
+        let url = canned_http_server(move |_, body| {
+            let out = reply.map(String::from).unwrap_or_else(|| body.to_string());
+            log.lock().unwrap().push(body.to_string());
+            (status, out)
         });
         (url, seen)
     }
@@ -2207,15 +2096,10 @@ mod tests {
                 model: "m",
                 system: "sys",
                 user: "usr",
-                schema: None,
-                schema_order: None,
-                settings: &settings,
                 timeout: Some(Duration::from_secs(5)),
                 max_output_tokens: Some(50),
-                provider_output_tokens: None,
-                context_window: None,
                 images,
-                resident: false,
+                ..test_req(&settings)
             },
         )
     }
@@ -2475,75 +2359,31 @@ return: {answer: '${steps.second.output}'}
     fn fake_ollama_server(
         show_body: &'static str,
     ) -> (String, std::sync::Arc<Mutex<Vec<Value>>>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let chat_bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
         let show_hits = std::sync::Arc::new(AtomicUsize::new(0));
         let chat_out = chat_bodies.clone();
         let show_out = show_hits.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut header_end = None;
-                let mut content_len = 0usize;
-                loop {
-                    let n = match stream.read(&mut tmp) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let head = String::from_utf8_lossy(&buf[..pos]);
-                            for line in head.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(end) = header_end {
-                        if buf.len() >= end + content_len {
-                            break;
-                        }
-                    }
+        let url = canned_http_server(move |first_line, body| {
+            let reply = if first_line.starts_with("POST /api/show") {
+                show_out.fetch_add(1, Ordering::SeqCst);
+                show_body.to_string()
+            } else if first_line.starts_with("POST /api/chat") {
+                if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+                    chat_out.lock().unwrap().push(parsed);
                 }
-                let head = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
-                let first_line = head.lines().next().unwrap_or("");
-                let body_bytes = header_end.map_or(&[][..], |end| &buf[end..]);
-                let reply = if first_line.starts_with("POST /api/show") {
-                    show_out.fetch_add(1, Ordering::SeqCst);
-                    show_body.to_string()
-                } else if first_line.starts_with("POST /api/chat") {
-                    if let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes) {
-                        chat_out.lock().unwrap().push(parsed);
-                    }
-                    r#"{"message":{"content":"{\"color\":\"blue\"}"},"done_reason":"stop","prompt_eval_count":10,"eval_count":4}"#.to_string()
-                } else if first_line.starts_with("GET /api/tags") {
-                    r#"{"models":[{"name":"m","digest":"sha256:fake"}]}"#.to_string()
-                } else if first_line.starts_with("GET /api/version") {
-                    r#"{"version":"0.6.0"}"#.to_string()
-                } else {
-                    "{}".to_string()
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    reply.len(),
-                    reply
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
+                r#"{"message":{"content":"{\"color\":\"blue\"}"},"done_reason":"stop","prompt_eval_count":10,"eval_count":4}"#.to_string()
+            } else if first_line.starts_with("GET /api/tags") {
+                r#"{"models":[{"name":"m","digest":"sha256:fake"}]}"#.to_string()
+            } else if first_line.starts_with("GET /api/version") {
+                r#"{"version":"0.6.0"}"#.to_string()
+            } else {
+                "{}".to_string()
+            };
+            ("200 OK", reply)
         });
-        (format!("http://{addr}"), chat_bodies, show_hits)
+        (url, chat_bodies, show_hits)
     }
 
     #[test]
@@ -2839,13 +2679,8 @@ steps:
             user: "classify",
             schema: Some(schema),
             schema_order: Some(order),
-            settings: &settings,
             timeout: Some(Duration::from_secs(5)),
-            max_output_tokens: None,
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
+            ..test_req(&settings)
         };
         chat(&ollama_url, "ollama/qwen3:4b", req).unwrap();
         let raw_ollama = ollama_seen.lock().unwrap()[0].clone();
@@ -2871,14 +2706,8 @@ steps:
             system: "sys",
             user: "classify",
             schema: Some(schema),
-            schema_order: None,
-            settings: &settings,
             timeout: Some(Duration::from_secs(5)),
-            max_output_tokens: None,
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
+            ..test_req(&settings)
         };
         chat(&ollama_url2, "ollama/qwen3:4b", req_unordered).unwrap();
         let raw_unordered = ollama_seen2.lock().unwrap()[0].clone();
@@ -2897,13 +2726,9 @@ steps:
             user: "classify",
             schema: Some(schema),
             schema_order: Some(order),
-            settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(64),
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
+            ..test_req(&settings)
         };
         chat(&oai_url, "openai/m", req_oai).unwrap();
         let raw_oai = oai_seen.lock().unwrap()[0].clone();
@@ -2926,13 +2751,9 @@ steps:
             user: "classify",
             schema: Some(schema),
             schema_order: Some(order),
-            settings: &settings,
             timeout: Some(Duration::from_secs(5)),
             max_output_tokens: Some(64),
-            provider_output_tokens: None,
-            context_window: None,
-            images: &[],
-            resident: false,
+            ..test_req(&settings)
         };
         probe_chat(&prompt_url, "openai/m", req_prompt, true).unwrap();
         let raw_prompt = prompt_seen.lock().unwrap()[0].clone();

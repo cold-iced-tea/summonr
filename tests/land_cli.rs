@@ -1,57 +1,26 @@
 mod common;
+use common::{repo_root, run_git, CliHome};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
 
 struct Env {
-    root: PathBuf,
-    home: PathBuf,
+    home: CliHome,
     bare: PathBuf,
     main_repo: PathBuf,
     worktree: PathBuf,
     gh_log: PathBuf,
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Alice")
-        .env("GIT_AUTHOR_EMAIL", "alice@example.com")
-        .env("GIT_COMMITTER_NAME", "Alice")
-        .env("GIT_COMMITTER_EMAIL", "alice@example.com")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 impl Env {
     fn new(mode: &str, branch: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "summonr-land-e2e-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        let home = root.join("home");
-        let bare = root.join("origin.git");
-        let main_repo = root.join("demo");
-        let worktree = root.join("demo-wt");
-        let gh_log = root.join("gh.log");
-        let gh_state = root.join("gh-state.json");
-        let gh_script = root.join("fake-gh");
+        let home = CliHome::new("summonr-land-e2e");
+        let bare = home.join("origin.git");
+        let main_repo = home.join("demo");
+        let worktree = home.join("demo-wt");
+        let gh_log = home.join("gh.log");
+        let gh_state = home.join("gh-state.json");
+        let gh_script = home.join("fake-gh");
 
-        std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&bare).unwrap();
         std::fs::create_dir_all(&main_repo).unwrap();
 
@@ -194,19 +163,13 @@ sys.exit(1)
         );
         common::write_executable(&gh_script, &script);
 
-        let cfg_dir = home.join("config");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        std::fs::write(
-            cfg_dir.join("config.yaml"),
-            format!(
-                "gh: {}\nrepos:\n  demo:\n    path: {}\n    trunk: master\n    remote: origin\n",
-                gh_script.display(),
-                main_repo.display(),
-            ),
-        )
-        .unwrap();
+        home.write_config(&format!(
+            "gh: {}\nrepos:\n  demo:\n    path: {}\n    trunk: master\n    remote: origin\n",
+            gh_script.display(),
+            main_repo.display(),
+        ));
 
-        let env = Self { root, home, bare, main_repo, worktree, gh_log };
+        let env = Self { home, bare, main_repo, worktree, gh_log };
         let ritual_path = repo_root().join("rituals/repo/land.yaml");
         let (code, _, err) = env.summonr(&["inscribe", ritual_path.to_str().unwrap()]);
         assert_eq!(code, 0, "inscribe failed: {err}");
@@ -218,18 +181,7 @@ sys.exit(1)
     }
 
     fn summonr(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .args(args)
-            .env("SUMMONR_HOME", &self.home)
-            .env("HOME", &self.home)
-            .env_remove("SUMMONR_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CACHE_HOME")
-            .output()
-            .unwrap();
+        let out = self.home.cmd().args(args).output().unwrap();
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -260,19 +212,6 @@ sys.exit(1)
 
     fn gh_calls(&self) -> String {
         std::fs::read_to_string(&self.gh_log).unwrap_or_default()
-    }
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.home)
-            .env("HOME", &self.home)
-            .env_remove("SUMMONR_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .args(["core", "stop", "--json"])
-            .output();
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

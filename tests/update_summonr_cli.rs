@@ -1,13 +1,12 @@
 mod common;
+use common::{repo_root, run_git, CliHome};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Env {
-    root: PathBuf,
-    home: PathBuf,
+    home: CliHome,
     main_repo: PathBuf,
     install_dir: PathBuf,
     fake_bin: PathBuf,
@@ -15,45 +14,16 @@ struct Env {
     tmp_root: PathBuf,
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Alice")
-        .env("GIT_AUTHOR_EMAIL", "alice@example.com")
-        .env("GIT_COMMITTER_NAME", "Alice")
-        .env("GIT_COMMITTER_EMAIL", "alice@example.com")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 impl Env {
     fn new(cargo_mode: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "summonr-update-e2e-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        let home = root.join("home");
-        let bare = root.join("origin.git");
-        let main_repo = root.join("summonr-repo");
-        let install_dir = root.join("local-bin");
-        let fake_bin = root.join("fake-bin");
-        let tmp_root = root.join("tmp");
-        let cargo_log = root.join("cargo.log");
+        let home = CliHome::new("summonr-update-e2e");
+        let bare = home.join("origin.git");
+        let main_repo = home.join("summonr-repo");
+        let install_dir = home.join("local-bin");
+        let fake_bin = home.join("fake-bin");
+        let tmp_root = home.join("tmp");
+        let cargo_log = home.join("cargo.log");
 
-        std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&bare).unwrap();
         std::fs::create_dir_all(&main_repo).unwrap();
         std::fs::create_dir_all(&install_dir).unwrap();
@@ -73,8 +43,8 @@ impl Env {
 
         // Create release v0.4.1 directly on origin via a temporary clone so main_repo
         // doesn't even have v0.4.1 locally yet (exercises fetch-from-origin).
-        let pusher = root.join("pusher");
-        run_git(&root, &["clone", "-q", bare.to_str().unwrap(), pusher.to_str().unwrap()]);
+        let pusher = home.join("pusher");
+        run_git(home.path(), &["clone", "-q", bare.to_str().unwrap(), pusher.to_str().unwrap()]);
         std::fs::write(pusher.join("VERSION"), "0.4.1\n").unwrap();
         run_git(&pusher, &["add", "VERSION"]);
         run_git(&pusher, &["commit", "-q", "-m", "release v0.4.1"]);
@@ -158,8 +128,6 @@ sys.exit(2)
         common::write_executable(&fake_bin.join("cargo"), &fake_cargo);
 
         let helper = repo_root().join("scripts/update-summonr-helper");
-        let cfg_dir = home.join("config");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
         let config_yaml = format!(
             r#"commands:
   update-summonr-version:
@@ -214,10 +182,9 @@ sys.exit(2)
             main_repo = main_repo.display(),
             install_dir = install_dir.display(),
         );
-        std::fs::write(cfg_dir.join("config.yaml"), config_yaml).unwrap();
+        home.write_config(&config_yaml);
 
         let env = Self {
-            root,
             home,
             main_repo,
             install_dir,
@@ -235,17 +202,11 @@ sys.exit(2)
     }
 
     fn cli(&self, args: &[&str]) -> (i32, Value) {
-        let out = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.home)
-            .env("HOME", &self.home)
+        let out = self
+            .home
+            .cmd()
             .env("PATH", self.path_env())
             .env("TMPDIR", &self.tmp_root)
-            .env_remove("SUMMONR_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CACHE_HOME")
             .args(args)
             .output()
             .unwrap();
@@ -341,23 +302,6 @@ sys.exit(2)
     }
 }
 
-impl Drop for Env {
-    fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_summonr"))
-            .env("SUMMONR_HOME", &self.home)
-            .env("HOME", &self.home)
-            .env_remove("SUMMONR_SOCKET")
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CACHE_HOME")
-            .args(["core", "stop", "--json"])
-            .output();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 #[test]
 fn update_summonr_compiles_cleanly() {
     let ritual = repo_root().join("rituals/repo/update-summonr.yaml");
@@ -379,7 +323,7 @@ fn update_summonr_compiles_cleanly() {
 #[test]
 fn drill_covers_bad_tag_and_failed_test_with_writes_simulated() {
     let env = Env::new("test_fail");
-    let drill_path = env.root.join("update-summonr.drill.yaml");
+    let drill_path = env.home.join("update-summonr.drill.yaml");
     let install_dir = env.install_dir.to_string_lossy();
     let drill_yaml = format!(
         r#"drill: update-summonr-guardrails
@@ -463,7 +407,7 @@ cases:
 #[test]
 fn drill_simulated_install_leaves_binary_untouched() {
     let env = Env::new("ok");
-    let drill_path = env.root.join("update-summonr-sim.drill.yaml");
+    let drill_path = env.home.join("update-summonr-sim.drill.yaml");
     let install_dir = env.install_dir.to_string_lossy();
     let expected_sudo = format!(
         "sudo install -m 0755 {install_dir}/summonr /usr/local/bin/summonr"
@@ -587,7 +531,7 @@ fn version_mismatch_after_install_fails_loudly() {
 #[test]
 fn ungranted_install_dir_is_refused() {
     let env = Env::new("ok");
-    let rogue_dir = env.root.join("rogue-bin");
+    let rogue_dir = env.home.join("rogue-bin");
     std::fs::create_dir_all(&rogue_dir).unwrap();
     let (code, v) = env.run_update("v0.4.1", &rogue_dir, false);
     assert_ne!(code, 0, "expected refusal for ungranted install_dir: {v}");
