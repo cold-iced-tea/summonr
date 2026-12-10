@@ -2,6 +2,7 @@
 //! `show ID`, `accept ID`, `reject ID`. The CLI only asks the core; the core
 //! decides. Accepting or rejecting belongs to the owner, so nothing here is
 //! reachable over MCP.
+use super::output::{format_row, format_rubric};
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{bold, paint, Ink};
@@ -139,33 +140,25 @@ fn list_lines(d: &Value) -> Vec<String> {
     if list.is_empty() {
         return vec![paint(Ink::Dim, "No proposals await review.")];
     }
-    let mut out = vec![heading(&format!("{} PROPOSAL(S)", list.len()))];
+    let mut out = vec![format_rubric(&format!("{} PROPOSAL(S)", list.len()))];
     out.extend(list.iter().map(list_row));
     out.push(paint(Ink::Dim, "\n  review: summonr proposal show ID\n  decide: summonr proposal accept ID   or   summonr proposal reject ID"));
     out
 }
 
-fn heading(s: &str) -> String {
-    bold(Ink::Rubric, &format!("{} {s}", crate::theme::ornament()))
-}
-
-fn kv(key: &str, value: &str) -> String {
-    format!("  {} {value}", paint(Ink::Dim, &format!("{key:<10}")))
-}
-
 fn show_lines(d: &Value) -> Vec<String> {
     let id = field(d, "id");
     let mut out = vec![
-        heading(&format!("PROPOSAL {id}")),
-        kv("name", &field(d, "name")),
-        kv("hash", &field(d, "hash")),
-        kv("status", &field(d, "status")),
-        kv("by", &submitter_label(d)),
-        kv("created", &created_label(d)),
-        heading("REVIEW · deterministic, computed by the core"),
+        format_rubric(&format!("PROPOSAL {id}")),
+        format_row("name", &field(d, "name")),
+        format_row("hash", &field(d, "hash")),
+        format_row("status", &field(d, "status")),
+        format_row("by", &submitter_label(d)),
+        format_row("created", &created_label(d)),
+        format_rubric("REVIEW · deterministic, computed by the core"),
     ];
     out.extend(review_lines(&d["review"]).into_iter().map(|l| format!("  {l}")));
-    out.push(heading("DEFINITION · the proposed source; ⟦U+XXXX⟧ marks an escaped character"));
+    out.push(format_rubric("DEFINITION · the proposed source; ⟦U+XXXX⟧ marks an escaped character"));
     out.extend(definition_lines(s(d, "definition")));
     out.push(paint(Ink::Dim, &format!("\n  accept: summonr proposal accept {id}\n  reject: summonr proposal reject {id}")));
     out

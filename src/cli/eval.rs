@@ -1,46 +1,47 @@
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{paint, Ink};
-use super::output::count;
+use super::output::{count, finish_with_exit, read_json_file};
 use crate::{cwd, finish, row, rubric, s, target};
 use serde_json::{json, Value};
 
 pub(crate) fn attune(op: &Op, client: &mut Client) -> i32 {
     let result = target(op, "a <provider>/<model>")
         .and_then(|model| client.call("attune.probe", json!({"model": model})));
-    let code = result.as_ref().ok()
-        .and_then(|report| report["exit_code"].as_i64())
-        .unwrap_or(0) as i32;
-    let shown = finish(result, op.json, |report| {
-        rubric(&format!("ATTUNE · {}", s(report, "model")));
-        row("summon", s(report, "summon"));
-        row("engine", s(&report["engine"], "digest"));
-        if let Some(ctx) = report["context_window"].as_u64() {
-            row("context window", &count(ctx, "token", "tokens"));
-        }
-        let cost = &report["cost"];
-        let dollars = cost["cost_microusd"].as_u64()
-            .map(crate::util::fmt_cost_microusd)
-            .unwrap_or_else(|| "unknown cost".into());
-        row("usage", &format!("{} · {} · {dollars}", count(cost["requests"].as_u64().unwrap_or(0), "request", "requests"), count(cost["tokens"].as_u64().unwrap_or(0), "token", "tokens")));
-        for cap in report["capabilities"].as_array().into_iter().flatten() {
-            println!(
-                "  {}: {} → {} ({})",
-                s(cap, "name"),
-                cap["declared"].as_str().unwrap_or("undeclared"),
-                s(cap, "observed"),
-                s(cap, "verdict"),
-            );
-        }
-        match code {
-            8 => row("status", "engine unreachable"),
-            10 => row("status", "mana exhausted"),
-            11 => row("status", "cancelled"),
-            _ => {}
-        }
-        println!("{}", s(report, "suggestion"));
-    });
-    if shown == 0 { code } else { shown }
+    finish_with_exit(
+        result,
+        op.json,
+        |report| report["exit_code"].as_i64().unwrap_or(0) as i32,
+        |report| {
+            rubric(&format!("ATTUNE · {}", s(report, "model")));
+            row("summon", s(report, "summon"));
+            row("engine", s(&report["engine"], "digest"));
+            if let Some(ctx) = report["context_window"].as_u64() {
+                row("context window", &count(ctx, "token", "tokens"));
+            }
+            let cost = &report["cost"];
+            let dollars = cost["cost_microusd"].as_u64()
+                .map(crate::util::fmt_cost_microusd)
+                .unwrap_or_else(|| "unknown cost".into());
+            row("usage", &format!("{} · {} · {dollars}", count(cost["requests"].as_u64().unwrap_or(0), "request", "requests"), count(cost["tokens"].as_u64().unwrap_or(0), "token", "tokens")));
+            for cap in report["capabilities"].as_array().into_iter().flatten() {
+                println!(
+                    "  {}: {} → {} ({})",
+                    s(cap, "name"),
+                    cap["declared"].as_str().unwrap_or("undeclared"),
+                    s(cap, "observed"),
+                    s(cap, "verdict"),
+                );
+            }
+            match report["exit_code"].as_i64().unwrap_or(0) as i32 {
+                8 => row("status", "engine unreachable"),
+                10 => row("status", "mana exhausted"),
+                11 => row("status", "cancelled"),
+                _ => {}
+            }
+            println!("{}", s(report, "suggestion"));
+        },
+    )
 }
 
 pub(crate) fn experiment_sweep(op: &Op, client: &mut Client) -> i32 {
@@ -138,53 +139,53 @@ pub(crate) fn drill(op: &Op, client: &mut Client) -> i32 {
             }),
         )
     });
-    let code = match res.as_ref().ok().map(|d| {
-        d["failed"].as_u64().unwrap_or(0) + d["touchstone_errors"].as_u64().unwrap_or(0)
-    }) {
-        Some(n) if n > 0 => 14,
-        _ => 0,
-    };
-    let shown = finish(res, op.json, |d| {
-        for c in d["cases"].as_array().into_iter().flatten() {
-            if c["passed"] == true {
-                println!("{} {}", paint(Ink::Verdigris, "✓"), s(c, "id"));
-            } else if let (Some(err), true) = (
-                c["touchstone_error"].as_str(),
-                c["reasons"].as_array().is_some_and(Vec::is_empty),
-            ) {
-                println!(
-                    "{} {}: touchstone could not answer: {err}",
-                    paint(Ink::Gold, "?"),
-                    s(c, "id")
-                );
+    finish_with_exit(
+        res,
+        op.json,
+        |d| {
+            if d["failed"].as_u64().unwrap_or(0) + d["touchstone_errors"].as_u64().unwrap_or(0) > 0 {
+                14
             } else {
-                let reasons: Vec<&str> = c["reasons"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                println!(
-                    "{} {}: {}",
-                    paint(Ink::Rubric, "✕"),
-                    s(c, "id"),
-                    reasons.join("; ")
-                );
+                0
             }
-        }
-        match d["touchstone_errors"].as_u64() {
-            Some(n) if n > 0 => println!(
-                "{} passed, {} failed, {}",
-                d["passed"], d["failed"], count(n, "touchstone error", "touchstone errors")
-            ),
-            _ => println!("{} passed, {} failed", d["passed"], d["failed"]),
-        }
-    });
-    if shown != 0 {
-        shown
-    } else {
-        code
-    }
+        },
+        |d| {
+            for c in d["cases"].as_array().into_iter().flatten() {
+                if c["passed"] == true {
+                    println!("{} {}", paint(Ink::Verdigris, "✓"), s(c, "id"));
+                } else if let (Some(err), true) = (
+                    c["touchstone_error"].as_str(),
+                    c["reasons"].as_array().is_some_and(Vec::is_empty),
+                ) {
+                    println!(
+                        "{} {}: touchstone could not answer: {err}",
+                        paint(Ink::Gold, "?"),
+                        s(c, "id")
+                    );
+                } else {
+                    let reasons: Vec<&str> = c["reasons"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    println!(
+                        "{} {}: {}",
+                        paint(Ink::Rubric, "✕"),
+                        s(c, "id"),
+                        reasons.join("; ")
+                    );
+                }
+            }
+            match d["touchstone_errors"].as_u64() {
+                Some(n) if n > 0 => println!(
+                    "{} passed, {} failed, {}",
+                    d["passed"], d["failed"], count(n, "touchstone error", "touchstone errors")
+                ),
+                _ => println!("{} passed, {} failed", d["passed"], d["failed"]),
+            }
+        },
+    )
 }
 
 pub(crate) fn assay(op: &Op, client: &mut Client) -> i32 {
@@ -198,14 +199,8 @@ pub(crate) fn assay(op: &Op, client: &mut Client) -> i32 {
             );
         }
         let load_side = |spec: &str| -> Result<Value, RpcErr> {
-            let path = std::path::Path::new(spec);
-            if path.exists() {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|e| RpcErr::invalid(format!("cannot read {spec}: {e}")))?;
-                let parsed: Value = serde_json::from_str(&text)
-                    .map_err(|e| RpcErr::invalid(format!("invalid JSON in {spec}: {e}")))?;
-                // Unwrap CLI envelope {"schema_version": 1, "ok": true, "data": ...} if present
-                Ok(parsed.get("data").cloned().unwrap_or(parsed))
+            if std::path::Path::new(spec).exists() {
+                read_json_file(spec, true)
             } else {
                 Ok(Value::String(spec.to_string()))
             }
@@ -229,120 +224,115 @@ pub(crate) fn assay(op: &Op, client: &mut Client) -> i32 {
         client.call("assay", json!({"ritual": name, "version": op.version, "against": op.against, "baseline": op.baseline, "live": op.live, "model": op.model, "cwd": cwd()}))
     });
     // Exit codes let a scheduler act on the verdict: 12 drifted, 13 inconclusive.
-    let code = match res
-        .as_ref()
-        .ok()
-        .and_then(|d| d["drift"]["verdict"].as_str())
-    {
-        Some("drifted") => 12,
-        Some("inconclusive") => 13,
-        _ => 0,
-    };
-    let shown = finish(res, op.json, |d| {
-        let a = &d["account"];
-        rubric(&format!(
-            "ACCOUNT · {} version {} against {}",
-            s(d, "ritual"),
-            d["version"],
-            s(&d["set"], "name")
-        ));
-        row("model", d["model"].as_str().unwrap_or("none"));
-        row(
-            "cases",
-            &format!(
-                "{} · {} correct · {} wrong · {} invalid · {} failed · {} abstentions",
-                a["cases"], a["correct"], a["wrong"], a["invalid"], a["failed"], a["abstained"]
-            ),
-        );
-        let iv = &a["accuracy_interval_95"];
-        row(
-            "accuracy",
-            &format!(
-                "{}  (95% interval {:.0}–{:.0}%)",
-                paint(
-                    Ink::Phosphor,
-                    &format!("{:.1}%", a["accuracy"].as_f64().unwrap_or(0.0) * 100.0)
+    finish_with_exit(
+        res,
+        op.json,
+        |d| match d["drift"]["verdict"].as_str() {
+            Some("drifted") => 12,
+            Some("inconclusive") => 13,
+            _ => 0,
+        },
+        |d| {
+            let a = &d["account"];
+            rubric(&format!(
+                "ACCOUNT · {} version {} against {}",
+                s(d, "ritual"),
+                d["version"],
+                s(&d["set"], "name")
+            ));
+            row("model", d["model"].as_str().unwrap_or("none"));
+            row(
+                "cases",
+                &format!(
+                    "{} · {} correct · {} wrong · {} invalid · {} failed · {} abstentions",
+                    a["cases"], a["correct"], a["wrong"], a["invalid"], a["failed"], a["abstained"]
                 ),
-                iv[0].as_f64().unwrap_or(0.0) * 100.0,
-                iv[1].as_f64().unwrap_or(0.0) * 100.0
-            ),
-        );
-        row(
-            "abstained",
-            &format!(
-                "{:.1}%",
-                a["abstention_rate"].as_f64().unwrap_or(0.0) * 100.0
-            ),
-        );
-        row(
-            "cost",
-            &format!(
-                "{} ms mean per case · {}",
-                a["mean_ms"],
-                count(a["tokens"].as_u64().unwrap_or(0), "token", "tokens")
-            ),
-        );
-        for t in d["trials"].as_array().into_iter().flatten() {
-            if t["correct"] != true {
+            );
+            let iv = &a["accuracy_interval_95"];
+            row(
+                "accuracy",
+                &format!(
+                    "{}  (95% interval {:.0}–{:.0}%)",
+                    paint(
+                        Ink::Phosphor,
+                        &format!("{:.1}%", a["accuracy"].as_f64().unwrap_or(0.0) * 100.0)
+                    ),
+                    iv[0].as_f64().unwrap_or(0.0) * 100.0,
+                    iv[1].as_f64().unwrap_or(0.0) * 100.0
+                ),
+            );
+            row(
+                "abstained",
+                &format!(
+                    "{:.1}%",
+                    a["abstention_rate"].as_f64().unwrap_or(0.0) * 100.0
+                ),
+            );
+            row(
+                "cost",
+                &format!(
+                    "{} ms mean per case · {}",
+                    a["mean_ms"],
+                    count(a["tokens"].as_u64().unwrap_or(0), "token", "tokens")
+                ),
+            );
+            for t in d["trials"].as_array().into_iter().flatten() {
+                if t["correct"] != true {
+                    println!(
+                        "  {} {:<14} {} expected {} got {}",
+                        paint(Ink::Rubric, "✕"),
+                        s(t, "case"),
+                        paint(Ink::Dim, s(t, "outcome")),
+                        t["expected"],
+                        t["error"]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| t["got"].to_string())
+                    );
+                }
+            }
+            if d["baseline"] == "recorded" {
                 println!(
-                    "  {} {:<14} {} expected {} got {}",
-                    paint(Ink::Rubric, "✕"),
-                    s(t, "case"),
-                    paint(Ink::Dim, s(t, "outcome")),
-                    t["expected"],
-                    t["error"]
-                        .as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| t["got"].to_string())
+                    "{}",
+                    paint(Ink::Verdigris, "  Baseline recorded for this version.")
                 );
             }
-        }
-        if d["baseline"] == "recorded" {
-            println!(
-                "{}",
-                paint(Ink::Verdigris, "  Baseline recorded for this version.")
-            );
-        }
-        if let Some(dr) = d["drift"].as_object() {
-            let verdict = dr["verdict"].as_str().unwrap_or("");
-            let ink = match verdict {
-                "within tolerance" => Ink::Verdigris,
-                "drifted" => Ink::Rubric,
-                _ => Ink::Ember,
-            };
-            rubric("DRIFT");
-            row("verdict", &paint(ink, verdict));
-            row(
-                "change",
-                &format!(
-                    "accuracy {:+.1} points · abstention {:+.1} points",
-                    dr["accuracy_change"].as_f64().unwrap_or(0.0) * 100.0,
-                    dr["abstention_change"].as_f64().unwrap_or(0.0) * 100.0
-                ),
-            );
-            row(
-                "backend",
-                if dr["fingerprint_changed"] == true {
-                    "fingerprint changed since the baseline"
-                } else {
-                    "fingerprint unchanged"
-                },
-            );
-            for r in dr["reasons"].as_array().into_iter().flatten() {
-                row("because", &super::output::sanitize_terminal(r.as_str().unwrap_or("")));
+            if let Some(dr) = d["drift"].as_object() {
+                let verdict = dr["verdict"].as_str().unwrap_or("");
+                let ink = match verdict {
+                    "within tolerance" => Ink::Verdigris,
+                    "drifted" => Ink::Rubric,
+                    _ => Ink::Ember,
+                };
+                rubric("DRIFT");
+                row("verdict", &paint(ink, verdict));
+                row(
+                    "change",
+                    &format!(
+                        "accuracy {:+.1} points · abstention {:+.1} points",
+                        dr["accuracy_change"].as_f64().unwrap_or(0.0) * 100.0,
+                        dr["abstention_change"].as_f64().unwrap_or(0.0) * 100.0
+                    ),
+                );
+                row(
+                    "backend",
+                    if dr["fingerprint_changed"] == true {
+                        "fingerprint changed since the baseline"
+                    } else {
+                        "fingerprint unchanged"
+                    },
+                );
+                for r in dr["reasons"].as_array().into_iter().flatten() {
+                    row("because", &super::output::sanitize_terminal(r.as_str().unwrap_or("")));
+                }
+                println!(
+                    "{}",
+                    paint(
+                        Ink::Dim,
+                        &format!("  {}", super::output::sanitize_terminal(dr["note"].as_str().unwrap_or("")))
+                    )
+                );
             }
-            println!(
-                "{}",
-                paint(
-                    Ink::Dim,
-                    &format!("  {}", super::output::sanitize_terminal(dr["note"].as_str().unwrap_or("")))
-                )
-            );
-        }
-    });
-    if shown != 0 {
-        shown
-    } else {
-        code
-    }
+        },
+    )
 }

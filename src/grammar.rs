@@ -1107,6 +1107,20 @@ fn parse_command(args: &[String], executable: bool) -> Result<Op, ParseError> {
     Ok(op)
 }
 
+/// Detect whether raw CLI arguments request JSON output (`--json`,
+/// `returning json`, or `then return json`) before full grammar parsing.
+pub fn json_requested(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--json")
+        || has_returning_json(args)
+        || args
+            .windows(3)
+            .any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json")
+}
+
+fn has_returning_json(args: &[String]) -> bool {
+    args.windows(2).any(|w| w[0] == "returning" && w[1] == "json")
+}
+
 fn parse_help_invocation(
     args: &[String],
     help_pos: usize,
@@ -1122,15 +1136,8 @@ fn parse_help_invocation(
         .take_while(|(i, t)| !cur.is_clause_start(t, i + 1) && *t != "-h")
         .map(|(_, token)| token.clone())
         .collect();
-    let mut returning_seen = false;
-    if before.iter().any(|a| a == "--json") {
-        op.json = true;
-    }
-    if before.windows(2).any(|w| w[0] == "returning" && w[1] == "json") {
-        op.json = true;
-        returning_seen = true;
-    }
-    if before.windows(3).any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json") {
+    let mut returning_seen = has_returning_json(before);
+    if json_requested(before) {
         op.json = true;
     }
     cur.i = help_pos + 1;

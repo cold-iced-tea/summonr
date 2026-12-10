@@ -489,6 +489,69 @@ pub fn tighten_private_file(path: &std::path::Path) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Entry returned by [`lookup_passwd`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasswdEntry {
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+}
+
+/// Look up an OS user in the passwd database via `getpwnam_r`.
+/// Returns `Ok(None)` when no user with that name exists, or `Err` on invalid
+/// input (e.g. interior NUL) or OS error.
+pub fn lookup_passwd(user: &str) -> Result<Option<PasswdEntry>, String> {
+    let cname = std::ffi::CString::new(user)
+        .map_err(|_| format!("invalid OS username `{user}`"))?;
+    let mut buf_len = 4096usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `getpwnam_r` writes into our owned `pwd` and `buf`.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                cname.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 1_048_576 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 {
+            return Err(format!(
+                "getpwnam_r({user}) failed: {}",
+                std::io::Error::from_raw_os_error(rc)
+            ));
+        }
+        if res.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `res` is non-null and points to initialized `pwd` whose
+        // strings live inside `buf`.
+        let entry = unsafe {
+            let pw = &*res;
+            let home = if pw.pw_dir.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(pw.pw_dir)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            PasswdEntry {
+                uid: pw.pw_uid,
+                gid: pw.pw_gid,
+                home,
+            }
+        };
+        return Ok(Some(entry));
+    }
+}
+
 /// Non-blocking exclusive lock on `path` via `flock(LOCK_EX | LOCK_NB)`.
 /// Returns `Ok(Some(file))` when acquired, `Ok(None)` when another process
 /// holds it, or `Err` on I/O failure.
@@ -919,7 +982,7 @@ pub struct PricingConfig {
 
 impl PricingConfig {
     /// Exact integer microdollar cost (ceiling-rounded) for a single model call.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn cost_microusd(&self, prompt_tokens: u64, output_tokens: u64) -> Result<u64, String> {
         self.cost_microusd_with_cache(prompt_tokens, 0, output_tokens)
     }
@@ -1324,6 +1387,40 @@ pub(crate) fn parse_step_petition_ttl(raw: &str) -> Result<u64, String> {
     }
 }
 
+fn validate_tool_targets(
+    prefix: &str,
+    effect: &str,
+    targets: &[String],
+    declared: Option<(&str, &std::collections::BTreeSet<String>)>,
+) -> Result<(), String> {
+    let is_non_write = if declared.is_some() {
+        effect == "read"
+    } else {
+        matches!(effect, "read" | "pure")
+    };
+    if is_non_write && !targets.is_empty() {
+        let kind = if declared.is_some() { "commands" } else { "tools" };
+        return Err(format!("{prefix}: {effect} {kind} have no write targets"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for t in targets {
+        if t.trim().is_empty() {
+            return Err(format!("{prefix}: target names must not be empty"));
+        }
+        if !seen.insert(t.as_str()) {
+            return Err(format!("{prefix}: duplicate target `{t}`"));
+        }
+        if let Some((cmd_name, params)) = declared {
+            if !params.contains(t) {
+                return Err(format!(
+                    "{prefix}: `{t}` is not a declared parameter of command `{cmd_name}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     /// The global `petition_ttl` in milliseconds, which is also the ceiling
     /// for a step's own `petition_ttl`. `None` means petitions do not expire.
@@ -1499,66 +1596,29 @@ impl Config {
             }
             for (tname, tool) in &mcp.tools {
                 if let Some(targets) = &tool.targets {
-                    if tool.effect == "read" && !targets.is_empty() {
-                        return Err(format!(
-                            "{}: mcp_reagents.{name}.tools.{tname}.targets: read tools have no write targets",
-                            p.display()
-                        ));
-                    }
-                    let mut seen = std::collections::HashSet::new();
-                    for t in targets {
-                        if t.trim().is_empty() {
-                            return Err(format!(
-                                "{}: mcp_reagents.{name}.tools.{tname}.targets: target names must not be empty",
-                                p.display()
-                            ));
-                        }
-                        if !seen.insert(t.as_str()) {
-                            return Err(format!(
-                                "{}: mcp_reagents.{name}.tools.{tname}.targets: duplicate target `{t}`",
-                                p.display()
-                            ));
-                        }
-                    }
+                    validate_tool_targets(
+                        &format!("{}: mcp_reagents.{name}.tools.{tname}.targets", p.display()),
+                        &tool.effect,
+                        targets,
+                        None,
+                    )?;
                 }
             }
         }
         for (name, wasm) in &cfg.wasm_reagents {
             for (tname, tool) in &wasm.tools {
                 if let Some(targets) = &tool.targets {
-                    if matches!(tool.effect.as_str(), "read" | "pure") && !targets.is_empty() {
-                        return Err(format!(
-                            "{}: wasm_reagents.{name}.tools.{tname}.targets: {} tools have no write targets",
-                            p.display(),
-                            tool.effect
-                        ));
-                    }
-                    let mut seen = std::collections::HashSet::new();
-                    for t in targets {
-                        if t.trim().is_empty() {
-                            return Err(format!(
-                                "{}: wasm_reagents.{name}.tools.{tname}.targets: target names must not be empty",
-                                p.display()
-                            ));
-                        }
-                        if !seen.insert(t.as_str()) {
-                            return Err(format!(
-                                "{}: wasm_reagents.{name}.tools.{tname}.targets: duplicate target `{t}`",
-                                p.display()
-                            ));
-                        }
-                    }
+                    validate_tool_targets(
+                        &format!("{}: wasm_reagents.{name}.tools.{tname}.targets", p.display()),
+                        &tool.effect,
+                        targets,
+                        None,
+                    )?;
                 }
             }
         }
         for (name, cmd) in &cfg.commands {
             if let Some(targets) = &cmd.targets {
-                if cmd.effect == "read" && !targets.is_empty() {
-                    return Err(format!(
-                        "{}: commands.{name}.targets: read commands have no write targets",
-                        p.display()
-                    ));
-                }
                 let mut declared: std::collections::BTreeSet<String> =
                     cmd.params.keys().cloned().collect();
                 if let Some(s) = &cmd.stdin {
@@ -1576,27 +1636,12 @@ impl Config {
                         }
                     }
                 }
-                let mut seen = std::collections::HashSet::new();
-                for t in targets {
-                    if t.trim().is_empty() {
-                        return Err(format!(
-                            "{}: commands.{name}.targets: target names must not be empty",
-                            p.display()
-                        ));
-                    }
-                    if !seen.insert(t.as_str()) {
-                        return Err(format!(
-                            "{}: commands.{name}.targets: duplicate target `{t}`",
-                            p.display()
-                        ));
-                    }
-                    if !declared.contains(t) {
-                        return Err(format!(
-                            "{}: commands.{name}.targets: `{t}` is not a declared parameter of command `{name}`",
-                            p.display()
-                        ));
-                    }
-                }
+                validate_tool_targets(
+                    &format!("{}: commands.{name}.targets", p.display()),
+                    &cmd.effect,
+                    targets,
+                    Some((name.as_str(), &declared)),
+                )?;
             }
         }
         if let Some(colab) = &cfg.colab {
@@ -2259,6 +2304,15 @@ commands:
         let shifted = now_ms();
         set_clock_offset_ms(0);
         assert!(shifted - before >= 3_599_000, "{before} -> {shifted}");
+    }
+
+    #[test]
+    fn lookup_passwd_resolves_root_and_handles_missing_and_nul() {
+        let root = lookup_passwd("root").unwrap().expect("root user should exist");
+        assert_eq!(root.uid, 0);
+        assert!(!root.home.is_empty());
+        assert_eq!(lookup_passwd("summonr-no-such-user-9f8e7d6c").unwrap(), None);
+        assert!(lookup_passwd("bad\0user").is_err());
     }
 }
 

@@ -52,26 +52,7 @@ impl OsLookup for RealOs {
     }
 
     fn user_uid(&self, name: &str) -> Option<u32> {
-        let cname = CString::new(name).ok()?;
-        let mut buf = vec![0u8; 4096];
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut res: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: `getpwnam_r` writes into our owned `pwd` and `buf`.
-        let rc = unsafe {
-            libc::getpwnam_r(
-                cname.as_ptr(),
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut res,
-            )
-        };
-        if rc == 0 && !res.is_null() {
-            // SAFETY: `res` is non-null and points to initialized `pwd`.
-            Some(unsafe { (*res).pw_uid })
-        } else {
-            None
-        }
+        crate::util::lookup_passwd(name).ok().flatten().map(|e| e.uid)
     }
 }
 

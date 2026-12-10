@@ -1,7 +1,7 @@
-use super::output::count;
+use super::output::{count, finish_with_exit, print_seal, read_json_file, resolve_path};
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
-use crate::theme::{self, bold, paint, Ink};
+use crate::theme::{bold, paint, Ink};
 use crate::util::{fmt_ago, now_ms};
 use crate::{epitaph, finish, keys, row, rubric, s, short};
 use serde_json::{json, Value};
@@ -59,11 +59,7 @@ pub(crate) fn epitaph_command(op: &Op, client: &mut Client) -> i32 {
             let key = keys::PublicKey::parse(s(d, "core_key")).map(|k| k.id()).unwrap_or_default();
             let mark = if d["verifies"] == true { paint(Ink::Verdigris, "✓ verifies") } else { paint(Ink::Rubric, "✕ does not verify") };
             row("signed by", &format!("{}   {mark}", short(&key)));
-            if theme::tty() {
-                for line in theme::seal(s(d, "hash")).into_iter().flatten() {
-                    println!("              {}", paint(Ink::Gold, &line));
-                }
-            }
+            print_seal(s(d, "hash"), "              ");
         }),
         _ => finish(
             Err(RpcErr::syntax("use: epitaph RUN | epitaph RUN reveal PART | epitaph prove RUN | epitaph verify FILE | epitaph export FROM TO FILE")),
@@ -92,11 +88,7 @@ pub(crate) fn chain_command(op: &Op, client: &mut Client) -> i32 {
         rubric("CHAIN · this core");
         row("head", &format!("#{}", d["seq"]));
         row("hash", &keys::grouped(s(d, "hash")));
-        if theme::tty() {
-            for line in theme::seal(s(d, "hash")).into_iter().flatten() {
-                println!("              {}", paint(Ink::Gold, &line));
-            }
-        }
+        print_seal(s(d, "hash"), "              ");
     })
 }
 
@@ -259,57 +251,63 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
             args["tsa_ca"] = json!(ca);
         }
         let res = client.call("chain_verify", args);
-        let ok = res.as_ref().map(|d| d["ok"] == true).unwrap_or(false);
-        let code = finish(res, op.json, |d| {
-            match &d["problem"] {
-                Value::Null => println!("{} Verified {}.", paint(Ink::Verdigris, "✓"), count(d["checked"].as_u64().unwrap_or(0), "epitaph", "epitaphs")),
-                pr => println!("{} epitaph {}: {}", paint(Ink::Rubric, "✕"), pr["seq"], s(pr, "reason")),
-            }
-            for run in d["not_checkable"].as_array().into_iter().flatten() {
-                println!("  {} {}: its elegy is gone, so its contents can't be re-checked", paint(Ink::Gold, "?"), run.as_str().unwrap_or(""));
-            }
-            match (&d["mark"]["added_since"], d["mark"]["error"].as_str()) {
-                (Value::Number(n), _) => println!("{} The chain still contains this mark. {} added since.", paint(Ink::Verdigris, "✓"), count(n.as_u64().unwrap_or(0), "epitaph", "epitaphs")),
-                (_, Some(e)) => println!("{} {e}", paint(Ink::Rubric, "✕")),
-                _ => {}
-            }
-            for w in d["witnesses"].as_array().into_iter().flatten() {
-                println!("  witness {}: last countersigned #{} {}", s(w, "peer"), w["seq"], fmt_ago(w["time"].as_i64().unwrap_or(0)));
-                if w["valid"] == false {
-                    println!("    {} countersignature does not verify under the pinned witness key", paint(Ink::Rubric, "✕"));
+        return finish_with_exit(
+            res,
+            op.json,
+            |d| if d["ok"] == true { 0 } else { 15 },
+            |d| {
+                match &d["problem"] {
+                    Value::Null => println!("{} Verified {}.", paint(Ink::Verdigris, "✓"), count(d["checked"].as_u64().unwrap_or(0), "epitaph", "epitaphs")),
+                    pr => println!("{} epitaph {}: {}", paint(Ink::Rubric, "✕"), pr["seq"], s(pr, "reason")),
                 }
-                if w["matches"] == false {
-                    println!("    {} it countersigned a different epitaph #{}: this history was rewritten after it was witnessed", paint(Ink::Rubric, "✕"), w["seq"]);
+                for run in d["not_checkable"].as_array().into_iter().flatten() {
+                    println!("  {} {}: its elegy is gone, so its contents can't be re-checked", paint(Ink::Gold, "?"), run.as_str().unwrap_or(""));
                 }
-            }
-            for t in d["timestamps"].as_array().into_iter().flatten() {
-                println!("  timestamp #{} from {}: {}", t["seq"], s(t, "url"), s(t, "verdict"));
-                if t["matches"] == false {
-                    println!("    {} it timestamped a different epitaph #{}: this history was rewritten after it was timestamped", paint(Ink::Rubric, "✕"), t["seq"]);
+                match (&d["mark"]["added_since"], d["mark"]["error"].as_str()) {
+                    (Value::Number(n), _) => println!("{} The chain still contains this mark. {} added since.", paint(Ink::Verdigris, "✓"), count(n.as_u64().unwrap_or(0), "epitaph", "epitaphs")),
+                    (_, Some(e)) => println!("{} {e}", paint(Ink::Rubric, "✕")),
+                    _ => {}
                 }
-            }
-        });
-        return if code != 0 { code } else if ok { 0 } else { 15 };
+                for w in d["witnesses"].as_array().into_iter().flatten() {
+                    println!("  witness {}: last countersigned #{} {}", s(w, "peer"), w["seq"], fmt_ago(w["time"].as_i64().unwrap_or(0)));
+                    if w["valid"] == false {
+                        println!("    {} countersignature does not verify under the pinned witness key", paint(Ink::Rubric, "✕"));
+                    }
+                    if w["matches"] == false {
+                        println!("    {} it countersigned a different epitaph #{}: this history was rewritten after it was witnessed", paint(Ink::Rubric, "✕"), w["seq"]);
+                    }
+                }
+                for t in d["timestamps"].as_array().into_iter().flatten() {
+                    println!("  timestamp #{} from {}: {}", t["seq"], s(t, "url"), s(t, "verdict"));
+                    if t["matches"] == false {
+                        println!("    {} it timestamped a different epitaph #{}: this history was rewritten after it was timestamped", paint(Ink::Rubric, "✕"), t["seq"]);
+                    }
+                }
+            },
+        );
     }
     // A file: an export (optionally with a mark) or a reveal.
-    let file: Value = match std::fs::read_to_string(&p[0]).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+    let file: Value = match read_json_file(&p[0], false) {
         Ok(v) => v,
-        Err(e) => return finish(Err::<Value, _>(RpcErr::invalid(format!("{}: {e}", p[0]))), op.json, |_| {}),
+        Err(e) => return finish(Err::<Value, _>(e), op.json, |_| {}),
     };
     if file["kind"] == "pact-thread" {
-        let path = std::fs::canonicalize(&p[0]).map(|x| x.display().to_string()).unwrap_or_else(|_| p[0].clone());
+        let path = resolve_path(&p[0]);
         let res = client.call("pact_verify", json!({"file": path, "key": op.key}));
-        let ok = res.as_ref().map(|d| d["ok"] == true).unwrap_or(false);
-        let code = finish(res, op.json, |d| {
-            if d["ok"] == true {
-                println!("{} Pact thread verified: {}, {}, {} checked.", paint(Ink::Verdigris, "✓"), count(d["entries"].as_u64().unwrap_or(0), "entry", "entries"), count(d["calls"].as_u64().unwrap_or(0), "call", "calls"), count(d["epitaphs_checked"].as_u64().unwrap_or(0), "delivery epitaph", "delivery epitaphs"));
-            } else if let Some(f) = d["forks"].as_array().filter(|f| !f.is_empty()) {
-                println!("{} {}: a core signed two different entries on the same previous entry — signed evidence that it equivocated", paint(Ink::Rubric, "✕"), count(f.len() as u64, "fork", "forks"));
-            } else {
-                println!("{} entry {}: {}", paint(Ink::Rubric, "✕"), d["problem"]["entry"], s(&d["problem"], "reason"));
-            }
-        });
-        return if code != 0 { code } else if ok { 0 } else { 15 };
+        return finish_with_exit(
+            res,
+            op.json,
+            |d| if d["ok"] == true { 0 } else { 15 },
+            |d| {
+                if d["ok"] == true {
+                    println!("{} Pact thread verified: {}, {}, {} checked.", paint(Ink::Verdigris, "✓"), count(d["entries"].as_u64().unwrap_or(0), "entry", "entries"), count(d["calls"].as_u64().unwrap_or(0), "call", "calls"), count(d["epitaphs_checked"].as_u64().unwrap_or(0), "delivery epitaph", "delivery epitaphs"));
+                } else if let Some(f) = d["forks"].as_array().filter(|f| !f.is_empty()) {
+                    println!("{} {}: a core signed two different entries on the same previous entry — signed evidence that it equivocated", paint(Ink::Rubric, "✕"), count(f.len() as u64, "fork", "forks"));
+                } else {
+                    println!("{} entry {}: {}", paint(Ink::Rubric, "✕"), d["problem"]["entry"], s(&d["problem"], "reason"));
+                }
+            },
+        );
     }
     if file.get("reveal").is_some() {
         let e = &file["epitaph"];
@@ -350,11 +348,7 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
 /// The full fingerprint for comparing by eye, with its seal on a terminal.
 pub(crate) fn show_fingerprint(id: &str) {
     row("fingerprint", &keys::grouped(id));
-    if theme::tty() {
-        for line in theme::seal(id).into_iter().flatten() {
-            println!("              {}", paint(Ink::Gold, &line));
-        }
-    }
+    print_seal(id, "              ");
 }
 
 const COMPARE: &str = "Compare this fingerprint with the other device before relying on it.";
@@ -373,11 +367,7 @@ pub(crate) fn familiar_command(op: &Op, client: &mut Client) -> i32 {
                     let state = if x["revoked"].is_null() { "" } else { " (revoked)" };
                     println!("  {} {}{}", bold(Ink::Bone, s(&x, "name")), paint(Ink::Dim, s(&x, "kind")), paint(Ink::Rubric, state));
                     println!("      {}", paint(Ink::Dim, &keys::grouped(s(&x, "id"))));
-                    if theme::tty() {
-                        for line in theme::seal(s(&x, "id")).into_iter().flatten() {
-                            println!("      {}", paint(Ink::Gold, &line));
-                        }
-                    }
+                    print_seal(s(&x, "id"), "      ");
                     println!("      allowed: {}", x["allowed"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).filter(|s| !s.is_empty()).unwrap_or_else(|| "nothing".into()));
                 }
             });
@@ -387,24 +377,13 @@ pub(crate) fn familiar_command(op: &Op, client: &mut Client) -> i32 {
             Some(k) => client.call("familiar_add", json!({"name": name, "key": k})),
             None => Err(crate::syntax_at(1, "give the public key: familiar add NAME key ed25519:…")),
         },
-        (Some("register-grant"), 2) => {
-            match std::fs::read_to_string(&p[1])
-                .map_err(|e| RpcErr::invalid(format!("cannot read {}: {e}", p[1])))
-                .and_then(|t| {
-                    serde_json::from_str::<Value>(&t)
-                        .map_err(|e| RpcErr::invalid(format!("invalid grant JSON: {e}")))
-                }) {
-                Ok(parsed) => {
-                    let grant = parsed.get("data").cloned().unwrap_or(parsed);
-                    let mut args = json!({"grant": grant});
-                    if let Some(k) = &op.key {
-                        args["root_key"] = json!(k);
-                    }
-                    client.call("familiar_register_grant", args)
-                }
-                Err(e) => Err(e),
+        (Some("register-grant"), 2) => read_json_file(&p[1], true).and_then(|grant| {
+            let mut args = json!({"grant": grant});
+            if let Some(k) = &op.key {
+                args["root_key"] = json!(k);
             }
-        }
+            client.call("familiar_register_grant", args)
+        }),
         (Some(verb @ ("allow" | "disallow" | "withdraw")), n)
             if n >= 3 || (n == 2 && (op.pact.is_some() || op.attune.is_some())) =>
         {
@@ -487,20 +466,7 @@ pub(crate) fn epitaph_verify_command(op: &Op) -> i32 {
             .positionals
             .get(1)
             .ok_or_else(|| crate::syntax_at(1, "use: epitaph verify FILE (or `-` for stdin)"))?;
-        let text = if path == "-" {
-            use std::io::Read;
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| RpcErr::invalid(format!("stdin: {e}")))?;
-            buf
-        } else {
-            std::fs::read_to_string(path)
-                .map_err(|e| RpcErr::invalid(format!("cannot read {path}: {e}")))?
-        };
-        let parsed: Value = serde_json::from_str(&text)
-            .map_err(|e| RpcErr::invalid(format!("invalid proof JSON: {e}")))?;
-        let data = parsed.get("data").unwrap_or(&parsed);
+        let data = read_json_file(path, true)?;
         let leaf_hash = data["leaf_hash"]
             .as_str()
             .ok_or_else(|| RpcErr::invalid("proof JSON missing `leaf_hash`"))?;
@@ -669,20 +635,6 @@ pub(crate) fn dataset_command(op: &Op, client: &mut Client) -> i32 {
 pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
     let p = &op.positionals;
     let arg = |i: usize| p.get(i).cloned().unwrap_or_default();
-    let abs = |f: &str| {
-        std::fs::canonicalize(f)
-            .map(|x| x.display().to_string())
-            .unwrap_or_else(|_| {
-                let path = std::path::Path::new(f);
-                if path.is_absolute() {
-                    f.to_string()
-                } else {
-                    std::env::current_dir()
-                        .map(|d| d.join(path).display().to_string())
-                        .unwrap_or_else(|_| f.to_string())
-                }
-            })
-    };
     let sub = p.first().map(String::as_str).unwrap_or("list");
     if sub == "prune" {
         crate::note_warning("Export first with summonr dataset export if you want this data.".into(), op.json);
@@ -693,7 +645,7 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
         ("export", 1 | 2) => {
             let from_ms = op.args.get("from").and_then(|v| v.parse::<i64>().ok());
             let to_ms = op.args.get("to").and_then(|v| v.parse::<i64>().ok());
-            let file = if p.len() == 2 { Some(abs(&arg(1))) } else { None };
+            let file = if p.len() == 2 { Some(resolve_path(&arg(1))) } else { None };
             client.call(
                 "audit_export",
                 json!({
@@ -711,7 +663,7 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
                     keys::PublicKey::parse(me["key"].as_str().unwrap_or("")).map_err(RpcErr::invalid)
                 }),
             };
-            key_res.and_then(|pk| crate::core::audit::verify_evidence_bundle(&abs(&arg(1)), &pk))
+            key_res.and_then(|pk| crate::core::audit::verify_evidence_bundle(&resolve_path(&arg(1)), &pk))
         }
         ("prune", 1) => match op.args.get("days") {
             Some(days) => days.parse::<u64>()
@@ -723,80 +675,79 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
             "use: audit [list | verify | export [FILE] [--format json|ndjson] [given from=MS to=MS] | verify-bundle FILE [key K] | prune given days=N [--dry-run]]",
         )),
     };
-    let failed_verify = sub == "verify" && res.as_ref().is_ok_and(|d| d["ok"] != true);
-    let code = finish(res, op.json, |d| match sub {
-        "verify" => {
-            if d["ok"] == true {
-                println!(
-                    "{} audit_log verified ({}, head {})",
-                    paint(Ink::Verdigris, "✓"),
-                    count(d["checked"].as_u64().unwrap_or(0), "entry", "entries"),
-                    short(s(d, "head"))
-                );
-            } else {
-                println!(
-                    "{} audit_log FAILED at seq {}: {}",
-                    paint(Ink::Rubric, "✕"),
-                    d["problem"]["seq"],
-                    s(&d["problem"], "reason")
-                );
+    finish_with_exit(
+        res,
+        op.json,
+        |d| if sub == "verify" && d["ok"] != true { 15 } else { 0 },
+        |d| match sub {
+            "verify" => {
+                if d["ok"] == true {
+                    println!(
+                        "{} audit_log verified ({}, head {})",
+                        paint(Ink::Verdigris, "✓"),
+                        count(d["checked"].as_u64().unwrap_or(0), "entry", "entries"),
+                        short(s(d, "head"))
+                    );
+                } else {
+                    println!(
+                        "{} audit_log FAILED at seq {}: {}",
+                        paint(Ink::Rubric, "✕"),
+                        d["problem"]["seq"],
+                        s(&d["problem"], "reason")
+                    );
+                }
             }
-        }
-        "verify-bundle" => {
-            println!(
-                "{} evidence bundle verified ({}, {}, merkle {})",
-                paint(Ink::Verdigris, "✓"),
-                count(d["audit_entries"].as_u64().unwrap_or(0), "audit entry", "audit entries"),
-                count(d["epitaphs"].as_u64().unwrap_or(0), "epitaph", "epitaphs"),
-                short(s(d, "epitaph_merkle_root"))
-            );
-        }
-        "export" => {
-            if let Some(nd) = d["ndjson"].as_str() {
-                print!("{nd}");
-            } else if d["file"].is_string() {
+            "verify-bundle" => {
                 println!(
-                    "Exported evidence bundle to {} ({}, {}, hash {})",
-                    bold(Ink::Bone, s(d, "file")),
+                    "{} evidence bundle verified ({}, {}, merkle {})",
+                    paint(Ink::Verdigris, "✓"),
                     count(d["audit_entries"].as_u64().unwrap_or(0), "audit entry", "audit entries"),
                     count(d["epitaphs"].as_u64().unwrap_or(0), "epitaph", "epitaphs"),
-                    short(s(d, "bundle_hash"))
-                );
-            } else {
-                println!("{}", serde_json::to_string_pretty(d).unwrap_or_default());
-            }
-        }
-        "prune" => {
-            if d["dry_run"] == true {
-                println!("Dry run: would prune {}.", count(d["would_prune"].as_u64().unwrap_or(0), "ended summon", "ended summons"));
-            } else {
-                println!("Pruned {}. Epitaph chain preserved.", count(d["pruned"].as_u64().unwrap_or(0), "ended summon", "ended summons"));
-            }
-        }
-        _ => {
-            let items = d.as_array().cloned().unwrap_or_default();
-            if items.is_empty() {
-                println!("{}", paint(Ink::Dim, "No audit entries."));
-            }
-            for e in items {
-                println!(
-                    "  #{} {} {} {} ({}) [{}] {}",
-                    e["seq"],
-                    bold(Ink::Bone, s(&e, "action")),
-                    s(&e, "target"),
-                    paint(Ink::Dim, s(&e, "actor")),
-                    s(&e, "outcome"),
-                    short(s(&e, "hash")),
-                    fmt_ago(e["ts"].as_i64().unwrap_or(0))
+                    short(s(d, "epitaph_merkle_root"))
                 );
             }
-        }
-    });
-    if failed_verify && code == 0 {
-        15
-    } else {
-        code
-    }
+            "export" => {
+                if let Some(nd) = d["ndjson"].as_str() {
+                    print!("{nd}");
+                } else if d["file"].is_string() {
+                    println!(
+                        "Exported evidence bundle to {} ({}, {}, hash {})",
+                        bold(Ink::Bone, s(d, "file")),
+                        count(d["audit_entries"].as_u64().unwrap_or(0), "audit entry", "audit entries"),
+                        count(d["epitaphs"].as_u64().unwrap_or(0), "epitaph", "epitaphs"),
+                        short(s(d, "bundle_hash"))
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(d).unwrap_or_default());
+                }
+            }
+            "prune" => {
+                if d["dry_run"] == true {
+                    println!("Dry run: would prune {}.", count(d["would_prune"].as_u64().unwrap_or(0), "ended summon", "ended summons"));
+                } else {
+                    println!("Pruned {}. Epitaph chain preserved.", count(d["pruned"].as_u64().unwrap_or(0), "ended summon", "ended summons"));
+                }
+            }
+            _ => {
+                let items = d.as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    println!("{}", paint(Ink::Dim, "No audit entries."));
+                }
+                for e in items {
+                    println!(
+                        "  #{} {} {} {} ({}) [{}] {}",
+                        e["seq"],
+                        bold(Ink::Bone, s(&e, "action")),
+                        s(&e, "target"),
+                        paint(Ink::Dim, s(&e, "actor")),
+                        s(&e, "outcome"),
+                        short(s(&e, "hash")),
+                        fmt_ago(e["ts"].as_i64().unwrap_or(0))
+                    );
+                }
+            }
+        },
+    )
 }
 
 pub(crate) fn operator_command(op: &Op, client: &mut Client) -> i32 {

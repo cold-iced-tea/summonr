@@ -66,7 +66,7 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let wants_json = json_requested(&args);
+    let wants_json = grammar::json_requested(&args);
     match take_home(&mut args, &cwd()) {
         // Set before anything reads it, so a core this CLI starts inherits it.
         Ok((home, indices)) => {
@@ -89,7 +89,7 @@ fn main() {
         return;
     }
     let typed_flags = args.iter().any(|a| a.starts_with("--"));
-    let wants_json = json_requested(&args);
+    let wants_json = grammar::json_requested(&args);
     let mut op = match grammar::parse_cli(&args) {
         Ok(op) => op,
         Err(mut e) => {
@@ -121,12 +121,6 @@ fn main() {
         }
     };
     std::process::exit(run(op, &paths, style));
-}
-
-fn json_requested(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--json")
-        || args.windows(2).any(|w| w[0] == "returning" && w[1] == "json")
-        || args.windows(3).any(|w| w[0] == "then" && w[1] == "return" && w[2] == "json")
 }
 
 /// Remove `--home PATH` (or `--home=PATH`) from the command line, wherever it
@@ -317,14 +311,11 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
 }
 
 pub(crate) fn rubric(s: &str) {
-    println!(
-        "{}",
-        bold(Ink::Rubric, &format!("{} {s}", theme::ornament()))
-    );
+    println!("{}", cli::output::format_rubric(s));
 }
 
 pub(crate) fn row(key: &str, value: &str) {
-    println!("  {} {value}", paint(Ink::Dim, &format!("{key:<10}")));
+    println!("{}", cli::output::format_row(key, value));
 }
 
 pub(crate) fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -520,11 +511,7 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
             rubric("IDENTITY · this core");
             row("key", s(d, "key"));
             row("fingerprint", &keys::grouped(s(d, "id")));
-            if theme::tty() {
-                for line in theme::seal(s(d, "id")).into_iter().flatten() {
-                    println!("              {}", paint(Ink::Gold, &line));
-                }
-            }
+            cli::output::print_seal(s(d, "id"), "              ");
             println!("{}", paint(Ink::Dim, "Give the key to another device to pin this core; compare the full fingerprint, not the seal."));
         }),
         "graveyard" => cli::runs::graveyard_command(op, client),
