@@ -3464,13 +3464,18 @@ fn reading_withheld_output_stops_and_is_never_recovered() {
     let ended = abstain_flow_run(&home, "read-in-abstained-body", root, json!({
         "steps": [
             withheld_ask(),
-            {"id": "note", "operation": "data.trim", "arguments": {"text": "${steps.ask.output.category}"}},
+            {"id": "note", "operation": "data.trim", "arguments": {"text": "${steps.ask.output.category}"},
+             "retry": 2,
+             "fallback": [{"id": "rescued", "operation": "data.trim", "arguments": {"text": " rescued "}}]},
             {"id": "never", "operation": "data.trim", "arguments": {"text": " x "}},
         ],
         "return": {"note": "${steps.note.output}"}
     }));
     assert_eq!(ended["outcome"], "abstained", "{ended}");
     assert_eq!(ended["result"], json!({"withheld": true}), "{ended}");
+    // Neither retried nor handed to the fallback.
+    let events = home.call("events", json!({"summon": ended["id"]})).unwrap().to_string();
+    assert!(!events.contains("step.retry") && !events.contains("step.fallback") && !events.contains("retrying"), "{events}");
 }
 
 #[test]
@@ -3881,4 +3886,53 @@ fn an_abstention_that_decides_whether_a_write_runs_holds_it() {
     ]}));
     assert!(!dir.join("child-arg.txt").exists());
     assert_eq!(unknown_holds(&home), 2);
+}
+
+#[test]
+fn an_abstention_that_left_no_step_record_keeps_writes_denied() {
+    let home = Home::new("");
+    let dir = home.root.join("unrecorded-abstention");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    // A child that abstains and then fails: the caller abstained, and no
+    // step record of the caller says so.
+    home.inscribe_def(json!({
+        "ritual": "abstain-then-fail", "model": "mock/keyword",
+        "steps": [
+            withheld_ask(),
+            {"id": "bad", "operation": "data.parse_json", "arguments": {"text": "not json"}},
+        ]
+    }), false);
+    let ended = abstain_flow_run(&home, "unrecorded", root, json!({
+        "steps": [withheld_ask(), abstain_call("abstain-then-fail", json!({}))],
+        "finally": [
+            {"if": "steps.ask.output.category == 'x'", "then": [], "else": [],
+             "unknown": [withheld_write(root, "w1", "finally.txt")]},
+        ]
+    }));
+    assert!(!dir.join("finally.txt").exists());
+    assert!(pending_held_by(&home).is_empty(), "the write must be denied, not held: {ended}");
+}
+
+#[test]
+fn an_abstained_item_that_then_fails_keeps_nothing() {
+    let home = Home::new("");
+    let dir = home.root.join("abstain-then-fail-item");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+    let ended = abstain_flow_run(&home, "item-abstains-then-fails", root, json!({
+        "inputs": {"items": {"type": "list", "default": [{"id": "sender-chosen"}]}},
+        "steps": [
+            {"id": "loop", "each": "t in inputs.items", "on_failure": "continue", "steps": [
+                {"id": "first", "operation": "data.trim", "arguments": {"text": " produced-before "}},
+                {"id": "ask", "model": {"prompt": "x", "abstain_if": "true"}},
+                {"id": "bad", "operation": "data.parse_json", "arguments": {"text": "not json"}},
+            ]},
+            {"id": "stop", "operation": "data.parse_json", "arguments": {"text": "not json"}},
+        ]
+    }));
+    // The failed run's partial result carries the loop's envelopes.
+    let partial = ended["result"].to_string();
+    assert!(partial.contains("loop"), "{ended}");
+    assert!(!partial.contains("sender-chosen") && !partial.contains("produced-before"), "{partial}");
 }

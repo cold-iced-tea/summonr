@@ -327,7 +327,7 @@ impl Core {
                         let reason = json!({"reason": format!("rite `{id}` stage `{sid}` failed: its run ended held")}).to_string();
                         for pid in self.pending_held_writes(&summon_id) {
                             self.persisted(self.db.lock().unwrap().execute(
-                                "UPDATE petitions SET status='cancelled', decided=?2, result=?3 WHERE id=?1 AND status='pending'",
+                                "UPDATE petitions SET status='stale', decided=?2, result=?3 WHERE id=?1 AND status='pending'",
                                 params![pid, now_ms(), reason],
                             ));
                             cancelled.push(pid);
@@ -336,7 +336,7 @@ impl Core {
                     self.record_rite_event(
                         &id,
                         "stage_failed",
-                        json!({"stage": sid, "summon": summon_id, "outcome": outcome, "cancelled_petitions": cancelled}),
+                        json!({"stage": sid, "summon": summon_id, "outcome": outcome, "stale_petitions": cancelled}),
                     );
                     continue;
                 }
@@ -877,7 +877,7 @@ stages:
         assert_eq!(pending(&home), 0);
         let all = home.call("petitions", json!({"status":"all"})).unwrap();
         assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
-        assert_eq!(all[0]["status"], "cancelled", "{all}");
+        assert_eq!(all[0]["status"], "stale", "{all}");
         let pid = all[0]["id"].as_str().unwrap().to_string();
         assert!(home.call("petition_decide", json!({"permit": true, "ids": [pid]})).is_err());
         // Advancing again neither reruns the stage nor files a second petition.

@@ -723,11 +723,13 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             let after = args["after"].as_u64().unwrap_or(0);
             let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 200);
             let slim = args["slim"].as_bool().unwrap_or(false);
-            let mut run = client.call("get", json!({"summon": run_id}))?;
+            // As the agent, never the owner: the record an agent reads has
+            // what abstained steps said withheld.
+            let mut run = client.call("get", json!({"summon": run_id, "caller": "agent"}))?;
             let resolved = run["id"].as_str().unwrap_or(&run_id).to_string();
             let events = client.call(
                 "events",
-                json!({"summon": resolved, "after": after, "limit": limit, "slim": slim}),
+                json!({"summon": resolved, "after": after, "limit": limit, "slim": slim, "caller": "agent"}),
             )?;
             let next_after = events
                 .as_array()
