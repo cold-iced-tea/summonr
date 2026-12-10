@@ -1,0 +1,136 @@
+use panels_model::nucleus::{Drawing, Ink};
+use panels_model::space::Camera;
+use panels_model::strand::{
+    build_strand, demo_strand, hit_strand, layout_strand, BeadKind, StrandFrame, StrandTarget,
+    WeightMode,
+};
+use serde_json::json;
+
+#[test]
+fn builds_strand_from_record_and_logs_with_retries_and_tethers() {
+    let record = json!({
+        "ok": true,
+        "data": {
+            "id": "s-42",
+            "ritual": "sort-invoices",
+            "version": 2,
+            "familiar": "familiar:scribe",
+            "status": "ended",
+            "outcome": "returned",
+            "epitaph": { "hash": "sha256:deadbeef" }
+        }
+    });
+    let logs = json!({
+        "ok": true,
+        "data": [
+            { "seq": 1, "ts": 1000, "kind": "summon.start", "text": "started", "data": {} },
+            { "seq": 2, "ts": 1200, "kind": "model.attempt", "text": "attempt 1", "data": { "step": "classify", "tokens": 500, "ok": false } },
+            { "seq": 3, "ts": 1500, "kind": "model.attempt", "text": "attempt 2", "data": { "step": "classify", "tokens": 600, "ok": true } },
+            { "seq": 4, "ts": 1600, "kind": "branch.then", "text": "taken", "data": { "step": "gate" } },
+            { "seq": 5, "ts": 1700, "kind": "petition.created", "text": "held", "data": { "step": "write", "operation": "file.write_text", "arguments": { "root": "ledger", "path": "a.json" }, "status": "pending" } },
+            { "seq": 6, "ts": 1800, "kind": "summon.end", "text": "done", "data": {} }
+        ]
+    });
+
+    let strand = build_strand(&record, &logs);
+    assert_eq!(strand.run_id, "s-42");
+    assert_eq!(strand.familiar.as_deref(), Some("scribe"));
+    assert_eq!(strand.total_tokens, 1100);
+    // Two consecutive model.attempt events on `classify` collapse into one retried Model bead.
+    let model = strand
+        .beads
+        .iter()
+        .find(|b| b.kind == BeadKind::Model)
+        .expect("model bead");
+    assert_eq!(model.retried, 1);
+    assert_eq!(model.tokens, 1100);
+    // Branch records not-taken stub.
+    let branch = strand
+        .beads
+        .iter()
+        .find(|b| b.kind == BeadKind::Branch)
+        .expect("branch bead");
+    assert_eq!(branch.branch_not_taken.as_deref(), Some("else"));
+    // File write petition creates an outpost and tether.
+    assert_eq!(strand.outposts.len(), 1);
+    assert_eq!(strand.outposts[0].target, "ledger/a.json");
+    assert_eq!(strand.tethers.len(), 1);
+}
+
+#[test]
+fn demo_strand_layouts_fray_catenary_scan_pulse_and_hit_testing() {
+    let strand = demo_strand();
+    assert!(strand.demo);
+    let cam = Camera::default();
+    let frame = StrandFrame {
+        w: 1200.0,
+        h: 800.0,
+        t: 0.0,
+        reduced_motion: true,
+        weight: WeightMode::Time,
+        scan: None,
+    };
+    let scene = layout_strand(&strand, &cam, &frame);
+    assert!(!scene.items.is_empty());
+
+    // Items are sorted far-to-near.
+    for pair in scene.items.windows(2) {
+        assert!(pair[0].depth >= pair[1].depth);
+    }
+
+    // Failing step draws a 3-fibre Rubric fray.
+    let fray_item = scene
+        .items
+        .iter()
+        .find(|it| {
+            it.drawings
+                .iter()
+                .filter(|d| matches!(d, Drawing::Path { ink: Ink::Rubric, .. }))
+                .count()
+                == 3
+        })
+        .expect("3-fibre fray on failing step");
+    assert!(fray_item.drawings.len() >= 3);
+
+    // Hit-testing finds the root bead at its projected centre.
+    let root_item = scene
+        .items
+        .iter()
+        .find(|it| it.target == Some(StrandTarget::Bead(0)))
+        .expect("root bead drawn");
+    assert_eq!(
+        hit_strand(&scene, root_item.centre[0], root_item.centre[1]),
+        Some(StrandTarget::Bead(0))
+    );
+
+    // Scan pulse dims routine beads while keeping flagged beads bright.
+    let scan_scene = layout_strand(
+        &strand,
+        &cam,
+        &StrandFrame {
+            scan: Some(1.0),
+            ..frame
+        },
+    );
+    let routine = scan_scene
+        .items
+        .iter()
+        .find(|it| it.target == Some(StrandTarget::Bead(1)))
+        .expect("routine code bead");
+    let frayed = scan_scene
+        .items
+        .iter()
+        .find(|it| it.target == Some(StrandTarget::Bead(8)))
+        .expect("failed bead");
+    assert!(routine.alpha < 0.25);
+    assert!(frayed.alpha > 0.9);
+}
+
+#[test]
+fn navigation_helpers_find_failures_knots_and_effects() {
+    let strand = demo_strand();
+    assert_eq!(strand.next_failure_or_tip(None), Some(8));
+    assert_eq!(strand.next_knot(None), Some(7));
+    assert_eq!(strand.next_effect_bead(None), Some(1));
+    assert_eq!(strand.next_effect_bead(Some(1)), Some(7));
+}

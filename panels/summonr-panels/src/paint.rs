@@ -1,5 +1,6 @@
 use gpui::{prelude::*, *};
 use panels_model::nucleus::{Body, Drawing, Font, Ink, NucleusScene};
+use panels_model::strand::{StrandScene, StrandTarget};
 
 #[derive(Clone)]
 pub struct PanelFonts {
@@ -141,6 +142,127 @@ pub fn render_scene(
                                     && matches!(item.body, Some(Body::Familiar(_)))
                                     && *ink == Ink::Dim;
                                 let ink = if emphasized { Ink::Violet } else { *ink };
+                                let text = text.replace(['\n', '\r'], " ");
+                                let run = TextRun {
+                                    len: text.len(),
+                                    font: font(fonts.font_for(*face)),
+                                    color: color(ink, item.alpha).into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                let line = window.text_system().shape_line(
+                                    text.into(),
+                                    px(*size),
+                                    &[run],
+                                    None,
+                                );
+                                let dx = if *centered { line.width / 2.0 } else { px(0.0) };
+                                let _ = line.paint(
+                                    origin + point(px(*x) - dx, px(y - size)),
+                                    px(*size),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+pub fn render_strand_scene(
+    scene: std::rc::Rc<StrandScene>,
+    selected: Option<StrandTarget>,
+    fonts: PanelFonts,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            window.paint_quad(fill(bounds, rgb(Ink::Paper.hex())));
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let origin = bounds.origin;
+                for item in &scene.items {
+                    let is_sel = selected.is_some() && selected == item.target;
+                    if is_sel {
+                        let r = (item.hit_radius + 4.0).max(16.0);
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    origin + point(px(item.centre[0] - r), px(item.centre[1] - r)),
+                                    size(px(r * 2.0), px(r * 2.0)),
+                                ),
+                                color(Ink::Violet, 0.16),
+                            )
+                            .corner_radii(px(r)),
+                        );
+                    }
+                    for drawing in &item.drawings {
+                        match drawing {
+                            Drawing::Path {
+                                points,
+                                ink,
+                                alpha,
+                                width,
+                                dash,
+                            } => {
+                                paint_path(
+                                    window,
+                                    origin,
+                                    points,
+                                    *width,
+                                    *dash,
+                                    color(*ink, item.alpha * alpha),
+                                );
+                            }
+                            Drawing::Dot {
+                                at: [x, y],
+                                radius,
+                                ink,
+                            } => {
+                                let diameter = px(radius * 2.0);
+                                window.paint_quad(
+                                    fill(
+                                        Bounds::new(
+                                            origin + point(px(x - radius), px(y - radius)),
+                                            size(diameter, diameter),
+                                        ),
+                                        color(*ink, item.alpha),
+                                    )
+                                    .corner_radii(px(*radius)),
+                                );
+                            }
+                            Drawing::Quad {
+                                origin: [x, y],
+                                size: [w, h],
+                                ink,
+                            } => {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        origin + point(px(*x), px(*y)),
+                                        size(px(*w), px(*h)),
+                                    ),
+                                    color(*ink, item.alpha),
+                                ));
+                            }
+                            Drawing::Text {
+                                at: [x, y],
+                                text,
+                                ink,
+                                font: face,
+                                size,
+                                centered,
+                            } => {
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let ink = if is_sel { Ink::ApricotBright } else { *ink };
                                 let text = text.replace(['\n', '\r'], " ");
                                 let run = TextRun {
                                     len: text.len(),

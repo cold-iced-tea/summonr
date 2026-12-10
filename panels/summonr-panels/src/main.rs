@@ -1,34 +1,88 @@
 mod paint;
+mod petitions_view;
+mod strand_view;
 
 use gpui::{prelude::*, *};
 use paint::{render_scene, PanelFonts};
 use panels_model::nucleus::{hit, layout_nucleus, Body, Frame, Ink, NucleusScene};
+use panels_model::petitions::{demo_inbox, InboxState};
 use panels_model::souls::Souls;
 use panels_model::space::Camera;
+use panels_model::strand::{demo_strand, Strand};
 use panels_model::{
     build_realm, fetch_envelopes, load_realm, parse_realm, summonr_bin, Realm, RealmError,
     RealmFile,
 };
+use petitions_view::PetitionsView;
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use strand_view::StrandView;
 
 const FONT_IM_FELL: &[u8] = include_bytes!("../assets/fonts/IMFellEnglish-Regular.ttf");
 const FONT_IM_FELL_SC: &[u8] = include_bytes!("../assets/fonts/IMFellEnglishSC-Regular.ttf");
 const FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
-const USAGE: &str = "usage: summonr-panels circle [--demo]";
+const USAGE: &str = "usage: summonr-panels <circle|petitions|strand [RUN_ID]> [--demo]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PanelKind {
+    Circle,
+    Petitions,
+    Strand { run_id: Option<String> },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
+    panel: PanelKind,
     demo: bool,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
-    match args {
-        [panel] if panel == "circle" => Ok(CliArgs { demo: false }),
-        [panel, flag] if panel == "circle" && flag == "--demo" => Ok(CliArgs { demo: true }),
+    let Some((first, rest)) = args.split_first() else {
+        return Err(USAGE.to_string());
+    };
+    match first.as_str() {
+        "circle" => match rest {
+            [] => Ok(CliArgs {
+                panel: PanelKind::Circle,
+                demo: false,
+            }),
+            [flag] if flag == "--demo" => Ok(CliArgs {
+                panel: PanelKind::Circle,
+                demo: true,
+            }),
+            _ => Err(USAGE.to_string()),
+        },
+        "petitions" => match rest {
+            [] => Ok(CliArgs {
+                panel: PanelKind::Petitions,
+                demo: false,
+            }),
+            [flag] if flag == "--demo" => Ok(CliArgs {
+                panel: PanelKind::Petitions,
+                demo: true,
+            }),
+            _ => Err(USAGE.to_string()),
+        },
+        "strand" => {
+            let mut demo = false;
+            let mut run_id: Option<String> = None;
+            for tok in rest {
+                if tok == "--demo" {
+                    demo = true;
+                } else if tok.starts_with('-') || run_id.is_some() {
+                    return Err(USAGE.to_string());
+                } else {
+                    run_id = Some(tok.clone());
+                }
+            }
+            Ok(CliArgs {
+                panel: PanelKind::Strand { run_id },
+                demo,
+            })
+        }
         _ => Err(USAGE.to_string()),
     }
 }
@@ -291,7 +345,7 @@ impl CircleView {
                         run.ended.saturating_sub(run.started),
                         run.tokens
                     ),
-                    "Opens its run's anatomy (next panel)".into(),
+                    "Press Enter to open in Strand".into(),
                 ]
             }
             Body::Run(id) => {
@@ -328,12 +382,42 @@ impl CircleView {
         })
     }
 
+    fn open_sibling_panel(&self, panel: &str, arg: Option<&str>) {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg(panel);
+            if let Some(a) = arg {
+                cmd.arg(a);
+            } else if self.demo {
+                cmd.arg("--demo");
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "q" => window.remove_window(),
             "escape" => self.selected = None,
             "r" => self.camera.reset(),
             "d" => self.toggle_demo(),
+            "p" => {
+                self.open_sibling_panel("petitions", None);
+                return;
+            }
+            "enter" => {
+                match self.selected.as_ref() {
+                    Some(Body::Ember(id)) | Some(Body::Run(id)) => {
+                        if self.demo {
+                            self.open_sibling_panel("strand", None);
+                        } else {
+                            self.open_sibling_panel("strand", Some(id));
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             "up" => self.camera.turn(0.0, 0.06),
             "down" => self.camera.turn(0.0, -0.06),
             "left" => self.camera.turn(-0.08, 0.0),
@@ -538,6 +622,11 @@ impl Render for CircleView {
                             view.camera.reset();
                             cx.notify();
                         },
+                    )))
+                    .child(rail_button("petitions", "P · inbox").on_click(cx.listener(
+                        |view, _, _, _| {
+                            view.open_sibling_panel("petitions", None);
+                        },
                     ))),
             )
             .child(heading("Waiting on you", 22.0, &fonts).mt(px(15.0)))
@@ -597,7 +686,7 @@ fn initial_placeholder_realm(
     }
 }
 
-fn window_options(title: &str, cx: &App) -> WindowOptions {
+fn window_options(title: &str, app_id: &str, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -608,8 +697,28 @@ fn window_options(title: &str, cx: &App) -> WindowOptions {
             title: Some(SharedString::from(title.to_string())),
             ..Default::default()
         }),
-        app_id: Some("summonr.circle".into()),
+        app_id: Some(app_id.to_string()),
         ..Default::default()
+    }
+}
+
+fn empty_strand(run_id: Option<String>) -> Strand {
+    Strand {
+        run_id: run_id.unwrap_or_default(),
+        ritual: "loading…".into(),
+        version: None,
+        familiar: None,
+        outcome: "loading".into(),
+        live: false,
+        receipt_verified: None,
+        epitaph_hash: None,
+        total_tokens: 0,
+        total_duration_ms: 0,
+        beads: Vec::new(),
+        outposts: Vec::new(),
+        tethers: Vec::new(),
+        notice: None,
+        demo: false,
     }
 }
 
@@ -632,8 +741,6 @@ fn main() {
 
     let reduced_motion = reduced_motion_enabled();
     let realm_file = load_configured_realm();
-    let initial = initial_placeholder_realm(realm_file, cli.demo);
-    let title = initial.title.clone();
 
     gpui_platform::application().run(move |cx| {
         let fonts = register_fonts(cx);
@@ -644,10 +751,52 @@ fn main() {
             }
         })
         .detach();
-        let initial_realm = initial.clone();
-        if let Err(err) = cx.open_window(window_options(&title, cx), |w, cx| {
-            cx.new(|cx| CircleView::new(initial_realm, cli.demo, reduced_motion, true, w, cx))
-        }) {
+
+        let res = match cli.panel.clone() {
+            PanelKind::Circle => {
+                let initial = initial_placeholder_realm(realm_file.clone(), cli.demo);
+                let title = initial.title.clone();
+                cx.open_window(window_options(&title, "summonr.circle", cx), |w, cx| {
+                    cx.new(|cx| CircleView::new(initial, cli.demo, reduced_motion, true, w, cx))
+                })
+                .map(|_| ())
+            }
+            PanelKind::Petitions => {
+                let initial = if cli.demo {
+                    demo_inbox(now_ms())
+                } else {
+                    InboxState {
+                        petitions: Vec::new(),
+                        proposals: Vec::new(),
+                        notice: None,
+                        demo: false,
+                    }
+                };
+                cx.open_window(
+                    window_options("Petitions & Proposals", "summonr.petitions", cx),
+                    |w, cx| cx.new(|cx| PetitionsView::new(initial, cli.demo, true, w, cx)),
+                )
+                .map(|_| ())
+            }
+            PanelKind::Strand { run_id } => {
+                let initial = if cli.demo {
+                    demo_strand()
+                } else {
+                    empty_strand(run_id.clone())
+                };
+                cx.open_window(
+                    window_options("Strand of Fate", "summonr.strand", cx),
+                    |w, cx| {
+                        cx.new(|cx| {
+                            StrandView::new(initial, run_id, cli.demo, reduced_motion, true, w, cx)
+                        })
+                    },
+                )
+                .map(|_| ())
+            }
+        };
+
+        if let Err(err) = res {
             eprintln!("summonr-panels: failed to open window: {err}");
             cx.quit();
             return;
@@ -659,21 +808,137 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use panels_model::petitions::InboxTab;
+    use panels_model::strand::{StrandTarget, WeightMode};
     use panels_model::{ChainState, MagusState, Slot};
 
     #[::core::prelude::v1::test]
-    fn cli_args_accept_only_circle_and_optional_demo() {
+    fn cli_args_parse_circle_petitions_and_strand() {
         assert_eq!(
             parse_cli_args(&["circle".into()]),
-            Ok(CliArgs { demo: false })
+            Ok(CliArgs {
+                panel: PanelKind::Circle,
+                demo: false
+            })
         );
         assert_eq!(
             parse_cli_args(&["circle".into(), "--demo".into()]),
-            Ok(CliArgs { demo: true })
+            Ok(CliArgs {
+                panel: PanelKind::Circle,
+                demo: true
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["petitions".into()]),
+            Ok(CliArgs {
+                panel: PanelKind::Petitions,
+                demo: false
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["petitions".into(), "--demo".into()]),
+            Ok(CliArgs {
+                panel: PanelKind::Petitions,
+                demo: true
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["strand".into(), "s-123".into()]),
+            Ok(CliArgs {
+                panel: PanelKind::Strand {
+                    run_id: Some("s-123".into())
+                },
+                demo: false
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["strand".into(), "--demo".into()]),
+            Ok(CliArgs {
+                panel: PanelKind::Strand { run_id: None },
+                demo: true
+            })
         );
         assert!(parse_cli_args(&[]).is_err());
-        assert!(parse_cli_args(&["petitions".into()]).is_err());
+        assert!(parse_cli_args(&["unknown".into()]).is_err());
         assert!(parse_cli_args(&["circle".into(), "--unknown".into()]).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn headless_petitions_window_switches_tabs_and_decides_demo_items() {
+        gpui_platform::headless().run(|cx| {
+            let fonts = register_fonts(cx);
+            cx.set_global(fonts);
+            let initial = demo_inbox(1_000_000_000);
+            let win = cx
+                .open_window(
+                    window_options("Petitions & Proposals", "summonr.petitions", cx),
+                    |w, cx| cx.new(|cx| PetitionsView::new(initial, true, false, w, cx)),
+                )
+                .expect("open headless petitions window");
+
+            win.update(cx, |view, _, cx| {
+                assert_eq!(view.tab, InboxTab::Petitions);
+                assert_eq!(view.inbox.petitions.len(), 2);
+                view.decide_selected(true, cx);
+                assert_eq!(view.inbox.petitions.len(), 1);
+                view.toggle_tab();
+                assert_eq!(view.tab, InboxTab::Proposals);
+                assert_eq!(view.inbox.proposals.len(), 2);
+                view.decide_selected(false, cx);
+                assert_eq!(view.inbox.proposals.len(), 1);
+            })
+            .unwrap();
+
+            cx.spawn(async |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+                cx.update(|cx| cx.quit())
+            })
+            .detach();
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn headless_strand_window_walks_beads_scans_and_toggles_flat_table() {
+        gpui_platform::headless().run(|cx| {
+            let fonts = register_fonts(cx);
+            cx.set_global(fonts);
+            let initial = demo_strand();
+            let win = cx
+                .open_window(
+                    window_options("Strand of Fate", "summonr.strand", cx),
+                    |w, cx| {
+                        cx.new(|cx| {
+                            StrandView::new(initial, None, true, true, false, w, cx)
+                        })
+                    },
+                )
+                .expect("open headless strand window");
+
+            win.update(cx, |view, _, _| {
+                assert_eq!(view.selected, Some(StrandTarget::Bead(0)));
+                view.jump_failure();
+                assert_eq!(view.selected, Some(StrandTarget::Bead(8)));
+                view.jump_knot();
+                assert_eq!(view.selected, Some(StrandTarget::Bead(7)));
+                view.toggle_weight();
+                assert_eq!(view.weight, WeightMode::Tokens);
+                view.toggle_flat();
+                assert!(view.flat_table);
+                view.trigger_scan();
+                assert_eq!(view.scan_progress(), Some(1.0));
+            })
+            .unwrap();
+
+            cx.spawn(async |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+                cx.update(|cx| cx.quit())
+            })
+            .detach();
+        });
     }
 
     #[::core::prelude::v1::test]
@@ -715,7 +980,7 @@ mod tests {
                 demo_feed: Vec::new(),
             };
             let win = cx
-                .open_window(window_options("Summonr", cx), |w, cx| {
+                .open_window(window_options("Summonr", "summonr.circle", cx), |w, cx| {
                     cx.new(|cx| CircleView::new(realm, false, true, false, w, cx))
                 })
                 .expect("open headless circle window");

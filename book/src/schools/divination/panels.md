@@ -9,9 +9,12 @@ The panels talk to Summonr only through the documented CLI (`summonr … --json`
 ```bash
 cargo build --manifest-path panels/Cargo.toml --release --locked
 ./panels/target/release/summonr-panels circle
+./panels/target/release/summonr-panels petitions
+./panels/target/release/summonr-panels strand <RUN_ID>
 ```
 
-- The circle window sets Wayland app id `summonr.circle` so window managers (such as Hyprland) can place it with rules.
+- Each panel sets its own Wayland app id (`summonr.circle`, `summonr.petitions`, `summonr.strand`) so window managers (such as Hyprland) can place it with rules.
+- From `circle`, press `P` to open `petitions`, or select a run/ember and press `Enter` to open it in `strand`.
 - Passing no panel name, or an unknown panel name, prints usage and exits `2`.
 - Launching without a Wayland or X11 display exits cleanly with a clear error message instead of panicking.
 - Polling runs on a background thread every 3 seconds so a slow or stopped core never blocks painting; if the core is unreachable, the window stays open, shows the error in its status line, and recovers on the next poll.
@@ -83,6 +86,23 @@ summonr-panels circle --demo
 | `Esc` | Clear selection |
 | `q` | Close the window |
 
-Set `SUMMONR_REDUCED_MOTION=1` to freeze all animation; souls then do not fall, and embers appear where they rest.
+## Petitions & Proposals (`summonr-panels petitions`)
+
+The petitions panel combines owner decisions in one inbox:
+
+- **Petitions tab:** pending held actions sorted oldest-first, showing the ritual, step, operation, arguments, model reasoning, target digest, and a `hold: model` badge when held by runtime model-taint. Press `a` to permit, `x` to deny, or `s` to open the run's Strand.
+- **Proposals tab:** pending ritual drafts and Transmutation revisions (`revises vN`), highlighting `MODEL → CODE` crystallization evidence and replay proof counts, with the full YAML definition. Press `a` to accept (automatically passing `--confirm` when new operations require it) or `x` to reject.
+- Press `Tab` to switch tabs, `↑`/`↓` (`k`/`j`) to move, `d` to toggle `--demo`, `r` to refresh, `q` or `Esc` to close.
+
+## The Strand of Fate (`summonr-panels strand [RUN_ID]`)
+
+The strand panel draws one run as a hanging 3D catenary cord in the same character-cell style and camera as the nucleus:
+
+- **Cord & fray:** earlier steps lie further back; waiting knots (`◇`, apricot) visibly sag; bundles (`×N`) pull taut; failures split into a 3-fibre rubric **fray**.
+- **Beads & outposts:** code steps (dim), model judgement (`◆`, violet, with retry loop-back curls), branches (`⑂`, with faint not-taken stub), child side-strands, and effect tethers out to target outposts (dashed when simulated).
+- **Scan pulse (`Space` or `Q`):** sends a pulse from root to tip lighting failures, retries, outliers, and waiting knots while dimming routine steps.
+- **Keys:** drag to turn, shift-drag or `↑`/`↓` to tilt, wheel to zoom, `←`/`→` to walk beads, `F` jump to failure/tip, `K` cycle knots, `E` cycle effect beads, `T` toggle time/token cord weight, `L` toggle flat trace table, `P` open Petitions, `R` reset camera, `d` toggle demo, `q` close.
+
+Set `SUMMONR_REDUCED_MOTION=1` to freeze all animation; souls then do not fall, embers appear where they rest, and the strand scan highlights in place.
 
 Next: [Audit log and evidence](audit-and-evidence.md) · Back to [Divination, the art of seeing](index.md).

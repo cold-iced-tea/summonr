@@ -14,7 +14,7 @@ Summonr implements one complete, end-to-end path through its design. The items b
 | Persistent familiar memory | Context is passed explicitly per run or snapshotted in a live session (`bind`). Cross-run auditable familiar memory is not built yet. |
 | Autonomous escalation scheduling | Evidence-backed revision proposals and Model → Code crystallization proofs (`propose_ritual` with `revises_hash`, `summonr proposal submit --revises`) are built today when submitted by an agent or operator. Proactive core-scheduled proposal generation without a caller is not built yet. |
 | Communion and the owner inbox | Petitions, proposals, and summaries are inspected via CLI and desktop. A unified communion inbox for resident familiars is not built yet. |
-| Live views as panels | Panels: the circle exists (`summonr-panels circle`); run anatomy, petitions, daemon domain, chain/witness, Qliphoth, and hall panels are not built yet. |
+| Live views as panels | Panels: `circle`, `petitions` (petitions + proposals inbox), and `strand` (3D Strand of Fate run inspector) exist in `summonr-panels`; daemon domain, chain/witness, Qliphoth, and hall panels are not built yet. |
 
 ## Open runtime and verification boundaries
 

@@ -1,0 +1,1229 @@
+use crate::nucleus::{Drawing, Font, Ink};
+use crate::space::{project, Camera, LOOK_Y};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeadKind {
+    Root,
+    Code,
+    Model,
+    Branch,
+    Bundle,
+    Child,
+    Knot,
+    Tip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightMode {
+    Time,
+    Tokens,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrandTarget {
+    Bead(usize),
+    Outpost(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bead {
+    pub id: usize,
+    pub seq: u64,
+    pub kind: BeadKind,
+    pub step: String,
+    pub label: String,
+    pub detail: String,
+    pub duration_ms: u64,
+    pub tokens: u64,
+    pub failed: bool,
+    pub retried: u32,
+    pub outlier: bool,
+    pub simulated: bool,
+    pub waiting: bool,
+    pub bundle_count: Option<u32>,
+    pub branch_not_taken: Option<String>,
+    pub side_strand_of: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outpost {
+    pub id: usize,
+    pub target: String,
+    pub kind: String,
+    pub other_runs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tether {
+    pub bead_id: usize,
+    pub outpost_id: usize,
+    pub operation: String,
+    pub simulated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strand {
+    pub run_id: String,
+    pub ritual: String,
+    pub version: Option<u32>,
+    pub familiar: Option<String>,
+    pub outcome: String,
+    pub live: bool,
+    pub receipt_verified: Option<bool>,
+    pub epitaph_hash: Option<String>,
+    pub total_tokens: u64,
+    pub total_duration_ms: u64,
+    pub beads: Vec<Bead>,
+    pub outposts: Vec<Outpost>,
+    pub tethers: Vec<Tether>,
+    pub notice: Option<String>,
+    pub demo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunListEntry {
+    pub id: String,
+    pub ritual: String,
+    pub outcome: String,
+    pub familiar: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StrandItem {
+    pub target: Option<StrandTarget>,
+    pub depth: f32,
+    pub alpha: f32,
+    pub centre: [f32; 2],
+    pub hit_radius: f32,
+    pub drawings: Vec<Drawing>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StrandScene {
+    pub items: Vec<StrandItem>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StrandFrame {
+    pub w: f32,
+    pub h: f32,
+    pub t: f32,
+    pub reduced_motion: bool,
+    pub weight: WeightMode,
+    /// `None` when no scan is active, or `Some(0.0..=1.0)` during a `Q` scan pulse.
+    pub scan: Option<f32>,
+}
+
+impl Strand {
+    pub fn is_flagged(bead: &Bead) -> bool {
+        bead.failed || bead.retried > 0 || bead.outlier || bead.waiting
+    }
+
+    pub fn next_failure_or_tip(&self, from: Option<usize>) -> Option<usize> {
+        let start = from.map(|i| i + 1).unwrap_or(0);
+        if let Some(b) = self
+            .beads
+            .iter()
+            .skip(start)
+            .find(|b| b.failed)
+            .or_else(|| self.beads.iter().find(|b| b.failed))
+        {
+            return Some(b.id);
+        }
+        self.beads.last().map(|b| b.id)
+    }
+
+    pub fn next_knot(&self, from: Option<usize>) -> Option<usize> {
+        let start = from.map(|i| i + 1).unwrap_or(0);
+        self.beads
+            .iter()
+            .skip(start)
+            .find(|b| b.kind == BeadKind::Knot)
+            .or_else(|| self.beads.iter().find(|b| b.kind == BeadKind::Knot))
+            .map(|b| b.id)
+    }
+
+    pub fn next_effect_bead(&self, from: Option<usize>) -> Option<usize> {
+        if self.tethers.is_empty() {
+            return None;
+        }
+        let mut ids: Vec<usize> = self.tethers.iter().map(|t| t.bead_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let start = from.map(|i| i + 1).unwrap_or(0);
+        ids.iter()
+            .copied()
+            .find(|&id| id >= start)
+            .or_else(|| ids.first().copied())
+    }
+}
+
+fn envelope_error(v: &Value) -> Option<String> {
+    if v["ok"].as_bool() == Some(true) {
+        return None;
+    }
+    let msg = v["error"]["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown error");
+    Some(msg.to_string())
+}
+
+fn infer_outpost_target(data: &Value) -> Option<(String, String)> {
+    let args = data.get("arguments").or_else(|| data.get("args")).unwrap_or(data);
+    if let Some(path) = args["path"].as_str() {
+        let root = args["root"].as_str().unwrap_or("");
+        let target = if root.is_empty() {
+            path.to_string()
+        } else {
+            format!("{root}/{path}")
+        };
+        return Some(("file".into(), target));
+    }
+    if let Some(to) = args["to"].as_str() {
+        return Some(("mail".into(), format!("mail → {to}")));
+    }
+    if let Some(url) = args["url"].as_str() {
+        return Some(("http".into(), url.to_string()));
+    }
+    if let Some(repo) = args["repo"].as_str() {
+        return Some(("gh".into(), repo.to_string()));
+    }
+    if let Some(target) = data["target"].as_str() {
+        return Some(("effect".into(), target.to_string()));
+    }
+    None
+}
+
+pub fn build_strand(record_env: &Value, logs_env: &Value) -> Strand {
+    if let Some(err) = envelope_error(record_env) {
+        return Strand {
+            run_id: String::new(),
+            ritual: "unknown".into(),
+            version: None,
+            familiar: None,
+            outcome: "unavailable".into(),
+            live: false,
+            receipt_verified: None,
+            epitaph_hash: None,
+            total_tokens: 0,
+            total_duration_ms: 0,
+            beads: Vec::new(),
+            outposts: Vec::new(),
+            tethers: Vec::new(),
+            notice: Some(err),
+            demo: false,
+        };
+    }
+
+    let rec = &record_env["data"];
+    let run_id = rec["id"]
+        .as_str()
+        .or_else(|| rec["summon"]["id"].as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let ritual = rec["ritual"]
+        .as_str()
+        .or_else(|| rec["summon"]["ritual"].as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let version = rec["version"]
+        .as_u64()
+        .or_else(|| rec["summon"]["version"].as_u64())
+        .map(|v| v as u32);
+    let familiar = rec["familiar"]
+        .as_str()
+        .or_else(|| rec["summon"]["familiar"].as_str())
+        .map(|s| s.strip_prefix("familiar:").unwrap_or(s).to_string())
+        .filter(|s| !s.is_empty());
+    let status = rec["status"]
+        .as_str()
+        .or_else(|| rec["summon"]["status"].as_str())
+        .unwrap_or("ended");
+    let outcome = rec["outcome"]
+        .as_str()
+        .or_else(|| rec["summon"]["outcome"].as_str())
+        .unwrap_or(status)
+        .to_string();
+    let live = status == "running" || status == "held";
+    let epitaph_hash = rec["epitaph"]["hash"]
+        .as_str()
+        .or_else(|| rec["hash"].as_str())
+        .map(String::from);
+    let receipt_verified = rec["verified"]
+        .as_bool()
+        .or_else(|| epitaph_hash.as_ref().map(|_| true));
+
+    let events: Vec<&Value> = logs_env["data"]
+        .as_array()
+        .or_else(|| rec["events"].as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+
+    let mut beads: Vec<Bead> = Vec::new();
+    let mut outposts: Vec<Outpost> = Vec::new();
+    let mut outpost_index: HashMap<String, usize> = HashMap::new();
+    let mut tethers: Vec<Tether> = Vec::new();
+    let mut prev_ts: Option<i64> = None;
+    let mut total_tokens: u64 = 0;
+    let mut total_duration_ms: u64 = 0;
+
+    for ev in events {
+        let seq = ev["seq"].as_u64().unwrap_or(beads.len() as u64 + 1);
+        let ts = ev["ts"].as_i64().unwrap_or(0);
+        let kind_str = ev["kind"].as_str().unwrap_or("step");
+        let text = ev["text"].as_str().unwrap_or("").to_string();
+        let data = &ev["data"];
+        let dt = prev_ts
+            .map(|p| (ts - p).max(0) as u64)
+            .unwrap_or(0);
+        if ts > 0 {
+            prev_ts = Some(ts);
+        }
+        let duration_ms = data["duration_ms"].as_u64().unwrap_or(dt);
+        let tokens = data["tokens"]
+            .as_u64()
+            .or_else(|| {
+                let p = data["prompt_tokens"].as_u64().unwrap_or(0);
+                let c = data["completion_tokens"].as_u64().unwrap_or(0);
+                (p + c > 0).then_some(p + c)
+            })
+            .unwrap_or(0);
+        total_tokens = total_tokens.saturating_add(tokens);
+        total_duration_ms = total_duration_ms.saturating_add(duration_ms);
+
+        let step = data["step"]
+            .as_str()
+            .or_else(|| data["operation"].as_str())
+            .unwrap_or(kind_str)
+            .to_string();
+        let failed = kind_str.contains("fail")
+            || kind_str.contains("error")
+            || data["error"].is_string()
+            || data["ok"].as_bool() == Some(false);
+        let simulated = data["simulated"].as_bool().unwrap_or(false);
+
+        let bead_kind = match kind_str {
+            "summon.start" => BeadKind::Root,
+            "summon.end" => BeadKind::Tip,
+            "model" | "model.attempt" => BeadKind::Model,
+            "branch.then" | "branch.else" => BeadKind::Branch,
+            k if k.starts_with("petition") => BeadKind::Knot,
+            k if k.starts_with("child") || k.starts_with("summon.child") => BeadKind::Child,
+            _ => BeadKind::Code,
+        };
+
+        // Merge consecutive model.attempt retries on the same step into one bead.
+        if kind_str == "model.attempt" {
+            if let Some(last) = beads.last_mut() {
+                if last.kind == BeadKind::Model && last.step == step {
+                    last.retried += 1;
+                    last.duration_ms = last.duration_ms.saturating_add(duration_ms);
+                    last.tokens = last.tokens.saturating_add(tokens);
+                    last.failed = failed;
+                    continue;
+                }
+            }
+        }
+
+        let id = beads.len();
+        let label = match bead_kind {
+            BeadKind::Root => format!("{ritual} · start"),
+            BeadKind::Tip => format!("tip · {outcome}"),
+            BeadKind::Branch => format!("{step} ({kind_str})"),
+            _ => {
+                if text.is_empty() {
+                    step.clone()
+                } else {
+                    format!("{step}: {text}")
+                }
+            }
+        };
+        let detail = if !data.is_null() {
+            serde_json::to_string_pretty(data).unwrap_or_else(|_| text.clone())
+        } else {
+            text.clone()
+        };
+        let branch_not_taken = match kind_str {
+            "branch.then" => Some("else".into()),
+            "branch.else" => Some("then".into()),
+            _ => None,
+        };
+        let waiting = bead_kind == BeadKind::Knot
+            && data["status"].as_str().unwrap_or("pending") == "pending";
+
+        if let Some((okind, target)) = infer_outpost_target(data) {
+            let oid = *outpost_index.entry(target.clone()).or_insert_with(|| {
+                let idx = outposts.len();
+                outposts.push(Outpost {
+                    id: idx,
+                    target: target.clone(),
+                    kind: okind,
+                    other_runs: Vec::new(),
+                });
+                idx
+            });
+            tethers.push(Tether {
+                bead_id: id,
+                outpost_id: oid,
+                operation: data["operation"]
+                    .as_str()
+                    .unwrap_or(kind_str)
+                    .to_string(),
+                simulated,
+            });
+        }
+
+        beads.push(Bead {
+            id,
+            seq,
+            kind: bead_kind,
+            step,
+            label,
+            detail,
+            duration_ms,
+            tokens,
+            failed,
+            retried: 0,
+            outlier: false,
+            simulated,
+            waiting,
+            bundle_count: None,
+            branch_not_taken,
+            side_strand_of: None,
+        });
+    }
+
+    if beads.is_empty() {
+        beads.push(Bead {
+            id: 0,
+            seq: 1,
+            kind: BeadKind::Root,
+            step: "summon.start".into(),
+            label: format!("{ritual} · {run_id}"),
+            detail: "No detailed event log returned for this run.".into(),
+            duration_ms: 0,
+            tokens: 0,
+            failed: outcome == "failed",
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: status == "held",
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: None,
+        });
+    }
+
+    Strand {
+        run_id,
+        ritual,
+        version,
+        familiar,
+        outcome,
+        live,
+        receipt_verified,
+        epitaph_hash,
+        total_tokens,
+        total_duration_ms,
+        beads,
+        outposts,
+        tethers,
+        notice: None,
+        demo: false,
+    }
+}
+
+pub fn demo_strand() -> Strand {
+    let beads = vec![
+        Bead {
+            id: 0,
+            seq: 1,
+            kind: BeadKind::Root,
+            step: "summon.start".into(),
+            label: "sort-invoices v2 · familiar:scribe".into(),
+            detail: "Started by familiar:scribe · ritual hash sha256:7d11e8c4\nInput: batch 2026-q4 (18 items)".into(),
+            duration_ms: 12,
+            tokens: 0,
+            failed: false,
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: false,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: None,
+        },
+        Bead {
+            id: 1,
+            seq: 2,
+            kind: BeadKind::Code,
+            step: "read_inbox".into(),
+            label: "file.list · inbox/".into(),
+            detail: "op: file.list\nroot: inbox\nreturned: 18 invoice documents (42.8 KB)".into(),
+            duration_ms: 34,
+            tokens: 0,
+            failed: false,
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: false,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: None,
+        },
+        Bead {
+            id: 2,
+            seq: 3,
+            kind: BeadKind::Model,
+            step: "classify_vendor".into(),
+            label: "model · classify_vendor (1 retry)".into(),
+            detail: "model: qwen3-32b\nattempt 1: schema drift (missing `category`)\nattempt 2: returned { category: \"infrastructure\", confidence: 0.94 }".into(),
+            duration_ms: 1420,
+            tokens: 1840,
+            failed: false,
+            retried: 1,
+            outlier: false,
+            simulated: false,
+            waiting: false,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: None,
+        },
+        Bead {
+            id: 3,
+            seq: 4,
+            kind: BeadKind::Branch,
+            step: "amount_gate".into(),
+            label: "branch.then · amount > 1000".into(),
+            detail: "condition: item.total_cents > 100000 -> true\nbranch taken: then (require tax-id verification)".into(),
+            duration_ms: 4,
+            tokens: 0,
+            failed: false,
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: false,
+            bundle_count: None,
+            branch_not_taken: Some("else (auto-file)".into()),
+            side_strand_of: None,
+        },
+        Bead {
+            id: 4,
+            seq: 5,
+            kind: BeadKind::Bundle,
+            step: "extract_lines".into(),
+            label: "each: extract_lines ×18".into(),
+            detail: "Bundled 18 loop iterations · 17 routine, 1 outlier popped\ntotal: 6.4s · 9,210 tokens".into(),
+            duration_ms: 6400,
+            tokens: 9210,
+            failed: false,
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: false,
+            bundle_count: Some(18),
+            branch_not_taken: None,
+            side_strand_of: None,
+        },
+        Bead {
+            id: 5,
+            seq: 6,
+            kind: BeadKind::Model,
+            step: "extract_lines[11]".into(),
+            label: "outlier · item #11 (1.8s · 1,410 tok)".into(),
+            detail: "Popped outlier from bundle `extract_lines`: scanned multi-page PDF table.\nModel output tainted downstream write target.".into(),
+            duration_ms: 1840,
+            tokens: 1410,
+            failed: false,
+            retried: 0,
+            outlier: true,
+            simulated: false,
+            waiting: false,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: Some(4),
+        },
+        Bead {
+            id: 6,
+            seq: 7,
+            kind: BeadKind::Child,
+            step: "verify_tax_id".into(),
+            label: "child · verify-tax-id".into(),
+            detail: "Child ritual `verify-tax-id` (s-demo-7a1f-c1)\nReturned: { valid: true, registry: \"US-EIN\" }".into(),
+            duration_ms: 310,
+            tokens: 0,
+            failed: false,
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: false,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: Some(4),
+        },
+        Bead {
+            id: 7,
+            seq: 8,
+            kind: BeadKind::Knot,
+            step: "file_invoice".into(),
+            label: "knot · file.write_text (waiting 14m · hold: model)".into(),
+            detail: "Petition p-demo-01 · held_by: [floor, model_taint]\nTarget: ledger/2026-q4/acme-4091.json\nWaiting on owner decision in Petitions.".into(),
+            duration_ms: 840_000,
+            tokens: 0,
+            failed: false,
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: true,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: None,
+        },
+        Bead {
+            id: 8,
+            seq: 9,
+            kind: BeadKind::Code,
+            step: "notify_webhook".into(),
+            label: "fray · http.post refused (no grant)".into(),
+            detail: "op: http.post https://hooks.example.test/intake\nerror: authority_denied — no standing grant for host hooks.example.test".into(),
+            duration_ms: 18,
+            tokens: 0,
+            failed: true,
+            retried: 0,
+            outlier: false,
+            simulated: true,
+            waiting: false,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: None,
+        },
+        Bead {
+            id: 9,
+            seq: 10,
+            kind: BeadKind::Tip,
+            step: "summon.end".into(),
+            label: "tip · held (1 knot, 1 fray)".into(),
+            detail: "Run is held waiting on petition p-demo-01.\nEpitaph chain sealed up to seq 9.".into(),
+            duration_ms: 0,
+            tokens: 0,
+            failed: false,
+            retried: 0,
+            outlier: false,
+            simulated: false,
+            waiting: true,
+            bundle_count: None,
+            branch_not_taken: None,
+            side_strand_of: None,
+        },
+    ];
+
+    let outposts = vec![
+        Outpost {
+            id: 0,
+            target: "inbox/".into(),
+            kind: "file".into(),
+            other_runs: vec!["s-demo-6b02".into()],
+        },
+        Outpost {
+            id: 1,
+            target: "ledger/2026-q4/acme-4091.json".into(),
+            kind: "file".into(),
+            other_runs: vec!["s-demo-6b02".into(), "s-demo-5a90".into()],
+        },
+        Outpost {
+            id: 2,
+            target: "https://hooks.example.test/intake".into(),
+            kind: "http".into(),
+            other_runs: Vec::new(),
+        },
+    ];
+
+    let tethers = vec![
+        Tether {
+            bead_id: 1,
+            outpost_id: 0,
+            operation: "file.list".into(),
+            simulated: false,
+        },
+        Tether {
+            bead_id: 7,
+            outpost_id: 1,
+            operation: "file.write_text".into(),
+            simulated: false,
+        },
+        Tether {
+            bead_id: 8,
+            outpost_id: 2,
+            operation: "http.post".into(),
+            simulated: true,
+        },
+    ];
+
+    Strand {
+        run_id: "s-demo-7a1f".into(),
+        ritual: "sort-invoices".into(),
+        version: Some(2),
+        familiar: Some("scribe".into()),
+        outcome: "held".into(),
+        live: true,
+        receipt_verified: Some(true),
+        epitaph_hash: Some("sha256:9f3c2a8b14e0d712".into()),
+        total_tokens: 12_460,
+        total_duration_ms: 10_038,
+        beads,
+        outposts,
+        tethers,
+        notice: None,
+        demo: true,
+    }
+}
+
+fn bead_ink(bead: &Bead) -> Ink {
+    if bead.failed {
+        return Ink::Rubric;
+    }
+    match bead.kind {
+        BeadKind::Root => Ink::Ink,
+        BeadKind::Code => Ink::Dim,
+        BeadKind::Model => Ink::Violet,
+        BeadKind::Branch => Ink::ApricotBright,
+        BeadKind::Bundle => Ink::Violet,
+        BeadKind::Child => Ink::Ink2,
+        BeadKind::Knot => Ink::Apricot,
+        BeadKind::Tip => {
+            if bead.waiting {
+                Ink::Apricot
+            } else {
+                Ink::Ink
+            }
+        }
+    }
+}
+
+fn bead_glyph(bead: &Bead) -> &'static str {
+    if bead.failed {
+        return "✕";
+    }
+    match bead.kind {
+        BeadKind::Root => "●",
+        BeadKind::Code => "○",
+        BeadKind::Model => "◆",
+        BeadKind::Branch => "⑂",
+        BeadKind::Bundle => "◉",
+        BeadKind::Child => "◈",
+        BeadKind::Knot => {
+            if bead.waiting {
+                "◇"
+            } else {
+                "◆"
+            }
+        }
+        BeadKind::Tip => "∎",
+    }
+}
+
+fn cord_width(bead: &Bead, max_val: u64, weight: WeightMode) -> f32 {
+    let val = match weight {
+        WeightMode::Time => bead.duration_ms,
+        WeightMode::Tokens => bead.tokens,
+    };
+    if max_val == 0 {
+        return 1.6;
+    }
+    let frac = (val as f32 / max_val as f32).clamp(0.0, 1.0);
+    1.2 + frac * 3.8
+}
+
+/// Pure 3D catenary layout for the Strand of Fate.
+pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> StrandScene {
+    let mut items: Vec<StrandItem> = Vec::new();
+    let main_ids: Vec<usize> = strand
+        .beads
+        .iter()
+        .filter(|b| b.side_strand_of.is_none())
+        .map(|b| b.id)
+        .collect();
+    let n_main = main_ids.len().max(1);
+
+    let max_weight = strand
+        .beads
+        .iter()
+        .map(|b| match frame.weight {
+            WeightMode::Time => b.duration_ms,
+            WeightMode::Tokens => b.tokens,
+        })
+        .max()
+        .unwrap_or(1);
+
+    // 1. Place main-strand beads on a gentle 3D catenary curve (earlier further back in Z).
+    let mut positions: HashMap<usize, [f32; 3]> = HashMap::new();
+    for (idx, &bead_id) in main_ids.iter().enumerate() {
+        let u = if n_main <= 1 {
+            0.5
+        } else {
+            idx as f32 / (n_main - 1) as f32
+        };
+        let x = (u - 0.5) * 1800.0;
+        let z = (0.5 - u) * 900.0;
+        // Catenary sag: deepest near the middle, slightly elevated at root & tip.
+        let catenary = -220.0 * (1.0 - (2.0 * u - 1.0).powi(2));
+        let bead = &strand.beads[bead_id];
+        let knot_sag = if bead.waiting { -130.0 } else { 0.0 };
+        let sway = if frame.reduced_motion || !strand.live {
+            0.0
+        } else {
+            14.0 * (frame.t * 1.4 + idx as f32 * 0.7).sin()
+        };
+        positions.insert(bead_id, [x, LOOK_Y + 80.0 + catenary + knot_sag + sway, z]);
+    }
+
+    // 2. Place side-strand / popped-outlier beads braided off their parent bead.
+    let mut side_offsets: HashMap<usize, usize> = HashMap::new();
+    for bead in &strand.beads {
+        if let Some(parent_id) = bead.side_strand_of {
+            let parent_pos = positions.get(&parent_id).copied().unwrap_or([0.0, LOOK_Y, 0.0]);
+            let k = side_offsets.entry(parent_id).or_insert(0);
+            let sign = if (*k).is_multiple_of(2) { 1.0 } else { -1.0 };
+            let step = (*k / 2 + 1) as f32;
+            *k += 1;
+            let pos = [
+                parent_pos[0] + 130.0 * step,
+                parent_pos[1] + 240.0 * sign * step,
+                parent_pos[2] + 180.0 * sign,
+            ];
+            positions.insert(bead.id, pos);
+        }
+    }
+
+    // Helper for scan-pulse alpha attenuation (`Q` key).
+    let scan_alpha = |bead: &Bead, u_pos: f32| -> f32 {
+        let Some(p) = frame.scan else {
+            return if strand.live { 1.0 } else { 0.88 };
+        };
+        if Strand::is_flagged(bead) {
+            if frame.reduced_motion || p >= u_pos - 0.08 {
+                1.0
+            } else {
+                0.35
+            }
+        } else {
+            0.18
+        }
+    };
+
+    // 3. Draw hanging catenary cord segments between consecutive main-strand beads.
+    for pair in main_ids.windows(2) {
+        let a_id = pair[0];
+        let b_id = pair[1];
+        let a_bead = &strand.beads[a_id];
+        let b_bead = &strand.beads[b_id];
+        let pa = positions[&a_id];
+        let pb = positions[&b_id];
+
+        let u_mid = (a_id as f32 + 0.5) / n_main as f32;
+        let seg_alpha = if frame.scan.is_some() {
+            if Strand::is_flagged(a_bead) || Strand::is_flagged(b_bead) {
+                0.95
+            } else {
+                0.18
+            }
+        } else {
+            0.85
+        };
+
+        let sag = if a_bead.waiting || b_bead.waiting {
+            150.0 // Visible slack at a waiting knot
+        } else if a_bead.kind == BeadKind::Bundle || b_bead.kind == BeadKind::Bundle {
+            12.0 // Taut under bundle load
+        } else {
+            50.0
+        };
+
+        let ink = if b_bead.failed || a_bead.failed {
+            Ink::Rubric
+        } else if b_bead.waiting || a_bead.waiting {
+            Ink::Apricot
+        } else if b_bead.kind == BeadKind::Model || a_bead.kind == BeadKind::Model {
+            Ink::Violet
+        } else {
+            Ink::Dim
+        };
+        let width = cord_width(b_bead, max_weight, frame.weight);
+
+        let sample_catenary = |offset_y: f32, offset_z: f32| -> (Vec<[f32; 2]>, f32) {
+            let steps = 10;
+            let mut pts = Vec::with_capacity(steps + 1);
+            let mut depth_sum = 0.0;
+            for i in 0..=steps {
+                let s = i as f32 / steps as f32;
+                let droop = -sag * 4.0 * s * (1.0 - s);
+                let p = [
+                    pa[0] + (pb[0] - pa[0]) * s,
+                    pa[1] + (pb[1] - pa[1]) * s + droop + offset_y * 4.0 * s * (1.0 - s),
+                    pa[2] + (pb[2] - pa[2]) * s + offset_z * 4.0 * s * (1.0 - s),
+                ];
+                let proj = project(camera, p, frame.w, frame.h);
+                pts.push([proj.x, proj.y]);
+                depth_sum += proj.depth;
+            }
+            (pts, depth_sum / (steps + 1) as f32)
+        };
+
+        let mut drawings = Vec::new();
+        let (pts, depth) = sample_catenary(0.0, 0.0);
+        let centre = pts[pts.len() / 2];
+
+        // Failure fray: 3 split fibres!
+        if b_bead.failed {
+            for &(oy, oz) in &[(60.0, 38.0), (0.0, 0.0), (-60.0, -38.0)] {
+                let (fpts, _) = sample_catenary(oy, oz);
+                drawings.push(Drawing::Path {
+                    points: fpts,
+                    ink: Ink::Rubric,
+                    alpha: 0.9,
+                    width: 1.3,
+                    dash: None,
+                });
+            }
+        } else {
+            drawings.push(Drawing::Path {
+                points: pts,
+                ink,
+                alpha: 0.9,
+                width,
+                dash: if b_bead.simulated {
+                    Some([5.0, 4.0])
+                } else {
+                    None
+                },
+            });
+        }
+
+        // Scan pulse wave highlight travelling root -> tip.
+        if let Some(p) = frame.scan {
+            if !frame.reduced_motion && (p - u_mid).abs() < 0.12 {
+                let (pulse_pts, _) = sample_catenary(0.0, 0.0);
+                drawings.push(Drawing::Path {
+                    points: pulse_pts,
+                    ink: Ink::Apricot,
+                    alpha: 0.95,
+                    width: width + 2.2,
+                    dash: None,
+                });
+            }
+        }
+
+        items.push(StrandItem {
+            target: None,
+            depth,
+            alpha: seg_alpha,
+            centre,
+            hit_radius: 0.0,
+            drawings,
+        });
+    }
+
+    // 4. Draw side-strand braids (child rituals & popped bundle outliers).
+    for bead in &strand.beads {
+        if let Some(parent_id) = bead.side_strand_of {
+            let pa = positions[&parent_id];
+            let pb = positions[&bead.id];
+            let p_a = project(camera, pa, frame.w, frame.h);
+            let p_b = project(camera, pb, frame.w, frame.h);
+            let mid = [
+                (pa[0] + pb[0]) * 0.5,
+                (pa[1] + pb[1]) * 0.5 + 45.0,
+                (pa[2] + pb[2]) * 0.5,
+            ];
+            let p_m = project(camera, mid, frame.w, frame.h);
+            items.push(StrandItem {
+                target: None,
+                depth: p_m.depth,
+                alpha: scan_alpha(bead, 0.5),
+                centre: [p_m.x, p_m.y],
+                hit_radius: 0.0,
+                drawings: vec![Drawing::Path {
+                    points: vec![[p_a.x, p_a.y], [p_m.x, p_m.y], [p_b.x, p_b.y]],
+                    ink: bead_ink(bead),
+                    alpha: 0.8,
+                    width: 1.4,
+                    dash: if bead.outlier { Some([3.0, 3.0]) } else { None },
+                }],
+            });
+        }
+    }
+
+    // 5. Place outposts around the strand and draw effect tethers.
+    let mut outpost_positions: HashMap<usize, [f32; 3]> = HashMap::new();
+    for (idx, outpost) in strand.outposts.iter().enumerate() {
+        let anchor = strand
+            .tethers
+            .iter()
+            .find(|t| t.outpost_id == outpost.id)
+            .and_then(|t| positions.get(&t.bead_id).copied())
+            .unwrap_or([0.0, LOOK_Y, 0.0]);
+        let side = if idx.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let pos = [anchor[0] + 90.0 * side, anchor[1] - 420.0, anchor[2] + 520.0 * side];
+        outpost_positions.insert(outpost.id, pos);
+    }
+
+    for tether in &strand.tethers {
+        let Some(&pa) = positions.get(&tether.bead_id) else {
+            continue;
+        };
+        let Some(&pb) = outpost_positions.get(&tether.outpost_id) else {
+            continue;
+        };
+        let p_a = project(camera, pa, frame.w, frame.h);
+        let p_b = project(camera, pb, frame.w, frame.h);
+        let alpha = if frame.scan.is_some() { 0.75 } else { 0.7 };
+        items.push(StrandItem {
+            target: None,
+            depth: (p_a.depth + p_b.depth) * 0.5,
+            alpha,
+            centre: [(p_a.x + p_b.x) * 0.5, (p_a.y + p_b.y) * 0.5],
+            hit_radius: 0.0,
+            drawings: vec![Drawing::Path {
+                points: vec![[p_a.x, p_a.y], [p_b.x, p_b.y]],
+                ink: if tether.simulated {
+                    Ink::Rubric
+                } else {
+                    Ink::Apricot
+                },
+                alpha: 0.85,
+                width: 1.2,
+                dash: if tether.simulated {
+                    Some([4.0, 4.0])
+                } else {
+                    None
+                },
+            }],
+        });
+    }
+
+    for outpost in &strand.outposts {
+        let pos = outpost_positions[&outpost.id];
+        let proj = project(camera, pos, frame.w, frame.h);
+        let mut drawings = vec![
+            Drawing::Dot {
+                at: [proj.x, proj.y],
+                radius: 4.5,
+                ink: Ink::Apricot,
+            },
+            Drawing::Text {
+                at: [proj.x, proj.y + 18.0],
+                text: format!("[{}] {}", outpost.kind, outpost.target),
+                ink: Ink::Dim,
+                font: Font::Mono,
+                size: 11.0,
+                centered: true,
+            },
+        ];
+        if !outpost.other_runs.is_empty() {
+            let shared = format!("+ {} other run(s)", outpost.other_runs.len());
+            drawings.push(Drawing::Text {
+                at: [proj.x, proj.y + 31.0],
+                text: shared,
+                ink: Ink::Faint,
+                font: Font::Mono,
+                size: 10.0,
+                centered: true,
+            });
+        }
+        items.push(StrandItem {
+            target: Some(StrandTarget::Outpost(outpost.id)),
+            depth: proj.depth,
+            alpha: if frame.scan.is_some() { 0.75 } else { 0.9 },
+            centre: [proj.x, proj.y],
+            hit_radius: 20.0,
+            drawings,
+        });
+    }
+
+    // 6. Draw each bead (glyph, retry curls, branch not-taken stub, label).
+    for bead in &strand.beads {
+        let pos = positions[&bead.id];
+        let proj = project(camera, pos, frame.w, frame.h);
+        let u_pos = bead.id as f32 / strand.beads.len().max(1) as f32;
+        let alpha = scan_alpha(bead, u_pos);
+        let ink = bead_ink(bead);
+        let glyph_size = (22.0 * proj.scale / 0.34).clamp(13.0, 26.0);
+
+        let mut drawings = Vec::new();
+
+        // Branch-not-taken faint stub.
+        if let Some(ref stub_label) = bead.branch_not_taken {
+            let stub_3d = [pos[0] + 100.0, pos[1] - 180.0, pos[2] - 160.0];
+            let sp = project(camera, stub_3d, frame.w, frame.h);
+            drawings.push(Drawing::Path {
+                points: vec![[proj.x, proj.y], [sp.x, sp.y]],
+                ink: Ink::Faint,
+                alpha: 0.6,
+                width: 1.0,
+                dash: Some([3.0, 4.0]),
+            });
+            drawings.push(Drawing::Text {
+                at: [sp.x, sp.y + 12.0],
+                text: stub_label.clone(),
+                ink: Ink::Faint,
+                font: Font::Mono,
+                size: 10.0,
+                centered: true,
+            });
+        }
+
+        // Retry loop-back curl.
+        if bead.retried > 0 {
+            let r = 13.0;
+            let mut curl = Vec::new();
+            for i in 0..=10 {
+                let ang = std::f32::consts::TAU * (i as f32 / 10.0);
+                curl.push([proj.x + r * ang.cos(), proj.y - r + r * 0.75 * ang.sin()]);
+            }
+            drawings.push(Drawing::Path {
+                points: curl,
+                ink: Ink::Apricot,
+                alpha: 0.85,
+                width: 1.2,
+                dash: None,
+            });
+        }
+
+        // Waiting knot pulse halo.
+        let pulse_r = if bead.waiting && !frame.reduced_motion {
+            7.0 + 2.5 * (frame.t * 2.4).sin().abs()
+        } else {
+            6.0
+        };
+        if bead.waiting {
+            drawings.push(Drawing::Dot {
+                at: [proj.x, proj.y],
+                radius: pulse_r,
+                ink: Ink::Apricot,
+            });
+        }
+
+        drawings.push(Drawing::Text {
+            at: [proj.x, proj.y + glyph_size * 0.35],
+            text: bead_glyph(bead).into(),
+            ink,
+            font: Font::Mono,
+            size: glyph_size,
+            centered: true,
+        });
+
+        let tag = if let Some(n) = bead.bundle_count {
+            format!("{} ×{n}", bead.step)
+        } else {
+            bead.step.clone()
+        };
+        drawings.push(Drawing::Text {
+            at: [proj.x, proj.y - glyph_size * 0.75],
+            text: tag,
+            ink: if bead.failed {
+                Ink::Rubric
+            } else if bead.waiting {
+                Ink::Apricot
+            } else {
+                Ink::Ink
+            },
+            font: Font::Mono,
+            size: 11.0,
+            centered: true,
+        });
+
+        items.push(StrandItem {
+            target: Some(StrandTarget::Bead(bead.id)),
+            depth: proj.depth,
+            alpha,
+            centre: [proj.x, proj.y],
+            hit_radius: 22.0,
+            drawings,
+        });
+    }
+
+    // Painter's order: farthest first.
+    items.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    StrandScene { items }
+}
+
+pub fn hit_strand(scene: &StrandScene, x: f32, y: f32) -> Option<StrandTarget> {
+    scene
+        .items
+        .iter()
+        .rev()
+        .filter_map(|item| {
+            let target = item.target?;
+            if item.hit_radius <= 0.0 {
+                return None;
+            }
+            let dist = (item.centre[0] - x).hypot(item.centre[1] - y);
+            (dist <= item.hit_radius).then_some(target)
+        })
+        .next()
+}
+
+fn run_cli(bin: &OsStr, args: &[&str]) -> Value {
+    let out = match Command::new(bin).args(args).output() {
+        Ok(o) => o,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "error": { "code": "spawn_failed", "message": format!("could not run summonr: {e}") }
+            })
+        }
+    };
+    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+        return v;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let msg = if stderr.is_empty() {
+        format!("summonr exited with status {}", out.status)
+    } else {
+        stderr
+    };
+    json!({ "ok": false, "error": { "code": "bad_output", "message": msg } })
+}
+
+pub fn fetch_strand(bin: &OsStr, run_id: &str) -> Strand {
+    let record = run_cli(bin, &["record", run_id, "--json"]);
+    let logs = run_cli(bin, &["logs", run_id, "--json"]);
+    build_strand(&record, &logs)
+}
+
+pub fn fetch_recent_runs(bin: &OsStr) -> Result<Vec<RunListEntry>, String> {
+    let v = run_cli(bin, &["list", "--all", "--json"]);
+    if let Some(err) = envelope_error(&v) {
+        return Err(err);
+    }
+    let runs = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let id = r["id"].as_str()?.to_string();
+            let ritual = r["ritual"].as_str().unwrap_or("unknown").to_string();
+            let outcome = r["outcome"]
+                .as_str()
+                .or_else(|| r["status"].as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let familiar = r["familiar"]
+                .as_str()
+                .map(|s| s.strip_prefix("familiar:").unwrap_or(s).to_string())
+                .filter(|s| !s.is_empty());
+            Some(RunListEntry {
+                id,
+                ritual,
+                outcome,
+                familiar,
+            })
+        })
+        .collect();
+    Ok(runs)
+}

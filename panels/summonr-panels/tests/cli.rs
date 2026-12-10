@@ -10,7 +10,7 @@ fn no_args_and_wrong_panel_exit_2_with_usage() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("usage: summonr-panels circle [--demo]"),
+            stderr.contains("usage: summonr-panels <circle|petitions|strand [RUN_ID]> [--demo]"),
             "{args:?}: {stderr}"
         );
     }
