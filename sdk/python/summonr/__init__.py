@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 __all__ = ['Ritual', 'Ref', 'Expr', 'Str', 'Int', 'Number', 'Bool', 'List', 'Object', 'emit',
-           'lower', 'upper', 'trim', 'contains', 'starts_with', 'ends_with', 'count', 'is_in']
+           'lower', 'upper', 'trim', 'contains', 'starts_with', 'ends_with', 'count', 'is_in', 'is_not_in']
 _MISSING = object()
 
 
@@ -152,13 +152,22 @@ def count(value):
     return _Comparable(f'count({_operand(value, owner, "count")})', owner)
 
 
-def is_in(value, collection):
-    """`value in collection` in an expression: list membership, or substring when both are strings.
-    Python's own `in` must return a bool, so the builder spells it is_in."""
+def _membership(value, collection, operator):
     owner = next((v.owner for v in (value, collection) if isinstance(v, _Comparable)), None)
     if owner is None and isinstance(collection, (list, tuple)):
         owner = next((v.owner for v in collection if isinstance(v, _Comparable)), None)
-    return Expr(f'{_operand(value, owner, "in")} in {_operand(collection, owner, "in")}', owner)
+    return Expr(f'{_operand(value, owner, operator)} {operator} {_operand(collection, owner, operator)}', owner)
+
+
+def is_in(value, collection):
+    """`value in collection` in an expression: list membership, or substring when both are strings.
+    Python's own `in` must return a bool, so the builder spells it is_in."""
+    return _membership(value, collection, 'in')
+
+
+def is_not_in(value, collection):
+    """`value not in collection` in an expression: the negation of is_in."""
+    return _membership(value, collection, 'not in')
 
 
 class Ref(_Comparable):

@@ -22,7 +22,7 @@ Path segments walk into objects by key and into lists by zero-based index (`step
 
 ## Operators and literals
 
-Precedence from loosest to tightest: `or`, `and`, `not`, then comparisons and `in` (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`), then `+`. Use `( ... )` for grouping.
+Precedence from loosest to tightest: `or`, `and`, `not`, then comparisons and membership (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`), then `+`. Use `( ... )` for grouping.
 
 | Syntax | Meaning |
 | --- | --- |
@@ -30,7 +30,7 @@ Precedence from loosest to tightest: `or`, `and`, `not`, then comparisons and `i
 | `42`, `-2`, `0.5`, `1e3` | Number literals; integers keep exact integer representation. |
 | `true`, `false`, `null` | Boolean and null literals. |
 | `[]`, `["a", "b"]`, `[item.x, 1]` | List literals (see [Lists](#lists)). |
-| `x in list`, `x in text` | Membership or substring (see [`in`](#in)). |
+| `x in list`, `x not in list`, `x in text` | Membership or substring (see [`in`](#in)). |
 | `a + b` | String concatenation (see [`+`](#joining-strings-with-)). |
 | `a == b`, `a != b` | Equality. Integers and decimals compare numerically with exact precision (no lossy cast beyond 2^53). Incompatible known types are a compile error; when static type is unknown (`any`), mismatched runtime types return `false` and emit a compile warning. |
 | `a < b`, `a <= b`, `a > b`, `a >= b` | Ordering of two numbers (integers and decimals compare numerically, exactly) or two strings. Strings never compare with numbers. |
@@ -52,7 +52,7 @@ Arithmetic is **not** an expression operator; use the pure `data.arithmetic` ope
 predicate: item.kind in ["bug", "bypass"]
 ```
 
-`x in LIST` is `true` when some element equals `x`, by the same rule as `==` (integers and decimals compare numerically). `x in TEXT` is a substring test, and both sides must be strings. Anything else on the right is an error: at compile time when the type is known, at run time otherwise. `in` binds like a comparison. There is no `not in`: write `not x in LIST`.
+`x in LIST` is `true` when some element equals `x`, by the same rule as `==` (integers and decimals compare numerically). `x in TEXT` is a substring test, and both sides must be strings. Anything else on the right is an error: at compile time when the type is known, at run time otherwise. `x not in LIST` is `not (x in LIST)`, with the same rules. Both bind like a comparison.
 
 ## Joining strings with `+`
 
@@ -87,6 +87,6 @@ Every argument must be a string; numbers, booleans, lists, objects, and `null` a
 
 ## Limits
 
-Expressions are capped at **4,096 bytes** and **256 tokens**, which also bounds how deeply lists and calls can nest. Text built with `+` is capped by `limits.data_bytes` (default 1 MiB).
+Expressions are capped at **4,096 bytes** and **256 tokens**, which also bounds how deeply lists and calls can nest. Text built with `+` and lists built with `[...]` are capped by `limits.data_bytes` (default 1 MiB).
 
 Next: [Templates](templates.md) · [The `data` standard library](data.md).

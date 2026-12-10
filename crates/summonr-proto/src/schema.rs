@@ -77,11 +77,8 @@ fn check_argument_names(op: &str, schema: &Value, args: &Map<String, Value>) -> 
         .map(String::as_str)
         .filter(|k| props.is_none_or(|p| !p.contains_key(*k)))
         .collect();
-    if unknown.is_empty() {
-        return match missing.first() {
-            Some(name) => Err(format!("missing required argument {}", Value::from(*name))),
-            None => Ok(()),
-        };
+    if unknown.is_empty() && missing.is_empty() {
+        return Ok(());
     }
     let optional: Vec<&str> = props
         .into_iter()
@@ -96,6 +93,14 @@ fn check_argument_names(op: &str, schema: &Value, args: &Map<String, Value>) -> 
     if !optional.is_empty() {
         let opt = optional.join(", ");
         takes = if required.is_empty() { format!("{opt} (optional)") } else { format!("{takes}; optional: {opt}") };
+    }
+    if unknown.is_empty() {
+        let named: Vec<String> = missing.iter().map(|m| Value::from(*m).to_string()).collect();
+        return Err(format!(
+            "missing required argument{} {}; {op} takes {takes}",
+            if missing.len() == 1 { "" } else { "s" },
+            named.join(", ")
+        ));
     }
     // The names an unknown argument may stand for: unset, and accepted.
     let unset: Vec<&str> = required

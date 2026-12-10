@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from summonr import (Ritual, Str, Int, Number, List, Bool, contains, count, ends_with, is_in,
-                     lower, starts_with, trim, upper)
+                     is_not_in, lower, starts_with, trim, upper)
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 BIN = os.environ.get('SUMMONR_BIN') or str(REPO / 'target' / 'debug' / 'summonr')
@@ -123,6 +123,8 @@ class ParityTests(unittest.TestCase):
         files = r.input('files', Str)
         hit = r.filter(kinds, lambda item: is_in(item, ['bug', 'bypass']) & is_in('|' + item + '|', r.param('files')),
                        params={'files': files}, id='hit')
+        with r.when(is_not_in(files, ['', 'none'])):
+            r.data.trim(files, id='named')
         with r.when((count(hit) > 0) & (hit != [])):
             r.data.value({'hits': hit, 'n': 1}, id='summary')
         parts = r.data.path_parts('/srv/data/x', id='parts')
@@ -131,8 +133,9 @@ class ParityTests(unittest.TestCase):
         d = r.definition()
         self.assertEqual(d['steps'][0]['arguments']['predicate'],
                          '(item in ["bug", "bypass"]) and ("|" + item + "|" in params.files)')
-        self.assertEqual(d['steps'][1]['if'], '(count(steps.hit.output) > 0) and (steps.hit.output != [])')
-        self.assertEqual(d['steps'][3]['arguments'], {'values': '${inputs.kinds}', 'start': 1})
+        self.assertEqual(d['steps'][2]['if'], '(count(steps.hit.output) > 0) and (steps.hit.output != [])')
+        self.assertEqual(d['steps'][1]['if'], 'inputs.files not in ["", "none"]')
+        self.assertEqual(d['steps'][4]['arguments'], {'values': '${inputs.kinds}', 'start': 1})
         with self.assertRaises(TypeError):
             kinds + 1
         with self.assertRaises(TypeError):

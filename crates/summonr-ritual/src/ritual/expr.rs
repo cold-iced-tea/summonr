@@ -297,9 +297,10 @@ impl P {
                 Ok(Expr::In(Box::new(l), Box::new(self.sum()?)))
             }
             Some(Tok::Word(w)) if w == "not" && self.t.get(self.i + 1) == Some(&Tok::Word("in".into())) => {
+                // `x not in y` is `not (x in y)`, with the same types and errors.
                 self.i += 2;
                 let r = self.sum()?;
-                Err(format!("write `{}`; there is no `not in`", show(&Expr::Not(Box::new(Expr::In(Box::new(l), Box::new(r)))))))
+                Ok(Expr::Not(Box::new(Expr::In(Box::new(l), Box::new(r)))))
             }
             _ => Ok(l),
         }
@@ -430,6 +431,22 @@ fn as_bool(v: Value, what: &str) -> Result<bool, String> {
     }
 }
 
+/// A size never smaller than `v`'s encoded JSON text bytes (escapes only add).
+pub(crate) fn encoded_size_floor(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(a) => a
+            .iter()
+            .fold(2 + a.len().saturating_sub(1), |acc, x| acc.saturating_add(encoded_size_floor(x))),
+        Value::Object(m) => m.iter().fold(2 + m.len().saturating_sub(1), |acc, (k, x)| {
+            acc.saturating_add(k.len() + 3).saturating_add(encoded_size_floor(x))
+        }),
+    }
+}
+
 fn kind_of(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -458,7 +475,21 @@ pub fn eval_with_limit(e: &Expr, env: &dyn Env, limit: usize) -> Result<Value, S
             let vals = args.iter().map(eval).collect::<Result<Vec<_>, _>>()?;
             f.apply(&vals, args)?
         }
-        Expr::List(items) => Value::Array(items.iter().map(eval).collect::<Result<Vec<_>, _>>()?),
+        Expr::List(items) => {
+            // Checked element by element, so a list of large values is refused
+            // before it is built, not after.
+            let mut out = Vec::with_capacity(items.len());
+            let mut size = 2usize;
+            for item in items {
+                let v = eval(item)?;
+                size = size.saturating_add(encoded_size_floor(&v) + 1);
+                if size > limit {
+                    return Err(crate::stdlib::data_limit_error("list built with `[...]`", size, limit));
+                }
+                out.push(v);
+            }
+            Value::Array(out)
+        }
         Expr::In(a, b) => {
             let (needle, hay) = (eval(a)?, eval(b)?);
             match (&needle, &hay) {

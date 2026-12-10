@@ -155,7 +155,12 @@ steps:
         let perr = |src: &str| parse_expr(src).unwrap_err();
         assert!(perr("item.n - 1 > 0").contains("for numbers use data.arithmetic"));
         assert!(perr("item.n * 2 > 0").contains("for numbers use data.arithmetic"));
-        assert_eq!(perr("item.kind not in ['bug']"), "write `not item.kind in [\"bug\"]`; there is no `not in`");
+        // `x not in y` is `not (x in y)`, binding like `in`.
+        assert_eq!(parse_expr("item.kind not in ['bug']").unwrap(), parse_expr("not (item.kind in ['bug'])").unwrap());
+        assert_eq!(t("item.kind not in ['bug'] or 'x' not in item.kind"), json!(true));
+        assert_eq!(t("item.kind not in []"), json!(true));
+        assert_eq!(t(r#""|" + item.path + "|" not in params.files"#), json!(false));
+        assert!(err("'a' not in item.n").contains("`in` needs a list or a string on the right"));
         assert!(perr("len(item) > 0").contains("did you mean `count`?"));
         assert!(perr("[1, 2").contains("missing `]`"));
         assert!(parse_expr("item in").is_err());
@@ -178,6 +183,16 @@ steps:
         let msg = eval_with_limit(&e, &env, 1 << 20).unwrap_err();
         assert!(msg.contains("text built with `+`") && msg.contains("limits.data_bytes"), "{msg}");
         assert!(eval_with_limit(&e, &env, 2 << 20).is_ok());
+        // A list literal is capped by total size as it is built: 125 copies of a
+        // large item never materialise.
+        let many = format!("[{}] == []", vec!["item"; 125].join(", "));
+        let e = parse_expr(&many).unwrap();
+        let msg = eval_with_limit(&e, &env, 1 << 20).unwrap_err();
+        assert!(msg.contains("list built with `[...]`") && msg.contains("limits.data_bytes"), "{msg}");
+        // Nested lists count toward their parent.
+        let nested = parse_expr("[[item], [item]] == []").unwrap();
+        assert!(eval_with_limit(&nested, &env, 1 << 20).unwrap_err().contains("list built with `[...]`"));
+        assert!(eval_with_limit(&parse_expr("[[item]] == []").unwrap(), &env, 1 << 20).is_ok());
     }
 
     #[test]
@@ -238,6 +253,8 @@ steps:
     then: [{id: d, operation: data.assert, arguments: {condition: true}}]
   - if: count(inputs.n) > 0
     then: [{id: e, operation: data.assert, arguments: {condition: true}}]
+  - if: inputs.n not in inputs.kinds
+    then: [{id: g, operation: data.assert, arguments: {condition: true}}]
   - if: count(inputs.kinds) + "x" == "1"
     then: [{id: f, operation: data.assert, arguments: {condition: true}}]
 "#,
@@ -249,7 +266,8 @@ steps:
         assert!(has("`inputs.n` has type integer and can never be in list of string"), "{errs:?}");
         assert!(has("`in` needs a list or a string on the right; `inputs.n` has type integer"), "{errs:?}");
         assert!(has("`count` takes a list, an object or a string; `inputs.n` has type integer"), "{errs:?}");
-        assert_eq!(errs.len(), 6, "{errs:?}");
+        assert_eq!(errs.iter().filter(|e| e.contains("can never be in list of string")).count(), 2, "{errs:?}");
+        assert_eq!(errs.len(), 7, "{errs:?}");
     }
 
     #[test]
@@ -271,6 +289,9 @@ steps:
   - id: n
     operation: data.lines
     arguments: {txt: "a", from: 1}
+  - id: p
+    operation: data.starts_with
+    arguments: {prefix: "x"}
 "#,
         )
         .unwrap_err();
@@ -278,12 +299,13 @@ steps:
         assert!(has(r#"unknown argument "value"; data.starts_with takes text, prefix; did you mean "text"?"#), "{errs:?}");
         assert!(has(r#"unknown argument "ends"; data.slice takes values, start; optional: end; did you mean "end"?"#), "{errs:?}");
         assert!(has(r#"unknown arguments "from", "txt"; data.lines takes text; optional: number_from; did you mean "text" for "txt"?"#), "{errs:?}");
-        // A missing argument alone keeps its plain message.
+        assert!(has(r#"step p: missing required argument "text"; data.starts_with takes text, prefix"#), "{errs:?}");
+        // A missing argument alone still lists what the operation takes.
         let errs = validate_yaml(
             "ritual: r\nreagents:\n  data: {select: [trim]}\nsteps:\n  - {id: t, operation: data.trim, arguments: {}}\n",
         )
         .unwrap_err();
-        assert!(errs.iter().any(|e| e.ends_with(r#"missing required argument "text""#)), "{errs:?}");
+        assert!(errs.iter().any(|e| e.ends_with(r#"missing required argument "text"; data.trim takes text"#)), "{errs:?}");
     }
 
     #[test]
@@ -357,6 +379,7 @@ steps:
             r#"steps.ask.output.p in ["a", "b"]"#,
             r#""a" in [steps.ask.output.p]"#,
             r#"count(steps.ask.output.p) > 0"#,
+            r#"steps.ask.output.p not in ["a", "b"]"#,
         ] {
             let errs = prepare_and_validate_yaml(&base.replace("COND", cond)).unwrap_err();
             assert!(errs.iter().any(|e| e.contains("the write target depends on model output")), "{cond}: {errs:?}");
