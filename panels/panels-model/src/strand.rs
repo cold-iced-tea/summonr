@@ -1197,7 +1197,7 @@ pub fn fetch_strand(bin: &OsStr, run_id: &str) -> Strand {
 }
 
 pub fn fetch_recent_runs(bin: &OsStr) -> Result<Vec<RunListEntry>, String> {
-    let v = run_cli(bin, &["list", "--all", "--json"]);
+    let v = run_cli(bin, &["history", "--limit", "50", "--json"]);
     if let Some(err) = envelope_error(&v) {
         return Err(err);
     }
