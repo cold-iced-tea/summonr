@@ -5,16 +5,7 @@ use super::*;
 /// Effective prior `(strictest_floor, all_open_targets)` across same-scope
 /// stored grant rows for a ritual.
 pub(super) fn effective_prior_for(same_scope_rows: &[&Grant]) -> Option<(ritual::Floor, bool)> {
-    if same_scope_rows.is_empty() {
-        return None;
-    }
-    let max_hold = same_scope_rows
-        .iter()
-        .map(|r| r.hold)
-        .max()
-        .unwrap_or(ritual::Floor::Never);
-    let all_open = same_scope_rows.iter().all(|r| r.open_targets);
-    Some((max_hold, all_open))
+    summonr_authority::principal::effective_prior_for(same_scope_rows)
 }
 
 /// Single shared rule for whether granting `atom` lowers an approval floor or
@@ -26,12 +17,7 @@ pub(super) fn atom_lowers_or_opens_prior(
     eff_prior: Option<(ritual::Floor, bool)>,
 ) -> bool {
     let is_write = reagent::is_write_effect(Some(cfg), &atom.reagent, &atom.action);
-    let lowers_floor = match eff_prior {
-        Some((eff_hold, _)) => eff_hold > atom.hold,
-        None => is_write && atom.hold == ritual::Floor::Never,
-    };
-    let opens_targets = atom.open_targets && !eff_prior.is_some_and(|(_, eff_open)| eff_open);
-    lowers_floor || opens_targets
+    summonr_authority::principal::floor_lowered_or_opened(is_write, atom, eff_prior)
 }
 
 type ChildKey = (String, Option<u32>);

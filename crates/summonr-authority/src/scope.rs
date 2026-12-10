@@ -10,9 +10,9 @@
 //! `Scope` in the `principals` table so signed charter payloads remain
 //! byte-identical.
 
-use crate::ritual;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use summonr_ritual::ritual;
 
 /// RPC methods an unsigned anonymous `Agent` (`caller: "agent"`, e.g. MCP)
 /// may call.

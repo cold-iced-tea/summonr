@@ -43,21 +43,8 @@ impl Core {
         petition: bool,
     ) -> Result<(), RpcErr> {
         let check = self.prepare_visibility_check(who)?;
-        match check {
-            VisibilityCheck::SeeAll => Ok(()),
-            VisibilityCheck::Subset {
-                principals,
-                all_petitions,
-            } => {
-                if (petition && all_petitions) || principals.contains(subject) {
-                    Ok(())
-                } else {
-                    Err(deny(format!(
-                        "`{who}` may not view rows belonging to `{subject}`"
-                    )))
-                }
-            }
-        }
+        summonr_authority::principal::authorize_see(who, subject, petition, &check)
+            .map_err(RpcErr::from)
     }
 
     fn prepare_visibility_check(&self, who: &PrincipalId) -> Result<VisibilityCheck, RpcErr> {
@@ -76,10 +63,7 @@ impl Core {
             }
             PrincipalId::Operator(_) => {
                 let eff = self.effective_principal(who)?;
-                let has_audit = ["audit_list", "audit_verify", "audit_export", "audit_prune"]
-                    .iter()
-                    .any(|m| eff.scope.allows_rpc(m));
-                if has_audit {
+                if summonr_authority::principal::operator_has_audit_rpc(&eff.scope) {
                     return Ok(VisibilityCheck::SeeAll);
                 }
                 let all_petitions = eff.scope.allows_rpc("petition_decide");
@@ -391,12 +375,4 @@ impl SqlVisibility {
             }
         }
     }
-}
-
-enum VisibilityCheck {
-    SeeAll,
-    Subset {
-        principals: HashSet<PrincipalId>,
-        all_petitions: bool,
-    },
 }

@@ -34,67 +34,6 @@ CREATE INDEX IF NOT EXISTS idx_principals_parent ON principals(parent);
 CREATE INDEX IF NOT EXISTS idx_principals_kind ON principals(kind);
 ";
 
-#[derive(Clone, Debug)]
-pub(crate) struct PrincipalRow {
-    pub id: String,
-    pub kind: String,
-    pub parent: Option<String>,
-    pub key: Option<String>,
-    pub key_id: Option<String>,
-    pub scope: Scope,
-    pub local_scope: LocalScope,
-    pub template: Option<String>,
-    pub charter_name: Option<String>,
-    pub custody: Option<String>,
-    pub created: i64,
-    pub expires: Option<i64>,
-    pub revoked: Option<i64>,
-}
-
-/// Resolved effective authority for a live principal after walking its chain
-/// to `owner` and meeting `scope` and `local_scope` at every hop.
-#[derive(Clone, Debug)]
-pub(crate) struct EffectivePrincipal {
-    pub row: PrincipalRow,
-    pub scope: Scope,
-    pub local_scope: LocalScope,
-    /// Self-first chain of `(short_name, scope)` up to (excluding) `owner` so
-    /// scope denials can name the exact limiting ancestor.
-    pub chain: Vec<(String, Scope)>,
-    /// Earliest non-null `expires` along the chain (cache validity upper bound).
-    pub earliest_expires: Option<i64>,
-    /// True if this principal itself is backed by a signed org charter.
-    pub is_chartered: bool,
-    /// True if org mode was `Active` when this entry was computed.
-    pub org_active: bool,
-}
-
-impl EffectivePrincipal {
-    pub(crate) fn limiting_for_rpc(&self, method: &str) -> &str {
-        self.chain
-            .iter()
-            .find(|(_, s)| !s.allows_rpc(method))
-            .map(|(n, _)| n.as_str())
-            .unwrap_or_else(|| short_principal_name(&self.row.id))
-    }
-
-    pub(crate) fn limiting_for_ritual(&self, ritual: &str) -> &str {
-        self.chain
-            .iter()
-            .find(|(_, s)| !s.allows_ritual(ritual))
-            .map(|(n, _)| n.as_str())
-            .unwrap_or_else(|| short_principal_name(&self.row.id))
-    }
-
-    pub(crate) fn limiting_for_grant(&self, ritual: &str, need: &Grant) -> &str {
-        self.chain
-            .iter()
-            .find(|(_, s)| !s.allows_grant(ritual, need))
-            .map(|(n, _)| n.as_str())
-            .unwrap_or_else(|| short_principal_name(&self.row.id))
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct PrincipalCache {
     last_db_changes: i64,
@@ -266,23 +205,6 @@ pub(crate) fn key_conflict_in(
     Ok(None)
 }
 
-fn short_principal_name(id: &str) -> &str {
-    id.strip_prefix("operator:")
-        .or_else(|| id.strip_prefix("familiar:"))
-        .or_else(|| id.strip_prefix("pact:"))
-        .unwrap_or(id)
-}
-
-fn inactive_msg(who: &PrincipalId) -> String {
-    match who {
-        PrincipalId::Owner => "owner is not active".into(),
-        PrincipalId::Agent => "agent is not active".into(),
-        PrincipalId::Operator(n) => format!("operator `{n}` is not active"),
-        PrincipalId::Familiar(n) => format!("familiar `{n}` is not active"),
-        PrincipalId::Pact(n) => format!("callee pact `{n}` is not active"),
-    }
-}
-
 /// Walk `who`'s ancestor chain to `owner` inside `db`, verifying liveness and
 /// expiry at every hop and meeting `scope` and `local_scope`.
 pub(crate) fn effective_principal_in(
@@ -291,101 +213,29 @@ pub(crate) fn effective_principal_in(
     now: i64,
     org_active: bool,
 ) -> Result<EffectivePrincipal, RpcErr> {
-    let target_id = who.to_string();
-    let Some(self_row) = principal_row_in(db, &target_id)? else {
-        return Err(deny(inactive_msg(who)));
-    };
-    let mut cur = self_row.clone();
-    let mut eff_scope = Scope::all();
-    let mut eff_local = LocalScope::all();
-    let mut chain: Vec<(String, Scope)> = Vec::new();
-    let mut earliest_expires: Option<i64> = None;
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for hop in 0..64 {
-        if !seen.insert(cur.id.clone()) {
-            return Err(deny(format!(
-                "cycle detected in principal chain at `{}`",
-                cur.id
-            )));
-        }
-        if cur.revoked.is_some() {
-            if hop == 0 {
-                return Err(deny(inactive_msg(who)));
+    let mut db_err: Option<RpcErr> = None;
+    let res = summonr_authority::principal::resolve_effective_principal(
+        who,
+        now,
+        org_active,
+        &mut |id| match principal_row_in(db, id) {
+            Ok(row) => Ok(row),
+            Err(e) => {
+                db_err = Some(e);
+                Err(AuthErr::denied(String::new()))
             }
-            return Err(deny(format!(
-                "outside your scope: limited by {}",
-                short_principal_name(&cur.id)
-            )));
-        }
-        if let Some(exp) = cur.expires {
-            if exp <= now {
-                if hop == 0 {
-                    return Err(deny(format!(
-                        "{} has expired (limited by {})",
-                        inactive_msg(who),
-                        short_principal_name(&cur.id)
-                    )));
-                }
-                return Err(deny(format!(
-                    "outside your scope: limited by {} (charter expired)",
-                    short_principal_name(&cur.id)
-                )));
-            }
-            earliest_expires = Some(match earliest_expires {
-                Some(prev) => prev.min(exp),
-                None => exp,
-            });
-        }
-        if org_active
-            && matches!(cur.kind.as_str(), "operator" | "familiar")
-            && cur.charter_name.is_none()
-        {
-            return Err(deny(format!(
-                "outside your scope: limited by {} (not chartered)",
-                short_principal_name(&cur.id)
-            )));
-        }
-        eff_scope = eff_scope.meet(&cur.scope);
-        eff_local = eff_local.meet(&cur.local_scope);
-        if cur.id != "owner" {
-            chain.push((short_principal_name(&cur.id).to_string(), cur.scope.clone()));
-        }
-
-        if cur.id == "owner" {
-            let is_chartered = self_row.charter_name.is_some();
-            return Ok(EffectivePrincipal {
-                row: self_row,
-                scope: eff_scope,
-                local_scope: eff_local,
-                chain,
-                earliest_expires,
-                is_chartered,
-                org_active,
-            });
-        }
-        let Some(ref parent_id) = cur.parent else {
-            return Err(deny(format!(
-                "outside your scope: `{}` has no parent principal",
-                cur.id
-            )));
-        };
-        let Some(parent_row) = principal_row_in(db, parent_id)? else {
-            return Err(deny(format!(
-                "outside your scope: limited by {}",
-                short_principal_name(parent_id)
-            )));
-        };
-        cur = parent_row;
+        },
+    );
+    if let Some(e) = db_err {
+        return Err(e);
     }
-    Err(deny("principal chain exceeded maximum depth"))
+    res.map_err(RpcErr::from)
 }
 
 /// Collect `root` and every descendant principal reachable via `principals.parent`
 /// (and live callee/agreed `pacts.agreed_by` for pacts that may not have a live
 /// principal row yet, e.g. ended/historical pacts owned by the subtree).
 pub(crate) fn effective_subtree_in(db: &Connection, root: &PrincipalId) -> HashSet<PrincipalId> {
-    let mut visible: HashSet<PrincipalId> = HashSet::from([root.clone()]);
     let edges: Vec<(String, String)> = db
         .prepare("SELECT id, parent FROM principals WHERE parent IS NOT NULL")
         .and_then(|mut st| {
@@ -393,20 +243,6 @@ pub(crate) fn effective_subtree_in(db: &Connection, root: &PrincipalId) -> HashS
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap_or_default();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (child_raw, parent_raw) in &edges {
-            if let (Some(child), Some(parent)) =
-                (PrincipalId::parse(child_raw), PrincipalId::parse(parent_raw))
-            {
-                if visible.contains(&parent) && visible.insert(child) {
-                    changed = true;
-                }
-            }
-        }
-    }
-    // Also include historical/ended pacts agreed by anyone in the subtree.
     let pact_edges: Vec<(String, String)> = db
         .prepare("SELECT name, agreed_by FROM pacts WHERE agreed_by IS NOT NULL")
         .and_then(|mut st| {
@@ -414,14 +250,7 @@ pub(crate) fn effective_subtree_in(db: &Connection, root: &PrincipalId) -> HashS
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap_or_default();
-    for (pact_name, agreed_by) in pact_edges {
-        if let Some(agreer) = PrincipalId::parse(&agreed_by) {
-            if visible.contains(&agreer) {
-                visible.insert(PrincipalId::Pact(pact_name));
-            }
-        }
-    }
-    visible
+    summonr_authority::principal::compute_subtree(root, &edges, &pact_edges)
 }
 
 #[derive(Deserialize)]

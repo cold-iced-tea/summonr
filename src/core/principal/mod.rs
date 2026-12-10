@@ -8,54 +8,22 @@
 use super::audit;
 use crate::core::Core;
 use crate::keys::PublicKey;
-use crate::ritual::{has_directory_roots, normalize_grant_path, Grant};
+#[cfg(test)]
+use crate::ritual::Grant;
 use crate::rpc::RpcErr;
 use std::cell::RefCell;
-use std::fmt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 
-/// Canonical identity of an actor acting on the core.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PrincipalId {
-    Owner,
-    Agent,
-    Operator(String),
-    Familiar(String),
-    Pact(String),
-}
+pub(crate) use summonr_authority::principal::{
+    Act, AuthErr, EffectivePrincipal, PrincipalId, PrincipalRow, VisibilityCheck,
+};
+pub(super) use summonr_authority::principal::normalize_grant;
 
-impl PrincipalId {
-    /// Parse a canonical principal string (`owner`, `agent`, `operator:NAME`,
-    /// `familiar:NAME`, or `pact:NAME`). Returns `None` for non-canonical or
-    /// empty-name strings such as `local:uid=1000:pid=5` or `familiar:`.
-    pub(crate) fn parse(s: &str) -> Option<Self> {
-        match s {
-            "owner" => Some(Self::Owner),
-            "agent" => Some(Self::Agent),
-            _ => {
-                if let Some(name) = s.strip_prefix("operator:") {
-                    (!name.is_empty()).then(|| Self::Operator(name.to_string()))
-                } else if let Some(name) = s.strip_prefix("familiar:") {
-                    (!name.is_empty()).then(|| Self::Familiar(name.to_string()))
-                } else if let Some(name) = s.strip_prefix("pact:") {
-                    (!name.is_empty()).then(|| Self::Pact(name.to_string()))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-}
-
-impl fmt::Display for PrincipalId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Owner => f.write_str("owner"),
-            Self::Agent => f.write_str("agent"),
-            Self::Operator(name) => write!(f, "operator:{name}"),
-            Self::Familiar(name) => write!(f, "familiar:{name}"),
-            Self::Pact(name) => write!(f, "pact:{name}"),
+impl From<AuthErr> for RpcErr {
+    fn from(e: AuthErr) -> Self {
+        match e {
+            AuthErr::Denied(m) => RpcErr::new("not_authorized", 4, m),
+            AuthErr::NotFound(m) => RpcErr::not_found(m),
         }
     }
 }
@@ -64,12 +32,7 @@ impl Core {
     /// Normalize an audit actor string such as `operator:alice(agent_runner)`
     /// into its canonical actor id `operator:alice`.
     pub(super) fn normalize_actor_id(raw: &str) -> String {
-        if raw.starts_with("operator:") {
-            if let Some(idx) = raw.find('(') {
-                return raw[..idx].to_string();
-            }
-        }
-        raw.to_string()
+        summonr_authority::principal::normalize_actor_id(raw)
     }
 }
 
@@ -220,49 +183,8 @@ pub(crate) fn reset_ward_principal() {
     LAST_WARD_PRINCIPAL.with(|c| *c.borrow_mut() = None);
 }
 
-/// Every authorization-checked action the core can perform on behalf of a principal.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Act<'a> {
-    Rpc { method: &'a str },
-    Run { ritual: &'a str },
-    Save { ritual: &'a str },
-    Grant { ritual: &'a str, atoms: &'a [Grant] },
-    /// Operations on already-stored grant rows (`grant_confirm`, `grant_list`,
-    /// `revoke`, `ritual_remove`): decided inside `Core::authorize` without
-    /// grant-creation floor-lowering semantics (`atom_lowers_or_opens`).
-    GrantStored { ritual: &'a str, atoms: &'a [Grant] },
-    Op { ritual: &'a str, need: &'a Grant, effect: &'a str },
-    Model { ritual: &'a str, model: &'a str },
-    Pact { name: &'a str },
-    Attune { provider: &'a str },
-    ReadPath { path: &'a Path },
-    /// Core writes an export directly to a host filesystem path (`audit_export`,
-    /// `dataset_export`, `reliquary_export`, `pact_export`).
-    WritePath { method: &'a str, path: &'a Path },
-    /// Whether `who` may see a row belonging to `subject` (summon, epitaph,
-    /// fence, audit entry, or petition). When `petition` is true, principals
-    /// with `petition_decide` in scope also see petitions they may decide.
-    See { subject: &'a PrincipalId, petition: bool },
-}
-
 pub(super) fn deny(msg: impl Into<String>) -> RpcErr {
     RpcErr::new("not_authorized", 4, msg)
-}
-
-/// Normalize path-valued scope keys (`root`, `under`) on directory-rooted
-/// reagents (`file`, `sight`) before coverage comparison (hunt #8).
-pub(super) fn normalize_grant(need: &Grant) -> Grant {
-    let mut norm = need.clone();
-    if has_directory_roots(&norm.reagent) {
-        for map in [&mut norm.on, &mut norm.into] {
-            for key in ["root", "under"] {
-                if let Some(val) = map.get_mut(key) {
-                    *val = normalize_grant_path(val);
-                }
-            }
-        }
-    }
-    norm
 }
 
 /// Audit context for `Core::authorize_op_grants`.
@@ -280,6 +202,6 @@ mod visibility;
 
 pub(crate) use store::{
     key_conflict_in, principal_exists, principal_row_in, principal_upsert_in, LocalPrincipalSpec,
-    PrincipalCache, PrincipalRow, PRINCIPALS_SCHEMA,
+    PrincipalCache, PRINCIPALS_SCHEMA,
 };
 pub(crate) use visibility::SqlVisibility;
