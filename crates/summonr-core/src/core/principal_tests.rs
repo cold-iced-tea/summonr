@@ -5425,7 +5425,7 @@ fn every_save_path_checks_the_name() {
     reset_authorize_calls();
     assert_eq!(
         h.core
-            .save_ritual_as(&denied, super::inscribe::SaveSource::Proposal { id: prop_id })
+            .save_ritual_as(&denied, super::inscribe::SaveSource::Proposal { id: prop_id, confirm: false })
             .unwrap_err()
             .exit,
         4
@@ -5436,7 +5436,7 @@ fn every_save_path_checks_the_name() {
         .core
         .save_ritual_as(
             &allowed,
-            super::inscribe::SaveSource::Proposal { id: prop_id },
+            super::inscribe::SaveSource::Proposal { id: prop_id, confirm: false },
         )
         .unwrap();
     assert_eq!(authorize_calls(), 1);
@@ -5541,7 +5541,7 @@ fn every_save_path_checks_the_name() {
         .core
         .save_ritual_as(
             &PrincipalId::Owner,
-            super::inscribe::SaveSource::Proposal { id: occ_id },
+            super::inscribe::SaveSource::Proposal { id: occ_id, confirm: false },
         )
         .unwrap_err();
     assert_eq!(occ_err.exit, 5, "pattern-covered name must be occupied: {occ_err:?}");

@@ -3694,7 +3694,7 @@ fn phase2_migration_17_backfills_legacy_tables_without_widening_and_writes_repor
     {
         let db = core.db.lock().unwrap();
         let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 17);
+        assert_eq!(ver, super::SCHEMA_VERSION);
         for tbl in ["operators", "familiars", "rbac_roles", "rbac_role_permissions", "rbac_actor_roles"] {
             let n: i64 = db
                 .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1", params![tbl], |r| r.get(0))

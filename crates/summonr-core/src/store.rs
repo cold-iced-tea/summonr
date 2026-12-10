@@ -53,6 +53,10 @@ pub(crate) struct Proposal {
     pub name: String,
     pub hash: String,
     pub status: String,
+    pub revises_version: Option<u32>,
+    pub revises_hash: Option<String>,
+    pub kind: Option<String>,
+    pub proof_summary: Option<Value>,
 }
 
 impl Proposal {
@@ -62,17 +66,51 @@ impl Proposal {
             name: row.get(1)?,
             hash: row.get(2)?,
             status: row.get(3)?,
+            revises_version: None,
+            revises_hash: None,
+            kind: None,
+            proof_summary: None,
         })
     }
 
+    fn from_replay_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let mut p = Self::from_row(row)?;
+        p.revises_version = row.get(4)?;
+        p.revises_hash = row.get(5)?;
+        if let Ok(review) = json_value(Some(row.get(6)?)) {
+            p.kind = review["revision_diff"]["kind"]
+                .as_str()
+                .map(str::to_string);
+            if let Some(summary) = review.get("proof_summary").filter(|v| !v.is_null()) {
+                p.proof_summary = Some(summary.clone());
+            }
+        }
+        Ok(p)
+    }
+
     pub fn summary(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "hash": self.hash, "status": self.status})
+        let mut out = json!({"id": self.id, "name": self.name, "hash": self.hash, "status": self.status});
+        if let (Some(v), Some(h)) = (self.revises_version, self.revises_hash.as_deref()) {
+            out["revises"] = json!({"version": v, "hash": h});
+        }
+        if let Some(kind) = &self.kind {
+            out["kind"] = json!(kind);
+        }
+        if let Some(ps) = &self.proof_summary {
+            out["proof_summary"] = ps.clone();
+        }
+        out
     }
 
     fn owner_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-        let mut proposal = Self::from_row(row)?.summary();
-        proposal["submitter"] = json!(row.get::<_, String>(4)?);
-        proposal["created"] = json!(row.get::<_, i64>(5)?);
+        let mut p = Self::from_row(row)?;
+        let submitter: String = row.get(4)?;
+        let created: i64 = row.get(5)?;
+        p.revises_version = row.get(6)?;
+        p.revises_hash = row.get(7)?;
+        let mut proposal = p.summary();
+        proposal["submitter"] = json!(submitter);
+        proposal["created"] = json!(created);
         Ok(proposal)
     }
 }
@@ -265,9 +303,10 @@ impl Store {
         source_hash: &str,
     ) -> Result<Option<Proposal>, RpcErr> {
         db.query_row(
-            "SELECT id, name, hash, status FROM ritual_proposals WHERE caller=?1 AND source_hash=?2",
+            "SELECT id, name, hash, status, revises_version, revises_hash, review
+             FROM ritual_proposals WHERE caller=?1 AND source_hash=?2",
             params![caller, source_hash],
-            Proposal::from_row,
+            Proposal::from_replay_row,
         )
         .optional()
         .map_err(error)
@@ -275,12 +314,17 @@ impl Store {
 
     pub(crate) fn proposal(&self, id: &str) -> Result<Value, RpcErr> {
         self.lock().unwrap().query_row(
-            "SELECT id, name, hash, status, submitter, created, source, review FROM ritual_proposals WHERE id=?1",
+            "SELECT id, name, hash, status, submitter, created, revises_version, revises_hash, source, review
+             FROM ritual_proposals WHERE id=?1",
             [id],
             |row| {
                 let mut proposal = Proposal::owner_summary(row)?;
-                proposal["definition"] = json!(row.get::<_, String>(6)?);
-                proposal["review"] = json_value(Some(row.get(7)?))?;
+                proposal["definition"] = json!(row.get::<_, String>(8)?);
+                let review = json_value(Some(row.get(9)?))?;
+                if let Some(kind) = review["revision_diff"]["kind"].as_str() {
+                    proposal["kind"] = json!(kind);
+                }
+                proposal["review"] = review;
                 Ok(proposal)
             },
         )
@@ -292,10 +336,20 @@ impl Store {
     pub(crate) fn proposal_list(&self, limit: i64) -> Result<Value, RpcErr> {
         let db = self.lock().unwrap();
         let mut query = db
-            .prepare("SELECT id, name, hash, status, submitter, created
+            .prepare("SELECT id, name, hash, status, submitter, created, revises_version, revises_hash, review
                       FROM ritual_proposals WHERE status='pending' ORDER BY created DESC, id LIMIT ?1")
             .map_err(error)?;
-        let rows = query.query_map([limit], Proposal::owner_summary).map_err(error)?;
+        let rows = query
+            .query_map([limit], |row| {
+                let mut proposal = Proposal::owner_summary(row)?;
+                if let Ok(review) = json_value(Some(row.get(8)?)) {
+                    if let Some(kind) = review["revision_diff"]["kind"].as_str() {
+                        proposal["kind"] = json!(kind);
+                    }
+                }
+                Ok(proposal)
+            })
+            .map_err(error)?;
         rows.map(|row| row.map_err(error))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array)

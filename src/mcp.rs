@@ -174,13 +174,24 @@ pub fn tools() -> Value {
         ),
         tool(
             "propose_ritual",
-            "Submit an inline ritual definition (YAML or JSON string) as a pending proposal for owner review. Cannot save, replace, grant permissions, run the ritual, or inspect/decide proposals.",
+            "Submit an inline ritual definition (YAML or JSON string) as a pending proposal for owner review — either a new ritual or a revision of an allowed saved ritual (supply `revises_hash` and/or `revises_version`). Cannot save, replace, grant permissions, run the ritual, or inspect/decide proposals.",
             json!({
                 "definition": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_PROPOSAL_DEFINITION_BYTES,
                     "description": "Inline ritual definition as a YAML or JSON string (at most 128 KiB; no file paths or host bindings)"
+                },
+                "revises_hash": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Optional content hash of the current saved ritual version this proposal revises"
+                },
+                "revises_version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional version number of the current saved ritual this proposal revises"
                 }
             }),
             &["definition"],
@@ -555,6 +566,24 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 "definition must be nonempty and at most {MAX_PROPOSAL_DEFINITION_BYTES} bytes"
             )));
         }
+        if let Some(rh) = args.get("revises_hash").filter(|v| !v.is_null()) {
+            let s = rh
+                .as_str()
+                .ok_or_else(|| RpcErr::invalid("revises_hash must be a string"))?;
+            if s.trim().is_empty() || s.len() > 128 {
+                return Err(RpcErr::invalid(
+                    "revises_hash must be nonempty and at most 128 bytes",
+                ));
+            }
+        }
+        if let Some(rv) = args.get("revises_version").filter(|v| !v.is_null()) {
+            let v = rv
+                .as_u64()
+                .ok_or_else(|| RpcErr::invalid("revises_version must be an integer >= 1"))?;
+            if v == 0 || v > u32::MAX as u64 {
+                return Err(RpcErr::invalid("revises_version must be an integer >= 1"));
+            }
+        }
         let parsed = crate::ritual::parse_file(def_str).map_err(RpcErr::invalid)?;
         if !parsed.bindings.is_empty() {
             return Err(RpcErr::invalid(
@@ -732,16 +761,26 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             Ok(out)
         }
         "propose_ritual" => {
-            let proposed = client.call(
-                "propose_ritual",
-                json!({"definition": args["definition"]}),
-            )?;
-            Ok(json!({
+            let mut req = json!({"definition": args["definition"]});
+            if let Some(rh) = args.get("revises_hash").filter(|v| !v.is_null()) {
+                req["revises_hash"] = rh.clone();
+            }
+            if let Some(rv) = args.get("revises_version").filter(|v| !v.is_null()) {
+                req["revises_version"] = rv.clone();
+            }
+            let proposed = client.call("propose_ritual", req)?;
+            let mut out = json!({
                 "id": proposed["id"],
                 "name": proposed["name"],
                 "hash": proposed["hash"],
                 "status": proposed["status"],
-            }))
+            });
+            for key in ["revises", "kind", "proof_summary"] {
+                if let Some(v) = proposed.get(key).filter(|v| !v.is_null()) {
+                    out[key] = v.clone();
+                }
+            }
+            Ok(out)
         }
         "drill_ritual" if args.get("definition").is_some() => client.call(
             "drill_draft",

@@ -1,10 +1,16 @@
-//! Immutable, inline ritual drafts. Only an owner decision can inscribe one.
+//! Immutable, inline ritual drafts and evidence-backed revision proposals.
+//! Only an owner decision can inscribe one.
 use super::*;
+use crate::io::{Gated, Io, Live};
 use crate::store::{Proposal, Store};
 
 use crate::requests::MAX_PROPOSAL_DEFINITION_BYTES;
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const MAX_PENDING: i64 = 256;
+const MAX_HISTORICAL_RUNS: i64 = 32;
+const MAX_BASELINE_CASES: usize = 64;
+const MAX_MISMATCHES_RECORDED: usize = 8;
+const MAX_MISMATCH_VALUE_BYTES: usize = 512;
 pub(super) const REVIEW_UNAVAILABLE: &str =
     "local proposal review is unavailable in signed-only mode (rbac.enforce is enabled)";
 
@@ -12,13 +18,26 @@ pub(super) const REVIEW_UNAVAILABLE: &str =
 #[serde(deny_unknown_fields)]
 struct Submit {
     definition: String,
+    #[serde(default)]
+    revises_version: Option<u32>,
+    #[serde(default)]
+    revises_hash: Option<String>,
 }
 impl requests::Validate for Submit {
     fn validate(&self) -> Result<(), String> {
-        if self.definition.trim().is_empty() || self.definition.len() > MAX_PROPOSAL_DEFINITION_BYTES {
+        if self.definition.trim().is_empty() || self.definition.len() > MAX_PROPOSAL_DEFINITION_BYTES
+        {
             return Err(format!(
                 "definition must be nonempty and at most {MAX_PROPOSAL_DEFINITION_BYTES} bytes"
             ));
+        }
+        if self.revises_version == Some(0) {
+            return Err("revises_version must be at least 1".into());
+        }
+        if let Some(h) = &self.revises_hash {
+            if h.trim().is_empty() || h.len() > 128 {
+                return Err("revises_hash must be nonempty and at most 128 bytes".into());
+            }
         }
         Ok(())
     }
@@ -36,6 +55,46 @@ impl requests::Validate for Id {
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Accept {
+    id: String,
+    #[serde(default)]
+    confirm: bool,
+}
+impl requests::Validate for Accept {
+    fn validate(&self) -> Result<(), String> {
+        if self.id.is_empty() || self.id.len() > 128 {
+            return Err("proposal id must be nonempty and at most 128 bytes".into());
+        }
+        Ok(())
+    }
+}
+
+fn bounded_preview(v: &Value) -> Value {
+    let s = serde_json::to_string(v).unwrap_or_default();
+    if s.len() <= MAX_MISMATCH_VALUE_BYTES {
+        v.clone()
+    } else {
+        let mut end = MAX_MISMATCH_VALUE_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        json!({"truncated_preview": format!("{}…", &s[..end]), "bytes": s.len()})
+    }
+}
+
+struct HistoricalRun {
+    id: String,
+    inputs: Value,
+    result: Value,
+    requests: u64,
+    tokens: u64,
+    cost_microusd: Option<u64>,
+    tool_calls: Option<u64>,
+    duration_ms: u64,
 }
 
 /// Collect and check child pins, including edges in older saved definitions. The
@@ -66,7 +125,10 @@ fn check_pins(
                         "pinned child ritual `{name}` v{version} is unavailable"
                     ))
                 })?;
-                if saved_hash != hash || (ritual::content_hash(&child) != hash && ritual::legacy_content_hash(&child) != hash) {
+                if saved_hash != hash
+                    || (ritual::content_hash(&child) != hash
+                        && ritual::legacy_content_hash(&child) != hash)
+                {
                     return Err(RpcErr::conflict(format!(
                         "pinned child ritual `{name}` v{version} differs from its recorded hash"
                     )));
@@ -82,13 +144,403 @@ fn check_pins(
 }
 
 impl Core {
-    pub(super) fn propose_ritual_as(
+    fn sample_historical_runs(
         &self,
+        name: &str,
+        base_version: u32,
+    ) -> Result<Vec<HistoricalRun>, RpcErr> {
+        let db = self.db.lock().unwrap();
+        let mut st = db
+            .prepare(
+                "SELECT id, inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended
+                 FROM summons
+                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome='returned' AND parent IS NULL
+                 ORDER BY ended DESC, id DESC
+                 LIMIT ?3",
+            )
+            .map_err(storage_error)?;
+        let rows = st
+            .query_map(params![name, base_version, MAX_HISTORICAL_RUNS], |r| {
+                let started: i64 = r.get(7)?;
+                let ended: Option<i64> = r.get(8)?;
+                let duration_ms = ended
+                    .unwrap_or(started)
+                    .saturating_sub(started)
+                    .max(0) as u64;
+                Ok(HistoricalRun {
+                    id: r.get(0)?,
+                    inputs: crate::store::json_value(r.get(1)?)?,
+                    result: crate::store::json_value(r.get(2)?)?,
+                    requests: r.get::<_, u64>(3)?,
+                    tokens: r.get::<_, u64>(4)?,
+                    cost_microusd: r.get::<_, Option<u64>>(5)?,
+                    tool_calls: r.get::<_, Option<u64>>(6)?,
+                    duration_ms,
+                })
+            })
+            .map_err(storage_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_error)
+    }
+
+    fn run_sealed_candidate(
+        self: &Arc<Self>,
+        candidate: &Ritual,
+        cand_hash: &str,
+        inputs: Map<String, Value>,
+        series: &str,
+    ) -> Result<(Outcome, Value, Option<String>, u64), RpcErr> {
+        let spec = Spec {
+            target: candidate.ritual.clone(),
+            version: None,
+            args: inputs,
+            scripted: true,
+            limits: drills::draft_mana(),
+            ..Default::default()
+        };
+        let mut r =
+            self.resolve_definition(&spec, candidate.clone(), 0, cand_hash.to_string(), false)?;
+        r.refuse = None;
+        r.warnings.clear();
+        r.grants.clear();
+        r.missing.clear();
+        r.paused_grants.clear();
+        let io: Arc<dyn Io> = Arc::new(Gated::sealed(Arc::new(Live)));
+        let started = Instant::now();
+        let run = {
+            let _admission = self.admission.lock().unwrap();
+            self.admit()?;
+            self.make_run(r, None, Some(series), Some(io)).1
+        };
+        let fin = self.complete(run, false);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok((fin.outcome, fin.result, fin.error, elapsed_ms))
+    }
+
+    fn run_sealed_touchstone(
+        self: &Arc<Self>,
+        t_name: &str,
+        t_version: u32,
+        t_hash: &str,
+        inputs: Map<String, Value>,
+        series: &str,
+    ) -> Result<Value, String> {
+        let Some((_, actual_hash, t_def)) = self
+            .load_ritual(t_name, Some(t_version))
+            .map_err(|e| e.message)?
+        else {
+            return Err(format!("touchstone `{t_name}` v{t_version} is unavailable"));
+        };
+        if actual_hash != t_hash {
+            return Err(format!(
+                "touchstone `{t_name}` v{t_version} hash differs from baseline"
+            ));
+        }
+        let (outcome, result, err, _) = self
+            .run_sealed_candidate(&t_def, &actual_hash, inputs, series)
+            .map_err(|e| e.message)?;
+        match outcome {
+            Outcome::Returned => Ok(result),
+            other => Err(format!(
+                "touchstone `{t_name}` {other}: {}",
+                err.unwrap_or_default()
+            )),
+        }
+    }
+
+    /// Compute deterministic offline verification and historical telemetry proof
+    /// for a revision proposal (`base_version -> candidate`).
+    fn compute_transmutation_proof(
+        self: &Arc<Self>,
+        name: &str,
+        base_version: u32,
+        candidate: &Ritual,
+        cand_hash: &str,
+        cand_report: &ritual::ValidationReport,
+    ) -> Result<(Value, Value), RpcErr> {
+        let historical = self.sample_historical_runs(name, base_version)?;
+        let runs_sampled = historical.len();
+        let mut max_requests = 0u64;
+        let mut max_tokens = 0u64;
+        let mut max_cost_microusd: Option<u64> = None;
+        let mut max_tool_calls: Option<u64> = None;
+        let mut max_hist_duration_ms = 0u64;
+
+        for run in &historical {
+            max_requests = max_requests.max(run.requests);
+            max_tokens = max_tokens.max(run.tokens);
+            if let Some(c) = run.cost_microusd {
+                max_cost_microusd = Some(max_cost_microusd.unwrap_or(0).max(c));
+            }
+            if let Some(tc) = run.tool_calls {
+                max_tool_calls = Some(max_tool_calls.unwrap_or(0).max(tc));
+            }
+            max_hist_duration_ms = max_hist_duration_ms.max(run.duration_ms);
+        }
+
+        let mut exhausted_axes = Vec::new();
+        if runs_sampled > 0 {
+            if candidate.mana.requests.is_some_and(|lim| max_requests > lim) {
+                exhausted_axes.push("requests".to_string());
+            }
+            if candidate.mana.tokens.is_some_and(|lim| max_tokens > lim) {
+                exhausted_axes.push("tokens".to_string());
+            }
+            if candidate
+                .mana
+                .cost_microusd()
+                .ok()
+                .flatten()
+                .is_some_and(|lim| max_cost_microusd.unwrap_or(0) > lim)
+            {
+                exhausted_axes.push("cost".to_string());
+            }
+            if candidate
+                .mana
+                .tool_calls
+                .is_some_and(|lim| max_tool_calls.unwrap_or(0) > lim)
+            {
+                exhausted_axes.push("tool_calls".to_string());
+            }
+            if candidate
+                .mana
+                .time_ms()
+                .ok()
+                .flatten()
+                .is_some_and(|lim| max_hist_duration_ms > lim)
+            {
+                exhausted_axes.push("time".to_string());
+            }
+        }
+        let would_exhaust_historical_runs = !exhausted_axes.is_empty();
+
+        let offline_executable = ritual::is_offline_executable(candidate, cand_report);
+        let mut baseline_cases_checked = 0usize;
+        let mut baseline_passed = 0usize;
+        let mut historical_runs_checked = 0usize;
+        let mut exact_output_matches = 0usize;
+        let mut schema_valid = true;
+        let mut replay_max_duration_ms = 0u64;
+        let mut mismatches: Vec<Value> = Vec::new();
+
+        if offline_executable {
+            let series = new_id("proof");
+            // 1. Baseline cases (expect or pinned touchstone).
+            if let Some(base_row) = self.baseline(name, base_version)? {
+                if let Some(set_raw) = base_row["set_json"].as_str() {
+                    if let Ok(set) = serde_json::from_str::<AssaySet>(set_raw) {
+                        let pinned_ts = base_row.get("touchstone").and_then(|t| {
+                            Some((
+                                t["name"].as_str()?.to_string(),
+                                t["version"].as_u64()? as u32,
+                                t["hash"].as_str()?.to_string(),
+                            ))
+                        });
+                        for case in set.cases.iter().take(MAX_BASELINE_CASES) {
+                            baseline_cases_checked += 1;
+                            let run_res = self.run_sealed_candidate(
+                                candidate,
+                                cand_hash,
+                                case.inputs.clone(),
+                                &series,
+                            );
+                            match run_res {
+                                Ok((outcome, got, err, elapsed_ms)) => {
+                                    replay_max_duration_ms = replay_max_duration_ms.max(elapsed_ms);
+                                    if outcome != Outcome::Returned {
+                                        schema_valid = false;
+                                        if mismatches.len() < MAX_MISMATCHES_RECORDED {
+                                            mismatches.push(json!({
+                                                "source": "baseline",
+                                                "case": case.id,
+                                                "outcome": outcome,
+                                                "error": err,
+                                            }));
+                                        }
+                                        continue;
+                                    }
+                                    let expected_map = match &pinned_ts {
+                                        Some((t_name, t_ver, t_hash)) => {
+                                            match self.run_sealed_touchstone(
+                                                t_name,
+                                                *t_ver,
+                                                t_hash,
+                                                case.inputs.clone(),
+                                                &series,
+                                            ) {
+                                                Ok(Value::Object(m)) => Ok(m),
+                                                Ok(other) => Err(format!(
+                                                    "touchstone returned non-object: {other}"
+                                                )),
+                                                Err(e) => Err(e),
+                                            }
+                                        }
+                                        None => Ok(case.expect.clone()),
+                                    };
+                                    match expected_map {
+                                        Ok(expect) => {
+                                            let matched = expect.iter().all(|(k, want)| {
+                                                let path: Vec<String> =
+                                                    k.split('.').map(String::from).collect();
+                                                ritual::descend(got.clone(), &path, &path)
+                                                    .map(|actual| {
+                                                        ritual::values_equal(&actual, want)
+                                                    })
+                                                    .unwrap_or(false)
+                                            });
+                                            if matched {
+                                                baseline_passed += 1;
+                                            } else if mismatches.len() < MAX_MISMATCHES_RECORDED {
+                                                mismatches.push(json!({
+                                                    "source": "baseline",
+                                                    "case": case.id,
+                                                    "expected": bounded_preview(&Value::Object(expect)),
+                                                    "got": bounded_preview(&got),
+                                                }));
+                                            }
+                                        }
+                                        Err(ts_err) => {
+                                            if mismatches.len() < MAX_MISMATCHES_RECORDED {
+                                                mismatches.push(json!({
+                                                    "source": "baseline",
+                                                    "case": case.id,
+                                                    "touchstone_error": ts_err,
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    schema_valid = false;
+                                    if mismatches.len() < MAX_MISMATCHES_RECORDED {
+                                        mismatches.push(json!({
+                                            "source": "baseline",
+                                            "case": case.id,
+                                            "error": e.message,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Sampled historical `Returned` runs.
+            for run in &historical {
+                let Some(input_map) = run.inputs.as_object() else {
+                    continue;
+                };
+                if run.result.is_null() {
+                    continue;
+                }
+                historical_runs_checked += 1;
+                match self.run_sealed_candidate(candidate, cand_hash, input_map.clone(), &series) {
+                    Ok((outcome, got, err, elapsed_ms)) => {
+                        replay_max_duration_ms = replay_max_duration_ms.max(elapsed_ms);
+                        if outcome != Outcome::Returned {
+                            schema_valid = false;
+                            if mismatches.len() < MAX_MISMATCHES_RECORDED {
+                                mismatches.push(json!({
+                                    "source": "historical_run",
+                                    "summon": run.id,
+                                    "outcome": outcome,
+                                    "error": err,
+                                }));
+                            }
+                            continue;
+                        }
+                        if ritual::values_equal(&got, &run.result) {
+                            exact_output_matches += 1;
+                        } else if mismatches.len() < MAX_MISMATCHES_RECORDED {
+                            mismatches.push(json!({
+                                "source": "historical_run",
+                                "summon": run.id,
+                                "expected": bounded_preview(&run.result),
+                                "got": bounded_preview(&got),
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        schema_valid = false;
+                        if mismatches.len() < MAX_MISMATCHES_RECORDED {
+                            mismatches.push(json!({
+                                "source": "historical_run",
+                                "summon": run.id,
+                                "error": e.message,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let proof = json!({
+            "offline_executed": offline_executable,
+            "baseline_cases_checked": baseline_cases_checked,
+            "baseline_passed": baseline_passed,
+            "historical_runs_checked": historical_runs_checked,
+            "exact_output_matches": exact_output_matches,
+            "schema_valid": schema_valid,
+            "max_duration_ms": replay_max_duration_ms,
+            "mismatches": mismatches,
+            "observed_telemetry": {
+                "runs_sampled": runs_sampled,
+                "max_requests": max_requests,
+                "max_tokens": max_tokens,
+                "max_cost_microusd": max_cost_microusd,
+                "max_tool_calls": max_tool_calls,
+                "max_duration_ms": max_hist_duration_ms,
+                "would_exhaust_historical_runs": would_exhaust_historical_runs,
+                "exhausted_axes": exhausted_axes,
+            },
+        });
+        let proof_digest = crate::util::canonical_sha256(&proof);
+        let summary = json!({
+            "offline_executed": offline_executable,
+            "baseline_cases_checked": baseline_cases_checked,
+            "baseline_passed": baseline_passed,
+            "historical_runs_checked": historical_runs_checked,
+            "exact_output_matches": exact_output_matches,
+            "schema_valid": schema_valid,
+            "runs_sampled": runs_sampled,
+            "would_exhaust_historical_runs": would_exhaust_historical_runs,
+            "proof_digest": proof_digest,
+        });
+        Ok((proof, summary))
+    }
+
+    fn grant_impact_summary(&self, name: &str, base_hash: &str) -> Result<Value, RpcErr> {
+        let db = self.db.lock().unwrap();
+        let bindings = Store::grant_bindings(&db, name)?;
+        let pinned_grants = bindings
+            .iter()
+            .filter(|(_, h)| h.as_deref() == Some(base_hash))
+            .count();
+        let unpinned_grants = bindings.iter().filter(|(_, h)| h.is_none()).count();
+        let approval_floors = bindings
+            .iter()
+            .filter(|(g, _)| g.hold == ritual::Floor::Always)
+            .count();
+        Ok(json!({
+            "pinned_grants": pinned_grants,
+            "unpinned_grants": unpinned_grants,
+            "approval_floors": approval_floors,
+            "pinned_grants_stay_pinned_to_base": true,
+            "approval_floors_preserved": true,
+        }))
+    }
+
+    pub(super) fn propose_ritual_as(
+        self: &Arc<Self>,
         params: Value,
         familiar: Option<&str>,
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
-        let Submit { definition } = decode(params)?;
+        let Submit {
+            definition,
+            revises_version,
+            revises_hash,
+        } = decode(params)?;
         let actor = familiar
             .map(str::to_string)
             .unwrap_or_else(audit::current_actor);
@@ -98,11 +550,16 @@ impl Core {
         } else {
             "local"
         };
-        let source_hash = sha256_hex(definition.as_bytes());
-        if let Some(proposal) =
-            Store::proposal_replay(&self.db.lock().unwrap(), caller, &source_hash)?
-        {
-            return Ok(proposal.summary());
+        let is_revision = revises_version.is_some() || revises_hash.is_some();
+
+        // Fast-path replay for new-ritual proposals before any compilation work.
+        if !is_revision {
+            let source_hash = sha256_hex(definition.as_bytes());
+            if let Some(proposal) =
+                Store::proposal_replay(&self.db.lock().unwrap(), caller, &source_hash)?
+            {
+                return Ok(proposal.summary());
+            }
         }
         if self.cfg.core.owner_channel == crate::util::OwnerChannel::Key
             && !self.owner_has_key()?
@@ -133,10 +590,74 @@ impl Core {
             found
         };
         let for_familiar = |e: RpcErr| match (familiar, missing.borrow().as_deref()) {
-            (Some(caller), Some(name)) => super::familiars::not_for_familiar(caller, "ritual", name),
+            (Some(caller), Some(name)) => {
+                super::familiars::not_for_familiar(caller, "ritual", name)
+            }
             _ => e,
         };
         let def = ritual::parse_file(&definition).map_err(RpcErr::invalid)?;
+
+        // For revision proposals, authorize `Act::Run { ritual }` and verify the
+        // target base version/hash before compiling or computing proofs.
+        let base_info: Option<(u32, String, Ritual)> = if is_revision {
+            let who = principal::require_principal()?;
+            if let Err(e) = self.authorize(&who, &principal::Act::Run { ritual: &def.ritual }) {
+                if let Some(fam) = familiar {
+                    return Err(super::familiars::not_for_familiar(
+                        fam,
+                        "ritual",
+                        &def.ritual,
+                    ));
+                }
+                return Err(e);
+            }
+            let Some((latest_v, latest_hash, base_def)) = self.load_ritual(&def.ritual, None)?
+            else {
+                if let Some(fam) = familiar {
+                    return Err(super::familiars::not_for_familiar(
+                        fam,
+                        "ritual",
+                        &def.ritual,
+                    ));
+                }
+                return Err(RpcErr::conflict(format!(
+                    "cannot revise `{}`: no saved ritual with that name",
+                    def.ritual
+                )));
+            };
+            if let Some(want_v) = revises_version {
+                if want_v != latest_v {
+                    return Err(RpcErr::conflict(format!(
+                        "cannot revise `{}` v{want_v}: latest saved version is v{latest_v}",
+                        def.ritual
+                    )));
+                }
+            }
+            if let Some(want_h) = revises_hash.as_deref() {
+                if want_h != latest_hash {
+                    return Err(RpcErr::conflict(format!(
+                        "cannot revise `{}`: base hash `{want_h}` does not match latest v{latest_v} (`{latest_hash}`)",
+                        def.ritual
+                    )));
+                }
+            }
+            Some((latest_v, latest_hash, base_def))
+        } else {
+            None
+        };
+
+        let source_hash = match &base_info {
+            Some((base_v, base_h, _)) => {
+                sha256_hex(format!("rev:{base_v}:{base_h}\n{definition}").as_bytes())
+            }
+            None => sha256_hex(definition.as_bytes()),
+        };
+        if let Some(proposal) =
+            Store::proposal_replay(&self.db.lock().unwrap(), caller, &source_hash)?
+        {
+            return Ok(proposal.summary());
+        }
+
         let InlineContract {
             def,
             effects,
@@ -146,9 +667,12 @@ impl Core {
             .prepare_inline(def, &|name, version| resolve(name, version).ok().flatten())
             .map_err(for_familiar)?;
         warnings.extend(ritual::lint(&def));
-        let children = check_pins(&def, &|name, version| resolve(name, Some(version))).map_err(for_familiar)?;
+        let children =
+            check_pins(&def, &|name, version| resolve(name, Some(version))).map_err(for_familiar)?;
         let canonical = ritual::canonical_json(&def);
-        let review = json!({
+        let cand_hash = sha256_hex(canonical.as_bytes());
+
+        let mut review_val = json!({
             "language_version": def.language_version,
             "requires": def.requires,
             "effects": effects,
@@ -162,8 +686,59 @@ impl Core {
             "output_schema": def.output_schema,
             "warnings": warnings,
             "max_depth": self.cfg.max_depth(),
-        })
-        .to_string();
+        });
+
+        let mut revision_kind: Option<String> = None;
+        let mut proof_summary_out: Option<Value> = None;
+        let mut proof_digest_out: Option<String> = None;
+        let (revises_v_col, revises_h_col) = if let Some((base_v, base_h, base_def)) = &base_info {
+            let base_report = ritual::validate_ritual(
+                base_def,
+                &|name, version| resolve(name, version).ok().flatten(),
+                Some(&self.cfg),
+                self.cfg.max_depth(),
+            )
+            .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
+            let cand_report = ritual::ValidationReport {
+                effects: effects.clone(),
+                return_types: return_types.clone(),
+                warnings: warnings.clone(),
+            };
+            let diff = ritual::diff_revisions(
+                base_def,
+                &base_report,
+                &def,
+                &cand_report,
+                &|name, version| resolve(name, version).ok().flatten(),
+            );
+            let (proof, proof_summary) = self.compute_transmutation_proof(
+                &def.ritual,
+                *base_v,
+                &def,
+                &cand_hash,
+                &cand_report,
+            )?;
+            let grant_impact = self.grant_impact_summary(&def.ritual, base_h)?;
+            let digest = proof_summary["proof_digest"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let kind_str = diff.kind.as_str().to_string();
+            review_val["revises"] = json!({"version": base_v, "hash": base_h});
+            review_val["revision_diff"] = json!(diff);
+            review_val["transmutation_proof"] = proof;
+            review_val["proof_summary"] = proof_summary.clone();
+            review_val["proof_digest"] = json!(digest);
+            review_val["grant_impact"] = grant_impact;
+            revision_kind = Some(kind_str);
+            proof_summary_out = Some(proof_summary);
+            proof_digest_out = Some(digest);
+            (Some(*base_v), Some(base_h.clone()))
+        } else {
+            (None, None)
+        };
+
+        let review = review_val.to_string();
         if canonical.len() + review.len() > MAX_SNAPSHOT_BYTES {
             return Err(RpcErr::invalid(format!(
                 "compiled proposal and review exceed {MAX_SNAPSHOT_BYTES} bytes"
@@ -173,8 +748,12 @@ impl Core {
         let proposal = Proposal {
             id: new_id("pr"),
             name: def.ritual,
-            hash: sha256_hex(canonical.as_bytes()),
+            hash: cand_hash,
             status: "pending".into(),
+            revises_version: revises_v_col,
+            revises_hash: revises_h_col.clone(),
+            kind: revision_kind.clone(),
+            proof_summary: proof_summary_out,
         };
         self.db.tx_immediate(|tx| {
             if let Some(prior) = Store::proposal_replay(tx, caller, &source_hash)? {
@@ -192,8 +771,8 @@ impl Core {
             }
             tx.execute(
                 "INSERT INTO ritual_proposals
-                    (id, caller, submitter, source_hash, name, hash, source, def, review, status, created)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
+                    (id, caller, submitter, source_hash, name, hash, source, def, review, status, created, revises_version, revises_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12)",
                 params![
                     proposal.id,
                     caller,
@@ -204,9 +783,22 @@ impl Core {
                     definition,
                     canonical,
                     review,
-                    now_ms()
+                    now_ms(),
+                    proposal.revises_version,
+                    proposal.revises_hash,
                 ],
             )?;
+            let mut audit_detail = json!({"name": proposal.name, "hash": proposal.hash});
+            if let (Some(bv), Some(bh)) = (proposal.revises_version, proposal.revises_hash.as_deref()) {
+                audit_detail["base_version"] = json!(bv);
+                audit_detail["base_hash"] = json!(bh);
+            }
+            if let Some(k) = &revision_kind {
+                audit_detail["kind"] = json!(k);
+            }
+            if let Some(d) = &proof_digest_out {
+                audit_detail["proof_digest"] = json!(d);
+            }
             audit::append_audit_tx(
                 tx,
                 &self.key,
@@ -214,7 +806,7 @@ impl Core {
                 "proposal.submit",
                 &proposal.id,
                 "ok",
-                &json!({"name": proposal.name, "hash": proposal.hash}),
+                &audit_detail,
             )?;
             Ok(proposal.summary())
         })
@@ -231,12 +823,13 @@ impl Core {
     }
 
     pub(super) fn proposal_decide(&self, params: Value, accept: bool) -> Result<Value, RpcErr> {
-        let Id { id } = decode(params)?;
         if accept {
+            let Accept { id, confirm } = decode(params)?;
             let who = principal::require_principal()?;
-            return self.save_ritual_as(&who, inscribe::SaveSource::Proposal { id: &id });
+            return self.save_ritual_as(&who, inscribe::SaveSource::Proposal { id: &id, confirm });
         }
-        self.proposal_decide_inner(&id, false)
+        let Id { id } = decode(params)?;
+        self.proposal_decide_inner(&id, false, false)
     }
 
     /// Execute a proposal decision inside an immediate transaction.
@@ -244,22 +837,50 @@ impl Core {
     /// **Caller invariant:** when `accept == true`, ONLY `Core::save_ritual_as`
     /// may call this helper, after authorizing `Act::Save { ritual }`. Direct
     /// callers may only pass `accept == false` (reject).
-    pub(super) fn proposal_decide_inner(&self, id: &str, accept: bool) -> Result<Value, RpcErr> {
+    pub(super) fn proposal_decide_inner(
+        &self,
+        id: &str,
+        accept: bool,
+        confirm: bool,
+    ) -> Result<Value, RpcErr> {
         let id = id.to_string();
         let status = if accept { "accepted" } else { "rejected" };
-        self.db.tx_immediate(|tx| {
-            let (name, hash, prior, canonical, review): (String, String, String, String, String) = tx
+        let out = self.db.tx_immediate(|tx| {
+            struct ProposalRow {
+                name: String,
+                hash: String,
+                prior: String,
+                canonical: String,
+                review: String,
+                revises_version: Option<u32>,
+                revises_hash: Option<String>,
+                accepted_version: Option<u32>,
+            }
+            let ProposalRow {
+                name,
+                hash,
+                prior,
+                canonical,
+                review,
+                revises_version,
+                revises_hash,
+                accepted_version,
+            } = tx
                 .query_row(
-                    "SELECT name, hash, status, def, review FROM ritual_proposals WHERE id=?1",
+                    "SELECT name, hash, status, def, review, revises_version, revises_hash, accepted_version
+                     FROM ritual_proposals WHERE id=?1",
                     [&id],
                     |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
+                        Ok(ProposalRow {
+                            name: row.get(0)?,
+                            hash: row.get(1)?,
+                            prior: row.get(2)?,
+                            canonical: row.get(3)?,
+                            review: row.get(4)?,
+                            revises_version: row.get(5)?,
+                            revises_hash: row.get(6)?,
+                            accepted_version: row.get(7)?,
+                        })
                     },
                 )
                 .optional()?
@@ -270,14 +891,19 @@ impl Core {
                 name: name.clone(),
                 hash: hash.clone(),
                 status: status.into(),
+                revises_version,
+                revises_hash: revises_hash.clone(),
+                kind: None,
+                proof_summary: None,
             }
             .summary();
             if prior == status {
                 if accept {
+                    let expected_v = accepted_version.unwrap_or(1);
                     let version: u32 = tx
                         .query_row(
-                            "SELECT version FROM rituals WHERE name=?1 AND version=1 AND hash=?2",
-                            params![name, hash],
+                            "SELECT version FROM rituals WHERE name=?1 AND version=?2 AND hash=?3",
+                            params![name, expected_v, hash],
                             |row| row.get(0),
                         )
                         .optional()?
@@ -293,6 +919,145 @@ impl Core {
             }
 
             if accept {
+                let def = ritual::decode_stored(&canonical)
+                    .map_err(|e| RpcErr::storage(format!("invalid stored proposal: {e}")))?;
+                let snapshot: Value = serde_json::from_str(&review)
+                    .map_err(|e| RpcErr::storage(format!("invalid stored proposal review: {e}")))?;
+                if def.ritual != name
+                    || (ritual::content_hash(&def) != hash
+                        && ritual::legacy_content_hash(&def) != hash)
+                    || sha256_hex(canonical.as_bytes()) != hash
+                {
+                    return Err(RpcErr::storage(
+                        "stored proposal does not match its name and hash",
+                    ));
+                }
+                let children = check_pins(&def, &|name, version| {
+                    Store::ritual_in(tx, name, Some(version))
+                })?;
+                let cand_report = ritual::validate_ritual(
+                    &def,
+                    &|name, version| Store::ritual_in(tx, name, version).ok().flatten(),
+                    Some(&self.cfg),
+                    self.cfg.max_depth(),
+                )
+                .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
+                if snapshot["children"] != children
+                    || snapshot["effects"] != json!(cand_report.effects)
+                    || snapshot["return_types"] != json!(cand_report.return_types)
+                {
+                    return Err(RpcErr::conflict(
+                        "the compiled ritual contract has changed since submission",
+                    ));
+                }
+
+                if let (Some(base_v), Some(base_h)) = (revises_version, revises_hash.as_deref()) {
+                    // Revision proposal: verify base is still latest and unchanged.
+                    let Some((cur_v, cur_h, base_def)) = Store::ritual_in(tx, &name, None)? else {
+                        return Err(RpcErr::conflict(format!(
+                            "cannot accept revision proposal for `{name}`: ritual no longer exists"
+                        )));
+                    };
+                    if cur_v != base_v || cur_h != base_h {
+                        return Err(RpcErr::conflict(format!(
+                            "cannot accept revision proposal for `{name}`: expected latest v{base_v} ({base_h}), found v{cur_v} ({cur_h})"
+                        )));
+                    }
+                    let base_report = ritual::validate_ritual(
+                        &base_def,
+                        &|n, v| Store::ritual_in(tx, n, v).ok().flatten(),
+                        Some(&self.cfg),
+                        self.cfg.max_depth(),
+                    )
+                    .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
+                    let diff = ritual::diff_revisions(
+                        &base_def,
+                        &base_report,
+                        &def,
+                        &cand_report,
+                        &|n, v| Store::ritual_in(tx, n, v).ok().flatten(),
+                    );
+                    let has_unpinned_grants: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM grants WHERE ritual=?1 AND ritual_hash IS NULL)",
+                        [&name],
+                        |r| r.get(0),
+                    )?;
+                    let unpinned_risk = has_unpinned_grants
+                        && (!diff.effects.added_effects.is_empty()
+                            || !diff.effects.relaxed_holds.is_empty());
+                    if (diff.requires_confirm || unpinned_risk) && !confirm {
+                        let mut flags = diff.risk_flags.clone();
+                        if unpinned_risk && !flags.iter().any(|f| f == "unpinned_grants_present") {
+                            flags.push("unpinned_grants_present".into());
+                        }
+                        return Err(RpcErr::conflict(format!(
+                            "cannot accept risk-widening revision proposal `{id}` for `{name}` without confirmation ({}); pass `--confirm` (`confirmed`) to proceed",
+                            flags.join(", ")
+                        ))
+                        .with(json!({
+                            "requires_confirm": true,
+                            "risk_flags": flags,
+                        })));
+                    }
+
+                    let next_v = Store::next_ritual_version(tx, &name)?;
+                    let version: u32 = tx.query_row(
+                        "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, ?2, ?3, ?4, ?5)
+                         RETURNING version",
+                        params![name, next_v, hash, canonical, now_ms()],
+                        |row| row.get(0),
+                    )?;
+                    let suspended = Self::pending_bindings(tx, &name, &hash)?.len();
+                    let proof_digest = snapshot["proof_digest"].as_str().map(str::to_string);
+                    let kind_str = diff.kind.as_str().to_string();
+
+                    result["version"] = json!(version);
+                    result["kind"] = json!(kind_str);
+                    if suspended > 0 {
+                        result["suspended_grants"] = json!(suspended);
+                    }
+                    if let Some(d) = &proof_digest {
+                        result["proof_digest"] = json!(d);
+                    }
+
+                    tx.execute(
+                        "UPDATE ritual_proposals SET status=?2, accepted_version=?3 WHERE id=?1",
+                        params![id, status, version],
+                    )?;
+                    self.audit_mutation(
+                        tx,
+                        "ritual.inscribe",
+                        &name,
+                        json!({
+                            "version": version,
+                            "hash": hash,
+                            "proposal_id": id,
+                            "base_version": base_v,
+                            "base_hash": base_h,
+                            "kind": kind_str,
+                            "proof_digest": proof_digest,
+                        }),
+                    )?;
+                    self.audit_mutation(
+                        tx,
+                        "proposal.accept",
+                        &id,
+                        json!({
+                            "id": id,
+                            "name": name,
+                            "base_version": base_v,
+                            "base_hash": base_h,
+                            "new_version": version,
+                            "new_hash": hash,
+                            "kind": kind_str,
+                            "proof_digest": proof_digest,
+                            "confirmed": confirm,
+                        }),
+                    )?;
+                    return Ok(result);
+                }
+
+                // New-ritual proposal: keep exact unoccupied-name rule.
                 let direct_occupied: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM rituals WHERE name=?1)
                          OR EXISTS (SELECT 1 FROM ritual_removals WHERE name=?1)
@@ -324,40 +1089,6 @@ impl Core {
                         "cannot accept proposal for `{name}`: the name already has a saved ritual, an effaced one, or name-scoped authority"
                     )));
                 }
-                let def = ritual::decode_stored(&canonical)
-                    .map_err(|e| RpcErr::storage(format!("invalid stored proposal: {e}")))?;
-                let snapshot: Value = serde_json::from_str(&review)
-                    .map_err(|e| RpcErr::storage(format!("invalid stored proposal review: {e}")))?;
-                if def.ritual != name
-                    || (ritual::content_hash(&def) != hash && ritual::legacy_content_hash(&def) != hash)
-                    || sha256_hex(canonical.as_bytes()) != hash
-                {
-                    return Err(RpcErr::storage(
-                        "stored proposal does not match its name and hash",
-                    ));
-                }
-                let children = check_pins(&def, &|name, version| {
-                    Store::ritual_in(tx, name, Some(version))
-                })?;
-                let ritual::ValidationReport {
-                    effects,
-                    return_types,
-                    ..
-                } = ritual::validate_ritual(
-                    &def,
-                    &|name, version| Store::ritual_in(tx, name, version).ok().flatten(),
-                    Some(&self.cfg),
-                    self.cfg.max_depth(),
-                )
-                .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
-                if snapshot["children"] != children
-                    || snapshot["effects"] != json!(effects)
-                    || snapshot["return_types"] != json!(return_types)
-                {
-                    return Err(RpcErr::conflict(
-                        "the compiled ritual contract has changed since submission",
-                    ));
-                }
                 let version: u32 = tx.query_row(
                     "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, 1, ?2, ?3, ?4)
                      RETURNING version",
@@ -365,19 +1096,25 @@ impl Core {
                     |row| row.get(0),
                 )?;
                 result["version"] = json!(version);
+                tx.execute(
+                    "UPDATE ritual_proposals SET status=?2, accepted_version=?3 WHERE id=?1",
+                    params![id, status, version],
+                )?;
+                self.audit_mutation(tx, "proposal.accept", &id, result.clone())?;
+                return Ok(result);
             }
+
             tx.execute(
                 "UPDATE ritual_proposals SET status=?2 WHERE id=?1",
                 params![id, status],
             )?;
-            let action = if accept {
-                "proposal.accept"
-            } else {
-                "proposal.reject"
-            };
-            self.audit_mutation(tx, action, &id, result.clone())?;
+            self.audit_mutation(tx, "proposal.reject", &id, result.clone())?;
             Ok(result)
-        })
+        })?;
+        if accept {
+            self.refresh_saved_ritual_warning_in(&self.db.lock().unwrap());
+        }
+        Ok(out)
     }
 }
 
@@ -569,5 +1306,576 @@ steps:
             assert_eq!(home.call("propose_ritual", input).unwrap_err().exit, 2);
         }
         assert_eq!(home.call("proposal_list", json!({})).unwrap(), json!([]));
+    }
+
+    fn inscribe_yaml(home: &Home, filename: &str, yaml: &str, replace: bool) -> (u32, String) {
+        let p = home.root.join(filename);
+        std::fs::write(&p, yaml).unwrap();
+        home.inscribe(&p, replace);
+        let def = ritual::parse_file(yaml).unwrap();
+        let (v, h, _) = home.core.load_ritual(&def.ritual, None).unwrap().unwrap();
+        (v, h)
+    }
+
+    fn run_to_end(home: &Home, target: &str, args: Value) -> Value {
+        let started = home
+            .call("invoke", json!({"target": target, "args": args}))
+            .unwrap();
+        home.call(
+            "wait",
+            json!({"summon": started["summon"], "timeout_ms": 10_000}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn end_to_end_model_to_code_crystallization_with_baseline_and_familiar() {
+        let home = Home::new("");
+        let v1_yaml = r#"
+ritual: route-item
+model: mock/keyword
+inputs:
+  text: string
+mana: {requests: 2, tokens: 500}
+steps:
+  - id: ask
+    model:
+      prompt: "${inputs.text}"
+      schema:
+        type: object
+        properties:
+          category: {type: string}
+        required: [category]
+        additionalProperties: false
+return:
+  category: "${steps.ask.output.category}"
+"#;
+        let (v1, v1_hash) = inscribe_yaml(&home, "route-v1.yaml", v1_yaml, false);
+        assert_eq!(v1, 1);
+
+        // Run v1 on multiple inputs so historical `Returned` runs exist in SQLite.
+        let r1 = run_to_end(&home, "route-item", json!({"text": "invoice #101"}));
+        let r2 = run_to_end(&home, "route-item", json!({"text": "receipt for lunch"}));
+        let r3 = run_to_end(&home, "route-item", json!({"text": "weekly newsletter"}));
+        assert_eq!(r1["outcome"], "returned");
+        assert_eq!(r2["outcome"], "returned");
+        assert_eq!(r3["outcome"], "returned");
+        let cat1 = r1["result"]["category"].as_str().unwrap().to_string();
+        let cat2 = r2["result"]["category"].as_str().unwrap().to_string();
+        let cat3 = r3["result"]["category"].as_str().unwrap().to_string();
+
+        // Record an assay baseline for v1.
+        let assay_path = home.root.join("route-assay.yaml");
+        std::fs::write(
+            &assay_path,
+            format!(
+                r#"assay_set: route-baseline
+cases:
+  - id: c1
+    inputs: {{text: "invoice #101"}}
+    expect: {{category: "{cat1}"}}
+  - id: c2
+    inputs: {{text: "receipt for lunch"}}
+    expect: {{category: "{cat2}"}}
+  - id: c3
+    inputs: {{text: "weekly newsletter"}}
+    expect: {{category: "{cat3}"}}
+"#
+            ),
+        )
+        .unwrap();
+        let assay_res = home
+            .call(
+                "assay",
+                json!({
+                    "ritual": "route-item",
+                    "against": assay_path.to_string_lossy(),
+                    "cwd": home.root.to_string_lossy(),
+                    "baseline": true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(assay_res["baseline"], "recorded");
+
+        // Create a familiar allowed to run `route-item`.
+        home.call("familiar_new", json!({"name": "alchemist"}))
+            .unwrap();
+        home.call(
+            "familiar_allow",
+            json!({"name": "alchemist", "rituals": ["route-item"]}),
+        )
+        .unwrap();
+        let fam_key =
+            crate::keys::load(&home.core.paths.config.join("familiars/alchemist.key")).unwrap();
+
+        // Pure deterministic v2 replacing `mock/keyword` with `data.*` rules.
+        let v2_yaml = format!(
+            r#"
+ritual: route-item
+inputs:
+  text: string
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: has_inv
+    operation: data.contains
+    arguments: {{value: "${{inputs.text}}", needle: "invoice"}}
+  - id: has_rec
+    operation: data.contains
+    arguments: {{value: "${{inputs.text}}", needle: "receipt"}}
+  - if: "steps.has_inv.output == true"
+    then:
+      - id: c1
+        operation: data.trim
+        arguments: {{text: "{cat1}"}}
+    else:
+      - if: "steps.has_rec.output == true"
+        then:
+          - id: c2
+            operation: data.trim
+            arguments: {{text: "{cat2}"}}
+        else:
+          - id: c3
+            operation: data.trim
+            arguments: {{text: "{cat3}"}}
+  - id: picked
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${{steps.c1.output}}"
+        - "${{steps.c2.output}}"
+        - "${{steps.c3.output}}"
+return:
+  category: "${{steps.picked.output}}"
+"#
+        );
+
+        // Familiar drills the pure draft first via `drill_draft`.
+        let drilled = home
+            .signed_call(
+                &fam_key,
+                "drill_draft",
+                json!({
+                    "definition": v2_yaml,
+                    "cases": {
+                        "drill": "check-v2",
+                        "ritual": "route-item",
+                        "cases": [
+                            {"id": "d1", "inputs": {"text": "invoice #101"}, "expect": {"result": {"category": cat1}}},
+                            {"id": "d2", "inputs": {"text": "receipt for lunch"}, "expect": {"result": {"category": cat2}}},
+                        ]
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(drilled["passed"], 2);
+        assert_eq!(drilled["failed"], 0);
+
+        // Familiar submits the revision proposal pinned to v1_hash.
+        let proposed = home
+            .signed_call(
+                &fam_key,
+                "propose_ritual",
+                json!({
+                    "definition": v2_yaml,
+                    "revises_hash": v1_hash,
+                }),
+            )
+            .unwrap();
+        assert_eq!(proposed["status"], "pending");
+        assert_eq!(proposed["kind"], "crystallization");
+        assert_eq!(proposed["revises"]["version"], 1);
+        assert_eq!(proposed["revises"]["hash"], v1_hash);
+        assert_eq!(proposed["proof_summary"]["offline_executed"], true);
+        assert_eq!(proposed["proof_summary"]["baseline_cases_checked"], 3);
+        assert_eq!(proposed["proof_summary"]["baseline_passed"], 3);
+        assert!(proposed["proof_summary"]["historical_runs_checked"].as_u64().unwrap() >= 3);
+        assert_eq!(
+            proposed["proof_summary"]["exact_output_matches"],
+            proposed["proof_summary"]["historical_runs_checked"]
+        );
+        assert_eq!(proposed["proof_summary"]["schema_valid"], true);
+
+        // Owner inspects `proposal_show`.
+        let pid = proposed["id"].as_str().unwrap();
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        assert_eq!(shown["kind"], "crystallization");
+        assert_eq!(shown["review"]["revision_diff"]["kind"], "crystallization");
+        assert_eq!(
+            shown["review"]["transmutation_proof"]["mismatches"],
+            json!([])
+        );
+
+        // Owner accepts as v2.
+        let accepted = home.call("proposal_accept", json!({"id": pid})).unwrap();
+        assert_eq!(accepted["status"], "accepted");
+        assert_eq!(accepted["version"], 2);
+        assert_eq!(accepted["kind"], "crystallization");
+
+        // Idempotent replay of proposal_accept returns v2.
+        let replayed = home.call("proposal_accept", json!({"id": pid})).unwrap();
+        assert_eq!(replayed["version"], 2);
+        assert_eq!(replayed["status"], "accepted");
+
+        // Verify v2 runs with 0 model requests and exact expected output.
+        let run_v2 = run_to_end(&home, "route-item", json!({"text": "invoice #101"}));
+        assert_eq!(run_v2["version"], 2);
+        assert_eq!(run_v2["outcome"], "returned");
+        assert_eq!(run_v2["requests"], 0);
+        assert_eq!(run_v2["result"]["category"], cat1);
+
+        // Verify audit log integrity and lineage.
+        assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn regression_failure_proof_records_diverging_cases() {
+        let home = Home::new("");
+        let v1_yaml = r#"
+ritual: echo-trim
+inputs: {text: string}
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: "${inputs.text}"}
+return:
+  out: "${steps.t.output}"
+"#;
+        let (_v1, v1_hash) = inscribe_yaml(&home, "echo-v1.yaml", v1_yaml, false);
+        assert_eq!(
+            run_to_end(&home, "echo-trim", json!({"text": "  hello  "}))["result"]["out"],
+            "hello"
+        );
+        assert_eq!(
+            run_to_end(&home, "echo-trim", json!({"text": "  world  "}))["result"]["out"],
+            "world"
+        );
+
+        // Buggy v2 returns a constant wrong value for all inputs.
+        let buggy_v2 = r#"
+ritual: echo-trim
+inputs: {text: string}
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: t
+    operation: data.trim
+    arguments: {text: "hello"}
+return:
+  out: "${steps.t.output}"
+"#;
+        let proposed = home
+            .call(
+                "propose_ritual",
+                json!({"definition": buggy_v2, "revises_hash": v1_hash}),
+            )
+            .unwrap();
+        assert_eq!(proposed["proof_summary"]["historical_runs_checked"], 2);
+        assert_eq!(proposed["proof_summary"]["exact_output_matches"], 1);
+        let shown = home
+            .call("proposal_show", json!({"id": proposed["id"]}))
+            .unwrap();
+        let mismatches = shown["review"]["transmutation_proof"]["mismatches"]
+            .as_array()
+            .unwrap();
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0]["source"], "historical_run");
+        assert_eq!(mismatches[0]["expected"]["out"], "world");
+        assert_eq!(mismatches[0]["got"]["out"], "hello");
+    }
+
+    #[test]
+    fn mana_tightening_proves_headroom_against_historical_telemetry() {
+        let home = Home::new("");
+        let v1_yaml = r#"
+ritual: ask-once
+model: mock/keyword
+inputs: {text: string}
+mana: {requests: 5, tokens: 1000}
+steps:
+  - id: ask
+    model:
+      prompt: "${inputs.text}"
+      schema:
+        type: object
+        properties: {category: {type: string}}
+        required: [category]
+return:
+  category: "${steps.ask.output.category}"
+"#;
+        let (_v1, v1_hash) = inscribe_yaml(&home, "ask-v1.yaml", v1_yaml, false);
+        let ran = run_to_end(&home, "ask-once", json!({"text": "invoice #1"}));
+        assert_eq!(ran["outcome"], "returned");
+        assert_eq!(ran["requests"], 1);
+
+        // Tighten requests from 5 -> 2 (safe headroom).
+        let safe_tight = v1_yaml.replace("requests: 5, tokens: 1000", "requests: 2, tokens: 1000");
+        let safe_prop = home
+            .call(
+                "propose_ritual",
+                json!({"definition": safe_tight, "revises_hash": v1_hash}),
+            )
+            .unwrap();
+        assert_eq!(safe_prop["kind"], "mana_tightening");
+        assert_eq!(safe_prop["proof_summary"]["runs_sampled"], 1);
+        assert_eq!(
+            safe_prop["proof_summary"]["would_exhaust_historical_runs"],
+            false
+        );
+
+        // Tighten tokens from 1000 -> 1 (would exhaust the historical run that used tokens > 1).
+        let over_tight = v1_yaml.replace("requests: 5, tokens: 1000", "requests: 2, tokens: 1");
+        let over_prop = home
+            .call(
+                "propose_ritual",
+                json!({"definition": over_tight, "revises_hash": v1_hash}),
+            )
+            .unwrap();
+        assert_eq!(over_prop["kind"], "mana_tightening");
+        assert_eq!(
+            over_prop["proof_summary"]["would_exhaust_historical_runs"],
+            true
+        );
+        let shown = home
+            .call("proposal_show", json!({"id": over_prop["id"]}))
+            .unwrap();
+        let axes = shown["review"]["transmutation_proof"]["observed_telemetry"]["exhausted_axes"]
+            .as_array()
+            .unwrap();
+        assert!(axes.contains(&json!("tokens")));
+    }
+
+    #[test]
+    fn familiar_probing_unallowed_or_unknown_ritual_gets_not_for_familiar() {
+        let home = Home::new("");
+        let secret_yaml = format!("ritual: secret-ritual\n{TRIM}");
+        let (_v1, secret_hash) = inscribe_yaml(&home, "secret.yaml", &secret_yaml, false);
+        home.call("familiar_new", json!({"name": "probe"})).unwrap();
+        let fam_key =
+            crate::keys::load(&home.core.paths.config.join("familiars/probe.key")).unwrap();
+
+        let err_secret = home
+            .signed_call(
+                &fam_key,
+                "propose_ritual",
+                json!({"definition": secret_yaml, "revises_hash": secret_hash}),
+            )
+            .unwrap_err();
+        let err_missing = home
+            .signed_call(
+                &fam_key,
+                "propose_ritual",
+                json!({"definition": format!("ritual: nonexistent-ritual\n{TRIM}"), "revises_hash": "deadbeef"}),
+            )
+            .unwrap_err();
+        assert_eq!(err_secret.exit, 3);
+        assert_eq!(err_missing.exit, 3);
+        assert_eq!(err_secret.code, "not_found");
+        assert_eq!(err_missing.code, "not_found");
+        assert!(
+            err_secret.message.contains("familiar `probe`")
+                && err_secret.message.contains("secret-ritual"),
+            "{err_secret:?}"
+        );
+        assert!(
+            err_missing.message.contains("familiar `probe`")
+                && err_missing.message.contains("nonexistent-ritual"),
+            "{err_missing:?}"
+        );
+        // Same phrasing so unauthorized vs nonexistent cannot be distinguished.
+        assert_eq!(
+            err_secret.message.replace("secret-ritual", "X"),
+            err_missing.message.replace("nonexistent-ritual", "X")
+        );
+    }
+
+    #[test]
+    fn stale_base_race_fails_accept_with_state_conflict() {
+        let home = Home::new("");
+        let v1_yaml = format!("ritual: race-rite\nmana: {{requests: 0, tool_calls: 10}}\n{TRIM}");
+        let (_v1, v1_hash) = inscribe_yaml(&home, "race-v1.yaml", &v1_yaml, false);
+
+        let cand_a = format!("ritual: race-rite\nmana: {{requests: 0, tool_calls: 5}}\n{TRIM}");
+        let cand_b = format!("ritual: race-rite\nmana: {{requests: 0, tool_calls: 4}}\n{TRIM}");
+        let pa = home
+            .call(
+                "propose_ritual",
+                json!({"definition": cand_a, "revises_hash": v1_hash}),
+            )
+            .unwrap();
+        let pb = home
+            .call(
+                "propose_ritual",
+                json!({"definition": cand_b, "revises_hash": v1_hash}),
+            )
+            .unwrap();
+
+        // Accept A as v2 -> B's base v1 is now stale and must fail closed with state_conflict (exit 5).
+        assert_eq!(
+            home.call("proposal_accept", json!({"id": pa["id"]}))
+                .unwrap()["version"],
+            2
+        );
+        let err = home
+            .call("proposal_accept", json!({"id": pb["id"]}))
+            .unwrap_err();
+        assert_eq!(err.code, "state_conflict");
+        assert_eq!(err.exit, 5);
+    }
+
+    #[test]
+    fn risk_widening_revisions_require_confirm_and_preserve_grant_pins_and_floors() {
+        let home = Home::new("");
+        let root_dir = home.root.join("sandbox-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root_str = root_dir.to_string_lossy().to_string();
+
+        let v1_yaml = format!(
+            r#"
+ritual: guarded-write
+inputs:
+  text: {{type: string, default: sample, user_only: true}}
+  fname: {{type: string, default: out.txt}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_str}"}}}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: write
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root_str}", path: out.txt, text: '${{inputs.text}}'}}
+"#
+        );
+        let (_v1, v1_hash) = inscribe_yaml(&home, "gw-v1.yaml", &v1_yaml, false);
+
+        // Grant write_text on v1 with approval floor `hold: always`.
+        home.call(
+            "grant",
+            json!({
+                "ritual": "guarded-write",
+                "scopes": [{"reagent": "file", "select": ["write_text"], "all": false}],
+                "on": {"root": root_str},
+                "hold": "always",
+            }),
+        )
+        .unwrap();
+        let v1_grants = home.core.grants_for("guarded-write", &v1_hash).unwrap();
+        assert_eq!(v1_grants.len(), 1);
+        assert_eq!(v1_grants[0].hold, ritual::Floor::Always);
+
+        // Revision relaxing `hold: true`, removing `user_only: true`, and adding `open_target: true`.
+        let v2_yaml = format!(
+            r#"
+ritual: guarded-write
+inputs:
+  text: {{type: string, default: sample}}
+  fname: {{type: string, default: out.txt}}
+reagents:
+  file: {{select: [write_text]}}
+requires:
+  - {{reagent: file, action: write_text, on: {{root: "{root_str}"}}}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: write
+    operation: file.write_text
+    open_target: true
+    arguments: {{root: "{root_str}", path: '${{inputs.fname}}', text: '${{inputs.text}}'}}
+"#
+        );
+        let prop = home
+            .call(
+                "propose_ritual",
+                json!({"definition": v2_yaml, "revises_hash": v1_hash}),
+            )
+            .unwrap();
+        let pid = prop["id"].as_str().unwrap();
+
+        // Unconfirmed accept MUST be refused (exit 5).
+        let unconfirmed = home
+            .call("proposal_accept", json!({"id": pid}))
+            .unwrap_err();
+        assert_eq!(unconfirmed.code, "state_conflict");
+        assert_eq!(unconfirmed.exit, 5);
+        assert_eq!(unconfirmed.data["requires_confirm"], true);
+        let flags = unconfirmed.data["risk_flags"].as_array().unwrap();
+        assert!(flags.contains(&json!("removes_user_only")));
+        assert!(flags.contains(&json!("relaxes_step_hold")));
+        assert!(flags.contains(&json!("adds_open_target")));
+
+        // Confirmed accept succeeds as v2, leaving v1 grants pinned to v1_hash!
+        let accepted = home
+            .call("proposal_accept", json!({"id": pid, "confirm": true}))
+            .unwrap();
+        assert_eq!(accepted["version"], 2);
+        assert_eq!(accepted["suspended_grants"], 1);
+        let v2_hash = accepted["hash"].as_str().unwrap();
+        assert_ne!(v2_hash, v1_hash);
+
+        // Hash-pinned grants stay pinned to v1_hash (0 active grants on v2_hash).
+        assert!(home
+            .core
+            .grants_for("guarded-write", v2_hash)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            home.core.grants_for("guarded-write", &v1_hash).unwrap().len(),
+            1
+        );
+
+        // Even if the owner confirms grants onto v2, the `hold: always` approval
+        // floor from v1 stays enforced and cannot be lowered by the revision!
+        home.call(
+            "grant_confirm",
+            json!({"ritual": "guarded-write", "expected_hash": v2_hash}),
+        )
+        .unwrap();
+        let v2_grants = home.core.grants_for("guarded-write", v2_hash).unwrap();
+        assert_eq!(v2_grants.len(), 1);
+        assert_eq!(v2_grants[0].hold, ritual::Floor::Always);
+    }
+
+    #[test]
+    fn migration_18_preserves_v17_proposals() {
+        let home = Home::new("");
+        let proposed = submit(&home, DRAFT);
+        let pid = proposed["id"].as_str().unwrap().to_string();
+
+        // Simulate a v17 database by recreating `ritual_proposals` without the
+        // Migration 18 columns and setting `PRAGMA user_version = 17`.
+        {
+            let db = home.core.db.lock().unwrap();
+            db.execute_batch(
+                "CREATE TABLE ritual_proposals_v17 (
+                   id TEXT PRIMARY KEY, caller TEXT NOT NULL, submitter TEXT NOT NULL, source_hash TEXT NOT NULL,
+                   name TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL, def TEXT NOT NULL,
+                   review TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected')),
+                   created INTEGER NOT NULL, UNIQUE (caller, source_hash));
+                 INSERT INTO ritual_proposals_v17
+                   SELECT id, caller, submitter, source_hash, name, hash, source, def, review, status, created
+                   FROM ritual_proposals;
+                 DROP TABLE ritual_proposals;
+                 ALTER TABLE ritual_proposals_v17 RENAME TO ritual_proposals;
+                 PRAGMA user_version = 17;",
+            )
+            .unwrap();
+        }
+
+        // Restart Home: Migration 18 runs and preserves the v17 proposal.
+        let home = home.restart();
+        {
+            let db = home.core.db.lock().unwrap();
+            let ver: i64 = db
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, super::SCHEMA_VERSION);
+        }
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        assert_eq!(shown["name"], "proposed-write");
+        assert_eq!(shown["status"], "pending");
+        assert!(shown.get("revises").is_none());
+        let accepted = home.call("proposal_accept", json!({"id": pid})).unwrap();
+        assert_eq!(accepted["version"], 1);
+        assert_eq!(accepted["status"], "accepted");
     }
 }

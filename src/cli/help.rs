@@ -355,15 +355,20 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "offering",
-        usage: "proposal [list | show ID | accept ID | reject ID] [--json]",
-        flags: &["--json"],
-        examples: &["summonr proposal list --json", "summonr proposal show pr-3", "summonr proposal accept pr-3"],
+        usage: "proposal [submit FILE [--revises VERSION] | list | show ID | accept ID [--confirm] | reject ID] [--json]",
+        flags: &["--revises", "--confirm", "--json"],
+        examples: &[
+            "summonr proposal submit ./ritual.yaml --revises 1",
+            "summonr proposal list --json",
+            "summonr proposal show pr-3",
+            "summonr proposal accept pr-3 --confirm",
+        ],
         data: &[
             ("[]", "list: proposals awaiting review"),
             ("definition", "show: the ritual exactly as proposed"),
-            ("review", "show: the core's deterministic review of that definition"),
+            ("review", "show: the core's deterministic review and transmutation proof"),
         ],
-        exits: &[(3, "no such proposal"), (5, "the opposite decision was already recorded, or the reviewed ritual cannot be saved")],
+        exits: &[(3, "no such proposal"), (5, "the opposite decision was already recorded, confirmation is required, or the reviewed ritual cannot be saved")],
     },
     Spec {
         verb: "job",

@@ -29,6 +29,7 @@ pub(crate) enum SaveSource<'a> {
     },
     Proposal {
         id: &'a str,
+        confirm: bool,
     },
     ReliquaryInscribe {
         pack: &'a crate::reliquary::SignedPack,
@@ -218,7 +219,7 @@ impl Core {
                 saved["session"] = json!(session_id);
                 Ok(saved)
             }
-            SaveSource::Proposal { id } => {
+            SaveSource::Proposal { id, confirm } => {
                 let name: String = {
                     let db = self.db.lock().unwrap();
                     db.query_row(
@@ -231,7 +232,7 @@ impl Core {
                     .ok_or_else(|| RpcErr::not_found(format!("no ritual proposal `{id}`")))?
                 };
                 self.authorize(who, &Act::Save { ritual: &name })?;
-                self.proposal_decide_inner(id, true)
+                self.proposal_decide_inner(id, true, confirm)
             }
             SaveSource::ReliquaryInscribe {
                 pack,

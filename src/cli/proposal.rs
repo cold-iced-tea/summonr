@@ -1,7 +1,7 @@
-//! Owner review of proposed rituals: `offering` (plain `proposal`) `list`,
-//! `show ID`, `accept ID`, `reject ID`. The CLI only asks the core; the core
-//! decides. Accepting or rejecting belongs to the owner, so nothing here is
-//! reachable over MCP.
+//! Owner review and submission of proposed rituals: `offering` (plain `proposal`)
+//! `submit FILE [--revises VERSION]`, `list`, `show ID`, `accept ID [--confirm]`,
+//! `reject ID`. The CLI only asks the core; the core decides. Accepting or
+//! rejecting belongs to the owner, so nothing here is reachable over MCP.
 use super::output::{format_row, format_rubric};
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
@@ -10,63 +10,134 @@ use crate::util::fmt_ago;
 use crate::{finish, s};
 use serde_json::{json, Value};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RevisesTarget {
+    Latest,
+    Version(u32),
+}
+
 /// One parsed proposal command and the core RPC it calls.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
+    Submit {
+        file: String,
+        revises: Option<RevisesTarget>,
+    },
     List,
     Show(String),
-    Accept(String),
+    Accept {
+        id: String,
+        confirm: bool,
+    },
     Reject(String),
 }
 
 impl Action {
     pub(crate) fn rpc(&self) -> (&'static str, Value) {
         match self {
+            Action::Submit { .. } => ("propose_ritual", json!({})),
             Action::List => ("proposal_list", json!({})),
             Action::Show(id) => ("proposal_show", json!({"id": id})),
-            Action::Accept(id) => ("proposal_accept", json!({"id": id})),
+            Action::Accept { id, confirm } => {
+                if *confirm {
+                    ("proposal_accept", json!({"id": id, "confirm": true}))
+                } else {
+                    ("proposal_accept", json!({"id": id}))
+                }
+            }
             Action::Reject(id) => ("proposal_reject", json!({"id": id})),
         }
     }
 }
 
-const USAGE: &str = "proposal list | proposal show ID | proposal accept ID | proposal reject ID";
+const USAGE: &str = "proposal submit FILE [--revises VERSION] | proposal list | proposal show ID | proposal accept ID [--confirm] | proposal reject ID";
 
-/// Read the action from a parsed operation. Only `returning json` / `--json`
-/// is a valid clause; an unknown action, a missing or extra ID, or any other
-/// clause is an error, never a guess.
+/// Read the action from a parsed operation. Unknown actions, missing or extra
+/// arguments, or stray clauses are errors, never guesses.
 pub(crate) fn action(op: &Op) -> Result<Action, RpcErr> {
-    let bare = Op { verb: op.verb.clone(), positionals: op.positionals.clone(), json: op.json, ..Op::default() };
+    let bare = Op {
+        verb: op.verb.clone(),
+        positionals: op.positionals.clone(),
+        json: op.json,
+        confirm: op.confirm,
+        revises: op.revises.clone(),
+        presence: op.presence.clone(),
+        ..Op::default()
+    };
     if *op != bare {
         return Err(RpcErr::syntax(format!(
-            "proposal commands take only an ID and `returning json` (`--json`): {USAGE}"
+            "proposal commands accept only submit/list/show/accept/reject with their clauses and `returning json` (`--json`): {USAGE}"
         )));
     }
     let mut words = op.positionals.iter().map(String::as_str);
     let verb = words.next();
-    let id = words.next();
+    let arg = words.next();
     if let Some(extra) = words.next() {
-        return Err(crate::syntax_at(3, format!(
-            "unexpected `{extra}`: proposal commands act on one ID at a time: {USAGE}"
-        )));
+        return Err(crate::syntax_at(
+            3,
+            format!("unexpected `{extra}`: proposal commands act on one ID or FILE at a time: {USAGE}"),
+        ));
+    }
+    if op.confirm && verb != Some("accept") {
+        return Err(RpcErr::syntax(
+            "`--confirm` (`confirmed`) is valid only with `proposal accept ID --confirm`",
+        ));
+    }
+    if op.revises.is_some() && verb != Some("submit") {
+        return Err(RpcErr::syntax(
+            "`--revises` (`revising`) is valid only with `proposal submit FILE --revises VERSION`",
+        ));
     }
     let id_for = |what: &str| {
-        id.map(String::from)
-            .ok_or_else(|| crate::syntax_at(1, format!("`proposal {what}` needs a proposal ID: proposal {what} ID")))
+        arg.map(String::from).ok_or_else(|| {
+            crate::syntax_at(
+                1,
+                format!("`proposal {what}` needs a proposal ID: proposal {what} ID"),
+            )
+        })
     };
     match verb {
-        None | Some("list") => match id {
+        None | Some("list") => match arg {
             None => Ok(Action::List),
-            Some(x) => Err(crate::syntax_at(2, format!(
-                "`proposal list` takes no ID; to read `{x}` use `proposal show {x}`"
-            ))),
+            Some(x) => Err(crate::syntax_at(
+                2,
+                format!("`proposal list` takes no ID; to read `{x}` use `proposal show {x}`"),
+            )),
         },
+        Some("submit") => {
+            let file = arg.map(String::from).ok_or_else(|| {
+                crate::syntax_at(
+                    1,
+                    "`proposal submit` needs a ritual file: proposal submit FILE [--revises VERSION]",
+                )
+            })?;
+            let revises = match op.revises.as_deref() {
+                None => None,
+                Some("latest") => Some(RevisesTarget::Latest),
+                Some(raw) => {
+                    let v: u32 = raw.parse().map_err(|_| {
+                        RpcErr::syntax(format!(
+                            "`--revises` expects a positive version number or `latest`, not `{raw}`"
+                        ))
+                    })?;
+                    if v == 0 {
+                        return Err(RpcErr::syntax("`--revises` version must be at least 1"));
+                    }
+                    Some(RevisesTarget::Version(v))
+                }
+            };
+            Ok(Action::Submit { file, revises })
+        }
         Some("show") => id_for("show").map(Action::Show),
-        Some("accept") => id_for("accept").map(Action::Accept),
+        Some("accept") => id_for("accept").map(|id| Action::Accept {
+            id,
+            confirm: op.confirm,
+        }),
         Some("reject") => id_for("reject").map(Action::Reject),
-        Some(other) => Err(crate::syntax_at(1, format!(
-            "unknown proposal operation `{other}`: {USAGE}"
-        ))),
+        Some(other) => Err(crate::syntax_at(
+            1,
+            format!("unknown proposal operation `{other}`: {USAGE}"),
+        )),
     }
 }
 
@@ -75,12 +146,18 @@ pub(crate) fn proposal_command(op: &Op, client: &mut Client) -> i32 {
         Ok(a) => a,
         Err(e) => return finish(Err(e), op.json, |_| {}),
     };
-    let (method, params) = act.rpc();
-    let res = client.call(method, params);
+    let res = match &act {
+        Action::Submit { file, revises } => submit_proposal(file, revises.as_ref(), client),
+        _ => {
+            let (method, params) = act.rpc();
+            client.call(method, params)
+        }
+    };
     let view: fn(&Value) -> Vec<String> = match act {
+        Action::Submit { .. } => submitted_lines,
         Action::List => list_lines,
         Action::Show(_) => show_lines,
-        Action::Accept(_) => accepted_lines,
+        Action::Accept { .. } => accepted_lines,
         Action::Reject(_) => rejected_lines,
     };
     finish(res, op.json, |d| {
@@ -88,6 +165,33 @@ pub(crate) fn proposal_command(op: &Op, client: &mut Client) -> i32 {
             println!("{line}");
         }
     })
+}
+
+fn submit_proposal(
+    file: &str,
+    revises: Option<&RevisesTarget>,
+    client: &mut Client,
+) -> Result<Value, RpcErr> {
+    let definition = std::fs::read_to_string(file)
+        .map_err(|e| RpcErr::not_found(format!("cannot read `{file}`: {e}")))?;
+    let mut params = json!({"definition": definition});
+    match revises {
+        None => {}
+        Some(RevisesTarget::Version(v)) => {
+            params["revises_version"] = json!(v);
+        }
+        Some(RevisesTarget::Latest) => {
+            let parsed = crate::ritual::parse_file(&definition).map_err(RpcErr::invalid)?;
+            let existing = client.call("ritual_read", json!({"name": parsed.ritual}))?;
+            if let Some(v) = existing["version"].as_u64() {
+                params["revises_version"] = json!(v);
+            }
+            if let Some(h) = existing["hash"].as_str() {
+                params["revises_hash"] = json!(h);
+            }
+        }
+    }
+    client.call("propose_ritual", params)
 }
 
 /// Make agent-supplied text safe to read in a terminal without changing what
@@ -116,11 +220,20 @@ fn created_label(p: &Value) -> String {
 
 /// The owner's row: `{id, name, hash, status, submitter, created}`.
 fn list_row(p: &Value) -> String {
+    let rev_note = if let Some(v) = p["revises"]["version"].as_u64() {
+        let kind = p["kind"].as_str().map(escape_for_terminal).unwrap_or_else(|| "revision".into());
+        format!(" · revises v{v} ({kind})")
+    } else {
+        String::new()
+    };
     format!(
         "{}\n  {:<12} {}",
         summary_line(p),
         "",
-        paint(Ink::Dim, &format!("by {} · {}", submitter_label(p), created_label(p)))
+        paint(
+            Ink::Dim,
+            &format!("by {} · {}{rev_note}", submitter_label(p), created_label(p))
+        )
     )
 }
 
@@ -135,6 +248,36 @@ fn summary_line(p: &Value) -> String {
     )
 }
 
+fn submitted_lines(d: &Value) -> Vec<String> {
+    let id = field(d, "id");
+    let mut out = vec![format!(
+        "{} {}",
+        paint(Ink::Verdigris, "submitted"),
+        summary_line(d).trim_start()
+    )];
+    if let Some(v) = d["revises"]["version"].as_u64() {
+        let kind = d["kind"].as_str().map(escape_for_terminal).unwrap_or_else(|| "revision".into());
+        out.push(format!("  revises: v{v} -> v{} ({kind})", v + 1));
+    }
+    if let Some(ps) = d.get("proof_summary").filter(|v| v.is_object()) {
+        if ps["offline_executed"].as_bool() == Some(true) {
+            out.push(format!(
+                "  proof: baseline {}/{}, historical replay {}/{}, schema_valid={}",
+                ps["baseline_passed"].as_u64().unwrap_or(0),
+                ps["baseline_cases_checked"].as_u64().unwrap_or(0),
+                ps["exact_output_matches"].as_u64().unwrap_or(0),
+                ps["historical_runs_checked"].as_u64().unwrap_or(0),
+                ps["schema_valid"].as_bool().unwrap_or(false),
+            ));
+        }
+    }
+    out.push(paint(
+        Ink::Dim,
+        &format!("  review: summonr proposal show {id}\n  decide: summonr proposal accept {id}   or   summonr proposal reject {id}"),
+    ));
+    out
+}
+
 fn list_lines(d: &Value) -> Vec<String> {
     let list = d.as_array().cloned().unwrap_or_default();
     if list.is_empty() {
@@ -142,7 +285,150 @@ fn list_lines(d: &Value) -> Vec<String> {
     }
     let mut out = vec![format_rubric(&format!("{} PROPOSAL(S)", list.len()))];
     out.extend(list.iter().map(list_row));
-    out.push(paint(Ink::Dim, "\n  review: summonr proposal show ID\n  decide: summonr proposal accept ID   or   summonr proposal reject ID"));
+    out.push(paint(
+        Ink::Dim,
+        "\n  review: summonr proposal show ID\n  decide: summonr proposal accept ID   or   summonr proposal reject ID",
+    ));
+    out
+}
+
+fn transmutation_review_lines(d: &Value) -> Vec<String> {
+    let Some(rev) = d.get("revises").filter(|v| v.is_object()) else {
+        return Vec::new();
+    };
+    let review = &d["review"];
+    let diff = &review["revision_diff"];
+    let proof = &review["transmutation_proof"];
+    let grants = &review["grant_impact"];
+
+    let base_v = rev["version"].as_u64().unwrap_or(0);
+    let base_h = escape_for_terminal(rev["hash"].as_str().unwrap_or(""));
+    let kind = escape_for_terminal(
+        diff["kind"]
+            .as_str()
+            .or_else(|| d["kind"].as_str())
+            .unwrap_or("general_revision"),
+    );
+
+    let mut out = vec![
+        format_rubric("TRANSMUTATION REVIEW · structural diff & offline proof"),
+        format_row("revision", &format!("v{base_v} -> v{} (base {base_h})", base_v + 1)),
+        format_row("class", &kind),
+    ];
+
+    if let Some(model) = diff.get("model").filter(|v| v.is_object()) {
+        let from_cls = escape_for_terminal(model["base_execution_class"].as_str().unwrap_or("?"));
+        let to_cls = escape_for_terminal(model["candidate_execution_class"].as_str().unwrap_or("?"));
+        out.push(format_row("execution", &format!("{from_cls} -> {to_cls}")));
+        let removed: Vec<String> = model["removed_model_sites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(escape_for_terminal)
+            .collect();
+        let added: Vec<String> = model["added_model_sites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(escape_for_terminal)
+            .collect();
+        if !removed.is_empty() || !added.is_empty() {
+            let mut parts = Vec::new();
+            if !removed.is_empty() {
+                parts.push(format!("-{}", removed.join(", -")));
+            }
+            if !added.is_empty() {
+                parts.push(format!("+{}", added.join(", +")));
+            }
+            out.push(format_row("model_sites", &parts.join("  ")));
+        }
+    }
+
+    if let Some(mana) = diff.get("mana").filter(|v| v.is_object()) {
+        let mut changed = Vec::new();
+        for axis in ["requests", "tokens", "cost", "time", "tool_calls", "items"] {
+            let st = mana[axis]["status"].as_str().unwrap_or("unchanged");
+            if st != "unchanged" {
+                let b = mana[axis]
+                    .get("base")
+                    .map(|v| escape_for_terminal(&v.to_string()))
+                    .unwrap_or_else(|| "∞".into());
+                let c = mana[axis]
+                    .get("candidate")
+                    .map(|v| escape_for_terminal(&v.to_string()))
+                    .unwrap_or_else(|| "∞".into());
+                changed.push(format!("{axis}: {b} -> {c} ({st})"));
+            }
+        }
+        let mana_str = if changed.is_empty() {
+            "unchanged".to_string()
+        } else {
+            changed.join(", ")
+        };
+        out.push(format_row("mana", &mana_str));
+    }
+
+    if let Some(tel) = proof.get("observed_telemetry").filter(|v| v.is_object()) {
+        let sampled = tel["runs_sampled"].as_u64().unwrap_or(0);
+        let max_req = tel["max_requests"].as_u64().unwrap_or(0);
+        let max_tok = tel["max_tokens"].as_u64().unwrap_or(0);
+        let max_ms = tel["max_duration_ms"].as_u64().unwrap_or(0);
+        let exhaust = tel["would_exhaust_historical_runs"].as_bool().unwrap_or(false);
+        out.push(format_row(
+            "telemetry",
+            &format!(
+                "{sampled} historical run(s) sampled; max requests={max_req}, tokens={max_tok}, duration={max_ms}ms; would_exhaust={exhaust}"
+            ),
+        ));
+    }
+
+    if proof.is_object() {
+        let offline = proof["offline_executed"].as_bool().unwrap_or(false);
+        if offline {
+            let b_pass = proof["baseline_passed"].as_u64().unwrap_or(0);
+            let b_tot = proof["baseline_cases_checked"].as_u64().unwrap_or(0);
+            let h_match = proof["exact_output_matches"].as_u64().unwrap_or(0);
+            let h_tot = proof["historical_runs_checked"].as_u64().unwrap_or(0);
+            let schema_ok = proof["schema_valid"].as_bool().unwrap_or(false);
+            let max_ms = proof["max_duration_ms"].as_u64().unwrap_or(0);
+            out.push(format_row(
+                "replay",
+                &format!(
+                    "baseline {b_pass}/{b_tot}, historical {h_match}/{h_tot}, schema_valid={schema_ok}, max={max_ms}ms"
+                ),
+            ));
+        } else {
+            out.push(format_row("replay", "not offline-executable (skipped sealed replay)"));
+        }
+    }
+
+    if let Some(flags) = diff["risk_flags"].as_array().filter(|a| !a.is_empty()) {
+        let list: Vec<String> = flags
+            .iter()
+            .filter_map(Value::as_str)
+            .map(escape_for_terminal)
+            .collect();
+        out.push(format_row("risk_flags", &list.join(", ")));
+    }
+    if diff["requires_confirm"].as_bool() == Some(true) {
+        out.push(format_row(
+            "confirm",
+            "required (`proposal accept ID --confirm`)",
+        ));
+    }
+    if grants.is_object() {
+        let pinned = grants["pinned_grants"].as_u64().unwrap_or(0);
+        let unpinned = grants["unpinned_grants"].as_u64().unwrap_or(0);
+        let floors = grants["approval_floors"].as_u64().unwrap_or(0);
+        out.push(format_row(
+            "grants",
+            &format!(
+                "{pinned} pinned (stay pinned to v{base_v}), {unpinned} unpinned, {floors} approval floor(s) preserved"
+            ),
+        ));
+    }
     out
 }
 
@@ -155,12 +441,24 @@ fn show_lines(d: &Value) -> Vec<String> {
         format_row("status", &field(d, "status")),
         format_row("by", &submitter_label(d)),
         format_row("created", &created_label(d)),
-        format_rubric("REVIEW · deterministic, computed by the core"),
     ];
+    out.extend(transmutation_review_lines(d));
+    out.push(format_rubric("REVIEW · deterministic, computed by the core"));
     out.extend(review_lines(&d["review"]).into_iter().map(|l| format!("  {l}")));
-    out.push(format_rubric("DEFINITION · the proposed source; ⟦U+XXXX⟧ marks an escaped character"));
+    out.push(format_rubric(
+        "DEFINITION · the proposed source; ⟦U+XXXX⟧ marks an escaped character",
+    ));
     out.extend(definition_lines(s(d, "definition")));
-    out.push(paint(Ink::Dim, &format!("\n  accept: summonr proposal accept {id}\n  reject: summonr proposal reject {id}")));
+    let needs_confirm = d["review"]["revision_diff"]["requires_confirm"].as_bool() == Some(true);
+    let accept_cmd = if needs_confirm {
+        format!("summonr proposal accept {id} --confirm")
+    } else {
+        format!("summonr proposal accept {id}")
+    };
+    out.push(paint(
+        Ink::Dim,
+        &format!("\n  accept: {accept_cmd}\n  reject: summonr proposal reject {id}"),
+    ));
     out
 }
 
@@ -206,14 +504,36 @@ pub(crate) fn review_lines(review: &Value) -> Vec<String> {
 }
 
 fn accepted_lines(d: &Value) -> Vec<String> {
-    vec![
-        format!("{} {} as version {}", paint(Ink::Verdigris, "accepted"), summary_line(d).trim_start(), d["version"]),
-        paint(Ink::Dim, "  Accepting inscribes the ritual; it holds no grants. Check them: summonr allow check"),
-    ]
+    let mut out = vec![format!(
+        "{} {} as version {}",
+        paint(Ink::Verdigris, "accepted"),
+        summary_line(d).trim_start(),
+        d["version"]
+    )];
+    let suspended = d["suspended_grants"].as_u64().unwrap_or(0);
+    if suspended > 0 {
+        let name = field(d, "name");
+        out.push(paint(
+            Ink::Dim,
+            &format!(
+                "  {suspended} prior grant(s) remain pinned to the previous hash. Review with: summonr allow {name} --confirm"
+            ),
+        ));
+    } else {
+        out.push(paint(
+            Ink::Dim,
+            "  Accepting inscribes the ritual; it holds no grants. Check them: summonr allow check",
+        ));
+    }
+    out
 }
 
 fn rejected_lines(d: &Value) -> Vec<String> {
-    vec![format!("{} {}", paint(Ink::Dim, "rejected"), summary_line(d).trim_start())]
+    vec![format!(
+        "{} {}",
+        paint(Ink::Dim, "rejected"),
+        summary_line(d).trim_start()
+    )]
 }
 
 #[cfg(test)]
@@ -231,10 +551,61 @@ mod tests {
         for (kw, plain, want) in [
             ("offering list", "proposal list", Action::List),
             ("offering", "proposal", Action::List),
-            ("offering show pr-1", "proposal show pr-1", Action::Show("pr-1".into())),
-            ("offering accept pr-1", "proposal accept pr-1", Action::Accept("pr-1".into())),
-            ("offering reject pr-1", "proposal reject pr-1", Action::Reject("pr-1".into())),
-            ("offering show pr-1 returning json", "proposal show pr-1 --json", Action::Show("pr-1".into())),
+            (
+                "offering show pr-1",
+                "proposal show pr-1",
+                Action::Show("pr-1".into()),
+            ),
+            (
+                "offering accept pr-1",
+                "proposal accept pr-1",
+                Action::Accept {
+                    id: "pr-1".into(),
+                    confirm: false,
+                },
+            ),
+            (
+                "offering accept pr-1 confirmed",
+                "proposal accept pr-1 --confirm",
+                Action::Accept {
+                    id: "pr-1".into(),
+                    confirm: true,
+                },
+            ),
+            (
+                "offering submit ./r.yaml",
+                "proposal submit ./r.yaml",
+                Action::Submit {
+                    file: "./r.yaml".into(),
+                    revises: None,
+                },
+            ),
+            (
+                "offering submit ./r.yaml revising 2",
+                "proposal submit ./r.yaml --revises 2",
+                Action::Submit {
+                    file: "./r.yaml".into(),
+                    revises: Some(RevisesTarget::Version(2)),
+                },
+            ),
+            (
+                "offering submit ./r.yaml revising latest",
+                "proposal submit ./r.yaml --revises latest",
+                Action::Submit {
+                    file: "./r.yaml".into(),
+                    revises: Some(RevisesTarget::Latest),
+                },
+            ),
+            (
+                "offering reject pr-1",
+                "proposal reject pr-1",
+                Action::Reject("pr-1".into()),
+            ),
+            (
+                "offering show pr-1 returning json",
+                "proposal show pr-1 --json",
+                Action::Show("pr-1".into()),
+            ),
         ] {
             assert_eq!(act(kw).unwrap(), want, "{kw}");
             assert_eq!(act(plain).unwrap(), want, "{plain}");
@@ -244,9 +615,30 @@ mod tests {
     #[test]
     fn actions_call_the_core_rpcs() {
         assert_eq!(Action::List.rpc(), ("proposal_list", json!({})));
-        assert_eq!(Action::Show("a".into()).rpc(), ("proposal_show", json!({"id": "a"})));
-        assert_eq!(Action::Accept("a".into()).rpc(), ("proposal_accept", json!({"id": "a"})));
-        assert_eq!(Action::Reject("a".into()).rpc(), ("proposal_reject", json!({"id": "a"})));
+        assert_eq!(
+            Action::Show("a".into()).rpc(),
+            ("proposal_show", json!({"id": "a"}))
+        );
+        assert_eq!(
+            Action::Accept {
+                id: "a".into(),
+                confirm: false
+            }
+            .rpc(),
+            ("proposal_accept", json!({"id": "a"}))
+        );
+        assert_eq!(
+            Action::Accept {
+                id: "a".into(),
+                confirm: true
+            }
+            .rpc(),
+            ("proposal_accept", json!({"id": "a", "confirm": true}))
+        );
+        assert_eq!(
+            Action::Reject("a".into()).rpc(),
+            ("proposal_reject", json!({"id": "a"}))
+        );
     }
 
     #[test]
@@ -255,6 +647,9 @@ mod tests {
             "proposal show",
             "proposal accept",
             "proposal reject",
+            "proposal submit",
+            "proposal submit ./r.yaml --revises 0",
+            "proposal submit ./r.yaml --revises nope",
             "proposal list pr-1",
             "proposal accept pr-1 pr-2",
             "proposal approve pr-1",
@@ -295,22 +690,36 @@ mod tests {
     fn source_is_shown_with_controls_escaped_and_newlines_kept() {
         let src = "ritual: x\n# ok\u{202E}evil\u{202C}\r\nnote: \u{1b}[2Jgone\u{7}\ttab\u{9b}c\n";
         let lines = definition_lines(src);
-        assert_eq!(lines, vec![
-            "ritual: x",
-            "# ok⟦U+202E⟧evil⟦U+202C⟧⟦U+000D⟧",
-            "note: ⟦U+001B⟧[2Jgone⟦U+0007⟧⟦U+0009⟧tab⟦U+009B⟧c",
-            "",
-        ]);
+        assert_eq!(
+            lines,
+            vec![
+                "ritual: x",
+                "# ok⟦U+202E⟧evil⟦U+202C⟧⟦U+000D⟧",
+                "note: ⟦U+001B⟧[2Jgone⟦U+0007⟧⟦U+0009⟧tab⟦U+009B⟧c",
+                "",
+            ]
+        );
         // No raw control or bidi character reaches the terminal.
         for l in &lines {
-            assert!(!l.chars().any(|c| c.is_control() || ('\u{2066}'..='\u{2069}').contains(&c) || ('\u{202A}'..='\u{202E}').contains(&c)), "{l:?}");
+            assert!(
+                !l.chars().any(|c| c.is_control()
+                    || ('\u{2066}'..='\u{2069}').contains(&c)
+                    || ('\u{202A}'..='\u{202E}').contains(&c)),
+                "{l:?}"
+            );
         }
         // Ordinary text, including non-ASCII, is untouched.
-        assert_eq!(escape_for_terminal("naïve — 日本 \\u{202E}"), "naïve — 日本 \\u{202E}");
+        assert_eq!(
+            escape_for_terminal("naïve — 日本 \\u{202E}"),
+            "naïve — 日本 \\u{202E}"
+        );
         // The escape bracket is itself escaped, so a source cannot spoof one.
         assert_eq!(escape_for_terminal("⟦U+202E⟧"), "⟦U+27E6⟧U+202E⟧");
         for c in ['\u{61C}', '\u{200E}', '\u{200F}', '\u{2066}', '\u{2069}'] {
-            assert_eq!(escape_for_terminal(&c.to_string()), format!("⟦U+{:04X}⟧", c as u32));
+            assert_eq!(
+                escape_for_terminal(&c.to_string()),
+                format!("⟦U+{:04X}⟧", c as u32)
+            );
         }
     }
 
@@ -322,10 +731,92 @@ mod tests {
             "review": {"valid": true, "effects": ["file.write_text"], "missing_grants": [], "warnings": ["w\u{1b}"]},
         });
         let text = unpainted(&show_lines(&d));
-        for needle in ["pr-1", "x⟦U+202E⟧", "abc", "pending", "valid: true", "by         local:uid=1000:pid=42", "- file.write_text", "missing_grants: none", "- w⟦U+001B⟧", "ritual: x\nsteps: []\n", "proposal accept pr-1"] {
+        for needle in [
+            "pr-1",
+            "x⟦U+202E⟧",
+            "abc",
+            "pending",
+            "valid: true",
+            "by         local:uid=1000:pid=42",
+            "- file.write_text",
+            "missing_grants: none",
+            "- w⟦U+001B⟧",
+            "ritual: x\nsteps: []\n",
+            "proposal accept pr-1",
+        ] {
             assert!(text.contains(needle), "{needle:?} in\n{text}");
         }
         assert!(!text.contains('\u{202E}') && !text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn show_renders_transmutation_review_and_escapes_fields() {
+        let d = json!({
+            "id": "pr-rev",
+            "name": "norm",
+            "hash": "new-h",
+            "status": "pending",
+            "submitter": "familiar:bot",
+            "created": 0,
+            "revises": {"version": 1, "hash": "old-h"},
+            "kind": "crystallization",
+            "definition": "ritual: norm\nsteps: []\n",
+            "review": {
+                "revision_diff": {
+                    "kind": "crystallization",
+                    "model": {
+                        "base_execution_class": "model_dependent",
+                        "candidate_execution_class": "pure_deterministic",
+                        "removed_model_sites": ["mock/keyword"],
+                        "added_model_sites": [],
+                    },
+                    "mana": {
+                        "requests": {"status": "tightened", "base": 2, "candidate": 0},
+                        "tokens": {"status": "unchanged"},
+                        "cost": {"status": "unchanged"},
+                        "time": {"status": "unchanged"},
+                        "tool_calls": {"status": "unchanged"},
+                        "items": {"status": "unchanged"},
+                    },
+                    "risk_flags": [],
+                    "requires_confirm": false,
+                },
+                "transmutation_proof": {
+                    "offline_executed": true,
+                    "baseline_cases_checked": 2,
+                    "baseline_passed": 2,
+                    "historical_runs_checked": 4,
+                    "exact_output_matches": 4,
+                    "schema_valid": true,
+                    "max_duration_ms": 3,
+                    "observed_telemetry": {
+                        "runs_sampled": 4,
+                        "max_requests": 1,
+                        "max_tokens": 42,
+                        "max_duration_ms": 12,
+                        "would_exhaust_historical_runs": false,
+                    }
+                },
+                "grant_impact": {
+                    "pinned_grants": 1,
+                    "unpinned_grants": 0,
+                    "approval_floors": 1,
+                }
+            }
+        });
+        let text = unpainted(&show_lines(&d));
+        for needle in [
+            "TRANSMUTATION REVIEW",
+            "v1 -> v2 (base old-h)",
+            "crystallization",
+            "model_dependent -> pure_deterministic",
+            "-mock/keyword",
+            "requests: 2 -> 0 (tightened)",
+            "baseline 2/2, historical 4/4, schema_valid=true",
+            "1 pinned (stay pinned to v1), 0 unpinned, 1 approval floor(s) preserved",
+        ] {
+            assert!(text.contains(needle), "{needle:?} in\n{text}");
+        }
     }
 
     #[test]
@@ -335,17 +826,30 @@ mod tests {
             {"id": "pr-2", "name": "b", "hash": "h2", "status": "pending", "submitter": "familiar:drafter", "created": 0},
         ]);
         let text = unpainted(&list_lines(&list));
-        assert!(text.contains("pr-1") && text.contains("h1") && text.contains("pending"), "{text}");
+        assert!(
+            text.contains("pr-1") && text.contains("h1") && text.contains("pending"),
+            "{text}"
+        );
         // The audited value exactly as the core recorded it.
         assert!(text.contains("by local:uid=1000:pid=42 · "), "{text}");
         assert!(text.contains("by familiar:drafter · "), "{text}");
-        assert_eq!(submitter_label(&json!({"submitter": "familiar:drafter"})), "familiar:drafter");
+        assert_eq!(
+            submitter_label(&json!({"submitter": "familiar:drafter"})),
+            "familiar:drafter"
+        );
         // Escaped like any agent-supplied text; never reinterpreted.
-        assert_eq!(submitter_label(&json!({"submitter": "familiar:a\u{1b}\u{202E}"})), "familiar:a⟦U+001B⟧⟦U+202E⟧");
+        assert_eq!(
+            submitter_label(&json!({"submitter": "familiar:a\u{1b}\u{202E}"})),
+            "familiar:a⟦U+001B⟧⟦U+202E⟧"
+        );
         assert!(list_lines(&json!([]))[0].contains("No proposals"));
-        let acc = unpainted(&accepted_lines(&json!({"id": "pr-1", "name": "a", "hash": "h1", "status": "accepted", "version": 4})));
+        let acc = unpainted(&accepted_lines(
+            &json!({"id": "pr-1", "name": "a", "hash": "h1", "status": "accepted", "version": 4}),
+        ));
         assert!(acc.contains("accepted") && acc.contains("as version 4"), "{acc}");
-        let rej = unpainted(&rejected_lines(&json!({"id": "pr-1", "name": "a", "hash": "h1", "status": "rejected"})));
+        let rej = unpainted(&rejected_lines(
+            &json!({"id": "pr-1", "name": "a", "hash": "h1", "status": "rejected"}),
+        ));
         assert!(rej.starts_with("rejected pr-1"), "{rej}");
     }
 }

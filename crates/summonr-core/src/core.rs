@@ -2129,7 +2129,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 fn migrate_schema(
     db: &mut Connection,
@@ -2159,6 +2159,8 @@ fn migrate_schema(
         // Migration 17: unify operators, familiars, RBAC bindings, and live callee
         // pacts into a single `principals` table and drop legacy RBAC/role tables.
         (17, |tx, key, _| unify_principals_store(tx, key)),
+        // Migration 18: record revision lineage and accepted version on ritual_proposals.
+        (18, |tx, _, _| add_proposal_revision_columns(tx)),
     ];
     for &(version, migrate) in steps {
         let tx = db
@@ -3378,6 +3380,13 @@ fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "petitions", "decided_by", "TEXT")?;
     add_column(tx, "operators", "parent", "TEXT")?;
     add_column(tx, "familiars", "owner", "TEXT")?;
+    Ok(())
+}
+
+fn add_proposal_revision_columns(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    add_column(tx, "ritual_proposals", "revises_version", "INTEGER")?;
+    add_column(tx, "ritual_proposals", "revises_hash", "TEXT")?;
+    add_column(tx, "ritual_proposals", "accepted_version", "INTEGER")?;
     Ok(())
 }
 

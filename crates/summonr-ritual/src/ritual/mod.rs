@@ -859,6 +859,7 @@ pub fn plain_string(v: &Value) -> String {
 // ---------------------------------------------------------------- expressions
 
 
+mod diff;
 mod expr;
 mod inputs;
 mod lint;
@@ -866,6 +867,12 @@ mod parse;
 mod template;
 mod types;
 mod validate;
+
+pub use diff::{
+    diff_revisions, execution_class, is_offline_executable, ChildChange, ContractDiff, EffectDelta,
+    EffectSummary, InputTypeChange, ManaAxisDelta, ManaChange, ManaDelta, ModelDelta,
+    ReturnTypeChange, RevisionDiff, RevisionKind,
+};
 
 pub use expr::{
     compare_values, descend, eval, eval_condition, expr_refs, parse_expr, validate_distinct_by,

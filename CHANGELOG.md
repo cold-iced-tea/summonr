@@ -4,6 +4,14 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Transmutation Phase 1: Evidence-Backed Revision Proposals & Model → Code Crystallization (Schema migration 18).**
+  - Pure `RevisionDiff` structural diff and deterministic classifier (`crystallization`, `mana_tightening`, `general_revision`) in `summonr-ritual`, covering input/return contract compatibility, model-sites & execution-class transitions, per-axis `mana` deltas, reagent effect deltas, step `hold` relaxations (including step-rename bypass detection), `open_target` additions, and pinned child ritual changes.
+  - Core offline verification & crystallization proof engine (`crates/summonr-core`): when a revision proposal targets `(name, base_version, base_hash)`, the core verifies base currency, samples up to 32 recent `Returned` runs for historical telemetry headroom, and—for pure deterministic candidates (`pure_deterministic`, `mana.requests: 0`)—automatically replays the candidate in sealed mode (`Gated::sealed`, capped mana) against the base version's assay baseline (including pinned touchstones) and historical `Returned` inputs, sealing `transmutation_proof` and its digest into `ritual_proposals.review` and `audit_log`.
+  - Fail-closed authority & acceptance: revision submission checks `Act::Run { ritual }` via `Core::authorize` (hiding ritual existence from unauthorized familiars with `not_for_familiar`); `proposal accept ID [--confirm]` (`offering accept ID [confirmed]`) routes through `Core::save_ritual_as`, re-verifies base version/hash and contract inside an `IMMEDIATE` transaction, requires `--confirm` for risk-widening revisions (new write/exec effects, `open_target: true`, removing `user_only: true`, relaxing step `hold: true`, or unpinned-grant exposure), keeps existing hash-pinned grants pinned to `base_hash`, preserves all approval floors (`hold: always`), and records full lineage in `audit_log`.
+  - CLI (`summonr proposal submit FILE [--revises VERSION|latest]`, `proposal show ID` Transmutation Review, `proposal accept ID [--confirm]`, plus themed `offering` equivalents `revising` / `confirmed`) and MCP (`propose_ritual` with optional `revises_hash` / `revises_version` returning `revises`, `kind`, and `proof_summary`).
+
 ### Security & Integrity
 
 - **Audit log anchored into the epitaph chain (W-07).** Newly sealed epitaphs (`v: 2`, covering run, pact, and petition epitaphs) embed `audit_head: {seq, hash}` from `audit_log` inside the same transaction. `chain_verify` and offline `verify_evidence_bundle` verify every anchored `audit_head` against `audit_log` (including monotonic sequence progression), so external marks, witnesses, and RFC 3161 timestamps now protect `audit_log` grants and inscriptions against mid-log deletion or re-signing. Legacy `v: 1` epitaphs remain fully verifiable.

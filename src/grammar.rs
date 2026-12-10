@@ -34,6 +34,8 @@ pub struct Op {
     pub replace: bool,
     pub check_all: bool,
     pub confirm: bool,
+    /// Base version (or `latest`) for `proposal submit FILE --revises VERSION` (`revising VERSION`).
+    pub revises: Option<String>,
     /// Approval floor on a grant (`warded FLOOR` / `--hold FLOOR`).
     pub hold: Option<crate::ritual::Floor>,
     /// Whether a grant allows model-chosen targets (`targets open|closed` / `--targets open|closed`).
@@ -312,7 +314,7 @@ pub const VERBS: &[VerbDef] = &[
     VerbDef::new("pool", "pools", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "takes `list`, `draws`, or `kill <name>`"), "Spending pools from config.yaml: list, draws, and kill"),
     VerbDef::new("pact", "contract", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Dispatcher, "Manage and call agent-to-agent contracts"),
     VerbDef::new("petition", "approval", HelpGroup::Permissions, TargetKind::None, Arity::Contextual, "Review held actions and requests for standing permission. Permit or deny by ID or all; emend (correct) to deny with the right answer"),
-    VerbDef::new("offering", "proposal", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "commands act on one ID at a time"), "Review proposed rituals: list, show ID (review and exact definition), accept ID, reject ID"),
+    VerbDef::new("offering", "proposal", HelpGroup::Permissions, TargetKind::None, Arity::Max(2, "commands act on one ID or FILE at a time"), "Submit and review proposed rituals: submit FILE [--revises VERSION], list, show ID, accept ID [--confirm], reject ID"),
     VerbDef::new("glean", "sample", HelpGroup::Testing, TargetKind::Required("a ritual name"), Arity::Max(2, "takes a ritual name and an optional count"), "Sample real runs of a ritual as unlabeled assay cases"),
     VerbDef::new("mcp", "", HelpGroup::AgentsPeersPacts, TargetKind::None, Arity::Contextual, "Serve rituals to other agents over MCP: `mcp` (stdio) or `mcp http ADDR`"),
     VerbDef::new("core", "", HelpGroup::TheCore, TargetKind::None, Arity::Max(1, "takes at most one action: status, stop, or restart"), "Run the core; `core status` checks it; `core stop` ends it; `core restart` reloads it").no_clauses(),
@@ -633,7 +635,19 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::map("into", "into", "into", |op| &op.into, |op| &mut op.into, "into folder=Receipts", "into k=v", "--into k=v", "Destination scope of a permission"),
     ClauseDef::custom("version", Some("version"), "version", ClauseScope::Global, true, "version N", "--version N", "Pin the preceding target or reagent"),
     ClauseDef::bool_flag("replacement", Some("replacement"), "replace", ClauseScope::Global, |op| op.replace, |op| &mut op.replace, "replacement", "replacement", "--replace", "Explicitly replace the named target"),
-    ClauseDef::bool_flag("confirm", Some("confirm"), "confirm", ClauseScope::Verb("grant"), |op| op.confirm, |op| &mut op.confirm, "confirm", "confirm", "--confirm", "Confirm suspended grants for the current ritual content"),
+    ClauseDef::bool_flag("confirm", Some("confirm"), "confirm", ClauseScope::Verbs(&["grant", "offering"]), |op| op.confirm, |op| &mut op.confirm, "confirm", "confirm", "--confirm", "Confirm suspended grants or a risk-widening revision proposal"),
+    ClauseDef {
+        id: "confirmed",
+        keyword: Some("confirmed"),
+        flag: None,
+        scope: ClauseScope::VerbSub("offering", &["accept"]),
+        kind: ClauseKind::Custom { takes_value: false },
+        kw_doc: "confirmed",
+        flag_doc: "--confirm",
+        help_flag_doc: None,
+        meaning: "",
+    },
+    ClauseDef::value("revising", "revising", "revises", ClauseScope::VerbSub("offering", &["submit"]), |op| &op.revises, |op| &mut op.revises, "revising 1", "the base version", "revising VERSION", "--revises VERSION", "Revise an existing saved ritual version (version number or `latest`)"),
     ClauseDef::bool_flag("diff", Some("diff"), "diff", ClauseScope::Verb("grant"), |op| op.diff, |op| &mut op.diff, "diff", "diff", "--diff", "Show the full definition diff on grant confirmation even when long"),
     ClauseDef::value("hash", "hash", "hash", ClauseScope::Verb("grant"), |op| &op.expected_hash, |op| &mut op.expected_hash, "hash H", "the ritual hash", "hash H", "--hash H", "Require the reviewed ritual hash when granting authority"),
     ClauseDef::value("ritual", "ritual", "ritual", ClauseScope::Verb("exhume"), |op| &op.dataset_ritual, |op| &mut op.dataset_ritual, "ritual NAME / until DATE / outcome STATE", "ritual", "ritual NAME", "--ritual NAME", "Export runs of this ritual"),
@@ -1239,19 +1253,32 @@ fn validate_command_constraints(
         )?;
     }
     if op.confirm {
-        let msg = "confirm takes the ritual name, optional grant scopes, optional hash, diff, and JSON output";
-        let hint = "allow RITUAL --confirm [--hash H] [--diff]";
-        if verb != "grant" || op.version.is_some() {
-            return Err(cur.err(cur.clause_index("confirm"), msg, hint));
+        if verb == "offering" {
+            let msg = "confirm/confirmed is valid only with proposal accept ID [--confirm]";
+            let hint = "proposal accept ID --confirm";
+            if op.positionals.first().is_none_or(|s| s != "accept") {
+                return Err(cur.err(cur.clause_index("confirmed"), msg, hint));
+            }
+            cur.reject_clauses_outside(
+                &["json", "returning", "confirmed", "confirm", "presence"],
+                msg,
+                hint,
+            )?;
+        } else {
+            let msg = "confirm takes the ritual name, optional grant scopes, optional hash, diff, and JSON output";
+            let hint = "allow RITUAL --confirm [--hash H] [--diff]";
+            if verb != "grant" || op.version.is_some() {
+                return Err(cur.err(cur.clause_index("confirm"), msg, hint));
+            }
+            cur.reject_clauses_outside(
+                &[
+                    "json", "returning", "confirm", "warded", "targets", "diff", "hash",
+                    "presence", "from", "selecting", "all", "version", "on", "under", "into",
+                ],
+                msg,
+                hint,
+            )?;
         }
-        cur.reject_clauses_outside(
-            &[
-                "json", "returning", "confirm", "warded", "targets", "diff", "hash",
-                "presence", "from", "selecting", "all", "version", "on", "under", "into",
-            ],
-            msg,
-            hint,
-        )?;
     }
     if op.diff && (verb != "grant" || !op.confirm) {
         return Err(cur.err(
@@ -1610,6 +1637,7 @@ fn parse_clauses(
                 }
                 "wait" => set_flag(&mut op.wait, cur, pos, "response timing")?,
                 "json" => set_flag(&mut op.json, cur, pos, "JSON output")?,
+                "confirmed" => set_flag(&mut op.confirm, cur, pos, "confirm")?,
                 // `--under DIR` is `--on under=DIR`: a file or sight grant for
                 // any root beneath DIR.
                 "under" => {
@@ -1859,6 +1887,8 @@ pub fn render(op: &Op, style: Style) -> Vec<String> {
                 }
                 if c.id == "check-all" && kw {
                     out.extend(["check".into(), "all".into()]);
+                } else if c.id == "confirm" && kw && op.verb == "offering" {
+                    out.push("confirmed".into());
                 } else if kw {
                     if let Some(k) = c.keyword {
                         out.push(k.into());
@@ -2052,6 +2082,11 @@ mod tests {
         ("offering show pr-1", "proposal show pr-1"),
         ("offering show pr-1 returning json", "proposal show pr-1 --json"),
         ("offering accept pr-1 returning json", "proposal accept pr-1 --json"),
+        ("offering accept pr-1 confirmed", "proposal accept pr-1 --confirm"),
+        ("offering accept pr-1 confirmed returning json", "proposal accept pr-1 --confirm --json"),
+        ("offering submit ./r.yaml", "proposal submit ./r.yaml"),
+        ("offering submit ./r.yaml revising 1", "proposal submit ./r.yaml --revises 1"),
+        ("offering submit ./r.yaml revising latest returning json", "proposal submit ./r.yaml --revises latest --json"),
         ("offering reject pr-1", "proposal reject pr-1"),
         ("glean classify-message 10 against ./set.yaml", "sample classify-message 10 --against ./set.yaml"),
         ("drill route-form against ./d.yaml", "cases route-form --against ./d.yaml"),

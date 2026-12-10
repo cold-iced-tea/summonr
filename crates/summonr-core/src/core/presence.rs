@@ -439,19 +439,36 @@ impl Core {
             }
             "proposal_accept" => {
                 let id = params["id"].as_str().unwrap_or("");
-                let row: Option<(String, String)> = self
+                let confirm = params["confirm"].as_bool().unwrap_or(false);
+                let row: Option<(String, String, Option<u32>, Option<String>)> = self
                     .db
                     .lock()
                     .unwrap()
                     .query_row(
-                        "SELECT name, hash FROM ritual_proposals WHERE id = ?1",
+                        "SELECT name, hash, revises_version, revises_hash FROM ritual_proposals WHERE id = ?1",
                         params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()
                     .map_err(storage_error)?;
                 let (summary, details) = match row {
-                    Some((name, hash)) => (
+                    Some((name, hash, Some(rv), Some(rh))) => {
+                        let conf_tag = if confirm { " [confirmed]" } else { "" };
+                        (
+                            format!(
+                                "Accept revision proposal `{id}`: ritual `{name}` v{rv} -> new (hash {hash}){conf_tag}"
+                            ),
+                            json!({
+                                "id": id,
+                                "name": name,
+                                "hash": hash,
+                                "revises_version": rv,
+                                "revises_hash": rh,
+                                "confirm": confirm,
+                            }),
+                        )
+                    }
+                    Some((name, hash, _, _)) => (
                         format!("Accept proposal `{id}`: ritual `{name}` (hash {hash})"),
                         json!({"id": id, "name": name, "hash": hash}),
                     ),

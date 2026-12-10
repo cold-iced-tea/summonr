@@ -472,7 +472,7 @@ pub(super) const DRAFT_MAX_TOOL_CALLS: u64 = 1_000;
 pub(super) const DRAFT_MAX_ITEMS: u64 = 10_000;
 pub(super) const DRAFT_MAX_TIME: &str = "30s";
 
-fn draft_mana() -> ritual::Mana {
+pub(super) fn draft_mana() -> ritual::Mana {
     ritual::Mana {
         requests: Some(DRAFT_MAX_REQUESTS),
         tool_calls: Some(DRAFT_MAX_TOOL_CALLS),
