@@ -110,11 +110,11 @@ impl Core {
         };
 
         if let Some((action, target, detail)) = audit(&result) {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(storage_error)?;
-            self.audit_mutation(&tx, action, &target, detail)?;
-            publish()?;
-            tx.commit().map_err(storage_error)?;
+            self.db.tx(|tx| {
+                self.audit_mutation(tx, action, &target, detail)?;
+                publish()?;
+                Ok(())
+            })?;
         } else {
             publish()?;
         }
@@ -325,6 +325,78 @@ impl Core {
         self.finish_summon_with_tools(id, fin, cleanup, None);
     }
 
+    /// Atomically seal a summon's end inside `tx`: check pool watermarks,
+    /// append `summon.end`, update the `summons` row to `status='ended'`,
+    /// write the chained epitaph, finalize pool draws, and cross-anchor the
+    /// `summon.finished` audit entry (preserving exact W-07 ordering).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seal_summon_end_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        outcome: &str,
+        event_text: &str,
+        event_data: &Value,
+        error: Option<&str>,
+        result_fields: Option<(&Value, &Value, Option<u64>)>,
+        fallback_actor: impl FnOnce() -> String,
+    ) -> rusqlite::Result<usize> {
+        let ended_ms = now_ms();
+        let (ritual_name, familiar): (String, Option<String>) = tx
+            .query_row(
+                "SELECT ritual, familiar FROM summons WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|_| (String::new(), None));
+        let actor = familiar.unwrap_or_else(fallback_actor);
+        // Evaluate pool watermarks BEFORE status='ended' so pool.watermark
+        // events can be appended to this run and sealed into its epitaph.
+        pools::check_watermarks_tx(tx, &self.key, &self.cfg, id, &actor, ended_ms)?;
+        tx.execute(
+            "INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE summon=?1), ?2, 'summon.end', ?3, ?4)",
+            params![id, ended_ms, event_text, event_data.to_string()],
+        )?;
+        let n = match result_fields {
+            Some((result, cleanup, tool_calls)) => tx.execute(
+                "UPDATE summons SET status='ended', outcome=?2, ended=?3, result=?4, error=?5, cleanup=?6, tool_calls=?7 WHERE id=?1",
+                params![id, outcome, ended_ms, result.to_string(), error, cleanup.to_string(), tool_calls],
+            )?,
+            None => tx.execute(
+                "UPDATE summons SET status='ended', outcome=?2, ended=?3, error=?4 WHERE id=?1",
+                params![id, outcome, ended_ms, error],
+            )?,
+        };
+        // No run ends without its epitaph: both commit together or not at all.
+        epitaphs::write_epitaph(tx, &self.key, id)?;
+        // Cross-anchor every completed execution record into the hash-chained audit_log.
+        let (ep_seq, ep_hash): (i64, String) = tx
+            .query_row(
+                "SELECT seq, hash FROM epitaphs WHERE run=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|_| (0, String::new()));
+        let (petitions, retries) = pools::summon_transaction_metrics_tx(tx, id)?;
+        let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
+        pools::finalize_draw_tx(tx, id, &ep_hash, shadow_cost_microusd)?;
+        audit::append_audit_tx(
+            tx,
+            &self.key,
+            &actor,
+            "summon.finished",
+            id,
+            outcome,
+            &json!({
+                "ritual": ritual_name,
+                "epitaph_seq": ep_seq,
+                "epitaph_hash": ep_hash,
+                "error": error,
+            }),
+        )?;
+        Ok(n)
+    }
+
     pub(super) fn finish_summon_with_tools(&self, id: &str, fin: &Finished, cleanup: Value, tool_calls: Option<u64>) {
         let text = match &fin.error {
             Some(e) => format!("{}: {e}", fin.outcome),
@@ -333,48 +405,15 @@ impl Core {
         let result = (|| -> rusqlite::Result<usize> {
             let mut db = self.db.lock().unwrap();
             let tx = db.transaction()?;
-            let ended_ms = now_ms();
-            let (ritual_name, familiar): (String, Option<String>) = tx
-                .query_row(
-                    "SELECT ritual, familiar FROM summons WHERE id=?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or_else(|_| (String::new(), None));
-            let actor = familiar.unwrap_or_else(audit::current_actor);
-            // Evaluate pool watermarks BEFORE status='ended' so pool.watermark
-            // events can be appended to this run and sealed into its epitaph.
-            pools::check_watermarks_tx(&tx, &self.key, &self.cfg, id, &actor, ended_ms)?;
-            tx.execute("INSERT INTO events (summon, seq, ts, kind, text, data) VALUES (?1, (SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE summon=?1), ?2, 'summon.end', ?3, ?4)",
-                params![id, ended_ms, text, json!({"outcome":fin.outcome,"cleanup":cleanup}).to_string()])?;
-            let n = tx.execute("UPDATE summons SET status='ended', outcome=?2, ended=?3, result=?4, error=?5, cleanup=?6, tool_calls=?7 WHERE id=?1",
-                params![id, fin.outcome.as_str(), ended_ms, fin.result.to_string(), fin.error, cleanup.to_string(), tool_calls])?;
-            // No run ends without its epitaph: both commit together or not at all.
-            epitaphs::write_epitaph(&tx, &self.key, id)?;
-            // Cross-anchor every completed execution record into the hash-chained audit_log.
-            let (ep_seq, ep_hash): (i64, String) = tx
-                .query_row(
-                    "SELECT seq, hash FROM epitaphs WHERE run=?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or_else(|_| (0, String::new()));
-            let (petitions, retries) = pools::summon_transaction_metrics_tx(&tx, id)?;
-            let shadow_cost_microusd = self.cfg.shadow_costs.cost_microusd(petitions, retries, 0);
-            pools::finalize_draw_tx(&tx, id, &ep_hash, shadow_cost_microusd)?;
-            audit::append_audit_tx(
+            let n = self.seal_summon_end_tx(
                 &tx,
-                &self.key,
-                &actor,
-                "summon.finished",
                 id,
                 fin.outcome.as_str(),
-                &json!({
-                    "ritual": ritual_name,
-                    "epitaph_seq": ep_seq,
-                    "epitaph_hash": ep_hash,
-                    "error": fin.error,
-                }),
+                &text,
+                &json!({"outcome": fin.outcome, "cleanup": cleanup}),
+                fin.error.as_deref(),
+                Some((&fin.result, &cleanup, tool_calls)),
+                audit::current_actor,
             )?;
             tx.commit()?;
             Ok(n)
@@ -671,29 +710,20 @@ impl Core {
                     .is_some_and(|flag| flag.load(Ordering::SeqCst))
         );
         let db = self.db.lock().unwrap();
-        let mut query = db.prepare(TREE_EFFECTS_SQL)
-            .map_err(|e| RpcErr::new("storage_failed",11,e.to_string()))?;
-        let rows = query
-            .query_map(params![id], |r| {
-                let kind: String = r.get(0)?;
-                let raw: String = r.get(1)?;
-                Ok(json!({"kind":kind,"data":parse_json(Some(raw))?}))
-            })
-            .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        let mut query = db.prepare(TREE_EFFECTS_SQL)?;
+        let rows = query.query_map(params![id], |r| {
+            let kind: String = r.get(0)?;
+            let raw: String = r.get(1)?;
+            Ok(json!({"kind":kind,"data":parse_json(Some(raw))?}))
+        })?;
         // Pure steps change nothing outside the run; their records stay in
         // the event log (`logs`) but would swamp a big run's record.
-        value["effects"] = Value::Array(
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
-        );
-        let mut query = db.prepare(TREE_PETITIONS_SQL)
-            .map_err(|e|RpcErr::new("storage_failed",11,e.to_string()))?;
-        let rows=query.query_map(params![id],|r| Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"operation":r.get::<_,String>(2)?})))
-            .map_err(|e|RpcErr::new("storage_failed",11,e.to_string()))?;
-        value["petitions"] = Value::Array(
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?,
-        );
+        value["effects"] = Value::Array(rows.collect::<Result<Vec<_>, _>>()?);
+        let mut query = db.prepare(TREE_PETITIONS_SQL)?;
+        let rows = query.query_map(params![id], |r| {
+            Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"operation":r.get::<_,String>(2)?}))
+        })?;
+        value["petitions"] = Value::Array(rows.collect::<Result<Vec<_>, _>>()?);
         let mut warnings = Self::admission_warnings_from(&db, id);
         if let Some(list) = warnings.as_array_mut() {
             list.extend(Self::failed_item_warnings(&db, id)?);
@@ -713,21 +743,16 @@ impl Core {
     /// going past failed items, with the first failure. Without it, a loop
     /// with `on_failure: continue` can fail most of its items unseen.
     pub(super) fn failed_item_warnings(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>, RpcErr> {
-        let err = |e: rusqlite::Error| RpcErr::new("storage_failed", 11, e.to_string());
-        let mut q = db
-            .prepare(TREE_EACH_FAILED_SQL)
-            .map_err(err)?;
-        let rows = q
-            .query_map(params![id], |r| {
-                let (summon, ritual, text): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                Ok(if summon == id {
-                    json!(format!("each {text}"))
-                } else {
-                    json!(format!("each {text} (in {ritual} {summon})"))
-                })
+        let mut q = db.prepare(TREE_EACH_FAILED_SQL)?;
+        let rows = q.query_map(params![id], |r| {
+            let (summon, ritual, text): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(if summon == id {
+                json!(format!("each {text}"))
+            } else {
+                json!(format!("each {text} (in {ritual} {summon})"))
             })
-            .map_err(err)?;
-        let mut all = rows.collect::<Result<Vec<_>, _>>().map_err(err)?;
+        })?;
+        let mut all = rows.collect::<Result<Vec<_>, _>>()?;
         // A lenient loop nested in another can fail once per outer item.
         const SHOWN: usize = 10;
         if all.len() > SHOWN {
@@ -739,14 +764,9 @@ impl Core {
     }
 
     pub(super) fn replay_unused_warnings(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>, RpcErr> {
-        let err = |e: rusqlite::Error| RpcErr::new("storage_failed", 11, e.to_string());
-        let mut q = db
-            .prepare("SELECT text FROM events WHERE summon=?1 AND kind='replay.unused' ORDER BY seq")
-            .map_err(err)?;
-        let rows = q
-            .query_map(params![id], |r| r.get::<_, String>(0))
-            .map_err(err)?;
-        rows.map(|r| r.map(|t| json!(t)).map_err(err)).collect()
+        let mut q = db.prepare("SELECT text FROM events WHERE summon=?1 AND kind='replay.unused' ORDER BY seq")?;
+        let rows = q.query_map(params![id], |r| r.get::<_, String>(0))?;
+        Ok(rows.map(|r| r.map(|t| json!(t))).collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub(super) fn admission_warnings(&self, id: &str) -> Value {
@@ -797,9 +817,8 @@ impl Core {
         let mut out = BTreeMap::new();
         for row in rows {
             let (path, raw) = row.map_err(storage_error)?;
-            let val: Value = serde_json::from_str(&raw).map_err(|e| {
-                RpcErr::new("storage_failed", 11, format!("corrupt checkpoint `{path}`: {e}"))
-            })?;
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| RpcErr::storage(format!("corrupt checkpoint `{path}`: {e}")))?;
             out.insert(path, val);
         }
         Ok(out)
@@ -868,14 +887,14 @@ impl Core {
                         .as_deref()
                         .map(serde_json::from_str)
                         .transpose()
-                        .map_err(|e| RpcErr::new("storage_failed", 11, format!("corrupt fenced output: {e}")))?
+                        .map_err(|e| RpcErr::storage(format!("corrupt fenced output: {e}")))?
                         .unwrap_or(Value::Null);
                     let evidence: crate::records::Evidence = ev_s
                         .as_deref()
                         .map(serde_json::from_str)
                         .transpose()
-                        .map_err(|e| RpcErr::new("storage_failed", 11, format!("corrupt fenced evidence: {e}")))?
-                        .ok_or_else(|| RpcErr::new("storage_failed", 11, "missing fenced evidence"))?;
+                        .map_err(|e| RpcErr::storage(format!("corrupt fenced evidence: {e}")))?
+                        .ok_or_else(|| RpcErr::storage("missing fenced evidence"))?;
                     Ok(FenceAcquire::Cached { output, evidence })
                 }
                 "dispatched" | "failed" if effect == "idempotent write" => {
@@ -897,11 +916,7 @@ impl Core {
                         err.unwrap_or_else(|| "unknown error".into())
                     ),
                 }),
-                other => Err(RpcErr::new(
-                    "storage_failed",
-                    11,
-                    format!("unknown effect_fence state `{other}`"),
-                )),
+                other => Err(RpcErr::storage(format!("unknown effect_fence state `{other}`"))),
             },
         }
     }

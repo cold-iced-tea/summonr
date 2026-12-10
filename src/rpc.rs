@@ -46,9 +46,18 @@ impl RpcErr {
     pub fn conflict(m: impl Into<String>) -> RpcErr {
         RpcErr::new("state_conflict", 5, m)
     }
+    pub fn storage(msg: impl Into<String>) -> Self {
+        Self::new("storage_failed", 11, msg)
+    }
     pub fn with(mut self, data: Value) -> RpcErr {
         self.data = data;
         self
+    }
+}
+
+impl From<rusqlite::Error> for RpcErr {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::storage(e.to_string())
     }
 }
 

@@ -4,10 +4,6 @@
 use super::*;
 use crate::rite::{self, GateKind, RiteDef};
 
-fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
     serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
 }
@@ -115,16 +111,15 @@ impl Core {
                 params![id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .optional()
-            .map_err(sql)?
+            .optional()?
         };
         let Some((def_s, inp_s, status, starter)) = row else {
             return Err(self.no_rite_err_for(id, principal::current_principal().as_ref()));
         };
         let def: RiteDef = serde_json::from_str(&def_s)
-            .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite: {e}")))?;
+            .map_err(|e| RpcErr::storage(format!("damaged rite: {e}")))?;
         let inputs: Value = serde_json::from_str(&inp_s)
-            .map_err(|e| RpcErr::new("storage_failed", 11, format!("damaged rite inputs: {e}")))?;
+            .map_err(|e| RpcErr::storage(format!("damaged rite inputs: {e}")))?;
         Ok((def, inputs, status, starter))
     }
     fn record_rite_event(&self, rite: &str, kind: &str, detail: Value) {
@@ -183,9 +178,7 @@ impl Core {
         let now = now_ms();
         let starter_str = starter.to_string();
 
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
+        self.db.tx(|tx| {
             tx.execute(
                 "INSERT INTO rites (id, name, hash, def_json, inputs_json, status, created, updated, starter)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, ?7)",
@@ -198,31 +191,27 @@ impl Core {
                     now,
                     starter_str
                 ],
-            )
-            .map_err(sql)?;
+            )?;
             for a in &def.assumptions {
                 tx.execute(
                     "INSERT INTO rite_assumptions (rite, id, statement, status, falsified_reason, updated)
                      VALUES (?1, ?2, ?3, 'held', NULL, ?4)",
                     params![id, a.id, a.statement, now],
-                )
-                .map_err(sql)?;
+                )?;
             }
             for s in &def.stages {
                 tx.execute(
                     "INSERT INTO rite_stages (rite, stage, ritual, version, hash, status, summon_id, output_json, gate_status, petition_id, accepted, reopened_reason)
                      VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, NULL, 'waiting', NULL, 0, NULL)",
                     params![id, s.id, s.ritual, s.version.unwrap_or(1), s.hash.as_deref().unwrap_or("")],
-                )
-                .map_err(sql)?;
+                )?;
             }
             tx.execute(
                 "INSERT INTO rite_events (rite, ts, kind, detail_json) VALUES (?1, ?2, 'started', ?3)",
                 params![id, now, json!({"name": def.rite, "hash": hash}).to_string()],
-            )
-            .map_err(sql)?;
-            tx.commit().map_err(sql)?;
-        }
+            )?;
+            Ok(())
+        })?;
 
         // Advance immediately up to the first gate or completion.
         self.rite_advance(json!({"rite": id}))
@@ -493,15 +482,11 @@ impl Core {
             ("rejected", 0i64, "denied")
         };
         let res_json = json!({"rite": rite_id, "stage": stage_id, "gate_status": gate_status});
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            let n = tx
-                .execute(
-                    "UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1 AND status='pending'",
-                    params![pet.id, pet_status, now, res_json.to_string()],
-                )
-                .map_err(sql)?;
+        self.db.tx(|tx| {
+            let n = tx.execute(
+                "UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1 AND status='pending'",
+                params![pet.id, pet_status, now, res_json.to_string()],
+            )?;
             if n != 1 {
                 return Err(RpcErr::conflict(
                     "petition already claimed; nothing was decided",
@@ -510,10 +495,9 @@ impl Core {
             tx.execute(
                 "UPDATE rite_stages SET gate_status=?3, accepted=?4 WHERE rite=?1 AND stage=?2",
                 params![rite_id, stage_id, gate_status, accepted],
-            )
-            .map_err(sql)?;
-            tx.commit().map_err(sql)?;
-        }
+            )?;
+            Ok(())
+        })?;
         self.record_rite_event(
             rite_id,
             if permit { "gate_accepted" } else { "gate_rejected" },
@@ -545,15 +529,12 @@ impl Core {
             .unwrap_or_else(|| format!("assumption `{}` falsified", p.assumption));
         let affected = rite::affected_stages(&def, &p.assumption);
         let now = now_ms();
-        let mut reopened = Vec::new();
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
+        let reopened = self.db.tx(|tx| {
+            let mut reopened = Vec::new();
             tx.execute(
                 "UPDATE rite_assumptions SET status='falsified', falsified_reason=?3, updated=?4 WHERE rite=?1 AND id=?2",
                 params![id, p.assumption, reason, now],
-            )
-            .map_err(sql)?;
+            )?;
             for sid in &affected {
                 let prev: Option<(String, Option<String>)> = tx
                     .query_row(
@@ -561,33 +542,29 @@ impl Core {
                         params![id, sid],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()
-                    .map_err(sql)?;
+                    .optional()?;
                 if let Some((prev_status, pet_id)) = prev {
                     if prev_status != "pending" {
                         tx.execute(
                             "UPDATE rite_stages SET status='reopened', gate_status='invalidated', accepted=0, reopened_reason=?3 WHERE rite=?1 AND stage=?2",
                             params![id, sid, reason],
-                        )
-                        .map_err(sql)?;
+                        )?;
                         reopened.push(sid.clone());
                     }
                     if let Some(pid) = pet_id {
                         tx.execute(
                             "UPDATE petitions SET status='cancelled', decided=?2, result=?3 WHERE id=?1 AND status='pending'",
                             params![pid, now, json!({"reason": reason}).to_string()],
-                        )
-                        .map_err(sql)?;
+                        )?;
                     }
                 }
             }
             tx.execute(
                 "UPDATE rites SET status='reopened', updated=?2 WHERE id=?1",
                 params![id, now],
-            )
-            .map_err(sql)?;
-            tx.commit().map_err(sql)?;
-        }
+            )?;
+            Ok(reopened)
+        })?;
         self.record_rite_event(
             &id,
             "assumption_falsified",
@@ -607,15 +584,10 @@ impl Core {
         let p: AssumptionChangeArgs = parse(p)?;
         let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let now = now_ms();
-        let n = self
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE rite_assumptions SET status='held', falsified_reason=NULL, updated=?3 WHERE rite=?1 AND id=?2",
-                params![id, p.assumption, now],
-            )
-            .map_err(sql)?;
+        let n = self.db.lock().unwrap().execute(
+            "UPDATE rite_assumptions SET status='held', falsified_reason=NULL, updated=?3 WHERE rite=?1 AND id=?2",
+            params![id, p.assumption, now],
+        )?;
         if n == 0 {
             return Err(RpcErr::not_found(format!(
                 "rite `{id}` has no assumption `{}`",
@@ -653,8 +625,7 @@ impl Core {
             db.query_row(&sql_q, rusqlite::params_from_iter(bind), |r| {
                 r.get::<_, String>(0)
             })
-            .optional()
-            .map_err(sql)?
+            .optional()?
         };
         found.ok_or_else(|| self.no_rite_err_for(id_or_name, Some(who)))
     }
@@ -669,7 +640,7 @@ impl Core {
         let bind: Vec<rusqlite::types::Value> =
             vis_params.into_iter().map(rusqlite::types::Value::Text).collect();
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare(&sql_q).map_err(sql)?;
+        let mut st = db.prepare(&sql_q)?;
         let items: Vec<Value> = st
             .query_map(rusqlite::params_from_iter(bind), |r| {
                 Ok(json!({
@@ -680,10 +651,8 @@ impl Core {
                     "created": r.get::<_, i64>(4)?,
                     "updated": r.get::<_, i64>(5)?,
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            })?
+            .collect::<Result<_, _>>()?;
         Ok(Value::Array(items))
     }
 
@@ -697,40 +666,36 @@ impl Core {
     fn rite_show_by_id(&self, id: &str) -> Result<Value, RpcErr> {
         let (def, inputs, status, _) = self.load_rite_row(id)?;
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare(
-                "SELECT stage, ritual, version, hash, status, summon_id, output_json, gate_status, petition_id, accepted, reopened_reason
-                 FROM rite_stages WHERE rite=?1",
-            )
-            .map_err(sql)?;
+        let mut st = db.prepare(
+            "SELECT stage, ritual, version, hash, status, summon_id, output_json, gate_status, petition_id, accepted, reopened_reason
+             FROM rite_stages WHERE rite=?1",
+        )?;
         let mut stages_by_id: BTreeMap<String, Value> = BTreeMap::new();
-        let rows = st
-            .query_map(params![id], |r| {
-                let stage: String = r.get(0)?;
-                let out_s: Option<String> = r.get(6)?;
-                let output = out_s
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .unwrap_or(Value::Null);
-                Ok((
-                    stage.clone(),
-                    json!({
-                        "stage": stage,
-                        "ritual": r.get::<_, String>(1)?,
-                        "version": r.get::<_, u32>(2)?,
-                        "hash": r.get::<_, String>(3)?,
-                        "status": r.get::<_, String>(4)?,
-                        "summon": r.get::<_, Option<String>>(5)?,
-                        "output": output,
-                        "gate_status": r.get::<_, String>(7)?,
-                        "petition": r.get::<_, Option<String>>(8)?,
-                        "accepted": r.get::<_, i64>(9)? != 0,
-                        "reopened_reason": r.get::<_, Option<String>>(10)?,
-                    }),
-                ))
-            })
-            .map_err(sql)?;
+        let rows = st.query_map(params![id], |r| {
+            let stage: String = r.get(0)?;
+            let out_s: Option<String> = r.get(6)?;
+            let output = out_s
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or(Value::Null);
+            Ok((
+                stage.clone(),
+                json!({
+                    "stage": stage,
+                    "ritual": r.get::<_, String>(1)?,
+                    "version": r.get::<_, u32>(2)?,
+                    "hash": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "summon": r.get::<_, Option<String>>(5)?,
+                    "output": output,
+                    "gate_status": r.get::<_, String>(7)?,
+                    "petition": r.get::<_, Option<String>>(8)?,
+                    "accepted": r.get::<_, i64>(9)? != 0,
+                    "reopened_reason": r.get::<_, Option<String>>(10)?,
+                }),
+            ))
+        })?;
         for item in rows {
-            let (k, v) = item.map_err(sql)?;
+            let (k, v) = item?;
             stages_by_id.insert(k, v);
         }
         let ordered_stages: Vec<Value> = def
@@ -739,11 +704,9 @@ impl Core {
             .filter_map(|s| stages_by_id.get(&s.id).cloned())
             .collect();
 
-        let mut ast = db
-            .prepare(
-                "SELECT id, statement, status, falsified_reason, updated FROM rite_assumptions WHERE rite=?1 ORDER BY id",
-            )
-            .map_err(sql)?;
+        let mut ast = db.prepare(
+            "SELECT id, statement, status, falsified_reason, updated FROM rite_assumptions WHERE rite=?1 ORDER BY id",
+        )?;
         let assumptions: Vec<Value> = ast
             .query_map(params![id], |r| {
                 Ok(json!({
@@ -753,10 +716,8 @@ impl Core {
                     "reason": r.get::<_, Option<String>>(3)?,
                     "updated": r.get::<_, i64>(4)?,
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            })?
+            .collect::<Result<_, _>>()?;
 
         let mut view = json!({
             "id": id,
@@ -778,9 +739,8 @@ impl Core {
         let p: RiteIdArgs = parse(p)?;
         let id = self.resolve_rite_id_visible(&p.rite, &who)?;
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare("SELECT id, ts, kind, detail_json FROM rite_events WHERE rite=?1 ORDER BY id")
-            .map_err(sql)?;
+        let mut st =
+            db.prepare("SELECT id, ts, kind, detail_json FROM rite_events WHERE rite=?1 ORDER BY id")?;
         let events: Vec<Value> = st
             .query_map(params![id], |r| {
                 let d: String = r.get(3)?;
@@ -790,42 +750,31 @@ impl Core {
                     "kind": r.get::<_, String>(2)?,
                     "detail": serde_json::from_str::<Value>(&d).unwrap_or(Value::Null),
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            })?
+            .collect::<Result<_, _>>()?;
         Ok(json!({"rite": id, "events": events}))
     }
 
     fn rite_snapshot(&self, id: &str) -> Result<(BTreeMap<String, StageRow>, BTreeSet<String>), RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare("SELECT stage, status, output_json, accepted FROM rite_stages WHERE rite=?1")
-            .map_err(sql)?;
+        let mut st = db.prepare("SELECT stage, status, output_json, accepted FROM rite_stages WHERE rite=?1")?;
         let mut map = BTreeMap::new();
-        for row in st
-            .query_map(params![id], |r| {
-                let out_s: Option<String> = r.get(2)?;
-                Ok(StageRow {
-                    stage: r.get(0)?,
-                    status: r.get(1)?,
-                    output: out_s.and_then(|s| serde_json::from_str(&s).ok()),
-                    accepted: r.get::<_, i64>(3)? != 0,
-                })
+        for row in st.query_map(params![id], |r| {
+            let out_s: Option<String> = r.get(2)?;
+            Ok(StageRow {
+                stage: r.get(0)?,
+                status: r.get(1)?,
+                output: out_s.and_then(|s| serde_json::from_str(&s).ok()),
+                accepted: r.get::<_, i64>(3)? != 0,
             })
-            .map_err(sql)?
-        {
-            let r = row.map_err(sql)?;
+        })? {
+            let r = row?;
             map.insert(r.stage.clone(), r);
         }
-        let mut ast = db
-            .prepare("SELECT id FROM rite_assumptions WHERE rite=?1 AND status='held'")
-            .map_err(sql)?;
+        let mut ast = db.prepare("SELECT id FROM rite_assumptions WHERE rite=?1 AND status='held'")?;
         let held: BTreeSet<String> = ast
-            .query_map(params![id], |r| r.get::<_, String>(0))
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            .query_map(params![id], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
         Ok((map, held))
     }
 

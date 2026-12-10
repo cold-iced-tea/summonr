@@ -127,4 +127,44 @@ impl Core {
         }
         Ok(json!({"job":job,"worker":owner,"attempted":records.len(),"items":records}))
     }
+
+    pub(super) fn check_job_visible(
+        &self,
+        who: &principal::PrincipalId,
+        job: &str,
+        not_found_msg: &str,
+    ) -> Result<(), RpcErr> {
+        let creator = {
+            let db = self.db.lock().unwrap();
+            jobs::creator(&db, job).map_err(|e| {
+                if e.code == "not_found" {
+                    RpcErr::not_found(not_found_msg)
+                } else {
+                    e
+                }
+            })?
+        };
+        if !self.principal_visible_to(who, creator.as_deref(), false) {
+            return Err(RpcErr::not_found(not_found_msg));
+        }
+        Ok(())
+    }
+
+    pub(super) fn job_status(&self, who: &principal::PrincipalId, p: Value) -> Result<Value, RpcErr> {
+        let p: requests::JobStatus = decode(p)?;
+        self.check_job_visible(who, &p.job, "no such job")?;
+        jobs::status(&self.db.lock().unwrap(), &p.job, p.offset as usize)
+    }
+
+    pub(super) fn job_item(&self, who: &principal::PrincipalId, p: Value) -> Result<Value, RpcErr> {
+        let p: requests::JobItem = decode(p)?;
+        self.check_job_visible(who, &p.job, "no such job item")?;
+        jobs::attempts(&self.db.lock().unwrap(), &p.job, &p.item)
+    }
+
+    pub(super) fn job_retry(&self, who: &principal::PrincipalId, p: Value) -> Result<Value, RpcErr> {
+        let p: requests::JobItem = decode(p)?;
+        self.check_job_visible(who, &p.job, "no such job item")?;
+        jobs::retry(&self.db.lock().unwrap(), &p.job, &p.item)
+    }
 }

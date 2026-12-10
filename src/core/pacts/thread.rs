@@ -7,38 +7,38 @@ impl Core {
         let Admit { name, key } = parse(p)?;
         super::familiars::valid_name(&name)?;
         let key = crate::keys::PublicKey::parse(&key).map_err(RpcErr::invalid)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let principal_conflict: i64 = tx
-            .query_row("SELECT COUNT(*) FROM principals WHERE key_id=?1", params![key.id()], |r| r.get(0))
-            .map_err(sql)?;
-        if principal_conflict > 0 {
-            return Err(RpcErr::conflict("that key is already registered to a principal here; one key cannot be both a principal and a counterparty"));
-        }
-        let n = tx
-            .execute(
+        self.db.tx(|tx| {
+            let principal_conflict: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM principals WHERE key_id=?1",
+                params![key.id()],
+                |r| r.get(0),
+            )?;
+            if principal_conflict > 0 {
+                return Err(RpcErr::conflict("that key is already registered to a principal here; one key cannot be both a principal and a counterparty"));
+            }
+            let n = tx.execute(
                 "INSERT OR IGNORE INTO counterparties (name, key, key_id, created) VALUES (?1, ?2, ?3, ?4)",
                 params![name, key.text(), key.id(), now_ms()],
-            )
-            .map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::conflict(format!("a counterparty named `{name}` or with this key already exists")));
-        }
-        self.audit_mutation(&tx, "pact.admit", &name, json!({"id":key.id()}))?;
-        tx.commit().map_err(sql)?;
+            )?;
+            if n == 0 {
+                return Err(RpcErr::conflict(format!("a counterparty named `{name}` or with this key already exists")));
+            }
+            self.audit_mutation(tx, "pact.admit", &name, json!({"id":key.id()}))?;
+            Ok(())
+        })?;
         Ok(json!({"name": name, "id": key.id()}))
     }
 
     pub(in crate::core) fn pact_unadmit(&self, p: Value) -> Result<Value, RpcErr> {
         let Named { name } = parse(p)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let n = tx.execute("DELETE FROM counterparties WHERE name=?1", params![name]).map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::not_found(format!("no counterparty `{name}`")));
-        }
-        self.audit_mutation(&tx, "pact.unadmit", &name, json!({"removed":true}))?;
-        tx.commit().map_err(sql)?;
+        self.db.tx(|tx| {
+            let n = tx.execute("DELETE FROM counterparties WHERE name=?1", params![name])?;
+            if n == 0 {
+                return Err(RpcErr::not_found(format!("no counterparty `{name}`")));
+            }
+            self.audit_mutation(tx, "pact.unadmit", &name, json!({"removed":true}))?;
+            Ok(())
+        })?;
         Ok(json!({"name": name, "removed": true}))
     }
 
@@ -216,7 +216,7 @@ impl Core {
                 self.party_terms(key, &pact)?;
                 self.expire_due(now_ms());
                 let db = self.db.lock().unwrap();
-                let state: String = db.query_row("SELECT state FROM pacts WHERE id=?1", params![pact], |r| r.get(0)).map_err(sql)?;
+                let state: String = db.query_row("SELECT state FROM pacts WHERE id=?1", params![pact], |r| r.get(0))?;
                 let thread = thread_of(&db, &pact)?;
                 let head = thread.last().map(|(e, _)| e.n).unwrap_or(0);
                 let entries: Vec<Signed> = thread.into_iter().filter(|(e, _)| e.n > after).map(|(_, s)| s).collect();
@@ -249,27 +249,21 @@ impl Core {
     /// Store an entry from the other party and act on it. Fork evidence is
     /// committed even though the entry is refused.
     pub(in crate::core) fn receive(self: &Arc<Self>, pact: &str, entry: &Signed, by: &crate::keys::PublicKey) -> Result<Value, RpcErr> {
-        let outcome = {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            let outcome = match store_received(&tx, pact, entry, by) {
+        let outcome = self.db.tx(|tx| {
+            let outcome = match store_received(tx, pact, entry, by) {
                 Ok(outcome) => outcome,
-                // A refused fork or invalid delivery can freeze the pact with evidence.
-                Err(e) => {
-                    if e.code == "state_conflict" {
-                        tx.commit().map_err(sql)?;
-                    }
-                    return Err(e);
-                }
+                // A refused fork or invalid delivery can freeze the pact with evidence;
+                // commit the freeze before returning the conflict error.
+                Err(e) if e.code == "state_conflict" => return Ok(Err(e)),
+                Err(e) => return Err(e),
             };
             if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Duplicate) {
                 let e: Entry = serde_json::from_str(&entry.bytes)
                     .map_err(|e| RpcErr::invalid(e.to_string()))?;
-                self.apply_pact_agreement(&tx, pact, e.kind, &entry.hash, &format!("core:{}", e.by), None)?;
+                self.apply_pact_agreement(tx, pact, e.kind, &entry.hash, &format!("core:{}", e.by), None)?;
             }
-            tx.commit().map_err(sql)?;
-            outcome
-        };
+            Ok(Ok(outcome))
+        })??;
         Ok(match outcome {
             StoreOutcome::Stored => {
                 // Commit and reaction do not share one error channel: once the
@@ -307,7 +301,7 @@ impl Core {
             Kind::Agree | Kind::Decline => Ok(()),
             Kind::End => {
                 let to = if e.data["superseded_by"].is_string() { "superseded" } else { "ended" };
-                self.db.lock().unwrap().execute("UPDATE pacts SET state=?2 WHERE id=?1 AND state IN ('offered','agreed')", params![pact, to]).map_err(sql)?;
+                self.db.lock().unwrap().execute("UPDATE pacts SET state=?2 WHERE id=?1 AND state IN ('offered','agreed')", params![pact, to])?;
                 Ok(())
             }
             _ => self.on_received_more(pact, &e),
@@ -327,7 +321,7 @@ impl Core {
             Kind::Settle => self.on_settled(pact, e),
             Kind::Accept | Kind::Reject => {
                 let state = if e.kind == Kind::Accept { "accepted" } else { "rejected" };
-                self.db.lock().unwrap().execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, e.call, state]).map_err(sql)?;
+                self.db.lock().unwrap().execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, e.call, state])?;
                 Ok(())
             }
             _ => Ok(()),
@@ -345,11 +339,10 @@ impl Core {
             .lock()
             .unwrap()
             .query_row("SELECT url, key FROM peers WHERE name=?1", params![peer], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(sql)?;
+            .optional()?;
         let (url, peer_key) = pinned.ok_or_else(|| RpcErr::not_found(format!("no pinned peer `{peer}`; add it with `summonr peer add {peer} url URL key K`")))?;
         let peer_key = crate::keys::PublicKey::parse(&peer_key).map_err(RpcErr::invalid)?;
-        let me = crate::keys::load(&self.paths.config.join("core.key")).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
+        let me = crate::keys::load(&self.paths.config.join("core.key")).map_err(RpcErr::storage)?;
         let target = url.clone();
         let mut link = crate::link::SignedLink::new(me, peer_key, Box::new(move |f: &Value| crate::link::http_send(&target, f)));
         link.call(method, params).map_err(|e| RpcErr::new(&e.code, e.exit, format!("peer `{peer}` ({url}): {}", e.message)).with(e.data.clone()))

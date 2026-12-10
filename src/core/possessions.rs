@@ -40,7 +40,6 @@ impl Core {
         let started_ms = now_ms();
         let argv_json = serde_json::to_string(&req.argv)
             .map_err(|e| RpcErr::invalid(format!("invalid argv: {e}")))?;
-        let actor = audit::current_actor();
         let detail = json!({
             "familiar": req.familiar,
             "os_user": req.os_user,
@@ -48,9 +47,7 @@ impl Core {
             "unisolated": req.unisolated,
             "pid": req.pid,
         });
-        let write_res: rusqlite::Result<()> = (|| {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction()?;
+        self.db.tx(|tx| {
             tx.execute(
                 "INSERT INTO possessions (id, familiar, os_user, argv_json, unisolated, pid, started_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -64,19 +61,9 @@ impl Core {
                     started_ms,
                 ],
             )?;
-            audit::append_audit_tx(
-                &tx,
-                &self.key,
-                &actor,
-                "possession.start",
-                &id,
-                "ok",
-                &detail,
-            )?;
-            tx.commit()?;
+            self.audit_mutation(tx, "possession.start", &id, detail)?;
             Ok(())
-        })();
-        write_res.map_err(storage_error)?;
+        })?;
         Ok(json!({"id": id}))
     }
 
@@ -84,33 +71,20 @@ impl Core {
         let req: PossessionEnd =
             serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
         let ended_ms = now_ms();
-        let actor = audit::current_actor();
         let detail = json!({
             "exit_code": req.exit_code,
             "signal": req.signal,
         });
-        let updated: usize = (|| -> rusqlite::Result<usize> {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction()?;
+        let updated: usize = self.db.tx(|tx| {
             let n = tx.execute(
                 "UPDATE possessions SET ended_ms=?2, exit_code=?3, signal=?4 WHERE id=?1",
                 params![req.id, ended_ms, req.exit_code, req.signal],
             )?;
             if n == 1 {
-                audit::append_audit_tx(
-                    &tx,
-                    &self.key,
-                    &actor,
-                    "possession.end",
-                    &req.id,
-                    "ok",
-                    &detail,
-                )?;
+                self.audit_mutation(tx, "possession.end", &req.id, detail)?;
             }
-            tx.commit()?;
             Ok(n)
-        })()
-        .map_err(storage_error)?;
+        })?;
         if updated == 0 {
             return Err(RpcErr::not_found(format!(
                 "no possession `{}` found",

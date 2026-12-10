@@ -1,7 +1,6 @@
 //! Immutable, inline ritual drafts. Only an owner decision can inscribe one.
 use super::*;
 use crate::store::{Proposal, Store};
-use rusqlite::TransactionBehavior;
 
 use crate::requests::MAX_PROPOSAL_DEFINITION_BYTES;
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
@@ -110,10 +109,7 @@ impl Core {
         }
         if self.cfg.core.owner_channel == crate::util::OwnerChannel::Key
             && !self.owner_has_key()?
-            && self
-                .org_mode()
-                .map_err(|e| RpcErr::new("storage_failed", 11, e))?
-                != super::org::OrgMode::Active
+            && self.org_mode().map_err(RpcErr::storage)? != super::org::OrgMode::Active
         {
             return Err(RpcErr::new("not_authorized", 4, REVIEW_UNAVAILABLE));
         }
@@ -183,55 +179,48 @@ impl Core {
             hash: sha256_hex(canonical.as_bytes()),
             status: "pending".into(),
         };
-        let mut db = self.db.lock().unwrap();
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_error)?;
-        if let Some(prior) = Store::proposal_replay(&tx, caller, &source_hash)? {
-            return Ok(prior.summary());
-        }
-        let count: i64 = tx
-            .query_row(
+        self.db.tx_immediate(|tx| {
+            if let Some(prior) = Store::proposal_replay(tx, caller, &source_hash)? {
+                return Ok(prior.summary());
+            }
+            let count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM ritual_proposals WHERE status='pending'",
                 [],
                 |row| row.get(0),
-            )
-            .map_err(storage_error)?;
-        if count >= MAX_PENDING {
-            return Err(RpcErr::conflict(format!(
-                "the ritual proposal queue is full ({MAX_PENDING} pending proposals)"
-            )));
-        }
-        tx.execute(
-            "INSERT INTO ritual_proposals
-                (id, caller, submitter, source_hash, name, hash, source, def, review, status, created)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
-            params![
-                proposal.id,
-                caller,
-                actor,
-                source_hash,
-                proposal.name,
-                proposal.hash,
-                definition,
-                canonical,
-                review,
-                now_ms()
-            ],
-        )
-        .map_err(storage_error)?;
-        audit::append_audit_tx(
-            &tx,
-            &self.key,
-            &actor,
-            "proposal.submit",
-            &proposal.id,
-            "ok",
-            &json!({"name": proposal.name, "hash": proposal.hash}),
-        )
-        .map_err(storage_error)?;
-        tx.commit().map_err(storage_error)?;
-        Ok(proposal.summary())
+            )?;
+            if count >= MAX_PENDING {
+                return Err(RpcErr::conflict(format!(
+                    "the ritual proposal queue is full ({MAX_PENDING} pending proposals)"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO ritual_proposals
+                    (id, caller, submitter, source_hash, name, hash, source, def, review, status, created)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
+                params![
+                    proposal.id,
+                    caller,
+                    actor,
+                    source_hash,
+                    proposal.name,
+                    proposal.hash,
+                    definition,
+                    canonical,
+                    review,
+                    now_ms()
+                ],
+            )?;
+            audit::append_audit_tx(
+                tx,
+                &self.key,
+                &actor,
+                "proposal.submit",
+                &proposal.id,
+                "ok",
+                &json!({"name": proposal.name, "hash": proposal.hash}),
+            )?;
+            Ok(proposal.summary())
+        })
     }
 
     pub(super) fn proposal_list(&self, params: Value) -> Result<Value, RpcErr> {
@@ -261,164 +250,133 @@ impl Core {
     pub(super) fn proposal_decide_inner(&self, id: &str, accept: bool) -> Result<Value, RpcErr> {
         let id = id.to_string();
         let status = if accept { "accepted" } else { "rejected" };
-        let mut db = self.db.lock().unwrap();
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_error)?;
-        let (name, hash, prior, canonical, review): (String, String, String, String, String) = tx
-            .query_row(
-                "SELECT name, hash, status, def, review FROM ritual_proposals WHERE id=?1",
-                [&id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(storage_error)?
-            .ok_or_else(|| RpcErr::not_found(format!("no ritual proposal `{id}`")))?;
+        self.db.tx_immediate(|tx| {
+            let (name, hash, prior, canonical, review): (String, String, String, String, String) = tx
+                .query_row(
+                    "SELECT name, hash, status, def, review FROM ritual_proposals WHERE id=?1",
+                    [&id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| RpcErr::not_found(format!("no ritual proposal `{id}`")))?;
 
-        let mut result = Proposal {
-            id: id.clone(),
-            name: name.clone(),
-            hash: hash.clone(),
-            status: status.into(),
-        }
-        .summary();
-        if prior == status {
-            if accept {
-                let version: u32 = tx
-                    .query_row(
-                        "SELECT version FROM rituals WHERE name=?1 AND version=1 AND hash=?2",
-                        params![name, hash],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(storage_error)?
-                    .ok_or_else(|| {
-                        RpcErr::new("storage_failed", 11, "accepted proposal version is missing")
-                    })?;
-                result["version"] = json!(version);
+            let mut result = Proposal {
+                id: id.clone(),
+                name: name.clone(),
+                hash: hash.clone(),
+                status: status.into(),
             }
-            return Ok(result);
-        }
-        if prior != "pending" {
-            return Err(RpcErr::conflict(format!(
-                "ritual proposal `{id}` is already {prior}"
-            )));
-        }
+            .summary();
+            if prior == status {
+                if accept {
+                    let version: u32 = tx
+                        .query_row(
+                            "SELECT version FROM rituals WHERE name=?1 AND version=1 AND hash=?2",
+                            params![name, hash],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .ok_or_else(|| RpcErr::storage("accepted proposal version is missing"))?;
+                    result["version"] = json!(version);
+                }
+                return Ok(result);
+            }
+            if prior != "pending" {
+                return Err(RpcErr::conflict(format!(
+                    "ritual proposal `{id}` is already {prior}"
+                )));
+            }
 
-        if accept {
-            let direct_occupied: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM rituals WHERE name=?1)
-                     OR EXISTS (SELECT 1 FROM ritual_removals WHERE name=?1)
-                     OR EXISTS (SELECT 1 FROM grants WHERE ritual=?1)",
-                [&name],
-                |row| row.get(0),
-            ).map_err(storage_error)?;
-            let scope_occupied = if direct_occupied {
-                true
-            } else {
-                let mut st = tx
-                    .prepare(
+            if accept {
+                let direct_occupied: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM rituals WHERE name=?1)
+                         OR EXISTS (SELECT 1 FROM ritual_removals WHERE name=?1)
+                         OR EXISTS (SELECT 1 FROM grants WHERE ritual=?1)",
+                    [&name],
+                    |row| row.get(0),
+                )?;
+                let scope_occupied = if direct_occupied {
+                    true
+                } else {
+                    let mut st = tx.prepare(
                         "SELECT json_each.value
                          FROM principals, json_each(json_extract(principals.scope_json, '$.rituals'))
                          WHERE principals.charter_name IS NULL",
-                    )
-                    .map_err(storage_error)?;
-                let mut rows = st.query([]).map_err(storage_error)?;
-                let mut hit = false;
-                while let Some(row) = rows.next().map_err(storage_error)? {
-                    let pat: String = row.get(0).map_err(storage_error)?;
-                    if pat != "*" && crate::scope::pattern_covers(&pat, &name) {
-                        hit = true;
-                        break;
+                    )?;
+                    let mut rows = st.query([])?;
+                    let mut hit = false;
+                    while let Some(row) = rows.next()? {
+                        let pat: String = row.get(0)?;
+                        if pat != "*" && crate::scope::pattern_covers(&pat, &name) {
+                            hit = true;
+                            break;
+                        }
                     }
+                    hit
+                };
+                if direct_occupied || scope_occupied {
+                    return Err(RpcErr::conflict(format!(
+                        "cannot accept proposal for `{name}`: the name already has a saved ritual, an effaced one, or name-scoped authority"
+                    )));
                 }
-                hit
+                let def = ritual::decode_stored(&canonical)
+                    .map_err(|e| RpcErr::storage(format!("invalid stored proposal: {e}")))?;
+                let snapshot: Value = serde_json::from_str(&review)
+                    .map_err(|e| RpcErr::storage(format!("invalid stored proposal review: {e}")))?;
+                if def.ritual != name
+                    || (ritual::content_hash(&def) != hash && ritual::legacy_content_hash(&def) != hash)
+                    || sha256_hex(canonical.as_bytes()) != hash
+                {
+                    return Err(RpcErr::storage(
+                        "stored proposal does not match its name and hash",
+                    ));
+                }
+                let children = check_pins(&def, &|name, version| {
+                    Store::ritual_in(tx, name, Some(version))
+                })?;
+                let (effects, return_types, _warnings) = ritual::validate_with_return_types_cfg(
+                    &def,
+                    &|name, version| Store::ritual_in(tx, name, version).ok().flatten(),
+                    &self.cfg,
+                    self.cfg.max_depth(),
+                )
+                .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
+                if snapshot["children"] != children
+                    || snapshot["effects"] != json!(effects)
+                    || snapshot["return_types"] != json!(return_types)
+                {
+                    return Err(RpcErr::conflict(
+                        "the compiled ritual contract has changed since submission",
+                    ));
+                }
+                let version: u32 = tx.query_row(
+                    "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, 1, ?2, ?3, ?4)
+                     RETURNING version",
+                    params![name, hash, canonical, now_ms()],
+                    |row| row.get(0),
+                )?;
+                result["version"] = json!(version);
+            }
+            tx.execute(
+                "UPDATE ritual_proposals SET status=?2 WHERE id=?1",
+                params![id, status],
+            )?;
+            let action = if accept {
+                "proposal.accept"
+            } else {
+                "proposal.reject"
             };
-            if direct_occupied || scope_occupied {
-                return Err(RpcErr::conflict(format!(
-                    "cannot accept proposal for `{name}`: the name already has a saved ritual, an effaced one, or name-scoped authority"
-                )));
-            }
-            let def = ritual::decode_stored(&canonical).map_err(|e| {
-                RpcErr::new(
-                    "storage_failed",
-                    11,
-                    format!("invalid stored proposal: {e}"),
-                )
-            })?;
-            let snapshot: Value = serde_json::from_str(&review).map_err(|e| {
-                RpcErr::new(
-                    "storage_failed",
-                    11,
-                    format!("invalid stored proposal review: {e}"),
-                )
-            })?;
-            if def.ritual != name
-                || (ritual::content_hash(&def) != hash && ritual::legacy_content_hash(&def) != hash)
-                || sha256_hex(canonical.as_bytes()) != hash
-            {
-                return Err(RpcErr::new(
-                    "storage_failed",
-                    11,
-                    "stored proposal does not match its name and hash",
-                ));
-            }
-            let children = check_pins(&def, &|name, version| {
-                Store::ritual_in(&tx, name, Some(version))
-            })?;
-            let (effects, return_types, _warnings) = ritual::validate_with_return_types_cfg(
-                &def,
-                &|name, version| Store::ritual_in(&tx, name, version).ok().flatten(),
-                &self.cfg,
-                self.cfg.max_depth(),
-            )
-            .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
-            if snapshot["children"] != children
-                || snapshot["effects"] != json!(effects)
-                || snapshot["return_types"] != json!(return_types)
-            {
-                return Err(RpcErr::conflict(
-                    "the compiled ritual contract has changed since submission",
-                ));
-            }
-            let version: u32 = tx.query_row(
-                "INSERT INTO rituals (name, version, hash, def, created) VALUES (?1, 1, ?2, ?3, ?4)
-                 RETURNING version",
-                params![name, hash, canonical, now_ms()],
-                |row| row.get(0),
-            ).map_err(storage_error)?;
-            result["version"] = json!(version);
-        }
-        tx.execute(
-            "UPDATE ritual_proposals SET status=?2 WHERE id=?1",
-            params![id, status],
-        )
-        .map_err(storage_error)?;
-        let action = if accept {
-            "proposal.accept"
-        } else {
-            "proposal.reject"
-        };
-        audit::append_audit_tx(
-            &tx,
-            &self.key,
-            &audit::current_actor(),
-            action,
-            &id,
-            "ok",
-            &result,
-        )
-        .map_err(storage_error)?;
-        tx.commit().map_err(storage_error)?;
-        Ok(result)
+            self.audit_mutation(tx, action, &id, result.clone())?;
+            Ok(result)
+        })
     }
 }
 

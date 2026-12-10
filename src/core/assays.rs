@@ -549,10 +549,10 @@ impl Core {
                     RpcErr::not_found(format!("no assay trials found for series `{series_id}`"))
                 })?;
                 let arr: Value = serde_json::from_str(&raw).map_err(|e| {
-                    RpcErr::new("storage_failed", 11, format!("corrupt assay_trials for `{series_id}`: {e}"))
+                    RpcErr::storage(format!("corrupt assay_trials for `{series_id}`: {e}"))
                 })?;
                 let list = arr.as_array().ok_or_else(|| {
-                    RpcErr::new("storage_failed", 11, format!("corrupt assay_trials for `{series_id}`"))
+                    RpcErr::storage(format!("corrupt assay_trials for `{series_id}`"))
                 })?;
                 parse_inline_trials(list, label)
             }

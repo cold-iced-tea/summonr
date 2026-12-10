@@ -478,13 +478,11 @@ impl Core {
             },
         )?;
         let mut atoms = self.grant_atoms(&p)?;
-        let (hash, open_steps) = {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(storage_error)?;
-            let (_, hash, def) = Store::ritual_in(&tx, ritual, None)?
+        let (hash, open_steps) = self.db.tx(|tx| {
+            let (_, hash, def) = Store::ritual_in(tx, ritual, None)?
                 .ok_or_else(|| RpcErr::not_found(format!("no ritual `{ritual}` in the grimoire")))?;
             Self::check_grant_hash(expected_hash.or(p.expected_hash.as_deref()), &hash)?;
-            if !Self::pending_bindings(&tx, ritual, &hash)?.is_empty() {
+            if !Self::pending_bindings(tx, ritual, &hash)?.is_empty() {
                 return Err(RpcErr::conflict(format!(
                     "grants suspended after a change. Review with `allow {ritual} --confirm`."
                 )).with(json!({"current_hash": hash})));
@@ -493,7 +491,7 @@ impl Core {
             // same helper and refuse if concurrent grant changes caused drift
             // from the atoms authorized above.
             let (all_rows, effective_priors, all_have_current_row) =
-                Self::resolve_effective_grant_atoms_in(&tx, &p, Some(&hash), &mut atoms)?;
+                Self::resolve_effective_grant_atoms_in(tx, &p, Some(&hash), &mut atoms)?;
             if atoms != effective_atoms {
                 return Err(RpcErr::conflict(
                     "the ritual's grants changed while granting; retry",
@@ -527,7 +525,7 @@ impl Core {
                 return Err(RpcErr::new("not_authorized", 4, crate::presence::PRESENCE_HINT)
                     .with(json!({"presence_required": true, "method": "grant"})));
             }
-            let open_steps = open_target_steps(&tx, &def, self.cfg.max_depth())?;
+            let open_steps = open_target_steps(tx, &def, self.cfg.max_depth())?;
             if !open_steps.is_empty() && !is_pure_raise {
                 if !p.confirm {
                     return Err(RpcErr::conflict(format!(
@@ -554,26 +552,23 @@ impl Core {
                         tx.execute(
                             "DELETE FROM grants WHERE ritual=?1 AND ritual_hash IS ?2 AND grant_json=?3",
                             params![ritual, rhash, raw],
-                        )
-                        .map_err(storage_error)?;
+                        )?;
                         tx.execute(
                             "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
                             params![ritual, new_json, created, rhash],
-                        )
-                        .map_err(storage_error)?;
+                        )?;
                     }
                 }
                 if !current_existing.iter().any(|e| e.same_scope(g)) {
                     tx.execute(
                         "INSERT OR IGNORE INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
                         params![ritual, new_json, now_ms(), hash],
-                    )
-                    .map_err(storage_error)?;
+                    )?;
                 }
                 if let Some((eff_hold, _)) = eff_prior {
                     if eff_hold != g.hold {
                         self.audit_mutation(
-                            &tx,
+                            tx,
                             "grant.floor",
                             ritual,
                             json!({
@@ -586,10 +581,9 @@ impl Core {
                     }
                 }
             }
-            self.audit_mutation(&tx, "grant.add", ritual, json!({"granted": atoms, "hash": hash, "open_target_steps": open_steps}))?;
-            tx.commit().map_err(storage_error)?;
-            (hash, open_steps)
-        };
+            self.audit_mutation(tx, "grant.add", ritual, json!({"granted": atoms, "hash": hash, "open_target_steps": open_steps}))?;
+            Ok((hash, open_steps))
+        })?;
         let mut resp = json!({"ritual": ritual, "granted": atoms, "hash": hash});
         if !open_steps.is_empty() {
             resp["open_target_steps"] = json!(open_steps);
@@ -705,37 +699,37 @@ impl Core {
             }
             return Ok(resp);
         }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(storage_error)?;
-        let (_, latest_hash, latest_def) = Store::ritual_in(&tx, name, None)?
-            .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
-        Self::check_grant_hash(Some(&hash), &latest_hash)?;
-        let open_steps = open_target_steps(&tx, &latest_def, self.cfg.max_depth())?;
-        if !open_steps.is_empty() && who != principal::PrincipalId::Owner {
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                "confirming unwarded write targets requires the owner on the local unsigned socket",
-            ));
-        }
-        if Self::pending_bindings(&tx, name, &hash)? != pending {
-            return Err(RpcErr::conflict(format!(
-                "the grants changed. Review with `allow {name} --confirm` and retry."
-            )).with(json!({"current_hash": latest_hash})));
-        }
-        for grant in &grants {
-            tx.execute(
-                "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
-                params![name, serde_json::to_string(grant).unwrap_or_default(), now_ms(), hash],
-            ).map_err(storage_error)?;
-        }
-        let detail = json!({
-            "ritual": name, "hash": hash, "confirmed": grants,
-            "from_hashes": pending.iter().map(|(_, old)| old).collect::<BTreeSet<_>>(),
-            "open_target_steps": open_steps,
-        });
-        self.audit_mutation(&tx, "grant.confirm", name, detail)?;
-        tx.commit().map_err(storage_error)?;
+        let open_steps = self.db.tx(|tx| {
+            let (_, latest_hash, latest_def) = Store::ritual_in(tx, name, None)?
+                .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
+            Self::check_grant_hash(Some(&hash), &latest_hash)?;
+            let open_steps = open_target_steps(tx, &latest_def, self.cfg.max_depth())?;
+            if !open_steps.is_empty() && who != principal::PrincipalId::Owner {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    "confirming unwarded write targets requires the owner on the local unsigned socket",
+                ));
+            }
+            if Self::pending_bindings(tx, name, &hash)? != pending {
+                return Err(RpcErr::conflict(format!(
+                    "the grants changed. Review with `allow {name} --confirm` and retry."
+                )).with(json!({"current_hash": latest_hash})));
+            }
+            for grant in &grants {
+                tx.execute(
+                    "INSERT INTO grants (ritual, grant_json, created, ritual_hash) VALUES (?1, ?2, ?3, ?4)",
+                    params![name, serde_json::to_string(grant).unwrap_or_default(), now_ms(), hash],
+                )?;
+            }
+            let detail = json!({
+                "ritual": name, "hash": hash, "confirmed": grants,
+                "from_hashes": pending.iter().map(|(_, old)| old).collect::<BTreeSet<_>>(),
+                "open_target_steps": open_steps,
+            });
+            self.audit_mutation(tx, "grant.confirm", name, detail)?;
+            Ok(open_steps)
+        })?;
         let mut resp = json!({
             "ritual": name, "hash": hash, "version": version, "pending": [],
             "confirmed": grants, "effect_diff": diffs, "approved": true, "next": null,
@@ -883,41 +877,40 @@ impl Core {
                 atoms: &pre_hit,
             },
         )?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(storage_error)?;
-        let existing = Store::grant_bindings(&tx, ritual)?;
-        let (removed_all, remaining) = partition_revoked(&existing, &atoms);
-        if removal_lowers_floor(&self.cfg, &removed_all, &remaining) {
-            if who != principal::PrincipalId::Owner {
-                return Err(RpcErr::new(
-                    "not_authorized",
-                    4,
-                    "revoking an approval floor while another grant still covers the operation requires the owner on the local unsigned socket",
-                ));
+        let hit = self.db.tx(|tx| {
+            let existing = Store::grant_bindings(tx, ritual)?;
+            let (removed_all, remaining) = partition_revoked(&existing, &atoms);
+            if removal_lowers_floor(&self.cfg, &removed_all, &remaining) {
+                if who != principal::PrincipalId::Owner {
+                    return Err(RpcErr::new(
+                        "not_authorized",
+                        4,
+                        "revoking an approval floor while another grant still covers the operation requires the owner on the local unsigned socket",
+                    ));
+                }
+                if presence_skipped {
+                    return Err(RpcErr::new("not_authorized", 4, crate::presence::PRESENCE_HINT)
+                        .with(json!({"presence_required": true, "method": "revoke"})));
+                }
             }
-            if presence_skipped {
-                return Err(RpcErr::new("not_authorized", 4, crate::presence::PRESENCE_HINT)
-                    .with(json!({"presence_required": true, "method": "revoke"})));
+            // An omitted scope withdraws the capability broadly.
+            let mut seen = HashSet::new();
+            let hit: Vec<Grant> = removed_all
+                .into_iter()
+                .filter(|g| seen.insert(g.clone()))
+                .collect();
+            if hit != pre_hit {
+                return Err(RpcErr::conflict("the ritual's grants changed while revoking; retry"));
             }
-        }
-        // An omitted scope withdraws the capability broadly.
-        let mut seen = HashSet::new();
-        let hit: Vec<&Grant> = removed_all
-            .iter()
-            .filter(|g| seen.insert(*g))
-            .collect();
-        let hit_owned: Vec<Grant> = hit.iter().copied().cloned().collect();
-        if hit_owned != pre_hit {
-            return Err(RpcErr::conflict("the ritual's grants changed while revoking; retry"));
-        }
-        for g in &hit {
-            tx.execute(
-                "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2",
-                params![ritual, serde_json::to_string(g).unwrap_or_default()],
-            ).map_err(storage_error)?;
-        }
-        self.audit_mutation(&tx, "grant.revoke", ritual, json!({"revoked": hit}))?;
-        tx.commit().map_err(storage_error)?;
+            for g in &hit {
+                tx.execute(
+                    "DELETE FROM grants WHERE ritual=?1 AND grant_json=?2",
+                    params![ritual, serde_json::to_string(g).unwrap_or_default()],
+                )?;
+            }
+            self.audit_mutation(tx, "grant.revoke", ritual, json!({"revoked": hit}))?;
+            Ok(hit)
+        })?;
         Ok(json!({"ritual": ritual, "revoked": hit}))
     }
 

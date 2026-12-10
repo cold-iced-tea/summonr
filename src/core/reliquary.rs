@@ -7,10 +7,6 @@ use crate::reliquary::{
     PACK_FORMAT_V1,
 };
 
-fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
     serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
 }
@@ -121,15 +117,14 @@ impl Core {
                 params![peer],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()
-            .map_err(sql)?;
+            .optional()?;
         let Some((url, key_text)) = row else {
             return Err(RpcErr::not_found(format!(
                 "no pinned peer `{peer}`; add it with `summonr peer add {peer} url URL key K`"
             )));
         };
         let key = PublicKey::parse(&key_text)
-            .map_err(|e| RpcErr::new("storage_failed", 11, format!("peer `{peer}` key: {e}")))?;
+            .map_err(|e| RpcErr::storage(format!("peer `{peer}` key: {e}")))?;
         Ok((url, key))
     }
 
@@ -204,16 +199,14 @@ impl Core {
                     params![name, v],
                     |r| r.get(0),
                 )
-                .optional()
-                .map_err(sql)?,
+                .optional()?,
             None => db
                 .query_row(
                     "SELECT pack_json FROM reliquary_packs WHERE name=?1 ORDER BY version DESC LIMIT 1",
                     params![name],
                     |r| r.get(0),
                 )
-                .optional()
-                .map_err(sql)?,
+                .optional()?,
         };
         let Some(text) = raw else {
             return Err(RpcErr::not_found(format!(
@@ -221,7 +214,7 @@ impl Core {
             )));
         };
         serde_json::from_str(&text)
-            .map_err(|e| RpcErr::new("storage_failed", 11, format!("stored pack is damaged: {e}")))
+            .map_err(|e| RpcErr::storage(format!("stored pack is damaged: {e}")))
     }
 
     pub(super) fn reliquary_publish(&self, p: Value) -> Result<Value, RpcErr> {
@@ -306,15 +299,15 @@ impl Core {
 
     pub(super) fn reliquary_add_peer(&self, p: Value) -> Result<Value, RpcErr> {
         let p: PeerNameArgs = parse(p)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let (url, key) = Self::peer_endpoint_in(&tx, &p.peer)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO reliquary_peers (peer, added) VALUES (?1, ?2)",
-            params![p.peer, now_ms()],
-        ).map_err(sql)?;
-        self.audit_mutation(&tx, "reliquary.add_peer", &p.peer, json!({"url":url,"key_id":key.id()}))?;
-        tx.commit().map_err(sql)?;
+        let (url, key) = self.db.tx(|tx| {
+            let (url, key) = Self::peer_endpoint_in(tx, &p.peer)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO reliquary_peers (peer, added) VALUES (?1, ?2)",
+                params![p.peer, now_ms()],
+            )?;
+            self.audit_mutation(tx, "reliquary.add_peer", &p.peer, json!({"url":url,"key_id":key.id()}))?;
+            Ok((url, key))
+        })?;
         Ok(json!({
             "peer": p.peer,
             "url": url,
@@ -324,57 +317,51 @@ impl Core {
 
     pub(super) fn reliquary_remove_peer(&self, p: Value) -> Result<Value, RpcErr> {
         let p: PeerNameArgs = parse(p)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let n = tx
-            .execute("DELETE FROM reliquary_peers WHERE peer=?1", params![p.peer])
-            .map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::not_found(format!(
-                "peer `{}` is not in the reliquary list",
-                p.peer
-            )));
-        }
-        self.audit_mutation(&tx, "reliquary.remove_peer", &p.peer, json!({"removed":true}))?;
-        tx.commit().map_err(sql)?;
+        self.db.tx(|tx| {
+            let n = tx.execute("DELETE FROM reliquary_peers WHERE peer=?1", params![p.peer])?;
+            if n == 0 {
+                return Err(RpcErr::not_found(format!(
+                    "peer `{}` is not in the reliquary list",
+                    p.peer
+                )));
+            }
+            self.audit_mutation(tx, "reliquary.remove_peer", &p.peer, json!({"removed":true}))?;
+            Ok(())
+        })?;
         Ok(json!({"removed": p.peer}))
     }
 
     pub(super) fn reliquary_local_catalog(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare(
-                "SELECT name, version, hash, author_key, pack_json, created, retracted
-                 FROM reliquary_packs ORDER BY name, version DESC",
-            )
-            .map_err(sql)?;
-        let rows = st
-            .query_map([], |r| {
-                let pack_json: String = r.get(4)?;
-                let parsed: Option<SignedPack> = serde_json::from_str(&pack_json).ok();
-                let (desc, children, evidence) = parsed
-                    .map(|p| {
-                        (
-                            p.manifest.description,
-                            p.manifest.children.len(),
-                            p.manifest.evidence.len(),
-                        )
-                    })
-                    .unwrap_or_default();
-                Ok(json!({
-                    "name": r.get::<_, String>(0)?,
-                    "version": r.get::<_, u32>(1)?,
-                    "hash": r.get::<_, String>(2)?,
-                    "author_key": r.get::<_, String>(3)?,
-                    "description": desc,
-                    "children": children,
-                    "evidence": evidence,
-                    "created": r.get::<_, i64>(5)?,
-                    "retracted": r.get::<_, Option<String>>(6)?,
-                }))
-            })
-            .map_err(sql)?;
-        let items: Vec<Value> = rows.collect::<Result<_, _>>().map_err(sql)?;
+        let mut st = db.prepare(
+            "SELECT name, version, hash, author_key, pack_json, created, retracted
+             FROM reliquary_packs ORDER BY name, version DESC",
+        )?;
+        let rows = st.query_map([], |r| {
+            let pack_json: String = r.get(4)?;
+            let parsed: Option<SignedPack> = serde_json::from_str(&pack_json).ok();
+            let (desc, children, evidence) = parsed
+                .map(|p| {
+                    (
+                        p.manifest.description,
+                        p.manifest.children.len(),
+                        p.manifest.evidence.len(),
+                    )
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "name": r.get::<_, String>(0)?,
+                "version": r.get::<_, u32>(1)?,
+                "hash": r.get::<_, String>(2)?,
+                "author_key": r.get::<_, String>(3)?,
+                "description": desc,
+                "children": children,
+                "evidence": evidence,
+                "created": r.get::<_, i64>(5)?,
+                "retracted": r.get::<_, Option<String>>(6)?,
+            }))
+        })?;
+        let items: Vec<Value> = rows.collect::<Result<_, _>>()?;
         Ok(Value::Array(items))
     }
 
@@ -384,16 +371,12 @@ impl Core {
             None => {
                 let packs = self.reliquary_local_catalog()?;
                 let db = self.db.lock().unwrap();
-                let mut st = db
-                    .prepare("SELECT peer, added FROM reliquary_peers ORDER BY peer")
-                    .map_err(sql)?;
+                let mut st = db.prepare("SELECT peer, added FROM reliquary_peers ORDER BY peer")?;
                 let peers: Vec<Value> = st
                     .query_map([], |r| {
                         Ok(json!({"peer": r.get::<_, String>(0)?, "added": r.get::<_, i64>(1)?}))
-                    })
-                    .map_err(sql)?
-                    .collect::<Result<_, _>>()
-                    .map_err(sql)?;
+                    })?
+                    .collect::<Result<_, _>>()?;
                 Ok(json!({"packs": packs, "peers": peers}))
             }
             Some(peer) => {

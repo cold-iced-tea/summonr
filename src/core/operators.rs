@@ -33,10 +33,6 @@ fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, RpcErr> {
     serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))
 }
 
-fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 fn resolve_parent_id(parent: Option<&str>) -> Result<PrincipalId, RpcErr> {
     match parent {
         None | Some("" | "owner" | "root") => Ok(PrincipalId::Owner),
@@ -59,16 +55,12 @@ fn resolve_parent_id(parent: Option<&str>) -> Result<PrincipalId, RpcErr> {
 impl Core {
     fn operator_exists(&self, name: &str, key_id: &str) -> Result<bool, RpcErr> {
         let id = format!("operator:{name}");
-        self.db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
-                params![id, key_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)
-            .map_err(sql)
+        let n: i64 = self.db.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM principals WHERE id=?1 OR (?2 != '' AND key_id=?2)",
+            params![id, key_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     fn validate_operator_creation(
@@ -126,7 +118,7 @@ impl Core {
                 ));
             }
             Err(e) => {
-                return Err(RpcErr::new("storage_failed", 11, e));
+                return Err(RpcErr::storage(e));
             }
         }
         let NewOp {
@@ -153,12 +145,11 @@ impl Core {
         let k = keys::generate();
         let pubkey = k.public();
         let tmp = dir.join(format!(".{name}.key.{}", new_id("tmp")));
-        keys::save_new(&tmp, &k).map_err(|e| RpcErr::new("storage_failed", 11, e))?;
-        let registered = (|| {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
+        keys::save_new(&tmp, &k).map_err(RpcErr::storage)?;
+        let mut linked = false;
+        let registered = self.db.tx(|tx| {
             self.insert_operator(
-                &tx,
+                tx,
                 &name,
                 &template,
                 &parent_id,
@@ -168,18 +159,14 @@ impl Core {
                 "operator.new",
             )?;
             std::fs::hard_link(&tmp, &file).map_err(|e| {
-                RpcErr::new(
-                    "storage_failed",
-                    11,
-                    format!("cannot place key file {}: {e}", file.display()),
-                )
+                RpcErr::storage(format!("cannot place key file {}: {e}", file.display()))
             })?;
-            if let Err(e) = tx.commit() {
-                let _ = std::fs::remove_file(&file);
-                return Err(sql(e));
-            }
+            linked = true;
             Ok(())
-        })();
+        });
+        if registered.is_err() && linked {
+            let _ = std::fs::remove_file(&file);
+        }
         let _ = std::fs::remove_file(&tmp);
         registered?;
         self.invalidate_principal_cache();
@@ -202,7 +189,7 @@ impl Core {
                 ));
             }
             Err(e) => {
-                return Err(RpcErr::new("storage_failed", 11, e));
+                return Err(RpcErr::storage(e));
             }
         }
         let AddOp {
@@ -220,20 +207,18 @@ impl Core {
                 "an operator named `{name}` or with this key already exists"
             )));
         }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        self.insert_operator(
-            &tx,
-            &name,
-            &template,
-            &parent_id,
-            scope,
-            local_scope,
-            &pubkey,
-            "operator.add",
-        )?;
-        tx.commit().map_err(sql)?;
-        drop(db);
+        self.db.tx(|tx| {
+            self.insert_operator(
+                tx,
+                &name,
+                &template,
+                &parent_id,
+                scope,
+                local_scope,
+                &pubkey,
+                "operator.add",
+            )
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({
             "name": name,
@@ -260,13 +245,11 @@ impl Core {
             return Err(RpcErr::conflict(reason));
         }
         let id = format!("operator:{name}");
-        let exists: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM principals WHERE id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(sql)?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM principals WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )?;
         if exists > 0 {
             return Err(RpcErr::conflict(format!(
                 "an operator named `{name}` already exists; names are never reused"
@@ -300,12 +283,10 @@ impl Core {
 
     pub(super) fn operator_list(&self) -> Result<Value, RpcErr> {
         let db = self.db.lock().unwrap();
-        let mut st = db
-            .prepare(
-                "SELECT id, template, parent, key, key_id, created, revoked, charter_name
-                 FROM principals WHERE kind='operator' ORDER BY id",
-            )
-            .map_err(sql)?;
+        let mut st = db.prepare(
+            "SELECT id, template, parent, key, key_id, created, revoked, charter_name
+             FROM principals WHERE kind='operator' ORDER BY id",
+        )?;
         let rows: Vec<Value> = st
             .query_map([], |r| {
                 let id: String = r.get(0)?;
@@ -325,30 +306,25 @@ impl Core {
                     "revoked": r.get::<_, Option<i64>>(6)?,
                     "charter": charter,
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            })?
+            .collect::<Result<_, _>>()?;
         Ok(Value::Array(rows))
     }
 
     pub(super) fn operator_revoke(&self, p: Value) -> Result<Value, RpcErr> {
         let NamedOp { name } = parse(p)?;
         let id = format!("operator:{name}");
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let n = tx
-            .execute(
+        self.db.tx(|tx| {
+            let n = tx.execute(
                 "UPDATE principals SET revoked=?2 WHERE id=?1 AND kind='operator' AND revoked IS NULL",
                 params![id, now_ms()],
-            )
-            .map_err(sql)?;
-        if n == 0 {
-            return Err(RpcErr::not_found(format!("no active operator `{name}`")));
-        }
-        self.audit_mutation(&tx, "operator.revoke", &name, json!({"revoked": true}))?;
-        tx.commit().map_err(sql)?;
-        drop(db);
+            )?;
+            if n == 0 {
+                return Err(RpcErr::not_found(format!("no active operator `{name}`")));
+            }
+            self.audit_mutation(tx, "operator.revoke", &name, json!({"revoked": true}))?;
+            Ok(())
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({"name": name, "revoked": true}))
     }

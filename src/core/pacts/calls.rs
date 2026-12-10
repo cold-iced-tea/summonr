@@ -97,13 +97,13 @@ fn read_usage(raw: Option<String>) -> Result<PactUsage, RpcErr> {
     // Older delivered refusals stored JSON null for usage.
     raw.as_deref().map(serde_json::from_str::<Option<PactUsage>>).transpose()
         .map(|usage| usage.flatten().unwrap_or_default())
-        .map_err(|e| RpcErr::new("storage_failed", 11, format!("invalid stored pact usage: {e}")))
+        .map_err(|e| RpcErr::storage(format!("invalid stored pact usage: {e}")))
 }
 
 /// Usage counted so far under a pact, from recorded calls.
 pub(super) fn used(conn: &rusqlite::Connection, pact: &str) -> Result<(u64, u64, u64, u64, u64), RpcErr> {
-    let mut q = conn.prepare("SELECT usage FROM pact_calls WHERE pact=?1").map_err(sql)?;
-    let rows = q.query_map(params![pact], |r| r.get::<_, Option<String>>(0)).map_err(sql)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?;
+    let mut q = conn.prepare("SELECT usage FROM pact_calls WHERE pact=?1")?;
+    let rows = q.query_map(params![pact], |r| r.get::<_, Option<String>>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let (mut calls, mut requests, mut tokens, mut tool_calls, mut cost_microusd) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for u in rows {
         calls = calls.saturating_add(1);
@@ -185,8 +185,7 @@ impl Core {
                 .lock()
                 .unwrap()
                 .query_row("SELECT call FROM pact_calls WHERE pact=?1 AND asked_by=?2 AND idem=?3", params![row.id, asked_by, key], |r| r.get(0))
-                .optional()
-                .map_err(sql)?;
+                .optional()?;
             if let Some(call) = prior {
                 return Ok(json!({"pact": row.name, "call": call, "reused": true}));
             }
@@ -196,13 +195,12 @@ impl Core {
             if let Some(why) = over_totals(&t, used(&db, &row.id)?) {
                 return Err(RpcErr::new("exhausted", 10, why));
             }
-            let call: i64 = db.query_row("SELECT COALESCE(MAX(call), 0) + 1 FROM pact_calls WHERE pact=?1", params![row.id], |r| r.get(0)).map_err(sql)?;
+            let call: i64 = db.query_row("SELECT COALESCE(MAX(call), 0) + 1 FROM pact_calls WHERE pact=?1", params![row.id], |r| r.get(0))?;
             let deadline = now_ms().saturating_add(crate::util::parse_duration(&t.ceilings.deadline).unwrap_or(0).min(i64::MAX as u64) as i64);
             db.execute(
                 "INSERT INTO pact_calls (pact, call, state, asked_by, deadline, idem) VALUES (?1, ?2, 'sent', ?3, ?4, ?5)",
                 params![row.id, call, asked_by, deadline, idempotency_key],
-            )
-            .map_err(sql)?;
+            )?;
             call
         };
         let data = json!({"inputs": args, "idempotency_key": idempotency_key, "asked_by": asked_by});
@@ -210,7 +208,7 @@ impl Core {
             Ok(_) => Ok(json!({"pact": row.name, "call": call, "state": "sent"})),
             Err(e) if e.exit == 8 => Ok(json!({"pact": row.name, "call": call, "state": "queued", "note": e.message})),
             Err(e) => {
-                self.db.lock().unwrap().execute("DELETE FROM pact_calls WHERE pact=?1 AND call=?2", params![row.id, call]).map_err(sql)?;
+                self.db.lock().unwrap().execute("DELETE FROM pact_calls WHERE pact=?1 AND call=?2", params![row.id, call])?;
                 Err(e)
             }
         }
@@ -231,8 +229,7 @@ impl Core {
                 .lock()
                 .unwrap()
                 .query_row("SELECT state, asked_by, run FROM pact_calls WHERE pact=?1 AND call=?2", params![row.id, call], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()
-                .map_err(sql)?;
+                .optional()?;
             let Some((state, asked_by, run)) = status.filter(|(_, by, _)| {
                 if self.can_see_all(&who) {
                     true
@@ -264,23 +261,23 @@ impl Core {
         if row.side != "callee" {
             return Err(RpcErr::invalid("only the callee sets local limits; the caller's limits are the pact's"));
         }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let t = terms_of(&tx, &row.id)?;
-        let per = &t.ceilings.per_call;
-        let looser = |mine: Option<u64>, theirs: Option<u64>| matches!((mine, theirs), (Some(m), Some(p)) if m > p);
-        if looser(limits.tool_calls, per.tool_calls)
-            || looser(limits.items, per.items)
-            || looser(limits.requests, per.requests)
-            || looser(limits.tokens, per.tokens)
-            || looser(limits.time_ms().map_err(RpcErr::invalid)?, per.time_ms().map_err(RpcErr::invalid)?)
-            || looser(limits.cost_microusd().map_err(RpcErr::invalid)?, per.cost_microusd().map_err(RpcErr::invalid)?)
-        {
-            return Err(RpcErr::invalid("local limits may only tighten the pact's per-call ceilings; loosening needs a revised pact"));
-        }
-        tx.execute("UPDATE pacts SET local_limits=?2 WHERE id=?1", params![row.id, serde_json::to_string(&limits).unwrap()]).map_err(sql)?;
-        self.audit_mutation(&tx, "pact.limit", &row.id, json!({"limits":limits}))?;
-        tx.commit().map_err(sql)?;
+        self.db.tx(|tx| {
+            let t = terms_of(tx, &row.id)?;
+            let per = &t.ceilings.per_call;
+            let looser = |mine: Option<u64>, theirs: Option<u64>| matches!((mine, theirs), (Some(m), Some(p)) if m > p);
+            if looser(limits.tool_calls, per.tool_calls)
+                || looser(limits.items, per.items)
+                || looser(limits.requests, per.requests)
+                || looser(limits.tokens, per.tokens)
+                || looser(limits.time_ms().map_err(RpcErr::invalid)?, per.time_ms().map_err(RpcErr::invalid)?)
+                || looser(limits.cost_microusd().map_err(RpcErr::invalid)?, per.cost_microusd().map_err(RpcErr::invalid)?)
+            {
+                return Err(RpcErr::invalid("local limits may only tighten the pact's per-call ceilings; loosening needs a revised pact"));
+            }
+            tx.execute("UPDATE pacts SET local_limits=?2 WHERE id=?1", params![row.id, serde_json::to_string(&limits).unwrap()])?;
+            self.audit_mutation(tx, "pact.limit", &row.id, json!({"limits":limits}))?;
+            Ok(())
+        })?;
         Ok(json!({"pact": row.name, "limits": limits}))
     }
 
@@ -288,15 +285,14 @@ impl Core {
     pub(in crate::core) fn deliver(self: &Arc<Self>, pact: &str, call: i64, data: Value) -> Result<(), RpcErr> {
         let usage = data.get("usage").map(Value::to_string);
         let closed = data["outcome"] != "returned" && data["held"].as_array().is_none_or(std::vec::Vec::is_empty);
-        let s = {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            let s = append_own(&tx, &self.key, pact, Kind::Deliver, Some(call), data)?;
-            tx.execute("UPDATE pact_calls SET state=?3, usage=COALESCE(?4,usage) WHERE pact=?1 AND call=?2",
-                params![pact, call, if closed { "closed" } else { "delivered" }, usage]).map_err(sql)?;
-            tx.commit().map_err(sql)?;
-            s
-        };
+        let s = self.db.tx(|tx| {
+            let s = append_own(tx, &self.key, pact, Kind::Deliver, Some(call), data)?;
+            tx.execute(
+                "UPDATE pact_calls SET state=?3, usage=COALESCE(?4,usage) WHERE pact=?1 AND call=?2",
+                params![pact, call, if closed { "closed" } else { "delivered" }, usage],
+            )?;
+            Ok(s)
+        })?;
         self.push_to_peers_async(pact, s);
         Ok(())
     }
@@ -305,21 +301,23 @@ impl Core {
     pub(super) fn start_call(self: &Arc<Self>, pact: &str, e: &Entry) -> Result<(), RpcErr> {
         let call = e.call.ok_or_else(|| RpcErr::invalid("a call entry needs a call number"))?;
         let row = self.pact_row(pact)?;
-        let (t, limits, agreed_by) = {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            let t = terms_of(&tx, pact)?;
+        let Some((t, limits, agreed_by)) = self.db.tx(|tx| {
+            let t = terms_of(tx, pact)?;
             let (state, raw_limits, agreed_by) = tx.query_row(
                 "SELECT state, local_limits, agreed_by FROM pacts WHERE id=?1",
-                [pact], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
-            ).map_err(sql)?;
-            let so_far = used(&tx, pact)?;
-            let in_flight = limited_totals(&t.ceilings.total) && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pact_calls WHERE pact=?1 AND state='running')",
-                [pact], |r| r.get::<_, bool>(0),
-            ).map_err(sql)?;
+                [pact],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            )?;
+            let so_far = used(tx, pact)?;
+            let in_flight = limited_totals(&t.ceilings.total)
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pact_calls WHERE pact=?1 AND state='running')",
+                    [pact],
+                    |r| r.get::<_, bool>(0),
+                )?;
             let deadline = now_ms().saturating_add(
-                crate::util::parse_duration(&t.ceilings.deadline).map_err(RpcErr::invalid)?
+                crate::util::parse_duration(&t.ceilings.deadline)
+                    .map_err(RpcErr::invalid)?
                     .min(i64::MAX as u64) as i64,
             );
             let limits = if state != "agreed" {
@@ -330,34 +328,43 @@ impl Core {
                 Err("another in-flight call is using the pact's shared resource budget".into())
             } else if let Some(why) = over_totals(&t, so_far) {
                 Err(why)
-            } else if let Some(k) = e.data["inputs"].as_object().into_iter()
-                .flat_map(|inputs| inputs.keys()).find(|k| !t.inputs.contains(k))
+            } else if let Some(k) = e.data["inputs"]
+                .as_object()
+                .into_iter()
+                .flat_map(|inputs| inputs.keys())
+                .find(|k| !t.inputs.contains(k))
             {
                 Err(format!("input `{k}` is not one this pact lets a call give"))
             } else {
-                local_limits(raw_limits).map_err(|e| format!("invalid local limits: {e}")).and_then(|local| {
-                    let per_call = stricter(&t.ceilings.per_call, &local)?;
-                    stricter(&per_call, &remaining_mana(&t.ceilings.total, so_far))
-                })
+                local_limits(raw_limits)
+                    .map_err(|e| format!("invalid local limits: {e}"))
+                    .and_then(|local| {
+                        let per_call = stricter(&t.ceilings.per_call, &local)?;
+                        stricter(&per_call, &remaining_mana(&t.ceilings.total, so_far))
+                    })
             };
             // Keep the budget reserved until the signed delivery commits. If
             // the run is interrupted, the reserved shares cover unknown usage.
-            let reservation = limits.as_ref().ok().filter(|_| limited_totals(&t.ceilings.total))
-                .map(|limits| json!({
-                    "requests": limits.requests.filter(|_| t.ceilings.total.requests.is_some()),
-                    "tokens": limits.tokens.filter(|_| t.ceilings.total.tokens.is_some()),
-                    "tool_calls": limits.tool_calls.filter(|_| t.ceilings.total.tool_calls.is_some()),
-                    "cost_microusd": limits.cost_microusd().ok().flatten().filter(|_| t.ceilings.total.cost.is_some()),
-                }).to_string());
+            let reservation = limits
+                .as_ref()
+                .ok()
+                .filter(|_| limited_totals(&t.ceilings.total))
+                .map(|limits| {
+                    json!({
+                        "requests": limits.requests.filter(|_| t.ceilings.total.requests.is_some()),
+                        "tokens": limits.tokens.filter(|_| t.ceilings.total.tokens.is_some()),
+                        "tool_calls": limits.tool_calls.filter(|_| t.ceilings.total.tool_calls.is_some()),
+                        "cost_microusd": limits.cost_microusd().ok().flatten().filter(|_| t.ceilings.total.cost.is_some()),
+                    })
+                    .to_string()
+                });
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO pact_calls (pact, call, state, asked_by, deadline, usage) VALUES (?1, ?2, 'running', ?3, ?4, ?5)",
                 params![pact, call, e.data["asked_by"].as_str(), deadline, reservation],
-            ).map_err(sql)?;
-            tx.commit().map_err(sql)?;
-            if inserted == 0 {
-                return Ok(());
-            }
-            (t, limits, agreed_by)
+            )?;
+            Ok((inserted > 0).then_some((t, limits, agreed_by)))
+        })? else {
+            return Ok(());
         };
         let limits = match limits {
             Ok(limits) => limits,
@@ -378,8 +385,7 @@ impl Core {
             .lock()
             .unwrap()
             .query_row("SELECT version FROM rituals WHERE name=?1 AND hash=?2", params![t.ritual.name, t.ritual.hash], |r| r.get(0))
-            .optional()
-            .map_err(sql)?;
+            .optional()?;
         let Some(version) = version else {
             return self.deliver(pact, call, json!({"outcome": "refused", "error": "the pinned ritual version is no longer saved here", "usage": {}}));
         };
@@ -406,8 +412,7 @@ impl Core {
                 self.db
                     .lock()
                     .unwrap()
-                    .execute("UPDATE pact_calls SET run=?3 WHERE pact=?1 AND call=?2", params![pact, call, out["summon"].as_str()])
-                    .map_err(sql)?;
+                    .execute("UPDATE pact_calls SET run=?3 WHERE pact=?1 AND call=?2", params![pact, call, out["summon"].as_str()])?;
                 Ok(())
             }
             Err(err) => self.deliver(pact, call, json!({"outcome":"refused","error":err.message,"usage":{}})),
@@ -471,8 +476,7 @@ impl Core {
                 params![petition],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .optional()
-            .map_err(sql)?;
+            .optional()?;
         Ok(match row {
             Some((Some(pact), Some(call), needs_callee, needs_caller)) => {
                 Some(PactPart { pact, call, needs_callee, needs_caller })
@@ -488,7 +492,7 @@ impl Core {
         let permit = e.data["permit"].as_bool().unwrap_or(false);
         let part = self.pact_part(&id)?;
         let ours = part.as_ref().is_some_and(|p| p.pact == pact && Some(p.call) == e.call && p.needs_caller);
-        let status: Option<String> = self.db.lock().unwrap().query_row("SELECT status FROM petitions WHERE id=?1", params![id], |r| r.get(0)).optional().map_err(sql)?;
+        let status: Option<String> = self.db.lock().unwrap().query_row("SELECT status FROM petitions WHERE id=?1", params![id], |r| r.get(0)).optional()?;
         if !ours || status.as_deref() != Some("pending") {
             // Too late (expired or already decided) or not this pact's: the
             // decision stays on the thread, and nothing is done.
@@ -509,8 +513,7 @@ impl Core {
             .db
             .lock()
             .unwrap()
-            .execute("UPDATE petitions SET status='executing' WHERE id=?1 AND status='pending'", params![pet.id])
-            .map_err(sql)?;
+            .execute("UPDATE petitions SET status='executing' WHERE id=?1 AND status='pending'", params![pet.id])?;
         if n != 1 {
             return Err(RpcErr::conflict("petition already claimed; nothing was decided"));
         }
@@ -519,7 +522,7 @@ impl Core {
             Ok(s) => json!({"sent": s.hash}),
             Err(e) if e.exit == 8 => json!({"queued": e.message}),
             Err(e) => {
-                self.db.lock().unwrap().execute("UPDATE petitions SET status='pending' WHERE id=?1", params![pet.id]).map_err(sql)?;
+                self.db.lock().unwrap().execute("UPDATE petitions SET status='pending' WHERE id=?1", params![pet.id])?;
                 return Err(e);
             }
         };
@@ -527,61 +530,64 @@ impl Core {
         self.db
             .lock()
             .unwrap()
-            .execute("UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1", params![pet.id, status, now_ms(), sent.to_string()])
-            .map_err(sql)?;
+            .execute("UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1", params![pet.id, status, now_ms(), sent.to_string()])?;
         Ok(json!({"id": pet.id, "status": status, "operation": pet.operation, "arguments": pet.arguments, "result": sent}))
     }
 
     /// Callee: once a pact petition is final, sign a settle entry for it.
     pub(in crate::core) fn settle_if_pact(&self, petition: &str) -> Result<(), RpcErr> {
         let Some(part) = self.pact_part(petition)? else { return Ok(()) };
-        let (status, result): (String, Option<String>) =
-            self.db.lock().unwrap().query_row("SELECT status, result FROM petitions WHERE id=?1", params![petition], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql)?;
+        let (status, result): (String, Option<String>) = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT status, result FROM petitions WHERE id=?1", params![petition], |r| Ok((r.get(0)?, r.get(1)?)))?;
         if matches!(status.as_str(), "pending" | "executing") {
             return Ok(());
         }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let delivered: i64 = tx
-            .query_row(
+        self.db.tx(|tx| {
+            let delivered: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM pact_entries WHERE pact=?1 AND json_extract(bytes, '$.kind')='deliver' AND json_extract(bytes, '$.call')=?2",
                 params![part.pact, part.call],
                 |r| r.get(0),
-            )
-            .map_err(sql)?;
-        if delivered == 0 {
-            return Ok(());
-        }
-        let already: i64 = tx
-            .query_row(
+            )?;
+            if delivered == 0 {
+                return Ok(());
+            }
+            let already: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM pact_entries WHERE pact=?1 AND json_extract(bytes, '$.kind')='settle' AND json_extract(bytes, '$.call')=?2 AND json_extract(bytes, '$.data.petition')=?3",
                 params![part.pact, part.call, petition],
                 |r| r.get(0),
-            )
-            .map_err(sql)?;
-        if already > 0 {
-            return Ok(());
-        }
-        let data = json!({"petition": petition, "state": status, "result_fp": sha256_hex(result.unwrap_or_default().as_bytes())});
-        append_own(&tx, &self.key, &part.pact, Kind::Settle, Some(part.call), data)?;
-        let open: i64 = tx
-            .query_row("SELECT COUNT(*) FROM petitions WHERE pact=?1 AND pact_call=?2 AND status IN ('pending','executing')", params![part.pact, part.call], |r| r.get(0))
-            .map_err(sql)?;
-        if open == 0 {
-            let unapplied: i64 = tx
-                .query_row("SELECT COUNT(*) FROM petitions WHERE pact=?1 AND pact_call=?2 AND status != 'applied'", params![part.pact, part.call], |r| r.get(0))
-                .map_err(sql)?;
-            let returned: i64 = tx
-                .query_row(
+            )?;
+            if already > 0 {
+                return Ok(());
+            }
+            let data = json!({"petition": petition, "state": status, "result_fp": sha256_hex(result.unwrap_or_default().as_bytes())});
+            append_own(tx, &self.key, &part.pact, Kind::Settle, Some(part.call), data)?;
+            let open: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM petitions WHERE pact=?1 AND pact_call=?2 AND status IN ('pending','executing')",
+                params![part.pact, part.call],
+                |r| r.get(0),
+            )?;
+            if open == 0 {
+                let unapplied: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM petitions WHERE pact=?1 AND pact_call=?2 AND status != 'applied'",
+                    params![part.pact, part.call],
+                    |r| r.get(0),
+                )?;
+                let returned: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM pact_entries WHERE pact=?1 AND json_extract(bytes, '$.kind')='deliver' AND json_extract(bytes, '$.call')=?2 AND json_extract(bytes, '$.data.outcome')='returned'",
                     params![part.pact, part.call],
                     |r| r.get(0),
-                )
-                .map_err(sql)?;
-            let next_state = if unapplied == 0 && returned > 0 { "settled" } else { "closed" };
-            tx.execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2 AND state='delivered'", params![part.pact, part.call, next_state]).map_err(sql)?;
-        }
-        tx.commit().map_err(sql)
+                )?;
+                let next_state = if unapplied == 0 && returned > 0 { "settled" } else { "closed" };
+                tx.execute(
+                    "UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2 AND state='delivered'",
+                    params![part.pact, part.call, next_state],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Callee: any pending pact petition past its call deadline expires; nothing is performed.
@@ -619,9 +625,9 @@ impl Core {
                  JOIN pacts p ON p.id=c.pact
                  LEFT JOIN invocations i ON i.caller='pact:' || p.name AND i.key='pact:' || c.pact || ':' || c.call
                  WHERE p.side='callee' AND c.state='running'"
-            ).map_err(sql)?;
-            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))).map_err(sql)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+            )?;
+            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (pact, call, run) in pending {
             if let Some(run) = run {
@@ -661,8 +667,7 @@ impl Core {
                 "SELECT COUNT(*) FROM pact_entries WHERE pact=?1 AND by=?2 AND json_extract(bytes, '$.kind')='deliver' AND json_extract(bytes, '$.call')=?3",
                 params![pact, self.key.public().id(), call],
                 |r| r.get(0),
-            )
-            .map_err(sql)?;
+            )?;
         if delivered > 0 {
             return Ok(());
         }
@@ -675,31 +680,29 @@ impl Core {
                 "SELECT outcome, result, error, requests, tokens, tool_calls, cost_microusd FROM summons WHERE id=?1",
                 params![run],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-            )
-            .map_err(sql)?;
+            )?;
         let epitaph: Option<(String, String, String)> =
-            self.db.lock().unwrap().query_row("SELECT link, body, sig FROM epitaphs WHERE run=?1", params![run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(sql)?;
+            self.db.lock().unwrap().query_row("SELECT link, body, sig FROM epitaphs WHERE run=?1", params![run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         let held: Vec<Value> = {
             let db = self.db.lock().unwrap();
-            let mut q = db
-                .prepare("SELECT id, step, operation, arguments, needs_callee, needs_caller, digest, unbound FROM petitions WHERE pact=?1 AND pact_call=?2 ORDER BY created")
-                .map_err(sql)?;
-            let rows = q
-                .query_map(params![pact, call], |r| {
-                    let digest: Option<String> = r.get(6)?;
-                    Ok(json!({"petition": r.get::<_, String>(0)?, "step": r.get::<_, String>(1)?, "operation": r.get::<_, String>(2)?,
-                        "arguments": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_default(),
-                        "needs_callee": r.get::<_, bool>(4)?, "needs_caller": r.get::<_, bool>(5)?,
-                        "digest": digest, "unbound": digest.is_none(), "requires_unbound": digest.is_none() && !r.get::<_, bool>(7)?}))
-                })
-                .map_err(sql)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+            let mut q = db.prepare(
+                "SELECT id, step, operation, arguments, needs_callee, needs_caller, digest, unbound FROM petitions WHERE pact=?1 AND pact_call=?2 ORDER BY created",
+            )?;
+            let rows = q.query_map(params![pact, call], |r| {
+                let digest: Option<String> = r.get(6)?;
+                Ok(json!({"petition": r.get::<_, String>(0)?, "step": r.get::<_, String>(1)?, "operation": r.get::<_, String>(2)?,
+                    "arguments": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_default(),
+                    "needs_callee": r.get::<_, bool>(4)?, "needs_caller": r.get::<_, bool>(5)?,
+                    "digest": digest, "unbound": digest.is_none(), "requires_unbound": digest.is_none() && !r.get::<_, bool>(7)?}))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let reserved = if tool_calls.is_none() {
             let raw = self.db.lock().unwrap().query_row(
-                "SELECT usage FROM pact_calls WHERE pact=?1 AND call=?2", params![pact, call],
+                "SELECT usage FROM pact_calls WHERE pact=?1 AND call=?2",
+                params![pact, call],
                 |row| row.get::<_, Option<String>>(0),
-            ).map_err(sql)?;
+            )?;
             read_usage(raw)?
         } else {
             PactUsage::default()
@@ -748,7 +751,7 @@ impl Core {
             "delivered"
         };
         let db = self.db.lock().unwrap();
-        db.execute("UPDATE pact_calls SET state=?3, usage=?4 WHERE pact=?1 AND call=?2", params![pact, call, state, e.data["usage"].to_string()]).map_err(sql)?;
+        db.execute("UPDATE pact_calls SET state=?3, usage=?4 WHERE pact=?1 AND call=?2", params![pact, call, state, e.data["usage"].to_string()])?;
         for h in held.iter().filter(|h| h["needs_caller"] == true) {
             let args = json!({"pact": pact, "call": call, "petition": h["petition"], "step": h["step"], "operation": h["operation"], "arguments": h["arguments"],
                 "digest":h["digest"], "unbound":h["unbound"], "requires_unbound":h["requires_unbound"]});
@@ -757,8 +760,7 @@ impl Core {
                  VALUES (?1, ?2, ?3, ?4, 'pact.decide', 'write', ?5, '[]', ?6, 'pending', ?7)",
                 params![new_id("p"), format!("pact:{pact}:{call}"), row.name, h["step"].as_str().unwrap_or(""), args.to_string(),
                     json!({"pact": row.name, "call": call, "result": e.data["result"]}).to_string(), now_ms()],
-            )
-            .map_err(sql)?;
+            )?;
         }
         drop(db);
         if state == "settled" {
@@ -780,8 +782,7 @@ impl Core {
             db.execute(
                 "UPDATE petitions SET status=?3, decided=?4 WHERE operation='pact.decide' AND status='pending' AND json_extract(arguments, '$.petition')=?1 AND json_extract(arguments, '$.pact')=?2",
                 params![theirs, pact, state, now_ms()],
-            )
-            .map_err(sql)?;
+            )?;
         }
         // Settled once every held action in the delivery has a settle entry.
         let call = e.call.unwrap_or(0);
@@ -795,7 +796,7 @@ impl Core {
                 .filter(|(x, _)| x.kind == Kind::Settle && x.call == Some(call))
                 .all(|(x, _)| x.data["state"] == "applied");
             let next = if returned && all_applied { "settled" } else { "closed" };
-            db.execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2 AND state IN ('delivered','awaiting_decision')", params![pact, call, next]).map_err(sql)?;
+            db.execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2 AND state IN ('delivered','awaiting_decision')", params![pact, call, next])?;
             drop(db);
             if returned && all_applied {
                 self.maybe_accept(pact, call)?;
@@ -954,8 +955,7 @@ impl Core {
             .db
             .lock()
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM petitions WHERE operation='pact.accept' AND summon=?1", params![format!("pact:{pact}:{call}")], |r| r.get(0))
-            .map_err(sql)?;
+            .query_row("SELECT COUNT(*) FROM petitions WHERE operation='pact.accept' AND summon=?1", params![format!("pact:{pact}:{call}")], |r| r.get(0))?;
         if asked > 0 {
             return Ok(());
         }
@@ -971,8 +971,7 @@ impl Core {
                 params![pact, call],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(sql)?
+            .optional()?
             .flatten();
         let caller_principal = match asked_by.as_deref() {
             Some("" | "owner") => super::principal::PrincipalId::Owner,
@@ -990,7 +989,7 @@ impl Core {
                 let state = if accept { "accepted" } else { "rejected" };
                 match self.caller_append(&row, kind, Some(call), data) {
                     Ok(_) => {
-                        self.db.lock().unwrap().execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, call, state]).map_err(sql)?;
+                        self.db.lock().unwrap().execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, call, state])?;
                         Ok(())
                     }
                     Err(e) if e.exit == 8 => Ok(()),
@@ -1006,8 +1005,7 @@ impl Core {
                          VALUES (?1, ?2, ?3, 'accept', 'pact.accept', 'write', ?4, '[]', ?5, 'pending', ?6)",
                         params![new_id("p"), format!("pact:{pact}:{call}"), row.name, json!({"pact": pact, "call": call}).to_string(),
                             json!({"pact": row.name, "call": call, "result": result, "checks": checks}).to_string(), now_ms()],
-                    )
-                    .map_err(sql)?;
+                    )?;
                 Ok(())
             }
         }
@@ -1030,7 +1028,7 @@ impl Core {
         let pact = pet.arguments["pact"].as_str().unwrap_or("").to_string();
         let call = pet.arguments["call"].as_i64().unwrap_or(0);
         let row = self.pact_row(&pact)?;
-        let n = self.db.lock().unwrap().execute("UPDATE petitions SET status='executing' WHERE id=?1 AND status='pending'", params![pet.id]).map_err(sql)?;
+        let n = self.db.lock().unwrap().execute("UPDATE petitions SET status='executing' WHERE id=?1 AND status='pending'", params![pet.id])?;
         if n != 1 {
             return Err(RpcErr::conflict("this delivery was already decided"));
         }
@@ -1040,14 +1038,14 @@ impl Core {
             Ok(s) => json!({"sent": s.hash}),
             Err(e) if e.exit == 8 => json!({"queued": e.message}),
             Err(e) => {
-                self.db.lock().unwrap().execute("UPDATE petitions SET status='pending' WHERE id=?1", params![pet.id]).map_err(sql)?;
+                self.db.lock().unwrap().execute("UPDATE petitions SET status='pending' WHERE id=?1", params![pet.id])?;
                 return Err(e);
             }
         };
         let (status, state) = if accept { ("applied", "accepted") } else { ("denied", "rejected") };
         let db = self.db.lock().unwrap();
-        db.execute("UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1", params![pet.id, status, now_ms(), sent.to_string()]).map_err(sql)?;
-        db.execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, call, state]).map_err(sql)?;
+        db.execute("UPDATE petitions SET status=?2, decided=?3, result=?4 WHERE id=?1", params![pet.id, status, now_ms(), sent.to_string()])?;
+        db.execute("UPDATE pact_calls SET state=?3 WHERE pact=?1 AND call=?2", params![pact, call, state])?;
         Ok(json!({"id": pet.id, "pact": row.name, "call": call, "status": status, "state": state, "result": sent}))
     }
 }

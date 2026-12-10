@@ -100,10 +100,6 @@ pub(crate) struct PrincipalCache {
     entries: HashMap<PrincipalId, EffectivePrincipal>,
 }
 
-fn sql(e: rusqlite::Error) -> RpcErr {
-    RpcErr::new("storage_failed", 11, e.to_string())
-}
-
 fn db_total_changes(db: &Connection) -> i64 {
     // SAFETY: `db.handle()` is valid for the duration of the borrowed `&Connection`.
     unsafe { rusqlite::ffi::sqlite3_total_changes64(db.handle()) }
@@ -139,22 +135,22 @@ pub(crate) fn principal_row_in(
     db: &Connection,
     id: &str,
 ) -> Result<Option<PrincipalRow>, RpcErr> {
-    db.query_row(
-        "SELECT id, kind, parent, key, key_id, scope_json, local_scope_json,
-                template, charter_name, custody, created, expires, revoked
-         FROM principals WHERE id=?1",
-        params![id],
-        decode_row,
-    )
-    .optional()
-    .map_err(sql)
+    Ok(db
+        .query_row(
+            "SELECT id, kind, parent, key, key_id, scope_json, local_scope_json,
+                    template, charter_name, custody, created, expires, revoked
+             FROM principals WHERE id=?1",
+            params![id],
+            decode_row,
+        )
+        .optional()?)
 }
 
 pub(crate) fn principal_upsert_in(tx: &Transaction<'_>, row: &PrincipalRow) -> Result<(), RpcErr> {
     let scope_json = serde_json::to_string(&row.scope)
-        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        .map_err(|e| RpcErr::storage(e.to_string()))?;
     let local_scope_json = serde_json::to_string(&row.local_scope)
-        .map_err(|e| RpcErr::new("storage_failed", 11, e.to_string()))?;
+        .map_err(|e| RpcErr::storage(e.to_string()))?;
     tx.execute(
         "INSERT INTO principals (
             id, kind, parent, key, key_id, scope_json, local_scope_json,
@@ -187,8 +183,7 @@ pub(crate) fn principal_upsert_in(tx: &Transaction<'_>, row: &PrincipalRow) -> R
             row.expires,
             row.revoked,
         ],
-    )
-    .map_err(sql)?;
+    )?;
     Ok(())
 }
 
@@ -206,16 +201,14 @@ pub(crate) fn key_conflict_in(
                 params![key_id, ex],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(sql)?,
+            .optional()?,
         None => db
             .query_row(
                 "SELECT kind FROM principals WHERE key_id=?1 LIMIT 1",
                 params![key_id],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(sql)?,
+            .optional()?,
     };
     if let Some(kind) = other_principal {
         return Ok(Some(match kind.as_str() {
@@ -225,25 +218,21 @@ pub(crate) fn key_conflict_in(
             _ => "that key is already registered to another principal",
         }));
     }
-    let ward: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM wards WHERE key_id=?1",
-            params![key_id],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
+    let ward: i64 = db.query_row(
+        "SELECT COUNT(*) FROM wards WHERE key_id=?1",
+        params![key_id],
+        |r| r.get(0),
+    )?;
     if ward > 0 {
         return Ok(Some(
             "that key is a ward here; one key cannot be both a ward and a principal",
         ));
     }
-    let cp: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM counterparties WHERE key_id=?1",
-            params![key_id],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
+    let cp: i64 = db.query_row(
+        "SELECT COUNT(*) FROM counterparties WHERE key_id=?1",
+        params![key_id],
+        |r| r.get(0),
+    )?;
     if cp > 0 {
         return Ok(Some(
             "that key is a pact counterparty here; one key cannot be both a counterparty and a principal",
@@ -497,8 +486,7 @@ impl Core {
                 [],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(sql)?
+            .optional()?
             .unwrap_or(false);
         Ok(has)
     }
@@ -745,18 +733,16 @@ impl Core {
         updated.scope = new_scope.clone();
         updated.local_scope = new_local.clone();
 
-        {
-            let mut db = self.db.lock().unwrap();
-            let tx = db.transaction().map_err(sql)?;
-            principal_upsert_in(&tx, &updated)?;
+        self.db.tx(|tx| {
+            principal_upsert_in(tx, &updated)?;
             self.audit_mutation(
-                &tx,
+                tx,
                 "scope.set",
                 &updated.id,
                 json!({"scope": updated.scope, "local_scope": updated.local_scope}),
             )?;
-            tx.commit().map_err(sql)?;
-        }
+            Ok(())
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({
             "principal": updated.id,
@@ -771,34 +757,24 @@ impl Core {
         let req: OwnerKeyInitReq =
             serde_json::from_value(p).map_err(|e| RpcErr::invalid(e.to_string()))?;
         let pk = PublicKey::parse(&req.key).map_err(RpcErr::invalid)?;
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
-        let Some(mut owner_row) = principal_row_in(&tx, "owner")? else {
-            return Err(RpcErr::new(
-                "storage_failed",
-                11,
-                "owner principal row missing",
-            ));
-        };
-        if owner_row.key_id.is_some() {
-            return Err(RpcErr::conflict(
-                "owner key is already initialized; refusing to overwrite",
-            ));
-        }
-        if let Some(reason) = key_conflict_in(&tx, &pk.id(), Some("owner"))? {
-            return Err(RpcErr::conflict(reason));
-        }
-        owner_row.key = Some(pk.text());
-        owner_row.key_id = Some(pk.id());
-        principal_upsert_in(&tx, &owner_row)?;
-        self.audit_mutation(
-            &tx,
-            "owner.key_init",
-            "owner",
-            json!({"id": pk.id()}),
-        )?;
-        tx.commit().map_err(sql)?;
-        drop(db);
+        self.db.tx(|tx| {
+            let Some(mut owner_row) = principal_row_in(tx, "owner")? else {
+                return Err(RpcErr::storage("owner principal row missing"));
+            };
+            if owner_row.key_id.is_some() {
+                return Err(RpcErr::conflict(
+                    "owner key is already initialized; refusing to overwrite",
+                ));
+            }
+            if let Some(reason) = key_conflict_in(tx, &pk.id(), Some("owner"))? {
+                return Err(RpcErr::conflict(reason));
+            }
+            owner_row.key = Some(pk.text());
+            owner_row.key_id = Some(pk.id());
+            principal_upsert_in(tx, &owner_row)?;
+            self.audit_mutation(tx, "owner.key_init", "owner", json!({"id": pk.id()}))?;
+            Ok(())
+        })?;
         self.invalidate_principal_cache();
         Ok(json!({
             "principal": "owner",
