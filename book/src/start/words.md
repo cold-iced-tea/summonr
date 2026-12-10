@@ -64,6 +64,7 @@ Short, grep-able names with one meaning per word. Every page in this book define
 | **exhume** (`dataset`) | Export ended runs to local JSONL with inputs, model exchanges, usage, outcomes, and review labels (`summonr dataset export`). |
 | **sweep** / **judge** / **weigh** | Experiment commands: run a parameter sweep (`experiment`), score trials (`score`), and rank/compare variants (`rank`). |
 | **attune** (`probe`) | Probe an OpenAI-compatible or Ollama provider for schema enforcement, seed determinism, and output-cap behavior. |
+| **omen** (`advisory`) | A non-blocking warning sign drawn from repository history or topology before a change lands: an untouched file that historically co-mutates with your diff (`scry dom check-diff` / `scripts/arch-check.sh`), signaling potential drift outside the files you edited. |
 
 ## Agents, workflows, and federation
 
