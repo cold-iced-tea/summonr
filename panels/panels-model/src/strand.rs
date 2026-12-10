@@ -125,8 +125,107 @@ pub struct StrandFrame {
     pub reduced_motion: bool,
     pub weight: WeightMode,
     pub fold: FoldMode,
+    /// When `Some(bead_id)`, unfolds a local ±4-bead domain around that bead into an open front arc.
+    pub focus_domain: Option<usize>,
     /// `None` when no scan is active, or `Some(0.0..=1.0)` during a `Q` scan pulse.
     pub scan: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrandDiff {
+    pub baseline_id: String,
+    pub baseline_outcome: String,
+    pub version_diff: Option<String>,
+    pub token_delta: i64,
+    pub duration_delta_ms: i64,
+    pub bead_delta: i64,
+    pub first_divergence: Option<(usize, usize, String)>,
+}
+
+pub fn diff_strands(primary: &Strand, baseline: &Strand) -> StrandDiff {
+    let version_diff = match (primary.version, baseline.version) {
+        (Some(a), Some(b)) if a != b => Some(format!("v{a} vs baseline v{b}")),
+        _ => None,
+    };
+    let token_delta = primary.total_tokens as i64 - baseline.total_tokens as i64;
+    let duration_delta_ms = primary.total_duration_ms as i64 - baseline.total_duration_ms as i64;
+    let bead_delta = primary.beads.len() as i64 - baseline.beads.len() as i64;
+
+    let mut first_divergence = None;
+    let n = primary.beads.len().min(baseline.beads.len());
+    for i in 0..n {
+        let a = &primary.beads[i];
+        let b = &baseline.beads[i];
+        if a.step != b.step {
+            first_divergence = Some((i, i, format!("step `{}` vs `{}`", a.step, b.step)));
+            break;
+        }
+        if a.failed != b.failed {
+            first_divergence = Some((
+                i,
+                i,
+                format!(
+                    "`{}` {}",
+                    a.step,
+                    if a.failed { "failed" } else { "recovered" }
+                ),
+            ));
+            break;
+        }
+        if a.waiting != b.waiting {
+            first_divergence = Some((i, i, format!("`{}` held at knot", a.step)));
+            break;
+        }
+        if a.kind != b.kind {
+            first_divergence = Some((i, i, format!("`{}` kind changed", a.step)));
+            break;
+        }
+    }
+    if first_divergence.is_none() && primary.beads.len() != baseline.beads.len() {
+        let idx_a = n.min(primary.beads.len().saturating_sub(1));
+        let idx_b = n.min(baseline.beads.len().saturating_sub(1));
+        first_divergence = Some((
+            idx_a,
+            idx_b,
+            format!("length {} vs {}", primary.beads.len(), baseline.beads.len()),
+        ));
+    }
+
+    StrandDiff {
+        baseline_id: baseline.run_id.clone(),
+        baseline_outcome: baseline.outcome.clone(),
+        version_diff,
+        token_delta,
+        duration_delta_ms,
+        bead_delta,
+        first_divergence,
+    }
+}
+
+/// Known-good returned baseline paired with `demo_strand()` for Compare (`C`).
+pub fn demo_baseline_strand() -> Strand {
+    let mut s = demo_strand();
+    s.run_id = "s-demo-6b02".into();
+    s.version = Some(1);
+    s.outcome = "returned".into();
+    s.live = false;
+    s.total_tokens = 9_820;
+    s.total_duration_ms = 7_410;
+    if let Some(knot) = s.beads.get_mut(7) {
+        knot.waiting = false;
+        knot.label = "knot · file.write_text (permitted)".into();
+    }
+    if let Some(fail) = s.beads.get_mut(8) {
+        fail.failed = false;
+        fail.simulated = false;
+        fail.label = "http.post · 200 OK".into();
+        fail.detail = "op: http.post https://hooks.example.test/intake\nstatus: 200 OK".into();
+    }
+    if let Some(tip) = s.beads.get_mut(9) {
+        tip.waiting = false;
+        tip.label = "tip · returned".into();
+    }
+    s
 }
 
 impl Strand {
@@ -792,8 +891,102 @@ fn cord_width(bead: &Bead, max_val: u64, weight: WeightMode) -> f32 {
     1.2 + frac * 3.8
 }
 
-/// Pure 3D catenary layout for the Strand of Fate.
+/// Pure 3D catenary / protein-folded layout for the Strand of Fate.
 pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> StrandScene {
+    layout_strand_shifted(strand, camera, frame, [0.0, 0.0, 0.0], 1.0, true, true)
+}
+
+/// Side-by-side 3D comparison of a primary strand against a known-good baseline,
+/// with a luminous bridge marking the exact bead where they first diverge.
+pub fn layout_strand_compare(
+    primary: &Strand,
+    baseline: &Strand,
+    diff: &StrandDiff,
+    camera: &Camera,
+    frame: &StrandFrame,
+) -> StrandScene {
+    let mut scene = layout_strand_shifted(
+        primary,
+        camera,
+        frame,
+        [0.0, -40.0, 220.0],
+        1.0,
+        true,
+        true,
+    );
+    let base_scene = layout_strand_shifted(
+        baseline,
+        camera,
+        &StrandFrame {
+            focus_domain: None,
+            scan: None,
+            ..*frame
+        },
+        [0.0, 210.0, -340.0],
+        0.55,
+        false,
+        false,
+    );
+
+    if let Some((p_id, b_id, ref reason)) = diff.first_divergence {
+        let p_centre = scene
+            .items
+            .iter()
+            .find(|it| it.target == Some(StrandTarget::Bead(p_id)))
+            .map(|it| it.centre);
+        let b_centre = base_scene
+            .items
+            .iter()
+            .find(|it| it.target == Some(StrandTarget::Bead(b_id)))
+            .map(|it| it.centre);
+        if let (Some(pc), Some(bc)) = (p_centre, b_centre) {
+            let mid = [(pc[0] + bc[0]) * 0.5, (pc[1] + bc[1]) * 0.5];
+            scene.items.push(StrandItem {
+                target: None,
+                depth: -1000.0,
+                alpha: 0.95,
+                centre: mid,
+                hit_radius: 0.0,
+                drawings: vec![
+                    Drawing::Path {
+                        points: vec![pc, bc],
+                        ink: Ink::ApricotBright,
+                        alpha: 0.9,
+                        width: 2.0,
+                        dash: Some([5.0, 4.0]),
+                    },
+                    Drawing::Text {
+                        at: [mid[0], mid[1] - 8.0],
+                        text: format!("⚡ {reason}"),
+                        ink: Ink::ApricotBright,
+                        font: Font::Mono,
+                        size: 11.0,
+                        centered: true,
+                    },
+                ],
+            });
+        }
+    }
+
+    // Add baseline items without interactive hit targets so clicks stay on the primary strand.
+    for mut item in base_scene.items {
+        item.target = None;
+        item.hit_radius = 0.0;
+        scene.items.push(item);
+    }
+    scene.items.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    scene
+}
+
+fn layout_strand_shifted(
+    strand: &Strand,
+    camera: &Camera,
+    frame: &StrandFrame,
+    shift: [f32; 3],
+    alpha_scale: f32,
+    draw_shore: bool,
+    interactive: bool,
+) -> StrandScene {
     let mut items: Vec<StrandItem> = Vec::new();
     let main_ids: Vec<usize> = strand
         .beads
@@ -814,39 +1007,49 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
         .unwrap_or(1);
 
     // 0. Subtle 3D graveyard shore grid below the strand (grounds depth & camera motion).
-    let shore_alpha = if frame.scan.is_some() { 0.12 } else { 0.24 };
-    let grid_x = [-1200.0_f32, -800.0, -400.0, 0.0, 400.0, 800.0, 1200.0];
-    let grid_z = [-900.0_f32, -600.0, -300.0, 0.0, 300.0, 600.0, 900.0];
-    let mut shore_drawings = Vec::new();
-    for &gx in &grid_x {
-        let p0 = project(camera, [gx, PLAIN_Y, -900.0], frame.w, frame.h);
-        let p1 = project(camera, [gx, PLAIN_Y, 900.0], frame.w, frame.h);
-        shore_drawings.push(Drawing::Path {
-            points: vec![[p0.x, p0.y], [p1.x, p1.y]],
-            ink: Ink::Rule,
-            alpha: 0.75,
-            width: 0.9,
-            dash: None,
+    if draw_shore {
+        let shore_alpha = if frame.scan.is_some() { 0.12 } else { 0.24 };
+        let grid_x = [-1200.0_f32, -800.0, -400.0, 0.0, 400.0, 800.0, 1200.0];
+        let grid_z = [-900.0_f32, -600.0, -300.0, 0.0, 300.0, 600.0, 900.0];
+        let mut shore_drawings = Vec::new();
+        for &gx in &grid_x {
+            let p0 = project(camera, [gx, PLAIN_Y, -900.0], frame.w, frame.h);
+            let p1 = project(camera, [gx, PLAIN_Y, 900.0], frame.w, frame.h);
+            shore_drawings.push(Drawing::Path {
+                points: vec![[p0.x, p0.y], [p1.x, p1.y]],
+                ink: Ink::Rule,
+                alpha: 0.75,
+                width: 0.9,
+                dash: None,
+            });
+        }
+        for &gz in &grid_z {
+            let p0 = project(camera, [-1200.0, PLAIN_Y, gz], frame.w, frame.h);
+            let p1 = project(camera, [1200.0, PLAIN_Y, gz], frame.w, frame.h);
+            shore_drawings.push(Drawing::Path {
+                points: vec![[p0.x, p0.y], [p1.x, p1.y]],
+                ink: Ink::Rule,
+                alpha: 0.75,
+                width: 0.9,
+                dash: None,
+            });
+        }
+        items.push(StrandItem {
+            target: None,
+            depth: 10_000.0,
+            alpha: shore_alpha,
+            centre: [frame.w * 0.5, frame.h * 0.85],
+            hit_radius: 0.0,
+            drawings: shore_drawings,
         });
     }
-    for &gz in &grid_z {
-        let p0 = project(camera, [-1200.0, PLAIN_Y, gz], frame.w, frame.h);
-        let p1 = project(camera, [1200.0, PLAIN_Y, gz], frame.w, frame.h);
-        shore_drawings.push(Drawing::Path {
-            points: vec![[p0.x, p0.y], [p1.x, p1.y]],
-            ink: Ink::Rule,
-            alpha: 0.75,
-            width: 0.9,
-            dash: None,
-        });
-    }
-    items.push(StrandItem {
-        target: None,
-        depth: 10_000.0,
-        alpha: shore_alpha,
-        centre: [frame.w * 0.5, frame.h * 0.85],
-        hit_radius: 0.0,
-        drawings: shore_drawings,
+
+    // Domain unfold window (`Enter` on a bead): ±4 main-strand beads unfolded across the front arc.
+    let focus_range: Option<(usize, usize)> = frame.focus_domain.and_then(|fid| {
+        let pos = main_ids.iter().position(|&id| id == fid)?;
+        let start = pos.saturating_sub(4);
+        let end = (pos + 4).min(n_main.saturating_sub(1));
+        Some((start, end))
     });
 
     // 1. Place main-strand beads: open catenary for small runs, 3D protein-folded coils for large runs.
@@ -869,7 +1072,23 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             12.0 * (frame.t * 1.4 + idx as f32 * 0.7).sin()
         };
 
-        if use_fold {
+        let raw_pos = if let Some((fs, fe)) = focus_range {
+            if idx >= fs && idx <= fe {
+                // Unfold the focused domain cleanly across the front center of the viewport!
+                let span = (fe - fs).max(1) as f32;
+                let fu = (idx - fs) as f32 / span;
+                let fx = (fu - 0.5) * 1500.0;
+                let fy = LOOK_Y + 90.0 - 150.0 * (1.0 - (2.0 * fu - 1.0).powi(2)) + sway;
+                let fz = 260.0 - (fu - 0.5).abs() * 140.0;
+                [fx, fy, fz]
+            } else {
+                // Push unfocused parts of the protein gently back so spatial context stays visible.
+                let bx = (u - 0.5) * 1420.0;
+                let by = LOOK_Y + 140.0 - u * 220.0;
+                let bz = -480.0 + (0.5 - u) * 320.0;
+                [bx, by, bz]
+            }
+        } else if use_fold {
             // Tertiary S-curve backbone keeping the whole protein compact inside the viewport.
             let bx = (u - 0.5) * 1420.0 + 180.0 * (u * std::f32::consts::TAU).sin();
             let by = LOOK_Y + 210.0 - u * 300.0 + 70.0 * (u * std::f32::consts::PI).sin();
@@ -882,7 +1101,11 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
                 || bead.outlier
                 || matches!(
                     bead.kind,
-                    BeadKind::Model | BeadKind::Knot | BeadKind::Child | BeadKind::Root | BeadKind::Tip
+                    BeadKind::Model
+                        | BeadKind::Knot
+                        | BeadKind::Child
+                        | BeadKind::Root
+                        | BeadKind::Tip
                 );
             let r = if matches!(bead.kind, BeadKind::Root | BeadKind::Tip) {
                 60.0
@@ -895,16 +1118,34 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             let px = bx + r * 0.35 * theta.cos();
             let py = by + r * theta.sin() + knot_sag + sway;
             let pz = bz + r * theta.cos();
-            positions.insert(bead_id, [px, py, pz]);
+            [px, py, pz]
         } else {
             let x = (u - 0.5) * 1800.0;
             let z = (0.5 - u) * 900.0;
             // Catenary sag: deepest near the middle, slightly elevated at root & tip.
             let catenary = -220.0 * (1.0 - (2.0 * u - 1.0).powi(2));
             let knot_sag = if bead.waiting { -130.0 } else { 0.0 };
-            positions.insert(bead_id, [x, LOOK_Y + 80.0 + catenary + knot_sag + sway, z]);
-        }
+            [x, LOOK_Y + 80.0 + catenary + knot_sag + sway, z]
+        };
+        positions.insert(
+            bead_id,
+            [
+                raw_pos[0] + shift[0],
+                raw_pos[1] + shift[1],
+                raw_pos[2] + shift[2],
+            ],
+        );
     }
+
+    let in_focus = |bead_id: usize| -> bool {
+        let Some((fs, fe)) = focus_range else {
+            return true;
+        };
+        main_ids
+            .iter()
+            .position(|&id| id == bead_id)
+            .is_some_and(|idx| idx >= fs && idx <= fe)
+    };
 
     // 1b. In protein-folded mode, add subtle hydrogen-bond struts linking adjacent helical turns.
     if use_fold && main_ids.len() > 7 {
@@ -953,20 +1194,25 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
         }
     }
 
-    // Helper for scan-pulse alpha attenuation (`Q` key).
+    // Helper for scan-pulse & domain-focus alpha attenuation (`Q` / `Enter`).
     let scan_alpha = |bead: &Bead, u_pos: f32| -> f32 {
-        let Some(p) = frame.scan else {
-            return if strand.live { 1.0 } else { 0.88 };
-        };
-        if Strand::is_flagged(bead) {
-            if frame.reduced_motion || p >= u_pos - 0.08 {
-                1.0
+        let base = if let Some(p) = frame.scan {
+            if Strand::is_flagged(bead) {
+                if frame.reduced_motion || p >= u_pos - 0.08 {
+                    1.0
+                } else {
+                    0.35
+                }
             } else {
-                0.35
+                0.18
             }
+        } else if strand.live {
+            1.0
         } else {
-            0.18
-        }
+            0.88
+        };
+        let focus_mult = if in_focus(bead.id) { 1.0 } else { 0.20 };
+        base * focus_mult * alpha_scale
     };
 
     // 3. Draw hanging catenary cord segments between consecutive main-strand beads.
@@ -979,7 +1225,12 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
         let pb = positions[&b_id];
 
         let u_mid = (a_id as f32 + 0.5) / n_main as f32;
-        let seg_alpha = if frame.scan.is_some() {
+        let seg_focus = if in_focus(a_id) && in_focus(b_id) {
+            1.0
+        } else {
+            0.18
+        };
+        let seg_alpha = (if frame.scan.is_some() {
             if Strand::is_flagged(a_bead) || Strand::is_flagged(b_bead) {
                 0.95
             } else {
@@ -987,7 +1238,8 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             }
         } else {
             0.85
-        };
+        }) * seg_focus
+            * alpha_scale;
 
         let sag = if a_bead.waiting || b_bead.waiting {
             140.0 // Visible slack at a waiting knot
@@ -1315,7 +1567,9 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             centered: true,
         });
 
-        let show_label = if use_fold {
+        let show_label = if focus_range.is_some() {
+            in_focus(bead.id)
+        } else if use_fold {
             bead.failed
                 || bead.waiting
                 || bead.outlier
@@ -1357,7 +1611,7 @@ pub fn layout_strand(strand: &Strand, camera: &Camera, frame: &StrandFrame) -> S
             depth: proj.depth,
             alpha,
             centre: [proj.x, proj.y],
-            hit_radius: 22.0,
+            hit_radius: if interactive { 22.0 } else { 0.0 },
             drawings,
         });
     }
@@ -1409,6 +1663,18 @@ pub fn fetch_strand(bin: &OsStr, run_id: &str) -> Strand {
     let record = run_cli(bin, &["record", run_id, "--json"]);
     let logs = run_cli(bin, &["logs", run_id, "--json"]);
     build_strand(&record, &logs)
+}
+
+pub fn fetch_baseline_run(bin: &OsStr, ritual: &str, exclude_run_id: &str) -> Option<Strand> {
+    let runs = fetch_recent_runs(bin).ok()?;
+    let candidate = runs
+        .iter()
+        .find(|r| r.ritual == ritual && r.id != exclude_run_id && r.outcome == "returned")
+        .or_else(|| {
+            runs.iter()
+                .find(|r| r.ritual == ritual && r.id != exclude_run_id)
+        })?;
+    Some(fetch_strand(bin, &candidate.id))
 }
 
 pub fn fetch_recent_runs(bin: &OsStr) -> Result<Vec<RunListEntry>, String> {

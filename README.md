@@ -201,7 +201,7 @@ Through Summonr, your agent can call only allowed rituals and draft new ones via
 Read the book online at **https://cold-iced-tea.github.io/summonr/** (or in this repository under `book/src`).
 
 1. **[Core ideas](book/src/start/core-ideas.md)** & **[The Asylum](book/src/asylum/index.md)** — seven gated trials that prove the fundamentals before the tutorial.
-2. **[The Tutorial: Build your first familiar](book/src/tutorial/index.md)** — Step Zero isolates your agent; ten short chapters ending in [Chapter 10: Your first familiar](book/src/tutorial/10-your-first-familiar.md) *(an always-on assistant, triggers, memory, recurring **mana pool**, and **cantrips** are **next** — see [What is not built yet](book/src/not-built-yet.md))*.
+2. **[The Tutorial: Build your first familiar](book/src/tutorial/index.md)** — Step Zero isolates your agent; ten short chapters ending in [Chapter 10: Your first familiar](book/src/tutorial/10-your-first-familiar.md) *(an always-on assistant, triggers, and cross-run memory are **next** — see [What is not built yet](book/src/not-built-yet.md))*.
 3. **[Koans](book/src/koans/index.md)** & **[By example](book/src/examples/index.md)** — broken drills in `examples/koans/` and complete rituals in `examples/`.
 4. **[The Reference](book/src/introduction.md)** — [Language](book/src/language/ritual-format.md), [Reagents](book/src/reagents/file.md), [Core & config](book/src/runtime/config.md), [CLI](book/src/cli-mcp/cli.md), [MCP](book/src/cli-mcp/mcp.md), and [For agents](book/src/start/for-agents.md).
 5. **The eight schools — built today:**
@@ -213,7 +213,7 @@ Read the book online at **https://cold-iced-tea.github.io/summonr/** (or in this
 6. **The eight schools — next:**
    - **[Evocation, the art of calling forth](book/src/schools/evocation/index.md)** *(next)* — shared jobs, rites, and `listen` ship today; triggers, schedules, webhooks are next.
    - **[Enchantment, the craft of imbuing](book/src/schools/enchantment/index.md)** *(next)* — example banks, prompt tuning, distillation/LoRA.
-   - **[Transmutation, the art of change](book/src/schools/transmutation/index.md)** *(next)* — agent proposals ship today; escalation, model → code, cantrips are next.
+   - **[Transmutation, the art of change](book/src/schools/transmutation/index.md)** — evidence-backed revision proposals (`revises_hash`), Model → Code crystallization, `proposal candidates`/`tighten`, `hold: model` provenance floors, and pure zero-grant sealed **cantrips** (CLI & MCP `list_cantrips`/`cast_cantrip`).
 
 ## What Summonr enforces—and what it does not
 

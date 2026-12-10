@@ -98,10 +98,12 @@ The petitions panel combines owner decisions in one inbox:
 
 The strand panel draws one run as a hanging 3D catenary cord in the same character-cell style and camera as the nucleus:
 
-- **Cord & fray:** earlier steps lie further back; waiting knots (`◇`, apricot) visibly sag; bundles (`×N`) pull taut; failures split into a 3-fibre rubric **fray**.
-- **Beads & outposts:** code steps (dim), model judgement (`◆`, violet, with retry loop-back curls), branches (`⑂`, with faint not-taken stub), child side-strands, and effect tethers out to target outposts (dashed when simulated).
+- **Cord, protein folding & fray:** small runs (`≤ 14` beads) hang as an open catenary arc; larger runs automatically fold into a compact 3D helical ribbon with routine code tucked into the core and model judgements, knots, and failures pushed onto the outer surface (`V` toggles folded/extended). Waiting knots (`◇`, apricot) visibly sag; failures split into a 3-fibre rubric **fray**.
+- **Domain unfold (`Enter` / `Esc`):** press `Enter` on any bead to unfold its ±4-bead local domain cleanly across the front while dimming the rest of the protein; press `Esc` to zoom back out.
+- **Side-by-side compare (`C`):** lays the most recent returned baseline of the same ritual behind the current strand and draws a glowing divergence bridge (`⚡`) at the exact bead where they first part, with token/time/version deltas in the right rail.
+- **Beads & outposts:** code steps (dim), model judgement (`◆`, violet, with retry loop-back curls), branches (`⑂`, with faint not-taken stub), child side-strands, and effect tethers out to target outposts anchored to the graveyard shore grid.
 - **Scan pulse (`Space` or `Q`):** sends a pulse from root to tip lighting failures, retries, outliers, and waiting knots while dimming routine steps.
-- **Keys:** drag to turn, shift-drag or `↑`/`↓` to tilt, wheel to zoom, `←`/`→` to walk beads, `F` jump to failure/tip, `K` cycle knots, `E` cycle effect beads, `T` toggle time/token cord weight, `L` toggle flat trace table, `P` open Petitions, `R` reset camera, `d` toggle demo, `q` close.
+- **Keys:** drag to turn, shift-drag or `↑`/`↓` to tilt, wheel to zoom, `←`/`→` to walk beads, `Enter` unfold domain, `C` compare baseline, `V` toggle fold, `F` jump to failure/tip, `K` cycle knots, `E` cycle effect beads, `T` toggle time/token cord weight, `L` toggle flat trace table, `P` open Petitions, `R` reset camera, `d` toggle demo, `q` close.
 
 Set `SUMMONR_REDUCED_MOTION=1` to freeze all animation; souls then do not fall, embers appear where they rest, and the strand scan highlights in place.
 

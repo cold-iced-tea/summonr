@@ -3,8 +3,9 @@ use gpui::{prelude::*, *};
 use panels_model::nucleus::Ink;
 use panels_model::space::Camera;
 use panels_model::strand::{
-    demo_strand, fetch_recent_runs, fetch_strand, hit_strand, layout_strand, BeadKind, FoldMode,
-    RunListEntry, Strand, StrandFrame, StrandScene, StrandTarget, WeightMode,
+    demo_baseline_strand, demo_strand, diff_strands, fetch_baseline_run, fetch_recent_runs,
+    fetch_strand, hit_strand, layout_strand, layout_strand_compare, BeadKind, FoldMode,
+    RunListEntry, Strand, StrandDiff, StrandFrame, StrandScene, StrandTarget, WeightMode,
 };
 use panels_model::summonr_bin;
 use std::rc::Rc;
@@ -31,6 +32,8 @@ pub struct StrandView {
     pub flat_table: bool,
     pub weight: WeightMode,
     pub fold: FoldMode,
+    pub focus_domain: Option<usize>,
+    pub compare: Option<(Strand, StrandDiff)>,
     pub selected: Option<StrandTarget>,
     pub camera: Camera,
     pub scene: Rc<StrandScene>,
@@ -65,6 +68,8 @@ impl StrandView {
             flat_table: false,
             weight: WeightMode::Time,
             fold: FoldMode::Auto,
+            focus_domain: None,
+            compare: None,
             selected,
             camera: Camera::default(),
             scene: Rc::new(StrandScene::default()),
@@ -247,6 +252,55 @@ impl StrandView {
         };
     }
 
+    pub fn toggle_focus_domain(&mut self) {
+        let Some(StrandTarget::Bead(id)) = self.selected else {
+            self.focus_domain = None;
+            return;
+        };
+        if self.focus_domain == Some(id) {
+            self.focus_domain = None;
+        } else {
+            self.focus_domain = Some(id);
+        }
+    }
+
+    pub fn toggle_compare(&mut self, cx: &mut Context<Self>) {
+        if self.compare.is_some() {
+            self.compare = None;
+            cx.notify();
+            return;
+        }
+        if self.demo {
+            let base = demo_baseline_strand();
+            let diff = diff_strands(&self.strand, &base);
+            self.compare = Some((base, diff));
+            cx.notify();
+            return;
+        }
+        let bin = summonr_bin();
+        let ritual = self.strand.ritual.clone();
+        let exclude = self.strand.run_id.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { fetch_baseline_run(&bin, &ritual, &exclude) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(base) = found {
+                    let diff = diff_strands(&v.strand, &base);
+                    v.compare = Some((base, diff));
+                } else {
+                    v.strand.notice = Some(format!(
+                        "no other `{}` run found to compare against",
+                        v.strand.ritual
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn toggle_flat(&mut self) {
         self.flat_table = !self.flat_table;
     }
@@ -319,6 +373,10 @@ impl StrandView {
         };
         let mode_label = if self.flat_table {
             "TABLE"
+        } else if self.compare.is_some() {
+            "COMPARE"
+        } else if self.focus_domain.is_some() {
+            "DOMAIN UNFOLD"
         } else {
             let folded = match self.fold {
                 FoldMode::Auto => self.strand.beads.len() > 14,
@@ -395,7 +453,7 @@ impl StrandView {
                     .font_family(fonts.mono.clone())
                     .text_size(px(11.0))
                     .text_color(rgb(Ink::Faint.hex()))
-                    .child("Space/Q scan · V fold · ←/→ walk · F fray · K knot · E effect · T weight · L table · P inbox · R reset · q quit"),
+                    .child("Space/Q scan · Enter unfold · C compare · V fold · ←/→ walk · F fray · K knot · L table · q quit"),
             )
     }
 
@@ -667,6 +725,63 @@ impl StrandView {
                 ),
         );
 
+        // 2b. Compare summary (when `C` compare mode is active)
+        if let Some((_, ref diff)) = self.compare {
+            let mut cmp_box = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pb_3()
+                .border_b_1()
+                .border_color(rgb(Ink::Rule.hex()))
+                .child(
+                    div()
+                        .font_family(fonts.small_caps.clone())
+                        .text_size(px(12.0))
+                        .text_color(rgb(Ink::ApricotBright.hex()))
+                        .child("COMPARE VS BASELINE"),
+                )
+                .child(
+                    div()
+                        .font_family(fonts.mono.clone())
+                        .text_size(px(11.0))
+                        .text_color(rgb(Ink::Ink.hex()))
+                        .child(format!(
+                            "baseline: {} ({})",
+                            diff.baseline_id, diff.baseline_outcome
+                        )),
+                )
+                .child(
+                    div()
+                        .font_family(fonts.mono.clone())
+                        .text_size(px(11.0))
+                        .text_color(rgb(Ink::Dim.hex()))
+                        .child(format!(
+                            "delta: {:+} tok · {:+}ms · {:+} beads",
+                            diff.token_delta, diff.duration_delta_ms, diff.bead_delta
+                        )),
+                );
+            if let Some(ref vd) = diff.version_diff {
+                cmp_box = cmp_box.child(
+                    div()
+                        .font_family(fonts.mono.clone())
+                        .text_size(px(11.0))
+                        .text_color(rgb(Ink::Violet.hex()))
+                        .child(format!("version: {vd}")),
+                );
+            }
+            if let Some((_, _, ref reason)) = diff.first_divergence {
+                cmp_box = cmp_box.child(
+                    div()
+                        .font_family(fonts.mono.clone())
+                        .text_size(px(11.0))
+                        .text_color(rgb(Ink::ApricotBright.hex()))
+                        .child(format!("⚡ diverges: {reason}")),
+                );
+            }
+            col = col.child(cmp_box);
+        }
+
         // 3. Waiting on you (knots)
         let mut knots_box = div()
             .flex()
@@ -746,9 +861,14 @@ impl Render for StrandView {
             reduced_motion: self.reduced_motion,
             weight: self.weight,
             fold: self.fold,
+            focus_domain: self.focus_domain,
             scan: self.scan_progress(),
         };
-        self.scene = Rc::new(layout_strand(&self.strand, &self.camera, &frame));
+        self.scene = Rc::new(if let Some((ref base, ref diff)) = self.compare {
+            layout_strand_compare(&self.strand, base, diff, &self.camera, &frame)
+        } else {
+            layout_strand(&self.strand, &self.camera, &frame)
+        });
         let scene = self.scene.clone();
         let selected = self.selected;
 
@@ -762,8 +882,21 @@ impl Render for StrandView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        this.selected = None;
+                        if this.focus_domain.is_some() {
+                            this.focus_domain = None;
+                        } else if this.compare.is_some() {
+                            this.compare = None;
+                        } else {
+                            this.selected = None;
+                        }
                         cx.notify();
+                    }
+                    "enter" => {
+                        this.toggle_focus_domain();
+                        cx.notify();
+                    }
+                    "c" => {
+                        this.toggle_compare(cx);
                     }
                     "q" => {
                         if ev.keystroke.modifiers.shift {

@@ -20,7 +20,8 @@ pub use snapshot::{
     FeedItem, ImpDot, MagusState, Realm, Slot,
 };
 pub use strand::{
-    build_strand, demo_strand, fetch_recent_runs, fetch_strand, hit_strand, layout_strand, Bead,
-    BeadKind, FoldMode, Outpost, RunListEntry, Strand, StrandFrame, StrandItem, StrandScene,
-    StrandTarget, Tether, WeightMode,
+    build_strand, demo_baseline_strand, demo_strand, diff_strands, fetch_baseline_run,
+    fetch_recent_runs, fetch_strand, hit_strand, layout_strand, layout_strand_compare, Bead,
+    BeadKind, FoldMode, Outpost, RunListEntry, Strand, StrandDiff, StrandFrame, StrandItem,
+    StrandScene, StrandTarget, Tether, WeightMode,
 };

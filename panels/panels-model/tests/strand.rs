@@ -1,8 +1,8 @@
 use panels_model::nucleus::{Drawing, Ink};
 use panels_model::space::Camera;
 use panels_model::strand::{
-    build_strand, demo_strand, hit_strand, layout_strand, BeadKind, FoldMode, StrandFrame,
-    StrandTarget, WeightMode,
+    build_strand, demo_baseline_strand, demo_strand, diff_strands, hit_strand, layout_strand,
+    layout_strand_compare, BeadKind, FoldMode, StrandFrame, StrandTarget, WeightMode,
 };
 use serde_json::json;
 
@@ -69,6 +69,7 @@ fn demo_strand_layouts_fray_catenary_scan_pulse_and_hit_testing() {
         reduced_motion: true,
         weight: WeightMode::Time,
         fold: FoldMode::Auto,
+        focus_domain: None,
         scan: None,
     };
     let scene = layout_strand(&strand, &cam, &frame);
@@ -197,9 +198,69 @@ fn large_strand_auto_folds_into_helical_protein_with_hbond_struts() {
             reduced_motion: true,
             weight: WeightMode::Time,
             fold: FoldMode::Auto,
+            focus_domain: None,
             scan: None,
         },
     );
     // Hydrogen-bond struts item is emitted in folded mode.
     assert!(scene.items.iter().any(|it| it.depth == 5000.0 && !it.drawings.is_empty()));
+
+    // Domain unfold dims beads outside the ±4 window and keeps focused beads bright.
+    let focused = layout_strand(
+        &strand,
+        &Camera::default(),
+        &StrandFrame {
+            w: 1200.0,
+            h: 800.0,
+            t: 0.0,
+            reduced_motion: true,
+            weight: WeightMode::Time,
+            fold: FoldMode::Auto,
+            focus_domain: Some(10),
+            scan: None,
+        },
+    );
+    let inside = focused
+        .items
+        .iter()
+        .find(|it| it.target == Some(StrandTarget::Bead(10)))
+        .expect("focused bead");
+    let outside = focused
+        .items
+        .iter()
+        .find(|it| it.target == Some(StrandTarget::Bead(0)))
+        .expect("unfocused bead");
+    assert!(inside.alpha > 0.8);
+    assert!(outside.alpha < 0.25);
+}
+
+#[test]
+fn compare_strands_finds_first_divergence_and_draws_bridge() {
+    let primary = demo_strand();
+    let baseline = demo_baseline_strand();
+    let diff = diff_strands(&primary, &baseline);
+    assert_eq!(diff.baseline_id, "s-demo-6b02");
+    assert_eq!(diff.version_diff.as_deref(), Some("v2 vs baseline v1"));
+    assert!(diff.token_delta > 0);
+    let (p_id, b_id, ref reason) = diff.first_divergence.as_ref().expect("divergence");
+    assert_eq!((*p_id, *b_id), (7, 7));
+    assert!(reason.contains("file_invoice"));
+
+    let scene = layout_strand_compare(
+        &primary,
+        &baseline,
+        &diff,
+        &Camera::default(),
+        &StrandFrame {
+            w: 1200.0,
+            h: 800.0,
+            t: 0.0,
+            reduced_motion: true,
+            weight: WeightMode::Time,
+            fold: FoldMode::Auto,
+            focus_domain: None,
+            scan: None,
+        },
+    );
+    assert!(scene.items.iter().any(|it| it.depth == -1000.0));
 }
