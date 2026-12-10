@@ -22,7 +22,7 @@
 //! source list without changing the draw algorithm or output shape.
 
 use crate::reagent::{Authority, Fail, Reagent, ToolSpec};
-use crate::ritual::{self, Env, Expr};
+use crate::ritual::{self, closed_obj, Env, Expr, Ty};
 use crate::util::canonical_json;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
@@ -31,14 +31,12 @@ use std::collections::BTreeMap;
 
 pub struct Lot;
 
-pub(crate) const TOOLS: &[ToolSpec] = &[ToolSpec {
-    reagent: "lot",
-    name: "draw",
-    effect: "read",
-    determinism: "random draw, recorded",
-    description: "Draw `count` items without replacement using multi-source CSPRNG randomness bound to the run and inputs, optionally enforcing `distinct_by`",
-    targets: &[],
-}];
+pub(crate) const TOOLS: &[ToolSpec] = &[ToolSpec::read(
+    "lot",
+    "draw",
+    "Draw `count` items without replacement using multi-source CSPRNG randomness bound to the run and inputs, optionally enforcing `distinct_by`",
+)
+.with_determinism("random draw, recorded")];
 
 const DOMAIN: &[u8] = b"summonr-lot-draw-v1";
 
@@ -289,6 +287,24 @@ impl Reagent for Lot {
     }
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        arg_types: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        (tool == "draw").then(|| {
+            let drawn_ty = match arg_types.get("from") {
+                Some(Ty::List(elem)) => Ty::List(elem.clone()),
+                _ => Ty::List(Box::new(Ty::Any)),
+            };
+            closed_obj([
+                ("drawn", drawn_ty),
+                ("seed", Ty::Str),
+                ("sources", Ty::List(Box::new(Ty::Str))),
+            ])
+        })
     }
     fn schema(&self, name: &str) -> Option<Value> {
         match name {

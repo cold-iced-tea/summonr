@@ -8,7 +8,8 @@ use crate::git_reagent::{is_sensitive_env, run_bounded_launch, Launch};
 
 /// The most output a command keeps (its end); the rest is read and dropped.
 const KEEP_BYTES: usize = 1 << 20;
-use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolMeta, ToolSpec};
+use crate::ritual::{closed_obj, nullable, Ty};
 use crate::util::{sha256_hex, CommandConfig, Config};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,30 +21,14 @@ pub struct Cmd;
 const MAX_OUTPUT_CHARS: usize = 65_536;
 
 pub(crate) const TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        reagent: "cmd",
-        name: "list",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "List the configured command names, effects, and parameter names",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "cmd",
-        name: "read",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "Run a configured read-only command with validated parameters; never uses a shell",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "cmd",
-        name: "write",
-        effect: "write",
-        determinism: "deterministic over live state",
-        description: "Run a configured write command with validated parameters; never uses a shell",
-        targets: &["command", "params"],
-    },
+    ToolSpec::read("cmd", "list", "List the configured command names, effects, and parameter names"),
+    ToolSpec::read("cmd", "read", "Run a configured read-only command with validated parameters; never uses a shell"),
+    ToolSpec::write(
+        "cmd",
+        "write",
+        "Run a configured write command with validated parameters; never uses a shell",
+        &["command", "params"],
+    ),
 ];
 
 fn bounded_text(text: &str) -> String {
@@ -387,6 +372,96 @@ impl Reagent for Cmd {
     }
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
+    }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::Named("command")
+    }
+    fn can_bind(&self, cfg: Option<&Config>, tool: &str, args: &Value) -> bool {
+        tool == "write"
+            && args["command"]
+                .as_str()
+                .and_then(|command| cfg?.commands.get(command))
+                .and_then(|cmd| cmd.digest_command.as_ref())
+                .and_then(|name| cfg?.commands.get(name))
+                .is_some_and(|cmd| cmd.effect == "read")
+    }
+    fn target_digest(
+        &self,
+        _: Option<&str>,
+        cfg: Option<&Config>,
+        tool: &str,
+        args: &Value,
+        deadline: Option<Instant>,
+    ) -> Result<Option<String>, Fail> {
+        if tool == "write" {
+            target_digest(cfg, args, deadline)
+        } else {
+            Ok(None)
+        }
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        Some(match tool {
+            "list" => Ty::List(Box::new(closed_obj([
+                ("command", Ty::Str),
+                ("effect", Ty::Str),
+                ("params", Ty::List(Box::new(Ty::Str))),
+            ]))),
+            "read" | "write" => closed_obj([
+                ("command", Ty::Str),
+                ("passed", Ty::Bool),
+                ("code", Ty::Int),
+                ("stdout", Ty::Str),
+                ("stderr", Ty::Str),
+                ("tail", Ty::Str),
+                ("json", Ty::Any),
+                ("duration_ms", Ty::Int),
+                ("held", nullable(Ty::Bool)),
+                ("petition", nullable(Ty::Str)),
+            ]),
+            _ => return None,
+        })
+    }
+    fn write_target_values<'a>(
+        &self,
+        cfg: Option<&Config>,
+        tool: &str,
+        spec: &ToolMeta,
+        args: &'a Value,
+    ) -> Vec<(String, &'a Value, bool)> {
+        if tool != "write" {
+            return reagent::default_write_target_values(spec, args);
+        }
+        let mut out = Vec::new();
+        let cmd_targets: Option<&[String]> = args
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|c| cfg?.commands.get(c))
+            .and_then(|c| c.targets.as_deref());
+        if let Some(v) = args.get("command") {
+            out.push(("command".to_string(), v, false));
+        }
+        if let Some(Value::Object(params_map)) = args.get("params") {
+            for (k, v) in params_map {
+                match cmd_targets {
+                    Some(list) => {
+                        if list.iter().any(|t| t == k) {
+                            out.push((format!("params.{k}"), v, false));
+                        }
+                    }
+                    None => out.push((format!("params.{k}"), v, true)),
+                }
+            }
+        } else if let Some(v) = args.get("params") {
+            if cmd_targets != Some(&[][..]) {
+                out.push(("params".to_string(), v, cmd_targets.is_none()));
+            }
+        }
+        out
     }
     fn schema(&self, name: &str) -> Option<Value> {
         match name {

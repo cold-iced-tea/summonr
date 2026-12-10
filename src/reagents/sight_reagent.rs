@@ -2,21 +2,20 @@
 //! handle. The bytes stay on disk; a handle names them by path and SHA-256 and
 //! is re-verified whenever the bytes are actually needed.
 use crate::file_reagent::{fstat_fd, open_at, open_parent_and_leaf, read_bounded_bytes, segments, validate_root};
-use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::ritual::{image_handle_type, Ty};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub struct Sight;
 pub(crate) const DEFAULT_MAX_BYTES: u64 = 10_485_760;
 pub(crate) const DEFAULT_MAX_PER_STEP: usize = 8;
 
-const TOOLS: &[ToolSpec] = &[ToolSpec {
-    reagent: "sight",
-    name: "read_image",
-    effect: "read",
-    determinism: "deterministic over live state",
-    description: "Read a PNG, JPEG or WebP image beneath a granted directory into a handle; no symlinks",
-    targets: &[],
-}];
+const TOOLS: &[ToolSpec] = &[ToolSpec::read(
+    "sight",
+    "read_image",
+    "Read a PNG, JPEG or WebP image beneath a granted directory into a handle; no symlinks",
+)];
 
 /// The key a handle's issue puts in `Authority::selected`. Mail ids contain no
 /// `/` and roots always do, so the two kinds of key cannot collide.
@@ -186,6 +185,17 @@ impl Reagent for Sight {
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
     }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::DirectoryRoot
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        _: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        (tool == "read_image").then(image_handle_type)
+    }
     fn schema(&self, name: &str) -> Option<Value> {
         (name == "read_image").then(|| {
             json!({"type":"object","properties":{
@@ -198,13 +208,7 @@ impl Reagent for Sight {
     fn authorize(&self, _: Option<&str>, name: &str, args: &Value, auth: &Authority) -> Result<(), Fail> {
         let (root, path) = root_and_path(args)?;
         validate_root(root).map_err(Fail::Denied)?;
-        reagent::require(auth, reagent::need("sight", name, &[("root", root)], &[]))?;
-        // Legacy/broad grants do not bypass explicit directory scoping.
-        if !auth.grants.iter().any(|g| {
-            g.reagent == "sight" && g.action == name && g.on.get("root").is_some_and(|r| r == root)
-        }) {
-            return Err(Fail::Denied("sight access requires an explicit root grant".into()));
-        }
+        reagent::require_explicit_scope(auth, "sight", name, "root", root, "sight")?;
         if segments(path)?.is_empty() {
             return Err(Fail::Invalid("sight.read_image needs a relative file path".into()));
         }

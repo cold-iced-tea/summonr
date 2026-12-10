@@ -325,7 +325,7 @@ pub fn narrow_grants(have: &[Grant], requirements: &[Requirement]) -> Vec<Grant>
 /// Reagents whose `root` scope is a directory, so a grant may name a
 /// directory it lies `under` instead of the root itself.
 pub(crate) fn has_directory_roots(reagent: &str) -> bool {
-    matches!(reagent, "file" | "sight")
+    crate::reagent::scope_kind(reagent) == Some(crate::reagent::ScopeKind::DirectoryRoot)
 }
 
 /// Normalize a lexical absolute directory path by collapsing repeated `/`
@@ -839,6 +839,7 @@ pub use parse::{
 pub use lint::lint;
 pub use template::{render_template, render_value, template_refs};
 pub use types::{Effect, Ty};
+pub(crate) use types::{closed_obj, image_handle_type, nullable};
 pub use validate::{
     model_sites, validate, validate_with_cfg, validate_with_return_types_cfg,
     validate_with_warnings_cfg,

@@ -1,7 +1,9 @@
 //! Descriptor-relative filesystem access. Never follows symlinks.
-use crate::reagent::{self, Authority, Fail, Reagent, ToolSpec};
+use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
+use crate::ritual::{closed_obj, nullable, Ty};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     ffi::CString,
     fs::File,
     io::{Read, Write},
@@ -11,70 +13,38 @@ use std::{
 };
 pub struct Files;
 const TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        reagent: "file",
-        name: "walk",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "Recursively list bounded, sorted regular-file paths beneath a granted root",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "file",
-        name: "read_text",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "Read bounded UTF-8 text beneath a granted directory; no symlinks",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "file",
-        name: "read_json",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "Read and parse bounded UTF-8 JSON beneath a granted directory; no symlinks",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "file",
-        name: "stat",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "Inspect whether a path beneath a granted directory exists, its kind, size, and SHA-256; no symlinks",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "file",
-        name: "list",
-        effect: "read",
-        determinism: "deterministic over live state",
-        description: "List one directory, bounded and sorted; no recursive traversal",
-        targets: &[],
-    },
-    ToolSpec {
-        reagent: "file",
-        name: "write_text",
-        effect: "idempotent write",
-        determinism: "deterministic",
-        description: "Write bounded UTF-8 text to a regular file beneath a granted directory; no symlinks",
-        targets: &["root", "path"],
-    },
-    ToolSpec {
-        reagent: "file",
-        name: "append_jsonl",
-        effect: "write",
-        determinism: "deterministic",
-        description: "Append one canonical JSON line to a regular file beneath a granted directory; no symlinks",
-        targets: &["root", "path"],
-    },
-    ToolSpec {
-        reagent: "file",
-        name: "delete",
-        effect: "write",
-        determinism: "deterministic",
-        description: "Delete one regular file beneath a granted directory; no symlinks",
-        targets: &["root", "path"],
-    },
+    ToolSpec::read("file", "walk", "Recursively list bounded, sorted regular-file paths beneath a granted root"),
+    ToolSpec::read("file", "read_text", "Read bounded UTF-8 text beneath a granted directory; no symlinks"),
+    ToolSpec::read("file", "read_json", "Read and parse bounded UTF-8 JSON beneath a granted directory; no symlinks"),
+    ToolSpec::read("file", "stat", "Inspect whether a path beneath a granted directory exists, its kind, size, and SHA-256; no symlinks"),
+    ToolSpec::read("file", "list", "List one directory, bounded and sorted; no recursive traversal"),
+    ToolSpec::idempotent_write(
+        "file",
+        "write_text",
+        "Write bounded UTF-8 text to a regular file beneath a granted directory; no symlinks",
+        &["root", "path"],
+    )
+    .with_determinism("deterministic")
+    .with_segments(&["path"])
+    .bindable(),
+    ToolSpec::write(
+        "file",
+        "append_jsonl",
+        "Append one canonical JSON line to a regular file beneath a granted directory; no symlinks",
+        &["root", "path"],
+    )
+    .with_determinism("deterministic")
+    .with_segments(&["path"])
+    .bindable(),
+    ToolSpec::write(
+        "file",
+        "delete",
+        "Delete one regular file beneath a granted directory; no symlinks",
+        &["root", "path"],
+    )
+    .with_determinism("deterministic")
+    .with_segments(&["path"])
+    .bindable(),
 ];
 pub(crate) fn validate_root(root: &str) -> Result<(), String> {
     if !Path::new(root).is_absolute()
@@ -451,6 +421,102 @@ impl Reagent for Files {
     fn tools(&self) -> &'static [ToolSpec] {
         TOOLS
     }
+    fn scope_kind(&self) -> ScopeKind {
+        ScopeKind::DirectoryRoot
+    }
+    fn target_digest(
+        &self,
+        _: Option<&str>,
+        _: Option<&crate::util::Config>,
+        tool: &str,
+        args: &Value,
+        _: Option<Instant>,
+    ) -> Result<Option<String>, Fail> {
+        if matches!(tool, "write_text" | "append_jsonl" | "delete") {
+            target_digest(args)
+        } else {
+            Ok(None)
+        }
+    }
+    fn output_type(
+        &self,
+        tool: &str,
+        args: Option<&BTreeMap<String, Value>>,
+        _: &BTreeMap<String, Ty>,
+    ) -> Option<Ty> {
+        Some(match tool {
+            "read_text" => closed_obj([
+                ("root", Ty::Str),
+                ("path", Ty::Str),
+                ("text", Ty::Str),
+                ("bytes", Ty::Int),
+                ("sha256", Ty::Str),
+            ]),
+            "read_json" => {
+                let val_ty = args
+                    .and_then(|m| m.get("schema"))
+                    .map(Ty::from_schema)
+                    .unwrap_or(Ty::Any);
+                closed_obj([
+                    ("root", Ty::Str),
+                    ("path", Ty::Str),
+                    ("value", val_ty),
+                    ("bytes", Ty::Int),
+                    ("sha256", Ty::Str),
+                ])
+            }
+            "stat" => closed_obj([
+                ("root", Ty::Str),
+                ("path", Ty::Str),
+                ("exists", Ty::Bool),
+                ("kind", nullable(Ty::Str)),
+                ("bytes", nullable(Ty::Int)),
+                ("sha256", nullable(Ty::Str)),
+            ]),
+            "walk" => closed_obj([
+                ("root", Ty::Str),
+                ("path", Ty::Str),
+                ("paths", Ty::List(Box::new(Ty::Str))),
+                ("truncated", Ty::Bool),
+            ]),
+            "list" => closed_obj([
+                ("root", Ty::Str),
+                ("path", Ty::Str),
+                (
+                    "entries",
+                    Ty::List(Box::new(closed_obj([
+                        ("name", Ty::Str),
+                        ("kind", Ty::Str),
+                    ]))),
+                ),
+            ]),
+            "write_text" => closed_obj([
+                ("root", Ty::Str),
+                ("path", Ty::Str),
+                ("bytes", Ty::Int),
+                ("sha256", Ty::Str),
+                ("held", nullable(Ty::Bool)),
+                ("petition", nullable(Ty::Str)),
+            ]),
+            "append_jsonl" => closed_obj([
+                ("root", Ty::Str),
+                ("path", Ty::Str),
+                ("bytes_appended", Ty::Int),
+                ("record_sha256", Ty::Str),
+                ("sha256", Ty::Str),
+                ("held", nullable(Ty::Bool)),
+                ("petition", nullable(Ty::Str)),
+            ]),
+            "delete" => closed_obj([
+                ("root", Ty::Str),
+                ("path", Ty::Str),
+                ("deleted", Ty::Bool),
+                ("held", nullable(Ty::Bool)),
+                ("petition", nullable(Ty::Str)),
+            ]),
+            _ => return None,
+        })
+    }
     fn schema(&self, name: &str) -> Option<Value> {
         let mut properties = json!({"root":{"type":"string","minLength":1,"maxLength":4096},"path":{"type":"string","maxLength":4096}});
         let mut required = vec!["root", "path"];
@@ -495,15 +561,7 @@ impl Reagent for Files {
     ) -> Result<(), Fail> {
         let (root, path) = operation_path(name, args)?;
         validate_root(root).map_err(Fail::Denied)?;
-        reagent::require(auth, reagent::need("file", name, &[("root", root)], &[]))?;
-        // Legacy/broad grants do not bypass explicit directory scoping.
-        if !auth.grants.iter().any(|g| {
-            g.reagent == "file" && g.action == name && g.on.get("root").is_some_and(|r| r == root)
-        }) {
-            return Err(Fail::Denied(
-                "file access requires an explicit root grant".into(),
-            ));
-        }
+        reagent::require_explicit_scope(auth, "file", name, "root", root, "file")?;
         // Path syntax only; `open` checks it again and refuses symlinks
         // component by component while it walks.
         let parts = segments(path)?;
