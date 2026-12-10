@@ -1281,6 +1281,57 @@ impl Run {
                     scope.frames.last_mut().unwrap().control_tainted = prev_taint;
                     branch_res?;
                 }
+                Step::Match(m) => {
+                    let val_tainted = scope.expr_is_model_tainted(&m.value);
+                    if val_tainted {
+                        self.mark_model_work();
+                        let mut ids = Vec::new();
+                        for b in m.cases.values() {
+                            b.iter().for_each(|st| frame_ids(st, &mut ids));
+                        }
+                        m.otherwise.iter().for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().model_tainted_steps.extend(ids);
+                    }
+                    let val = ritual::eval_with_limit(
+                        &m.value,
+                        scope,
+                        self.core.cfg.data_bytes(),
+                    )
+                    .map_err(|e| Fail::Failed(format!("match `{}`: {e}", m.value_source)))?;
+                    let key_owned: Option<String> = match &val {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Bool(b) => Some(if *b { "true".into() } else { "false".into() }),
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Null => Some("null".into()),
+                        other => {
+                            return Err(Fail::Failed(format!(
+                                "match `{}` produced unsupported value type: {other}",
+                                m.value_source
+                            )))
+                        }
+                    };
+                    let matched_key = key_owned
+                        .as_deref()
+                        .filter(|k| m.cases.contains_key(*k));
+                    for (k, branch) in &m.cases {
+                        if matched_key != Some(k.as_str()) {
+                            mark_skipped(branch, &mut scope.frames.last_mut().unwrap().steps);
+                        }
+                    }
+                    let run_branch: &[Step] = if let Some(k) = matched_key {
+                        mark_skipped(&m.otherwise, &mut scope.frames.last_mut().unwrap().steps);
+                        &m.cases[k]
+                    } else {
+                        &m.otherwise
+                    };
+                    let prev_taint = scope.frames.last().unwrap().control_tainted;
+                    if val_tainted {
+                        scope.frames.last_mut().unwrap().control_tainted = true;
+                    }
+                    let branch_res = self.run_steps(run_branch, scope);
+                    scope.frames.last_mut().unwrap().control_tainted = prev_taint;
+                    branch_res?;
+                }
             }
             if top_level {
                 self.checkpoint_top(&scope.frames[0], s, self.impure_count() != impure_before);
@@ -2661,6 +2712,9 @@ fn may_consult_model(steps: &[Step]) -> bool {
         Step::Model(_) | Step::Ritual(_) => true,
         Step::Operation(o) => may_consult_model(&o.fallback),
         Step::If(b) => may_consult_model(&b.then) || may_consult_model(&b.otherwise),
+        Step::Match(m) => {
+            m.cases.values().any(|b| may_consult_model(b)) || may_consult_model(&m.otherwise)
+        }
         Step::Each(e) => may_consult_model(&e.steps),
     })
 }
@@ -2673,6 +2727,12 @@ fn frame_ids(step: &Step, out: &mut Vec<String>) {
     }
     match step {
         Step::If(b) => b.then.iter().chain(&b.otherwise).for_each(|s| frame_ids(s, out)),
+        Step::Match(m) => {
+            for b in m.cases.values() {
+                b.iter().for_each(|s| frame_ids(s, out));
+            }
+            m.otherwise.iter().for_each(|s| frame_ids(s, out));
+        }
         Step::Operation(o) => o.fallback.iter().for_each(|s| frame_ids(s, out)),
         Step::Model(m) => m.fallback.iter().for_each(|s| frame_ids(s, out)),
         Step::Ritual(_) | Step::Each(_) => {}
@@ -2756,6 +2816,12 @@ fn mark_skipped(steps: &[Step], into: &mut BTreeMap<String, StepRecord>) {
         if let Step::If(b) = step {
             mark_skipped(&b.then, into);
             mark_skipped(&b.otherwise, into);
+        }
+        if let Step::Match(m) = step {
+            for b in m.cases.values() {
+                mark_skipped(b, into);
+            }
+            mark_skipped(&m.otherwise, into);
         }
     }
 }

@@ -10,6 +10,7 @@ pub enum Step {
     Ritual(Ritual),
     Each(Each),
     If(Branch),
+    Match(MatchBranch),
 }
 #[derive(Clone, Debug)]
 pub struct Operation {
@@ -60,6 +61,14 @@ pub struct Branch {
     pub then: Vec<Step>,
     pub otherwise: Vec<Step>,
 }
+#[derive(Clone, Debug)]
+pub struct MatchBranch {
+    pub id: Option<String>,
+    pub value: Expr,
+    pub value_source: String,
+    pub cases: BTreeMap<String, Vec<Step>>,
+    pub otherwise: Vec<Step>,
+}
 impl Step {
     pub fn id(&self) -> Option<&String> {
         match self {
@@ -68,6 +77,7 @@ impl Step {
             Self::Ritual(s) => s.id.as_ref(),
             Self::Each(s) => s.id.as_ref(),
             Self::If(s) => s.id.as_ref(),
+            Self::Match(s) => s.id.as_ref(),
         }
     }
 }
@@ -343,6 +353,21 @@ impl TryFrom<&RawStep> for Step {
                 then: compile(s.then.as_deref().unwrap_or_default())?,
                 otherwise: compile(s.otherwise.as_deref().unwrap_or_default())?,
             }),
+            Kind::Match => {
+                let mut cases = BTreeMap::new();
+                if let Some(raw_cases) = &s.cases {
+                    for (k, branch) in raw_cases {
+                        cases.insert(k.clone(), compile(branch)?);
+                    }
+                }
+                Self::Match(MatchBranch {
+                    id,
+                    value_source: s.match_expr.clone().expect("kind checked"),
+                    value: ritual::parse_expr(s.match_expr.as_deref().expect("kind checked"))?,
+                    cases,
+                    otherwise: compile(s.otherwise.as_deref().unwrap_or_default())?,
+                })
+            }
         })
     }
 }

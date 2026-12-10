@@ -1,6 +1,6 @@
 # Expressions
 
-Expressions appear in `if:`, `abstain_if:`, `- assert:`, and `data.filter` predicates. They are written without `${ }`.
+Expressions appear in `if:`, `match:`, `abstain_if:`, `- assert:`, and `data.filter` predicates. They are written without `${ }`.
 
 ## References
 
@@ -70,6 +70,19 @@ predicate: '"|" + item + "|" in params.files'
 
 `count(x)` is the number of elements in a list, keys in an object, or Unicode scalar values in a string, exactly like `data.count`. It returns an integer; anything else is an error.
 
+## Quantifiers (`all` and `any`)
+
+```yaml
+- if: all(f in steps.files: f.bytes < 8000)
+- if: any(p in steps.stale: starts_with(p.path, "/srv"))
+```
+
+`all(var in list: condition)` is `true` when `condition` is `true` for every element of `list` (and `true` for an empty list). `any(var in list: condition)` is `true` when `condition` is `true` for at least one element (and `false` for an empty list). Both short-circuit on the first decisive element.
+
+- `list` must evaluate to a list, and `condition` must evaluate to a boolean.
+- `var` binds the current element inside `condition` and cannot be a reserved name (`inputs`, `steps`, `output`, `true`, `false`, `null`, `and`, `or`, `not`, `in`).
+- Quantifiers may nest at most **3 levels deep**, and a single expression evaluation is capped at **10,000 quantifier iterations**.
+
 ## String helpers
 
 Six pure string functions are available in expressions:
@@ -87,6 +100,6 @@ Every argument must be a string; numbers, booleans, lists, objects, and `null` a
 
 ## Limits
 
-Expressions are capped at **4,096 bytes** and **256 tokens**, which also bounds how deeply lists and calls can nest. Text built with `+` and lists built with `[...]` are capped by `limits.data_bytes` (default 1 MiB).
+Expressions are capped at **4,096 bytes** and **256 tokens**, which also bounds how deeply lists and calls can nest. Quantifiers (`all`/`any`) may nest at most **3 levels deep** and run at most **10,000 iterations** per evaluation. Text built with `+` and lists built with `[...]` are capped by `limits.data_bytes` (default 1 MiB).
 
 Next: [Templates](templates.md) · [The `data` standard library](data.md).
