@@ -2210,6 +2210,7 @@ fn validate_inner(
     }
     let final_ret = expected_out.unwrap_or(inferred_ret);
     if v.errors.is_empty() {
+        check_abstain_if_write_leaks(def, &v.effects, &mut v.warnings);
         Ok(Validated {
             effects: v.effects,
             warnings: v.warnings,
@@ -2221,6 +2222,78 @@ fn validate_inner(
         })
     } else {
         Err(v.errors)
+    }
+}
+
+fn step_tree_has_abstain_if(steps: &[Step]) -> bool {
+    steps.iter().any(|s| {
+        s.model.as_ref().is_some_and(|m| m.abstain_if.is_some())
+            || s.steps.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.then.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.otherwise.as_deref().is_some_and(step_tree_has_abstain_if)
+    })
+}
+
+fn value_references_any(v: &Value, step_ids: &BTreeMap<String, String>) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            for (sid, each_id) in step_ids {
+                if s.contains(&format!("steps.{sid}.output")) {
+                    return Some(each_id.clone());
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(|x| value_references_any(x, step_ids)),
+        Value::Object(map) => map.values().find_map(|x| value_references_any(x, step_ids)),
+        _ => None,
+    }
+}
+
+/// Warn when an `each` step containing a model step with `abstain_if` flows into
+/// a downstream write step without an intervening `data.filter` checking `status`.
+fn check_abstain_if_write_leaks(def: &Ritual, effects: &[Effect], warnings: &mut Vec<String>) {
+    let write_steps: std::collections::BTreeSet<&str> = effects
+        .iter()
+        .filter(|e| e.effect == "write" || e.effect == "idempotent_write")
+        .map(|e| e.step.as_str())
+        .collect();
+    let mut unfiltered: BTreeMap<String, String> = BTreeMap::new();
+    for s in &def.steps {
+        let sid = s.id.as_deref().unwrap_or("");
+        if s.each.is_some()
+            && !sid.is_empty()
+            && s.steps.as_deref().is_some_and(step_tree_has_abstain_if)
+        {
+            unfiltered.insert(sid.to_string(), sid.to_string());
+            continue;
+        }
+        let Some(args) = &s.arguments else {
+            continue;
+        };
+        let args_val = Value::Object(
+            args.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        );
+        let Some(origin_each) = value_references_any(&args_val, &unfiltered) else {
+            continue;
+        };
+        let op = s.operation.as_deref().unwrap_or("");
+        if op == "data.filter" {
+            let pred = args
+                .get("predicate")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if pred.contains("status") {
+                continue;
+            }
+        }
+        if write_steps.contains(sid) || s.hold.is_some() {
+            warnings.push(format!(
+                "step {sid}: uses output from `each` step `{origin_each}` (which has `abstain_if`) without filtering by `status == \"returned\"`; abstained items stay in `steps.{origin_each}.output` and will be included in this write"
+            ));
+        } else if !sid.is_empty() {
+            unfiltered.insert(sid.to_string(), origin_each);
+        }
     }
 }
 

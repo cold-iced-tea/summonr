@@ -1545,8 +1545,8 @@ impl Core {
     fn brief(&self, s: Value) -> Result<Value, RpcErr> {
         const KEEP: &[&str] = &[
             "id", "parent", "ritual", "version", "hash", "model", "status", "outcome", "started",
-            "ended", "done", "total", "requests", "tokens", "inputs", "mana", "result", "error",
-            "warnings", "petitions", "familiar", "cost_microusd", "shadow_cost_microusd",
+            "ended", "done", "total", "requests", "tokens", "inputs", "mana", "items", "result",
+            "error", "warnings", "petitions", "familiar", "cost_microusd", "shadow_cost_microusd",
         ];
         const MAX_BRIEF_INPUT_BYTES: usize = 200;
         fn compact_brief_inputs(v: &Value) -> Value {

@@ -301,6 +301,19 @@ impl Core {
         }
         if let Some(m) = &spec.model {
             backend::split_model(m).map_err(RpcErr::invalid)?;
+            if version > 0
+                && signed::is_agent(&spec.caller)
+                && def.model.as_deref().is_some_and(|pinned| pinned != m)
+            {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!(
+                        "only the owner may override the pinned model on saved ritual `{}` (requested `{m}`); run with the pinned model or ask the owner to update the ritual.",
+                        def.ritual
+                    ),
+                ));
+            }
         }
         let model = spec.model.clone().or_else(|| def.model.clone());
         let settings = spec
@@ -359,6 +372,16 @@ impl Core {
                     "refuse" => refuse = Some(msg),
                     "note" => {}
                     _ => warnings.push(msg),
+                }
+            }
+        }
+        if version > 0 {
+            if let (Some(m), Some(pinned)) = (&spec.model, def.model.as_deref()) {
+                if pinned != m {
+                    warnings.push(format!(
+                        "model overridden via --model to `{m}` (ritual `{}` version {version} pins `{pinned}`)",
+                        def.ritual
+                    ));
                 }
             }
         }
