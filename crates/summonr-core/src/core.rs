@@ -3518,6 +3518,7 @@ fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "sessions", "cost_unknown", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(tx, "pact_outbox", "actor", "TEXT")?;
     add_column(tx, "petitions", "decided_by", "TEXT")?;
+    add_column(tx, "petitions", "evidence_digests", "TEXT")?;
     add_column(tx, "operators", "parent", "TEXT")?;
     add_column(tx, "familiars", "owner", "TEXT")?;
     Ok(())

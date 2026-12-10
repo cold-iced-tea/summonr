@@ -1339,3 +1339,77 @@ fn simulated_open_target_without_grant_keeps_io_refusal() {
         "draft drill must keep its own IO refusal rather than open-target error: {out}"
     );
 }
+
+#[test]
+fn permit_refuses_when_pinned_read_evidence_file_changes() {
+    let h = Home::new("");
+    let dir = h.root.join("evidence-toctou");
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy_path = dir.join("policy.toml");
+    let target_path = dir.join("output.txt");
+    std::fs::write(&policy_path, "allow_rotate = true\n").unwrap();
+    std::fs::write(&target_path, "old-output\n").unwrap();
+    let root = dir.to_str().unwrap();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "evidence-gated-write",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": root}}
+            ],
+            "steps": [
+                {"id": "read_policy", "operation": "file.read_text", "arguments": {"root": root, "path": "policy.toml"}},
+                {"id": "write_out", "operation": "file.write_text", "hold": true, "arguments": {"root": root, "path": "output.txt", "text": "new-output"}}
+            ],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    h.call(
+        "grant",
+        json!({"ritual": "evidence-gated-write", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": root}}),
+    )
+    .unwrap();
+
+    // Run 1: policy.toml mutates while the hold is pending -> permit MUST fail closed as `stale`!
+    h.run(json!({"target": "evidence-gated-write"}));
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid1 = pending[0]["id"].as_str().unwrap().to_string();
+    let pins = pending[0]["evidence_digests"]
+        .as_object()
+        .expect("evidence_digests pinned");
+    assert_eq!(pins.len(), 1, "expected policy.toml to be pinned: {pending}");
+
+    // Mutate the read-evidence file (NOT the write target!) before approving.
+    std::fs::write(&policy_path, "allow_rotate = false\n").unwrap();
+    let res1 = permit(&h, &pid1);
+    assert_eq!(
+        res1["decided"][0]["status"], "stale",
+        "stale read-evidence must refuse permit: {res1}"
+    );
+    assert!(
+        res1["decided"][0]["result"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("stale evidence"),
+        "expected stale evidence message: {res1}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target_path).unwrap(),
+        "old-output\n",
+        "write target must remain untouched when read-evidence goes stale"
+    );
+
+    // Run 2: read-evidence remains unchanged -> permit MUST succeed!
+    h.run(json!({"target": "evidence-gated-write"}));
+    let pending2 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid2 = pending2[0]["id"].as_str().unwrap().to_string();
+    let res2 = permit(&h, &pid2);
+    assert_eq!(
+        res2["decided"][0]["status"], "applied",
+        "unchanged evidence must allow permit: {res2}"
+    );
+    assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "new-output");
+}

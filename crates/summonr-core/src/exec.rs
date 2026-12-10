@@ -589,6 +589,9 @@ pub struct Run {
     pub(crate) abstain_work: Arc<AtomicU64>,
     /// `abstain_work` when the current outermost step started.
     pub(crate) abstain_step_mark: u64,
+    /// SHA-256 digests of regular files read during this run tree, pinned onto any held write
+    /// petition so `permit` fails closed (`Stale`, exit 5) if underlying read-evidence mutates.
+    pub read_evidence: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 /// At most `max` characters of `s`, marked when cut.
@@ -901,6 +904,7 @@ impl Run {
             output_model_tainted: false,
             body_abstained: false,
             body_abstain_marked: false,
+            read_evidence: self.read_evidence.clone(),
         }
     }
 
@@ -1997,10 +2001,16 @@ impl Run {
                 held_by,
             )
             .map_err(|e| Fail::Failed(e.message))?;
+        let evidence_pins = self.read_evidence.lock().unwrap().clone();
+        self.core.pin_petition_evidence(&pid, &evidence_pins);
+        let mut held_data = json!({"step": sid, "petition": pid, "operation": op, "arguments": args, "state": "held", "unbound": unbound, "held_by": held_by});
+        if !evidence_pins.is_empty() {
+            held_data["evidence_pins"] = json!(evidence_pins.len());
+        }
         self.emit(
             "held",
             format!("{op} {} held as petition {pid}", brief(args)),
-            json!({"step": sid, "petition": pid, "operation": op, "arguments": args, "state": "held", "unbound": unbound, "held_by": held_by}),
+            held_data,
         );
         scope
             .frames
@@ -2050,6 +2060,28 @@ impl Run {
             _ => brief(&out),
         };
         let simulated = matches!(evidence, Evidence::Simulated { .. });
+        if effect == "read" && !simulated {
+            if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
+                let candidate = match args.get("root").and_then(|v| v.as_str()) {
+                    Some(root) if !std::path::Path::new(raw_path).is_absolute() => {
+                        std::path::Path::new(root).join(raw_path)
+                    }
+                    _ => std::path::PathBuf::from(raw_path),
+                };
+                if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                    if let Ok(meta) = std::fs::metadata(&canon) {
+                        if meta.is_file() && meta.len() <= 16 * 1024 * 1024 {
+                            if let Ok(bytes) = std::fs::read(&canon) {
+                                self.read_evidence.lock().unwrap().insert(
+                                    canon.to_string_lossy().into_owned(),
+                                    crate::util::sha256_hex(&bytes),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let state = if simulated { "simulated" } else { "applied" };
         let text = format!("{op} {} → {shown}", brief(args));
         if effect == "pure" {

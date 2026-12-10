@@ -68,6 +68,23 @@ impl Core {
         Ok(id)
     }
 
+    /// Record SHA-256 digests of read-evidence files observed before a held write petition
+    /// so `permit` fails closed (`Stale`, exit 5) if any underlying evidence file mutates.
+    pub(crate) fn pin_petition_evidence(
+        &self,
+        pid: &str,
+        evidence_digests: &std::collections::BTreeMap<String, String>,
+    ) {
+        if evidence_digests.is_empty() {
+            return;
+        }
+        let encoded = serde_json::to_string(evidence_digests).unwrap_or_default();
+        self.persisted(self.db.lock().unwrap().execute(
+            "UPDATE petitions SET evidence_digests=?1 WHERE id=?2",
+            params![encoded, pid],
+        ));
+    }
+
     pub(super) fn petitions(&self, p: &requests::Petitions) -> Result<Vec<Petition>, RpcErr> {
         let who = principal::require_principal()?;
         let now = now_ms();
@@ -117,7 +134,7 @@ impl Core {
         };
         let db = self.db.lock().unwrap();
         let sql = format!(
-            "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction, p.held_by
+            "SELECT p.id, p.summon, p.ritual, p.step, p.operation, p.effect, p.arguments, p.verify, p.because, p.status, p.created, p.decided, p.result, p.selection, p.authority, p.digest, p.unbound, s.familiar, p.correction, p.held_by, p.evidence_digests
              FROM petitions p LEFT JOIN summons s ON s.id = p.summon
              WHERE (?1 = 'all' OR p.status = ?1) AND (?2 = '' OR p.summon = ?2)
                AND {vis_clause}
@@ -141,6 +158,11 @@ impl Core {
                     Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
                     None => Vec::new(),
                 };
+                let evidence_digests: std::collections::BTreeMap<String, String> =
+                    match r.get::<_, Option<String>>(20)? {
+                        Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                        None => std::collections::BTreeMap::new(),
+                    };
                 let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
                 let relayed = operation == "pact.decide";
                 let digest = digest.or_else(|| {
@@ -163,6 +185,7 @@ impl Core {
                     "familiar": familiar,
                     "correction": (!correction.is_null()).then_some(correction),
                     "held_by": held_by,
+                    "evidence_digests": evidence_digests,
                 })).map_err(|e|rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(e)))
             })
             .map_err(storage_error)?;
@@ -767,6 +790,25 @@ impl Core {
                 return Err(Fail::Stale {
                     current: None, message: "the operation no longer has its recorded binding".into(),
                 });
+            }
+            // Verify pinned read-evidence files before applying the write: closes non-monotonic
+            // TOCTOU where a premise file mutates while the write hold is pending.
+            for (ev_path, expected_sha) in &pet.evidence_digests {
+                let bytes = std::fs::read(ev_path).map_err(|_| Fail::Stale {
+                    current: None,
+                    message: format!(
+                        "read-evidence file `{ev_path}` is missing since petition was held (stale evidence)"
+                    ),
+                })?;
+                let now_sha = sha256_hex(&bytes);
+                if now_sha != *expected_sha {
+                    return Err(Fail::Stale {
+                        current: Some(now_sha),
+                        message: format!(
+                            "read-evidence file `{ev_path}` changed since petition was held (stale evidence)"
+                        ),
+                    });
+                }
             }
             // The adapter checks the recorded digest exactly once, immediately
             // before its write. Failures carry the observed digest back here.

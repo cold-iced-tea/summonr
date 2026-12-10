@@ -96,6 +96,7 @@
                 abstain_control: false,
                 abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 abstain_step_mark: 0,
+                read_evidence: Arc::new(Mutex::new(BTreeMap::new())),
             }
         }
 
