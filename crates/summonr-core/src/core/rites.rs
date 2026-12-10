@@ -835,6 +835,43 @@ stages:
     }
 
     #[test]
+    fn a_held_stage_fails_once_and_is_not_run_again() {
+        let home = crate::core::test_home::Home::new("{}");
+        let dir = home.root.join("held-stage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        home.inscribe_def(json!({
+            "ritual":"held-write", "reagents":{"file":{"select":["write_text"]}},
+            "requires":[{"reagent":"file","action":"write_text","on":{"root":root}}],
+            "steps":[{"id":"w","operation":"file.write_text","hold":true,
+                      "arguments":{"root":root,"path":"out.txt","text":"x"}}]
+        }), false);
+        home.grant_file_write("held-write", &root, None);
+        let file = home.path("held.yaml");
+        std::fs::write(&file, "rite: held
+stages:
+  - id: stage
+    ritual: held-write
+").unwrap();
+        let started = home.call("rite_start", json!({"file":file})).unwrap();
+        assert_eq!(started["stages"][0]["status"], "failed", "{started}");
+        let pending = |h: &crate::core::test_home::Home| {
+            h.call("petitions", json!({"status":"pending"})).unwrap().as_array().unwrap().len()
+        };
+        assert_eq!(pending(&home), 1);
+        // Advancing again neither reruns the stage nor files a second petition.
+        for _ in 0..2 {
+            let again = home.call("rite_advance", json!({"rite":"held"})).unwrap();
+            assert_eq!(again["stages"][0]["status"], "failed", "{again}");
+        }
+        assert_eq!(pending(&home), 1);
+        let events = home.call("rite_events", json!({"rite":"held"})).unwrap().to_string();
+        assert_eq!(events.matches("stage_started").count(), 1, "{events}");
+        assert!(events.contains("\"outcome\":\"held\""), "{events}");
+        assert!(!dir.join("out.txt").exists());
+    }
+
+    #[test]
     fn rite_resolves_transitive_stage_output() {
         let home = crate::core::test_home::Home::new("{}");
         home.inscribe_def(json!({
