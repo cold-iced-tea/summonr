@@ -442,7 +442,8 @@ pub(crate) fn help(style: Style, all: bool) {
         let op = grammar::parse(&args).expect("help example");
         println!("\nExample: summonr {}", grammar::render(&op, style).join(" "));
     }
-    println!("\nUse `summonr help COMMAND` for usage or `summonr help all` for both spellings and every clause.");
+    println!("\nGlobal flags: `--home PATH` (anywhere on the line, overrides SUMMONR_HOME), `--json`, `--full`, `--help`.");
+    println!("Start here: `summonr help ritual` (YAML template), `summonr tools <reagent>` (schemas), `summonr help COMMAND`, or `summonr help all`.");
 }
 
 #[cfg(test)]

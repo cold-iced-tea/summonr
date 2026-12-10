@@ -374,15 +374,37 @@ fn depth_first(root: &str, rows: Vec<Value>) -> Vec<Value> {
 }
 
 /// The `summonr allow` command that grants one missing atom.
-fn allow_command(ritual: &str, g: &Grant) -> String {
-    let mut c = format!("summonr allow {ritual} --from {} --select {}", g.reagent, g.action);
-    for (k, v) in &g.on {
-        c.push_str(&format!(" --on {k}={v}"));
+/// Group grants that share `(reagent, on, into)` into a single `summonr allow ... --select a,b,c`
+/// command, preserving first-seen order and deduplicating actions.
+fn group_allow_commands(ritual: &str, grants: &[Grant]) -> Vec<String> {
+    type Key<'a> = (&'a str, &'a BTreeMap<String, String>, &'a BTreeMap<String, String>);
+    let mut order: Vec<Key<'_>> = Vec::new();
+    let mut actions: Vec<Vec<&str>> = Vec::new();
+    for g in grants {
+        let key: Key<'_> = (g.reagent.as_str(), &g.on, &g.into);
+        if let Some(idx) = order.iter().position(|k| k == &key) {
+            if !actions[idx].contains(&g.action.as_str()) {
+                actions[idx].push(g.action.as_str());
+            }
+        } else {
+            order.push(key);
+            actions.push(vec![g.action.as_str()]);
+        }
     }
-    for (k, v) in &g.into {
-        c.push_str(&format!(" --into {k}={v}"));
-    }
-    c
+    order
+        .into_iter()
+        .zip(actions)
+        .map(|((reagent, on, into), acts)| {
+            let mut c = format!("summonr allow {ritual} --from {reagent} --select {}", acts.join(","));
+            for (k, v) in on {
+                c.push_str(&format!(" --on {k}={v}"));
+            }
+            for (k, v) in into {
+                c.push_str(&format!(" --into {k}={v}"));
+            }
+            c
+        })
+        .collect()
 }
 
 pub(crate) enum FenceAcquire {
@@ -2063,21 +2085,42 @@ impl Core {
     }
 
     fn tools_list(&self, p: Value) -> Result<Value, RpcErr> {
-        let _: requests::Empty = decode(p)?;
+        let p: requests::Tools = decode(p)?;
+        let include_schemas = p.schemas || p.filter.is_some();
         let mut out: Vec<Value> = reagent::all_tools()
-            .map(|t| json!({"reagent": t.reagent, "tool": t.name, "effect": t.effect, "determinism": t.determinism, "description": t.description, "provenance": "built-in implementation"}))
+            .map(|t| {
+                let mut entry = json!({
+                    "reagent": t.reagent,
+                    "tool": t.name,
+                    "effect": t.effect,
+                    "determinism": t.determinism,
+                    "description": t.description,
+                    "provenance": "built-in implementation",
+                });
+                if include_schemas {
+                    let op = format!("{}.{}", t.reagent, t.name);
+                    entry["input_schema"] = reagent::input_schema(&op).unwrap_or_else(|| json!({}));
+                    entry["output_schema"] = reagent::output_schema(&op);
+                }
+                entry
+            })
             .collect();
         for (rname, mcp) in &self.cfg.mcp_reagents {
             for (tname, t) in &mcp.tools {
                 let effect = if t.effect == "read" { "read" } else { "write" };
-                out.push(json!({
+                let mut entry = json!({
                     "reagent": rname,
                     "tool": tname,
                     "effect": effect,
                     "determinism": "external",
                     "description": t.description.as_deref().unwrap_or(""),
                     "provenance": "configured mcp reagent",
-                }));
+                });
+                if include_schemas {
+                    entry["input_schema"] = json!({});
+                    entry["output_schema"] = json!({});
+                }
+                out.push(entry);
             }
         }
         for (rname, wasm) in &self.cfg.wasm_reagents {
@@ -2087,15 +2130,57 @@ impl Core {
                     "read" => ("read", "deterministic over live state"),
                     _ => ("write", "external"),
                 };
-                out.push(json!({
+                let mut entry = json!({
                     "reagent": rname,
                     "tool": tname,
                     "effect": effect,
                     "determinism": determinism,
                     "description": t.description,
                     "provenance": "configured wasm reagent",
-                }));
+                });
+                if include_schemas {
+                    entry["input_schema"] = json!({});
+                    entry["output_schema"] = json!({});
+                }
+                out.push(entry);
             }
+        }
+        if let Some(filter) = p.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let filtered: Vec<Value> = if let Some((r, t)) = filter.split_once('.') {
+                out.iter()
+                    .filter(|v| v["reagent"] == r && v["tool"] == t)
+                    .cloned()
+                    .collect()
+            } else {
+                out.iter()
+                    .filter(|v| v["reagent"] == filter)
+                    .cloned()
+                    .collect()
+            };
+            if filtered.is_empty() {
+                let mut reagents: Vec<String> = out
+                    .iter()
+                    .filter_map(|v| v["reagent"].as_str().map(String::from))
+                    .collect();
+                reagents.sort();
+                reagents.dedup();
+                let msg = if let Some((r, t)) = filter.split_once('.') {
+                    let tools: Vec<&str> = out
+                        .iter()
+                        .filter(|v| v["reagent"] == r)
+                        .filter_map(|v| v["tool"].as_str())
+                        .collect();
+                    if tools.is_empty() {
+                        format!("unknown reagent `{r}`; available reagents: {}", reagents.join(", "))
+                    } else {
+                        format!("reagent `{r}` has no tool `{t}`; available: {}", tools.join(", "))
+                    }
+                } else {
+                    format!("unknown reagent `{filter}`; available reagents: {}", reagents.join(", "))
+                };
+                return Err(RpcErr::not_found(msg));
+            }
+            return Ok(Value::Array(filtered));
         }
         Ok(Value::Array(out))
     }

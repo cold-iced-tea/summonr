@@ -285,6 +285,14 @@ pub fn output_type(
     reagent(r)?.output_type(t, args, arg_types)
 }
 
+/// Static JSON Schema for a built-in tool's return value (best-effort without concrete call arguments).
+pub fn output_schema(op: &str) -> Value {
+    let empty = BTreeMap::new();
+    output_type(op, None, &empty)
+        .unwrap_or(Ty::Any)
+        .to_json_schema()
+}
+
 pub fn write_target_values<'a>(
     cfg: Option<&crate::util::Config>,
     op: &str,
@@ -761,6 +769,21 @@ pub struct BuiltinCatalog<'a>(pub Option<&'a crate::util::Config>);
 impl ToolCatalog for BuiltinCatalog<'_> {
     fn tool_meta(&self, reagent: &str, tool: &str) -> Option<ToolMeta> {
         tool_meta(self.0, reagent, tool)
+    }
+
+    fn reagent_tools(&self, reagent_name: &str) -> Vec<String> {
+        let mut names: Vec<String> = reagent(reagent_name)
+            .map(|r| r.tools().iter().map(|t| t.name.to_string()).collect())
+            .unwrap_or_default();
+        if let Some(cfg) = self.0 {
+            if let Some(mcp) = cfg.mcp_reagents.get(reagent_name) {
+                names.extend(mcp.tools.keys().cloned());
+            }
+            if let Some(wasm) = cfg.wasm_reagents.get(reagent_name) {
+                names.extend(wasm.tools.keys().cloned());
+            }
+        }
+        names
     }
 
     fn input_schema(&self, op: &str) -> Option<Value> {

@@ -32,6 +32,7 @@ fn main() {
         Ok((home, indices)) => {
             let _ = ARG_INDICES.set(indices);
             if let Some(home) = home {
+                let _ = HOME_FLAG.set(home.clone());
                 std::env::set_var("SUMMONR_HOME", home);
             }
         }
@@ -174,6 +175,29 @@ fn misplaced_config(paths: &Paths) -> Option<String> {
 /// The command being run, so an envelope can carry its run's verdict.
 static VERB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static ARG_INDICES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+static HOME_FLAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn inject_home_into_grant_commands(data: &mut Value) {
+    let Some(home) = HOME_FLAG.get() else {
+        return;
+    };
+    let quoted = if home.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':')) {
+        home.clone()
+    } else {
+        format!("'{}'", home.replace('\'', "'\\''"))
+    };
+    if let Some(cmds) = data.get_mut("grant_commands").and_then(Value::as_array_mut) {
+        for c in cmds.iter_mut() {
+            if let Some(s) = c.as_str() {
+                if let Some(rest) = s.strip_prefix("summonr ") {
+                    if !rest.starts_with("--home ") {
+                        *c = json!(format!("summonr --home {quoted} {rest}"));
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn original_arg_index(index: usize) -> Option<usize> {
     ARG_INDICES.get()?.get(index).copied()
@@ -222,7 +246,8 @@ pub(crate) fn finish(res: Result<Value, RpcErr>, as_json: bool, human: impl FnOn
             }
             0
         }
-        Err(e) => {
+        Err(mut e) => {
+            inject_home_into_grant_commands(&mut e.data);
             if as_json {
                 let mut error = json!({"code": e.code, "message": e.message});
                 if let Some(index) = e.arg_index {
@@ -497,16 +522,62 @@ fn dispatch_connected(op: &Op, paths: &Paths, style: Style, client: &mut rpc::Cl
         "reliquary" => reliquary_command(op, client),
         "rite" => rite_command(op, client),
         "glean" => cli::runs::glean_command(op, client),
-        "satchel" => finish(client.call("tools", json!({})), json_out, |d| {
-            for t in d.as_array().into_iter().flatten() {
-                println!(
-                    "{} {} {}",
-                    bold(Ink::Bone, &format!("{:<18}", format!("{}.{}", s(t, "reagent"), s(t, "tool")))),
-                    paint(Ink::Ember, &format!("{:<17}", s(t, "effect"))),
-                    paint(Ink::Dim, &format!("{} · {}", s(t, "determinism"), s(t, "description")))
-                );
-            }
-        }),
+        "satchel" => {
+            let filter = op.positionals.first().cloned();
+            let schemas = filter.is_some() || op.full;
+            let req = json!({"filter": filter, "schemas": schemas});
+            finish(client.call("tools", req), json_out, |d| {
+                let list = d.as_array().map(Vec::as_slice).unwrap_or_default();
+                if filter.is_none() && !op.full {
+                    let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
+                        std::collections::BTreeMap::new();
+                    for t in list {
+                        grouped.entry(s(t, "reagent")).or_default().push(s(t, "tool"));
+                    }
+                    for (r, tools) in grouped {
+                        println!(
+                            "  {} {}",
+                            bold(Ink::Bone, &format!("{r:<12}")),
+                            paint(Ink::Dim, &tools.join(", "))
+                        );
+                    }
+                    println!(
+                        "{}",
+                        paint(
+                            Ink::Dim,
+                            "For input/output schemas: summonr tools <reagent>  or  summonr tools <reagent.tool> --json"
+                        )
+                    );
+                } else {
+                    for t in list {
+                        println!(
+                            "{} {} {}",
+                            bold(Ink::Bone, &format!("{:<18}", format!("{}.{}", s(t, "reagent"), s(t, "tool")))),
+                            paint(Ink::Ember, &format!("{:<17}", s(t, "effect"))),
+                            paint(Ink::Dim, &format!("{} · {}", s(t, "determinism"), s(t, "description")))
+                        );
+                        if let Some(props) = t["input_schema"]["properties"].as_object() {
+                            let req_set: std::collections::BTreeSet<&str> = t["input_schema"]["required"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .collect();
+                            let params: Vec<String> = props
+                                .keys()
+                                .map(|k| if req_set.contains(k.as_str()) { format!("{k}*") } else { k.clone() })
+                                .collect();
+                            if !params.is_empty() {
+                                println!("    {} {}", paint(Ink::Dim, "inputs: "), params.join(", "));
+                            }
+                        }
+                        if t.get("output_schema").is_some_and(|v| v != &json!({})) {
+                            println!("    {} {}", paint(Ink::Dim, "output: "), t["output_schema"]);
+                        }
+                    }
+                }
+            })
+        }
         other => finish(Err(RpcErr::invalid(format!("`{other}` is not available in this version"))), json_out, |_| {}),
     }
 }
@@ -523,6 +594,59 @@ fn run(op: Op, paths: &Paths, style: Style) -> i32 {
         None
     };
     if let Some(name) = help_for {
+        if name == "ritual" {
+            const TEMPLATE: &str = "\
+ritual: my-ritual
+language_version: 1
+description: Short summary of what this ritual does
+inputs:
+  dir: {type: string}
+requires:
+  - reagent: file
+    action: list
+    on: {root: \"${inputs.dir}\"}
+  - reagent: file
+    action: read_text
+    on: {root: \"${inputs.dir}\"}
+mana:
+  requests: 5
+  tokens: 20000
+  time: 60s
+steps:
+  - id: files
+    operation: file.list
+    arguments: {root: \"${inputs.dir}\", path: \".\"}
+  - id: classify
+    model: ollama/qwen3:4b
+    prompt: \"Summarize: ${steps.files.output.entries}\"
+    schema:
+      type: object
+      required: [summary]
+      additionalProperties: false
+      properties:
+        summary: {type: string}
+return:
+  summary: \"${steps.classify.output.summary}\"
+";
+            return if json_out {
+                finish(
+                    Ok(json!({
+                        "topic": "ritual",
+                        "template": TEMPLATE,
+                        "next": [
+                            "summonr compile ./my-ritual.yaml --json",
+                            "summonr tools file --json",
+                            "summonr save ./my-ritual.yaml --json",
+                        ],
+                    })),
+                    true,
+                    |_| {},
+                )
+            } else {
+                println!("Minimal ritual YAML template:\n\n{TEMPLATE}\nNext steps:\n  summonr compile ./my-ritual.yaml --json\n  summonr tools file --json\n  summonr save ./my-ritual.yaml");
+                0
+            };
+        }
         let verb = grammar::canonical_verb(&name).unwrap_or("");
         return match cli::help::resolve(verb) {
             Some(view) if json_out => finish(Ok(json!({"command": view.to_json()})), true, |_| {}),

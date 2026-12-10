@@ -376,6 +376,24 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 println!("{line}");
             }
         }),
+        Some("show") => {
+            let res = op
+                .positionals
+                .get(1)
+                .cloned()
+                .ok_or_else(|| crate::syntax_at(1, "name the petition ID: petition show ID"))
+                .and_then(|id| {
+                    let all = client.call("petitions", json!({"status": "all"}))?;
+                    all.as_array()
+                        .and_then(|list| list.iter().find(|p| s(p, "id") == id).cloned())
+                        .ok_or_else(|| RpcErr::not_found(format!("no petition `{id}`")))
+                });
+            finish(res, op.json, |d| {
+                for line in petition_list_lines(&json!([d])) {
+                    println!("{line}");
+                }
+            })
+        }
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
             let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound, "through": op.through}))

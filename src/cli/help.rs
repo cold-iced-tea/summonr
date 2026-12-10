@@ -449,11 +449,15 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "satchel",
-        usage: "tools [--json]",
-        flags: &["--json"],
-        examples: &["summonr tools --json"],
-        data: &[("[]", "reagents and their tools, with effect and description")],
-        exits: &[],
+        usage: "tools [REAGENT | REAGENT.TOOL] [--full] [--json]",
+        flags: &["--full", "--json"],
+        examples: &[
+            "summonr tools",
+            "summonr tools file",
+            "summonr tools file.list --json",
+        ],
+        data: &[("[]", "reagents and their tools, with effect, description, and input/output JSON Schemas when filtered or --full")],
+        exits: &[(3, "unknown reagent or tool")],
     },
     Spec {
         verb: "core",

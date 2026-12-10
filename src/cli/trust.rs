@@ -287,6 +287,16 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
         );
     }
     // A file: an export (optionally with a mark) or a reveal.
+    if !std::path::Path::new(&p[0]).exists() && (p[0].starts_with("s-") || p[0].starts_with("p-")) {
+        return finish(
+            Err::<Value, _>(RpcErr::invalid(format!(
+                "`{}` looks like a run or petition ID; `verify` checks a receipt file or chain mark (`summonr-mark:…`). Run `summonr verify` with no arguments to verify the full chain, or `summonr receipt {}` to inspect a run's receipt.",
+                p[0], p[0]
+            ))),
+            op.json,
+            |_| {},
+        );
+    }
     let file: Value = match read_json_file(&p[0], false) {
         Ok(v) => v,
         Err(e) => return finish(Err::<Value, _>(e), op.json, |_| {}),

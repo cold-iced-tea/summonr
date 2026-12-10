@@ -1204,3 +1204,160 @@ return:
     assert_eq!(permit_json["data"]["decided"][0]["bytes"], 4096, "{permit_json}");
     assert!(permit_out.stdout.len() < 600, "petition permit --json should stay compact (got {} bytes)", permit_out.stdout.len());
 }
+
+#[test]
+fn ax_p2_self_discovery_and_diagnostics() {
+    let home = CliHome::new("summonr-ax-p2");
+
+    // 1. `summonr help ritual` + top-level `--help` mentions `--home` and `help ritual`.
+    let help_ritual = home.ok_json(&["help", "ritual", "--json"]);
+    assert_eq!(help_ritual["data"]["topic"], "ritual", "{help_ritual}");
+    assert!(
+        help_ritual["data"]["template"].as_str().unwrap().contains("language_version: 1"),
+        "{help_ritual}"
+    );
+    let top_help = Command::new(env!("CARGO_BIN_EXE_summonr")).arg("--help").output().unwrap();
+    let top_help_str = String::from_utf8_lossy(&top_help.stdout);
+    assert!(top_help_str.contains("--home PATH"), "{top_help_str}");
+    assert!(top_help_str.contains("help ritual"), "{top_help_str}");
+
+    // 2. `summonr tools <reagent|reagent.tool> --json` returns filtered tools + input/output JSON Schemas.
+    let file_list = home.ok_json(&["tools", "file.list", "--json"]);
+    let arr = file_list["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{file_list}");
+    assert_eq!(arr[0]["reagent"], "file");
+    assert_eq!(arr[0]["tool"], "list");
+    assert!(arr[0]["input_schema"]["properties"]["root"].is_object(), "{file_list}");
+    assert!(arr[0]["output_schema"]["properties"]["entries"]["items"]["properties"]["name"].is_object(), "{file_list}");
+
+    let bad_tool = home.cmd().args(["tools", "file.nope", "--json"]).output().unwrap();
+    assert_eq!(bad_tool.status.code(), Some(3), "{bad_tool:?}");
+
+    // 3. Compile diagnostics: known fields on object-vs-list mismatch, did-you-mean on unknown tool,
+    //    and deduplicated unbound reagent error naming `requires:`.
+    let bad_each = home.join("bad-each.yaml");
+    std::fs::write(
+        &bad_each,
+        r#"ritual: bad-each
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {root: "/tmp"}
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {root: "/tmp", path: "."}
+  - id: loop
+    each: entry in steps.ls.output
+    steps:
+      - id: noop
+        operation: data.trim
+        arguments: {text: "a"}
+return:
+  ok: true
+"#,
+    )
+    .unwrap();
+    let each_err = home.cmd().args(["compile", bad_each.to_str().unwrap(), "--json"]).output().unwrap();
+    assert_eq!(each_err.status.code(), Some(2));
+    let each_err_str = String::from_utf8_lossy(&each_err.stdout);
+    assert!(each_err_str.contains("known fields: entries"), "{each_err_str}");
+
+    let bad_data = home.join("bad-data.yaml");
+    std::fs::write(
+        &bad_data,
+        r#"ritual: bad-data
+language_version: 1
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - id: j
+    operation: data.to_json
+    arguments: {value: "hi"}
+return:
+  j: "${steps.j.output}"
+"#,
+    )
+    .unwrap();
+    let data_err = home.cmd().args(["compile", bad_data.to_str().unwrap(), "--json"]).output().unwrap();
+    let data_err_str = String::from_utf8_lossy(&data_err.stdout);
+    assert!(data_err_str.contains("did you mean `data.canonical_json`"), "{data_err_str}");
+
+    let unbound = home.join("unbound.yaml");
+    std::fs::write(
+        &unbound,
+        r#"ritual: unbound
+language_version: 1
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: a
+    operation: file.list
+    arguments: {root: "/tmp", path: "."}
+  - id: b
+    operation: file.read_text
+    arguments: {root: "/tmp", path: "x.txt"}
+return:
+  ok: true
+"#,
+    )
+    .unwrap();
+    let unbound_err = home.cmd().args(["compile", unbound.to_str().unwrap(), "--json"]).output().unwrap();
+    let unbound_json: Value = serde_json::from_slice(&unbound_err.stdout).unwrap();
+    let diags = unbound_json["data"]["diagnostics"].as_array().unwrap();
+    let unbound_msgs: Vec<&str> = diags
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .filter(|m| m.contains("not bound under `reagents`"))
+        .collect();
+    assert_eq!(unbound_msgs.len(), 1, "unbound reagent error should not repeat per step: {unbound_json}");
+    assert!(unbound_msgs[0].contains("requires:"), "{unbound_json}");
+
+    // 4. `grant_commands` groups same-root actions with `--select` and preserves `--home`.
+    let data_dir = home.join("inbox");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let root = data_dir.display().to_string();
+    let two_reads = home.join("two-reads.yaml");
+    std::fs::write(
+        &two_reads,
+        format!(
+            r#"ritual: two-reads
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+  - reagent: file
+    action: read_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: "."}}
+return:
+  entries: "${{steps.ls.output.entries}}"
+"#
+        ),
+    )
+    .unwrap();
+    assert!(home.cmd().args(["inscribe", two_reads.to_str().unwrap()]).output().unwrap().status.success());
+    let home_dir = home.join("").display().to_string();
+    let ungranted = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .args(["--home", &home_dir, "run", "two-reads", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ungranted.status.code(), Some(4), "{ungranted:?}");
+    let ungranted_json: Value = serde_json::from_slice(&ungranted.stdout).unwrap();
+    let cmds = ungranted_json["data"]["grant_commands"].as_array().unwrap();
+    assert_eq!(cmds.len(), 1, "same-root actions should be grouped into one allow command: {ungranted_json}");
+    let cmd_str = cmds[0].as_str().unwrap();
+    assert!(cmd_str.contains("--home "), "grant_commands must preserve --home: {cmd_str}");
+    assert!(cmd_str.contains("--select list,read_text"), "grant_commands should group --select: {cmd_str}");
+
+    // 5. `verify <run-id>` gives a clear hint instead of raw os error 2.
+    let bad_verify = home.cmd().args(["verify", "s-12345", "--json"]).output().unwrap();
+    assert_eq!(bad_verify.status.code(), Some(2), "{bad_verify:?}");
+    let bad_verify_str = String::from_utf8_lossy(&bad_verify.stdout);
+    assert!(bad_verify_str.contains("looks like a run or petition ID"), "{bad_verify_str}");
+}
