@@ -343,15 +343,7 @@ fn normalize_steps(
                 *each = format!("{} in {}", var.trim(), normalize_ref(rhs.trim()));
             }
         }
-        for inner in [
-            &mut s.steps,
-            &mut s.then,
-            &mut s.otherwise,
-            &mut s.fallback,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for inner in s.child_blocks_mut() {
             normalize_steps(inner, defs, data_tools, lot_tools, desugared_assert, seq)?;
         }
     }
@@ -604,14 +596,10 @@ impl<'de> serde::Deserialize<'de> for OrderedValue {
 }
 
 fn steps_have_pending_schema_order(steps: &[Step]) -> bool {
-    steps.iter().any(|s| {
+    lint::walk(steps).any(|s| {
         s.model
             .as_ref()
             .is_some_and(|m| m.schema_order == Some(crate::schema::SchemaOrder::Pending))
-            || s.steps.as_deref().is_some_and(steps_have_pending_schema_order)
-            || s.then.as_deref().is_some_and(steps_have_pending_schema_order)
-            || s.otherwise.as_deref().is_some_and(steps_have_pending_schema_order)
-            || s.fallback.as_deref().is_some_and(steps_have_pending_schema_order)
     })
 }
 
@@ -826,10 +814,7 @@ fn collect_step_schema_orders(
         if let Some(order) = s.model.as_ref().and_then(|m| m.schema_order.clone()) {
             out.insert(key.clone(), order);
         }
-        for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback]
-            .into_iter()
-            .flatten()
-        {
+        for inner in s.child_blocks() {
             collect_step_schema_orders(inner, &key, out);
         }
     }
@@ -843,66 +828,58 @@ pub fn collect_schema_orders(def: &Ritual) -> BTreeMap<String, crate::schema::Sc
     out
 }
 
-pub fn parse_file(text: &str) -> Result<Ritual, String> {
-    use serde::de::DeserializeSeed;
-    let de = serde_yaml::Deserializer::from_str(text);
-    NoDupKeys.deserialize(de).map_err(|e| format_yaml_error(&e))?;
-    let mut def: Ritual = serde_yaml::from_str(text).map_err(|e| {
-        definition_error(&format_yaml_error(&e))
-    })?;
+fn finalize_parsed(
+    mut def: Ritual,
+    parse_ordered: impl FnOnce() -> Result<OrderedValue, String>,
+) -> Result<Ritual, String> {
     let needs_order = has_pending_schema_order(&def);
     normalize(&mut def)?;
     if needs_order {
-        let raw: OrderedValue =
-            serde_yaml::from_str(text).map_err(|e| format_yaml_error(&e))?;
+        let raw = parse_ordered()?;
         apply_pending_schema_orders(&mut def, &raw);
     }
     Ok(def)
 }
 
+pub fn parse_file(text: &str) -> Result<Ritual, String> {
+    use serde::de::DeserializeSeed;
+    let de = serde_yaml::Deserializer::from_str(text);
+    NoDupKeys.deserialize(de).map_err(|e| format_yaml_error(&e))?;
+    let def: Ritual = serde_yaml::from_str(text).map_err(|e| {
+        definition_error(&format_yaml_error(&e))
+    })?;
+    finalize_parsed(def, || {
+        serde_yaml::from_str(text).map_err(|e| format_yaml_error(&e))
+    })
+}
+
 /// JSON is parsed strictly as JSON; builders are never executed here.
 pub fn parse_definition(path: &Path, text: &str) -> Result<Ritual, String> {
-    let mut def: Ritual = match path.extension().and_then(|s| s.to_str()) {
+    let json_err = |e: &serde_json::Error, detail: &dyn std::fmt::Display| {
+        format!(
+            "{}: line {}, column {}: invalid JSON definition: {detail}",
+            path.display(),
+            e.line(),
+            e.column()
+        )
+    };
+    let def: Ritual = match path.extension().and_then(|s| s.to_str()) {
         Some("json") => {
             use serde::de::DeserializeSeed;
             let mut de = serde_json::Deserializer::from_str(text);
-            NoDupKeys.deserialize(&mut de).map_err(|e| {
-                format!(
-                    "{}: line {}, column {}: invalid JSON definition: {e}",
-                    path.display(),
-                    e.line(),
-                    e.column()
-                )
-            })?;
-            serde_json::from_str(text).map_err(|e| {
-                format!(
-                    "{}: line {}, column {}: invalid JSON definition: {}",
-                    path.display(),
-                    e.line(),
-                    e.column(),
-                    definition_error(&e)
-                )
-            })?
+            NoDupKeys
+                .deserialize(&mut de)
+                .map_err(|e| json_err(&e, &e))?;
+            serde_json::from_str(text).map_err(|e| json_err(&e, &definition_error(&e)))?
         }
         Some("py") => {
             return Err("Python builders are not executable ritual inputs. Run a trusted builder explicitly with Python, then compile its emitted .json definition.".into());
         }
         _ => return parse_file(text).map_err(|e| format!("{}: {e}", path.display())),
     };
-    let needs_order = has_pending_schema_order(&def);
-    normalize(&mut def)?;
-    if needs_order {
-        let raw: OrderedValue = serde_json::from_str(text).map_err(|e| {
-            format!(
-                "{}: line {}, column {}: invalid JSON definition: {e}",
-                path.display(),
-                e.line(),
-                e.column()
-            )
-        })?;
-        apply_pending_schema_orders(&mut def, &raw);
-    }
-    Ok(def)
+    finalize_parsed(def, || {
+        serde_json::from_str(text).map_err(|e| json_err(&e, &e))
+    })
 }
 
 pub fn canonical_json(def: &Ritual) -> String {
@@ -964,10 +941,7 @@ fn pin_steps(steps: &mut [Step], resolve: Resolver) -> Result<(), String> {
             s.version = Some(ver);
             s.hash = Some(hash);
         }
-        for inner in [&mut s.steps, &mut s.then, &mut s.otherwise, &mut s.fallback]
-            .into_iter()
-            .flatten()
-        {
+        for inner in s.child_blocks_mut() {
             pin_steps(inner, resolve)?;
         }
     }

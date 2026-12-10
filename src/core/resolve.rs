@@ -18,39 +18,31 @@ impl Core {
     fn unpinned_open_target_child(&self, def: &Ritual) -> Result<Option<String>, RpcErr> {
         fn walk(
             db: &Connection,
-            steps: &[ritual::Step],
+            def: &Ritual,
             depth: u32,
             max_depth: u32,
             visiting: &mut HashSet<(String, Option<u32>)>,
         ) -> Result<Option<String>, RpcErr> {
-            for s in steps {
-                if let Some(child_name) = &s.ritual {
-                    let key = (child_name.clone(), s.version);
-                    if depth < max_depth && !visiting.contains(&key) {
-                        if let Some((_, _, child_def)) = Store::ritual_in(db, child_name, s.version)? {
-                            if s.version.is_none()
-                                && !grants::open_target_steps(
-                                    db,
-                                    &child_def,
-                                    max_depth.saturating_sub(depth + 1),
-                                )?
-                                .is_empty()
-                            {
-                                return Ok(Some(child_name.clone()));
-                            }
-                            visiting.insert(key.clone());
-                            let hit = walk(db, &child_def.steps, depth + 1, max_depth, visiting)?
-                                .or(walk(db, &child_def.finally, depth + 1, max_depth, visiting)?);
-                            visiting.remove(&key);
-                            if hit.is_some() {
-                                return Ok(hit);
-                            }
+            for (child_name, version) in def.direct_child_refs() {
+                let key = (child_name.clone(), version);
+                if depth < max_depth && !visiting.contains(&key) {
+                    if let Some((_, _, child_def)) = Store::ritual_in(db, &child_name, version)? {
+                        if version.is_none()
+                            && !grants::open_target_steps(
+                                db,
+                                &child_def,
+                                max_depth.saturating_sub(depth + 1),
+                            )?
+                            .is_empty()
+                        {
+                            return Ok(Some(child_name));
                         }
-                    }
-                }
-                for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
-                    if let Some(hit) = walk(db, sub, depth, max_depth, visiting)? {
-                        return Ok(Some(hit));
+                        visiting.insert(key.clone());
+                        let hit = walk(db, &child_def, depth + 1, max_depth, visiting)?;
+                        visiting.remove(&key);
+                        if hit.is_some() {
+                            return Ok(hit);
+                        }
                     }
                 }
             }
@@ -59,10 +51,7 @@ impl Core {
         let db = self.db.lock().unwrap();
         let max_depth = self.cfg.max_depth();
         let mut visiting = HashSet::new();
-        if let Some(hit) = walk(&db, &def.steps, 0, max_depth, &mut visiting)? {
-            return Ok(Some(hit));
-        }
-        walk(&db, &def.finally, 0, max_depth, &mut visiting)
+        walk(&db, def, 0, max_depth, &mut visiting)
     }
 
     pub(super) fn load_file(&self, path: &Path) -> Result<Ritual, RpcErr> {
@@ -153,20 +142,19 @@ impl Core {
             ));
         }
         ritual::prepare(&mut def, Path::new("."), resolver).map_err(RpcErr::invalid)?;
-        let (effects, return_types, warnings) = ritual::validate_with_return_types_cfg(
-            &def,
-            resolver,
-            &self.cfg,
-            self.cfg.max_depth(),
-        )
-        .map_err(|errors| {
-            RpcErr::invalid(ritual::contract_message(&errors)).with(json!({
-                "diagnostics": errors.into_iter().map(|message| json!({
-                    "code": "invalid_definition",
-                    "message": message,
-                })).collect::<Vec<_>>()
-            }))
-        })?;
+        let ritual::ValidationReport {
+            effects,
+            return_types,
+            warnings,
+        } = ritual::validate_ritual(&def, resolver, Some(&self.cfg), self.cfg.max_depth())
+            .map_err(|errors| {
+                RpcErr::invalid(ritual::contract_message(&errors)).with(json!({
+                    "diagnostics": errors.into_iter().map(|message| json!({
+                        "code": "invalid_definition",
+                        "message": message,
+                    })).collect::<Vec<_>>()
+                }))
+            })?;
         Ok(InlineContract { def, effects, return_types, warnings })
     }
 
@@ -235,7 +223,7 @@ impl Core {
             crate::util::parse_duration(t).map_err(RpcErr::invalid)?;
         }
         let effects =
-            ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
+            ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
                 .map_err(|errs| {
                     let migration_note = if errs
                         .iter()
@@ -250,7 +238,8 @@ impl Core {
                         def.ritual,
                         errs.join("\n  ")
                     ))
-                })?;
+                })?
+                .effects;
         // Refuse legacy unpinned child references (`version: None`) that reach an
         // `open_target` step, since a later child version could add an unwarded
         // write without changing the parent's content hash or re-confirming grants.

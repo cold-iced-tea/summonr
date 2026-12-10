@@ -724,8 +724,9 @@ impl Core {
         .map_err(|e| RpcErr::invalid(e.to_string()))?;
         ritual::prepare(&mut definition, Path::new("."), &self.resolver()).map_err(RpcErr::invalid)?;
         let effects =
-            ritual::validate_with_cfg(&definition, &self.resolver(), &self.cfg, self.cfg.max_depth())
-                .map_err(|errs| RpcErr::invalid(errs.join("\n  ")))?;
+            ritual::validate_ritual(&definition, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
+                .map_err(|errs| RpcErr::invalid(errs.join("\n  ")))?
+                .effects;
         self.save_ritual_as(
             &who,
             inscribe::SaveSource::Session {

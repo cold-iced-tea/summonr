@@ -146,17 +146,8 @@ pub fn collect_pinned_children(steps: &[Step], out: &mut Vec<(String, Option<u32
         if let Some(ref name) = step.ritual {
             out.push((name.clone(), step.version, step.hash.clone()));
         }
-        if let Some(ref sub) = step.steps {
+        for sub in step.child_blocks() {
             collect_pinned_children(sub, out);
-        }
-        if let Some(ref sub) = step.then {
-            collect_pinned_children(sub, out);
-        }
-        if let Some(ref sub) = step.otherwise {
-            collect_pinned_children(sub, out);
-        }
-        if let Some(ref fb) = step.fallback {
-            collect_pinned_children(fb, out);
         }
     }
 }

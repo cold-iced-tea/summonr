@@ -42,7 +42,7 @@ fn find_step<'a>(steps: &'a mut [crate::ritual::Step], id: &str) -> Option<&'a m
         if s.id.as_deref() == Some(id) {
             return Some(s);
         }
-        for inner in [s.steps.as_mut(), s.then.as_mut(), s.otherwise.as_mut()].into_iter().flatten() {
+        for inner in s.child_blocks_mut() {
             if let Some(found) = find_step(inner, id) {
                 return Some(found);
             }
@@ -189,8 +189,9 @@ impl Core {
             return Err(RpcErr::invalid(problems.join("; ")));
         }
         // The same checks a `hold` gets: a write, and a boolean reference.
-        let effects = crate::ritual::validate_with_cfg(&held, &self.resolver(), &self.cfg, self.cfg.max_depth())
-            .map_err(|errors| RpcErr::invalid(format!("held_by_caller: {}", errors.join("; "))))?;
+        let effects = crate::ritual::validate_ritual(&held, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
+            .map_err(|errors| RpcErr::invalid(format!("held_by_caller: {}", errors.join("; "))))?
+            .effects;
         let grants = self.grants_for(&t.ritual.name, &t.ritual.hash)?;
         let missing: Vec<String> = def
             .requires
@@ -212,8 +213,9 @@ impl Core {
     pub(in crate::core) fn validate_acceptance(&self, t: &Terms) -> Result<Value, RpcErr> {
         let Some(r) = &t.checks.ritual else { return Ok(Value::Null) };
         let def = crate::ritual::parse_file(&r.source).map_err(|e| RpcErr::invalid(format!("acceptance ritual: {e}")))?;
-        let effects = crate::ritual::validate(&def, &self.resolver(), &reagent::tool, self.cfg.max_depth())
-            .map_err(|errors| RpcErr::invalid(format!("acceptance ritual: {}", errors.join("; "))))?;
+        let effects = crate::ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
+            .map_err(|errors| RpcErr::invalid(format!("acceptance ritual: {}", errors.join("; "))))?
+            .effects;
         if !def.requires.is_empty()
             || effects.iter().any(|e| matches!(e.effect.as_str(), "write" | reagent::EXEC_EFFECT))
         {
@@ -747,3 +749,79 @@ impl Core {
 }
 
 // --------------------------------------------------------------------- calls
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::test_home::Home;
+
+    #[test]
+    fn held_by_caller_finds_and_validates_step_inside_fallback_block() {
+        let h = Home::new("");
+        let rf = h.root.join("fallback-hold.yaml");
+        std::fs::write(
+            &rf,
+            r#"
+ritual: fallback-hold
+mana: {requests: 0, time: 1m}
+requires:
+  - {reagent: mail, action: locate}
+  - {reagent: mail, action: move}
+steps:
+  - id: primary
+    operation: mail.locate
+    arguments: {message: "m1"}
+    fallback:
+      - id: recover_read
+        operation: mail.locate
+        arguments: {message: "m1"}
+      - id: recover_write
+        operation: mail.move
+        arguments: {message: "m1", folder: Receipts}
+return:
+  ok: true
+"#,
+        )
+        .unwrap();
+        h.inscribe(&rf, false);
+        let hash = h.call("contract", json!({"name": "fallback-hold"})).unwrap()["hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let caller = crate::keys::generate();
+        let callee = h.core.key.public();
+
+        let make_terms = |step: &str| {
+            let yaml = format!(
+                "pact: fb-hold\ncaller: {}\ncallee: {}\nritual: {{name: fallback-hold, hash: {hash}}}\nceilings: {{deadline: 1h}}\nheld_by_caller:\n  - {{step: {step}, when: true}}\nexpires: 2099-01-01\n",
+                caller.public().text(),
+                callee.text(),
+            );
+            pact::parse_terms(&yaml).unwrap()
+        };
+
+        // Write step inside `fallback` is found and validated with its hold note.
+        let ok = h.core.validate_on_callee(&make_terms("recover_write")).unwrap();
+        let effects = ok["effects"].as_array().unwrap();
+        let write_effect = effects
+            .iter()
+            .find(|e| e["step"].as_str().is_some_and(|s| s.ends_with("recover_write")))
+            .expect("recover_write effect must be present");
+        assert!(
+            write_effect["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str().is_some_and(|s| s.contains("held as a petition"))),
+            "expected hold note on fallback write step: {write_effect}"
+        );
+
+        // Read-only step inside `fallback` is found (not "no step") and rejected as non-write.
+        let err = h.core.validate_on_callee(&make_terms("recover_read")).unwrap_err();
+        assert!(
+            err.message.contains("`hold` applies to writes"),
+            "expected hold-on-read rejection, got: {}",
+            err.message
+        );
+    }
+}

@@ -284,7 +284,7 @@ impl Core {
                 if s.ritual.is_some() {
                     each(s)?;
                 }
-                for inner in [&mut s.steps, &mut s.then, &mut s.otherwise, &mut s.fallback].into_iter().flatten() {
+                for inner in s.child_blocks_mut() {
                     children(inner, each)?;
                 }
             }
@@ -510,8 +510,9 @@ impl Core {
         let (_, _, judged) = self
             .load_ritual(candidate, Some(candidate_version))?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{candidate}`")))?;
-        let effects = ritual::validate_with_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
-            .map_err(|errs| RpcErr::invalid(format!("touchstone `{touchstone}` is not valid:\n  {}", errs.join("\n  "))))?;
+        let effects = ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
+            .map_err(|errs| RpcErr::invalid(format!("touchstone `{touchstone}` is not valid:\n  {}", errs.join("\n  "))))?
+            .effects;
         crate::touchstone::eligible(&def, &effects, &judged).map_err(RpcErr::invalid)?;
         Ok(Pinned { name: touchstone.to_string(), version, hash })
     }

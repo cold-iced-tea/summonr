@@ -2860,44 +2860,23 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
 
             fn collect_pinned_children_tx(
                 tx: &rusqlite::Transaction<'_>,
-                steps: &[ritual::Step],
+                def: &Ritual,
                 depth: u32,
                 visited: &mut HashSet<(String, String)>,
                 out: &mut Vec<String>,
             ) {
-                for s in steps {
-                    if let Some(child_name) = &s.ritual {
-                        if !out.iter().any(|n| n == child_name) {
-                            out.push(child_name.clone());
-                        }
-                        if depth < 64 {
-                            if let Ok(Some((_, child_hash, child_def))) =
-                                Store::ritual_in(tx, child_name, s.version)
-                            {
-                                if visited.insert((child_name.clone(), child_hash)) {
-                                    collect_pinned_children_tx(
-                                        tx,
-                                        &child_def.steps,
-                                        depth + 1,
-                                        visited,
-                                        out,
-                                    );
-                                    collect_pinned_children_tx(
-                                        tx,
-                                        &child_def.finally,
-                                        depth + 1,
-                                        visited,
-                                        out,
-                                    );
-                                }
+                for (child_name, version) in def.direct_child_refs() {
+                    if !out.iter().any(|n| n == &child_name) {
+                        out.push(child_name.clone());
+                    }
+                    if depth < 64 {
+                        if let Ok(Some((_, child_hash, child_def))) =
+                            Store::ritual_in(tx, &child_name, version)
+                        {
+                            if visited.insert((child_name, child_hash)) {
+                                collect_pinned_children_tx(tx, &child_def, depth + 1, visited, out);
                             }
                         }
-                    }
-                    for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback]
-                        .into_iter()
-                        .flatten()
-                    {
-                        collect_pinned_children_tx(tx, sub, depth, visited, out);
                     }
                 }
             }
@@ -2921,14 +2900,7 @@ fn record_run_principals(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
                         .any(|pat| crate::scope::pattern_covers(pat, r_name))
                     {
                         visited.insert((r_name.clone(), r_hash.clone()));
-                        collect_pinned_children_tx(tx, &r_def.steps, 0, &mut visited, &mut children);
-                        collect_pinned_children_tx(
-                            tx,
-                            &r_def.finally,
-                            0,
-                            &mut visited,
-                            &mut children,
-                        );
+                        collect_pinned_children_tx(tx, r_def, 0, &mut visited, &mut children);
                     }
                 }
                 let mut added: Vec<String> = children
@@ -3157,7 +3129,7 @@ fn collect_migration_usage(
                 }
             }
         }
-        for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+        for sub in s.child_blocks() {
             collect_migration_usage(tx, sub, depth, visiting, out, unresolved_child)?;
         }
     }

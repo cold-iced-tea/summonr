@@ -210,7 +210,7 @@ impl Store {
             let result = ritual::decode_stored(&raw)
                 .map_err(|e| format!("invalid stored ritual: {e}"))
                 .and_then(|def| {
-                    ritual::validate_with_warnings_cfg(&def, &resolve, cfg, cfg.max_depth())
+                    ritual::validate_ritual(&def, &resolve, Some(cfg), cfg.max_depth())
                         .map_err(|errors| ritual::contract_message(&errors))
                 });
             if let Err(error) = result {

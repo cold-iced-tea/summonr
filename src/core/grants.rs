@@ -93,7 +93,7 @@ impl OpenTargetWalk<'_> {
                     }
                 }
             }
-            for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+            for sub in s.child_blocks() {
                 self.collect(sub, prefix, depth, out)?;
             }
         }
@@ -187,7 +187,7 @@ fn collect_step_scopes(
                 }
             }
         }
-        for sub in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
+        for sub in s.child_blocks() {
             collect_step_scopes(sub, prefix, resolver, inputs, depth, max_depth, out);
         }
     }
@@ -659,8 +659,10 @@ impl Core {
             },
         )?;
         let resolver = self.resolver();
-        let effects = |def: &Ritual| ritual::validate_with_cfg(def, &resolver, &self.cfg, self.cfg.max_depth())
-            .map(|effects| effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>());
+        let effects = |def: &Ritual| {
+            ritual::validate_ritual(def, &resolver, Some(&self.cfg), self.cfg.max_depth())
+                .map(|report| report.effects.iter().map(|effect| json!(effect)).collect::<Vec<_>>())
+        };
         let after = effects(&current)
             .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)))?;
         let mut diffs = Vec::new();
@@ -786,20 +788,7 @@ impl Core {
                         continue;
                     }
                     if let Some((_, _, def)) = self.load_ritual(&name, None)? {
-                        fn children(steps: &[ritual::Step], out: &mut Vec<String>) {
-                            for s in steps {
-                                if let Some(r) = &s.ritual {
-                                    out.push(r.clone());
-                                }
-                                for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
-                                    children(inner, out);
-                                }
-                            }
-                        }
-                        let mut kids = Vec::new();
-                        children(&def.steps, &mut kids);
-                        children(&def.finally, &mut kids);
-                        for k in kids {
+                        for (k, _) in def.direct_child_refs() {
                             queue.push_back((k, Some(name.clone())));
                         }
                     }
@@ -917,13 +906,12 @@ impl Core {
         let (version, hash, def) = self
             .load_ritual(name, None)?
             .ok_or_else(|| RpcErr::not_found(format!("no ritual `{name}` in the grimoire")))?;
-        let (effects, return_types, _warnings) = ritual::validate_with_return_types_cfg(
-            &def,
-            &self.resolver(),
-            &self.cfg,
-            self.cfg.max_depth(),
-        )
-        .map_err(|errors| RpcErr::invalid(errors.join("; ")))?;
+        let ritual::ValidationReport {
+            effects,
+            return_types,
+            ..
+        } = ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
+            .map_err(|errors| RpcErr::invalid(errors.join("; ")))?;
         let grants = self.grants_for(name, &hash)?;
         let missing: Vec<String> = def
             .requires

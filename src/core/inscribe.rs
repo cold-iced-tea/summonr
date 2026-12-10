@@ -3,13 +3,13 @@
 use super::principal::{Act, PrincipalId};
 use super::*;
 
-struct RitualRemovalPlan {
-    saved: Vec<(u32, String)>,
-    targets: Vec<(u32, String)>,
-    kept: Vec<(u32, String)>,
-    removed_grants: Vec<(Grant, Option<String>)>,
-    remaining_grants: Vec<Grant>,
-    removed_only: Vec<Grant>,
+pub(super) struct RitualRemovalPlan {
+    pub(super) saved: Vec<(u32, String)>,
+    pub(super) targets: Vec<(u32, String)>,
+    pub(super) kept: Vec<(u32, String)>,
+    pub(super) removed_grants: Vec<(Grant, Option<String>)>,
+    pub(super) remaining_grants: Vec<Grant>,
+    pub(super) removed_only: Vec<Grant>,
 }
 
 /// Every ritual-creation path routes through `Core::save_ritual_as` so
@@ -65,15 +65,18 @@ impl Core {
         if let Some(name) = &p.name {
             def.ritual = name.clone();
         }
-        let (effects, mut warnings) =
-            ritual::validate_with_warnings_cfg(&def, &self.resolver(), &self.cfg, self.cfg.max_depth())
-                .map_err(|errs| {
-                    RpcErr::invalid(format!(
-                        "{} is not valid:\n  {}",
-                        path.display(),
-                        errs.join("\n  ")
-                    ))
-                })?;
+        let ritual::ValidationReport {
+            effects,
+            mut warnings,
+            ..
+        } = ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
+            .map_err(|errs| {
+                RpcErr::invalid(format!(
+                    "{} is not valid:\n  {}",
+                    path.display(),
+                    errs.join("\n  ")
+                ))
+            })?;
         let mut saved = self.save_ritual_as(
             who,
             SaveSource::Inscribe {
@@ -121,19 +124,11 @@ impl Core {
                 .map_err(|e| RpcErr::not_found(format!("cannot read {}: {e}", f.display())))?;
             let def = ritual::parse_definition(f, &text)
                 .map_err(|e| RpcErr::invalid(format!("{}: {e}", f.display())))?;
-            let mut children = BTreeSet::new();
-            fn named(steps: &[ritual::Step], out: &mut BTreeSet<String>) {
-                for s in steps {
-                    if let Some(r) = &s.ritual {
-                        out.insert(r.clone());
-                    }
-                    for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
-                        named(inner, out);
-                    }
-                }
-            }
-            named(&def.steps, &mut children);
-            named(&def.finally, &mut children);
+            let children: BTreeSet<String> = def
+                .direct_child_refs()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
             if let Some((other, _)) = found.get(&def.ritual) {
                 return Err(RpcErr::invalid(format!(
                     "{} and {} both define ritual `{}`",
@@ -393,7 +388,7 @@ impl Core {
     /// Plan which saved versions and bound grants of `name` would be removed
     /// by `ritual_remove` (shared between pre-authorization and the write
     /// transaction so both run the exact same logic).
-    fn plan_ritual_removal(
+    pub(super) fn plan_ritual_removal(
         db: &Connection,
         name: &str,
         version: Option<u32>,
@@ -515,9 +510,7 @@ impl Core {
                     let def = ritual::decode_stored(&raw).map_err(|e| {
                         RpcErr::storage(format!("invalid stored ritual `{caller}` v{version}: {e}"))
                     })?;
-                    let mut refs = Vec::new();
-                    child_refs(&def.steps, &mut refs);
-                    child_refs(&def.finally, &mut refs);
+                    let refs = def.direct_child_refs();
                     // A saved definition pins its children; an unpinned (legacy)
                     // reference resolves to the latest version.
                     let latest = saved.last().map(|(v, _)| *v);
@@ -651,18 +644,6 @@ impl Core {
         })?;
         self.refresh_saved_ritual_warning_in(&self.db.lock().unwrap());
         Ok(out)
-    }
-}
-
-/// Every child ritual a definition names, with its pinned version.
-fn child_refs(steps: &[ritual::Step], out: &mut Vec<(String, Option<u32>)>) {
-    for s in steps {
-        if let Some(r) = &s.ritual {
-            out.push((r.clone(), s.version));
-        }
-        for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
-            child_refs(inner, out);
-        }
     }
 }
 

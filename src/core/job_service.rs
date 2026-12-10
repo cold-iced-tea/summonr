@@ -12,8 +12,9 @@ impl Core {
             .load_ritual(&manifest.ritual, manifest.version)?
             .ok_or_else(|| RpcErr::not_found("job ritual must be saved first"))?;
         let effects =
-            ritual::validate(&def, &self.resolver(), &reagent::tool, self.cfg.max_depth())
-                .map_err(|e| RpcErr::invalid(e.join("; ")))?;
+            ritual::validate_ritual(&def, &self.resolver(), Some(&self.cfg), self.cfg.max_depth())
+                .map_err(|e| RpcErr::invalid(e.join("; ")))?
+                .effects;
         job_effects(&effects)?;
         if def.mana.requests.is_none()
             || def.mana.time.is_none()

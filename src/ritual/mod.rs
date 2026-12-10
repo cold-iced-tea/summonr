@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+#[cfg(test)]
 pub type ToolLookup = dyn Fn(&str, &str) -> Option<&'static crate::reagent::ToolSpec>;
 
 fn language_v1() -> u32 {
@@ -760,7 +761,44 @@ pub enum Kind {
     If,
 }
 
+impl Ritual {
+    /// Every direct `ritual:` step reference in `steps` and `finally`,
+    /// depth-first, as `(name, pinned_version)`.
+    pub fn direct_child_refs(&self) -> Vec<(String, Option<u32>)> {
+        lint::walk(&self.steps)
+            .chain(lint::walk(&self.finally))
+            .filter_map(|s| s.ritual.as_ref().map(|name| (name.clone(), s.version)))
+            .collect()
+    }
+}
+
 impl Step {
+    /// Direct child step blocks in canonical order: `each` body, `if` branches
+    /// (`then`, `else`), and `fallback`.
+    pub fn child_blocks(&self) -> impl DoubleEndedIterator<Item = &[Step]> {
+        [
+            self.steps.as_deref(),
+            self.then.as_deref(),
+            self.otherwise.as_deref(),
+            self.fallback.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Mutable direct child step blocks in canonical order: `each` body, `if`
+    /// branches (`then`, `else`), and `fallback`.
+    pub fn child_blocks_mut(&mut self) -> impl Iterator<Item = &mut [Step]> {
+        [
+            self.steps.as_deref_mut(),
+            self.then.as_deref_mut(),
+            self.otherwise.as_deref_mut(),
+            self.fallback.as_deref_mut(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     pub fn kind(&self) -> Result<Kind, String> {
         let mut kinds = Vec::new();
         if self.operation.is_some() {
@@ -840,12 +878,11 @@ pub use lint::lint;
 pub use template::{render_template, render_value, template_refs};
 pub use types::{Effect, Ty};
 pub(crate) use types::{closed_obj, image_handle_type, nullable};
-pub use validate::{
-    model_sites, validate, validate_with_cfg, validate_with_return_types_cfg,
-    validate_with_warnings_cfg,
-};
+pub use validate::{model_sites, validate_ritual, ValidationReport};
 #[cfg(test)]
-pub use validate::validate_with_warnings;
+pub use validate::{
+    validate, validate_with_cfg, validate_with_return_types_cfg, validate_with_warnings,
+};
 
 /// The error message for a definition that fails validation: the first
 /// problem in full, so a caller reading only `error.message` can act on it.

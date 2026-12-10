@@ -365,22 +365,9 @@ impl Core {
             return Ok((None, Vec::new()));
         };
         let root_hash = ritual::content_hash(&root_def);
-        let mut queue = std::collections::VecDeque::new();
+        let mut queue = std::collections::VecDeque::from(root_def.direct_child_refs());
         let mut seen = std::collections::BTreeSet::new();
         let mut pinned = Vec::new();
-
-        fn push_refs(steps: &[ritual::Step], queue: &mut std::collections::VecDeque<(String, Option<u32>)>) {
-            for s in steps {
-                if let Some(r) = &s.ritual {
-                    queue.push_back((r.clone(), s.version));
-                }
-                for inner in [&s.steps, &s.then, &s.otherwise, &s.fallback].into_iter().flatten() {
-                    push_refs(inner, queue);
-                }
-            }
-        }
-        push_refs(&root_def.steps, &mut queue);
-        push_refs(&root_def.finally, &mut queue);
 
         while let Some((child_name, child_ver)) = queue.pop_front() {
             if !seen.insert((child_name.clone(), child_ver)) {
@@ -388,8 +375,7 @@ impl Core {
             }
             if let Some((ver, _, child_def)) = self.load_ritual(&child_name, child_ver)? {
                 let child_hash = ritual::content_hash(&child_def);
-                push_refs(&child_def.steps, &mut queue);
-                push_refs(&child_def.finally, &mut queue);
+                queue.extend(child_def.direct_child_refs());
                 pinned.push(json!({
                     "name": child_name,
                     "version": ver,
@@ -823,42 +809,15 @@ impl Core {
             return true;
         };
         let db = self.db.lock().unwrap();
-        let Ok(rows) = (|| -> Result<Vec<(u32, String)>, rusqlite::Error> {
-            let mut q = db.prepare("SELECT version, hash FROM rituals WHERE name=?1 ORDER BY version")?;
-            let iter = q.query_map([&p.name], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            iter.collect()
-        })() else {
-            return true;
-        };
-        if rows.is_empty() {
-            return false;
+        match Self::plan_ritual_removal(&db, &p.name, p.version) {
+            Ok(plan) => grants::removal_lowers_floor(
+                &self.cfg,
+                &plan.removed_only,
+                &plan.remaining_grants,
+            ),
+            Err(err) if err.code == "not_found" => false,
+            Err(_) => true,
         }
-        let (targets, kept): (Vec<_>, Vec<_>) = match p.version {
-            Some(v) => rows.into_iter().partition(|(ver, _)| *ver == v),
-            None => (rows, Vec::new()),
-        };
-        if targets.is_empty() {
-            return false;
-        }
-        let hashes: BTreeSet<&str> = targets.iter().map(|(_, h)| h.as_str()).collect();
-        let kept_hashes: BTreeSet<&str> = kept.iter().map(|(_, h)| h.as_str()).collect();
-        let Ok(bindings) = Store::grant_bindings(&db, &p.name) else {
-            return true;
-        };
-        let mut removed = Vec::new();
-        let mut remaining = Vec::new();
-        for (grant, hash) in bindings {
-            let is_removed = match hash.as_deref() {
-                Some(h) => hashes.contains(h) && !kept_hashes.contains(h),
-                None => kept.is_empty(),
-            };
-            if is_removed {
-                removed.push(grant);
-            } else {
-                remaining.push(grant);
-            }
-        }
-        grants::removal_lowers_floor(&self.cfg, &removed, &remaining)
     }
 
     /// Enforce owner presence at the mutation gate for `method` with `params`.
