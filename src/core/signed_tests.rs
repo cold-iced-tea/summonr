@@ -19,13 +19,11 @@ fn agent(h: &Home, name: &str, allow: &[&str]) -> Agent {
 
 /// Send one signed request through the core and open its signed reply.
 fn signed_at(h: &Home, a: &Agent, method: &str, params: Value, ts: i64, nonce: &str) -> Result<Value, RpcErr> {
-    let frame = seal_request(&a.key, &h.core.key.public().id(), method, &params, ts, nonce);
-    let reply = h.core.handle_signed(&frame);
-    open_reply(&reply, &h.core.key.public(), nonce).expect("replies are signed by the core and bound to the nonce")
+    h.signed_call_at(&a.key, method, params, ts, nonce)
 }
 
 fn signed(h: &Home, a: &Agent, method: &str, params: Value) -> Result<Value, RpcErr> {
-    signed_at(h, a, method, params, now_ms(), &new_nonce())
+    h.signed_call(&a.key, method, params)
 }
 
 fn receipt(h: &Home, a: &Agent, extra: Value) -> Value {
@@ -320,22 +318,19 @@ fn clock_skew_reason_logged() {
 
 #[test]
 fn replay_after_restart_refused() {
-    let root = crate::store::test_support::TempDir::new("summonr-replay");
-    let paths = Paths { runtime: root.join("run"), state: root.join("state"), config: root.join("config") };
-    let c = Core::open(paths.clone()).unwrap();
-    let _principal = principal::PrincipalGuard::enter(principal::PrincipalId::Owner);
-    c.dispatch("familiar_new", json!({"name": "alpha"})).unwrap();
-    let key = crate::keys::load(&paths.config.join("familiars/alpha.key")).unwrap();
+    let h = Home::new("");
+    h.call("familiar_new", json!({"name": "alpha"})).unwrap();
+    let key = crate::keys::load(&h.core.paths.config.join("familiars/alpha.key")).unwrap();
     let nonce = new_nonce();
-    let frame = seal_request(&key, &c.key.public().id(), "rituals", &json!({}), now_ms(), &nonce);
-    open_reply(&c.handle_signed(&frame), &c.key.public(), &nonce).unwrap().unwrap();
-    drop(c);
+    let ts = now_ms();
+    h.signed_call_at(&key, "rituals", json!({}), ts, &nonce).unwrap();
     // A restarted core still remembers the nonce.
-    let c = Core::open(paths).unwrap();
-    let e = open_reply(&c.handle_signed(&frame), &c.key.public(), &nonce).unwrap().unwrap_err();
+    let h = h.restart();
+    let e = h
+        .signed_call_at(&key, "rituals", json!({}), ts, &nonce)
+        .unwrap_err();
     assert_eq!(e.code, "not_authenticated");
-    assert!(c.last_refusal().unwrap().contains("replay"), "{:?}", c.last_refusal());
-    drop(c);
+    assert!(h.core.last_refusal().unwrap().contains("replay"), "{:?}", h.core.last_refusal());
 }
 
 #[test]

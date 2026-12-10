@@ -350,7 +350,7 @@ fn a_malformed_salt_is_a_problem_not_a_crash() {
 fn child_epitaphs_record_who_asked_for_the_root() {
     let (h, _mail) = Home::triage();
     let started = h.call("invoke", json!({"target":"inbox-triage","model":"mock/keyword","caller":"agent","args":{"count":1,"apply":false}})).unwrap();
-    h.call("wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
+    h.wait_run(started["summon"].as_str().unwrap());
     let all = epitaphs(&h.core);
     assert!(all.len() > 1);
     for e in &all {
@@ -481,7 +481,7 @@ fn merkle_inclusion_proofs_verify_and_detect_tampering() {
 fn brief_wait_and_get_drop_the_bulk_but_keep_the_result() {
     let (h, _mail) = Home::triage();
     let started = h.call("invoke", json!({"target":"inbox-triage","model":"mock/keyword","args":{"count":1,"apply":false}})).unwrap();
-    let full = h.call("wait", json!({"summon": started["summon"], "timeout_ms": 10000})).unwrap();
+    let full = h.wait_run(started["summon"].as_str().unwrap());
     assert!(full.get("effects").is_some());
     for brief in [
         h.call("wait", json!({"summon": started["summon"], "timeout_ms": 10000, "brief": true})).unwrap(),
@@ -602,19 +602,13 @@ fn epitaph_and_subscribe_accept_unique_prefix_and_refuse_ambiguity() {
 #[test]
 fn w07_epitaphs_anchor_audit_log_head_and_detect_resigned_audit_deletion() {
     let h = Home::new("");
-    let rf = h.root.join("pure.yaml");
-    std::fs::write(
-        &rf,
-        "ritual: pure-w07\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  hi  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
-    )
-    .unwrap();
-    h.call("inscribe", json!({"path": rf})).unwrap();
+    h.inscribe_pure("pure-w07");
     // Run 1 seals epitaph #1 anchoring audit_log after inscribe.
     let s1 = h.call("invoke", json!({"target": "pure-w07", "cwd": "/"})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    h.call("wait", json!({"summon": s1, "timeout_ms": 10_000})).unwrap();
+    h.wait_run(&s1);
     // Add an audit mutation between runs (e.g., familiar_add), then run 2.
     let fam = crate::keys::generate();
     h.call("familiar_add", json!({"name": "scout", "key": fam.public().text()})).unwrap();
@@ -622,7 +616,7 @@ fn w07_epitaphs_anchor_audit_log_head_and_detect_resigned_audit_deletion() {
         .as_str()
         .unwrap()
         .to_string();
-    h.call("wait", json!({"summon": s2, "timeout_ms": 10_000})).unwrap();
+    h.wait_run(&s2);
 
     // Honest chain + offline evidence bundle verify cleanly.
     let v_ok = h.call("chain_verify", json!({})).unwrap();
@@ -699,23 +693,17 @@ fn w07_epitaphs_anchor_audit_log_head_and_detect_resigned_audit_deletion() {
 #[test]
 fn w10_chain_verify_distinguishes_logged_prune_from_unexplained_deletion() {
     let h = Home::new("");
-    let rf = h.root.join("pure.yaml");
-    std::fs::write(
-        &rf,
-        "ritual: pure-w10\nmana: {requests: 0, time: 1m}\nsteps:\n  - id: s\n    operation: data.trim\n    arguments: {text: \"  ok  \"}\nreturn:\n  out: \"${steps.s.output}\"\n",
-    )
-    .unwrap();
-    h.call("inscribe", json!({"path": rf})).unwrap();
+    h.inscribe_pure("pure-w10");
     let s1 = h.call("invoke", json!({"target": "pure-w10", "cwd": "/"})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    h.call("wait", json!({"summon": s1, "timeout_ms": 10_000})).unwrap();
+    h.wait_run(&s1);
     let s2 = h.call("invoke", json!({"target": "pure-w10", "cwd": "/"})).unwrap()["summon"]
         .as_str()
         .unwrap()
         .to_string();
-    h.call("wait", json!({"summon": s2, "timeout_ms": 10_000})).unwrap();
+    h.wait_run(&s2);
 
     // Push s1 back in time so days=1 prunes ONLY s1, leaving s2.
     {
