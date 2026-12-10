@@ -1334,7 +1334,7 @@ mana: {{requests: 0, tool_calls: 4}}
 steps:
   - id: ls
     operation: file.list
-    arguments: {{root: "{root}", path: "."}}
+    arguments: {{root: "{root}", path: ""}}
 return:
   entries: "${{steps.ls.output.entries}}"
 "#
@@ -1568,4 +1568,132 @@ return:
     let pet_direct = home.ok_json(&["receipt", &pid, "--json"]);
     assert_eq!(pet_direct["data"]["verifies"], true, "{pet_direct}");
     assert_eq!(pet_direct["data"]["body_parsed"]["petition"], pid, "{pet_direct}");
+}
+
+#[test]
+fn ax_p3_each_values_and_fast_save_confirm() {
+    let home = CliHome::new("summonr-ax-p3");
+    let data_dir = home.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let root = data_dir.display().to_string();
+    std::fs::write(data_dir.join("a.txt"), "  alpha  ").unwrap();
+
+    // 1. P3-A: `steps.<each>.values` returns unwrapped kept outputs for `returned` items only.
+    let r_path = home.join("each-values.yaml");
+    std::fs::write(
+        &r_path,
+        format!(
+            r#"ritual: each-values
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: ""}}
+  - id: items
+    each: x in ["  alpha  ", "  beta  "]
+    steps:
+      - id: cleaned
+        operation: data.trim
+        arguments: {{text: "${{x}}"}}
+    keep: [cleaned]
+return:
+  unwrapped: "${{steps.items.values}}"
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["save", r_path.to_str().unwrap(), "--json"]);
+    assert!(
+        home.cmd()
+            .args(["allow", "each-values", "--from", "file", "--select", "list", "--on", &format!("root={root}")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let run1 = home.ok_json(&["run", "each-values", "--wait", "--json"]);
+    assert_eq!(
+        run1["data"]["result"]["unwrapped"],
+        json!([{"cleaned": "alpha"}, {"cleaned": "beta"}]),
+        "steps.<each>.values must unwrap runtime envelopes: {run1}"
+    );
+
+    // 2. P3-C: `save --replace --confirm` auto-confirms paused grants when authority did not widen.
+    std::fs::write(
+        &r_path,
+        format!(
+            r#"ritual: each-values
+language_version: 1
+description: updated pure description only
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: ""}}
+  - id: items
+    each: x in ["  gamma  "]
+    steps:
+      - id: cleaned
+        operation: data.trim
+        arguments: {{text: "${{x}}"}}
+    keep: [cleaned]
+return:
+  unwrapped: "${{steps.items.values}}"
+"#
+        ),
+    )
+    .unwrap();
+    let saved = home.ok_json(&["save", r_path.to_str().unwrap(), "--replace", "--confirm", "--json"]);
+    assert!(
+        saved["data"]["grants_confirmed"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected unchanged-authority edit to auto-confirm: {saved}"
+    );
+    let run2 = home.ok_json(&["run", "each-values", "--wait", "--json"]);
+    assert_eq!(run2["data"]["result"]["unwrapped"], json!([{"cleaned": "gamma"}]), "{run2}");
+
+    // 3. P3-C safety: adding a new effect refuses auto-confirm and returns `grants_pending_confirm`.
+    std::fs::write(
+        &r_path,
+        format!(
+            r#"ritual: each-values
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+  - reagent: file
+    action: read_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: ""}}
+  - id: rd
+    operation: file.read_text
+    arguments: {{root: "{root}", path: "a.txt"}}
+return:
+  text: "${{steps.rd.output.text}}"
+"#
+        ),
+    )
+    .unwrap();
+    let widened = home.ok_json(&["save", r_path.to_str().unwrap(), "--replace", "--confirm", "--json"]);
+    assert!(
+        widened["data"].get("grants_confirmed").is_none(),
+        "widened authority must NOT auto-confirm: {widened}"
+    );
+    assert!(
+        widened["data"]["grants_pending_confirm"].as_str().is_some(),
+        "widened authority should return confirm command: {widened}"
+    );
 }

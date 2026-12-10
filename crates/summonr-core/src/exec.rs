@@ -320,9 +320,26 @@ impl Env for Scope {
                 match found {
                     Some(v) => {
                         if v.status == StepStatus::Skipped
-                            && path.get(2).map(String::as_str) == Some("output")
+                            && matches!(path.get(2).map(String::as_str), Some("output" | "values"))
                         {
                             return Ok(Value::Null);
+                        }
+                        if v.kind == StepKind::Each
+                            && path.get(2).map(String::as_str) == Some("values")
+                        {
+                            let unwrapped: Vec<Value> = v
+                                .output
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|item| {
+                                    item.get("status").and_then(Value::as_str) == Some("returned")
+                                })
+                                .map(|item| {
+                                    item.get("outputs").cloned().unwrap_or(Value::Null)
+                                })
+                                .collect();
+                            return ritual::descend(Value::Array(unwrapped), &path[3..], path);
                         }
                         ritual::descend(
                             serde_json::to_value(v).expect("step record serializes"),

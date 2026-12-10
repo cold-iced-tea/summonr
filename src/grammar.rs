@@ -640,7 +640,7 @@ pub const CLAUSE_DEFS: &[ClauseDef] = &[
     ClauseDef::map("into", "into", "into", |op| &op.into, |op| &mut op.into, "into folder=Receipts", "into k=v", "--into k=v", "Destination scope of a permission"),
     ClauseDef::custom("version", Some("version"), "version", ClauseScope::Global, true, "version N", "--version N", "Pin the preceding target or reagent"),
     ClauseDef::bool_flag("replacement", Some("replacement"), "replace", ClauseScope::Global, |op| op.replace, |op| &mut op.replace, "replacement", "replacement", "--replace", "Explicitly replace the named target"),
-    ClauseDef::bool_flag("confirm", Some("confirm"), "confirm", ClauseScope::Verbs(&["grant", "offering"]), |op| op.confirm, |op| &mut op.confirm, "confirm", "confirm", "--confirm", "Confirm suspended grants or a risk-widening revision proposal"),
+    ClauseDef::bool_flag("confirm", Some("confirm"), "confirm", ClauseScope::Verbs(&["grant", "offering", "inscribe"]), |op| op.confirm, |op| &mut op.confirm, "confirm", "confirm", "--confirm", "Confirm suspended grants (or auto-confirm unchanged authority on save --replace)"),
     ClauseDef {
         id: "confirmed",
         keyword: Some("confirmed"),
@@ -1267,6 +1267,17 @@ fn validate_command_constraints(
             }
             cur.reject_clauses_outside(
                 &["json", "returning", "confirmed", "confirm", "presence"],
+                msg,
+                hint,
+            )?;
+        } else if verb == "inscribe" {
+            let msg = "confirm on save/inscribe requires --replace";
+            let hint = "save FILE --replace --confirm";
+            if !op.replace {
+                return Err(cur.err(cur.clause_index("confirm"), msg, hint));
+            }
+            cur.reject_clauses_outside(
+                &["json", "returning", "confirm", "replacement", "name", "file", "session"],
                 msg,
                 hint,
             )?;
@@ -2115,6 +2126,7 @@ mod tests {
         ("elegy s-1 full returning json", "record s-1 --full --json"),
         ("satchel file.list returning json", "tools file.list --json"),
         ("validate ./r.yaml full returning json", "compile ./r.yaml --full --json"),
+        ("inscribe ./r.yaml replacement confirm", "save ./r.yaml --replace --confirm"),
         ("rite start ./r.yaml reading hunts=./h.json given n=2", "workflow start ./r.yaml --arg-file hunts=./h.json --arg n=2"),
         ("graveyard children s-1 returning json", "history --children s-1 --json"),
         ("grant check bughunt-bench", "allow check bughunt-bench"),

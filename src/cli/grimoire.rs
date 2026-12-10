@@ -11,6 +11,15 @@ use serde_json::json;
 
 pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
     let json_out = op.json;
+    if op.confirm && !op.replace {
+        return finish(
+            Err(crate::RpcErr::syntax(
+                "`--confirm` on `save`/`inscribe` requires `--replace`",
+            )),
+            json_out,
+            |_| {},
+        );
+    }
             let res = if let Some(sess) = &op.session {
                 target(op, "a ritual name").and_then(|ritual| {
                     client.call(
@@ -25,7 +34,40 @@ pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
                         json!({"path": path, "cwd": cwd(), "name": op.name, "replace": op.replace}),
                     )
                 })
-            };
+            }
+            .and_then(|mut d| {
+                if op.replace && op.confirm && d["unchanged"] != true && d["inscribed"].is_null() {
+                    let ritual_name = s(&d, "ritual").to_string();
+                    let hash = s(&d, "hash").to_string();
+                    if !ritual_name.is_empty() && !hash.is_empty() {
+                        let preview = client.call("grant_confirm", json!({"ritual": ritual_name}))?;
+                        let has_pending = preview["pending"].as_array().is_some_and(|a| !a.is_empty());
+                        let has_open_targets = preview["open_target_steps"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty());
+                        let no_added_effects = preview["effect_diff"]
+                            .as_array()
+                            .is_some_and(|diffs| {
+                                diffs.iter().all(|diff| {
+                                    diff["added"].as_array().is_none_or(Vec::is_empty)
+                                        && diff["definition_diff"]["requires_added"]
+                                            .as_array()
+                                            .is_none_or(Vec::is_empty)
+                                })
+                            });
+                        if has_pending && !has_open_targets && no_added_effects {
+                            let confirmed = client.call(
+                                "grant_confirm",
+                                json!({"ritual": ritual_name, "expected_hash": hash}),
+                            )?;
+                            d["grants_confirmed"] = confirmed["confirmed"].clone();
+                        } else if has_pending {
+                            d["grants_pending_confirm"] = preview["confirm_command"].clone();
+                        }
+                    }
+                }
+                Ok(d)
+            });
             finish(res, json_out, |d| match d["inscribed"].as_array() {
                 // A directory, children first.
                 Some(all) => {
@@ -56,6 +98,17 @@ pub(crate) fn inscribe_command(op: &Op, client: &mut rpc::Client) -> i32 {
                         );
                     }
                     row("hash", s(d, "hash"));
+                    if let Some(confirmed) = d["grants_confirmed"].as_array().filter(|a| !a.is_empty()) {
+                        row(
+                            "grants",
+                            &format!(
+                                "{} auto-confirmed (no new authority)",
+                                count(confirmed.len() as u64, "grant", "grants")
+                            ),
+                        );
+                    } else if let Some(cmd) = d["grants_pending_confirm"].as_str() {
+                        row("grants", &format!("authority changed; confirm with `{cmd}`"));
+                    }
                     effects(&d["effects"]);
                     print_warnings(&d["warnings"]);
                 }

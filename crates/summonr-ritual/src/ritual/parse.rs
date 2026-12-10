@@ -7,7 +7,7 @@ fn normalize_ref(path: &str) -> String {
         if segs.len() == 2 {
             return format!("steps.{}.output", segs[1]);
         }
-        if !matches!(segs[2], "output" | "status" | "kind" | "counts") {
+        if !matches!(segs[2], "output" | "status" | "kind" | "counts" | "values") {
             return format!("steps.{}.output.{}", segs[1], segs[2..].join("."));
         }
     }
