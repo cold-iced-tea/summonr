@@ -3,7 +3,7 @@ mod camera;
 mod client;
 mod drafts;
 mod inscription;
-#[path = "../../src/ipc_frame.rs"]
+#[path = "../../crates/summonr-proto/src/ipc_frame.rs"]
 mod ipc_frame;
 mod laboratory;
 mod nucleus;
@@ -14,7 +14,7 @@ mod review_ui;
 mod sanitize;
 mod seal;
 mod tools;
-#[path = "../../src/window_design.rs"]
+#[path = "../../crates/summonr-proto/src/window_design.rs"]
 mod window_design;
 mod wordmark;
 use client::{Board, Monitor};
