@@ -1464,7 +1464,7 @@ impl Core {
         // A replay always simulates writes: a recorded write is never looked
         // up, performed, observed or held as a petition.
         let io: Option<Arc<dyn crate::io::Io>> = if spec.simulate || rep_path.is_some() {
-            Some(Arc::new(crate::io::Simulate::new(
+            Some(Arc::new(crate::io::Gated::simulate(
                 base.unwrap_or_else(|| Arc::new(crate::io::Live)),
             )))
         } else {

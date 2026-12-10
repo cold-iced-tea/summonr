@@ -230,23 +230,12 @@ pub(crate) fn chat(name: &str, label: &str, p: &ProviderConfig, cfg: Option<&Con
         }
     }
     let total_ms = started.elapsed().as_millis() as u64;
-    Ok(ChatResp {
-        prompt_tokens: estimate_tokens(&prompt),
-        cached_prompt_tokens: 0,
-        output_tokens: estimate_tokens(&content),
-        content,
-        done_reason: None,
-        load_ms: 0,
-        prompt_ms: 0,
-        eval_ms: total_ms,
-        total_ms,
-        payload,
-        fingerprint: None,
-        constrained: false,
-        schema_carried: "none",
-        token_confidence: "estimated",
-        provider_cost_microusd: None,
-    })
+    let mut resp = ChatResp::basic(content, payload, "estimated");
+    resp.prompt_tokens = estimate_tokens(&prompt);
+    resp.output_tokens = estimate_tokens(&resp.content);
+    resp.eval_ms = total_ms;
+    resp.total_ms = total_ms;
+    Ok(resp)
 }
 
 #[cfg(test)]

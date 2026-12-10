@@ -1054,7 +1054,7 @@ return: {kept: "${steps.kept.output}"}
                 .flat_map(ritual::Requirement::atoms)
                 .collect(),
         );
-        run.io = Arc::new(crate::io::Simulate::new(Arc::new(crate::io::Live)));
+        run.io = Arc::new(crate::io::Gated::simulate(Arc::new(crate::io::Live)));
         run
     }
 
@@ -1655,7 +1655,7 @@ return: {kept: "${steps.kept.output}"}
         let def = sight_ritual(&root, "ollama/llava", None, json!(["${steps.page.output}"]));
         let mut run = granted(&f, def);
         let answers = BTreeMap::from([("look".to_string(), vec![json!("a page")])]);
-        run.io = Arc::new(crate::io::Simulate::new(Arc::new(crate::io::Scripted::new(
+        run.io = Arc::new(crate::io::Gated::simulate(Arc::new(crate::io::Scripted::new(
             answers,
             Arc::new(crate::io::Live),
         ))));
@@ -1895,23 +1895,14 @@ return:
                 step: &str,
                 _req: crate::backend::ChatReq,
             ) -> Result<crate::backend::ChatResp, String> {
-                Ok(crate::backend::ChatResp {
-                    content: format!("ans:{step}"),
-                    done_reason: None,
-                    prompt_tokens: 1,
-                    cached_prompt_tokens: 0,
-                    output_tokens: 1,
-                    load_ms: 0,
-                    prompt_ms: 0,
-                    eval_ms: 0,
-                    total_ms: 0,
-                    payload: json!({"model": model, "step": step}),
-                    fingerprint: None,
-                    constrained: false,
-                    schema_carried: "none",
-                    token_confidence: "exact",
-                    provider_cost_microusd: None,
-                })
+                let mut resp = crate::backend::ChatResp::basic(
+                    format!("ans:{step}"),
+                    json!({"model": model, "step": step}),
+                    "exact",
+                );
+                resp.prompt_tokens = 1;
+                resp.output_tokens = 1;
+                Ok(resp)
             }
             fn call(
                 &self,

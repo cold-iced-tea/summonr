@@ -196,7 +196,7 @@ impl Validate for DrillInline {
 pub const MAX_DRAFT_DRILL_CASES: usize = 32;
 
 /// A drill of an unsaved definition. Everything it runs is sealed: see
-/// `io::Sealed`.
+/// `io::Gated::sealed`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrillDraft {

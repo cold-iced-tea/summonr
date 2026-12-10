@@ -77,128 +77,51 @@ impl Io for Live {
     }
 }
 
-/// Wraps another `Io` so writes are authorized and then answered with what
-/// they would do, never performed. Reads, pure tools and model calls pass
-/// through. Simulated writes and refused exec operations never reach the
-/// inner `Io`, so they are neither recorded nor looked up in a cassette.
-pub struct Simulate {
+/// Effect-gating policy applied by [`Gated`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Writes are authorized and answered with what they would do, never
+    /// performed. Reads, pure tools and model calls pass through. Simulated
+    /// writes and refused exec operations never reach the inner `Io`, so they
+    /// are neither recorded nor looked up in a cassette.
+    Simulate,
+    /// A sandboxed drill can perform local writes and exec operations against
+    /// temporary copies. A replay still refuses exec, and remote writes are
+    /// simulated as in an ordinary drill.
+    Sandboxed,
+    /// A draft drill's seal: nothing outside the run is touched. Built-in pure
+    /// `data.*` operations are computed; every other operation (reads included,
+    /// whatever its grants) is refused before it reaches a reagent, and a model
+    /// call is answered only by a drill script, never a backend.
+    Sealed,
+}
+
+/// Wraps another `Io` with an effect-gating [`Gate`] policy.
+pub struct Gated {
+    policy: Gate,
     inner: Arc<dyn Io>,
 }
 
-impl Simulate {
-    pub fn new(inner: Arc<dyn Io>) -> Self {
-        Simulate { inner }
-    }
-}
-
-impl Io for Simulate {
-    fn offline(&self) -> bool {
-        self.inner.offline()
+impl Gated {
+    pub fn simulate(inner: Arc<dyn Io>) -> Self {
+        Self { policy: Gate::Simulate, inner }
     }
 
-    fn scripted(&self) -> bool {
-        self.inner.scripted()
+    pub fn sandboxed(inner: Arc<dyn Io>) -> Self {
+        Self { policy: Gate::Sandboxed, inner }
     }
 
-    fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
-        is_write(cfg, operation)
-    }
-
-    fn chat(
-        &self,
-        base_url: &str,
-        model: &str,
-        step: &str,
-        req: backend::ChatReq,
-    ) -> Result<backend::ChatResp, String> {
-        self.inner.chat(base_url, model, step, req)
-    }
-
-    fn call(
-        &self,
-        root: Option<&str>,
-        operation: &str,
-        args: &Value,
-        auth: &reagent::Authority,
-    ) -> Result<Value, reagent::Fail> {
-        if !is_write(auth.config, operation) {
-            return self.inner.call(root, operation, args, auth);
-        }
-        simulated_call(root, operation, args, auth)
-    }
-}
-
-/// A sandboxed drill can perform local writes and exec operations against
-/// temporary copies. A replay still refuses exec, and remote writes are
-/// simulated as in an ordinary drill.
-pub struct Sandboxed {
-    inner: Arc<dyn Io>,
-}
-
-impl Sandboxed {
-    pub fn new(inner: Arc<dyn Io>) -> Self {
-        Sandboxed { inner }
+    pub fn sealed(inner: Arc<dyn Io>) -> Self {
+        Self { policy: Gate::Sealed, inner }
     }
 
     fn local(operation: &str) -> bool {
         matches!(operation.split('.').next(), Some("git" | "file" | "trial" | "cmd"))
     }
-}
-
-impl Io for Sandboxed {
-    fn offline(&self) -> bool {
-        self.inner.offline()
-    }
-
-    fn scripted(&self) -> bool {
-        self.inner.scripted()
-    }
-
-    fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
-        (is_write(cfg, operation) && !Self::local(operation))
-            || (self.offline() && is_exec(cfg, operation))
-    }
-
-    fn chat(
-        &self,
-        base_url: &str,
-        model: &str,
-        step: &str,
-        req: backend::ChatReq,
-    ) -> Result<backend::ChatResp, String> {
-        self.inner.chat(base_url, model, step, req)
-    }
-
-    fn call(
-        &self,
-        root: Option<&str>,
-        operation: &str,
-        args: &Value,
-        auth: &reagent::Authority,
-    ) -> Result<Value, reagent::Fail> {
-        if !self.simulates(operation, auth.config) {
-            return self.inner.call(root, operation, args, auth);
-        }
-        simulated_call(root, operation, args, auth)
-    }
-}
-
-/// A draft drill's seal: nothing outside the run is touched. Built-in pure
-/// `data.*` operations are computed; every other operation (reads included,
-/// whatever its grants) is refused before it reaches a reagent, and a model
-/// call is answered only by a drill script, never a backend.
-pub struct Sealed {
-    inner: Arc<dyn Io>,
-}
-
-impl Sealed {
-    pub fn new(inner: Arc<dyn Io>) -> Self {
-        Sealed { inner }
-    }
 
     /// Only the built-in `data` reagent's pure tools; never a configured
     /// reagent that calls itself pure.
-    pub fn admits(operation: &str) -> bool {
+    pub fn sealed_admits(operation: &str) -> bool {
         operation
             .split_once('.')
             .filter(|(r, _)| *r == "data")
@@ -207,19 +130,26 @@ impl Sealed {
     }
 }
 
-impl Io for Sealed {
+impl Io for Gated {
     fn offline(&self) -> bool {
-        true
+        self.policy == Gate::Sealed || self.inner.offline()
     }
 
     fn scripted(&self) -> bool {
         self.inner.scripted()
     }
 
-    /// Every operation but a pure `data` one is suppressed, so the executor
-    /// files no petition, takes no fence and charges no price for it.
-    fn simulates(&self, operation: &str, _cfg: Option<&crate::util::Config>) -> bool {
-        !Self::admits(operation)
+    fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
+        match self.policy {
+            Gate::Simulate => is_write(cfg, operation),
+            Gate::Sandboxed => {
+                (is_write(cfg, operation) && !Self::local(operation))
+                    || (self.offline() && is_exec(cfg, operation))
+            }
+            // Every operation but a pure `data` one is suppressed, so the
+            // executor files no petition, takes no fence and charges no price.
+            Gate::Sealed => !Self::sealed_admits(operation),
+        }
     }
 
     fn chat(
@@ -229,7 +159,7 @@ impl Io for Sealed {
         step: &str,
         req: backend::ChatReq,
     ) -> Result<backend::ChatResp, String> {
-        if !self.inner.scripted() {
+        if self.policy == Gate::Sealed && !self.inner.scripted() {
             return Err(format!(
                 "draft drill: model step `{step}` has no scripted answer, and a draft never calls a model"
             ));
@@ -244,12 +174,15 @@ impl Io for Sealed {
         args: &Value,
         auth: &reagent::Authority,
     ) -> Result<Value, reagent::Fail> {
-        if !Self::admits(operation) {
+        if !self.simulates(operation, auth.config) {
+            return self.inner.call(root, operation, args, auth);
+        }
+        if self.policy == Gate::Sealed {
             return Err(reagent::Fail::Denied(format!(
                 "draft drill: `{operation}` is refused; a draft touches nothing outside the run, so only data operations run"
             )));
         }
-        self.inner.call(root, operation, args, auth)
+        simulated_call(root, operation, args, auth)
     }
 }
 
@@ -308,6 +241,10 @@ impl Io for Scripted {
         true
     }
 
+    fn simulates(&self, operation: &str, cfg: Option<&crate::util::Config>) -> bool {
+        self.tools.simulates(operation, cfg)
+    }
+
     fn chat(
         &self,
         _base_url: &str,
@@ -334,23 +271,11 @@ impl Io for Scripted {
             Value::String(s) => s,
             other => other.to_string(),
         };
-        Ok(backend::ChatResp {
+        Ok(backend::ChatResp::basic(
             content,
-            done_reason: None,
-            prompt_tokens: 0,
-            cached_prompt_tokens: 0,
-            output_tokens: 0,
-            load_ms: 0,
-            prompt_ms: 0,
-            eval_ms: 0,
-            total_ms: 0,
-            payload: serde_json::json!({"backend": "scripted", "step": step}),
-            fingerprint: None,
-            constrained: false,
-            schema_carried: "none",
-            token_confidence: "exact",
-            provider_cost_microusd: None,
-        })
+            serde_json::json!({"backend": "scripted", "step": step}),
+            "exact",
+        ))
     }
 
     fn call(
@@ -521,7 +446,7 @@ impl Io for Recording {
 /// recording never widens authority. Entries are matched by request hash,
 /// first in first out. Pure tools are computed live, through the same
 /// metering a live run applies, and any recorded entry for them is ignored.
-/// The core always wraps a replay in `Simulate`, so writes are never looked up.
+/// The core always wraps a replay in `Gated::simulate`, so writes are never looked up.
 pub struct Replay {
     version: u32,
     queues: Mutex<HashMap<String, VecDeque<Entry>>>,
@@ -636,23 +561,11 @@ impl Io for Replay {
                 } else {
                     "none"
                 };
-                Ok(backend::ChatResp {
-                    content,
-                    done_reason: None,
-                    prompt_tokens,
-                    cached_prompt_tokens: 0,
-                    output_tokens,
-                    load_ms: 0,
-                    prompt_ms: 0,
-                    eval_ms: 0,
-                    total_ms: 0,
-                    payload,
-                    fingerprint: None,
-                    constrained: false,
-                    schema_carried,
-                    token_confidence: "exact",
-                    provider_cost_microusd: None,
-                })
+                let mut resp = backend::ChatResp::basic(content, payload, "exact");
+                resp.prompt_tokens = prompt_tokens;
+                resp.output_tokens = output_tokens;
+                resp.schema_carried = schema_carried;
+                Ok(resp)
             }
             _ => Err(format!(
                 "no recording for model step `{step}` (request {}); re-record the cassette",
@@ -1089,7 +1002,7 @@ mod tests {
         let (root, grants) = move_fixture();
         let selected = Mutex::new(HashSet::from(["001".to_string()]));
         let auth = auth_with(&grants, &selected);
-        let sim = Simulate::new(Arc::new(Live));
+        let sim = Gated::simulate(Arc::new(Live));
         let args = json!({"message":"001","folder":"Receipts"});
         let out = sim.call(root.to_str(), "mail.move", &args, &auth).unwrap();
         assert_eq!(out["simulated"], true);
@@ -1106,7 +1019,7 @@ mod tests {
         let (root, grants) = move_fixture();
         let selected = Mutex::new(HashSet::from(["001".to_string()]));
         let auth = auth_with(&grants, &selected);
-        let sim = Simulate::new(Arc::new(Live));
+        let sim = Gated::simulate(Arc::new(Live));
         let r = sim.call(
             root.to_str(),
             "mail.move",
@@ -1147,7 +1060,7 @@ mod tests {
         let selected = Mutex::new(HashSet::new());
         let mut auth = auth_with(&grants, &selected);
         auth.config = Some(&cfg);
-        let sim = Simulate::new(Arc::new(Live));
+        let sim = Gated::simulate(Arc::new(Live));
         assert!(sim.simulates("ext.send", Some(&cfg)));
         let out = sim.call(None, "ext.send", &json!({"to": "x"}), &auth).unwrap();
         assert_eq!(out["simulated"], true);
@@ -1161,7 +1074,7 @@ mod tests {
     fn simulate_delegates_reads_unknowns_and_offline() {
         let selected = Mutex::new(HashSet::new());
         let auth = auth_with(&[], &selected);
-        let sim = Simulate::new(Arc::new(Live));
+        let sim = Gated::simulate(Arc::new(Live));
         let out = sim
             .call(None, "data.count", &json!({"value":[1,2]}), &auth)
             .unwrap();
@@ -1170,7 +1083,7 @@ mod tests {
         // Unknown is never guessed to be harmless.
         assert!(sim.simulates("nosuch.tool", None));
         assert!(!sim.offline());
-        assert!(Simulate::new(Arc::new(Replay::new(Cassette::default()))).offline());
+        assert!(Gated::simulate(Arc::new(Replay::new(Cassette::default()))).offline());
     }
 
     fn scripted_req<'a>(schema: &'a Value, settings: &'a BTreeMap<String, Value>) -> ChatReq<'a> {
@@ -1235,9 +1148,9 @@ mod tests {
         }
         assert!(d.missed().is_empty() && d.unused().is_empty());
         assert!(!Scripted::new(BTreeMap::new(), Arc::new(Live)).offline());
-        let sim = Simulate::new(Arc::new(Scripted::new(BTreeMap::new(), Arc::new(Live))));
+        let sim = Gated::simulate(Arc::new(Scripted::new(BTreeMap::new(), Arc::new(Live))));
         assert!(sim.scripted() && !sim.offline());
-        assert!(!Simulate::new(Arc::new(Live)).scripted());
+        assert!(!Gated::simulate(Arc::new(Live)).scripted());
     }
 
     #[test]
@@ -1256,7 +1169,7 @@ mod tests {
         let live = Live.call(None, "file.read_text", &json!({"root": root, "path": "secret.txt"}), &auth).unwrap();
         assert!(live.to_string().contains("owner-secret"), "{live}");
         // Even with a covering grant, a read and a write are refused.
-        let sealed = Sealed::new(Arc::new(Live));
+        let sealed = Gated::sealed(Arc::new(Live));
         let read = sealed.call(None, "file.read_text", &json!({"root": root, "path": "secret.txt"}), &auth);
         assert!(matches!(read, Err(reagent::Fail::Denied(_))), "{read:?}");
         let write = sealed.call(None, "file.write_text", &json!({"root": root, "path": "new.txt", "text": "x"}), &auth);
@@ -1273,9 +1186,15 @@ mod tests {
         let e = sealed.chat("http://127.0.0.1:9", "ollama/m", "a", scripted_req(&schema, &settings)).err().unwrap();
         assert!(e.contains("never calls a model"), "{e}");
         assert!(sealed.offline());
-        // A scripted inner answers.
-        let script = Scripted::new(BTreeMap::from([("a".to_string(), vec![json!("hi")])]), Arc::new(Sealed::new(Arc::new(Live))));
-        let sealed = Sealed::new(Arc::new(script));
+        // A scripted inner answers and forwards simulates() from its tools.
+        let script = Scripted::new(
+            BTreeMap::from([("a".to_string(), vec![json!("hi")])]),
+            Arc::new(Gated::sealed(Arc::new(Live))),
+        );
+        assert!(script.offline());
+        assert!(script.simulates("file.read_text", None));
+        assert!(!script.simulates("data.count", None));
+        let sealed = Gated::sealed(Arc::new(script));
         assert!(sealed.scripted());
         assert_eq!(sealed.chat("u", "ollama/m", "a", scripted_req(&schema, &settings)).unwrap().content, "hi");
         let _ = std::fs::remove_dir_all(&dir);
