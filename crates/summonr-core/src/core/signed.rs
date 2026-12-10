@@ -9,7 +9,7 @@ use crate::envelope::{self, Refusal};
 pub(super) const SIGNED_METHODS: &[&str] = &[
     "rituals", "contract", "rehearse", "invoke", "get", "wait", "events", "cancel", "petitions",
     "fence_list", "compile", "drill_inline", "drill_draft", "propose_ritual",
-    "transmutation_candidates", "cantrip_list", "cantrip_cast",
+    "transmutation_candidates", "cantrip_learn", "cantrip_list", "cantrip_cast", "cantrip_forget",
     "pact_list", "pact_show", "pact_call", "pact_call_status", "attune.probe",
 ];
 
@@ -261,6 +261,11 @@ impl Core {
                 self.storage_health()?;
                 self.transmutation_candidates_as(params, Some(caller))
             }
+            "cantrip_learn" => {
+                self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
+                self.cantrip_learn_as(params, Some(caller))
+            }
             "cantrip_list" => {
                 self.authorize_rpc(&who, method)?;
                 self.storage_health()?;
@@ -270,6 +275,11 @@ impl Core {
                 self.authorize_rpc(&who, method)?;
                 self.storage_health()?;
                 self.cantrip_cast_as(params, Some(caller))
+            }
+            "cantrip_forget" => {
+                self.authorize_rpc(&who, method)?;
+                self.storage_health()?;
+                self.cantrip_forget_as(params, Some(caller))
             }
             "fence_list" => self.dispatch("fence_list", params),
             "drill_inline" => {

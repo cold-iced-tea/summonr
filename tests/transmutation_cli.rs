@@ -223,13 +223,14 @@ return:
 }
 
 #[test]
-fn cli_cantrip_promote_cast_and_revoke_both_spellings() {
+fn cli_cantrip_learn_cast_and_forget_both_spellings() {
     let home = CliHome::new("summonr-cantrip-cli");
-    let fix = home.join("fix.yaml");
+    let pure = home.join("norm.yaml");
     std::fs::write(
-        &fix,
+        &pure,
         r#"
-ritual: trim-fix
+ritual: norm-tag
+description: Trim whitespace
 inputs: {text: string}
 mana: {requests: 0, tool_calls: 4}
 steps:
@@ -241,49 +242,38 @@ return:
 "#,
     )
     .unwrap();
-    home.ok_json(&["inscribe", fix.to_str().unwrap()]);
-    home.ok_json(&["familiar", "new", "bot"]);
-    home.ok_json(&["familiar", "allow", "bot", "trim-fix"]);
 
-    // Promote using themed spelling (`cantrip promote`).
-    let prom = home.ok_json(&[
-        "cantrip",
-        "promote",
-        "quick-trim",
-        "trim-fix",
-        "bot",
-        "limit",
-        "1",
-        "every",
-        "1h",
-    ]);
-    assert_eq!(prom["data"]["name"], "quick-trim");
-    assert_eq!(prom["data"]["max_uses"], 1);
+    // Learn using themed spelling (`cantrip learn`).
+    let learned = home.ok_json(&["cantrip", "learn", pure.to_str().unwrap()]);
+    assert_eq!(learned["data"]["name"], "norm-tag");
 
-    // List using plain spelling (`autofix list`).
-    let listed = home.ok_json(&["autofix", "list"]);
+    // List using plain spelling (`helper list`).
+    let listed = home.ok_json(&["helper", "list"]);
     assert_eq!(listed["data"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["data"][0]["remaining_uses"], 1);
+    assert_eq!(listed["data"][0]["name"], "norm-tag");
 
-    // Cast using plain spelling (`autofix cast --wait`).
-    let cast = home.ok_json(&[
-        "autofix",
-        "cast",
-        "quick-trim",
-        "--arg",
-        "text=  clean  ",
-        "--wait",
-    ]);
+    // Cast using plain spelling (`helper cast`) — instant, sealed, zero grants!
+    let cast = home.ok_json(&["helper", "cast", "norm-tag", "--arg", "text=  clean  "]);
     assert_eq!(cast["data"]["outcome"], "returned");
     assert_eq!(cast["data"]["result"]["out"], "clean");
-    assert_eq!(cast["data"]["remaining_uses"], 0);
 
-    // Second cast exceeds rolling limit -> exit 5.
-    let (code, err) = home.run_json(&["cantrip", "cast", "quick-trim", "given", "text=again"]);
-    assert_eq!(code, 5, "expected exit 5, got {code}: {err}");
-    assert_eq!(err["error"]["code"], "state_conflict");
+    // Non-pure ritual with a model step is refused as a cantrip (exit 2).
+    let impure = home.join("impure.yaml");
+    std::fs::write(
+        &impure,
+        r#"
+ritual: not-a-cantrip
+model: mock/keyword
+steps:
+  - id: ask
+    model: {prompt: "hi"}
+"#,
+    )
+    .unwrap();
+    let (code, err) = home.run_json(&["cantrip", "learn", impure.to_str().unwrap()]);
+    assert_eq!(code, 2, "expected exit 2, got {code}: {err}");
 
-    // Revoke using plain spelling (`autofix revoke`).
-    let rev = home.ok_json(&["autofix", "revoke", "quick-trim"]);
-    assert_eq!(rev["data"]["active"], false);
+    // Forget using plain spelling (`helper forget`).
+    let forgot = home.ok_json(&["helper", "forget", "norm-tag"]);
+    assert_eq!(forgot["data"]["forgotten"], true);
 }

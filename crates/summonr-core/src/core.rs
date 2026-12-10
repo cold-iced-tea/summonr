@@ -1959,10 +1959,10 @@ impl Core {
             "proposal_reject" => self.proposal_decide(p, false),
             "transmutation_candidates" => self.transmutation_candidates_as(p, None),
             "transmutation_propose_tightening" => self.transmutation_propose_tightening(p),
-            "cantrip_promote" => self.cantrip_promote(p),
+            "cantrip_learn" => self.cantrip_learn_as(p, None),
             "cantrip_list" => self.cantrip_list_as(p, None),
-            "cantrip_revoke" => self.cantrip_revoke(p),
             "cantrip_cast" => self.cantrip_cast_as(p, None),
+            "cantrip_forget" => self.cantrip_forget_as(p, None),
             "drill" => self.drill(p),
             "drill_inline" => self.drill_inline(p),
             "drill_draft" => self.drill_draft(p),
@@ -3396,27 +3396,15 @@ fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
 fn create_cantrips_tables(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS cantrips (
-           name TEXT PRIMARY KEY,
-           ritual TEXT NOT NULL,
-           ritual_version INTEGER NOT NULL,
-           ritual_hash TEXT NOT NULL,
-           familiar TEXT NOT NULL,
-           max_uses INTEGER NOT NULL,
-           window_ms INTEGER NOT NULL,
-           max_mana_json TEXT NOT NULL,
-           promoted_from_petition TEXT,
+           owner TEXT NOT NULL,
+           name TEXT NOT NULL,
+           hash TEXT NOT NULL,
+           source TEXT NOT NULL,
+           def TEXT NOT NULL,
+           description TEXT NOT NULL DEFAULT '',
            created INTEGER NOT NULL,
-           revoked INTEGER
-         );
-         CREATE TABLE IF NOT EXISTS cantrip_uses (
-           id INTEGER PRIMARY KEY AUTOINCREMENT,
-           cantrip TEXT NOT NULL,
-           summon TEXT NOT NULL,
-           familiar TEXT NOT NULL,
-           used_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_cantrip_uses_window
-           ON cantrip_uses(cantrip, used_at DESC);",
+           PRIMARY KEY (owner, name)
+         );",
     )
     .map_err(|e| e.to_string())
 }

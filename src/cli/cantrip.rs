@@ -1,6 +1,5 @@
-//! Bounded standing fixes (`cantrip` / plain `autofix`):
-//! `list`, `promote NAME RITUAL FAMILIAR [--limit N] [--timeout WINDOW]`,
-//! `cast NAME [--arg k=v ...] [--wait]`, `revoke NAME`.
+//! Strictly pure, zero-grant cantrips (`cantrip` / plain `helper`):
+//! `learn FILE`, `list`, `cast NAME [--arg k=v ...]`, `forget NAME`.
 use super::output::{format_row, format_rubric};
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
@@ -8,7 +7,7 @@ use crate::theme::{bold, paint, Ink};
 use crate::{finish, s};
 use serde_json::{json, Value};
 
-const USAGE: &str = "autofix list | autofix promote NAME RITUAL FAMILIAR [--limit N] [--every WINDOW] | autofix cast NAME [--arg k=v ...] [--wait] | autofix revoke NAME";
+const USAGE: &str = "helper learn FILE | helper list | helper cast NAME [--arg k=v ...] | helper forget NAME";
 
 pub(crate) fn cantrip_command(op: &Op, client: &mut Client) -> i32 {
     let mut words = op.positionals.iter().map(String::as_str);
@@ -29,66 +28,51 @@ pub(crate) fn cantrip_command(op: &Op, client: &mut Client) -> i32 {
             finish(res, op.json, |d| {
                 let list = d.as_array().cloned().unwrap_or_default();
                 if list.is_empty() {
-                    println!("{}", paint(Ink::Dim, "No cantrips are registered."));
+                    println!("{}", paint(Ink::Dim, "No cantrips have been learned."));
                     return;
                 }
                 println!("{}", format_rubric(&format!("{} CANTRIP(S)", list.len())));
                 for c in &list {
                     let name = s(c, "name");
-                    let ritual = s(c, "ritual");
-                    let ver = c["version"].as_u64().unwrap_or(0);
-                    let fam = s(c, "familiar");
-                    let rem = c["remaining_uses"].as_u64().unwrap_or(0);
-                    let max = c["max_uses"].as_u64().unwrap_or(0);
-                    let active = if c["active"].as_bool() == Some(true) {
-                        "active"
-                    } else {
-                        "revoked"
-                    };
+                    let owner = s(c, "owner");
+                    let desc = s(c, "description");
                     println!(
-                        "  {} {} v{:<3} familiar={:<14} uses={rem}/{max} ({active})",
-                        bold(Ink::Bone, &format!("{name:<20}")),
-                        paint(Ink::Gold, &format!("{ritual:<20}")),
-                        ver,
-                        fam,
+                        "  {} {} {}",
+                        bold(Ink::Bone, &format!("{name:<22}")),
+                        paint(Ink::Dim, &format!("{owner:<18}")),
+                        desc,
                     );
                 }
             })
         }
-        Some("promote") => {
-            let (Some(name), Some(ritual), Some(familiar)) =
-                (words.next(), words.next(), words.next())
-            else {
+        Some("learn") => {
+            let Some(file) = words.next() else {
                 return finish(
                     Err(crate::syntax_at(
                         1,
-                        format!("`cantrip promote` needs NAME RITUAL FAMILIAR: {USAGE}"),
+                        "`cantrip learn` needs a pure ritual file: cantrip learn FILE",
                     )),
                     op.json,
                     |_| {},
                 );
             };
-            let mut req = json!({
-                "name": name,
-                "ritual": ritual,
-                "familiar": familiar,
-            });
-            if let Some(n) = op.limit {
-                req["max_uses"] = json!(n);
-            }
-            if let Some(w) = &op.every {
-                req["every"] = json!(w);
-            }
-            let res = client.call("cantrip_promote", req);
+            let definition = match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(e) => {
+                    return finish(
+                        Err(RpcErr::not_found(format!("cannot read `{file}`: {e}"))),
+                        op.json,
+                        |_| {},
+                    );
+                }
+            };
+            let res = client.call("cantrip_learn", json!({"definition": definition}));
             finish(res, op.json, |d| {
                 println!(
-                    "{} cantrip {} -> {} v{} for familiar `{}` ({} uses)",
-                    paint(Ink::Verdigris, "promoted"),
+                    "{} cantrip {} ({})",
+                    paint(Ink::Verdigris, "learned"),
                     bold(Ink::Bone, s(d, "name")),
-                    paint(Ink::Gold, s(d, "ritual")),
-                    d["version"],
-                    s(d, "familiar"),
-                    d["max_uses"],
+                    paint(Ink::Dim, s(d, "hash")),
                 );
             })
         }
@@ -108,49 +92,32 @@ pub(crate) fn cantrip_command(op: &Op, client: &mut Client) -> i32 {
                 .iter()
                 .map(|(k, v)| (k.clone(), Value::String(v.clone())))
                 .collect();
-            let res = client.call("cantrip_cast", json!({"name": name, "args": args})).and_then(
-                |cast| {
-                    if op.wait {
-                        let sid = cast["summon"].as_str().unwrap_or("").to_string();
-                        let mut done =
-                            client.call("wait", json!({"summon": sid, "timeout_ms": 60_000}))?;
-                        done["cantrip"] = cast["cantrip"].clone();
-                        done["remaining_uses"] = cast["remaining_uses"].clone();
-                        Ok(done)
-                    } else {
-                        Ok(cast)
-                    }
-                },
-            );
+            let res = client.call("cantrip_cast", json!({"name": name, "args": args}));
             finish(res, op.json, |d| {
+                println!("{}", format_row("cantrip", s(d, "cantrip")));
+                println!("{}", format_row("outcome", s(d, "outcome")));
                 println!(
                     "{}",
-                    format_row("cantrip", s(d, "cantrip"))
+                    serde_json::to_string_pretty(&d["result"]).unwrap_or_default()
                 );
-                if let Some(sid) = d["summon"].as_str().or_else(|| d["id"].as_str()) {
-                    println!("{}", format_row("summon", sid));
-                }
-                if let Some(rem) = d["remaining_uses"].as_u64() {
-                    println!("{}", format_row("remaining", &rem.to_string()));
-                }
             })
         }
-        Some("revoke") => {
+        Some("forget") => {
             let Some(name) = words.next() else {
                 return finish(
                     Err(crate::syntax_at(
                         1,
-                        "`cantrip revoke` needs a cantrip NAME",
+                        "`cantrip forget` needs a cantrip NAME",
                     )),
                     op.json,
                     |_| {},
                 );
             };
-            let res = client.call("cantrip_revoke", json!({"name": name}));
+            let res = client.call("cantrip_forget", json!({"name": name}));
             finish(res, op.json, |d| {
                 println!(
                     "{} cantrip {}",
-                    paint(Ink::Dim, "revoked"),
+                    paint(Ink::Dim, "forgotten"),
                     bold(Ink::Bone, s(d, "name")),
                 );
             })

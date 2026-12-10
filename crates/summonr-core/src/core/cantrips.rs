@@ -1,94 +1,34 @@
-//! Cantrips: owner-promoted, tightly bounded standing fixes that a named
-//! familiar can apply autonomously within a rolling rate limit and mana cap.
+//! Cantrips: strictly pure (`data.*` only), zero-grant, zero-model helpers
+//! that a familiar or owner can learn and cast instantly in sealed mode
+//! without spending "spell slots" (grants, model requests, or owner petitions).
 //!
-//! Every cantrip is pinned to an exact `(ritual, version, hash)` and a single
-//! named familiar. Promoting a cantrip is owner-only and presence-gated.
+//! Security boundary:
+//! - Only `pure_deterministic` definitions with `mana.requests` unset or `0`,
+//!   zero host bindings, zero non-`data` reagents, and zero child ritual calls
+//!   are accepted.
+//! - Every cast runs in `Gated::sealed` with zero grants and capped `draft_mana`.
+//! - Each familiar's cantrip namespace is strictly isolated (`owner = familiar:NAME`).
 
 use super::*;
-use crate::ritual::Mana;
+use crate::io::{Gated, Io, Live};
 
-const MAX_CANTRIP_USES: u64 = 1_000;
-const MIN_WINDOW_MS: u64 = 60_000; // 1m
-const MAX_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1_000; // 30d
-
-fn default_cantrip_mana() -> Mana {
-    Mana {
-        requests: Some(0),
-        tool_calls: Some(8),
-        time: Some("30s".into()),
-        ..Default::default()
-    }
-}
+const MAX_CANTRIP_DEFINITION_BYTES: usize = 32 * 1024;
+const MAX_CANTRIPS_PER_OWNER: i64 = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PromoteReq {
-    name: String,
-    ritual: String,
-    familiar: String,
-    #[serde(default = "default_max_uses")]
-    max_uses: u64,
-    #[serde(default = "default_every")]
-    every: String,
-    #[serde(default)]
-    max_mana: Option<Mana>,
-    #[serde(default)]
-    from_petition: Option<String>,
+struct LearnReq {
+    definition: String,
 }
 
-fn default_max_uses() -> u64 {
-    3
-}
-
-fn default_every() -> String {
-    "24h".into()
-}
-
-fn valid_cantrip_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-impl requests::Validate for PromoteReq {
+impl requests::Validate for LearnReq {
     fn validate(&self) -> Result<(), String> {
-        if !valid_cantrip_name(&self.name) {
-            return Err("cantrip name must be 1..=64 ASCII alphanumeric, `-`, or `_` chars".into());
-        }
-        if self.ritual.trim().is_empty() || self.ritual.len() > 128 {
-            return Err("ritual name must be nonempty and at most 128 bytes".into());
-        }
-        if self.familiar.trim().is_empty() || self.familiar.len() > 128 {
-            return Err("familiar name must be nonempty and at most 128 bytes".into());
-        }
-        if self.max_uses == 0 || self.max_uses > MAX_CANTRIP_USES {
-            return Err(format!("max_uses must be between 1 and {MAX_CANTRIP_USES}"));
-        }
-        let window_ms = crate::util::parse_duration(&self.every)
-            .map_err(|e| format!("every: {e}"))?;
-        if !(MIN_WINDOW_MS..=MAX_WINDOW_MS).contains(&window_ms) {
-            return Err("every window must be between 1m and 30d".into());
-        }
-        if let Some(m) = &self.max_mana {
-            m.time_ms()?;
-            m.cost_microusd()?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NameReq {
-    name: String,
-}
-
-impl requests::Validate for NameReq {
-    fn validate(&self) -> Result<(), String> {
-        if !valid_cantrip_name(&self.name) {
-            return Err("cantrip name must be 1..=64 ASCII alphanumeric, `-`, or `_` chars".into());
+        if self.definition.trim().is_empty()
+            || self.definition.len() > MAX_CANTRIP_DEFINITION_BYTES
+        {
+            return Err(format!(
+                "cantrip definition must be nonempty and at most {MAX_CANTRIP_DEFINITION_BYTES} bytes"
+            ));
         }
         Ok(())
     }
@@ -100,245 +40,135 @@ struct CastReq {
     name: String,
     #[serde(default)]
     args: Map<String, Value>,
-    #[serde(default)]
-    idempotency_key: Option<String>,
 }
 
 impl requests::Validate for CastReq {
     fn validate(&self) -> Result<(), String> {
-        if !valid_cantrip_name(&self.name) {
-            return Err("cantrip name must be 1..=64 ASCII alphanumeric, `-`, or `_` chars".into());
+        if self.name.trim().is_empty() || self.name.len() > 128 {
+            return Err("cantrip name must be nonempty and at most 128 bytes".into());
         }
-        if let Some(k) = &self.idempotency_key {
-            if k.is_empty() || k.len() > 200 {
-                return Err("idempotency_key must be 1..=200 bytes".into());
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetReq {
+    name: String,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+impl requests::Validate for ForgetReq {
+    fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() || self.name.len() > 128 {
+            return Err("cantrip name must be nonempty and at most 128 bytes".into());
+        }
+        if let Some(o) = &self.owner {
+            if o.trim().is_empty() || o.len() > 128 {
+                return Err("owner must be nonempty and at most 128 bytes".into());
             }
         }
         Ok(())
     }
 }
 
-struct CantripRow {
-    name: String,
-    ritual: String,
-    ritual_version: u32,
-    ritual_hash: String,
-    familiar: String,
-    max_uses: u64,
-    window_ms: u64,
-    max_mana: Mana,
-    promoted_from_petition: Option<String>,
-    created: i64,
-    revoked: Option<i64>,
-}
-
-fn load_cantrip_in(tx: &Connection, name: &str) -> Result<Option<CantripRow>, RpcErr> {
-    tx.query_row(
-        "SELECT name, ritual, ritual_version, ritual_hash, familiar, max_uses, window_ms,
-                max_mana_json, promoted_from_petition, created, revoked
-         FROM cantrips WHERE name=?1",
-        [name],
-        |r| {
-            let mana_raw: String = r.get(7)?;
-            let max_mana: Mana = serde_json::from_str(&mana_raw).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    7,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            Ok(CantripRow {
-                name: r.get(0)?,
-                ritual: r.get(1)?,
-                ritual_version: r.get(2)?,
-                ritual_hash: r.get(3)?,
-                familiar: r.get(4)?,
-                max_uses: r.get::<_, i64>(5)?.max(0) as u64,
-                window_ms: r.get::<_, i64>(6)?.max(0) as u64,
-                max_mana,
-                promoted_from_petition: r.get(8)?,
-                created: r.get(9)?,
-                revoked: r.get(10)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(storage_error)
-}
-
-fn window_uses_in(tx: &Connection, cantrip: &str, since_ms: i64) -> Result<u64, RpcErr> {
-    let n: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM cantrip_uses WHERE cantrip=?1 AND used_at > ?2",
-            params![cantrip, since_ms],
-            |r| r.get(0),
-        )
-        .map_err(storage_error)?;
-    Ok(n.max(0) as u64)
+fn cantrip_owner(familiar: Option<&str>) -> Result<String, RpcErr> {
+    if let Some(f) = familiar {
+        return Ok(if f.starts_with("familiar:") {
+            f.to_string()
+        } else {
+            format!("familiar:{f}")
+        });
+    }
+    Ok(match principal::require_principal()? {
+        principal::PrincipalId::Owner => "local".to_string(),
+        other => other.to_string(),
+    })
 }
 
 impl Core {
-    /// Promote an existing saved ritual to a bounded standing cantrip for a
-    /// named familiar. Owner-only and presence-gated.
-    pub(super) fn cantrip_promote(&self, params: Value) -> Result<Value, RpcErr> {
+    /// Learn (save or update) a strictly pure deterministic cantrip in the
+    /// caller's isolated namespace. Requires no grants or owner approval
+    /// because cantrips cannot perform I/O, call models, or touch host files.
+    pub(super) fn cantrip_learn_as(
+        &self,
+        params: Value,
+        familiar: Option<&str>,
+    ) -> Result<Value, RpcErr> {
         self.storage_health()?;
-        let req: PromoteReq = decode(params)?;
-        let who = principal::require_principal()?;
-        if who != principal::PrincipalId::Owner {
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                "promoting a standing cantrip requires the owner",
+        let LearnReq { definition } = decode(params)?;
+        let owner = cantrip_owner(familiar)?;
+        let def = ritual::parse_file(&definition).map_err(RpcErr::invalid)?;
+        if !def.direct_child_refs().is_empty() {
+            return Err(RpcErr::invalid(
+                "cantrips must be self-contained pure `data.*` helpers and cannot call other rituals",
             ));
         }
-        self.authorize(&who, &principal::Act::Save { ritual: &req.ritual })?;
-
-        let window_ms = crate::util::parse_duration(&req.every).map_err(RpcErr::invalid)?;
-        let max_mana = req.max_mana.unwrap_or_else(default_cantrip_mana);
-        let max_mana_json = serde_json::to_string(&max_mana)
-            .map_err(|e| RpcErr::storage(format!("serialize cantrip mana: {e}")))?;
+        if !def.requires.is_empty() || def.reagents.keys().any(|r| r != "data") {
+            return Err(RpcErr::invalid(
+                "cantrips cannot declare non-`data` reagents or `requires` permissions",
+            ));
+        }
+        let InlineContract {
+            def,
+            effects,
+            return_types,
+            warnings,
+        } = self.prepare_inline(def, &|_, _| None)?;
+        let report = ritual::ValidationReport {
+            effects,
+            return_types: return_types.clone(),
+            warnings,
+        };
+        if !ritual::is_offline_executable(&def, &report) {
+            return Err(RpcErr::invalid(
+                "cantrips must be strictly pure deterministic (`data.*` only, zero model steps, `mana.requests: 0`)",
+            ));
+        }
+        let canonical = ritual::canonical_json(&def);
+        let hash = sha256_hex(canonical.as_bytes());
+        let name = def.ritual.clone();
+        let description = def.description.clone();
+        let now = now_ms();
 
         self.db.tx_immediate(|tx| {
-            let Some((version, hash, _)) = Store::ritual_in(tx, &req.ritual, None)? else {
-                return Err(RpcErr::not_found(format!(
-                    "no ritual `{}` in the grimoire",
-                    req.ritual
-                )));
-            };
-            // Verify familiar exists and is not revoked.
-            let fam_pid = format!("familiar:{}", req.familiar);
-            let fam_revoked: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT revoked FROM principals WHERE id=?1 AND kind='familiar'",
-                    [&fam_pid],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(storage_error)?;
-            match fam_revoked {
-                None => {
-                    return Err(RpcErr::not_found(format!(
-                        "no familiar `{}`",
-                        req.familiar
-                    )));
-                }
-                Some(Some(_)) => {
-                    return Err(RpcErr::conflict(format!(
-                        "familiar `{}` is revoked",
-                        req.familiar
-                    )));
-                }
-                Some(None) => {}
-            }
-            if let Some(pid) = &req.from_petition {
-                let row: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT ritual, status FROM petitions WHERE id=?1",
-                        [pid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(storage_error)?;
-                match row {
-                    None => {
-                        return Err(RpcErr::not_found(format!("no petition `{pid}`")));
-                    }
-                    Some((p_ritual, p_status)) => {
-                        if p_ritual != req.ritual {
-                            return Err(RpcErr::conflict(format!(
-                                "petition `{pid}` belongs to ritual `{p_ritual}`, not `{}`",
-                                req.ritual
-                            )));
-                        }
-                        if p_status != "permitted" {
-                            return Err(RpcErr::conflict(format!(
-                                "petition `{pid}` has status `{p_status}`; only permitted petitions can be promoted"
-                            )));
-                        }
-                    }
-                }
-            }
-
-            if let Some(existing) = load_cantrip_in(tx, &req.name)? {
-                if existing.revoked.is_none() {
-                    return Err(RpcErr::conflict(format!(
-                        "cantrip `{}` already exists; revoke it first before re-promoting",
-                        req.name
-                    )));
-                }
-            }
-
-            let now = now_ms();
-            tx.execute(
-                "INSERT OR REPLACE INTO cantrips
-                    (name, ritual, ritual_version, ritual_hash, familiar, max_uses, window_ms,
-                     max_mana_json, promoted_from_petition, created, revoked)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
-                params![
-                    req.name,
-                    req.ritual,
-                    version,
-                    hash,
-                    req.familiar,
-                    req.max_uses as i64,
-                    window_ms as i64,
-                    max_mana_json,
-                    req.from_petition,
-                    now,
-                ],
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cantrips WHERE owner=?1 AND name=?2)",
+                params![owner, name],
+                |r| r.get(0),
             )?;
-            let out = json!({
-                "name": req.name,
-                "ritual": req.ritual,
-                "version": version,
-                "hash": hash,
-                "familiar": req.familiar,
-                "max_uses": req.max_uses,
-                "window_ms": window_ms,
-                "max_mana": max_mana,
-                "promoted_from_petition": req.from_petition,
-                "created": now,
-                "active": true,
-            });
-            self.audit_mutation(tx, "cantrip.promote", &req.name, out.clone())?;
-            Ok(out)
-        })
-    }
-
-    pub(super) fn cantrip_revoke(&self, params: Value) -> Result<Value, RpcErr> {
-        self.storage_health()?;
-        let NameReq { name } = decode(params)?;
-        let who = principal::require_principal()?;
-        if who != principal::PrincipalId::Owner {
-            return Err(RpcErr::new(
-                "not_authorized",
-                4,
-                "revoking a cantrip requires the owner",
-            ));
-        }
-        self.db.tx_immediate(|tx| {
-            let Some(row) = load_cantrip_in(tx, &name)? else {
-                return Err(RpcErr::not_found(format!("no cantrip `{name}`")));
-            };
-            let revoked_at = row.revoked.unwrap_or_else(now_ms);
-            if row.revoked.is_none() {
-                tx.execute(
-                    "UPDATE cantrips SET revoked=?2 WHERE name=?1",
-                    params![name, revoked_at],
+            if !exists {
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM cantrips WHERE owner=?1",
+                    [&owner],
+                    |r| r.get(0),
                 )?;
-                self.audit_mutation(
-                    tx,
-                    "cantrip.revoke",
-                    &name,
-                    json!({"name": name, "ritual": row.ritual, "familiar": row.familiar, "revoked": revoked_at}),
-                )?;
+                if count >= MAX_CANTRIPS_PER_OWNER {
+                    return Err(RpcErr::conflict(format!(
+                        "cantrip limit reached ({MAX_CANTRIPS_PER_OWNER} cantrips per caller); forget an unused cantrip first"
+                    )));
+                }
             }
+            tx.execute(
+                "INSERT OR REPLACE INTO cantrips (owner, name, hash, source, def, description, created)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![owner, name, hash, definition, canonical, description, now],
+            )?;
+            self.audit_mutation(
+                tx,
+                "cantrip.learn",
+                &name,
+                json!({"owner": owner, "name": name, "hash": hash}),
+            )?;
             Ok(json!({
                 "name": name,
-                "ritual": row.ritual,
-                "familiar": row.familiar,
-                "revoked": revoked_at,
-                "active": false,
+                "owner": owner,
+                "hash": hash,
+                "description": description,
+                "inputs": def.inputs.keys().cloned().collect::<Vec<_>>(),
+                "return_types": return_types,
+                "created": now,
             }))
         })
     }
@@ -350,211 +180,160 @@ impl Core {
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
         let _: requests::Empty = decode(params)?;
-        let now = now_ms();
-        let fam_filter = familiar.and_then(|c| c.strip_prefix("familiar:").or(Some(c)));
+        let filter_owner = match familiar {
+            Some(f) => Some(cantrip_owner(Some(f))?),
+            None => None,
+        };
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
-                "SELECT name, ritual, ritual_version, ritual_hash, familiar, max_uses, window_ms,
-                        max_mana_json, promoted_from_petition, created, revoked
+                "SELECT owner, name, hash, description, def, created
                  FROM cantrips
-                 ORDER BY name",
+                 WHERE ?1 IS NULL OR owner=?1
+                 ORDER BY owner, name",
             )
             .map_err(storage_error)?;
         let rows = st
-            .query_map([], |r| {
-                let mana_raw: String = r.get(7)?;
-                let max_mana: Mana = serde_json::from_str(&mana_raw).unwrap_or_default();
-                Ok(CantripRow {
-                    name: r.get(0)?,
-                    ritual: r.get(1)?,
-                    ritual_version: r.get(2)?,
-                    ritual_hash: r.get(3)?,
-                    familiar: r.get(4)?,
-                    max_uses: r.get::<_, i64>(5)?.max(0) as u64,
-                    window_ms: r.get::<_, i64>(6)?.max(0) as u64,
-                    max_mana,
-                    promoted_from_petition: r.get(8)?,
-                    created: r.get(9)?,
-                    revoked: r.get(10)?,
-                })
+            .query_map(params![filter_owner], |r| {
+                let raw_def: String = r.get(4)?;
+                let inputs: Vec<String> = ritual::decode_stored(&raw_def)
+                    .map(|d| d.inputs.keys().cloned().collect())
+                    .unwrap_or_default();
+                Ok(json!({
+                    "owner": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "hash": r.get::<_, String>(2)?,
+                    "description": r.get::<_, String>(3)?,
+                    "inputs": inputs,
+                    "created": r.get::<_, i64>(5)?,
+                }))
             })
             .map_err(storage_error)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let c = row.map_err(storage_error)?;
-            if let Some(f) = fam_filter {
-                if c.familiar != f || c.revoked.is_some() {
-                    continue;
-                }
-            }
-            let used = window_uses_in(&db, &c.name, now.saturating_sub(c.window_ms as i64))?;
-            let remaining = c.max_uses.saturating_sub(used);
-            out.push(json!({
-                "name": c.name,
-                "ritual": c.ritual,
-                "version": c.ritual_version,
-                "hash": c.ritual_hash,
-                "familiar": c.familiar,
-                "max_uses": c.max_uses,
-                "used_in_window": used,
-                "remaining_uses": remaining,
-                "window_ms": c.window_ms,
-                "max_mana": c.max_mana,
-                "promoted_from_petition": c.promoted_from_petition,
-                "created": c.created,
-                "revoked": c.revoked,
-                "active": c.revoked.is_none(),
-            }));
-        }
-        Ok(Value::Array(out))
+        rows.collect::<Result<Vec<_>, _>>()
+            .map(Value::Array)
+            .map_err(storage_error)
     }
 
+    /// Cast a learned cantrip synchronously in `Gated::sealed` mode with zero
+    /// grants, zero model calls, and capped `draft_mana`.
     pub(super) fn cantrip_cast_as(
         self: &Arc<Self>,
         params: Value,
         familiar: Option<&str>,
     ) -> Result<Value, RpcErr> {
         self.storage_health()?;
-        let CastReq {
-            name,
-            args,
-            idempotency_key,
-        } = decode(params)?;
-        let who = principal::require_principal()?;
-        let caller_fam = familiar.and_then(|c| c.strip_prefix("familiar:").or(Some(c)));
+        let CastReq { name, args } = decode(params)?;
+        let owner = cantrip_owner(familiar)?;
 
-        let (cantrip, use_row_id, used_after) = self.db.tx_immediate(|tx| {
-            let Some(c) = load_cantrip_in(tx, &name)? else {
-                if let Some(fam) = familiar {
-                    return Err(super::familiars::not_for_familiar(fam, "cantrip", &name));
+        let row: Option<(String, String, String)> = {
+            let db = self.db.lock().unwrap();
+            let exact = db
+                .query_row(
+                    "SELECT owner, hash, def FROM cantrips WHERE owner=?1 AND name=?2",
+                    params![owner, name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(storage_error)?;
+            if exact.is_some() || familiar.is_some() {
+                exact
+            } else {
+                // Local owner may cast a unique cantrip learned by any familiar.
+                let mut st = db
+                    .prepare("SELECT owner, hash, def FROM cantrips WHERE name=?1 ORDER BY owner")
+                    .map_err(storage_error)?;
+                let matches: Vec<(String, String, String)> = st
+                    .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(storage_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(storage_error)?;
+                if matches.len() == 1 {
+                    matches.into_iter().next()
+                } else {
+                    None
                 }
-                return Err(RpcErr::not_found(format!("no cantrip `{name}`")));
-            };
-            if c.revoked.is_some() {
-                if let Some(fam) = familiar {
-                    return Err(super::familiars::not_for_familiar(fam, "cantrip", &name));
-                }
-                return Err(RpcErr::conflict(format!("cantrip `{name}` has been revoked")));
-            }
-            if let Some(f) = caller_fam {
-                if c.familiar != f {
-                    return Err(super::familiars::not_for_familiar(
-                        familiar.unwrap_or(f),
-                        "cantrip",
-                        &name,
-                    ));
-                }
-            }
-            // Verify pinned ritual version and hash still exist unchanged.
-            let Some((_, saved_hash, _)) = Store::ritual_in(tx, &c.ritual, Some(c.ritual_version))?
-            else {
-                return Err(RpcErr::conflict(format!(
-                    "cantrip `{name}` pins `{}` v{}, which is no longer saved",
-                    c.ritual, c.ritual_version
-                )));
-            };
-            if saved_hash != c.ritual_hash {
-                return Err(RpcErr::conflict(format!(
-                    "cantrip `{name}` pinned hash no longer matches `{}` v{}",
-                    c.ritual, c.ritual_version
-                )));
-            }
-            let now = now_ms();
-            let used = window_uses_in(tx, &name, now.saturating_sub(c.window_ms as i64))?;
-            if used >= c.max_uses {
-                return Err(RpcErr::conflict(format!(
-                    "cantrip `{name}` exhausted its rolling budget ({used}/{} uses in window)",
-                    c.max_uses
-                )));
-            }
-            tx.execute(
-                "INSERT INTO cantrip_uses (cantrip, summon, familiar, used_at) VALUES (?1, '', ?2, ?3)",
-                params![name, c.familiar, now],
-            )?;
-            let row_id = tx.last_insert_rowid();
-            Ok((c, row_id, used + 1))
-        })?;
-
-        // Authorize `Act::Run` for the pinned ritual through `Core::authorize`.
-        if let Err(e) = self.authorize(&who, &principal::Act::Run { ritual: &cantrip.ritual }) {
-            let _ = self
-                .db
-                .lock()
-                .unwrap()
-                .execute("DELETE FROM cantrip_uses WHERE id=?1", [use_row_id]);
-            if let Some(fam) = familiar {
-                return Err(super::familiars::not_for_familiar(
-                    fam,
-                    "ritual",
-                    &cantrip.ritual,
-                ));
-            }
-            return Err(e);
-        }
-
-        let mut inv_req = json!({
-            "target": cantrip.ritual,
-            "version": cantrip.ritual_version,
-            "expected_hash": cantrip.ritual_hash,
-            "args": args,
-            "limits": cantrip.max_mana,
-        });
-        if let Some(fam) = familiar {
-            inv_req["caller"] = json!(fam);
-        }
-        if let Some(ik) = idempotency_key {
-            inv_req["idempotency_key"] = json!(ik);
-        }
-
-        let started = match self.invoke(inv_req) {
-            Ok(v) => v,
-            Err(e) => {
-                // Roll back the reserved usage slot if invocation failed to start.
-                let _ = self
-                    .db
-                    .lock()
-                    .unwrap()
-                    .execute("DELETE FROM cantrip_uses WHERE id=?1", [use_row_id]);
-                return Err(e);
             }
         };
 
-        let summon_id = started["summon"].as_str().unwrap_or("").to_string();
-        let remaining = cantrip.max_uses.saturating_sub(used_after);
-        self.db.tx(|tx| {
-            tx.execute(
-                "UPDATE cantrip_uses SET summon=?2 WHERE id=?1",
-                params![use_row_id, summon_id],
+        let Some((found_owner, hash, canonical)) = row else {
+            if let Some(fam) = familiar {
+                return Err(super::familiars::not_for_familiar(fam, "cantrip", &name));
+            }
+            return Err(RpcErr::not_found(format!("no cantrip `{name}`")));
+        };
+        let def = ritual::decode_stored(&canonical)
+            .map_err(|e| RpcErr::storage(format!("invalid stored cantrip: {e}")))?;
+
+        let spec = Spec {
+            target: def.ritual.clone(),
+            version: None,
+            args,
+            scripted: true,
+            limits: drills::draft_mana(),
+            ..Default::default()
+        };
+        let mut r = self.resolve_definition(&spec, def, 0, hash.clone(), false)?;
+        r.refuse = None;
+        r.warnings.clear();
+        r.grants.clear();
+        r.missing.clear();
+        r.paused_grants.clear();
+
+        let io: Arc<dyn Io> = Arc::new(Gated::sealed(Arc::new(Live)));
+        let series = new_id("cantrip");
+        let run = {
+            let _admission = self.admission.lock().unwrap();
+            self.admit()?;
+            self.make_run(r, None, Some(&series), Some(io)).1
+        };
+        let fin = self.complete(run, false);
+        Ok(json!({
+            "cantrip": name,
+            "owner": found_owner,
+            "hash": hash,
+            "outcome": fin.outcome,
+            "result": fin.result,
+            "error": fin.error,
+        }))
+    }
+
+    pub(super) fn cantrip_forget_as(
+        &self,
+        params: Value,
+        familiar: Option<&str>,
+    ) -> Result<Value, RpcErr> {
+        self.storage_health()?;
+        let ForgetReq { name, owner } = decode(params)?;
+        let target_owner = match (familiar, owner) {
+            (Some(f), _) => cantrip_owner(Some(f))?,
+            (None, Some(o)) => o,
+            (None, None) => cantrip_owner(None)?,
+        };
+        self.db.tx_immediate(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM cantrips WHERE owner=?1 AND name=?2",
+                params![target_owner, name],
             )?;
+            if deleted == 0 {
+                if let Some(fam) = familiar {
+                    return Err(super::familiars::not_for_familiar(fam, "cantrip", &name));
+                }
+                return Err(RpcErr::not_found(format!(
+                    "no cantrip `{name}` for `{target_owner}`"
+                )));
+            }
             self.audit_mutation(
                 tx,
-                "cantrip.cast",
-                &cantrip.name,
-                json!({
-                    "cantrip": cantrip.name,
-                    "summon": summon_id,
-                    "ritual": cantrip.ritual,
-                    "version": cantrip.ritual_version,
-                    "hash": cantrip.ritual_hash,
-                    "familiar": cantrip.familiar,
-                    "used_in_window": used_after,
-                    "max_uses": cantrip.max_uses,
-                }),
-            )
-        })?;
-
-        Ok(json!({
-            "cantrip": cantrip.name,
-            "summon": summon_id,
-            "ritual": cantrip.ritual,
-            "version": cantrip.ritual_version,
-            "hash": cantrip.ritual_hash,
-            "used_in_window": used_after,
-            "remaining_uses": remaining,
-            "max_uses": cantrip.max_uses,
-            "warnings": started["warnings"],
-        }))
+                "cantrip.forget",
+                &name,
+                json!({"owner": target_owner, "name": name}),
+            )?;
+            Ok(json!({
+                "name": name,
+                "owner": target_owner,
+                "forgotten": true,
+            }))
+        })
     }
 }
 
@@ -563,20 +342,9 @@ mod tests {
     use super::super::test_home::Home;
     use super::*;
 
-    fn inscribe_yaml(home: &Home, filename: &str, yaml: &str) {
-        let p = home.root.join(filename);
-        std::fs::write(&p, yaml).unwrap();
-        home.inscribe(&p, false);
-    }
-
-    #[test]
-    fn cantrip_promote_cast_rate_limit_and_revoke_lifecycle() {
-        let home = Home::new("");
-        inscribe_yaml(
-            &home,
-            "fix-line.yaml",
-            r#"
-ritual: fix-line
+    const PURE_CANTRIP: &str = r#"
+ritual: norm-tag
+description: Trim and lowercase a tag string
 inputs: {text: string}
 mana: {requests: 0, tool_calls: 4}
 steps:
@@ -584,97 +352,91 @@ steps:
     operation: data.trim
     arguments: {text: "${inputs.text}"}
 return:
-  out: "${steps.t.output}"
-"#,
-        );
-        home.call("familiar_new", json!({"name": "fixer"})).unwrap();
-        home.call(
-            "familiar_allow",
-            json!({"name": "fixer", "rituals": ["fix-line"]}),
-        )
-        .unwrap();
-        let fixer_key =
-            crate::keys::load(&home.core.paths.config.join("familiars/fixer.key")).unwrap();
+  tag: "${steps.t.output}"
+"#;
 
+    #[test]
+    fn familiar_learns_casts_and_forgets_pure_cantrip_with_zero_grants() {
+        let home = Home::new("");
+        home.call("familiar_new", json!({"name": "scribe"})).unwrap();
+        let scribe_key =
+            crate::keys::load(&home.core.paths.config.join("familiars/scribe.key")).unwrap();
         home.call("familiar_new", json!({"name": "other"})).unwrap();
         let other_key =
             crate::keys::load(&home.core.paths.config.join("familiars/other.key")).unwrap();
 
-        // Owner promotes a cantrip with max_uses: 2 per 1h.
-        let promoted = home
-            .call(
-                "cantrip_promote",
-                json!({
-                    "name": "trim-fix",
-                    "ritual": "fix-line",
-                    "familiar": "fixer",
-                    "max_uses": 2,
-                    "every": "1h",
-                }),
+        // Scribe has ZERO ritual allowances and ZERO grants, yet can learn and cast a pure cantrip!
+        let learned = home
+            .signed_call(
+                &scribe_key,
+                "cantrip_learn",
+                json!({"definition": PURE_CANTRIP}),
             )
             .unwrap();
-        assert_eq!(promoted["active"], true);
-        assert_eq!(promoted["version"], 1);
+        assert_eq!(learned["name"], "norm-tag");
+        assert_eq!(learned["owner"], "familiar:scribe");
 
-        // Fixer sees its cantrip; other familiar sees nothing and cannot cast it.
-        let fixer_list = home
-            .signed_call(&fixer_key, "cantrip_list", json!({}))
-            .unwrap();
-        assert_eq!(fixer_list.as_array().unwrap().len(), 1);
-        assert_eq!(fixer_list[0]["remaining_uses"], 2);
-
-        let other_list = home
-            .signed_call(&other_key, "cantrip_list", json!({}))
-            .unwrap();
-        assert_eq!(other_list, json!([]));
-        let denied = home
-            .signed_call(&other_key, "cantrip_cast", json!({"name": "trim-fix"}))
-            .unwrap_err();
-        assert_eq!(denied.code, "not_found");
-
-        // Fixer casts twice (within ceiling) and succeeds.
-        for i in 1..=2 {
+        // Scribe casts it instantly in sealed mode (unlimited times, no spell slots!).
+        for _ in 0..5 {
             let cast = home
                 .signed_call(
-                    &fixer_key,
+                    &scribe_key,
                     "cantrip_cast",
-                    json!({"name": "trim-fix", "args": {"text": "  ok  "}}),
+                    json!({"name": "norm-tag", "args": {"text": "  hello  "}}),
                 )
                 .unwrap();
-            assert_eq!(cast["used_in_window"], i);
-            assert_eq!(cast["remaining_uses"], 2 - i);
-            let done = home
-                .signed_call(
-                    &fixer_key,
-                    "wait",
-                    json!({"summon": cast["summon"], "timeout_ms": 10_000}),
-                )
-                .unwrap();
-            assert_eq!(done["outcome"], "returned");
-            assert_eq!(done["result"]["out"], "ok");
+            assert_eq!(cast["outcome"], "returned");
+            assert_eq!(cast["result"]["tag"], "hello");
         }
 
-        // Third cast within the rolling window is refused (exit 5).
-        let exhausted = home
-            .signed_call(
-                &fixer_key,
-                "cantrip_cast",
-                json!({"name": "trim-fix", "args": {"text": "  again  "}}),
-            )
-            .unwrap_err();
-        assert_eq!(exhausted.code, "state_conflict");
-        assert_eq!(exhausted.exit, 5);
-
-        // Revoking stops future casts and hides it from familiar list.
-        let revoked = home
-            .call("cantrip_revoke", json!({"name": "trim-fix"}))
-            .unwrap();
-        assert_eq!(revoked["active"], false);
+        // Another familiar cannot see, cast, or forget scribe's cantrip.
         assert_eq!(
-            home.signed_call(&fixer_key, "cantrip_list", json!({}))
+            home.signed_call(&other_key, "cantrip_list", json!({}))
                 .unwrap(),
             json!([])
         );
+        assert_eq!(
+            home.signed_call(&other_key, "cantrip_cast", json!({"name": "norm-tag"}))
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+
+        // Model steps and non-pure I/O reagents are strictly refused!
+        let model_def = r#"
+ritual: bad-model
+model: mock/keyword
+steps:
+  - id: ask
+    model: {prompt: "hi"}
+"#;
+        assert_eq!(
+            home.signed_call(&scribe_key, "cantrip_learn", json!({"definition": model_def}))
+                .unwrap_err()
+                .exit,
+            2
+        );
+        let io_def = r#"
+ritual: bad-io
+reagents: {file: {select: [read_text]}}
+requires: [{reagent: file, action: read_text, on: {root: /tmp}}]
+steps:
+  - id: r
+    operation: file.read_text
+    arguments: {root: /tmp, path: a.txt}
+"#;
+        assert_eq!(
+            home.signed_call(&scribe_key, "cantrip_learn", json!({"definition": io_def}))
+                .unwrap_err()
+                .exit,
+            2
+        );
+
+        // Scribe forgets its cantrip cleanly.
+        let forgot = home
+            .signed_call(&scribe_key, "cantrip_forget", json!({"name": "norm-tag"}))
+            .unwrap();
+        assert_eq!(forgot["forgotten"], true);
         assert_eq!(home.call("audit_verify", json!({})).unwrap()["ok"], true);
     }
 }

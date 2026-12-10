@@ -206,20 +206,37 @@ pub fn tools() -> Value {
             &[],
         ),
         tool(
+            "learn_cantrip",
+            "Save a strictly pure deterministic (`data.*` only, zero model steps, zero I/O, zero grants) helper in your own cantrip namespace without needing owner approval.",
+            json!({
+                "definition": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32768,
+                    "description": "Inline YAML or JSON pure ritual definition (`data.*` only, `mana.requests: 0`, no bindings or non-data reagents)"
+                }
+            }),
+            &["definition"],
+        ),
+        tool(
             "list_cantrips",
-            "List your active standing cantrips (owner-promoted bounded fixes) with remaining rolling-window uses and mana ceilings.",
+            "List the strictly pure cantrips you have learned.",
             json!({}),
             &[],
         ),
         tool(
             "cast_cantrip",
-            "Apply one of your active standing cantrips within its pinned ritual hash, rolling rate limit, and mana ceiling.",
+            "Cast one of your learned pure cantrips instantly in sealed mode (zero grants, zero model calls) and return its result.",
             json!({
                 "name": {"type": "string", "description": "Cantrip name from list_cantrips"},
-                "inputs": {"type": "object", "description": "Typed inputs for the cantrip's pinned ritual"},
-                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
-                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 300}
+                "inputs": {"type": "object", "description": "Typed inputs for the cantrip"}
             }),
+            &["name"],
+        ),
+        tool(
+            "forget_cantrip",
+            "Remove one of your learned cantrips.",
+            json!({"name": {"type": "string", "description": "Cantrip name to forget"}}),
             &["name"],
         ),
         tool(
@@ -821,25 +838,10 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             }
             client.call("transmutation_candidates", req)
         }
+        "learn_cantrip" => client.call("cantrip_learn", json!({"definition": text("definition")})),
         "list_cantrips" => client.call("cantrip_list", json!({})),
-        "cast_cantrip" => {
-            let mut req = json!({
-                "name": text("name"),
-                "args": inputs,
-            });
-            if let Some(ik) = args.get("idempotency_key").filter(|v| !v.is_null()) {
-                req["idempotency_key"] = ik.clone();
-            }
-            let cast = client.call("cantrip_cast", req)?;
-            let id = cast["summon"].as_str().unwrap_or("").to_string();
-            let wait_seconds = args["wait_seconds"].as_u64().unwrap_or(60);
-            let mut d = wait(&mut *client, &id, wait_seconds)?;
-            d["warnings"] = cast["warnings"].clone();
-            let mut out = compact(&d);
-            out["cantrip"] = cast["cantrip"].clone();
-            out["remaining_uses"] = cast["remaining_uses"].clone();
-            Ok(out)
-        }
+        "cast_cantrip" => client.call("cantrip_cast", json!({"name": text("name"), "args": inputs})),
+        "forget_cantrip" => client.call("cantrip_forget", json!({"name": text("name")})),
         "drill_ritual" if args.get("definition").is_some() => client.call(
             "drill_draft",
             json!({"definition": args["definition"], "cases": args["cases"]}),

@@ -33,8 +33,10 @@ pub const AGENT_RPC_METHODS: &[&str] = &[
     "drill_draft",
     "propose_ritual",
     "transmutation_candidates",
+    "cantrip_learn",
     "cantrip_list",
     "cantrip_cast",
+    "cantrip_forget",
     "attune.probe",
 ];
 
@@ -56,8 +58,10 @@ pub const FAMILIAR_RPC_METHODS: &[&str] = &[
     "drill_draft",
     "propose_ritual",
     "transmutation_candidates",
+    "cantrip_learn",
     "cantrip_list",
     "cantrip_cast",
+    "cantrip_forget",
     "pact_list",
     "pact_show",
     "pact_call",
