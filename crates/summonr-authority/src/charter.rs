@@ -8,6 +8,7 @@ use crate::scope::Scope;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use summonr_proto::util::{canonical_json, sha256_hex};
 
 /// Domain separator prefixed to canonical charter payloads before signing.
 pub const CHARTER_DOMAIN: &[u8] = b"summonr-charter-v1\0";
@@ -59,7 +60,7 @@ impl Charter {
         if let Value::Object(ref mut map) = val {
             map.remove("sig");
         }
-        crate::util::canonical_json(&val).into_bytes()
+        canonical_json(&val).into_bytes()
     }
 
     /// Fill `signer` and `sig` using `signer`'s Ed25519 key.
@@ -94,7 +95,7 @@ impl Charter {
         let mut buf = self.canonical_payload();
         buf.push(b'\0');
         buf.extend_from_slice(self.sig.as_bytes());
-        crate::util::sha256_hex(&buf)
+        sha256_hex(&buf)
     }
 }
 

@@ -5,6 +5,7 @@ use crate::envelope::{self, Refusal};
 
 /// What a signed caller may ask the core to do. Everything else is the
 /// owner's, at the terminal.
+#[cfg(test)]
 pub(super) const SIGNED_METHODS: &[&str] = &[
     "rituals", "contract", "rehearse", "invoke", "get", "wait", "events", "cancel", "petitions",
     "fence_list", "compile", "drill_inline", "drill_draft", "propose_ritual",

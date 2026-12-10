@@ -49,6 +49,7 @@ repository = "https://github.com/cold-iced-tea/summonr"
 homepage = "https://github.com/cold-iced-tea/summonr#readme"
 
 [dependencies]
+summonr-authority = { path = "crates/summonr-authority" }
 summonr-proto = { path = "crates/summonr-proto" }
 summonr-ritual = { path = "crates/summonr-ritual" }
 serde.workspace = true
