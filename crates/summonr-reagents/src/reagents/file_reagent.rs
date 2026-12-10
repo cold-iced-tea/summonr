@@ -135,11 +135,29 @@ fn open(root: &str, path: &str, directory: bool) -> Result<File, Fail> {
     }
     Ok(fd)
 }
+/// Read all of `reader` into memory, refusing to buffer more than `max`
+/// bytes. Crossing `max` is an ordinary, catchable `Fail::Failed` (a per-call
+/// size bound, not mana); only a passed `deadline` is `Fail::Exhausted`.
 pub(crate) fn read_bounded_stream<R: Read>(
     reader: &mut R,
     max: usize,
     deadline: Option<Instant>,
     what: &str,
+) -> Result<Vec<u8>, Fail> {
+    read_bounded_stream_or(reader, max, deadline, what, |seen| {
+        Fail::Failed(format!(
+            "{what} is {seen}+ bytes, over max_bytes {max}; no partial text returned"
+        ))
+    })
+}
+/// As [`read_bounded_stream`], with the caller choosing the failure for
+/// crossing `max` (`over` receives the byte count seen so far).
+pub(crate) fn read_bounded_stream_or<R: Read>(
+    reader: &mut R,
+    max: usize,
+    deadline: Option<Instant>,
+    what: &str,
+    over: impl FnOnce(usize) -> Fail,
 ) -> Result<Vec<u8>, Fail> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -154,15 +172,13 @@ pub(crate) fn read_bounded_stream<R: Read>(
             break;
         }
         if data.len() + n > max {
-            return Err(Fail::Exhausted(format!(
-                "{what} exceeds max_bytes; no partial text returned"
-            )));
+            return Err(over(data.len() + n));
         }
         data.extend_from_slice(&chunk[..n]);
     }
     Ok(data)
 }
-pub(crate) fn read_bounded_bytes(file: &mut File, max: usize, auth: Option<&Authority>) -> Result<Vec<u8>, Fail> {
+fn ensure_regular(file: &File) -> Result<(), Fail> {
     if !file
         .metadata()
         .map_err(|e| Fail::Failed(e.to_string()))?
@@ -170,7 +186,50 @@ pub(crate) fn read_bounded_bytes(file: &mut File, max: usize, auth: Option<&Auth
     {
         return Err(Fail::Denied("operation accepts only regular files".into()));
     }
+    Ok(())
+}
+pub(crate) fn read_bounded_bytes(file: &mut File, max: usize, auth: Option<&Authority>) -> Result<Vec<u8>, Fail> {
+    ensure_regular(file)?;
     read_bounded_stream(file, max, auth.and_then(|a| a.deadline), "file")
+}
+/// As [`read_bounded_bytes`], with the caller choosing the failure for
+/// crossing `max`.
+pub(crate) fn read_bounded_bytes_or(
+    file: &mut File,
+    max: usize,
+    auth: Option<&Authority>,
+    over: impl FnOnce(usize) -> Fail,
+) -> Result<Vec<u8>, Fail> {
+    ensure_regular(file)?;
+    read_bounded_stream_or(file, max, auth.and_then(|a| a.deadline), "file", over)
+}
+/// SHA-256 of everything `reader` yields, hashed in fixed-size chunks with no
+/// whole-file buffer and no size cap. Returns the lowercase hex digest (the
+/// same as `util::sha256_hex` over the bytes) and the byte count. A passed
+/// `deadline` is checked between chunks and is `Fail::Exhausted`.
+pub(crate) fn sha256_stream<R: Read>(
+    reader: &mut R,
+    deadline: Option<Instant>,
+    what: &str,
+) -> Result<(String, u64), Fail> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Fail::Exhausted(format!("{what} deadline")));
+        }
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| Fail::Failed(format!("{what} read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+        total += n as u64;
+    }
+    Ok((crate::util::hex(hasher.finalize().as_slice()), total))
 }
 fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
     let cname = CString::new(leaf).map_err(|_| Fail::Invalid("NUL in path".into()))?;
@@ -238,19 +297,10 @@ fn digest_of_open_parent(parent: &File, leaf: &str) -> Result<String, Fail> {
             "target `{leaf}` is a {kind}, not a regular file"
         ))),
         Some(_) => {
-            use sha2::{Digest, Sha256};
             let mut f = open_at(parent, leaf, false)?;
             check_regular_single_link(&f, leaf)?;
-            let mut hasher = Sha256::new();
-            let mut chunk = [0; 65536];
-            loop {
-                let n = f.read(&mut chunk).map_err(|e| Fail::Failed(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&chunk[..n]);
-            }
-            Ok(format!("sha256:{}", crate::util::hex(hasher.finalize().as_slice())))
+            let (hex, _) = sha256_stream(&mut f, None, "file")?;
+            Ok(format!("sha256:{hex}"))
         }
     }
 }
@@ -607,10 +657,12 @@ impl Reagent for Files {
                 let (parent, leaf) = open_parent_and_leaf(root, path)?;
                 match stat_leaf(&parent, leaf)? {
                     None => Ok(json!({"root":root,"path":path,"exists":false,"kind":null,"bytes":null,"sha256":null})),
-                    Some((kind, size)) if kind == "file" => {
+                    Some((kind, _)) if kind == "file" => {
                         let mut f = open_at(&parent, leaf, false)?;
-                        let data = read_bounded_bytes(&mut f, 1048576, Some(auth))?;
-                        let hash = crate::util::sha256_hex(&data);
+                        ensure_regular(&f)?;
+                        // Streamed, so any size hashes; `bytes` is the count
+                        // actually hashed, so it always matches `sha256`.
+                        let (hash, size) = sha256_stream(&mut f, auth.deadline, "file")?;
                         Ok(json!({"root":root,"path":path,"exists":true,"kind":"file","bytes":size,"sha256":hash}))
                     }
                     Some((kind, _)) => Ok(json!({"root":root,"path":path,"exists":true,"kind":kind,"bytes":null,"sha256":null})),
@@ -650,8 +702,10 @@ impl Reagent for Files {
                     .map_err(|e| Fail::Failed(format!("failed appending to `{path}`: {e}")))?;
                 drop(f);
                 let mut rf = open_at(&parent, leaf, false)?;
-                let all_bytes = read_bounded_bytes(&mut rf, 1048576, Some(auth))?;
-                let file_hash = crate::util::sha256_hex(&all_bytes);
+                ensure_regular(&rf)?;
+                // Streamed: the append already happened, so the post-write
+                // digest must not fail just because the file is large.
+                let (file_hash, _) = sha256_stream(&mut rf, auth.deadline, "file")?;
                 Ok(json!({
                     "root": root,
                     "path": path,
@@ -778,7 +832,7 @@ mod tests {
                 "read_text",
                 json!({"root":path,"path":"sub/a.txt","max_bytes":1})
             ),
-            Err(Fail::Exhausted(_))
+            Err(Fail::Failed(_))
         ));
         assert!(matches!(
             run("list", json!({"root":path,"path":"","max_entries":1})),
@@ -864,5 +918,110 @@ mod tests {
         assert!(!root.join("sub/new.json").exists());
         assert!(call_all("delete", json!({"root":path,"path":"sub"})).is_err());
         assert!(call_all("delete", json!({"root":path,"path":"sub/new.json"})).is_err());
+    }
+
+    fn large_file_fixture(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn stat_streams_files_over_one_mib() {
+        use sha2::{Digest, Sha256};
+        let root = summonr_test_support::TempDir::new("summonr-stat-big");
+        let path = root.to_str().unwrap();
+        let big = large_file_fixture(3 * 1048576 / 2 + 7);
+        std::fs::write(root.join("big.bin"), &big).unwrap();
+        let small = b"hello, small file".to_vec();
+        std::fs::write(root.join("small.txt"), &small).unwrap();
+        let grants = vec![reagent::need("file", "stat", &[("root", path)], &[])];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            selected: &selected,
+            deadline: Some(Instant::now() + std::time::Duration::from_secs(60)),
+            on_item: None,
+            expected_digest: None,
+            config: None, summon_id: None, floor: None };
+        let stat = |p: &str| reagent::call(None, "file", "stat", &json!({"root":path,"path":p}), &auth);
+
+        let st = stat("big.bin").unwrap();
+        assert_eq!(st["exists"], true);
+        assert_eq!(st["kind"], "file");
+        assert_eq!(st["bytes"], big.len() as u64);
+        assert_eq!(st["sha256"], crate::util::hex(Sha256::digest(&big).as_slice()));
+        assert_eq!(st.as_object().unwrap().len(), 6, "output shape unchanged: {st}");
+
+        // Small files keep the exact digest they had before streaming.
+        let st = stat("small.txt").unwrap();
+        assert_eq!(st["bytes"], small.len() as u64);
+        assert_eq!(st["sha256"], crate::util::sha256_hex(&small));
+
+        // The held-write target digest agrees with stat for a >1 MiB file.
+        assert_eq!(
+            target_digest(&json!({"root":path,"path":"big.bin"})).unwrap(),
+            Some(format!("sha256:{}", stat("big.bin").unwrap()["sha256"].as_str().unwrap()))
+        );
+
+        // A spent deadline is still mana exhaustion.
+        let spent = Authority { deadline: Some(Instant::now()), ..auth };
+        assert!(matches!(
+            reagent::call(None, "file", "stat", &json!({"root":path,"path":"big.bin"}), &spent),
+            Err(Fail::Exhausted(_))
+        ));
+    }
+
+    #[test]
+    fn read_text_over_max_bytes_is_a_catchable_failure() {
+        let root = summonr_test_support::TempDir::new("summonr-read-cap");
+        let path = root.to_str().unwrap();
+        std::fs::write(root.join("a.txt"), "0123456789abcdef").unwrap();
+        let grants = vec![
+            reagent::need("file", "read_text", &[("root", path)], &[]),
+            reagent::need("file", "read_json", &[("root", path)], &[]),
+        ];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            selected: &selected,
+            deadline: None,
+            on_item: None,
+            expected_digest: None,
+            config: None, summon_id: None, floor: None };
+        for op in ["read_text", "read_json"] {
+            let err = reagent::call(None, "file", op, &json!({"root":path,"path":"a.txt","max_bytes":4}), &auth)
+                .unwrap_err();
+            let Fail::Failed(msg) = &err else { panic!("{op}: expected Failed, got {err:?}") };
+            assert!(msg.contains("over max_bytes 4"), "{msg}");
+            assert_eq!(err.outcome(), summonr_proto::outcome::Outcome::Failed);
+            assert!(!err.message().contains("mana"), "{}", err.message());
+        }
+        // A deadline already passed stays Exhausted.
+        let spent = Authority { deadline: Some(Instant::now()), ..auth };
+        assert!(matches!(
+            reagent::call(None, "file", "read_text", &json!({"root":path,"path":"a.txt","max_bytes":4}), &spent),
+            Err(Fail::Exhausted(_))
+        ));
+    }
+
+    #[test]
+    fn append_jsonl_to_file_over_one_mib_reports_streamed_digest() {
+        let root = summonr_test_support::TempDir::new("summonr-append-big");
+        let path = root.to_str().unwrap();
+        let mut body = "x".repeat(1048576 + 10);
+        body.push('\n');
+        std::fs::write(root.join("log.jsonl"), &body).unwrap();
+        let grants = vec![reagent::need("file", "append_jsonl", &[("root", path)], &[])];
+        let selected = Mutex::new(HashSet::new());
+        let auth = Authority {
+            grants: &grants,
+            selected: &selected,
+            deadline: None,
+            on_item: None,
+            expected_digest: None,
+            config: None, summon_id: None, floor: None };
+        let out = reagent::call(None, "file", "append_jsonl", &json!({"root":path,"path":"log.jsonl","record":{"a":1}}), &auth)
+            .unwrap();
+        let all = std::fs::read(root.join("log.jsonl")).unwrap();
+        assert_eq!(out["sha256"], crate::util::sha256_hex(&all));
     }
 }

@@ -1,7 +1,7 @@
 //! `sight`: read an image beneath a granted directory into a metadata-only
 //! handle. The bytes stay on disk; a handle names them by path and SHA-256 and
 //! is re-verified whenever the bytes are actually needed.
-use crate::file_reagent::{fstat_fd, open_at, open_parent_and_leaf, read_bounded_bytes, segments, validate_root};
+use crate::file_reagent::{fstat_fd, open_at, open_parent_and_leaf, read_bounded_bytes_or, segments, validate_root};
 use crate::reagent::{self, Authority, Fail, Reagent, ScopeKind, ToolSpec};
 use crate::ritual::{image_handle_type, Ty};
 use serde_json::{json, Value};
@@ -124,12 +124,10 @@ fn read_image_bytes(root: &str, path: &str, max: u64, auth: Option<&Authority>) 
             st.st_size
         )));
     }
-    read_bounded_bytes(&mut file, max as usize, auth).map_err(|e| match e {
-        // A spent read deadline stays a spent budget; anything else is the
-        // file outgrowing the limit while it was read.
-        Fail::Exhausted(_) if auth.and_then(|a| a.deadline).is_some_and(|d| std::time::Instant::now() >= d) => e,
-        Fail::Exhausted(_) => Fail::Invalid(format!("image exceeds the {max}-byte limit")),
-        e => e,
+    // The file outgrowing the limit while it is read is the same refusal as
+    // above; a spent read deadline stays `Exhausted`.
+    read_bounded_bytes_or(&mut file, max as usize, auth, |_| {
+        Fail::Invalid(format!("image exceeds the {max}-byte limit"))
     })
 }
 

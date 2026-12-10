@@ -8,10 +8,10 @@ Every **summon** (run) that starts ends in one of nine outcomes and commits an *
 | --- | --- | --- | --- |
 | `returned` | AT REST | Finished with its declared return value. | 0 |
 | `abstained` | KEPT SILENCE | Finished; a top-level model or child ritual step abstained. | 0 |
-| `exhausted` | SPENT | Reached a **mana** ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`). | 10 |
+| `exhausted` | SPENT | Reached a **mana** ceiling (`requests`, `tokens`, `cost`, `time`, `tool_calls`, `items`). A per-call size bound such as `max_bytes` is not mana: crossing it is `failed`. | 10 |
 | `cancelled` | BANISHED | Stopped by `banish` / `stop`. | 11 |
 | `invalid` | SPOKE AMISS | A model reply failed to parse as JSON or violated its schema, or a `data.*` check (including `data.assert`, `- assert:`, and `- fail:`) rejected a value. | 11 |
-| `failed` | FELL | Any other runtime failure (refused or errored external tool, failed `if` expression, missing replay entry). | 11 |
+| `failed` | FELL | Any other runtime failure (refused or errored external tool, a read over its per-call `max_bytes` bound, failed `if` expression, missing replay entry). | 11 |
 | `unverified` | UNVERIFIED | A completed write failed its read-back `verify` check. | 11 |
 | `interrupted` | LOST | The core stopped mid-run; completion could not be established. | 11 |
 | `drifted` | DRIFTED | A `replay --strict` run finished with unused recorded entries. | 12 |

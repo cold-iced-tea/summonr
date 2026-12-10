@@ -1279,6 +1279,61 @@ return: {kept: "${steps.kept.output}"}
     }
 
     #[test]
+    fn file_size_bounds_are_catchable_failures_and_stat_hashes_big_files() {
+        let f = Fixture::new();
+        let dir = f.root.join("big-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("small.txt"), "0123456789").unwrap();
+        let big: Vec<u8> = (0..(3 * 1048576 / 2)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("big.bin"), &big).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        // read_text over max_bytes is caught by `fallback:`, and an `each`
+        // with `on_failure: continue` goes on past it; stat of a >1 MiB file
+        // returns its streamed digest.
+        let def = definition(json!({
+            "ritual": "size-bounds",
+            "reagents": {"data": {"select": ["arithmetic"]}},
+            "requires": [
+                {"reagent":"file","action":"read_text","on":{"root":&root}},
+                {"reagent":"file","action":"stat","on":{"root":&root}}
+            ],
+            "mana": {"requests": 0, "tool_calls": 10, "time": "30s"},
+            "steps": [
+                {
+                    "id": "head",
+                    "operation": "file.read_text",
+                    "arguments": {"root": &root, "path": "small.txt", "max_bytes": 4},
+                    "fallback": [{
+                        "id": "fb",
+                        "operation": "data.arithmetic",
+                        "arguments": {"left": 40, "right": 2, "operator": "add"}
+                    }]
+                },
+                {"id": "batch", "each": "p in [\"small.txt\", \"big.bin\"]", "on_failure": "continue", "steps": [
+                    {"id": "read", "operation": "file.read_text",
+                     "arguments": {"root": &root, "path": "${p}", "max_bytes": 1048576}}
+                ]},
+                {"id": "st", "operation": "file.stat", "arguments": {"root": &root, "path": "big.bin"}}
+            ],
+            "return": {"head": "${steps.head.output}", "batch": "${steps.batch.output}", "st": "${steps.st.output}"}
+        }));
+        let mut run = granted(&f, def);
+        let fin = run.execute();
+        assert_eq!(fin.outcome, Outcome::Returned, "{:?} {}", fin.error, fin.result);
+        assert_eq!(fin.result["head"], json!(42));
+        let items = &fin.result["batch"];
+        assert_eq!(items[0]["status"], "returned", "{}", fin.result);
+        assert_eq!(items[1]["status"], "failed", "{}", fin.result);
+        assert!(
+            items[1]["error"].as_str().unwrap_or_default().contains("over max_bytes 1048576"),
+            "{}",
+            fin.result
+        );
+        assert_eq!(fin.result["st"]["bytes"], json!(big.len()));
+        assert_eq!(fin.result["st"]["sha256"], json!(crate::util::sha256_hex(&big)));
+    }
+
+    #[test]
     fn preflight_prompt_sizing_rejects_oversized_prompt_before_dispatch() {
         let f = Fixture::new();
         let long_prompt = "x".repeat(400);
