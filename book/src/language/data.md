@@ -28,6 +28,7 @@
 | `data.logic` | pure | Explicit boolean logic (`and`, `or`, `xor`, `not`). |
 | `data.select` | pure | Conditional value selection (`condition`, `then`, `else`) without branching steps. |
 | `data.switch` | pure | Ordered first-match value selection (`cases: [{when, then}]`, required `else`, optional `unknown`) under Strong Kleene (`K_3`) logic. Inactive arms are not evaluated; if any `when` can evaluate to `unknown`, an explicit `unknown:` arm is required unless collapsed via `is_unknown`/`if_unknown`. All-literal/untainted arms endorse write targets like `data.choose`; abstention marks propagate to downstream writes. |
+| `data.arg_grounded` | pure | Compute Dung's unique grounded 3-valued labelling (`in`, `out`, `undecided`, `reinstated`, `labels`, `reason`: `"grounded" \| "attack_cycle"`, `has_cycle`, and optional `target_status` / `target_reinstated`) for an argumentation graph (`arguments: [string]`, `attacks: [{from, to}]`, optional `target`). |
 | `data.assert` | pure | Require an explicit boolean `condition`; when `false`, ends the run (or `each` item) with outcome [`invalid`](outcomes.md) (exit `11`) and `message`. |
 | `data.coalesce` | pure | First non-null element of `values`, or `null`. |
 | `data.value` | pure | Return `value` itself, typed as written: the plain way to build an object or list in a step (`{value: {path: "${inputs.path}", n: 1}}`). Replaces `data.select` with `condition: true` and `data.get` with `path: ""`. |

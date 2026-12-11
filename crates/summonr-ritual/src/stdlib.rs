@@ -61,6 +61,7 @@ pub const TOOLS: &[ToolSpec] = &[
     ToolSpec::pure("data", "path_parts", "Split a slash-separated path into parent, leaf and segments; text only, no filesystem"),
     ToolSpec::pure("data", "name_segment", "Validate a single lowercase filename segment matching ^[a-z0-9][a-z0-9._-]{0,63}$ with no `..`"),
     ToolSpec::pure("data", "switch", "Ordered first-match conditional value selection under Strong Kleene logic"),
+    ToolSpec::pure("data", "arg_grounded", "Compute Dung's unique grounded 3-valued labelling (in/out/undecided) and reinstatement set for an argumentation graph"),
 ];
 
 pub fn data_limit_error(what: &str, actual: usize, limit: usize) -> String {
@@ -180,6 +181,30 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
                 "unknown": {}
             }),
             vec!["cases", "else"],
+        ),
+        "arg_grounded" => (
+            json!({
+                "arguments": {
+                    "type": "array",
+                    "maxItems": 512,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 256}
+                },
+                "attacks": {
+                    "type": "array",
+                    "maxItems": 4096,
+                    "items": {
+                        "type": "object",
+                        "required": ["from", "to"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "from": {"type": "string", "minLength": 1, "maxLength": 256},
+                            "to": {"type": "string", "minLength": 1, "maxLength": 256}
+                        }
+                    }
+                },
+                "target": {"type": "string", "minLength": 1, "maxLength": 256}
+            }),
+            vec!["arguments", "attacks"],
         ),
         "min" | "max" => (
             json!({"values":{"type":"array","minItems":1,"maxItems":10000}}),
@@ -619,6 +644,7 @@ pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String
                 None => a["else"].clone(),
             }
         }
+        "arg_grounded" => arg_grounded(a, limit)?,
         "min" | "max" => {
             let v = values();
             let first = v.first().ok_or("values must not be empty")?;
@@ -1674,6 +1700,146 @@ fn flag_diff_claims(patch: &str, limit: usize) -> Result<Value, String> {
     }))
 }
 
+fn arg_grounded(a: &Value, limit: usize) -> Result<Value, String> {
+    use std::collections::BTreeSet;
+
+    let raw_args = a["arguments"]
+        .as_array()
+        .ok_or("arg_grounded: arguments must be an array of strings")?;
+    let raw_attacks = a["attacks"]
+        .as_array()
+        .ok_or("arg_grounded: attacks must be an array of {from, to} objects")?;
+
+    let mut args = BTreeSet::new();
+    for (idx, item) in raw_args.iter().enumerate() {
+        let id = item
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("arg_grounded: arguments[{idx}] must be a non-empty string"))?;
+        if !args.insert(id.to_string()) {
+            return Err(format!("arg_grounded: duplicate argument id `{id}`"));
+        }
+    }
+
+    let mut attackers: BTreeMap<String, BTreeSet<String>> = args
+        .iter()
+        .map(|id| (id.clone(), BTreeSet::new()))
+        .collect();
+    for (idx, item) in raw_attacks.iter().enumerate() {
+        let from = item
+            .get("from")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("arg_grounded: attacks[{idx}].from must be a string"))?;
+        let to = item
+            .get("to")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("arg_grounded: attacks[{idx}].to must be a string"))?;
+        if !args.contains(from) {
+            return Err(format!(
+                "arg_grounded: attacks[{idx}].from `{from}` is not in `arguments`"
+            ));
+        }
+        if !args.contains(to) {
+            return Err(format!(
+                "arg_grounded: attacks[{idx}].to `{to}` is not in `arguments`"
+            ));
+        }
+        attackers
+            .get_mut(to)
+            .expect("argument exists")
+            .insert(from.to_string());
+    }
+
+    let target = match a.get("target") {
+        Some(Value::Null) | None => None,
+        Some(v) => {
+            let t = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("arg_grounded: target must be a non-empty string")?;
+            if !args.contains(t) {
+                return Err(format!("arg_grounded: target `{t}` is not in `arguments`"));
+            }
+            Some(t)
+        }
+    };
+
+    // Monotone fixpoint of Dung's characteristic function F (Caminada grounded labelling):
+    // - An argument becomes `in` once every attacker is `out` (unattacked args are `in` on round 0).
+    // - An argument becomes `out` once at least one attacker is `in`.
+    // - Whatever remains unlabelled at fixpoint is `undecided` (blocked by an undefeated cycle).
+    let mut in_set = BTreeSet::new();
+    let mut out_set = BTreeSet::new();
+    let mut remaining = args.clone();
+
+    loop {
+        let mut newly_in = Vec::new();
+        let mut newly_out = Vec::new();
+        for id in &remaining {
+            let atks = &attackers[id];
+            if atks.iter().any(|b| in_set.contains(b)) {
+                newly_out.push(id.clone());
+            } else if atks.iter().all(|b| out_set.contains(b)) {
+                newly_in.push(id.clone());
+            }
+        }
+        if newly_in.is_empty() && newly_out.is_empty() {
+            break;
+        }
+        for id in newly_in {
+            remaining.remove(&id);
+            in_set.insert(id);
+        }
+        for id in newly_out {
+            remaining.remove(&id);
+            out_set.insert(id);
+        }
+    }
+
+    let in_list: Vec<String> = in_set.iter().cloned().collect();
+    let out_list: Vec<String> = out_set.iter().cloned().collect();
+    let undecided_list: Vec<String> = remaining.iter().cloned().collect();
+    let reinstated: Vec<String> = in_set
+        .iter()
+        .filter(|id| !attackers[*id].is_empty())
+        .cloned()
+        .collect();
+
+    let mut labels = serde_json::Map::new();
+    for id in &args {
+        let lbl = if in_set.contains(id) {
+            "in"
+        } else if out_set.contains(id) {
+            "out"
+        } else {
+            "undecided"
+        };
+        labels.insert(id.clone(), Value::String(lbl.into()));
+    }
+
+    let has_cycle = !undecided_list.is_empty();
+    let reason = if has_cycle { "attack_cycle" } else { "grounded" };
+    let target_status = target.map(|t| labels[t].clone()).unwrap_or(Value::Null);
+    let target_reinstated = target.is_some_and(|t| reinstated.iter().any(|r| r == t));
+
+    let out = json!({
+        "in": in_list,
+        "out": out_list,
+        "undecided": undecided_list,
+        "reinstated": reinstated,
+        "labels": Value::Object(labels),
+        "reason": reason,
+        "has_cycle": has_cycle,
+        "target_status": target_status,
+        "target_reinstated": target_reinstated,
+    });
+    let bytes = serde_json::to_vec(&out).map(|v| v.len()).unwrap_or(0);
+    if bytes > limit {
+        return Err(data_limit_error("arg_grounded output", bytes, limit));
+    }
+    Ok(out)
+}
+
 pub fn output_type(
     tool: &str,
     args: Option<&BTreeMap<String, Value>>,
@@ -1686,6 +1852,23 @@ pub fn output_type(
             ("parent", Ty::Str),
             ("leaf", Ty::Str),
             ("segments", Ty::List(Box::new(Ty::Str))),
+        ]),
+        "arg_grounded" => closed_obj([
+            ("in", Ty::List(Box::new(Ty::Str))),
+            ("out", Ty::List(Box::new(Ty::Str))),
+            ("undecided", Ty::List(Box::new(Ty::Str))),
+            ("reinstated", Ty::List(Box::new(Ty::Str))),
+            (
+                "labels",
+                Ty::Obj {
+                    fields: BTreeMap::new(),
+                    closed: false,
+                },
+            ),
+            ("reason", Ty::Str),
+            ("has_cycle", Ty::Bool),
+            ("target_status", nullable(Ty::Str)),
+            ("target_reinstated", Ty::Bool),
         ]),
         "arithmetic" | "count" | "sum_integers" | "clamp" | "abs" => Ty::Int,
         "compare"
@@ -2999,5 +3182,148 @@ mod tests {
         }
         let ty = output_type("value", None, &BTreeMap::from([("value".to_string(), Ty::List(Box::new(Ty::Str)))]));
         assert_eq!(ty, Some(Ty::List(Box::new(Ty::Str))));
+    }
+
+    #[test]
+    fn arg_grounded_dung_semantics_reinstatement_and_cycles() {
+        // 1. Empty graph.
+        let empty = run("arg_grounded", json!({"arguments": [], "attacks": []})).unwrap();
+        assert_eq!(empty["in"], json!([]));
+        assert_eq!(empty["out"], json!([]));
+        assert_eq!(empty["undecided"], json!([]));
+        assert_eq!(empty["reinstated"], json!([]));
+        assert_eq!(empty["reason"], "grounded");
+        assert_eq!(empty["has_cycle"], false);
+        assert_eq!(empty["target_status"], Value::Null);
+        assert_eq!(empty["target_reinstated"], false);
+
+        // 2. Reinstatement chain: rebuttal -> attacker -> patch.
+        //    `patch` is `in`, and MUST appear in `reinstated` (correction #3).
+        let chain = run(
+            "arg_grounded",
+            json!({
+                "arguments": ["patch", "attacker", "rebuttal"],
+                "attacks": [
+                    {"from": "attacker", "to": "patch"},
+                    {"from": "rebuttal", "to": "attacker"}
+                ],
+                "target": "patch"
+            }),
+        )
+        .unwrap();
+        assert_eq!(chain["in"], json!(["patch", "rebuttal"]));
+        assert_eq!(chain["out"], json!(["attacker"]));
+        assert_eq!(chain["undecided"], json!([]));
+        assert_eq!(chain["reinstated"], json!(["patch"]));
+        assert_eq!(chain["reason"], "grounded");
+        assert_eq!(chain["has_cycle"], false);
+        assert_eq!(chain["target_status"], "in");
+        assert_eq!(chain["target_reinstated"], true);
+
+        // 3. Mutual 2-cycle (a_sec <-> a_perf) → undecided + attack_cycle.
+        let two_cycle = run(
+            "arg_grounded",
+            json!({
+                "arguments": ["a_sec", "a_perf"],
+                "attacks": [
+                    {"from": "a_sec", "to": "a_perf"},
+                    {"from": "a_perf", "to": "a_sec"}
+                ],
+                "target": "a_sec"
+            }),
+        )
+        .unwrap();
+        assert_eq!(two_cycle["in"], json!([]));
+        assert_eq!(two_cycle["out"], json!([]));
+        assert_eq!(two_cycle["undecided"], json!(["a_perf", "a_sec"]));
+        assert_eq!(two_cycle["reason"], "attack_cycle");
+        assert_eq!(two_cycle["has_cycle"], true);
+        assert_eq!(two_cycle["target_status"], "undecided");
+        assert_eq!(two_cycle["target_reinstated"], false);
+
+        // 4. Condorcet 3-cycle (Kant -> Mill -> Aristotle -> Kant).
+        let three_cycle = run(
+            "arg_grounded",
+            json!({
+                "arguments": ["kant", "mill", "aristotle"],
+                "attacks": [
+                    {"from": "kant", "to": "mill"},
+                    {"from": "mill", "to": "aristotle"},
+                    {"from": "aristotle", "to": "kant"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(three_cycle["undecided"], json!(["aristotle", "kant", "mill"]));
+        assert_eq!(three_cycle["reason"], "attack_cycle");
+        assert_eq!(three_cycle["has_cycle"], true);
+
+        // 5. Self-attack (Liar paradox).
+        let self_atk = run(
+            "arg_grounded",
+            json!({"arguments": ["liar"], "attacks": [{"from": "liar", "to": "liar"}]}),
+        )
+        .unwrap();
+        assert_eq!(self_atk["undecided"], json!(["liar"]));
+        assert_eq!(self_atk["reason"], "attack_cycle");
+
+        // 6. External defeater breaks a 2-cycle: ext -> a, a <-> b.
+        let broken = run(
+            "arg_grounded",
+            json!({
+                "arguments": ["ext", "a", "b"],
+                "attacks": [
+                    {"from": "ext", "to": "a"},
+                    {"from": "a", "to": "b"},
+                    {"from": "b", "to": "a"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(broken["in"], json!(["b", "ext"]));
+        assert_eq!(broken["out"], json!(["a"]));
+        assert_eq!(broken["undecided"], json!([]));
+        assert_eq!(broken["reinstated"], json!(["b"]));
+        assert_eq!(broken["reason"], "grounded");
+        assert_eq!(broken["has_cycle"], false);
+
+        // 7. Upstream cycle attacking downstream node leaves downstream undecided.
+        let downstream = run(
+            "arg_grounded",
+            json!({
+                "arguments": ["a", "b", "c"],
+                "attacks": [
+                    {"from": "a", "to": "b"},
+                    {"from": "b", "to": "a"},
+                    {"from": "b", "to": "c"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(downstream["undecided"], json!(["a", "b", "c"]));
+        assert_eq!(downstream["has_cycle"], true);
+
+        // 8. Validation errors: duplicate ID, unknown from/to/target.
+        assert!(run("arg_grounded", json!({"arguments": ["a", "a"], "attacks": []}))
+            .unwrap_err()
+            .contains("duplicate"));
+        assert!(run(
+            "arg_grounded",
+            json!({"arguments": ["a"], "attacks": [{"from": "ghost", "to": "a"}]})
+        )
+        .unwrap_err()
+        .contains("not in `arguments`"));
+        assert!(run(
+            "arg_grounded",
+            json!({"arguments": ["a"], "attacks": [{"from": "a", "to": "ghost"}]})
+        )
+        .unwrap_err()
+        .contains("not in `arguments`"));
+        assert!(run(
+            "arg_grounded",
+            json!({"arguments": ["a"], "attacks": [], "target": "ghost"})
+        )
+        .unwrap_err()
+        .contains("target `ghost`"));
     }
 }

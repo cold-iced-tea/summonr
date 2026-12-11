@@ -4345,3 +4345,86 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0], json!(["partial_failure"]), "{held:?}");
 }
+
+#[test]
+fn data_arg_grounded_and_switch_drive_zero_mana_tribunal_verdict() {
+    let home = Home::new("");
+    home.inscribe_def(
+        json!({
+            "ritual": "tribunal-decision",
+            "mana": {"requests": 0, "tool_calls": 0, "items": 0},
+            "inputs": {
+                "arguments": {"type": "list"},
+                "attacks": {"type": "list"},
+                "target": {"type": "string"}
+            },
+            "steps": [
+                {"id": "dung", "operation": "data.arg_grounded", "arguments": {
+                    "arguments": "${inputs.arguments}",
+                    "attacks": "${inputs.attacks}",
+                    "target": "${inputs.target}"
+                }},
+                {"id": "verdict", "operation": "data.switch", "arguments": {
+                    "cases": [
+                        {"when": "steps.dung.output.target_status == 'out'", "then": "reject"},
+                        {"when": "steps.dung.output.target_status == 'undecided'", "then": "hold_deadlock"},
+                        {"when": "steps.dung.output.target_reinstated", "then": "hold_reinstated"},
+                    ],
+                    "else": "approve_unattacked"
+                }}
+            ],
+            "return": {
+                "verdict": "${steps.verdict.output}",
+                "reason": "${steps.dung.output.reason}",
+                "in": "${steps.dung.output.in}",
+                "undecided": "${steps.dung.output.undecided}"
+            }
+        }),
+        false,
+    );
+
+    // Case 1: Attack cycle → hold_deadlock (0 mana spent).
+    let deadlock = home.run(json!({
+        "target": "tribunal-decision",
+        "args": {
+            "arguments": ["patch", "a_sec", "a_perf"],
+            "attacks": [
+                {"from": "a_sec", "to": "a_perf"},
+                {"from": "a_perf", "to": "a_sec"},
+                {"from": "a_sec", "to": "patch"}
+            ],
+            "target": "patch"
+        }
+    }));
+    assert_eq!(deadlock["outcome"], "returned", "{deadlock}");
+    assert_eq!(deadlock["result"]["verdict"], "hold_deadlock");
+    assert_eq!(deadlock["result"]["reason"], "attack_cycle");
+
+    // Case 2: Reinstated patch → hold_reinstated (correction #3).
+    let reinstated = home.run(json!({
+        "target": "tribunal-decision",
+        "args": {
+            "arguments": ["patch", "attacker", "rebuttal"],
+            "attacks": [
+                {"from": "attacker", "to": "patch"},
+                {"from": "rebuttal", "to": "attacker"}
+            ],
+            "target": "patch"
+        }
+    }));
+    assert_eq!(reinstated["outcome"], "returned", "{reinstated}");
+    assert_eq!(reinstated["result"]["verdict"], "hold_reinstated");
+    assert_eq!(reinstated["result"]["reason"], "grounded");
+
+    // Case 3: Unattacked patch → approve_unattacked.
+    let clean = home.run(json!({
+        "target": "tribunal-decision",
+        "args": {
+            "arguments": ["patch"],
+            "attacks": [],
+            "target": "patch"
+        }
+    }));
+    assert_eq!(clean["outcome"], "returned", "{clean}");
+    assert_eq!(clean["result"]["verdict"], "approve_unattacked");
+}

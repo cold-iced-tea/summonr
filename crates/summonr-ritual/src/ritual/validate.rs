@@ -30,6 +30,11 @@ fn suggest_tool<'a>(typed: &str, known: &'a [String]) -> Option<&'a str> {
             return Some(m.as_str());
         }
     }
+    if matches!(typed_low.as_str(), "dung" | "grounded" | "argumentation" | "tribunal") {
+        if let Some(m) = known.iter().find(|k| k.as_str() == "arg_grounded") {
+            return Some(m.as_str());
+        }
+    }
     if typed_low.contains("json") {
         if let Some(m) = known.iter().find(|k| k.as_str() == "canonical_json") {
             return Some(m.as_str());
