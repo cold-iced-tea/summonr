@@ -348,7 +348,8 @@ impl Reagent for Http {
         }
         if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
             for (k, v) in hdrs {
-                if !v.is_string() || k.contains('\r') || k.contains('\n') {
+                let bad_value = v.as_str().is_none_or(|s| s.contains('\r') || s.contains('\n'));
+                if bad_value || k.contains('\r') || k.contains('\n') {
                     return Err(Fail::Invalid(format!("invalid HTTP header `{k}`")));
                 }
                 if is_forbidden_header(k, auth_header) {
@@ -497,7 +498,10 @@ fn build_agent_and_auth(
             return None;
         }
         let token = std::env::var(&entry.token_env).ok()?;
-        (!token.trim().is_empty()).then(|| (entry.header.clone(), format!("{}{}", entry.prefix, token)))
+        // Send what was checked: a trailing newline in the variable would
+        // otherwise reach the header and fail confusingly upstream.
+        let token = token.trim();
+        (!token.is_empty()).then(|| (entry.header.clone(), format!("{}{}", entry.prefix, token)))
     });
     Ok(PreparedHttp {
         agent: builder.build(),
@@ -680,6 +684,29 @@ mod tests {
             assert!(matches!(r, Err(Fail::Denied(_))), "{bad} should be denied: {r:?}");
         }
         assert!(Http.authorize(None, "post", &json!({"url": url, "auth": "api", "headers": {"X-Trace": "ok"}}), &auth).is_ok());
+        for bad in ["ok\r\nX-Injected: 1", "ok\nX-Injected: 1", "ok\r"] {
+            let r = Http.authorize(None, "post", &json!({"url": url, "auth": "api", "headers": {"X-Trace": bad}}), &auth);
+            assert!(matches!(r, Err(Fail::Invalid(_))), "header value {bad:?} should be refused: {r:?}");
+        }
+    }
+
+    #[test]
+    fn http_auth_token_is_sent_trimmed() {
+        let origin = "http://127.0.0.1:18432";
+        std::env::set_var("SUMMONR_TEST_TRIM_TOK", "tok-123\n");
+        let mut cfg = crate::util::Config::default();
+        cfg.http_auth.insert(
+            "api".into(),
+            crate::util::HttpAuthConfig {
+                origin: origin.into(),
+                header: "Authorization".into(),
+                prefix: "Bearer ".into(),
+                token_env: "SUMMONR_TEST_TRIM_TOK".into(),
+            },
+        );
+        let u = url::Url::parse(&format!("{origin}/x")).unwrap();
+        let prepared = build_agent_and_auth(Some(&cfg), &u, &json!({"auth": "api"}), None).unwrap();
+        assert_eq!(prepared.auth_header, Some(("Authorization".to_string(), "Bearer tok-123".to_string())));
     }
 
     #[test]

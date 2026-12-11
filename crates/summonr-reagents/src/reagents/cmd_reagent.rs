@@ -31,12 +31,16 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     ),
 ];
 
-fn bounded_text(text: &str) -> String {
+/// The text kept for a result field, and whether anything was dropped: the
+/// process capture keeps only the last `KEEP_BYTES`, and the field keeps only
+/// the first `MAX_OUTPUT_CHARS` of that.
+fn bounded_text(text: &str) -> (String, bool) {
     let trimmed = text.trim_end_matches(['\r', '\n']);
+    let capped = text.len() >= KEEP_BYTES;
     if trimmed.chars().count() > MAX_OUTPUT_CHARS {
-        trimmed.chars().take(MAX_OUTPUT_CHARS).collect()
+        (trimmed.chars().take(MAX_OUTPUT_CHARS).collect(), true)
     } else {
-        trimmed.to_string()
+        (trimmed.to_string(), capped)
     }
 }
 
@@ -414,6 +418,7 @@ impl Reagent for Cmd {
                 ("stderr", Ty::Str),
                 ("tail", Ty::Str),
                 ("json", Ty::Any),
+                ("truncated", Ty::Bool),
                 ("duration_ms", Ty::Int),
                 ("held", nullable(Ty::Bool)),
                 ("petition", nullable(Ty::Str)),
@@ -545,8 +550,8 @@ impl Reagent for Cmd {
                                 crate::trial_reagent::report(&out, &err)
                             )));
                         }
-                        let stdout = bounded_text(&out);
-                        let stderr = bounded_text(&err);
+                        let (stdout, out_cut) = bounded_text(&out);
+                        let (stderr, err_cut) = bounded_text(&err);
                         let parsed_json: Value = {
                             let t = stdout.trim();
                             if (t.starts_with('{') && t.ends_with('}'))
@@ -565,6 +570,7 @@ impl Reagent for Cmd {
                             "stderr": stderr,
                             "tail": crate::util::tail_lines(&format!("{out}{err}"), 30),
                             "json": parsed_json,
+                            "truncated": out_cut || err_cut,
                             "duration_ms": duration_ms,
                         }))
                     }
@@ -752,10 +758,23 @@ mod tests {
     }
 
     #[test]
+    fn long_output_is_flagged_as_truncated() {
+        // 70,000 characters: past the 65,536 a result field keeps.
+        let out = run_one(
+            "program: sh\nargs: ['-c', 'yes a | tr -d \\\\n | head -c 70000']\ncwd: CWD\n",
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(out["stdout"].as_str().unwrap().len(), MAX_OUTPUT_CHARS);
+        assert_eq!(out["truncated"], true);
+    }
+
+    #[test]
     fn stdin_carries_a_multi_line_parameter() {
         let yaml = "program: cat\ncwd: CWD\nstdin: prompt\nparams:\n  prompt: {max_length: 100}\n";
         let out = run_one(yaml, json!({"prompt": "line one\nline two"})).unwrap();
         assert_eq!(out["stdout"], "line one\nline two");
+        assert_eq!(out["truncated"], false);
         let too_long = run_one(yaml, json!({"prompt": "x".repeat(101)})).unwrap_err();
         assert!(matches!(too_long, Fail::Invalid(_)), "{too_long:?}");
         // Newlines stay refused in arguments.

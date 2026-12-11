@@ -67,6 +67,18 @@ fn malformed_meter_limits_refuse_work() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn backend_reported_usage_saturates_instead_of_wrapping() {
+    let meter = Meter::new(&ritual::Mana { tokens: Some(1_000), ..Default::default() });
+    meter.record_inference(600, Some(10));
+    // A hostile backend reports a count that would wrap the meter to 599.
+    meter.record_inference(u64::MAX, Some(u64::MAX));
+    assert_eq!(meter.tokens.load(Ordering::SeqCst), u64::MAX);
+    assert_eq!(meter.cost_microusd.load(Ordering::SeqCst), u64::MAX);
+    assert!(meter.check_usage().is_err(), "a saturated meter must read as exhausted");
+}
+
 impl Meter {
     pub fn new(e: &ritual::Mana) -> Meter {
         let time = e.time_ms();
@@ -209,13 +221,19 @@ impl Meter {
     }
 
     pub(crate) fn record_inference(&self, tokens: u64, cost: Option<u64>) {
-        self.tokens.fetch_add(tokens, Ordering::SeqCst);
+        saturating_add(&self.tokens, tokens);
         if let Some(cost) = cost {
-            self.cost_microusd.fetch_add(cost, Ordering::SeqCst);
+            saturating_add(&self.cost_microusd, cost);
         } else {
             self.cost_known.store(false, Ordering::SeqCst);
         }
     }
+}
+
+/// Add to a meter without wrapping: a meter that wrapped would read as
+/// nearly empty and let a run keep spending.
+fn saturating_add(meter: &std::sync::atomic::AtomicU64, n: u64) {
+    let _ = meter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_add(n)));
 }
 
 pub(crate) fn model_turn_cost(
@@ -1367,9 +1385,9 @@ impl Run {
         let start = (load(&root.requests), load(&root.tokens), load(&root.cost_microusd), load(&root.impure));
         let cleanup = Arc::new(Meter {
             limit_error: None,
-            max_requests: remaining(|m| m.max_requests, |m| m.requests.load(Ordering::SeqCst)).map(|r| start.0 + r),
-            max_tokens: remaining(|m| m.max_tokens, |m| m.tokens.load(Ordering::SeqCst)).map(|r| start.1 + r),
-            max_cost_microusd: remaining(|m| m.max_cost_microusd, |m| m.cost_microusd.load(Ordering::SeqCst)).map(|r| start.2 + r),
+            max_requests: remaining(|m| m.max_requests, |m| m.requests.load(Ordering::SeqCst)).map(|r| start.0.saturating_add(r)),
+            max_tokens: remaining(|m| m.max_tokens, |m| m.tokens.load(Ordering::SeqCst)).map(|r| start.1.saturating_add(r)),
+            max_cost_microusd: remaining(|m| m.max_cost_microusd, |m| m.cost_microusd.load(Ordering::SeqCst)).map(|r| start.2.saturating_add(r)),
             max_tool_calls: if self.pact_call {
                 remaining(|m| m.max_tool_calls, |m| m.tool_calls.load(Ordering::SeqCst))
             } else {
@@ -2967,7 +2985,9 @@ impl Run {
                 );
                 self.check_live().err().unwrap_or_else(|| chat_failure(sid, &e))
             })?;
-        let tokens = resp.prompt_tokens + resp.output_tokens;
+        // Backend-reported counts: saturate so a buggy or hostile report
+        // cannot wrap the meter back under the run's mana.
+        let tokens = resp.prompt_tokens.saturating_add(resp.output_tokens);
         let (turn_cost, cost_source) = model_turn_cost(pricing.as_ref(), &resp).map_err(Fail::Failed)?;
         for meter in &self.meters {
             meter.record_inference(tokens, turn_cost);

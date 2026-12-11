@@ -366,7 +366,14 @@ fn write_text_atomic(parent: &File, leaf: &str, text: &[u8]) -> Result<(), Fail>
         )));
     }
     let mut tmp = unsafe { File::from_raw_fd(fd) };
-    if let Err(e) = tmp.write_all(text).and_then(|_| tmp.sync_all()) {
+    // Replacing a file keeps its permission bits: a 0755 script stays
+    // executable and a 0644 config stays readable. A new file stays 0600.
+    // Set-id and sticky bits are not carried over.
+    let chmod = match existing_mode(parent, &cleaf) {
+        Some(mode) if unsafe { libc::fchmod(tmp.as_raw_fd(), mode) } < 0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    };
+    if let Err(e) = chmod.and_then(|_| tmp.write_all(text)).and_then(|_| tmp.sync_all()) {
         drop(tmp);
         unsafe { libc::unlinkat(parent.as_raw_fd(), ctmp.as_ptr(), 0) };
         return Err(Fail::Failed(format!("failed writing `{leaf}`: {e}")));
@@ -385,7 +392,18 @@ fn write_text_atomic(parent: &File, leaf: &str, text: &[u8]) -> Result<(), Fail>
         unsafe { libc::unlinkat(parent.as_raw_fd(), ctmp.as_ptr(), 0) };
         return Err(Fail::Failed(format!("failed replacing `{leaf}`: {err}")));
     }
+    // Make the rename itself durable, not only the new file's contents.
+    parent
+        .sync_all()
+        .map_err(|e| Fail::Failed(format!("wrote `{leaf}` but could not sync its directory: {e}")))?;
     Ok(())
+}
+
+/// The permission bits of an existing regular file at `leaf`, if there is one.
+fn existing_mode(parent: &File, leaf: &CString) -> Option<libc::mode_t> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(parent.as_raw_fd(), leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    (rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG).then_some(st.st_mode & 0o777)
 }
 fn root_and_path(args: &Value) -> Result<(&str, &str), Fail> {
     let text = |key: &str| {
@@ -890,6 +908,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed["value"]["count"], 42);
+        // A new file is private; replacing a file keeps its permission bits
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &str| std::fs::metadata(root.join(p)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode("sub/new.json"), 0o600);
+        std::fs::write(root.join("sub/run.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(root.join("sub/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        call_all("write_text", json!({"root":path,"path":"sub/run.sh","text":"#!/bin/sh\necho hi\n"})).unwrap();
+        assert_eq!(mode("sub/run.sh"), 0o755);
+        std::fs::set_permissions(root.join("sub/run.sh"), std::fs::Permissions::from_mode(0o4755)).unwrap();
+        call_all("write_text", json!({"root":path,"path":"sub/run.sh","text":"#!/bin/sh\n"})).unwrap();
+        assert_eq!(mode("sub/run.sh"), 0o755, "set-id bits are not carried over");
         // Writing through a symlink or into a symlinked directory is refused
         assert!(call_all("write_text", json!({"root":path,"path":"link","text":"nope"})).is_err());
         assert!(call_all("write_text", json!({"root":path,"path":"dir-link/x.txt","text":"nope"})).is_err());
