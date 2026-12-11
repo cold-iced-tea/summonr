@@ -25,6 +25,11 @@ fn suggest_tool<'a>(typed: &str, known: &'a [String]) -> Option<&'a str> {
     }
     // Common alias hints first, then substring/token overlap, then edit distance.
     let typed_low = typed.to_ascii_lowercase();
+    if matches!(typed_low.as_str(), "cond" | "match" | "case" | "ternary" | "when") {
+        if let Some(m) = known.iter().find(|k| k.as_str() == "switch") {
+            return Some(m.as_str());
+        }
+    }
     if typed_low.contains("json") {
         if let Some(m) = known.iter().find(|k| k.as_str() == "canonical_json") {
             return Some(m.as_str());
@@ -1037,6 +1042,41 @@ impl V<'_, '_> {
                                 all_deps.map(|src| Source::segment(src.id))
                             }
                         }
+                        "data.switch" => {
+                            let mut cond_source = None;
+                            let mut arm_source = None;
+                            if let Some(args) = &s.arguments {
+                                if let Some(Value::Array(cases)) = args.get("cases") {
+                                    for case in cases {
+                                        if let Some(when) = case.get("when").and_then(Value::as_str) {
+                                            if let Ok(expr) = super::parse_expr(when) {
+                                                cond_source = Source::combine(cond_source, self.expr_source(&expr));
+                                            }
+                                        }
+                                        if let Some(then_val) = case.get("then") {
+                                            arm_source = Source::combine(arm_source, self.value_source(then_val));
+                                        }
+                                    }
+                                }
+                                if let Some(else_val) = args.get("else") {
+                                    arm_source = Source::combine(arm_source, self.value_source(else_val));
+                                }
+                                if let Some(unk_val) = args.get("unknown") {
+                                    arm_source = Source::combine(arm_source, self.value_source(unk_val));
+                                }
+                            }
+                            let all_deps = Source::combine(
+                                Source::combine(cond_source, arm_source),
+                                Source::combine(self.branch_source, verify_source),
+                            );
+                            if arm_source.is_none()
+                                && !verify_source.is_some_and(|s| s.kind == SourceKind::Raw)
+                            {
+                                all_deps.map(|src| Source::endorsed(src.id))
+                            } else {
+                                all_deps.map(|src| Source::raw(src.id))
+                            }
+                        }
                         // Any other operation taking model-derived input (even endorsed) produces Raw.
                         _ => Source::combine(raw_source, self.branch_source).map(|src| Source::raw(src.id)),
                     };
@@ -1347,6 +1387,8 @@ impl V<'_, '_> {
         let step_at = format!("step {at}");
         let skip_key = if matches!(op, "data.map" | "data.fold") {
             Some("arguments")
+        } else if op == "data.switch" {
+            Some("cases")
         } else if op == "data.coalesce"
             && s.arguments
                 .as_ref()
@@ -1363,6 +1405,52 @@ impl V<'_, '_> {
             Some(args) => self.check_op_args(op, schema_opt.as_ref(), args, &step_at, skip_key),
             None => BTreeMap::new(),
         };
+        if op == "data.switch" && s.verify.is_some() {
+            self.errors.push(format!(
+                "step {at}: `verify` is not supported on `data.switch`; attach `verify` to a downstream effect step instead"
+            ));
+        }
+        if op == "data.switch" {
+            let mut arm_types: Vec<Ty> = Vec::new();
+            if let Some(Value::Array(cases)) = s.arguments.as_ref().and_then(|a| a.get("cases")) {
+                for (idx, case) in cases.iter().enumerate() {
+                    if let Some(when) = case.get("when").and_then(Value::as_str) {
+                        self.check_cond(when, &format!("step {at} cases[{idx}].when"), None);
+                    }
+                    if let Some(then_val) = case.get("then") {
+                        arm_types.push(self.value_type(then_val, &format!("step {at} cases[{idx}].then")));
+                    }
+                }
+            }
+            if let Some(else_ty) = arg_types.get("else") {
+                arm_types.push(else_ty.clone());
+            }
+            if let Some(unk_ty) = arg_types.get("unknown") {
+                arm_types.push(unk_ty.clone());
+            }
+            if !arm_types.is_empty() {
+                let mut saw_null = false;
+                let mut non_null: Option<Ty> = None;
+                let mut mixed = false;
+                for ty in arm_types {
+                    match ty {
+                        Ty::Null => saw_null = true,
+                        other => match &non_null {
+                            None => non_null = Some(other),
+                            Some(prev) if prev == &other => {}
+                            Some(_) => mixed = true,
+                        },
+                    }
+                }
+                coalesced = Some(if mixed {
+                    Ty::Any
+                } else if let Some(t) = non_null {
+                    if saw_null { nullable(t) } else { t }
+                } else {
+                    Ty::Null
+                });
+            }
+        }
         if skip_key == Some("values") {
             if let Some(Value::Array(items)) = s.arguments.as_ref().and_then(|a| a.get("values")) {
                 let elems: Vec<Ty> = items.iter().map(|x| self.value_type(x, &step_at)).collect();
@@ -1403,6 +1491,11 @@ impl V<'_, '_> {
                 .and_then(Value::as_str)
                 .and_then(|s| s.strip_prefix("data."))
             {
+                if inner == "switch" {
+                    self.errors.push(format!(
+                        "step {at}: `data.switch` cannot be used inside `{op}`; use `data.switch` as a step directly"
+                    ));
+                }
                 if !decl.select.iter().any(|t| t == inner) {
                     self.errors.push(format!(
                         "step {at}: collection primitive data.{inner} must also be selected"
@@ -2391,6 +2484,9 @@ fn validate_inner(
         check_withheld_reads(def, v.context.resolve, &mut v.errors);
     }
     if v.errors.is_empty() {
+        check_continue_loop_failures(def, &v.effects, &mut v.errors);
+    }
+    if v.errors.is_empty() {
         check_abstain_if_write_leaks(def, &v.effects, &mut v.warnings);
         Ok(Validated {
             effects: v.effects,
@@ -2543,6 +2639,32 @@ fn check_withheld_reads(def: &Ritual, resolve: Resolver, errors: &mut Vec<String
                     }
                 }
             }
+            if s.operation.as_deref() == Some("data.switch") {
+                if let Some(args) = &s.arguments {
+                    if !args.contains_key("unknown") {
+                        if let Some(Value::Array(cases)) = args.get("cases") {
+                            for (idx, case) in cases.iter().enumerate() {
+                                if let Some(when) = case.get("when").and_then(Value::as_str) {
+                                    if let Ok(expr) = super::parse_expr(when) {
+                                        let mut refs = Vec::new();
+                                        super::expr_refs_outside_unknown(&expr, &mut refs);
+                                        if let Some(path) = refs.iter().find(|p| may_read_withheld(p, scope).is_some()) {
+                                            let shown = path.join(".");
+                                            let what = match may_read_withheld(path, scope) {
+                                                Some(Abstainer::Each) => format!("an item of `{}` can abstain", path[1]),
+                                                _ => format!("step `{}` can abstain", path[1]),
+                                            };
+                                            errors.push(format!(
+                                                "step {at}: `data.switch` cases[{idx}].when `{when}` reads `{shown}`, and {what}, which withholds it: the condition is then neither true nor false\n  fix: add an `unknown:` arm beside `cases:` and `else:` for that case,\n       or decide it in `when:`: `if_unknown({when}, false)` or `is_unknown(...)`"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut data = vec![
                 s.arguments.as_ref().map(|a| Value::Object(a.clone().into_iter().collect())),
                 s.hold.clone(),
@@ -2587,6 +2709,267 @@ fn check_withheld_reads(def: &Ritual, resolve: Resolver, errors: &mut Vec<String
         ));
     }
     walk(&def.finally, &mut scope, resolve, errors);
+}
+
+/// Refuse an `each` step with `on_failure: continue` when its outputs flow into
+/// a downstream `return:` field or mutating operation without handling
+/// `steps.<loop>.counts.failed` (or returning the full item envelopes).
+fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut Vec<String>) {
+    fn collect_value_refs(v: &Value, out: &mut Vec<Vec<String>>) {
+        match v {
+            Value::String(s) => {
+                if let Ok(refs) = super::template_refs(s) {
+                    out.extend(refs);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| collect_value_refs(x, out)),
+            Value::Object(m) => m.values().for_each(|x| collect_value_refs(x, out)),
+            _ => {}
+        }
+    }
+
+    fn collect_step_refs(s: &Step, out: &mut Vec<Vec<String>>) {
+        if let Some(args) = &s.arguments {
+            for v in args.values() {
+                collect_value_refs(v, out);
+            }
+            if s.operation.as_deref() == Some("data.filter") {
+                if let Some(pred) = args.get("predicate").and_then(Value::as_str) {
+                    if let Ok(expr) = super::parse_expr(pred) {
+                        super::expr_refs(&expr, out);
+                    }
+                }
+            }
+            if s.operation.as_deref() == Some("data.switch") {
+                if let Some(Value::Array(cases)) = args.get("cases") {
+                    for case in cases {
+                        if let Some(when) = case.get("when").and_then(Value::as_str) {
+                            if let Ok(expr) = super::parse_expr(when) {
+                                super::expr_refs(&expr, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(cond) = &s.cond {
+            if let Ok(expr) = super::parse_expr(cond) {
+                super::expr_refs(&expr, out);
+            }
+        }
+        if let Some(m) = &s.match_expr {
+            if let Ok(expr) = super::parse_expr(m) {
+                super::expr_refs(&expr, out);
+            }
+        }
+        if let Some(hold) = &s.hold {
+            collect_value_refs(hold, out);
+        }
+        if let Some(model) = &s.model {
+            if let Ok(v) = serde_json::to_value(model) {
+                collect_value_refs(&v, out);
+            }
+            if let Some(ab) = &model.abstain_if {
+                if let Ok(expr) = super::parse_expr(ab) {
+                    super::expr_refs(&expr, out);
+                }
+            }
+        }
+        if let Some(verify) = &s.verify {
+            if let Ok(v) = serde_json::to_value(verify) {
+                collect_value_refs(&v, out);
+            }
+        }
+        if let Some(each) = &s.each {
+            if let Some((_, src)) = each.split_once(" in ") {
+                let parts: Vec<String> = src.trim().split('.').map(String::from).collect();
+                if !parts.is_empty() {
+                    out.push(parts);
+                }
+            }
+        }
+    }
+
+    fn ref_handles_failure(p: &[String]) -> Option<&str> {
+        if p.first().map(String::as_str) != Some("steps") {
+            return None;
+        }
+        let sid = p.get(1)?.as_str();
+        if p.get(2).map(String::as_str) == Some("counts")
+            && (p.len() == 3
+                || matches!(p.get(3).map(String::as_str), Some("failed" | "invalid")))
+        {
+            return Some(sid);
+        }
+        None
+    }
+
+    let write_steps: std::collections::BTreeSet<&str> = effects
+        .iter()
+        .filter(|e| !matches!(e.effect.as_str(), "read" | "pure"))
+        .map(|e| e.step.as_str())
+        .collect();
+    let write_ops: std::collections::BTreeSet<&str> = effects
+        .iter()
+        .filter(|e| e.kind == "operation" && !matches!(e.effect.as_str(), "read" | "pure"))
+        .map(|e| e.what.as_str())
+        .collect();
+
+    struct State<'a> {
+        write_steps: &'a std::collections::BTreeSet<&'a str>,
+        write_ops: &'a std::collections::BTreeSet<&'a str>,
+        continue_loops: Vec<String>,
+        dep_loops: BTreeMap<String, std::collections::BTreeSet<String>>,
+        consumed: std::collections::BTreeSet<String>,
+        handled: std::collections::BTreeSet<String>,
+    }
+
+    fn walk(
+        steps: &[Step],
+        st: &mut State<'_>,
+        control_deps: &std::collections::BTreeSet<String>,
+        var_deps: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) {
+        for (idx, s) in steps.iter().enumerate() {
+            let sid = s.id.as_deref().unwrap_or("");
+            let at = s.id.clone().unwrap_or_else(|| format!("#{}", idx + 1));
+            let mut refs = Vec::new();
+            collect_step_refs(s, &mut refs);
+            let mut step_deps = control_deps.clone();
+            for p in &refs {
+                if p.first().map(String::as_str) == Some("steps") {
+                    if let Some(target) = p.get(1) {
+                        if let Some(loops) = st.dep_loops.get(target) {
+                            step_deps.extend(loops.iter().cloned());
+                        }
+                    }
+                } else if let Some(var) = p.first() {
+                    if let Some(loops) = var_deps.get(var) {
+                        step_deps.extend(loops.iter().cloned());
+                    }
+                }
+                if let Some(handled_id) = ref_handles_failure(p) {
+                    st.handled.insert(handled_id.to_string());
+                }
+            }
+            // Filtering `steps.<loop>.output` specifically to keep failed/non-returned items
+            // (not stripping them out via `status != "failed"` or `error == null`), or
+            // extracting `/error` via `data.get`, also handles failures.
+            if s.operation.as_deref() == Some("data.filter") {
+                if let Some(args) = &s.arguments {
+                    let pred = args.get("predicate").and_then(Value::as_str).unwrap_or("");
+                    let compact: String = pred.chars().filter(|c| !c.is_whitespace()).collect();
+                    let selects_failures = compact.contains("status!=\"returned\"")
+                        || compact.contains("status!='returned'")
+                        || compact.contains("status==\"failed\"")
+                        || compact.contains("status=='failed'")
+                        || compact.contains("error!=null");
+                    if selects_failures {
+                        for p in &refs {
+                            if p.first().map(String::as_str) == Some("steps")
+                                && p.get(2).map(String::as_str) == Some("output")
+                            {
+                                if let Some(target) = p.get(1) {
+                                    st.handled.insert(target.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if s.operation.as_deref() == Some("data.get") {
+                if let Some(path) = s.arguments.as_ref().and_then(|a| a.get("path")).and_then(Value::as_str) {
+                    if path == "/error" || path.ends_with("/error") {
+                        st.handled.extend(step_deps.iter().cloned());
+                    }
+                }
+            }
+            if st.write_steps.contains(at.as_str())
+                || s.operation.as_deref().is_some_and(|op| st.write_ops.contains(op))
+            {
+                st.consumed.extend(step_deps.iter().cloned());
+            }
+            if !sid.is_empty() && !step_deps.is_empty() {
+                st.dep_loops
+                    .entry(sid.to_string())
+                    .or_default()
+                    .extend(step_deps.iter().cloned());
+            }
+            if s.each.is_some()
+                && s.on_failure.as_deref() == Some("continue")
+                && !sid.is_empty()
+            {
+                st.continue_loops.push(sid.to_string());
+                st.dep_loops
+                    .entry(sid.to_string())
+                    .or_default()
+                    .insert(sid.to_string());
+            }
+            let child_control = if s.cond.is_some() || s.match_expr.is_some() || s.each.is_some() {
+                &step_deps
+            } else {
+                control_deps
+            };
+            let mut child_vars = var_deps.clone();
+            if let Some(each) = &s.each {
+                if let Some((var, _)) = each.split_once(" in ") {
+                    let vname = var.trim().to_string();
+                    if !vname.is_empty() && !step_deps.is_empty() {
+                        child_vars.entry(vname).or_default().extend(step_deps.iter().cloned());
+                    }
+                }
+            }
+            for block in [&s.then, &s.otherwise, &s.unknown, &s.steps, &s.fallback]
+                .into_iter()
+                .flatten()
+            {
+                walk(block, st, child_control, &child_vars);
+            }
+            if let Some(cases) = &s.cases {
+                for block in cases.values() {
+                    walk(block, st, child_control, &child_vars);
+                }
+            }
+        }
+    }
+
+    let mut st = State {
+        write_steps: &write_steps,
+        write_ops: &write_ops,
+        continue_loops: Vec::new(),
+        dep_loops: BTreeMap::new(),
+        consumed: std::collections::BTreeSet::new(),
+        handled: std::collections::BTreeSet::new(),
+    };
+    let empty_set = std::collections::BTreeSet::new();
+    let empty_vars = BTreeMap::new();
+    walk(&def.steps, &mut st, &empty_set, &empty_vars);
+    walk(&def.finally, &mut st, &empty_set, &empty_vars);
+    let ret = Value::Object(def.ret.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let mut ret_refs = Vec::new();
+    collect_value_refs(&ret, &mut ret_refs);
+    for p in &ret_refs {
+        if p.first().map(String::as_str) == Some("steps") {
+            if let Some(target) = p.get(1) {
+                if let Some(loops) = st.dep_loops.get(target) {
+                    st.consumed.extend(loops.iter().cloned());
+                }
+                if p.get(2).map(String::as_str) == Some("output") && p.len() == 3 {
+                    st.handled.insert(target.clone());
+                }
+            }
+        }
+        if let Some(handled_id) = ref_handles_failure(p) {
+            st.handled.insert(handled_id.to_string());
+        }
+    }
+    for loop_id in &st.continue_loops {
+        if st.consumed.contains(loop_id) && !st.handled.contains(loop_id) {
+            errors.push(format!(
+                "step {loop_id}: loop `{loop_id}` uses `on_failure: continue`, so failed items are omitted from `.values`; handle `steps.{loop_id}.counts.failed` in a guard, `assert:`, `data.switch`, or `return:` field (or remove `on_failure: continue`) so partial failures cannot pass as clean"
+            ));
+        }
+    }
 }
 
 /// Warn when an `each` step containing a model step with `abstain_if` flows into

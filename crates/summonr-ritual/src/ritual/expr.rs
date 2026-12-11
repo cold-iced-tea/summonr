@@ -267,6 +267,11 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             out.push(Tok::Word(chars[start..i].iter().collect()));
         } else if matches!(c, '-' | '*' | '/' | '%') {
             return Err(format!("`{c}` is not an expression operator; {NO_ARITHMETIC}"));
+        } else if c == '?' {
+            return Err(
+                "`?` ternary expressions are not supported; use `data.switch` to pick a value across conditions"
+                    .into(),
+            );
         } else {
             return Err(format!("unexpected `{c}` in `{src}`"));
         }

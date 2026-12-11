@@ -3694,6 +3694,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     // on the one that abstained.
     abstain_flow_run(&home, "values-after-abstention", root, json!({"steps": [
         one_abstains_loop(),
+        {"assert": "steps.loop.counts.failed == 0"},
         {"id": "w1", "operation": "file.write_text",
          "arguments": {"root": root, "path": "values.txt", "text": "${steps.loop.values.0.ask.category}"}},
     ]}));
@@ -3881,7 +3882,7 @@ fn compile_refuses_conditions_and_reads_an_abstention_can_withhold() {
         assert_eq!(refused(name, json!([withheld_ask(), branch]), json!({})), "", "{name}");
     }
     assert_eq!(refused("ok-counts", json!([one_abstains_loop(),
-        {"if": "steps.loop.counts.abstained == 0", "then": [note("a")]}]), json!({"v": "${steps.loop.values}"})), "");
+        {"if": "steps.loop.counts.abstained == 0", "then": [note("a")]}]), json!({"v": "${steps.loop.values}", "failed": "${steps.loop.counts.failed}"})), "");
     // `- assert:` is exempt: an assertion that cannot be decided does not pass.
     assert_eq!(refused("ok-assert", json!([withheld_ask(),
         {"assert": "steps.ask.output.category == 'x'"}]), json!({})), "");
@@ -4016,4 +4017,324 @@ fn a_brief_record_says_what_is_held_and_whether_the_run_abstained() {
     assert_eq!(brief["outcome"], "held", "{brief}");
     assert_eq!(brief["held"].as_array().unwrap().len(), 1, "{brief}");
     assert_eq!(brief["abstained"], false, "{brief}");
+}
+
+#[test]
+fn data_switch_kleene_ordering_lazy_eval_and_zero_mana() {
+    let home = Home::new("");
+    let dir = home.root.join("switch-kleene");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // 1. Kleene ordering: `true` after `unknown` wins; `false` after `unknown` takes `unknown:`;
+    //    `true` before `unknown` wins immediately; all `false` takes `else:`.
+    let ended = abstain_flow_run(&home, "switch-kleene-order", root, json!({
+        "mana": {"tool_calls": 0, "items": 2},
+        "steps": [
+            one_abstains_loop(),
+            {"assert": "steps.loop.counts.failed == 0"},
+            {"id": "true_after_unk", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "steps.loop.output.0.outputs.ask.category == 'x'", "then": "first"},
+                    {"when": "steps.loop.counts.returned == 1", "then": "second_wins"},
+                ],
+                "else": "fallback",
+                "unknown": "undecided",
+            }},
+            {"id": "false_after_unk", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "steps.loop.output.0.outputs.ask.category == 'x'", "then": "first"},
+                    {"when": "steps.loop.counts.returned == 99", "then": "second"},
+                ],
+                "else": "fallback",
+                "unknown": "undecided",
+            }},
+            {"id": "true_before_unk", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "steps.loop.counts.returned == 1", "then": "early_win"},
+                    {"when": "steps.loop.output.0.outputs.ask.category == 'x'", "then": "second"},
+                ],
+                "else": "fallback",
+                "unknown": "undecided",
+            }},
+            {"id": "all_false", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "steps.loop.counts.returned == 0", "then": "zero"},
+                ],
+                "else": "clean_else",
+            }},
+        ],
+        "return": {
+            "true_after_unk": "${steps.true_after_unk.output}",
+            "false_after_unk": "${steps.false_after_unk.output}",
+            "true_before_unk": "${steps.true_before_unk.output}",
+            "all_false": "${steps.all_false.output}",
+        }
+    }));
+    assert_eq!(ended["outcome"], "returned", "{ended}");
+    // Ordered first-match K3: an earlier Unknown stops matching later arms (fail-closed),
+    // while an earlier True wins immediately without evaluating later arms.
+    assert_eq!(ended["result"]["true_after_unk"], "undecided");
+    assert_eq!(ended["result"]["false_after_unk"], "undecided");
+    assert_eq!(ended["result"]["true_before_unk"], "early_win");
+    assert_eq!(ended["result"]["all_false"], "clean_else");
+
+    // 2. Lazy arm evaluation: inactive arm referencing a withheld step is NEVER evaluated
+    //    (does not fail with Withheld), and an inactive arm referencing a missing nested field
+    //    on a skipped step is NEVER evaluated.
+    let lazy_withheld = abstain_flow_run(&home, "switch-lazy-withheld", root, json!({
+        "steps": [
+            withheld_ask(),
+            {"id": "safe", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "steps.ask.status == 'abstained'", "then": "guarded_ok"},
+                ],
+                "else": "${steps.ask.output.category}",
+            }},
+        ],
+        "return": {"safe": "${steps.safe.output}"}
+    }));
+    assert_eq!(lazy_withheld["outcome"], "abstained", "{lazy_withheld}");
+    assert!(lazy_withheld["error"].is_null(), "inactive arm must not fail: {lazy_withheld}");
+
+    let lazy_null = abstain_flow_run(&home, "switch-lazy-null", root, json!({
+        "inputs": {"obj": {"type": "object", "default": {}}},
+        "steps": [
+            {"id": "safe", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "true", "then": "guarded_ok"},
+                ],
+                "else": "${inputs.obj.nonexistent.nested}",
+            }},
+        ],
+        "return": {"safe": "${steps.safe.output}"}
+    }));
+    assert_eq!(lazy_null["outcome"], "returned", "{lazy_null}");
+    assert_eq!(lazy_null["result"]["safe"], "guarded_ok");
+}
+
+#[test]
+fn data_switch_compile_rules_taint_ward_and_cold_start_hints() {
+    let home = Home::new("");
+    let compile_err = |name: &str, body: Value| -> String {
+        let mut def = json!({"ritual": name, "model": "mock/keyword", "requires": [{"reagent": "file", "action": "write_text", "on": {"root": "/tmp"}}]});
+        for (k, v) in body.as_object().unwrap() {
+            def[k] = v.clone();
+        }
+        match home.call("compile", json!({"definition": serde_json::to_string(&def).unwrap()})) {
+            Ok(_) => String::new(),
+            Err(e) => e.message,
+        }
+    };
+
+    // 1. Missing `unknown:` arm when `when:` reads a maybe-abstained step is refused.
+    let err = compile_err("switch-missing-unknown", json!({
+        "steps": [
+            withheld_ask(),
+            {"id": "pick", "operation": "data.switch", "arguments": {
+                "cases": [{"when": "steps.ask.output.category == 'x'", "then": "a"}],
+                "else": "b",
+            }},
+        ],
+        "return": {"v": "${steps.pick.output}"}
+    }));
+    assert!(err.contains("unknown:"), "expected missing unknown arm error: {err}");
+
+    // 2. Adversarial write-target bypass: tainted model output in ONE arm of data.switch
+    //    routed into file.write_text.arguments.path MUST be refused at compile time.
+    let err = compile_err("switch-tainted-path", json!({
+        "steps": [
+            {"id": "ask", "model": {
+                "prompt": "pick a file",
+                "schema": {"type": "object", "properties": {"path": {"type": "string"}, "flag": {"type": "boolean"}}, "required": ["path", "flag"]}
+            }},
+            {"id": "target", "operation": "data.switch", "arguments": {
+                "cases": [{"when": "steps.ask.output.flag", "then": "${steps.ask.output.path}"}],
+                "else": "safe.txt",
+            }},
+            {"id": "w", "operation": "file.write_text", "arguments": {
+                "root": "/tmp", "path": "${steps.target.output}", "text": "hi"
+            }},
+        ]
+    }));
+    assert!(err.contains("write target depends on model output"), "expected taint refusal: {err}");
+
+    // 3. All-literal arms in data.switch (even with model-tainted `when:`) endorse the
+    //    write target and MUST compile cleanly.
+    let err = compile_err("switch-endorsed-literal-paths", json!({
+        "steps": [
+            {"id": "ask", "model": {
+                "prompt": "pick a bucket",
+                "schema": {"type": "object", "properties": {"urgent": {"type": "boolean"}}, "required": ["urgent"]}
+            }},
+            {"id": "target", "operation": "data.switch", "arguments": {
+                "cases": [{"when": "steps.ask.output.urgent", "then": "urgent.txt"}],
+                "else": "normal.txt",
+            }},
+            {"id": "w", "operation": "file.write_text", "arguments": {
+                "root": "/tmp", "path": "${steps.target.output}", "text": "hi"
+            }},
+        ]
+    }));
+    assert_eq!(err, "", "all-literal data.switch arms should endorse write target");
+
+    // 4. Cold-start hints: `data.cond`, `data.match`, and ternary `?` point to `data.switch`.
+    for alias in ["data.cond", "data.match", "data.ternary"] {
+        let err = compile_err(&format!("hint-{}", alias.replace('.', "-")), json!({
+            "steps": [{"id": "s", "operation": alias, "arguments": {}}]
+        }));
+        assert!(err.contains("data.switch"), "{alias} should suggest data.switch: {err}");
+    }
+    let err = compile_err("hint-ternary", json!({
+        "steps": [
+            {"if": "true ? true : false", "then": []}
+        ]
+    }));
+    assert!(err.contains("data.switch"), "ternary `?` should suggest data.switch: {err}");
+
+    // 5. `verify:` on `data.switch` is refused at compile time.
+    let err = compile_err("switch-with-verify", json!({
+        "requires": [{"reagent": "file", "action": "stat", "on": {"root": "/tmp"}}],
+        "steps": [{
+            "id": "pick",
+            "operation": "data.switch",
+            "arguments": {"cases": [{"when": "true", "then": "a"}], "else": "b"},
+            "verify": {"observe": "file.stat", "arguments": {"root": "/tmp", "path": "x"}, "expect": {"exists": true}}
+        }]
+    }));
+    assert!(err.contains("verify") && err.contains("data.switch"), "expected verify refusal: {err}");
+}
+
+#[test]
+fn data_switch_cannot_launder_abstention_past_never_floor() {
+    let home = Home::new("");
+    let dir = home.root.join("switch-launder");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // Attempt 1: launder via `is_unknown(...)` in `data.switch` into a write under a `never` floor.
+    abstain_flow_run(&home, "switch-launder-is-unknown", root, json!({
+        "steps": [
+            one_abstains_loop(),
+            {"assert": "steps.loop.counts.failed == 0"},
+            {"id": "status", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "is_unknown(steps.loop.output.0.outputs.ask.category == 'x')", "then": "clean"},
+                ],
+                "else": "other",
+            }},
+            {"id": "w", "operation": "file.write_text", "arguments": {
+                "root": root, "path": "launder1.txt", "text": "${steps.status.output}"
+            }},
+        ]
+    }));
+    assert!(!dir.join("launder1.txt").exists(), "write must be held, not applied");
+    let held = pending_held_by(&home);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0], json!(["unknown"]), "{held:?}");
+
+    // Attempt 2: launder via `true` after `unknown` fallthrough in `data.switch`.
+    abstain_flow_run(&home, "switch-launder-fallthrough", root, json!({
+        "steps": [
+            one_abstains_loop(),
+            {"assert": "steps.loop.counts.failed == 0"},
+            {"id": "status", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "steps.loop.output.0.outputs.ask.category == 'x'", "then": "a"},
+                    {"when": "true", "then": "clean"},
+                ],
+                "else": "b",
+                "unknown": "u",
+            }},
+            {"id": "w", "operation": "file.write_text", "arguments": {
+                "root": root, "path": "launder2.txt", "text": "${steps.status.output}"
+            }},
+        ]
+    }));
+    assert!(!dir.join("launder2.txt").exists(), "write must be held, not applied");
+    let held = pending_held_by(&home);
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert_eq!(held[1], json!(["unknown"]), "{held:?}");
+}
+
+#[test]
+fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
+    let home = Home::new("");
+    let dir = home.root.join("continue-guard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_str().unwrap();
+
+    // 1. Compile refuses unhandled `on_failure: continue` whose `.values` flows to `return:` or write.
+    let bad = json!({
+        "ritual": "silent-clean-bug",
+        "inputs": {"rows": {"type": "list"}},
+        "steps": [
+            {"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
+                {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
+            ]},
+        ],
+        "return": {"items": "${steps.scan.values}"}
+    });
+    let err = home
+        .call("compile", json!({"definition": serde_json::to_string(&bad).unwrap()}))
+        .unwrap_err()
+        .message;
+    assert!(
+        err.contains("on_failure: continue") && err.contains("steps.scan.counts.failed"),
+        "expected silent-clean compile refusal: {err}"
+    );
+
+    // 2. Runtime safety net: when `on_failure: continue` records failed > 0, a downstream write
+    //    depending on that loop under a `never` grant floor is HELD (`partial_failure`).
+    //    When failed == 0, the write runs unheld.
+    let guarded = json!({
+        "ritual": "guarded-continue",
+        "inputs": {"rows": {"type": "list"}, "out": {"type": "string"}},
+        "requires": [{"reagent": "file", "action": "write_text", "on": {"root": root}}],
+        "steps": [
+            {"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
+                {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
+            ]},
+            {"id": "verdict", "operation": "data.switch", "arguments": {
+                "cases": [
+                    {"when": "steps.scan.counts.failed > 0", "then": "failed"},
+                ],
+                "else": "clean",
+            }},
+            {"id": "write", "operation": "file.write_text", "arguments": {
+                "root": root, "path": "${inputs.out}", "text": "${steps.verdict.output}"
+            }},
+        ],
+        "return": {"verdict": "${steps.verdict.output}", "failed": "${steps.scan.counts.failed}"}
+    });
+    home.inscribe_def(guarded, false);
+    home.call(
+        "grant",
+        json!({
+            "ritual": "guarded-continue",
+            "scopes": [{"reagent": "file", "select": ["write_text"]}],
+            "on": {"root": root},
+            "hold": "never",
+        }),
+    )
+    .unwrap();
+
+    // Case A: 0 failures → write runs unheld.
+    let ok_run = home.run(json!({
+        "target": "guarded-continue",
+        "args": {"rows": [{"a": 1}, {"a": 2}], "out": "clean.txt"}
+    }));
+    assert_eq!(ok_run["outcome"], "returned", "{ok_run}");
+    assert_eq!(std::fs::read_to_string(dir.join("clean.txt")).unwrap(), "clean");
+
+    // Case B: 1 failure → write MUST be held with `partial_failure`, never silently written.
+    let pf_run = home.run(json!({
+        "target": "guarded-continue",
+        "args": {"rows": [{"a": 1}, {"b": 2}], "out": "partial.txt"}
+    }));
+    assert_eq!(pf_run["outcome"], "held", "{pf_run}");
+    assert!(!dir.join("partial.txt").exists(), "partial-failure write must be held");
+    let held = pending_held_by(&home);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0], json!(["partial_failure"]), "{held:?}");
 }

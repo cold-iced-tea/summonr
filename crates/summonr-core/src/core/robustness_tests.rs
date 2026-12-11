@@ -1732,7 +1732,7 @@ fn failed_items_in_a_lenient_each_warn_on_the_parent_record() {
             "steps": [{"id": "rows", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
                 {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
             ]}],
-            "return": {"n": "${steps.rows.counts.returned}"},
+            "return": {"n": "${steps.rows.counts.returned}", "failed": "${steps.rows.counts.failed}"},
         }),
         false,
     );
