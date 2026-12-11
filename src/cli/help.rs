@@ -701,6 +701,25 @@ impl CommandHelp {
             out.push("examples:".into());
             out.extend(self.examples.iter().map(|e| format!("  {e}")));
         }
+        if self.command == "cases" {
+            out.push(String::new());
+            out.push("drill file template:".into());
+            for line in [
+                "  drill: my-cases",
+                "  ritual: my-ritual",
+                "  cases:",
+                "    - id: happy-path",
+                "      inputs: { file: example.txt }",
+                "      model:",
+                "        propose:                 # step id -> list of scripted JSON replies",
+                "          - { ok: true }",
+                "      expect:",
+                "        outcome: returned        # or: abstained, held, failed, invalid",
+                "        result: { ok: true }",
+            ] {
+                out.push(line.into());
+            }
+        }
         out.push(String::new());
         out.push("exit codes:".into());
         for (code, why) in &self.exit_codes {
@@ -788,7 +807,9 @@ mod tests {
         assert!(run["data_shape"]["outcome"].as_str().unwrap().contains("verdict"));
         let drill = descriptor("drill").unwrap();
         assert!(drill["flags"].as_array().unwrap().iter().any(|f| f["flag"] == "--arg k=v ..." && f["keyword"] == "given k=v ..."));
-        assert!(text("drill", Style::Flag).unwrap().iter().any(|l| l.contains("--arg k=v")));
+        let drill_text = text("drill", Style::Flag).unwrap().join("\n");
+        assert!(drill_text.contains("--arg k=v"), "{drill_text}");
+        assert!(drill_text.contains("drill file template:") && drill_text.contains("ritual: my-ritual"), "{drill_text}");
         assert_eq!(descriptor("drill").unwrap()["exit_codes"]["14"], "one or more cases failed");
         // A command without its own spec still has a usable descriptor.
         let d = descriptor("identity").unwrap();
