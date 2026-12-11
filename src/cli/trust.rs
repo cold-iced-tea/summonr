@@ -287,6 +287,16 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
         );
     }
     // A file: an export (optionally with a mark) or a reveal.
+    if !std::path::Path::new(&p[0]).exists() && (p[0].starts_with("s-") || p[0].starts_with("p-")) {
+        return finish(
+            Err::<Value, _>(RpcErr::invalid(format!(
+                "`{}` looks like a run or petition ID; `verify` checks a receipt file or chain mark (`summonr-mark:…`). Run `summonr verify` with no arguments to verify the full chain, or `summonr receipt {}` to inspect a run's receipt.",
+                p[0], p[0]
+            ))),
+            op.json,
+            |_| {},
+        );
+    }
     let file: Value = match read_json_file(&p[0], false) {
         Ok(v) => v,
         Err(e) => return finish(Err::<Value, _>(e), op.json, |_| {}),
@@ -834,7 +844,7 @@ struct ScopeFileDoc {
     #[serde(default)]
     rituals: Option<Vec<String>>,
     #[serde(default)]
-    grants: Option<Vec<crate::scope::GrantPattern>>,
+    grants: Option<Vec<summonr_authority::scope::GrantPattern>>,
     #[serde(default)]
     rpc: Option<Vec<String>>,
     #[serde(default)]
@@ -846,9 +856,9 @@ struct ScopeFileDoc {
     #[serde(default)]
     op_effect: Option<String>,
     #[serde(default)]
-    scope: Option<crate::scope::Scope>,
+    scope: Option<summonr_authority::scope::Scope>,
     #[serde(default)]
-    local_scope: Option<crate::scope::LocalScope>,
+    local_scope: Option<summonr_authority::scope::LocalScope>,
 }
 
 pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
@@ -867,7 +877,7 @@ pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
             let scope = if let Some(s) = doc.scope {
                 Some(s)
             } else if doc.rituals.is_some() || doc.grants.is_some() || doc.rpc.is_some() {
-                Some(crate::scope::Scope {
+                Some(summonr_authority::scope::Scope {
                     rituals: doc.rituals.unwrap_or_default(),
                     grants: doc.grants.unwrap_or_default(),
                     rpc: doc.rpc.unwrap_or_default(),
@@ -882,7 +892,7 @@ pub(crate) fn scope_command(op: &Op, client: &mut Client) -> i32 {
                 || doc.paths.is_some()
                 || doc.op_effect.is_some()
             {
-                Some(crate::scope::LocalScope {
+                Some(summonr_authority::scope::LocalScope {
                     pacts: doc.pacts.unwrap_or_default(),
                     providers: doc.providers.unwrap_or_default(),
                     paths: doc.paths.unwrap_or_default(),

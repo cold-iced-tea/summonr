@@ -1,3 +1,4 @@
+use crate::color::{edge_hex, keycap_patina_colors, PaletteHue};
 use crate::nucleus::{Drawing, Font, Ink};
 use crate::space::{project, Camera, LOOK_Y, PLAIN_Y};
 use serde_json::{json, Value};
@@ -1251,15 +1252,16 @@ fn layout_strand_shifted(
             50.0
         };
 
-        let ink = if b_bead.failed || a_bead.failed {
-            Ink::Rubric
+        let seg_hue = if b_bead.failed || a_bead.failed {
+            PaletteHue::Core
         } else if b_bead.waiting || a_bead.waiting {
-            Ink::Apricot
+            PaletteHue::Mutating
         } else if b_bead.kind == BeadKind::Model || a_bead.kind == BeadKind::Model {
-            Ink::Violet
+            PaletteHue::Authority
         } else {
-            Ink::Dim
+            bead_hue(b_bead)
         };
+        let seg_hex = edge_hex(seg_hue);
         let width = cord_width(b_bead, max_weight, frame.weight);
 
         let sample_catenary = |offset_y: f32, offset_z: f32| -> (Vec<[f32; 2]>, f32) {
@@ -1298,19 +1300,19 @@ fn layout_strand_shifted(
                 });
             }
         } else {
-            // Soft ambient halo underlay + core weighted cord + delicate companion braided fibre.
+            // Soft ambient halo underlay + OKLCH core weighted cord + companion braided fibre.
             let (glow_pts, _) = sample_catenary(0.0, 0.0);
-            drawings.push(Drawing::Path {
+            drawings.push(Drawing::HexPath {
                 points: glow_pts,
-                ink,
+                hex: seg_hex,
                 alpha: 0.16,
                 width: width + 6.5,
                 dash: None,
             });
-            drawings.push(Drawing::Path {
-                points: pts,
-                ink,
-                alpha: 0.92,
+            drawings.push(Drawing::HexPath {
+                points: pts.clone(),
+                hex: seg_hex,
+                alpha: 0.90,
                 width,
                 dash: if b_bead.simulated {
                     Some([5.0, 4.0])
@@ -1319,13 +1321,33 @@ fn layout_strand_shifted(
                 },
             });
             let (braid_pts, _) = sample_catenary(18.0, -14.0);
-            drawings.push(Drawing::Path {
+            drawings.push(Drawing::HexPath {
                 points: braid_pts,
-                ink,
-                alpha: 0.35,
+                hex: seg_hex,
+                alpha: 0.32,
                 width: 0.9,
                 dash: Some([2.0, 4.0]),
             });
+            // Fixed-length 14px laminar flow particle (Romat et al. 2019).
+            if !frame.reduced_motion && frame.scan.is_none() {
+                let speed = if b_bead.kind == BeadKind::Model {
+                    0.55
+                } else if b_bead.waiting {
+                    0.20
+                } else {
+                    0.38
+                };
+                let phase = (frame.t * speed + a_bead.id as f32 * 0.17).fract();
+                if let Some(particle) = fixed_length_particle(&pts, phase, 14.0) {
+                    drawings.push(Drawing::HexPath {
+                        points: particle,
+                        hex: 0xffffff,
+                        alpha: 0.85,
+                        width: (width + 0.6).min(3.2),
+                        dash: None,
+                    });
+                }
+            }
         }
 
         // Scan pulse wave highlight travelling root -> tip.
@@ -1494,8 +1516,13 @@ fn layout_strand_shifted(
         let proj = project(camera, pos, frame.w, frame.h);
         let u_pos = bead.id as f32 / strand.beads.len().max(1) as f32;
         let alpha = scan_alpha(bead, u_pos);
-        let ink = bead_ink(bead);
-        let glyph_size = (22.0 * proj.scale / 0.34).clamp(13.0, 26.0);
+        let hue = bead_hue(bead);
+        let mut patina = bead_patina(bead);
+        if bead.waiting && !frame.reduced_motion {
+            patina = (0.72 + 0.28 * (frame.t * 2.4).sin().abs()).clamp(0.0, 1.0);
+        }
+        let colors = keycap_patina_colors(hue, patina);
+        let glyph_size = (13.0 * proj.scale / 0.34).clamp(11.0, 16.0);
 
         let mut drawings = Vec::new();
 
@@ -1537,36 +1564,6 @@ fn layout_strand_shifted(
             });
         }
 
-        // Soft luminous backdrop behind key beads (Model, Knot, Failed, Root, Tip).
-        if bead.failed || matches!(bead.kind, BeadKind::Model | BeadKind::Knot | BeadKind::Root | BeadKind::Tip | BeadKind::Bundle) {
-            let halo_ink = if bead.failed {
-                Ink::Rubric
-            } else if bead.waiting {
-                Ink::Apricot
-            } else {
-                Ink::VioletDeep
-            };
-            let halo_r = if bead.waiting && !frame.reduced_motion {
-                13.0 + 3.0 * (frame.t * 2.4).sin().abs()
-            } else {
-                12.0
-            };
-            drawings.push(Drawing::Dot {
-                at: [proj.x, proj.y],
-                radius: halo_r,
-                ink: halo_ink,
-            });
-        }
-
-        drawings.push(Drawing::Text {
-            at: [proj.x, proj.y + glyph_size * 0.35],
-            text: bead_glyph(bead).into(),
-            ink,
-            font: Font::Mono,
-            size: glyph_size,
-            centered: true,
-        });
-
         let show_label = if focus_range.is_some() {
             in_focus(bead.id)
         } else if use_fold {
@@ -1586,23 +1583,32 @@ fn layout_strand_shifted(
         };
         if show_label {
             let tag = if let Some(n) = bead.bundle_count {
-                format!("{} ×{n}", bead.step)
+                format!("{} {} ×{n}", bead_glyph(bead), bead.step)
             } else {
-                bead.step.clone()
+                format!("{} {}", bead_glyph(bead), bead.step)
             };
-            drawings.push(Drawing::Text {
-                at: [proj.x, proj.y - glyph_size * 0.85],
-                text: tag,
-                ink: if bead.failed {
-                    Ink::Rubric
-                } else if bead.waiting {
-                    Ink::Apricot
-                } else {
-                    Ink::Ink
-                },
-                font: Font::Mono,
-                size: 11.0,
-                centered: true,
+            let char_w = glyph_size * 0.62;
+            let cap_w = (tag.chars().count() as f32 * char_w + 14.0).clamp(52.0, 210.0);
+            let cap_h = (glyph_size + 10.0).clamp(22.0, 28.0);
+            drawings.push(Drawing::Keycap {
+                at: [proj.x, proj.y],
+                size: [cap_w, cap_h],
+                plate_hex: colors.plate_hex,
+                border_hex: colors.border_hex,
+                fg_hex: colors.fg_hex,
+                glyph: tag,
+                font_size: glyph_size.min(12.5),
+            });
+        } else {
+            let side = (glyph_size + 8.0).clamp(18.0, 24.0);
+            drawings.push(Drawing::Keycap {
+                at: [proj.x, proj.y],
+                size: [side, side],
+                plate_hex: colors.plate_hex,
+                border_hex: colors.border_hex,
+                fg_hex: colors.fg_hex,
+                glyph: bead_glyph(bead).into(),
+                font_size: glyph_size.min(13.0),
             });
         }
 
@@ -1707,4 +1713,70 @@ pub fn fetch_recent_runs(bin: &OsStr) -> Result<Vec<RunListEntry>, String> {
         })
         .collect();
     Ok(runs)
+}
+
+fn bead_hue(bead: &Bead) -> PaletteHue {
+    if bead.failed {
+        PaletteHue::Core
+    } else if bead.waiting {
+        PaletteHue::Mutating
+    } else {
+        match bead.kind {
+            BeadKind::Root | BeadKind::Tip => PaletteHue::Verified,
+            BeadKind::Model => PaletteHue::Authority,
+            BeadKind::Knot => PaletteHue::Mutating,
+            BeadKind::Branch => PaletteHue::Foundations,
+            BeadKind::Child => PaletteHue::External,
+            BeadKind::Code | BeadKind::Bundle => PaletteHue::Neutral,
+        }
+    }
+}
+
+fn bead_patina(bead: &Bead) -> f32 {
+    if bead.failed || bead.waiting {
+        1.0
+    } else {
+        match bead.kind {
+            BeadKind::Model | BeadKind::Root | BeadKind::Tip => 0.88,
+            BeadKind::Knot => 0.82,
+            BeadKind::Branch | BeadKind::Child => 0.68,
+            BeadKind::Code | BeadKind::Bundle => 0.24,
+        }
+    }
+}
+
+/// Extract a constant screen-space pixel length segment along a 2D polyline
+/// (Romat et al. 2019: fixed-length particles preserve speed discriminability).
+fn fixed_length_particle(
+    pts: &[[f32; 2]],
+    phase: f32,
+    length_px: f32,
+) -> Option<Vec<[f32; 2]>> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0f32);
+    let mut total = 0.0f32;
+    for w in pts.windows(2) {
+        total += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        cum.push(total);
+    }
+    if total < length_px * 1.1 {
+        return None;
+    }
+    let head = phase.rem_euclid(1.0) * total;
+    let tail = (head - length_px).max(0.0);
+    let sample_at = |d: f32| -> [f32; 2] {
+        let idx = cum.partition_point(|&c| c < d).saturating_sub(1);
+        let idx = idx.min(pts.len() - 2);
+        let seg_len = (cum[idx + 1] - cum[idx]).max(1e-5);
+        let t = ((d - cum[idx]) / seg_len).clamp(0.0, 1.0);
+        [
+            pts[idx][0] + (pts[idx + 1][0] - pts[idx][0]) * t,
+            pts[idx][1] + (pts[idx + 1][1] - pts[idx][1]) * t,
+        ]
+    };
+    let mid = (tail + head) * 0.5;
+    Some(vec![sample_at(tail), sample_at(mid), sample_at(head)])
 }

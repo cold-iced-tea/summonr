@@ -1,6 +1,6 @@
 # Expressions
 
-Expressions appear in `if:`, `abstain_if:`, `- assert:`, and `data.filter` predicates. They are written without `${ }`.
+Expressions appear in `if:`, `match:`, `abstain_if:`, `- assert:`, and `data.filter` predicates. They are written without `${ }`.
 
 ## References
 
@@ -70,6 +70,19 @@ predicate: '"|" + item + "|" in params.files'
 
 `count(x)` is the number of elements in a list, keys in an object, or Unicode scalar values in a string, exactly like `data.count`. It returns an integer; anything else is an error.
 
+## Quantifiers (`all` and `any`)
+
+```yaml
+- if: all(f in steps.files: f.bytes < 8000)
+- if: any(p in steps.stale: starts_with(p.path, "/srv"))
+```
+
+`all(var in list: condition)` is `true` when `condition` is `true` for every element of `list` (and `true` for an empty list). `any(var in list: condition)` is `true` when `condition` is `true` for at least one element (and `false` for an empty list). Both short-circuit on the first decisive element.
+
+- `list` must evaluate to a list, and `condition` must evaluate to a boolean.
+- `var` binds the current element inside `condition` and cannot be a reserved name (`inputs`, `steps`, `output`, `true`, `false`, `null`, `and`, `or`, `not`, `in`).
+- Quantifiers may nest at most **3 levels deep**, and a single expression evaluation is capped at **10,000 quantifier iterations**.
+
 ## String helpers
 
 Six pure string functions are available in expressions:
@@ -85,8 +98,39 @@ Six pure string functions are available in expressions:
 
 Every argument must be a string; numbers, booleans, lists, objects, and `null` are errors (never implicitly converted). Calls may nest (`starts_with(trim(item), "//")`).
 
+## Unknown
+
+A reference to output that an abstention [withheld](outcomes.md#what-an-abstention-withholds) makes the comparison or call it sits in `unknown`. Conditions then follow Strong Kleene logic, so a decided operand still settles the result:
+
+| Expression | Result |
+| --- | --- |
+| any comparison, `in`, `+`, list or function call with a withheld operand | `unknown` |
+| `not unknown` | `unknown` |
+| `false and unknown`, `unknown and false` | `false` |
+| `true and unknown` | `unknown` |
+| `true or unknown`, `unknown or true` | `true` |
+| `false or unknown` | `unknown` |
+
+`x in list` with a withheld element is `unknown` even when another element matches.
+
+| Where | On `unknown` |
+| --- | --- |
+| `if:` with an `unknown:` branch | runs that branch |
+| `if:` without one | the frame stops; `compile` refuses it |
+| `abstain_if:` | abstains |
+| `- assert:` | the assertion does not pass: the frame ends `invalid` |
+
+Two functions take a condition and give a plain boolean:
+
+| Function | Result |
+| --- | --- |
+| `is_unknown(c)` | `true` when `c` is `unknown`. |
+| `if_unknown(c, fallback)` | `c` when it is decided, else `fallback`. |
+
+They are conveniences, not a way around approval: a write in a branch chosen through them still depends on the abstention and is held. `unknown` exists only in conditions. It has no JSON form, and a template (`${...}`) or a `data.*` predicate that reads withheld output is a withheld read, not an `unknown`.
+
 ## Limits
 
-Expressions are capped at **4,096 bytes** and **256 tokens**, which also bounds how deeply lists and calls can nest. Text built with `+` and lists built with `[...]` are capped by `limits.data_bytes` (default 1 MiB).
+Expressions are capped at **4,096 bytes** and **256 tokens**, which also bounds how deeply lists and calls can nest. Quantifiers (`all`/`any`) may nest at most **3 levels deep** and run at most **10,000 iterations** per evaluation. Text built with `+` and lists built with `[...]` are capped by `limits.data_bytes` (default 1 MiB).
 
 Next: [Templates](templates.md) · [The `data` standard library](data.md).

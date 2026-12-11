@@ -314,14 +314,42 @@ impl Core {
                 let ended = self.wait(json!({"summon": summon_id, "timeout_ms": 300_000}))?;
                 let outcome = ended["outcome"].as_str().unwrap_or("failed");
                 if outcome != "returned" {
-                    self.persisted(self.db.lock().unwrap().execute(
-                        "UPDATE rite_stages SET status='failed', summon_id=?3, gate_status='rejected', accepted=0 WHERE rite=?1 AND stage=?2",
-                        params![id, sid, summon_id],
-                    ));
+                    // A stage that ends `held` fails like any other that did
+                    // not return, and so does one that held a write and then
+                    // failed. Its petitions end with it, in the one
+                    // transaction that records the failure: none may apply a
+                    // write for a stage recorded as failed, or sit beside
+                    // the petition of a later run of the stage.
+                    let reason = json!({"reason": format!("rite `{id}` stage `{sid}` failed: its run ended {outcome}")}).to_string();
+                    let cancelled = self.db.tx(|tx| {
+                        tx.execute(
+                            "UPDATE rite_stages SET status='failed', summon_id=?3, gate_status='rejected', accepted=0 WHERE rite=?1 AND stage=?2",
+                            params![id, sid, summon_id],
+                        )?;
+                        let pending: Vec<String> = tx
+                            .prepare(
+                                "WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE id=?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent=t.id) \
+                                 SELECT p.id FROM tree t CROSS JOIN petitions p ON p.summon=t.id \
+                                 WHERE p.status='pending' AND p.effect NOT IN ('read','pure') ORDER BY p.created",
+                            )?
+                            .query_map(params![summon_id], |r| r.get::<_, String>(0))?
+                            .collect::<Result<_, _>>()?;
+                        let mut stale = Vec::new();
+                        for pid in pending {
+                            let changed = tx.execute(
+                                "UPDATE petitions SET status='stale', decided=?2, result=?3 WHERE id=?1 AND status='pending'",
+                                params![pid, now_ms(), reason],
+                            )?;
+                            if changed == 1 {
+                                stale.push(pid);
+                            }
+                        }
+                        Ok(stale)
+                    })?;
                     self.record_rite_event(
                         &id,
                         "stage_failed",
-                        json!({"stage": sid, "summon": summon_id, "outcome": outcome}),
+                        json!({"stage": sid, "summon": summon_id, "outcome": outcome, "stale_petitions": cancelled}),
                     );
                     continue;
                 }
@@ -832,6 +860,93 @@ stages:
         let record = home.call("rite_show", json!({"rite":"refused"})).unwrap();
         assert_eq!(record["stages"][0]["status"], "failed");
         assert_eq!(record["status"], "failed");
+    }
+
+    #[test]
+    fn a_held_stage_fails_once_and_is_not_run_again() {
+        let home = crate::core::test_home::Home::new("{}");
+        let dir = home.root.join("held-stage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        home.inscribe_def(json!({
+            "ritual":"held-write", "reagents":{"file":{"select":["write_text"]}},
+            "requires":[{"reagent":"file","action":"write_text","on":{"root":root}}],
+            "steps":[{"id":"w","operation":"file.write_text","hold":true,
+                      "arguments":{"root":root,"path":"out.txt","text":"x"}}]
+        }), false);
+        home.grant_file_write("held-write", &root, None);
+        let file = home.path("held.yaml");
+        std::fs::write(&file, "rite: held
+stages:
+  - id: stage
+    ritual: held-write
+").unwrap();
+        let started = home.call("rite_start", json!({"file":file})).unwrap();
+        assert_eq!(started["stages"][0]["status"], "failed", "{started}");
+        let pending = |h: &crate::core::test_home::Home| {
+            h.call("petitions", json!({"status":"pending"})).unwrap().as_array().unwrap().len()
+        };
+        // The stage's petition ended with it: nothing is left to permit.
+        assert_eq!(pending(&home), 0);
+        let all = home.call("petitions", json!({"status":"all"})).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+        assert_eq!(all[0]["status"], "stale", "{all}");
+        let pid = all[0]["id"].as_str().unwrap().to_string();
+        assert!(home.call("petition_decide", json!({"permit": true, "ids": [pid]})).is_err());
+        // Advancing again neither reruns the stage nor files a second petition.
+        for _ in 0..2 {
+            let again = home.call("rite_advance", json!({"rite":"held"})).unwrap();
+            assert_eq!(again["stages"][0]["status"], "failed", "{again}");
+        }
+        assert_eq!(pending(&home), 0);
+        let events = home.call("rite_events", json!({"rite":"held"})).unwrap().to_string();
+        assert_eq!(events.matches("stage_started").count(), 1, "{events}");
+        assert!(events.contains("\"outcome\":\"held\""), "{events}");
+        assert!(!dir.join("out.txt").exists());
+    }
+
+    #[test]
+    fn a_stage_that_holds_a_write_and_then_fails_leaves_nothing_to_permit() {
+        let home = crate::core::test_home::Home::new("{}");
+        let dir = home.root.join("held-then-failed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        // The write is held, and then a later step fails the run: the stage
+        // ends `failed`, not `held`, with a petition still waiting.
+        home.inscribe_def(json!({
+            "ritual":"held-then-bad", "reagents":{"file":{"select":["write_text"]}},
+            "requires":[{"reagent":"file","action":"write_text","on":{"root":root}}],
+            "steps":[{"id":"w","operation":"file.write_text","hold":true,
+                      "arguments":{"root":root,"path":"out.txt","text":"x"}},
+                     {"id":"bad","operation":"data.parse_json","arguments":{"text":"not json"}}]
+        }), false);
+        home.grant_file_write("held-then-bad", &root, None);
+        let file = home.path("held-then-failed.yaml");
+        std::fs::write(&file, "rite: held-then-failed
+stages:
+  - id: stage
+    ritual: held-then-bad
+").unwrap();
+        let started = home.call("rite_start", json!({"file":file})).unwrap();
+        assert_eq!(started["stages"][0]["status"], "failed", "{started}");
+        let events = home.call("rite_events", json!({"rite":"held-then-failed"})).unwrap().to_string();
+        assert!(!events.contains("\"outcome\":\"held\"") && !events.contains("\"outcome\":\"returned\""), "{events}");
+        assert!(events.contains("\"outcome\":\"invalid\""), "{events}");
+        // The petition the failed run left behind cannot be permitted.
+        let all = home.call("petitions", json!({"status":"all"})).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+        assert_eq!(all[0]["status"], "stale", "{all}");
+        let pid = all[0]["id"].as_str().unwrap().to_string();
+        assert!(events.contains(&format!("\"stale_petitions\":[\"{pid}\"]")), "{events}");
+        assert!(home.call("petition_decide", json!({"permit": true, "ids": [pid]})).is_err());
+        assert!(!dir.join("out.txt").exists());
+        // Advancing neither reruns the stage nor files another petition.
+        let again = home.call("rite_advance", json!({"rite":"held-then-failed"})).unwrap();
+        assert_eq!(again["stages"][0]["status"], "failed", "{again}");
+        let events = home.call("rite_events", json!({"rite":"held-then-failed"})).unwrap().to_string();
+        assert_eq!(events.matches("stage_started").count(), 1, "{events}");
+        assert_eq!(home.call("petitions", json!({"status":"all"})).unwrap().as_array().unwrap().len(), 1);
+        assert!(!dir.join("out.txt").exists());
     }
 
     #[test]

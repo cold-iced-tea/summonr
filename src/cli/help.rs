@@ -22,7 +22,7 @@ const RUN_DATA: &[(&str, &str)] = &[
     ("id", "the summon id (s-…)"),
     ("ritual", "the ritual's name"),
     ("status", "`running` or `ended`"),
-    ("outcome", "with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level"),
+    ("outcome", "with --wait: the run's verdict (returned, abstained, held, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level"),
     ("result", "the return value, or {partial: …} when the run did not return"),
     ("error", "why the run did not return, or null"),
     ("usage", "requests, tokens and time used"),
@@ -30,6 +30,7 @@ const RUN_DATA: &[(&str, &str)] = &[
 const RUN_EXITS: &[(i32, &str)] = &[
     (0, "returned or abstained (or accepted, without --wait)"),
     (4, "missing grants; `data.grant_commands` lists the `allow` commands"),
+    (6, "held: the run ended with a write waiting for approval (`data.held` lists the petitions); nothing failed"),
     (7, "--timeout passed; the summon is still running"),
     (10, "exhausted"),
     (11, "failed, invalid, cancelled, interrupted or unverified"),
@@ -86,7 +87,7 @@ const SPECS: &[Spec] = &[
     Spec {
         verb: "invoke",
         usage: "run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]",
-        flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--wait", "--timeout", "--json", "--dry-run", "--record", "--replay", "--strict", "--simulate", "--brief", "--cancel-on-drop"],
+        flags: &["--arg", "--arg-file", "--model", "--set", "--version", "--wait", "--timeout", "--json", "--dry-run", "--record", "--replay", "--strict", "--simulate", "--brief", "--full", "--cancel-on-drop"],
         examples: &[
             "summonr run inbox-triage --arg count=10 --wait --json",
             "summonr run route-form --arg-file form=./form.txt --simulate --wait",
@@ -114,16 +115,16 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "await",
-        usage: "wait SUMMON [--timeout 30s] [--brief] [--json]",
-        flags: &["--timeout", "--brief", "--json", "--wait"],
+        usage: "wait SUMMON [--timeout 30s] [--brief] [--full] [--json]",
+        flags: &["--timeout", "--brief", "--full", "--json", "--wait"],
         examples: &["summonr wait s-1234 --timeout 5m --json"],
         data: RUN_DATA,
         exits: RUN_EXITS,
     },
     Spec {
         verb: "elegy",
-        usage: "record SUMMON|last [--brief] [--json]",
-        flags: &["--brief", "--json"],
+        usage: "record SUMMON|last [--brief] [--full] [--json]",
+        flags: &["--brief", "--full", "--json"],
         examples: &["summonr record s-1234 --brief --json"],
         data: &[
             ("outcome", "the run's verdict, or null while running; also at the envelope's top level"),
@@ -131,6 +132,22 @@ const SPECS: &[Spec] = &[
             ("steps", "per-step status and output"),
             ("effects", "every write, with its state and evidence"),
             ("usage", "requests, tokens and time"),
+        ],
+        exits: &[(3, "no such summon")],
+    },
+    Spec {
+        verb: "scry",
+        usage: "scry [SUMMON|last] [--out PATH] [--limit N] [--json]",
+        flags: &["--out", "--limit", "--json"],
+        examples: &[
+            "summonr scry last > trace.scry-trace.json",
+            "summonr view s-1234 --out ./trace.scry-trace.json",
+            "summonr scry --out ./traces/ --limit 40",
+        ],
+        data: &[
+            ("format", "`scry-trace/1`"),
+            ("path", "output file (single run) or dir (ensemble) when `--out` is set"),
+            ("nodes", "exported trace nodes (single run)"),
         ],
         exits: &[(3, "no such summon")],
     },
@@ -212,16 +229,16 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "validate",
-        usage: "compile FILE [--json]",
-        flags: &["--json"],
+        usage: "compile FILE [--full] [--json]",
+        flags: &["--full", "--json"],
         examples: &["summonr compile ./r.yaml --json"],
         data: &[("contract", "the compiled definition and its hash"), ("diagnostics", "errors and warnings")],
         exits: &[(2, "the ritual is invalid")],
     },
     Spec {
         verb: "inscribe",
-        usage: "save FILE|DIR [--name NAME] [--replace] [--json] | save RITUAL --session ID [--replace] [--json] | save --check-all [--json]",
-        flags: &["--name", "--replace", "--file", "--session", "--check-all", "--json"],
+        usage: "save FILE|DIR [--name NAME] [--replace] [--confirm] [--json] | save RITUAL --session ID [--replace] [--json] | save --check-all [--json]",
+        flags: &["--name", "--replace", "--confirm", "--file", "--session", "--check-all", "--json"],
         examples: &[
             "summonr save ./r.yaml",
             "summonr save ./rituals/",
@@ -449,11 +466,15 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         verb: "satchel",
-        usage: "tools [--json]",
-        flags: &["--json"],
-        examples: &["summonr tools --json"],
-        data: &[("[]", "reagents and their tools, with effect and description")],
-        exits: &[],
+        usage: "tools [REAGENT | REAGENT.TOOL] [--full] [--json]",
+        flags: &["--full", "--json"],
+        examples: &[
+            "summonr tools",
+            "summonr tools file",
+            "summonr tools file.list --json",
+        ],
+        data: &[("[]", "reagents and their tools, with effect, description, and input/output JSON Schemas when filtered or --full")],
+        exits: &[(3, "unknown reagent or tool")],
     },
     Spec {
         verb: "core",

@@ -301,6 +301,19 @@ impl Core {
         }
         if let Some(m) = &spec.model {
             backend::split_model(m).map_err(RpcErr::invalid)?;
+            if version > 0
+                && signed::is_agent(&spec.caller)
+                && def.model.as_deref().is_some_and(|pinned| pinned != m)
+            {
+                return Err(RpcErr::new(
+                    "not_authorized",
+                    4,
+                    format!(
+                        "only the owner may override the pinned model on saved ritual `{}` (requested `{m}`); run with the pinned model or ask the owner to update the ritual.",
+                        def.ritual
+                    ),
+                ));
+            }
         }
         let model = spec.model.clone().or_else(|| def.model.clone());
         let settings = spec
@@ -362,6 +375,16 @@ impl Core {
                 }
             }
         }
+        if version > 0 {
+            if let (Some(m), Some(pinned)) = (&spec.model, def.model.as_deref()) {
+                if pinned != m {
+                    warnings.push(format!(
+                        "model overridden via --model to `{m}` (ritual `{}` version {version} pins `{pinned}`)",
+                        def.ritual
+                    ));
+                }
+            }
+        }
         let grants = ritual::narrow_grants(&grants, &rendered_requires);
         let paused_grants = if !missing.is_empty() && version > 0 {
             let db = self.db.lock().unwrap();
@@ -417,6 +440,9 @@ impl Core {
             inputs: inputs.clone(),
             frames: vec![],
             input_tainted: HashSet::new(),
+            caller_abstained: false,
+            input_abstain: HashSet::new(),
+                    withheld_read: Default::default(),
         };
         let mut out = Vec::with_capacity(requires.len());
         for req in requires {
@@ -459,11 +485,13 @@ impl Core {
             .any(|need| r.paused_grants.iter().any(|g| g.covers(need)));
         if any_paused {
             let mut commands = vec![format!("summonr allow {} --confirm", r.def.ritual)];
-            for g in &r.missing {
-                if !r.paused_grants.iter().any(|p| p.covers(g)) {
-                    commands.push(allow_command(&r.def.ritual, g));
-                }
-            }
+            let unpaused: Vec<Grant> = r
+                .missing
+                .iter()
+                .filter(|g| !r.paused_grants.iter().any(|p| p.covers(g)))
+                .cloned()
+                .collect();
+            commands.extend(group_allow_commands(&r.def.ritual, &unpaused));
             return Err(RpcErr::new(
                 "not_authorized",
                 4,
@@ -475,7 +503,7 @@ impl Core {
             )
             .with(json!({"missing": r.missing, "paused": true, "grant_commands": commands})));
         }
-        let commands: Vec<String> = r.missing.iter().map(|g| allow_command(&r.def.ritual, g)).collect();
+        let commands = group_allow_commands(&r.def.ritual, &r.missing);
         Err(RpcErr::new(
             "not_authorized",
             4,
@@ -617,8 +645,20 @@ impl Core {
             total: 0,
             finally_report: None,
             input_tainted: HashSet::new(),
+            control_tainted: false,
+            caller_abstained: false,
+            model_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            step_work_mark: 0,
+            steps_nesting: 0,
             output_model_tainted: false,
             pure_loops: Vec::new(),
+            body_abstained: false,
+            body_abstain_marked: false,
+            input_abstain: HashSet::new(),
+            abstain_control: false,
+            abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            abstain_step_mark: 0,
+            read_evidence: Arc::new(Mutex::new(BTreeMap::new())),
         };
         (id, run, cancel)
     }
@@ -679,6 +719,22 @@ impl Core {
         (model_override, settings_override)
     }
 
+    /// Ids of the writes held and still pending anywhere in a run's tree.
+    fn pending_held_writes(&self, id: &str) -> Vec<String> {
+        let db = self.db.lock().unwrap();
+        let Ok(mut query) = db.prepare(
+            "WITH RECURSIVE tree(id) AS (SELECT id FROM summons WHERE id=?1 UNION ALL SELECT s.id FROM summons s JOIN tree t ON s.parent=t.id) \
+             SELECT p.id FROM tree t CROSS JOIN petitions p ON p.summon=t.id \
+             WHERE p.status='pending' AND p.effect NOT IN ('read','pure') ORDER BY p.created",
+        ) else {
+            return Vec::new();
+        };
+        query
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
     /// Run to completion and record the end, releasing models unless another
     /// summon still needs them.
     pub(super) fn complete(self: &Arc<Self>, run: Run, hold_models: bool) -> Finished {
@@ -702,6 +758,22 @@ impl Core {
                     fin.outcome = Outcome::Drifted;
                     fin.error = Some(msg);
                 }
+            }
+        }
+        // A root run that ends with a write waiting for the owner says so:
+        // `held`, after any failure or drift and before `abstained` and
+        // `returned`. A pact callee keeps its outcome; its delivery already
+        // lists what is held. Fixed here, before the epitaph is signed.
+        if run.depth == 0 && !run.pact_call && matches!(fin.outcome, Outcome::Returned | Outcome::Abstained) {
+            let pending = self.pending_held_writes(&run.id);
+            if !pending.is_empty() {
+                self.emit(
+                    &run.id,
+                    "outcome.held",
+                    &format!("{} held write(s) wait for the owner; ended {} otherwise", pending.len(), fin.outcome),
+                    json!({"under": fin.outcome, "petitions": pending}),
+                );
+                fin.outcome = Outcome::Held;
             }
         }
         let others = {

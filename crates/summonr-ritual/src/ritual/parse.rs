@@ -7,7 +7,7 @@ fn normalize_ref(path: &str) -> String {
         if segs.len() == 2 {
             return format!("steps.{}.output", segs[1]);
         }
-        if !matches!(segs[2], "output" | "status" | "kind" | "counts") {
+        if !matches!(segs[2], "output" | "status" | "kind" | "counts" | "values") {
             return format!("steps.{}.output.{}", segs[1], segs[2..].join("."));
         }
     }
@@ -211,6 +211,8 @@ fn normalize_steps(
                 || s.ritual.is_some()
                 || s.each.is_some()
                 || s.cond.is_some()
+                || s.match_expr.is_some()
+                || s.cases.is_some()
                 || s.assert.is_some()
                 || s.message.is_some()
                 || s.arguments.is_some()
@@ -220,6 +222,7 @@ fn normalize_steps(
                 || s.steps.is_some()
                 || s.then.is_some()
                 || s.otherwise.is_some()
+                || s.unknown.is_some()
                 || s.retry.is_some()
                 || s.fallback.is_some()
                 || s.parallel.is_some()
@@ -243,6 +246,8 @@ fn normalize_steps(
                 || s.ritual.is_some()
                 || s.each.is_some()
                 || s.cond.is_some()
+                || s.match_expr.is_some()
+                || s.cases.is_some()
                 || s.arguments.is_some()
                 || s.verify.is_some()
                 || s.hold.is_some()
@@ -250,6 +255,7 @@ fn normalize_steps(
                 || s.steps.is_some()
                 || s.then.is_some()
                 || s.otherwise.is_some()
+                || s.unknown.is_some()
             {
                 return Err("`assert` step cannot be combined with other step kinds or modifiers".into());
             }
@@ -337,6 +343,9 @@ fn normalize_steps(
         }
         if let Some(cond) = &mut s.cond {
             *cond = normalize_expr_refs(cond)?;
+        }
+        if let Some(m) = &mut s.match_expr {
+            *m = normalize_expr_refs(m)?;
         }
         if let Some(each) = &mut s.each {
             if let Some((var, rhs)) = each.split_once(" in ") {
@@ -765,6 +774,22 @@ fn apply_schema_orders_to_steps(
         apply_schema_orders_to_steps(
             step.otherwise.as_deref_mut().unwrap_or(&mut []),
             raw_step.get("else").and_then(OrderedValue::as_array),
+            top_defs,
+        );
+        if let Some(cases) = &mut step.cases {
+            if let Some(raw_cases) = raw_step.get("cases") {
+                for (k, branch) in cases.iter_mut() {
+                    apply_schema_orders_to_steps(
+                        branch.as_mut_slice(),
+                        raw_cases.get(k).and_then(OrderedValue::as_array),
+                        top_defs,
+                    );
+                }
+            }
+        }
+        apply_schema_orders_to_steps(
+            step.unknown.as_deref_mut().unwrap_or(&mut []),
+            raw_step.get("unknown").and_then(OrderedValue::as_array),
             top_defs,
         );
         apply_schema_orders_to_steps(

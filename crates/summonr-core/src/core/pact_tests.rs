@@ -829,6 +829,25 @@ fn delivery_carries_verifiable_epitaph() {
 }
 
 #[test]
+fn abstained_callee_is_delivered_as_abstained_with_no_result() {
+    let source = MOVE_ONE
+        .replace("mana: {requests: 0, tool_calls: 20, time: 30s}", "model: mock/keyword\nmana: {requests: 1, tool_calls: 20, time: 30s}")
+        .replace("return:\n", "  - id: ask\n    model:\n      prompt: x\n      abstain_if: \"true\"\nreturn:\n");
+    assert!(source.contains("abstain_if") && source.contains("mock/keyword"));
+    let (a, b) = agreed_on(callee_home_with(&source), "", &[]);
+    let delivered = held_call(&a, &b, 10);
+    assert_eq!(callee_run(&b, 1)["outcome"], "abstained");
+    assert_eq!(delivered.data["outcome"], "abstained", "{delivered:?}");
+    assert!(delivered.data["result"].is_null(), "{delivered:?}");
+    // The caller accepts it: the delivered outcome is the signed one.
+    let d = entries(&a, "order-parts").into_iter().find(|e| e.kind == Kind::Deliver).expect("the caller holds the delivery");
+    let t = pact::parse_terms(&serde_json::to_string(&a.call("pact_show", json!({"pact": "order-parts"})).unwrap()["terms"]).unwrap()).unwrap();
+    pact::check_delivery_epitaph(&d.data, &b.core.key.public(), &t.ritual.hash).unwrap();
+    assert_eq!(state(&a, "order-parts"), "agreed");
+    stop(&[&a, &b]);
+}
+
+#[test]
 fn bad_epitaph_signature_rejected_by_caller() {
     let (a, b) = agreed("");
     held_call(&a, &b, 10);

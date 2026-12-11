@@ -100,7 +100,7 @@ impl RecordedError {
             Fail::Cancelled => (ErrorKind::Cancelled, String::new()),
             Fail::Invalid(m) => (ErrorKind::Invalid, m.clone()),
             Fail::Denied(m) => (ErrorKind::Denied, m.clone()),
-            Fail::Failed(m) => (ErrorKind::Failed, m.clone()),
+            Fail::Failed(m) | Fail::Withheld(m) => (ErrorKind::Failed, m.clone()),
             Fail::Unverified(m) => (ErrorKind::Unverified, m.clone()),
             Fail::Stale { message, .. } => (ErrorKind::Failed, message.clone()),
         };

@@ -946,7 +946,7 @@ impl Core {
                 "version": version,
                 "called_by": called_by,
                 "missing": missing.iter().map(Grant::describe).collect::<Vec<_>>(),
-                "grant_commands": missing.iter().map(|g| allow_command(&name, &placeholder_grant(g))).collect::<Vec<_>>(),
+                "grant_commands": group_allow_commands(&name, &missing.iter().map(placeholder_grant).collect::<Vec<_>>()),
                 "depends_on_inputs": depends.iter().map(Grant::describe).collect::<Vec<_>>(),
                 "scoped_by_inputs": scoped,
             });
@@ -1002,6 +1002,9 @@ impl Core {
                     inputs: inputs.clone(),
                     frames: vec![],
                     input_tainted: HashSet::new(),
+                    caller_abstained: false,
+                    input_abstain: HashSet::new(),
+                    withheld_read: Default::default(),
                 };
                 let raw = Value::Object(step.arguments.clone().unwrap_or_default().into_iter().collect());
                 let args = ritual::render_value(&raw, &scope).ok()?;

@@ -279,7 +279,7 @@ fn help_json_and_human_snapshots_are_byte_identical() {
 
     // JSON descriptors: aliases, exit_codes string key order, null fields (data_shape, global keyword).
     let expected_run_json = concat!(
-        r#"{"data":{"command":{"aliases":["invoke"],"clauses":["given k=v ...","reading k=PATH ...","through M","at k=v ...","version N","then return [json]","within 5m","returning json","rehearse R","recording PATH","replaying PATH","strict","simulating","brief","tethered"],"command":"run","data_shape":{"error":"why the run did not return, or null","id":"the summon id (s-…)","outcome":"with --wait: the run's verdict (returned, abstained, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level","result":"the return value, or {partial: …} when the run did not return","ritual":"the ritual's name","status":"`running` or `ended`","usage":"requests, tokens and time used"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr run inbox-triage --arg count=10 --wait --json","summonr run route-form --arg-file form=./form.txt --simulate --wait","summonr run r --dry-run --json","summonr invoke inbox-triage given count=10 then return json","summonr invoke route-form reading form=./form.txt simulating then return"],"exit_codes":{"0":"returned or abstained (or accepted, without --wait)","1":"unexpected error","10":"exhausted","11":"failed, invalid, cancelled, interrupted or unverified","12":"drifted (with --replay --strict)","2":"invalid: bad syntax, ritual or input","3":"not found","4":"missing grants; `data.grant_commands` lists the `allow` commands","5":"conflict","7":"--timeout passed; the summon is still running","8":"the core is unavailable"},"flags":[{"flag":"--arg k=v ...","keyword":"given k=v ...","meaning":"Typed ritual inputs"},{"flag":"--arg-file k=PATH ...","keyword":"reading k=PATH ...","meaning":"Ritual inputs whose values are a file's text (at most 1 MiB)"},{"flag":"--model M","keyword":"through M","meaning":"Model override"},{"flag":"--set k=v ...","keyword":"at k=v ...","meaning":"Runtime settings"},{"flag":"--version N","keyword":"version N","meaning":"Pin the preceding target or reagent"},{"flag":"--wait [--json]","keyword":"then return [json]","meaning":"Wait for completion"},{"flag":"--timeout 5m","keyword":"within 5m","meaning":"Bound the wait, not the work"},{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--dry-run","keyword":"rehearse R","meaning":"Preview without executing"},{"flag":"--record PATH","keyword":"recording PATH","meaning":"Record model and tool traffic to a cassette"},{"flag":"--replay PATH","keyword":"replaying PATH","meaning":"Replay a cassette offline instead of calling models and tools"},{"flag":"--strict","keyword":"strict","meaning":"Fail a replay as drifted (exit 12) if recorded entries go unused"},{"flag":"--simulate","keyword":"simulating","meaning":"Answer writes with what they would do, changing nothing"},{"flag":"--brief","keyword":"brief","meaning":"Show only outcome, result, usage and child runs (always fits one reply)"},{"flag":"--cancel-on-drop","keyword":"tethered","meaning":"With run --wait: cancel the summon if this client is killed or stops waiting"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Execute a saved ritual or a ritual file","usage":"summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
+        r#"{"data":{"command":{"aliases":["invoke"],"clauses":["given k=v ...","reading k=PATH ...","through M","at k=v ...","version N","then return [json]","within 5m","returning json","rehearse R","recording PATH","replaying PATH","strict","simulating","brief","full","tethered"],"command":"run","data_shape":{"error":"why the run did not return, or null","id":"the summon id (s-…)","outcome":"with --wait: the run's verdict (returned, abstained, held, exhausted, cancelled, invalid, failed, unverified, interrupted, drifted); also at the envelope's top level","result":"the return value, or {partial: …} when the run did not return","ritual":"the ritual's name","status":"`running` or `ended`","usage":"requests, tokens and time used"},"envelope":{"data":"the reply, shaped as data_shape","error":"on ok: false, {code, message}. CLI syntax errors may include a zero-based arg_index","ok":"transport status: the request was understood and answered. A run that failed still has ok: true","outcome":"the run's verdict: data.outcome on run --wait, wait and record; passed or failed on drill; null on every other command and on a run not waited on"},"examples":["summonr run inbox-triage --arg count=10 --wait --json","summonr run route-form --arg-file form=./form.txt --simulate --wait","summonr run r --dry-run --json","summonr invoke inbox-triage given count=10 then return json","summonr invoke route-form reading form=./form.txt simulating then return"],"exit_codes":{"0":"returned or abstained (or accepted, without --wait)","1":"unexpected error","10":"exhausted","11":"failed, invalid, cancelled, interrupted or unverified","12":"drifted (with --replay --strict)","2":"invalid: bad syntax, ritual or input","3":"not found","4":"missing grants; `data.grant_commands` lists the `allow` commands","5":"conflict","6":"held: the run ended with a write waiting for approval (`data.held` lists the petitions); nothing failed","7":"--timeout passed; the summon is still running","8":"the core is unavailable"},"flags":[{"flag":"--arg k=v ...","keyword":"given k=v ...","meaning":"Typed ritual inputs"},{"flag":"--arg-file k=PATH ...","keyword":"reading k=PATH ...","meaning":"Ritual inputs whose values are a file's text (at most 1 MiB)"},{"flag":"--model M","keyword":"through M","meaning":"Model override"},{"flag":"--set k=v ...","keyword":"at k=v ...","meaning":"Runtime settings"},{"flag":"--version N","keyword":"version N","meaning":"Pin the preceding target or reagent"},{"flag":"--wait [--json]","keyword":"then return [json]","meaning":"Wait for completion"},{"flag":"--timeout 5m","keyword":"within 5m","meaning":"Bound the wait, not the work"},{"flag":"--json","keyword":"returning json","meaning":"Respond at acceptance as a JSON envelope"},{"flag":"--dry-run","keyword":"rehearse R","meaning":"Preview without executing"},{"flag":"--record PATH","keyword":"recording PATH","meaning":"Record model and tool traffic to a cassette"},{"flag":"--replay PATH","keyword":"replaying PATH","meaning":"Replay a cassette offline instead of calling models and tools"},{"flag":"--strict","keyword":"strict","meaning":"Fail a replay as drifted (exit 12) if recorded entries go unused"},{"flag":"--simulate","keyword":"simulating","meaning":"Answer writes with what they would do, changing nothing"},{"flag":"--brief","keyword":"brief","meaning":"Show only outcome, result, usage and child runs (always fits one reply)"},{"flag":"--full","keyword":"full","meaning":"Include full events, effects, inputs, and definitions in output"},{"flag":"--cancel-on-drop","keyword":"tethered","meaning":"With run --wait: cancel the summon if this client is killed or stops waiting"},{"flag":"--help","global":true,"keyword":null,"meaning":"Show this command's help (with --json, as a descriptor)"},{"flag":"--home PATH","global":true,"keyword":null,"meaning":"Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line"}],"summary":"Execute a saved ritual or a ritual file","usage":"summonr run RITUAL|FILE [--arg k=v ...] [--arg-file k=PATH ...] [--model M] [--set k=v ...] [--wait] [--timeout 5m] [--json]"}},"error":null,"ok":true,"outcome":null,"schema_version":1,"warnings":[]}"#,
         "\n"
     );
     assert_eq!(run_cli(&["help", "run", "--json"]), expected_run_json);
@@ -348,6 +348,7 @@ flags:
   --strict               strict               Fail a replay as drifted (exit 12) if recorded entries go unused
   --simulate             simulating           Answer writes with what they would do, changing nothing
   --brief                brief                Show only outcome, result, usage and child runs (always fits one reply)
+  --full                 full                 Include full events, effects, inputs, and definitions in output
   --cancel-on-drop       tethered             With run --wait: cancel the summon if this client is killed or stops waiting
   --help                                      Show this command's help (with --json, as a descriptor)
   --home PATH                                 Use PATH as the Summonr home, as SUMMONR_HOME=PATH would (and over it); anywhere on the line
@@ -366,6 +367,7 @@ exit codes:
     3  not found
     4  missing grants; `data.grant_commands` lists the `allow` commands
     5  conflict
+    6  held: the run ended with a write waiting for approval (`data.held` lists the petitions); nothing failed
     7  --timeout passed; the summon is still running
     8  the core is unavailable
    10  exhausted
@@ -570,7 +572,7 @@ fn removed_terminal_ui_commands_are_unknown_and_no_args_prints_help() {
     assert!(stdout.contains("SUMMONR"), "{stdout}");
 
     // Every removed terminal UI command (both spellings) returns unknown command (exit 2).
-    for cmd in ["scry", "watch", "daemon", "panel", "console", "shell"] {
+    for cmd in ["watch", "daemon", "panel", "console", "shell"] {
         let err = cli_error(&home, &[cmd, "--json"]);
         assert_eq!(err["code"], "invalid_syntax", "{cmd}: {err}");
         assert!(
@@ -1023,7 +1025,11 @@ return:
     assert!(cli_run["data"].get("state").is_none(), "{cli_run}");
     let run_id = cli_run["data"]["id"].as_str().unwrap().to_string();
 
-    let cli_rec = home.ok_json(&["record", &run_id, "--json"]);
+    let cli_rec_brief = home.ok_json(&["record", &run_id, "--json"]);
+    assert_eq!(cli_rec_brief["outcome"], "returned", "{cli_rec_brief}");
+    assert!(cli_rec_brief["data"].get("events").is_none(), "{cli_rec_brief}");
+
+    let cli_rec = home.ok_json(&["record", &run_id, "--full", "--json"]);
     assert_eq!(cli_rec["outcome"], "returned", "{cli_rec}");
     assert!(cli_rec["data"]["events"].is_array(), "{cli_rec}");
 
@@ -1080,4 +1086,1074 @@ return:
         cli_md.contains("`state`") && cli_md.contains("mcp.md"),
         "cli.md JSON envelope section must cross-reference MCP's `state` mapping"
     );
+}
+
+#[test]
+fn ax_json_hygiene_and_compact_defaults() {
+    let home = CliHome::new("summonr-ax-json-hygiene");
+    let out_dir = home.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let ritual_path = home.join("write-big.yaml");
+    let root = out_dir.display().to_string();
+    std::fs::write(
+        &ritual_path,
+        format!(
+            r#"ritual: write-big
+language_version: 1
+inputs:
+  payload: {{type: string}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 2}}
+steps:
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: report.txt
+      text: "${{inputs.payload}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. compile --json omits `definition` by default and never duplicates `warnings`.
+    let compiled = home.ok_json(&["compile", ritual_path.to_str().unwrap(), "--json"]);
+    assert_eq!(compiled["data"]["valid"], true, "{compiled}");
+    assert!(compiled["data"].get("definition").is_none(), "compile --json should omit definition by default: {compiled}");
+    assert!(compiled["data"].get("warnings").is_none(), "warnings should only appear at top-level envelope: {compiled}");
+    assert!(compiled["warnings"].is_array(), "{compiled}");
+
+    let compiled_full = home.ok_json(&["compile", ritual_path.to_str().unwrap(), "--full", "--json"]);
+    assert!(compiled_full["data"]["definition"].is_object(), "compile --full --json should include definition: {compiled_full}");
+
+    // Save and grant.
+    assert!(home.cmd().args(["inscribe", ritual_path.to_str().unwrap()]).output().unwrap().status.success());
+    assert!(
+        home.cmd()
+            .args([
+                "allow",
+                "write-big",
+                "--from",
+                "file",
+                "--select",
+                "write_text",
+                "--on",
+                &format!("root={}", out_dir.display()),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 2. Large input (>200 bytes) is compacted in default brief `--json` for `run --wait` and `record`.
+    let big_payload = "x".repeat(4096);
+    let run_out = home
+        .cmd()
+        .args(["run", "write-big", "--arg", &format!("payload={big_payload}"), "--wait", "--json"])
+        .output()
+        .unwrap();
+    // The write is held, so the run ends `held`: exit code 6.
+    assert_eq!(run_out.status.code(), Some(6), "{run_out:?}");
+    assert!(
+        !run_out.stderr.contains(&b'\r') && !run_out.stdout.contains(&b'\r'),
+        "no spinner frames allowed under --json"
+    );
+    let run_json: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert!(run_json["data"].get("effects").is_none(), "run --wait --json should default to brief: {run_json}");
+    assert_eq!(run_json["data"]["inputs"]["payload"]["bytes"], 4096, "{run_json}");
+    assert!(run_json["data"]["inputs"]["payload"]["sha256"].is_string(), "{run_json}");
+    assert!(run_out.stdout.len() < 1500, "run --wait --json should stay compact (got {} bytes)", run_out.stdout.len());
+
+    let run_id = run_json["data"]["id"].as_str().unwrap().to_string();
+    let rec_brief_out = home.cmd().args(["record", &run_id, "--json"]).output().unwrap();
+    assert!(rec_brief_out.status.success(), "{rec_brief_out:?}");
+    assert!(rec_brief_out.stdout.len() < 1500, "record --json should stay compact (got {} bytes)", rec_brief_out.stdout.len());
+
+    let rec_full = home.ok_json(&["record", &run_id, "--full", "--json"]);
+    assert!(rec_full["data"]["events"].is_array(), "{rec_full}");
+    assert_eq!(rec_full["data"]["inputs"]["payload"], big_payload);
+
+    // Human `record --brief` should not print a stray `null` for petitions.
+    let rec_human = home.cmd().args(["record", &run_id, "--brief"]).output().unwrap();
+    let rec_human_str = String::from_utf8_lossy(&rec_human.stdout);
+    assert!(!rec_human_str.contains("file.write_text null"), "stray null in record --brief:\n{rec_human_str}");
+
+    // 3. `petition deny --json` omits the 4 KB `arguments` payload.
+    let pid = run_json["data"]["petitions"][0]["id"].as_str().unwrap().to_string();
+    let deny_out = home.cmd().args(["petition", "deny", &pid, "--json"]).output().unwrap();
+    assert!(deny_out.status.success(), "{deny_out:?}");
+    let deny_json: Value = serde_json::from_slice(&deny_out.stdout).unwrap();
+    assert_eq!(deny_json["data"]["decided"][0]["status"], "denied", "{deny_json}");
+    assert!(deny_json["data"]["decided"][0].get("arguments").is_none(), "deny --json should omit write arguments: {deny_json}");
+    assert!(deny_out.stdout.len() < 500, "petition deny --json should stay compact (got {} bytes)", deny_out.stdout.len());
+
+    // 4. `petition permit --json` returns digest + bytes without echoing `arguments`.
+    let run2 = home.held_json(&["run", "write-big", "--arg", &format!("payload={big_payload}"), "--wait", "--json"]);
+    let pid2 = run2["data"]["petitions"][0]["id"].as_str().unwrap().to_string();
+    let permit_out = home.cmd().args(["petition", "permit", &pid2, "--json"]).output().unwrap();
+    assert!(permit_out.status.success(), "{permit_out:?}");
+    let permit_json: Value = serde_json::from_slice(&permit_out.stdout).unwrap();
+    assert_eq!(permit_json["data"]["decided"][0]["status"], "applied", "{permit_json}");
+    assert!(permit_json["data"]["decided"][0].get("arguments").is_none(), "permit --json should omit write arguments: {permit_json}");
+    assert!(permit_json["data"]["decided"][0]["sha256"].is_string(), "{permit_json}");
+    assert_eq!(permit_json["data"]["decided"][0]["bytes"], 4096, "{permit_json}");
+    assert!(permit_out.stdout.len() < 600, "petition permit --json should stay compact (got {} bytes)", permit_out.stdout.len());
+}
+
+#[test]
+fn ax_p2_self_discovery_and_diagnostics() {
+    let home = CliHome::new("summonr-ax-p2");
+
+    // 1. `summonr help ritual` + top-level `--help` mentions `--home` and `help ritual`.
+    let help_ritual = home.ok_json(&["help", "ritual", "--json"]);
+    assert_eq!(help_ritual["data"]["topic"], "ritual", "{help_ritual}");
+    assert!(
+        help_ritual["data"]["template"].as_str().unwrap().contains("language_version: 1"),
+        "{help_ritual}"
+    );
+    let top_help = Command::new(env!("CARGO_BIN_EXE_summonr")).arg("--help").output().unwrap();
+    let top_help_str = String::from_utf8_lossy(&top_help.stdout);
+    assert!(top_help_str.contains("--home PATH"), "{top_help_str}");
+    assert!(top_help_str.contains("help ritual"), "{top_help_str}");
+
+    // 2. `summonr tools <reagent|reagent.tool> --json` returns filtered tools + input/output JSON Schemas.
+    let file_list = home.ok_json(&["tools", "file.list", "--json"]);
+    let arr = file_list["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{file_list}");
+    assert_eq!(arr[0]["reagent"], "file");
+    assert_eq!(arr[0]["tool"], "list");
+    assert!(arr[0]["input_schema"]["properties"]["root"].is_object(), "{file_list}");
+    assert!(arr[0]["output_schema"]["properties"]["entries"]["items"]["properties"]["name"].is_object(), "{file_list}");
+
+    let bad_tool = home.cmd().args(["tools", "file.nope", "--json"]).output().unwrap();
+    assert_eq!(bad_tool.status.code(), Some(3), "{bad_tool:?}");
+
+    // 3. Compile diagnostics: known fields on object-vs-list mismatch, did-you-mean on unknown tool,
+    //    and deduplicated unbound reagent error naming `requires:`.
+    let bad_each = home.join("bad-each.yaml");
+    std::fs::write(
+        &bad_each,
+        r#"ritual: bad-each
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {root: "/tmp"}
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {root: "/tmp", path: "."}
+  - id: loop
+    each: entry in steps.ls.output
+    steps:
+      - id: noop
+        operation: data.trim
+        arguments: {text: "a"}
+return:
+  ok: true
+"#,
+    )
+    .unwrap();
+    let each_err = home.cmd().args(["compile", bad_each.to_str().unwrap(), "--json"]).output().unwrap();
+    assert_eq!(each_err.status.code(), Some(2));
+    let each_err_str = String::from_utf8_lossy(&each_err.stdout);
+    assert!(each_err_str.contains("known fields: entries"), "{each_err_str}");
+
+    let bad_data = home.join("bad-data.yaml");
+    std::fs::write(
+        &bad_data,
+        r#"ritual: bad-data
+language_version: 1
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - id: j
+    operation: data.to_json
+    arguments: {value: "hi"}
+return:
+  j: "${steps.j.output}"
+"#,
+    )
+    .unwrap();
+    let data_err = home.cmd().args(["compile", bad_data.to_str().unwrap(), "--json"]).output().unwrap();
+    let data_err_str = String::from_utf8_lossy(&data_err.stdout);
+    assert!(data_err_str.contains("did you mean `data.canonical_json`"), "{data_err_str}");
+
+    let unbound = home.join("unbound.yaml");
+    std::fs::write(
+        &unbound,
+        r#"ritual: unbound
+language_version: 1
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: a
+    operation: file.list
+    arguments: {root: "/tmp", path: "."}
+  - id: b
+    operation: file.read_text
+    arguments: {root: "/tmp", path: "x.txt"}
+return:
+  ok: true
+"#,
+    )
+    .unwrap();
+    let unbound_err = home.cmd().args(["compile", unbound.to_str().unwrap(), "--json"]).output().unwrap();
+    let unbound_json: Value = serde_json::from_slice(&unbound_err.stdout).unwrap();
+    let diags = unbound_json["data"]["diagnostics"].as_array().unwrap();
+    let unbound_msgs: Vec<&str> = diags
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .filter(|m| m.contains("not bound under `reagents`"))
+        .collect();
+    assert_eq!(unbound_msgs.len(), 1, "unbound reagent error should not repeat per step: {unbound_json}");
+    assert!(unbound_msgs[0].contains("requires:"), "{unbound_json}");
+
+    // 4. `grant_commands` groups same-root actions with `--select` and preserves `--home`.
+    let data_dir = home.join("inbox");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let root = data_dir.display().to_string();
+    let two_reads = home.join("two-reads.yaml");
+    std::fs::write(
+        &two_reads,
+        format!(
+            r#"ritual: two-reads
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+  - reagent: file
+    action: read_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: ""}}
+return:
+  entries: "${{steps.ls.output.entries}}"
+"#
+        ),
+    )
+    .unwrap();
+    assert!(home.cmd().args(["inscribe", two_reads.to_str().unwrap()]).output().unwrap().status.success());
+    let home_dir = home.join("").display().to_string();
+    let ungranted = Command::new(env!("CARGO_BIN_EXE_summonr"))
+        .args(["--home", &home_dir, "run", "two-reads", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ungranted.status.code(), Some(4), "{ungranted:?}");
+    let ungranted_json: Value = serde_json::from_slice(&ungranted.stdout).unwrap();
+    let cmds = ungranted_json["data"]["grant_commands"].as_array().unwrap();
+    assert_eq!(cmds.len(), 1, "same-root actions should be grouped into one allow command: {ungranted_json}");
+    let cmd_str = cmds[0].as_str().unwrap();
+    assert!(cmd_str.contains("--home "), "grant_commands must preserve --home: {cmd_str}");
+    assert!(cmd_str.contains("--select list,read_text"), "grant_commands should group --select: {cmd_str}");
+
+    // 5. `verify <run-id>` gives a clear hint instead of raw os error 2.
+    let bad_verify = home.cmd().args(["verify", "s-12345", "--json"]).output().unwrap();
+    assert_eq!(bad_verify.status.code(), Some(2), "{bad_verify:?}");
+    let bad_verify_str = String::from_utf8_lossy(&bad_verify.stdout);
+    assert!(bad_verify_str.contains("looks like a run or petition ID"), "{bad_verify_str}");
+}
+
+#[test]
+fn ax_p0_and_p3_held_outcome_receipts_abstain_guard_and_approval_ux() {
+    let home = CliHome::new("summonr-ax-p0-p3");
+    let out_dir = home.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.display().to_string();
+
+    // 1. P0-B: `abstain_if` inside `each` flowing unfiltered into a write warns at compile time.
+    let leaky = home.join("leaky.yaml");
+    std::fs::write(
+        &leaky,
+        format!(
+            r#"ritual: leaky
+language_version: 1
+inputs:
+  msgs: {{type: list}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 5, tool_calls: 10}}
+steps:
+  - id: triaged
+    each: msg in inputs.msgs
+    steps:
+      - id: classify
+        model:
+          name: mock/keyword
+          prompt: "${{msg}}"
+          schema:
+            type: object
+            required: [label]
+            additionalProperties: false
+            properties:
+              label: {{type: string}}
+          abstain_if: 'output.label == "spam"'
+    keep: [classify]
+  - id: json_out
+    operation: data.canonical_json
+    arguments: {{value: "${{steps.triaged.output}}"}}
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: out.json
+      text: "${{steps.json_out.output}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+    let leaky_compiled = home.ok_json(&["compile", leaky.to_str().unwrap(), "--json"]);
+    let warns = leaky_compiled["warnings"].as_array().unwrap();
+    assert!(
+        warns.iter().any(|w| w.as_str().unwrap_or("").contains("abstain_if") && w.as_str().unwrap_or("").contains("status")),
+        "expected abstain_if leak warning, got: {leaky_compiled}"
+    );
+
+    // Filtering by `status == "returned"` clears the warning.
+    let filtered = home.join("filtered.yaml");
+    std::fs::write(
+        &filtered,
+        format!(
+            r#"ritual: filtered
+language_version: 1
+inputs:
+  msgs: {{type: list}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 5, tool_calls: 10}}
+steps:
+  - id: triaged
+    each: msg in inputs.msgs
+    steps:
+      - id: classify
+        model:
+          name: mock/keyword
+          prompt: "${{msg}}"
+          schema:
+            type: object
+            required: [label]
+            additionalProperties: false
+            properties:
+              label: {{type: string}}
+          abstain_if: 'output.label == "spam"'
+    keep: [classify]
+  - id: clean
+    operation: data.filter
+    arguments:
+      values: "${{steps.triaged.output}}"
+      predicate: 'item.status == "returned"'
+  - id: json_out
+    operation: data.canonical_json
+    arguments: {{value: "${{steps.clean.output}}"}}
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: out.json
+      text: "${{steps.json_out.output}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+    let filtered_compiled = home.ok_json(&["compile", filtered.to_str().unwrap(), "--json"]);
+    assert!(
+        !filtered_compiled["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("abstain_if")),
+        "status filter should clear abstain_if leak warning: {filtered_compiled}"
+    );
+
+    // 2. P0-A + P0-C + P3-B: held run outcome, item counts, approval list UX, and linked petition receipts.
+    let batch = home.join("batch.yaml");
+    std::fs::write(
+        &batch,
+        format!(
+            r#"ritual: batch-write
+language_version: 1
+model: mock/keyword
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: items
+    each: x in ["a", "b"]
+    steps:
+      - id: trim
+        operation: data.trim
+        arguments: {{text: "${{x}}"}}
+    keep: [trim]
+  - id: file_count
+    operation: data.count
+    arguments: {{value: "${{steps.items.output}}"}}
+  - id: save
+    operation: file.write_text
+    hold: true
+    arguments:
+      root: "{root}"
+      path: batch.txt
+      text: "hello ${{steps.file_count.output}}"
+return:
+  held: "${{steps.save.output.held}}"
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", batch.to_str().unwrap(), "--json"]);
+    assert!(
+        home.cmd()
+            .args([
+                "allow",
+                "batch-write",
+                "--from",
+                "file",
+                "--select",
+                "write_text",
+                "--on",
+                &format!("root={root}"),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let run = home.held_json(&["run", "batch-write", "--wait", "--json"]);
+    assert_eq!(run["outcome"], "held", "held run should surface outcome=held: {run}");
+    assert_eq!(run["data"]["items"], json!({"returned": 2, "abstained": 0, "failed": 0}), "{run}");
+    let run_id = run["data"]["id"].as_str().unwrap().to_string();
+    let pid = run["data"]["petitions"][0]["id"].as_str().unwrap().to_string();
+
+    // P3-B: `approval list` renders `file_count: 2` (not bare `2`) and `new file` (not `bound to missing`).
+    let list_out = home.cmd().args(["approval", "list"]).output().unwrap();
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_str.contains("file_count: 2"), "expected labeled because key: {list_str}");
+    assert!(list_str.contains("bound to new file"), "expected friendly new-file binding: {list_str}");
+
+    // Permit the held write and verify P0-C linked petition receipts.
+    assert!(home.cmd().args(["petition", "permit", &pid]).output().unwrap().status.success());
+
+    let receipt = home.ok_json(&["receipt", &run_id, "--json"]);
+    assert!(receipt["data"]["body_parsed"].is_object(), "expected body_parsed: {receipt}");
+    assert!(receipt["data"]["link_parsed"].is_object(), "expected link_parsed: {receipt}");
+    let pet_receipts = receipt["data"]["petition_receipts"].as_array().expect("expected linked petition_receipts");
+    assert_eq!(pet_receipts.len(), 1, "{receipt}");
+    assert_eq!(pet_receipts[0]["petition"], pid);
+    assert_eq!(pet_receipts[0]["status"], "applied");
+    assert_eq!(pet_receipts[0]["verifies"], true);
+    assert!(pet_receipts[0]["sha256"].is_string(), "{receipt}");
+
+    // Direct `receipt <p-id> --json` works too.
+    let pet_direct = home.ok_json(&["receipt", &pid, "--json"]);
+    assert_eq!(pet_direct["data"]["verifies"], true, "{pet_direct}");
+    assert_eq!(pet_direct["data"]["body_parsed"]["petition"], pid, "{pet_direct}");
+}
+
+#[test]
+fn ax_p3_each_values_and_fast_save_confirm() {
+    let home = CliHome::new("summonr-ax-p3");
+    let data_dir = home.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let root = data_dir.display().to_string();
+    std::fs::write(data_dir.join("a.txt"), "  alpha  ").unwrap();
+
+    // 1. P3-A: `steps.<each>.values` returns unwrapped kept outputs for `returned` items only.
+    let r_path = home.join("each-values.yaml");
+    std::fs::write(
+        &r_path,
+        format!(
+            r#"ritual: each-values
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: ""}}
+  - id: items
+    each: x in ["  alpha  ", "  beta  "]
+    steps:
+      - id: cleaned
+        operation: data.trim
+        arguments: {{text: "${{x}}"}}
+    keep: [cleaned]
+return:
+  unwrapped: "${{steps.items.values}}"
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["save", r_path.to_str().unwrap(), "--json"]);
+    assert!(
+        home.cmd()
+            .args(["allow", "each-values", "--from", "file", "--select", "list", "--on", &format!("root={root}")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let run1 = home.ok_json(&["run", "each-values", "--wait", "--json"]);
+    assert_eq!(
+        run1["data"]["result"]["unwrapped"],
+        json!([{"cleaned": "alpha"}, {"cleaned": "beta"}]),
+        "steps.<each>.values must unwrap runtime envelopes: {run1}"
+    );
+
+    // 2. P3-C: `save --replace --confirm` auto-confirms paused grants when authority did not widen.
+    std::fs::write(
+        &r_path,
+        format!(
+            r#"ritual: each-values
+language_version: 1
+description: updated pure description only
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: ""}}
+  - id: items
+    each: x in ["  gamma  "]
+    steps:
+      - id: cleaned
+        operation: data.trim
+        arguments: {{text: "${{x}}"}}
+    keep: [cleaned]
+return:
+  unwrapped: "${{steps.items.values}}"
+"#
+        ),
+    )
+    .unwrap();
+    let saved = home.ok_json(&["save", r_path.to_str().unwrap(), "--replace", "--confirm", "--json"]);
+    assert!(
+        saved["data"]["grants_confirmed"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected unchanged-authority edit to auto-confirm: {saved}"
+    );
+    let run2 = home.ok_json(&["run", "each-values", "--wait", "--json"]);
+    assert_eq!(run2["data"]["result"]["unwrapped"], json!([{"cleaned": "gamma"}]), "{run2}");
+
+    // 3. P3-C safety: adding a new effect refuses auto-confirm and returns `grants_pending_confirm`.
+    std::fs::write(
+        &r_path,
+        format!(
+            r#"ritual: each-values
+language_version: 1
+requires:
+  - reagent: file
+    action: list
+    on: {{root: "{root}"}}
+  - reagent: file
+    action: read_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - id: ls
+    operation: file.list
+    arguments: {{root: "{root}", path: ""}}
+  - id: rd
+    operation: file.read_text
+    arguments: {{root: "{root}", path: "a.txt"}}
+return:
+  text: "${{steps.rd.output.text}}"
+"#
+        ),
+    )
+    .unwrap();
+    let widened = home.ok_json(&["save", r_path.to_str().unwrap(), "--replace", "--confirm", "--json"]);
+    assert!(
+        widened["data"].get("grants_confirmed").is_none(),
+        "widened authority must NOT auto-confirm: {widened}"
+    );
+    assert!(
+        widened["data"]["grants_pending_confirm"].as_str().is_some(),
+        "widened authority should return confirm command: {widened}"
+    );
+}
+
+#[test]
+fn match_and_quantifiers_semantics_and_ward_isolation() {
+    let home = CliHome::new("summonr-match-quant");
+    let out_dir = home.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let root = out_dir.display().to_string();
+
+    // 1. Quantifiers `all(...)` and `any(...)` + `match:` with literal cases and `else`.
+    let good = home.join("route-and-quant.yaml");
+    std::fs::write(
+        &good,
+        format!(
+            r#"ritual: route-and-quant
+language_version: 1
+inputs:
+  files: {{type: list}}
+  matter: {{type: string}}
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 10}}
+steps:
+  - if: 'all(f in inputs.files: f.bytes < 8000)'
+    then:
+      - id: small_ok
+        operation: data.value
+        arguments: {{value: true}}
+    else:
+      - id: small_no
+        operation: data.value
+        arguments: {{value: false}}
+  - id: small_res
+    operation: data.coalesce
+    arguments: {{values: ["${{steps.small_ok.output}}", "${{steps.small_no.output}}"]}}
+  - if: 'any(f in inputs.files: starts_with(f.path, "/srv"))'
+    then:
+      - id: has_srv
+        operation: data.value
+        arguments: {{value: true}}
+    else:
+      - id: no_srv
+        operation: data.value
+        arguments: {{value: false}}
+  - id: srv_res
+    operation: data.coalesce
+    arguments: {{values: ["${{steps.has_srv.output}}", "${{steps.no_srv.output}}"]}}
+  - match: inputs.matter
+    cases:
+      ho-2026-014-kestrel-lease:
+        - id: kestrel
+          operation: data.value
+          arguments: {{value: "kestrel-selected"}}
+      ho-2026-021-bramble-estate:
+        - id: bramble
+          operation: data.value
+          arguments: {{value: "bramble-selected"}}
+    else:
+      - id: fallback_case
+        operation: data.value
+        arguments: {{value: "other-selected"}}
+  - id: chosen
+    operation: data.coalesce
+    arguments:
+      values:
+        - "${{steps.kestrel.output}}"
+        - "${{steps.bramble.output}}"
+        - "${{steps.fallback_case.output}}"
+return:
+  small_ok: "${{steps.small_res.output}}"
+  has_srv: "${{steps.srv_res.output}}"
+  chosen: "${{steps.chosen.output}}"
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["save", good.to_str().unwrap(), "--json"]);
+    assert!(
+        home.cmd()
+            .args(["allow", "route-and-quant", "--from", "file", "--select", "write_text", "--on", &format!("root={root}")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let r1 = home.ok_json(&[
+        "run",
+        "route-and-quant",
+        "--arg",
+        r#"files=[{"path":"/srv/a.md","bytes":1200},{"path":"/tmp/b.md","bytes":4000}]"#,
+        "--arg",
+        "matter=ho-2026-014-kestrel-lease",
+        "--wait",
+        "--json",
+    ]);
+    assert_eq!(r1["data"]["result"]["small_ok"], true, "{r1}");
+    assert_eq!(r1["data"]["result"]["has_srv"], true, "{r1}");
+    assert_eq!(r1["data"]["result"]["chosen"], "kestrel-selected", "{r1}");
+
+    let r2 = home.ok_json(&[
+        "run",
+        "route-and-quant",
+        "--arg",
+        r#"files=[{"path":"/tmp/a.md","bytes":9000}]"#,
+        "--arg",
+        "matter=unknown-matter",
+        "--wait",
+        "--json",
+    ]);
+    assert_eq!(r2["data"]["result"]["small_ok"], false, "{r2}");
+    assert_eq!(r2["data"]["result"]["has_srv"], false, "{r2}");
+    assert_eq!(r2["data"]["result"]["chosen"], "other-selected", "{r2}");
+
+    // 2. Write-target ward positive: model output chooses among literal `match` cases with literal write targets.
+    let ward_ok = home.join("ward-ok.yaml");
+    std::fs::write(
+        &ward_ok,
+        format!(
+            r#"ritual: ward-ok
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 2, tool_calls: 4}}
+steps:
+  - id: proposal
+    model:
+      name: mock/keyword
+      prompt: "pick matter"
+      schema:
+        type: object
+        required: [matter]
+        additionalProperties: false
+        properties:
+          matter: {{type: string}}
+  - match: steps.proposal.output.matter
+    cases:
+      kestrel:
+        - id: w_kestrel
+          operation: file.write_text
+          hold: true
+          arguments: {{root: "{root}", path: "kestrel.txt", text: "ok"}}
+      bramble:
+        - id: w_bramble
+          operation: file.write_text
+          hold: true
+          arguments: {{root: "{root}", path: "bramble.txt", text: "ok"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    let ok_compiled = home.ok_json(&["compile", ward_ok.to_str().unwrap(), "--json"]);
+    assert_eq!(ok_compiled["data"]["valid"], true, "{ok_compiled}");
+
+    // 3. Write-target ward negative A: model output inside a `match` case write target is REFUSED.
+    let ward_bad1 = home.join("ward-bad1.yaml");
+    std::fs::write(
+        &ward_bad1,
+        format!(
+            r#"ritual: ward-bad1
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 2, tool_calls: 4}}
+steps:
+  - id: proposal
+    model:
+      name: mock/keyword
+      prompt: "pick matter"
+      schema:
+        type: object
+        required: [matter, path]
+        additionalProperties: false
+        properties:
+          matter: {{type: string}}
+          path: {{type: string}}
+  - match: steps.proposal.output.matter
+    cases:
+      kestrel:
+        - id: w_kestrel
+          operation: file.write_text
+          hold: true
+          arguments: {{root: "{root}", path: "${{steps.proposal.output.path}}", text: "ok"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    let bad1 = home.cmd().args(["compile", ward_bad1.to_str().unwrap(), "--json"]).output().unwrap();
+    assert_eq!(bad1.status.code(), Some(2), "{bad1:?}");
+    assert!(
+        String::from_utf8_lossy(&bad1.stdout).contains("write target depends on model output"),
+        "{bad1:?}"
+    );
+
+    // 4. Write-target ward negative B: template in a `match` case key is REFUSED.
+    let ward_bad2 = home.join("ward-bad2.yaml");
+    std::fs::write(
+        &ward_bad2,
+        r#"ritual: ward-bad2
+language_version: 1
+inputs:
+  x: {type: string}
+mana: {requests: 0, tool_calls: 2}
+steps:
+  - match: inputs.x
+    cases:
+      "${inputs.x}":
+        - id: a
+          operation: data.value
+          arguments: {value: 1}
+return:
+  ok: true
+"#,
+    )
+    .unwrap();
+    let bad2 = home.cmd().args(["compile", ward_bad2.to_str().unwrap(), "--json"]).output().unwrap();
+    assert_eq!(bad2.status.code(), Some(2), "{bad2:?}");
+    assert!(
+        String::from_utf8_lossy(&bad2.stdout).contains("must be a literal"),
+        "{bad2:?}"
+    );
+
+    // 5. `each` `keep:` may name a step inside a `match` case branch.
+    let keep_match = home.join("keep-match.yaml");
+    std::fs::write(
+        &keep_match,
+        r#"ritual: keep-match
+language_version: 1
+mana: {requests: 0, tool_calls: 10, items: 10}
+steps:
+  - id: loop1
+    each: x in ["a", "b"]
+    keep: [picked_a]
+    steps:
+      - match: x
+        cases:
+          a:
+            - id: picked_a
+              operation: data.value
+              arguments: {value: 1}
+        else:
+          - id: picked_else
+            operation: data.value
+            arguments: {value: 2}
+return:
+  rows: "${steps.loop1.output}"
+"#,
+    )
+    .unwrap();
+    let keep_compiled = home.ok_json(&["compile", keep_match.to_str().unwrap(), "--json"]);
+    assert_eq!(keep_compiled["data"]["valid"], true, "{keep_compiled}");
+
+    // 6. Adversarial regression (hold: model floor): a model-driven `match` that fails
+    // inside `each` (`on_failure: continue`) with an empty case branch must still taint
+    // the loop result so a downstream `hold: model` write is held rather than applied.
+    let floor_yaml = home.join("match-floor-each.yaml");
+    std::fs::write(
+        &floor_yaml,
+        format!(
+            r#"ritual: match-floor-each
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 2, tool_calls: 10, items: 10}}
+steps:
+  - id: m
+    model:
+      name: mock/keyword
+      prompt: "return list"
+      schema:
+        type: object
+        required: [items]
+        additionalProperties: false
+        properties:
+          items: {{type: array, items: {{type: string}}}}
+  - id: loop1
+    each: x in ["one"]
+    on_failure: continue
+    steps:
+      - match: steps.m.output.items.99
+        cases:
+          ok: []
+  - if: steps.loop1.output.0.status == "failed"
+    then:
+      - id: w
+        operation: file.write_text
+        arguments: {{root: "{root}", path: "laundered.txt", text: "should-be-held"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", floor_yaml.to_str().unwrap(), "--json"]);
+    home.ok_json(&[
+        "allow",
+        "match-floor-each",
+        "--from",
+        "file",
+        "--select",
+        "write_text",
+        "--on",
+        &format!("root={root}"),
+        "--json",
+    ]);
+    let floor_out = home
+        .cmd()
+        .args(["run", "match-floor-each", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(floor_out.status.code(), Some(6), "{floor_out:?}");
+    let floor_run: serde_json::Value =
+        serde_json::from_slice(&floor_out.stdout).expect("valid json");
+    assert_eq!(floor_run["outcome"], "held", "{floor_run}");
+    assert_eq!(
+        floor_run["data"]["petitions"][0]["status"], "pending",
+        "{floor_run}"
+    );
+    assert!(
+        !std::path::Path::new(&root).join("laundered.txt").exists(),
+        "hold: model write must not execute unheld after model-driven match failure"
+    );
+}
+
+#[test]
+fn scry_exports_single_run_and_ensemble_as_scry_trace_v1() {
+    let home = CliHome::new("summonr-scry-export");
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let root = work.to_str().unwrap();
+
+    // 1. Clean returning ritual -> scry-trace/1 with status "proved" and a Qed node.
+    let pure_yaml = home.join("pure-scry.yaml");
+    std::fs::write(
+        &pure_yaml,
+        r#"ritual: pure-scry
+language_version: 1
+mana: {requests: 0, tool_calls: 4}
+steps:
+  - id: v
+    operation: data.value
+    arguments: {value: "ok"}
+return:
+  v: "${steps.v.output}"
+"#,
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", pure_yaml.to_str().unwrap(), "--json"]);
+    let pure_run = home.ok_json(&["run", "pure-scry", "--wait", "--json"]);
+    let pure_id = pure_run["data"]["id"].as_str().unwrap().to_string();
+
+    // Stdout mode (`summonr scry last`).
+    let stdout_out = home.cmd().args(["scry", "last"]).output().unwrap();
+    assert!(stdout_out.status.success(), "{stdout_out:?}");
+    let trace: serde_json::Value =
+        serde_json::from_slice(&stdout_out.stdout).expect("scry-trace/1 JSON");
+    assert_eq!(trace["format"], "scry-trace/1", "{trace}");
+    assert_eq!(trace["status"], "proved", "{trace}");
+    assert!(
+        trace["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "Qed"),
+        "{trace}"
+    );
+
+    // 2. Held ritual -> scry-trace/1 with status "held" and a Hole node.
+    let held_yaml = home.join("held-scry.yaml");
+    std::fs::write(
+        &held_yaml,
+        format!(
+            r#"ritual: held-scry
+language_version: 1
+requires:
+  - reagent: file
+    action: write_text
+    on: {{root: "{root}"}}
+mana: {{requests: 0, tool_calls: 4}}
+steps:
+  - id: w
+    operation: file.write_text
+    hold: true
+    arguments: {{root: "{root}", path: "out.txt", text: "hi"}}
+return:
+  ok: true
+"#
+        ),
+    )
+    .unwrap();
+    home.ok_json(&["inscribe", held_yaml.to_str().unwrap(), "--json"]);
+    home.ok_json(&[
+        "allow",
+        "held-scry",
+        "--from",
+        "file",
+        "--select",
+        "write_text",
+        "--on",
+        &format!("root={root}"),
+        "--json",
+    ]);
+    let held_out = home
+        .cmd()
+        .args(["run", "held-scry", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(held_out.status.code(), Some(6), "{held_out:?}");
+    let held_run: serde_json::Value = serde_json::from_slice(&held_out.stdout).unwrap();
+    let held_id = held_run["data"]["id"].as_str().unwrap().to_string();
+
+    // File output mode using plain alias `view`.
+    let out_file = home.join("held.scry-trace.json");
+    let wrote = home.ok_json(&[
+        "view",
+        &held_id,
+        "--out",
+        out_file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(wrote["data"]["format"], "scry-trace/1", "{wrote}");
+    assert_eq!(wrote["data"]["status"], "held", "{wrote}");
+    let held_trace: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert!(
+        held_trace["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "Hole"),
+        "{held_trace}"
+    );
+
+    // 3. Ensemble directory export (`summonr scry --out DIR --limit 10`).
+    let ens_dir = home.join("ensemble");
+    let ens = home.ok_json(&[
+        "scry",
+        "--out",
+        ens_dir.to_str().unwrap(),
+        "--limit",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(ens["data"]["count"], 2, "{ens}");
+    assert!(ens_dir.join(format!("{pure_id}.scry-trace.json")).exists());
+    assert!(ens_dir.join(format!("{held_id}.scry-trace.json")).exists());
 }

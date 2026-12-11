@@ -300,7 +300,7 @@ return:
     )
     .unwrap();
     let ended = h.run(json!({"target": "held-pooled"}));
-    assert_eq!(ended["outcome"], "returned", "{ended}");
+    assert_eq!(ended["outcome"], "held", "{ended}");
     // 1 held petition => $0.50 = 500_000 microusd shadow cost.
     assert_eq!(ended["shadow_cost_microusd"], 500_000, "{ended}");
     let real_cost = ended["cost_microusd"].as_u64().unwrap();

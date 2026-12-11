@@ -54,6 +54,9 @@ pub enum Fail {
     /// An effect was attempted but the runtime did not observe the expected
     /// state afterward.
     Unverified(String),
+    /// A step would have read output that an abstention withheld. Never
+    /// retried and never handed to a fallback: the frame it is in ends.
+    Withheld(String),
 }
 
 impl Fail {
@@ -62,7 +65,7 @@ impl Fail {
             Fail::Exhausted(_) => Outcome::Exhausted,
             Fail::Cancelled => Outcome::Cancelled,
             Fail::Invalid(_) => Outcome::Invalid,
-            Fail::Denied(_) | Fail::Failed(_) | Fail::Stale { .. } => Outcome::Failed,
+            Fail::Denied(_) | Fail::Failed(_) | Fail::Stale { .. } | Fail::Withheld(_) => Outcome::Failed,
             Fail::Unverified(_) => Outcome::Unverified,
         }
     }
@@ -73,7 +76,7 @@ impl Fail {
             Fail::Cancelled => "cancelled by a caller".into(),
             Fail::Invalid(m) => format!("invalid output: {m}"),
             Fail::Denied(m) => format!("not authorized: {m}"),
-            Fail::Failed(m) => m.clone(),
+            Fail::Failed(m) | Fail::Withheld(m) => m.clone(),
             Fail::Stale { message, .. } => message.clone(),
             Fail::Unverified(m) => format!("not verified: {m}"),
         }

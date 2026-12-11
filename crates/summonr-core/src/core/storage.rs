@@ -723,7 +723,21 @@ impl Core {
         let rows = query.query_map(params![id], |r| {
             Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"operation":r.get::<_,String>(2)?}))
         })?;
-        value["petitions"] = Value::Array(rows.collect::<Result<Vec<_>, _>>()?);
+        let petitions = rows.collect::<Result<Vec<_>, _>>()?;
+        // So an outcome of `held` hides nothing: whether the run abstained
+        // as well, and which petitions still wait.
+        let held: Vec<Value> = petitions.iter().filter(|p| p["status"] == "pending").map(|p| p["id"].clone()).collect();
+        value["held"] = Value::Array(held);
+        let abstained_under_held: bool = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE summon=?1 AND kind='outcome.held' AND json_extract(data, '$.under')='abstained'",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        value["abstained"] = json!(value["outcome"] == "abstained" || abstained_under_held);
+        value["petitions"] = Value::Array(petitions);
         let mut warnings = Self::admission_warnings_from(&db, id);
         if let Some(list) = warnings.as_array_mut() {
             list.extend(Self::failed_item_warnings(&db, id)?);
@@ -735,6 +749,31 @@ impl Core {
         let fences = Self::fences_for_conn(&db, id)?;
         if !fences.is_empty() {
             value["fences"] = Value::Array(fences);
+        }
+        let mut q = db.prepare(
+            "SELECT json_extract(data, '$.status'), COUNT(*) FROM events WHERE summon = ?1 AND kind = 'item' GROUP BY 1",
+        )?;
+        let item_rows: Vec<(Option<String>, u64)> = q
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        if !item_rows.is_empty() {
+            let mut returned = 0u64;
+            let mut abstained = 0u64;
+            let mut failed = 0u64;
+            for (st, cnt) in item_rows {
+                match st.as_deref() {
+                    Some("returned") => returned += cnt,
+                    Some("abstained") => abstained += cnt,
+                    Some(_) => failed += cnt,
+                    None => {}
+                }
+            }
+            value["items"] = json!({
+                "returned": returned,
+                "abstained": abstained,
+                "failed": failed,
+            });
         }
         Ok(value)
     }

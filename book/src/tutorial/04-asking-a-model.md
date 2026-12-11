@@ -16,7 +16,7 @@ See [Schemas and abstention](../language/schemas.md) and [Outcomes and exit code
 > 2. **MCP-only:** call `compile_ritual` and `propose_ritual`, wait for me to run `proposal accept`, then call `run_ritual` (`name: "morning-brief"`) on both notes below. **Separate-user shell:** run `summonr compile` and hand me the file to `inscribe --replace` and `run`.
 > 3. Test both cases (adding `--model <provider>/<model>` if using a provider other than Ollama):
 >    - `"Production database root partition is at 96% and backups just failed."` → expect `outcome: "returned"`, `priority: "urgent"`.
->    - `"Remember the thing from Tuesday?"` → expect `outcome: "abstained"`, `priority: "abstain"`.
+>    - `"Remember the thing from Tuesday?"` → expect `outcome: "abstained"` and a withheld result (`{"withheld": true}`): an abstention returns no data.
 > 4. Report both outcomes, reasons, and token counts back to me.
 
 ## What the ritual and commands look like
@@ -70,8 +70,7 @@ $ summonr run morning-brief --arg note="Production database root partition is at
 
 $ summonr run morning-brief --arg note="Remember the thing from Tuesday?" --wait
 {
-  "priority": "abstain",
-  "reason": "The note is too vague and lacks context to determine if it refers to a critical issue or routine work."
+  "withheld": true
 }
 * ELEGY KEPT SILENCE (abstained) · 00:00 · 1 request · 111 tokens
   release    gemma/local-worker: not applicable (stateless HTTP backend)
@@ -83,6 +82,6 @@ No authority decision is needed yet: `morning-brief` still holds zero tool grant
 
 ## Checkpoint
 
-Verify that the clear outage note ends `returned` (`priority: "urgent"`) and the vague note ends `abstained` (`ELEGY KEPT SILENCE`, exit `0`), both using one request.
+Verify that the clear outage note ends `returned` (`priority: "urgent"`) and the vague note ends `abstained` (`ELEGY KEPT SILENCE`, exit `0`) with the result `{"withheld": true}`, both using one request. What the model said when it abstained stays in the run record: `summonr record ID` shows it to you, and to no other caller.
 
 *(To unit-test ritual branching offline without hitting a model server, see [Chapter 8: Testing](08-testing.md).)* Next, see how hard per-run ceilings stop runaway batches in [Chapter 5: Mana](05-mana.md).

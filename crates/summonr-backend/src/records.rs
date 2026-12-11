@@ -215,6 +215,10 @@ pub struct Petition {
     /// Why this petition was held: any subset of `["floor", "step", "pact_caller"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_by: Vec<String>,
+    /// SHA-256 digests of read-evidence files observed before this write was held.
+    /// Re-verified immediately before `permit` applies the write to close non-monotonic TOCTOU.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub evidence_digests: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(test)]

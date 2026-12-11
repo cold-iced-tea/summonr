@@ -26,10 +26,11 @@ pub(crate) fn wait_for(client: &mut Client, id: &str, op: &Op) -> Result<Value, 
         client.tether(id)?;
     }
     use std::io::{IsTerminal, Write};
-    // Progress goes to stderr, and only to a terminal, so stdout (and
-    // `--json`) carries nothing but the result.
-    if !std::io::stderr().is_terminal() {
-        return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": op.brief}));
+    let brief = op.brief || (op.json && !op.full);
+    // Progress goes to stderr, and only to a terminal when not emitting `--json`,
+    // so JSON output never mixes with `\r` spinner frames even under a PTY.
+    if op.json || !std::io::stderr().is_terminal() {
+        return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": brief}));
     }
     let clear = || {
         eprint!("\r\x1b[2K");
@@ -44,9 +45,9 @@ pub(crate) fn wait_for(client: &mut Client, id: &str, op: &Op) -> Result<Value, 
         if d["status"] == "ended" {
             clear();
             if op.json {
-                return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": op.brief}));
+                return client.call("wait", json!({"summon": id, "timeout_ms": timeout, "brief": brief}));
             }
-            if op.brief {
+            if brief {
                 return client.call("get", json!({"summon": id, "brief": true}));
             }
             return Ok(d);
@@ -129,7 +130,7 @@ pub(crate) fn progress_line(root: &Value, tree: Option<&[Value]>, elapsed_ms: i6
         if !tree.is_empty() {
             let failed = tree
                 .iter()
-                .filter(|r| r["status"] == "ended" && !matches!(r["outcome"].as_str(), Some("returned" | "abstained")))
+                .filter(|r| r["status"] == "ended" && !matches!(r["outcome"].as_str(), Some("returned" | "abstained" | "held")))
                 .count();
             let children = count(tree.len() as u64, "child", "children");
             parts.push(if failed == 0 { children } else { format!("{children}, {failed} failed") });
@@ -375,9 +376,28 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 println!("{line}");
             }
         }),
+        Some("show") => {
+            let res = op
+                .positionals
+                .get(1)
+                .cloned()
+                .ok_or_else(|| crate::syntax_at(1, "name the petition ID: petition show ID"))
+                .and_then(|id| {
+                    let all = client.call("petitions", json!({"status": "all"}))?;
+                    all.as_array()
+                        .and_then(|list| list.iter().find(|p| s(p, "id") == id).cloned())
+                        .ok_or_else(|| RpcErr::not_found(format!("no petition `{id}`")))
+                });
+            finish(res, op.json, |d| {
+                for line in petition_list_lines(&json!([d])) {
+                    println!("{line}");
+                }
+            })
+        }
         Some(verb @ ("permit" | "deny")) => {
             let ids: Vec<&String> = op.positionals.iter().skip(1).collect();
-            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound, "through": op.through}));
+            let res = client.call("petition_decide", json!({"permit": verb == "permit", "ids": ids, "all": op.all, "unbound": op.unbound, "through": op.through}))
+                .map(|d| if op.json && !op.full { compact_petition_decision(d) } else { d });
             // A permitted action that failed or could not be verified is not a success;
             // a stale petition was refused because its resource changed (conflict).
             finish_with_exit(
@@ -416,7 +436,8 @@ pub(crate) fn petition(op: &Op, client: &mut Client) -> i32 {
                 .filter_map(|w| w.split_once('='))
                 .map(|(k, v)| (k.to_string(), json!(v)))
                 .collect();
-            let res = client.call("petition_decide", json!({"permit": false, "ids": ids, "correction": fields}));
+            let res = client.call("petition_decide", json!({"permit": false, "ids": ids, "correction": fields}))
+                .map(|d| if op.json && !op.full { compact_petition_decision(d) } else { d });
             finish(res, op.json, |d| {
                 for line in petition_decision_lines(d) {
                     println!("{line}");
@@ -447,12 +468,33 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
         out.push(String::new());
     }
     for p in &list {
-        let why_raw = p["because"].as_object().and_then(|b| b.values().next()).map(|v| v["reason"].as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+        let why_raw = p["because"]
+            .as_object()
+            .map(|b| {
+                b.iter()
+                    .map(|(k, v)| {
+                        let rendered = v["reason"]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string());
+                        let clipped = if rendered.len() > 140 {
+                            let end = rendered.char_indices().take_while(|(i, _)| *i <= 140).last().map(|(i, _)| i).unwrap_or(0);
+                            format!("{}…", &rendered[..end])
+                        } else {
+                            rendered
+                        };
+                        format!("{k}: {clipped}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .unwrap_or_default();
         let why = super::output::sanitize_terminal(&why_raw);
         let ritual = super::output::sanitize_terminal(&p["ritual"].to_string());
         let operation = super::output::sanitize_terminal(s(p, "operation"));
         let arguments = &p["arguments"];
-        let args_safe = super::output::sanitize_terminal(&arguments.to_string());
+        let args_raw = format_petition_arguments(s(p, "operation"), arguments);
+        let args_safe = super::output::sanitize_terminal(&args_raw);
         out.push(format!("  {}  ·  {}", bold(Ink::Bone, &super::output::sanitize_terminal(s(p, "id"))), fmt_ago(p["created"].as_i64().unwrap_or(0))));
         match s(p, "operation") {
             "authority.grant" => {
@@ -474,7 +516,12 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
         }
         match p["digest"].as_str() {
             Some(d) => {
-                out.push(format!("             {}", paint(Ink::Dim, &format!("bound to {}", super::output::sanitize_terminal(d)))));
+                let bound_label = if d == "missing" {
+                    "bound to new file (target does not exist yet)".to_string()
+                } else {
+                    format!("bound to {}", super::output::sanitize_terminal(d))
+                };
+                out.push(format!("             {}", paint(Ink::Dim, &bound_label)));
                 // Seals are for a person at a terminal, never for parsing.
                 if theme::tty() {
                     for row in theme::seal(d).into_iter().flatten() {
@@ -522,6 +569,39 @@ fn petition_list_lines(d: &Value) -> Vec<String> {
     out
 }
 
+fn format_petition_arguments(op: &str, args: &Value) -> String {
+    if matches!(op, "file.write_text" | "file.append_line") {
+        if let Some(obj) = args.as_object() {
+            let root = obj.get("root").and_then(Value::as_str).unwrap_or("");
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+            let body = obj
+                .get("text")
+                .or_else(|| obj.get("line"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let target = if root.is_empty() {
+                path.to_string()
+            } else {
+                format!("{}/{}", root.trim_end_matches('/'), path)
+            };
+            let preview = if body.len() > 160 {
+                let end = body.char_indices().take_while(|(i, _)| *i <= 160).last().map(|(i, _)| i).unwrap_or(0);
+                format!("{}…", &body[..end])
+            } else {
+                body.to_string()
+            };
+            return format!("{target} ({} bytes): {}", body.len(), preview.replace('\n', " "));
+        }
+    }
+    let raw = args.to_string();
+    if raw.len() > 240 {
+        let end = raw.char_indices().take_while(|(i, _)| *i <= 240).last().map(|(i, _)| i).unwrap_or(0);
+        format!("{}… ({} bytes)", &raw[..end], raw.len())
+    } else {
+        raw
+    }
+}
+
 fn petition_decision_lines(d: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let list = d["decided"].as_array().cloned().unwrap_or_default();
@@ -555,6 +635,44 @@ fn petition_decision_lines(d: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// Compact a `petition_decide` response for `--json` (unless `--full` is set),
+/// dropping full write `arguments` payloads while keeping id, status, digest,
+/// bytes, error, warning, and correction.
+fn compact_petition_decision(mut d: Value) -> Value {
+    if let Some(list) = d.get_mut("decided").and_then(Value::as_array_mut) {
+        for item in list.iter_mut() {
+            let mut out = serde_json::Map::new();
+            for k in ["id", "status", "operation", "decided_by"] {
+                if let Some(v) = item.get(k) {
+                    out.insert(k.to_string(), v.clone());
+                }
+            }
+            if let Some(res) = item.get("result") {
+                if let Some(sha) = res.get("sha256").or_else(|| res.get("output").and_then(|o| o.get("sha256"))) {
+                    out.insert("sha256".into(), sha.clone());
+                }
+                if let Some(bytes) = res.get("bytes").or_else(|| res.get("output").and_then(|o| o.get("bytes"))) {
+                    out.insert("bytes".into(), bytes.clone());
+                }
+                if let Some(err) = res.get("error") {
+                    out.insert("error".into(), err.clone());
+                }
+                if let Some(granted) = res.get("granted") {
+                    out.insert("granted".into(), granted.clone());
+                }
+            }
+            if let Some(w) = item.get("warning").filter(|v| !v.is_null()) {
+                out.insert("warning".into(), w.clone());
+            }
+            if let Some(c) = item.get("correction").filter(|v| !v.is_null()) {
+                out.insert("correction".into(), c.clone());
+            }
+            *item = Value::Object(out);
+        }
+    }
+    d
 }
 
 /// An owner's correction in words: `corrected by owner: classify.category="dining"`.

@@ -74,7 +74,7 @@ Asks a model for structured or text judgment in a fresh context:
 ```
 
 - **`schema_order: true`** (themed alias **`inscribed_order: true`**): opt-in preservation of `schema` property order as written (including nested objects, arrays of objects, and inlined `$defs`/`$ref`). The order is recorded in the canonical ritual definition (so it is bound by the content hash) and preserved on the wire to providers (Ollama `format`, OpenAI-compatible `response_format`, prompt-mode schemas, and `kind: command` prompts). When omitted or `false`, canonicalization sorts keys alphabetically and existing hashes are unchanged.
-- **`abstain_if`**: condition over `output.<field>`. When true, marks the step `abstained` and blocks downstream writes in that execution scope.
+- **`abstain_if`**: condition over `output.<field>`. When true (or [`unknown`](expressions.md#unknown)), marks the step `abstained`, withholds its output, and blocks downstream writes in that execution scope. See [what an abstention withholds](outcomes.md#what-an-abstention-withholds).
 - **Compile-time `requests: 0` rule:** if the ritual's own `mana.requests` is `0`, any reachable `model` step—direct, inside `if`, `each`, `fallback`, `finally`, or a pinned child ritual—is refused at `compile` time.
 
 ### 3. `ritual` (child ritual)
@@ -89,6 +89,35 @@ Iterates over a list (`each: "item in steps.list.output"` or `"item in [...]"`),
 
 Evaluates a boolean [expression](expressions.md) and runs `then:` or optional `else:` steps. Steps in an untaken branch are recorded as `skipped` with `null` output.
 
+A condition that reads the output of a step that abstained is neither true nor false: it is [`unknown`](expressions.md#unknown). An optional third branch handles that case:
+
+```yaml
+- id: route
+  if: steps.classify.output.category == "refund"
+  then: [...]
+  else: [...]
+  unknown: [...]   # classify abstained
+```
+
+A write inside `unknown:` is held for the owner. Without an `unknown:` branch the frame stops there, and `compile` refuses the ritual: add the branch, or decide the case in the condition with `if_unknown(..., false)` or `is_unknown(...)`. A test of `steps.classify.status` is never unknown.
+
+### 6. `match` (multi-way literal branch)
+
+```yaml
+- match: steps.proposal.matter
+  cases:
+    ho-2026-014-kestrel-lease:
+      - id: route
+        operation: file.write_text
+        arguments: { root: "${inputs.root}", path: "kestrel.txt", content: "..." }
+  else:
+    - fail: "unknown matter"
+```
+
+Evaluates a scalar [expression](expressions.md) (`string`, `boolean`, `number`, or `null`) and runs the matching literal entry in `cases:`, or the optional `else:` branch when no case matches. Steps in untaken branches are recorded as `skipped` with `null` output.
+
+- Case keys must be static literals (templates like `${...}` are rejected at compile time).
+- Because case keys are fixed in the ritual, a literal write target inside a `match` branch satisfies the compile-time write-target ward even when the `match` expression comes from a model step, while `hold: model` still holds any side effect whose branch selection depended on model output.
 ### Modifiers: `retry` and `fallback`
 
 - **`retry: 1..5`**: retries a failing step up to `N` times, spending from the same mana ceiling.

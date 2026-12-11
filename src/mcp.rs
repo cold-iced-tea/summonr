@@ -7,7 +7,7 @@
 //! different model, or approve held actions; those stay with the user.
 
 use crate::link::{CoreLink, LinkFactory};
-use crate::requests::MAX_PROPOSAL_DEFINITION_BYTES;
+use summonr_core::requests::MAX_PROPOSAL_DEFINITION_BYTES;
 use crate::rpc::RpcErr;
 use crate::util::Paths;
 use serde_json::{json, Value};
@@ -371,6 +371,28 @@ fn slice_utf8(s: &str, offset: usize, limit: usize) -> (usize, usize, Option<usi
     (start, total, next, &s[start..end])
 }
 
+/// A pact call's status with the writes its callee left waiting for the
+/// other side's owner: `held` lists their petition ids there.
+fn with_remote_holds(mut status: Value) -> Value {
+    // Once the call is settled or closed its holds were decided.
+    if matches!(status["state"].as_str(), Some("settled" | "accepted" | "rejected" | "closed")) {
+        return status;
+    }
+    let held: Vec<Value> = status["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["data"]["held"].as_array())
+        .flatten()
+        .map(|h| if h["petition"].is_string() { h["petition"].clone() } else { h.clone() })
+        .collect();
+    if !held.is_empty() {
+        status["held"] = json!(held);
+        status["next"] = json!("The callee's run left actions held for approval by its owner. Check again later; do not retry the call.");
+    }
+    status
+}
+
 pub fn compact(d: &Value) -> Value {
     let running = d["status"] != "ended";
     let mana_def = &d["mana"];
@@ -421,6 +443,15 @@ pub fn compact(d: &Value) -> Value {
     }
     if !d["error"].is_null() {
         out["error"] = d["error"].clone();
+    }
+    // So `held` over `abstained` hides nothing, and a loop's abstentions
+    // are visible without reading the result.
+    if !running {
+        out["abstained"] = json!(d["abstained"].as_bool().unwrap_or(false));
+        out["held"] = d["held"].as_array().map(|a| json!(a)).unwrap_or(json!([]));
+        if d["items"].is_object() {
+            out["items"] = d["items"].clone();
+        }
     }
     if !d["warnings"].is_null() {
         out["warnings"] = d["warnings"].clone();
@@ -563,7 +594,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
                 .find(|r| r["ritual"] == target)
                 .and_then(projected_ritual_tool)
             {
-                crate::schema::check(&projected["inputSchema"], args, "arguments")
+                summonr_proto::schema::check(&projected["inputSchema"], args, "arguments")
                     .map_err(RpcErr::invalid)?;
             }
         }
@@ -585,7 +616,7 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
         .iter()
         .find(|t| t["name"] == name)
         .ok_or_else(|| RpcErr::invalid(format!("unknown tool `{name}`")))?;
-    crate::schema::check(&declaration["inputSchema"], args, "arguments")
+    summonr_proto::schema::check(&declaration["inputSchema"], args, "arguments")
         .map_err(RpcErr::invalid)?;
     if let Some(target) = args["name"].as_str() {
         if !valid_ritual_name(target) {
@@ -714,11 +745,13 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             let after = args["after"].as_u64().unwrap_or(0);
             let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 200);
             let slim = args["slim"].as_bool().unwrap_or(false);
-            let mut run = client.call("get", json!({"summon": run_id}))?;
+            // As the agent, never the owner: the record an agent reads has
+            // what abstained steps said withheld.
+            let mut run = client.call("get", json!({"summon": run_id, "caller": "agent"}))?;
             let resolved = run["id"].as_str().unwrap_or(&run_id).to_string();
             let events = client.call(
                 "events",
-                json!({"summon": resolved, "after": after, "limit": limit, "slim": slim}),
+                json!({"summon": resolved, "after": after, "limit": limit, "slim": slim, "caller": "agent"}),
             )?;
             let next_after = events
                 .as_array()
@@ -778,12 +811,14 @@ fn call_tool(link: &LinkFactory, name: &str, args: &Value) -> Result<Value, RpcE
             let wait_ms = args["wait_seconds"].as_u64().unwrap_or(60).min(300) * 1000;
             let mut status = client.call("pact_call_status", json!({"pact": text("pact"), "call": started["call"], "wait_ms": wait_ms, "caller": "agent"}))?;
             status["note"] = json!("Held actions and acceptance are decided by the owner of this core (summonr petition permit/deny, summonr pact accept/reject).");
-            Ok(status)
+            Ok(with_remote_holds(status))
         }
-        "check_pact_call" => client.call(
-            "pact_call_status",
-            json!({"pact": text("pact"), "call": args["call"], "wait_ms": args["wait_seconds"].as_u64().unwrap_or(0).min(300) * 1000, "caller": "agent"}),
-        ),
+        "check_pact_call" => client
+            .call(
+                "pact_call_status",
+                json!({"pact": text("pact"), "call": args["call"], "wait_ms": args["wait_seconds"].as_u64().unwrap_or(0).min(300) * 1000, "caller": "agent"}),
+            )
+            .map(with_remote_holds),
         "compile_ritual" => {
             let compiled = client.call("compile", json!({"definition": args["definition"]}))?;
             let mut out = json!({

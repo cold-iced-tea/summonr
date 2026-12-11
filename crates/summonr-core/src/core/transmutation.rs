@@ -56,6 +56,32 @@ impl requests::Validate for TightenReq {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepDownReq {
+    ritual: String,
+    target_model: String,
+    #[serde(default)]
+    min_runs: Option<usize>,
+}
+
+impl requests::Validate for StepDownReq {
+    fn validate(&self) -> Result<(), String> {
+        if self.ritual.trim().is_empty() || self.ritual.len() > 128 {
+            return Err("ritual name must be nonempty and at most 128 bytes".into());
+        }
+        if self.target_model.trim().is_empty() || self.target_model.len() > 128 {
+            return Err("target_model must be nonempty and at most 128 bytes".into());
+        }
+        if let Some(n) = self.min_runs {
+            if n == 0 || n > MAX_MIN_RUNS {
+                return Err(format!("min_runs must be between 1 and {MAX_MIN_RUNS}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 struct ObservedStats {
     runs_sampled: usize,
     max_requests: u64,
@@ -145,7 +171,7 @@ impl Core {
             .prepare(
                 "SELECT inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended
                  FROM summons
-                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome='returned' AND parent IS NULL
+                 WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL
                  ORDER BY ended DESC, id DESC
                  LIMIT ?3",
             )
@@ -332,6 +358,23 @@ impl Core {
                 signals.push("crystallization");
             }
 
+            // Hydraulic Tributary stage: model-dependent rituals with sufficient cassette volume
+            // can step down from a frontier model to a cheaper/local model via Alchemy assay
+            // while keeping `abstain_if` / `hold` spillways intact.
+            let ready_for_step_down = exec_class == "model_dependent"
+                && stats.runs_sampled >= min_runs
+                && !model_sites.is_empty();
+            if ready_for_step_down {
+                signals.push("model_step_down");
+            }
+            let recommended_regime = if ready_for_crystallization && stats.distinct_outputs <= 2 {
+                "crystallize_to_code"
+            } else if ready_for_step_down {
+                "step_down_to_local_model"
+            } else {
+                "frontier_exploration"
+            };
+
             let held_steps = count_held_steps(&def);
             let (permitted_streak, denied_count) = if held_steps > 0 {
                 self.petition_streak(&name)?
@@ -367,6 +410,13 @@ impl Core {
                         "model_sites": model_sites,
                         "distinct_outputs": stats.distinct_outputs,
                         "deterministic_on_repeat_inputs": stats.deterministic_on_repeat_inputs,
+                    },
+                    "model_step_down": {
+                        "ready": ready_for_step_down,
+                        "current_model": def.model,
+                        "model_sites": model_sites,
+                        "has_baseline": has_baseline,
+                        "recommended_regime": recommended_regime,
                     },
                     "hold_escalation": {
                         "ready": hold_escalation_ready,
@@ -417,6 +467,54 @@ impl Core {
         def.mana = suggested;
         let definition = serde_yaml::to_string(&def)
             .map_err(|e| RpcErr::storage(format!("cannot serialize tightened definition: {e}")))?;
+        self.propose_ritual_as(
+            json!({
+                "definition": definition,
+                "revises_version": version,
+                "revises_hash": hash,
+            }),
+            None,
+        )
+    }
+
+    /// Auto-draft and queue a `model_step_down` revision proposal that swaps `ritual`'s
+    /// default model to a cheaper/local `target_model` while preserving every `abstain_if`
+    /// and `hold` spillway. Routes through `propose_ritual_as` so it receives the full diff,
+    /// historical proof/assay check, and owner approval gate.
+    pub(super) fn transmutation_propose_step_down(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcErr> {
+        self.storage_health()?;
+        let StepDownReq {
+            ritual,
+            target_model,
+            min_runs,
+        } = decode(params)?;
+        let min_runs = min_runs.unwrap_or(DEFAULT_MIN_RUNS);
+        let who = principal::require_principal()?;
+        self.authorize(&who, &principal::Act::Run { ritual: &ritual })?;
+
+        let Some((version, hash, mut def)) = self.load_ritual(&ritual, None)? else {
+            return Err(RpcErr::not_found(format!(
+                "no ritual `{ritual}` in the grimoire"
+            )));
+        };
+        let stats = self.observed_stats(&ritual, version)?;
+        if stats.runs_sampled < min_runs {
+            return Err(RpcErr::conflict(format!(
+                "ritual `{ritual}` v{version} has only {} Returned run(s); need at least {min_runs} to propose model step-down",
+                stats.runs_sampled
+            )));
+        }
+        if def.model.as_deref() == Some(target_model.as_str()) {
+            return Err(RpcErr::conflict(format!(
+                "ritual `{ritual}` v{version} already targets model `{target_model}`"
+            )));
+        }
+        def.model = Some(target_model);
+        let definition = serde_yaml::to_string(&def)
+            .map_err(|e| RpcErr::storage(format!("cannot serialize stepped-down definition: {e}")))?;
         self.propose_ritual_as(
             json!({
                 "definition": definition,
@@ -532,5 +630,58 @@ return:
             .unwrap_err();
         assert_eq!(err.code, "not_found");
         assert!(err.message.contains("familiar `scout`"));
+    }
+
+    #[test]
+    fn detects_model_step_down_and_auto_drafts_revision_proposal() {
+        let home = Home::new("");
+        home.inscribe_yaml(
+            r#"
+ritual: triage-tributary
+model: mock/keyword
+inputs: {text: string}
+mana: {requests: 5, tokens: 2000}
+steps:
+  - id: ask
+    model:
+      prompt: "${inputs.text}"
+      schema:
+        type: object
+        properties: {category: {type: string}}
+        required: [category]
+return:
+  category: "${steps.ask.output.category}"
+"#,
+        );
+        for text in ["invoice #1", "receipt #2", "newsletter #3"] {
+            let r = home.run_to_end("triage-tributary", json!({"text": text}));
+            assert_eq!(r["outcome"], "returned");
+        }
+
+        let scan = home
+            .call("transmutation_candidates", json!({"ritual": "triage-tributary"}))
+            .unwrap();
+        let c = &scan["candidates"][0];
+        let signals = c["signals"].as_array().unwrap();
+        assert!(signals.contains(&json!("model_step_down")), "{c}");
+        assert_eq!(c["model_step_down"]["ready"], true);
+        assert_eq!(c["model_step_down"]["current_model"], "mock/keyword");
+
+        let drafted = home
+            .call(
+                "transmutation_propose_step_down",
+                json!({"ritual": "triage-tributary", "target_model": "mock/echo"}),
+            )
+            .unwrap();
+        assert!(drafted["id"].is_string(), "{drafted}");
+
+        let accepted = home
+            .call("proposal_accept", json!({"id": drafted["id"]}))
+            .unwrap();
+        assert_eq!(accepted["version"], 2);
+
+        // Verify v2 now targets `mock/echo`.
+        let (_, _, v2_def) = home.core.load_ritual("triage-tributary", Some(2)).unwrap().unwrap();
+        assert_eq!(v2_def.model.as_deref(), Some("mock/echo"));
     }
 }

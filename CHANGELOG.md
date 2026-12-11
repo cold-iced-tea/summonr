@@ -4,6 +4,16 @@ All notable changes to Summonr are documented in this file.
 
 ## [Unreleased]
 
+### Breaking (three-valued logic)
+
+- **Abstained output is withheld.** A step that abstains keeps its `status` only. Its output is stripped from the frame, loop item envelopes, checkpoints, petitions, `result.partial`, child returns and pact deliveries, and stays in the run record for the owner. An abstained run no longer renders `return`: its result is exactly `{"withheld": true}`. Callers other than the owner get the abstaining step's events without what the model said.
+- **Reading withheld output stops the frame.** It is never retried and never handed to a `fallback`. An abstained loop item is named by its index.
+- **The `held` outcome, exit code 6.** A root run that ends with a write waiting for approval ends `held`, not `returned` (exit 0). Scripts and units that treat a non-zero exit as failure must accept 6. An older CLI against this core reports exit 11 for it.
+- **`compile` refuses** an `if` whose condition can read withheld output without an `unknown:` branch (or `is_unknown` / `if_unknown`), and any read outside a condition of one item's `outputs` of a loop whose body can abstain. Saved rituals are checked when they are granted and run, so one that breaks these rules must be revised before it runs again.
+- **Assays** expect an abstention by outcome: `expect: {outcome: abstained}`. A path expectation never matches an abstained run.
+- **Pacts:** an abstained callee is delivered as `abstained` with no result (it was delivered as `returned`, which the caller's epitaph check refused).
+- The `branch.*` event's `taken` is the string `"true"`, `"false"` or `"unknown"`; `branch.unknown` is new.
+
 ### Added
 
 - **Pure steps spend no mana.** Mana prices inference and contact with the world; pure code is free, bounded only by time and the data limits.
@@ -14,6 +24,13 @@ All notable changes to Summonr are documented in this file.
   - An exhausted run names its top spenders: `mana exhausted: tool call limit reached (60); most spent by checks/on_disk (23), meta (1)` (also for `items` and `requests`). The tool-call message no longer says "(including verification)".
   - A Wasm tool declared `pure` counts as pure only in a sealed sandbox (default `wasmtime`, no `preopen_dirs`); with host access it is treated as `write`, so it needs a grant and spends tool calls and its declared price.
   - Usage numbers change: runs spend fewer `tool_calls` and `items`, so `mana` ceilings sized for pure steps can be tightened. Replaying a recording made by an older core reports the new, smaller usage. Ritual hashes are unchanged.
+- **Three-valued conditions.** A condition that reads withheld output is `unknown`, under Strong Kleene logic (`false and unknown` is `false`, `true or unknown` is `true`). `if:` gains an `unknown:` branch; `is_unknown(c)` and `if_unknown(c, fallback)` give a plain boolean; `abstain_if` abstains on `unknown`.
+- **Writes that depend on an abstention are held** for the owner under any approval floor, `never` included (`held_by: unknown`): a write that reads a loop's `counts` or `values` after an item abstained, a write in a branch chosen by such a value, a child ritual called from one or given one as an argument, every later write in a scope once a step there has read such a value, and after revive. Inside the `unknown:` branch of a condition that read every step which abstained in the scope, a write is held instead of denied.
+- Run records carry `held` (pending petition ids) and `abstained`.
+- **Rites:** a stage whose run ends `held` fails the stage, and its pending petitions go `stale` with it (such a stage used to complete with its write still pending).
+- MCP `get_record` reads the record as the agent, so what an abstained step said is withheld there. `call_pact` and `check_pact_call` list the callee's held writes under `held`.
+- `- assert:` on a condition that reads withheld output ends `invalid`.
+- Proposals, experiments and transmutation count a `held` run where they counted a `returned` one.
 - **Expression basics.** Expressions (`if:`, `assert:`, `abstain_if:`, `data.filter` predicates) gain list literals (`steps.x != []`, capped by `limits.data_bytes`), `in` and `not in` (`item.kind in ["bug", "bypass"]`; substring on strings), `+` for joining strings (`"|" + item + "|" in params.files`, capped by `limits.data_bytes`), and `count(x)` (as `data.count`). All four are statically typed. Existing rituals compile unchanged, with the same hashes.
   - New pure operations `data.value` (return a value as written; replaces `data.select` with `condition: true` and `data.get` with `path: ""`) and `data.path_parts` (`{parent, leaf, segments}` of a slash path, text only). `data.slice` `end` is optional and defaults to the list's length.
   - Errors name the right form: an unknown argument lists what the operation takes, with a did-you-mean (`unknown argument "value"; data.starts_with takes text, prefix; did you mean "text"?`); `contains(list, x)` suggests `x in list`; `+`, `-`, `*` or `/` on numbers points to `data.arithmetic`; `len(...)` suggests `count(...)`. A missing argument also lists what the operation takes.

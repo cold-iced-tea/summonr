@@ -60,6 +60,13 @@ impl CliHome {
         (code, value)
     }
 
+    /// A run that ended `held`: exit code 6, with a write waiting for approval.
+    pub fn held_json(&self, args: &[&str]) -> Value {
+        let (code, value) = self.run_json(args);
+        assert_eq!(code, 6, "summonr {args:?} did not end held (code {code}): {value}");
+        value
+    }
+
     pub fn ok_json(&self, args: &[&str]) -> Value {
         let (code, value) = self.run_json(args);
         assert_eq!(code, 0, "summonr {args:?} failed (code {code}): {value}");

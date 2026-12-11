@@ -5,11 +5,67 @@ use super::inputs::coerce;
 use super::types::{closed_obj, coalesce_type, image_handle_type, list_of, nullable};
 use summonr_proto::tool::{default_write_target_values, ToolMeta, ToolTargets, EXEC_EFFECT};
 
+fn type_with_fields(ty: &Ty) -> String {
+    let inner = match ty {
+        Ty::Nullable(inner) => inner.as_ref(),
+        other => other,
+    };
+    if let Ty::Obj { fields, .. } = inner {
+        if !fields.is_empty() {
+            let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+            return format!("{} (known fields: {})", ty.label(), keys.join(", "));
+        }
+    }
+    ty.label()
+}
+
+fn suggest_tool<'a>(typed: &str, known: &'a [String]) -> Option<&'a str> {
+    if known.is_empty() {
+        return None;
+    }
+    // Common alias hints first, then substring/token overlap, then edit distance.
+    let typed_low = typed.to_ascii_lowercase();
+    if typed_low.contains("json") {
+        if let Some(m) = known.iter().find(|k| k.as_str() == "canonical_json") {
+            return Some(m.as_str());
+        }
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for cand in known {
+        let d = edit_distance(&typed_low, &cand.to_ascii_lowercase());
+        let max_d = (typed.len().max(cand.len()) / 2).max(2);
+        if d <= max_d && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cand.as_str(), d));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
 /// Read-only view of available tools and host configuration needed to
 /// statically validate a ritual definition without depending on live reagents,
 /// I/O, or runtime config types.
 pub trait ToolCatalog {
     fn tool_meta(&self, reagent: &str, tool: &str) -> Option<ToolMeta>;
+
+    fn reagent_tools(&self, _reagent: &str) -> Vec<String> {
+        Vec::new()
+    }
 
     fn input_schema(&self, _op: &str) -> Option<Value> {
         None
@@ -269,13 +325,13 @@ impl V<'_, '_> {
                 let name = path.get(1)?;
                 let (_, source) = self.ids.iter().rev().find_map(|frame| frame.get(name))?;
                 match path {
-                    [_, _, output, tail @ ..] if output == "output" && !tail.is_empty() => {
+                    [_, _, prop, tail @ ..] if matches!(prop.as_str(), "output" | "values") && !tail.is_empty() => {
                         (1..=tail.len())
                             .rev()
                             .find_map(|n| source.fields.get(&tail[..n]).copied())
                             .or(source.whole)
                     }
-                    [_, _, output] if output == "output" => source.output(),
+                    [_, _, prop] if matches!(prop.as_str(), "output" | "values") => source.output(),
                     _ => source.any(),
                 }
             }
@@ -371,6 +427,13 @@ impl V<'_, '_> {
             Expr::Call(_, args) | Expr::List(args) => args
                 .iter()
                 .fold(None, |acc, arg| Source::combine(acc, self.expr_source(arg))),
+            Expr::Quant(_, _, list, pred) => {
+                let mut refs = Vec::new();
+                expr_refs(expr, &mut refs);
+                let _ = (list, pred);
+                refs.iter()
+                    .fold(None, |acc, r| Source::combine(acc, self.ref_source(r)))
+            }
         }
     }
 
@@ -460,6 +523,24 @@ impl V<'_, '_> {
                     match step_ty {
                         Some(out_ty) => match path.get(2).map(String::as_str) {
                             Some("output") => self.descend_type(out_ty, &path[3..], path, at),
+                            Some("values") => {
+                                let elem_ty = match &out_ty {
+                                    Ty::List(elem) => match elem.as_ref() {
+                                        Ty::Obj { fields, .. } => {
+                                            fields.get("outputs").cloned().unwrap_or(Ty::Any)
+                                        }
+                                        _ => Ty::Any,
+                                    },
+                                    Ty::Any => Ty::Any,
+                                    _ => {
+                                        self.errors.push(format!(
+                                            "{at}: `{shown}`: step `{n}` is not an `each` step and has no `values`"
+                                        ));
+                                        return Ty::Any;
+                                    }
+                                };
+                                self.descend_type(Ty::List(Box::new(elem_ty)), &path[3..], path, at)
+                            }
                             Some(prop @ ("status" | "kind")) => {
                                 if let Ty::Obj { fields, .. } = &out_ty {
                                     if fields.contains_key(prop) {
@@ -668,6 +749,20 @@ impl V<'_, '_> {
                 }
                 Ty::Int
             }
+            Expr::Call(f @ (Func::IsUnknown | Func::IfUnknown), args) => {
+                for (i, a) in args.iter().enumerate() {
+                    let t = self.expr_type(a, at, allow_output);
+                    if !t.compatible_with(&Ty::Bool) {
+                        self.errors.push(format!(
+                            "{at}: argument {} of `{}` has type {}, expected a condition (boolean)",
+                            i + 1,
+                            f.name(),
+                            t.label()
+                        ));
+                    }
+                }
+                Ty::Bool
+            }
             Expr::Call(f, args) => {
                 for (i, a) in args.iter().enumerate() {
                     let t = self.expr_type(a, at, allow_output);
@@ -747,6 +842,46 @@ impl V<'_, '_> {
                         show(b),
                         other.label()
                     )),
+                }
+                Ty::Bool
+            }
+            Expr::Quant(kind, var, list_expr, pred_expr) => {
+                let list_ty = self.expr_type(list_expr, at, allow_output);
+                let elem_ty = match list_ty {
+                    Ty::List(elem) => *elem,
+                    Ty::Nullable(inner) => match *inner {
+                        Ty::List(elem) => *elem,
+                        Ty::Any => Ty::Any,
+                        other => {
+                            self.errors.push(format!(
+                                "{at}: `{}` needs a list; `{}` has type {}",
+                                kind.name(),
+                                show(list_expr),
+                                type_with_fields(&other)
+                            ));
+                            Ty::Any
+                        }
+                    },
+                    Ty::Any => Ty::Any,
+                    other => {
+                        self.errors.push(format!(
+                            "{at}: `{}` needs a list; `{}` has type {}",
+                            kind.name(),
+                            show(list_expr),
+                            type_with_fields(&other)
+                        ));
+                        Ty::Any
+                    }
+                };
+                self.vars.push((var.clone(), elem_ty, None));
+                let pred_ty = self.expr_type(pred_expr, at, allow_output);
+                self.vars.pop();
+                if !pred_ty.compatible_with(&Ty::Bool) {
+                    self.errors.push(format!(
+                        "{at}: `{}` condition has type {}, expected boolean",
+                        kind.name(),
+                        pred_ty.label()
+                    ));
                 }
                 Ty::Bool
             }
@@ -856,7 +991,7 @@ impl V<'_, '_> {
                     self.errors
                         .push(format!("step {at}: id `{id}` is already used in scope"));
                 }
-            } else if kind != Kind::If {
+            } else if !matches!(kind, Kind::If | Kind::Match) {
                 self.errors.push(format!(
                     "step {at}: needs an `id` so its output can be referenced"
                 ));
@@ -914,6 +1049,7 @@ impl V<'_, '_> {
                     (ty, Sources { whole: source, ..Sources::default() })
                 }
                 Kind::If => (self.branch(s, &at), Sources::default()),
+                Kind::Match => (self.match_branch(s, &at), Sources::default()),
             };
             if kind != Kind::Operation {
                 sources.whole = Source::combine(sources.whole, self.branch_source);
@@ -1029,10 +1165,65 @@ impl V<'_, '_> {
             self.errors.push(format!("step {at}: `if` needs `then`"));
         }
         let existing: BTreeSet<_> = self.ids.last().unwrap().keys().cloned().collect();
-        for branch in [&s.then, &s.otherwise].into_iter().flatten() {
+        for branch in [&s.then, &s.otherwise, &s.unknown].into_iter().flatten() {
             // A branch's ids are visible afterwards; a branch not
             // taken leaves them skipped with a null output.
             self.steps(branch, at);
+        }
+        self.branch_source = outer_source;
+        let frame = self.ids.last_mut().unwrap();
+        for (k, (ty, _)) in frame.iter_mut() {
+            if !existing.contains(k) {
+                *ty = nullable(ty.clone());
+            }
+        }
+        Ty::Null
+    }
+
+    fn match_branch(&mut self, s: &Step, at: &str) -> Ty {
+        let src_expr = s.match_expr.as_deref().unwrap_or("");
+        let scrutinee_source = match parse_expr(src_expr) {
+            Ok(e) => {
+                let ty = self.expr_type(&e, &format!("step {at} match"), None);
+                if matches!(ty, Ty::List(_) | Ty::Obj { .. }) {
+                    self.errors.push(format!(
+                        "step {at}: `match` expression has type {}, expected a string, boolean, integer, or null",
+                        type_with_fields(&ty)
+                    ));
+                }
+                let mut refs = Vec::new();
+                expr_refs(&e, &mut refs);
+                refs.iter()
+                    .fold(None, |acc, r| Source::combine(acc, self.ref_source(r)))
+            }
+            Err(err) => {
+                self.errors.push(format!("step {at} match: {err}"));
+                None
+            }
+        };
+        let Some(cases) = &s.cases else {
+            self.errors.push(format!("step {at}: `match` needs `cases`"));
+            return Ty::Null;
+        };
+        if cases.is_empty() {
+            self.errors
+                .push(format!("step {at}: `match` `cases` must have at least one case"));
+        }
+        for key in cases.keys() {
+            if key.contains("${") {
+                self.errors.push(format!(
+                    "step {at}: `match` case key `{key}` must be a literal, not a `${{...}}` template"
+                ));
+            }
+        }
+        let outer_source = self.branch_source;
+        self.branch_source = Source::combine(scrutinee_source, outer_source);
+        let existing: BTreeSet<_> = self.ids.last().unwrap().keys().cloned().collect();
+        for branch in cases.values() {
+            self.steps(branch, at);
+        }
+        if let Some(otherwise) = &s.otherwise {
+            self.steps(otherwise, at);
         }
         self.branch_source = outer_source;
         let frame = self.ids.last_mut().unwrap();
@@ -1076,7 +1267,7 @@ impl V<'_, '_> {
                 if !actual.compatible_with(&expected) {
                     self.errors.push(format!(
                         "{at}: argument `{key}` for `{op}` has type {}, expected {}",
-                        actual.label(),
+                        type_with_fields(&actual),
                         expected.label()
                     ));
                 }
@@ -1107,9 +1298,12 @@ impl V<'_, '_> {
             return Ty::Any;
         };
         let Some(decl) = self.def.reagents.get(reagent) else {
-            self.errors.push(format!(
-                "step {at}: reagent `{reagent}` is not bound under `reagents`"
-            ));
+            let suffix = format!(
+                "reagent `{reagent}` is not bound under `reagents`; declare it under `requires:` (or `reagents:`)"
+            );
+            if !self.errors.iter().any(|e| e.ends_with(&suffix)) {
+                self.errors.push(format!("step {at}: {suffix}"));
+            }
             return Ty::Any;
         };
         if !decl.select.iter().any(|t| t == tool) {
@@ -1118,8 +1312,12 @@ impl V<'_, '_> {
             ));
         }
         let Some(spec) = self.context.catalog.tool_meta(reagent, tool) else {
+            let known = self.context.catalog.reagent_tools(reagent);
+            let hint = suggest_tool(tool, &known)
+                .map(|s| format!("; did you mean `{reagent}.{s}`?"))
+                .unwrap_or_default();
             self.errors.push(format!(
-                "step {at}: reagent `{reagent}` has no tool `{tool}`"
+                "step {at}: reagent `{reagent}` has no tool `{tool}`{hint}"
             ));
             return Ty::Any;
         };
@@ -1846,7 +2044,7 @@ impl V<'_, '_> {
                 other => {
                     self.errors.push(format!(
                         "step {at}: `each` source `{source}` has type {}, expected a list",
-                        other.label()
+                        type_with_fields(&other)
                     ));
                     Ty::Any
                 }
@@ -1855,7 +2053,7 @@ impl V<'_, '_> {
             other => {
                 self.errors.push(format!(
                     "step {at}: `each` source `{source}` has type {}, expected a list",
-                    other.label()
+                    type_with_fields(&other)
                 ));
                 Ty::Any
             }
@@ -1925,8 +2123,13 @@ impl V<'_, '_> {
                 keepable.insert(id);
             }
             if st.each.is_none() {
-                for branch in [&st.then, &st.otherwise].into_iter().flatten() {
+                for branch in [&st.then, &st.otherwise, &st.unknown].into_iter().flatten() {
                     pending.extend(branch);
+                }
+                if let Some(cases) = &st.cases {
+                    for branch in cases.values() {
+                        pending.extend(branch);
+                    }
                 }
             }
         }
@@ -2185,6 +2388,10 @@ fn validate_inner(
     }
     let final_ret = expected_out.unwrap_or(inferred_ret);
     if v.errors.is_empty() {
+        check_withheld_reads(def, v.context.resolve, &mut v.errors);
+    }
+    if v.errors.is_empty() {
+        check_abstain_if_write_leaks(def, &v.effects, &mut v.warnings);
         Ok(Validated {
             effects: v.effects,
             warnings: v.warnings,
@@ -2196,6 +2403,236 @@ fn validate_inner(
         })
     } else {
         Err(v.errors)
+    }
+}
+
+fn step_tree_has_abstain_if(steps: &[Step]) -> bool {
+    steps.iter().any(|s| {
+        s.model.as_ref().is_some_and(|m| m.abstain_if.is_some())
+            || s.steps.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.then.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.otherwise.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.unknown.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.fallback.as_deref().is_some_and(step_tree_has_abstain_if)
+            || s.cases
+                .as_ref()
+                .is_some_and(|c| c.values().any(|b| step_tree_has_abstain_if(b)))
+    })
+}
+
+fn value_references_any(v: &Value, step_ids: &BTreeMap<String, String>) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            for (sid, each_id) in step_ids {
+                if s.contains(&format!("steps.{sid}.output")) {
+                    return Some(each_id.clone());
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(|x| value_references_any(x, step_ids)),
+        Value::Object(map) => map.values().find_map(|x| value_references_any(x, step_ids)),
+        _ => None,
+    }
+}
+
+/// What a step id names, for the rules on reading withheld output.
+#[derive(Clone, Copy, PartialEq)]
+enum Abstainer {
+    /// A step that can abstain: only its `status` is then readable.
+    Step,
+    /// A loop whose body can abstain: an abstained item has no `outputs`.
+    Each,
+}
+
+/// Whether a step can abstain: its own `abstain_if`, a fallback that can, or
+/// a child ritual that can. A child that cannot be resolved is assumed to.
+fn step_can_abstain(s: &Step, resolve: Resolver, depth: u32) -> bool {
+    if s.model.as_ref().is_some_and(|m| m.abstain_if.is_some()) {
+        return true;
+    }
+    if s.fallback.as_deref().is_some_and(|f| steps_can_abstain(f, resolve, depth)) {
+        return true;
+    }
+    match &s.ritual {
+        Some(name) if depth >= 8 => {
+            let _ = name;
+            true
+        }
+        Some(name) => match resolve(name, s.version) {
+            Some((_, _, child)) => steps_can_abstain(&child.steps, resolve, depth + 1),
+            None => true,
+        },
+        None => false,
+    }
+}
+
+/// Whether any step in a block can abstain, at any depth of branches,
+/// fallbacks and loops.
+fn steps_can_abstain(steps: &[Step], resolve: Resolver, depth: u32) -> bool {
+    steps.iter().any(|s| {
+        step_can_abstain(s, resolve, depth)
+            || [&s.steps, &s.then, &s.otherwise, &s.unknown]
+                .into_iter()
+                .flatten()
+                .any(|block| steps_can_abstain(block, resolve, depth))
+    })
+}
+
+/// Whether `path` reads something an abstention may withhold.
+fn may_read_withheld(path: &[String], scope: &BTreeMap<String, Abstainer>) -> Option<Abstainer> {
+    if path.first().map(String::as_str) != Some("steps") {
+        return None;
+    }
+    let kind = *scope.get(path.get(1)?)?;
+    let field = path.get(2).map(String::as_str);
+    match kind {
+        Abstainer::Step if !matches!(field, Some("status" | "kind")) => Some(kind),
+        Abstainer::Each if field == Some("output") && path.get(4).map(String::as_str) == Some("outputs") => Some(kind),
+        _ => None,
+    }
+}
+
+fn template_reads_withheld_item(v: &Value, scope: &BTreeMap<String, Abstainer>) -> Option<Vec<String>> {
+    match v {
+        Value::String(s) => super::template_refs(s)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| may_read_withheld(p, scope) == Some(Abstainer::Each)),
+        Value::Array(a) => a.iter().find_map(|x| template_reads_withheld_item(x, scope)),
+        Value::Object(m) => m.values().find_map(|x| template_reads_withheld_item(x, scope)),
+        _ => None,
+    }
+}
+
+/// The compile rules on reading output that an abstention withholds:
+///
+/// - an `if` whose condition can be `unknown` needs an `unknown:` branch, or
+///   `is_unknown(..)` / `if_unknown(.., fallback)` around the reference;
+/// - nothing outside a condition may read the `outputs` of one item of a
+///   loop whose body can abstain: `steps.<each>.values` holds the outputs of
+///   the items that returned.
+///
+/// At run time both are a withheld read, which stops the frame; these rules
+/// say so before the ritual is saved.
+fn check_withheld_reads(def: &Ritual, resolve: Resolver, errors: &mut Vec<String>) {
+    fn walk(steps: &[Step], scope: &mut BTreeMap<String, Abstainer>, resolve: Resolver, errors: &mut Vec<String>) {
+        for (i, s) in steps.iter().enumerate() {
+            let at = s.id.clone().unwrap_or_else(|| format!("#{}", i + 1));
+            // `- assert:` desugars to an `if` around one `data.assert`; an
+            // assertion that cannot be decided does not pass.
+            let is_assert = s.then.as_deref().is_some_and(|t| {
+                t.len() == 1
+                    && t[0].operation.as_deref() == Some("data.assert")
+                    && t[0].id.as_deref().is_some_and(|id| id.starts_with("_assert_"))
+                    && s.otherwise.is_none()
+            });
+            if let (Some(cond), None, false) = (&s.cond, &s.unknown, is_assert) {
+                if let Ok(expr) = super::parse_expr(cond) {
+                    let mut refs = Vec::new();
+                    super::expr_refs_outside_unknown(&expr, &mut refs);
+                    if let Some(path) = refs.iter().find(|p| may_read_withheld(p, scope).is_some()) {
+                        let shown = path.join(".");
+                        let what = match may_read_withheld(path, scope) {
+                            Some(Abstainer::Each) => format!("an item of `{}` can abstain", path[1]),
+                            _ => format!("step `{}` can abstain", path[1]),
+                        };
+                        errors.push(format!(
+                            "step {at}: `if: {cond}` reads `{shown}`, and {what}, which withholds it: the condition is then neither true nor false\n  fix: add an `unknown:` branch beside `then:` and `else:` for that case,\n       or decide it in the condition: `if_unknown({cond}, false)` or `is_unknown(...)`"
+                        ));
+                    }
+                }
+            }
+            let mut data = vec![
+                s.arguments.as_ref().map(|a| Value::Object(a.clone().into_iter().collect())),
+                s.hold.clone(),
+                s.model.as_ref().and_then(|m| serde_json::to_value(m).ok()),
+                s.verify.as_ref().and_then(|v| serde_json::to_value(v).ok()),
+            ];
+            // A loop over one item's outputs reads them too.
+            data.push(s.each.as_deref().and_then(|e| e.split_once(" in ")).map(|(_, src)| Value::String(format!("${{{}}}", src.trim()))));
+            data.retain(Option::is_some);
+            if let Some(path) = data.iter().flatten().find_map(|v| template_reads_withheld_item(v, scope)) {
+                errors.push(format!(
+                    "step {at}: `{}` reads one item's outputs, and an item of `{}` can abstain, which withholds them\n  fix: read `steps.{}.values` (the outputs of the items that returned), or test `steps.{}.output.N.status` first in an `if`",
+                    path.join("."), path[1], path[1], path[1]
+                ));
+            }
+            // An `each` body and a fallback see the enclosing ids; what they
+            // add stays inside them. Branches share this scope.
+            for block in [&s.steps, &s.fallback].into_iter().flatten() {
+                walk(block, &mut scope.clone(), resolve, errors);
+            }
+            for block in [&s.then, &s.otherwise, &s.unknown].into_iter().flatten() {
+                walk(block, scope, resolve, errors);
+            }
+            if let Some(id) = &s.id {
+                if s.each.is_some() {
+                    if s.steps.as_deref().is_some_and(|b| steps_can_abstain(b, resolve, 0)) {
+                        scope.insert(id.clone(), Abstainer::Each);
+                    }
+                } else if step_can_abstain(s, resolve, 0) {
+                    scope.insert(id.clone(), Abstainer::Step);
+                }
+            }
+        }
+    }
+    let mut scope = BTreeMap::new();
+    walk(&def.steps, &mut scope, resolve, errors);
+    let ret = Value::Object(def.ret.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    if let Some(path) = template_reads_withheld_item(&ret, &scope) {
+        errors.push(format!(
+            "return: `{}` reads one item's outputs, and an item of `{}` can abstain, which withholds them\n  fix: return `steps.{}.values` (the outputs of the items that returned)",
+            path.join("."), path[1], path[1]
+        ));
+    }
+    walk(&def.finally, &mut scope, resolve, errors);
+}
+
+/// Warn when an `each` step containing a model step with `abstain_if` flows into
+/// a downstream write step without an intervening `data.filter` checking `status`.
+fn check_abstain_if_write_leaks(def: &Ritual, effects: &[Effect], warnings: &mut Vec<String>) {
+    let write_steps: std::collections::BTreeSet<&str> = effects
+        .iter()
+        .filter(|e| e.effect == "write" || e.effect == "idempotent_write")
+        .map(|e| e.step.as_str())
+        .collect();
+    let mut unfiltered: BTreeMap<String, String> = BTreeMap::new();
+    for s in &def.steps {
+        let sid = s.id.as_deref().unwrap_or("");
+        if s.each.is_some()
+            && !sid.is_empty()
+            && s.steps.as_deref().is_some_and(step_tree_has_abstain_if)
+        {
+            unfiltered.insert(sid.to_string(), sid.to_string());
+            continue;
+        }
+        let Some(args) = &s.arguments else {
+            continue;
+        };
+        let args_val = Value::Object(
+            args.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        );
+        let Some(origin_each) = value_references_any(&args_val, &unfiltered) else {
+            continue;
+        };
+        let op = s.operation.as_deref().unwrap_or("");
+        if op == "data.filter" {
+            let pred = args
+                .get("predicate")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if pred.contains("status") {
+                continue;
+            }
+        }
+        if write_steps.contains(sid) || s.hold.is_some() {
+            warnings.push(format!(
+                "step {sid}: uses output from `each` step `{origin_each}` (which has `abstain_if`) without filtering by `status == \"returned\"`; abstained items are in `steps.{origin_each}.output` with no outputs, and this write is held for the owner whenever one abstains. `steps.{origin_each}.values` has only the items that returned"
+            ));
+        } else if !sid.is_empty() {
+            unfiltered.insert(sid.to_string(), origin_each);
+        }
     }
 }
 

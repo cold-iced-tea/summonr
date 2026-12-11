@@ -637,8 +637,20 @@ fn narrowed_parent_stops_running_familiar() {
         total: 0,
         finally_report: None,
         input_tainted: HashSet::new(),
+        control_tainted: false,
+        caller_abstained: false,
+        model_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        step_work_mark: 0,
+        steps_nesting: 0,
         output_model_tainted: false,
         pure_loops: Vec::new(),
+        body_abstained: false,
+        body_abstain_marked: false,
+        input_abstain: HashSet::new(),
+        abstain_control: false,
+        abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        abstain_step_mark: 0,
+        read_evidence: Arc::new(Mutex::new(BTreeMap::new())),
     };
 
     let finished = run.execute();
