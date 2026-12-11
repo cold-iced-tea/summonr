@@ -2801,6 +2801,11 @@ fn check_continue_loop_failures(def: &Ritual, effects: &[Effect], errors: &mut V
         {
             return Some(sid);
         }
+        if p.get(2).map(String::as_str) == Some("output")
+            && matches!(p.get(4).map(String::as_str), Some("status" | "error"))
+        {
+            return Some(sid);
+        }
         None
     }
 
