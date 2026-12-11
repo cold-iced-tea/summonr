@@ -318,6 +318,14 @@ pub struct Frame {
     /// True inside the `unknown:` branch of an `if` that read every step
     /// which abstained in this frame: a write there is held, not denied.
     pub unknown_branch: bool,
+    /// Step IDs in this frame that depend on an `each` with `on_failure: continue`
+    /// that recorded one or more failed items at runtime.
+    pub partial_failure_steps: HashSet<String>,
+    /// Loop variables bound from a collection that depends on a partial-failure loop.
+    pub partial_failure_vars: HashSet<String>,
+    /// True while executing inside a branch or loop whose condition/collection
+    /// depended on a partial-failure loop.
+    pub partial_failure_control: bool,
 }
 
 impl Frame {
@@ -346,6 +354,8 @@ pub struct Scope {
     pub caller_abstained: bool,
     /// Input names passed from a parent ritual with abstain-dependent values.
     pub input_abstain: HashSet<String>,
+    /// Input names passed from a parent ritual with partial-failure-dependent values.
+    pub input_partial_failure: HashSet<String>,
     /// Set when a reference resolved to output an abstention withheld.
     pub withheld_read: WithheldRead,
 }
@@ -462,6 +472,45 @@ impl Scope {
         let mut refs = Vec::new();
         ritual::expr_refs(expr, &mut refs);
         refs.iter().any(|p| self.path_is_model_tainted(p))
+    }
+
+    pub(crate) fn is_partial_failure_control(&self) -> bool {
+        self.frames.iter().any(|f| f.partial_failure_control)
+    }
+
+    pub(crate) fn path_is_partial_failure(&self, path: &[String]) -> bool {
+        match path.first().map(String::as_str) {
+            Some("inputs") => path
+                .get(1)
+                .is_some_and(|k| self.input_partial_failure.contains(k)),
+            Some("steps") => path
+                .get(1)
+                .is_some_and(|id| self.frames.iter().rev().any(|f| f.partial_failure_steps.contains(id))),
+            Some(var) => self
+                .frames
+                .iter()
+                .rev()
+                .any(|f| f.partial_failure_vars.contains(var)),
+            None => false,
+        }
+    }
+
+    pub(crate) fn value_is_partial_failure(&self, raw: &Value) -> bool {
+        match raw {
+            Value::String(s) => ritual::template_refs(s)
+                .unwrap_or_default()
+                .iter()
+                .any(|p| self.path_is_partial_failure(p)),
+            Value::Array(a) => a.iter().any(|v| self.value_is_partial_failure(v)),
+            Value::Object(m) => m.values().any(|v| self.value_is_partial_failure(v)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn expr_is_partial_failure(&self, expr: &ritual::Expr) -> bool {
+        let mut refs = Vec::new();
+        ritual::expr_refs(expr, &mut refs);
+        refs.iter().any(|p| self.path_is_partial_failure(p))
     }
 }
 
@@ -633,6 +682,12 @@ pub struct Run {
     /// This run was called from a branch or loop that depends on an
     /// abstention, so everything it does carries the abstain mark.
     pub(crate) abstain_control: bool,
+    /// Input names passed from a parent ritual with partial-failure-dependent values.
+    pub(crate) input_partial_failure: HashSet<String>,
+    /// Runtime provenance: this child run was called from a partial-failure scope or argument.
+    pub(crate) partial_failure_control: bool,
+    /// Set during `execute` when this run recorded or depended on an `on_failure: continue` failure.
+    pub(crate) body_partial_failure: bool,
     /// How many pieces of abstain-dependent work (an abstention, a withheld
     /// read, a marked step starting) the whole run tree has done. Shared
     /// like `model_work`, and separate from it: ordinary model work must
@@ -980,6 +1035,9 @@ impl Run {
             caller_abstained: self.caller_abstained,
             input_abstain: self.input_abstain.clone(),
             abstain_control: self.abstain_control,
+            input_partial_failure: self.input_partial_failure.clone(),
+            partial_failure_control: self.partial_failure_control,
+            body_partial_failure: false,
             abstain_work: self.abstain_work.clone(),
             abstain_step_mark: self.abstain_step_mark,
             model_work: self.model_work.clone(),
@@ -1100,11 +1158,13 @@ impl Run {
             frames: vec![Frame {
                 control_tainted: self.control_tainted,
                 abstain_control: self.abstain_control,
+                partial_failure_control: self.partial_failure_control,
                 ..Default::default()
             }],
             input_tainted: self.input_tainted.clone(),
             caller_abstained: self.caller_abstained,
             input_abstain: self.input_abstain.clone(),
+            input_partial_failure: self.input_partial_failure.clone(),
             withheld_read: Default::default(),
         };
         for meter in &self.meters {
@@ -1160,6 +1220,19 @@ impl Run {
                     scope.frames[0].abstain_sticky = true;
                     self.mark_abstain_work();
                 }
+                // Fail closed on revive for `on_failure: continue` loops: if any
+                // restored loop recorded failures, or any restored child ritual
+                // step could have carried a partial failure (checkpoints don't
+                // store child partial_failure provenance), mark restored steps.
+                let restored_has_pf = scope.frames[0].steps.values().any(|r| {
+                    (r.kind == StepKind::Each
+                        && r.counts.as_ref().is_some_and(|c| c.failed + c.invalid > 0))
+                        || r.kind == StepKind::Ritual
+                });
+                if !scope.frames[0].steps.is_empty() && restored_has_pf {
+                    let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
+                    scope.frames[0].partial_failure_steps.extend(restored);
+                }
                 let ran = self.run_steps(&steps, &mut scope).and_then(|_| self.check_live());
                 (Some(steps), ran)
             }
@@ -1167,6 +1240,9 @@ impl Run {
         };
         self.body_abstained = scope.frames[0].abstained;
         self.body_abstain_marked = scope.frames[0].abstain_sticky;
+        self.body_partial_failure = !scope.frames[0].partial_failure_steps.is_empty()
+            || self.partial_failure_control
+            || !self.input_partial_failure.is_empty();
         let fin = self.finish_main(ran, &scope);
         let ret_raw = Value::Object(
             self.def
@@ -1430,7 +1506,7 @@ impl Run {
             self.check_live()?;
             match attempt(self, scope).map_err(|f| scope.withheld_fail(f)) {
                 Ok((output, abstained)) => {
-                    return Ok(Recovered { output, abstained, model_tainted: false, abstain_marked: false })
+                    return Ok(Recovered { output, abstained, model_tainted: false, abstain_marked: false, partial_failure: false })
                 }
                 Err(f @ (Fail::Exhausted(_) | Fail::Cancelled | Fail::Denied(_) | Fail::Stale { .. } | Fail::Withheld(_))) => {
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1482,6 +1558,7 @@ impl Run {
                             abstained: frame.abstained,
                             model_tainted: failure_tainted || !frame.model_tainted_steps.is_empty(),
                             abstain_marked: failure_abstain || frame.abstained || frame.abstain_sticky || !frame.abstain_steps.is_empty(),
+                            partial_failure: !frame.partial_failure_steps.is_empty(),
                         });
                     }
                     self.emit_light("step.error", format!("{sid}: {}", f.message()), json!({"step":sid}));
@@ -1533,6 +1610,65 @@ impl Run {
                 continue;
             }
             match s {
+                Step::Operation(s) if s.operation == "data.switch" => {
+                    let mut direct = false;
+                    let mut switch_tainted = scope.is_control_tainted();
+                    let mut switch_abstain = scope.is_abstain_control();
+                    let mut switch_partial_failure = scope.is_partial_failure_control();
+                    let Recovered {
+                        output: out,
+                        abstained,
+                        model_tainted: fallback_tainted,
+                        abstain_marked: fallback_abstain,
+                        partial_failure: fallback_pf,
+                    } = self.run_with_recovery(
+                        s.id.as_deref().unwrap_or(&s.operation),
+                        s.retry,
+                        &s.fallback,
+                        scope,
+                        |this, sc| {
+                            if switch_tainted {
+                                this.mark_model_work();
+                            }
+                            if switch_abstain {
+                                this.mark_abstain_work();
+                            }
+                            let v = this.run_data_switch(
+                                s,
+                                sc,
+                                &mut switch_tainted,
+                                &mut switch_abstain,
+                                &mut switch_partial_failure,
+                            )?;
+                            direct = true;
+                            Ok((v, false))
+                        },
+                    )?;
+                    if abstained {
+                        self.mark_abstain_work();
+                    }
+                    let frame = scope.frames.last_mut().unwrap();
+                    if abstained {
+                        frame.note_step_abstained(&id);
+                    }
+                    if (switch_tainted || fallback_tainted) && !id.is_empty() {
+                        frame.model_tainted_steps.insert(id.clone());
+                    }
+                    if (switch_abstain || fallback_abstain || abstained) && !id.is_empty() {
+                        frame.abstain_steps.insert(id.clone());
+                    }
+                    if (switch_partial_failure || fallback_pf) && !id.is_empty() {
+                        frame.partial_failure_steps.insert(id.clone());
+                    }
+                    frame.abstain_sticky |= switch_abstain || fallback_abstain;
+                    let mut rec = if abstained {
+                        StepRecord::new(StepStatus::Abstained, StepKind::Pure, Value::Null)
+                    } else {
+                        StepRecord::new(StepStatus::Returned, StepKind::Pure, out)
+                    };
+                    rec.direct = direct && !abstained;
+                    frame.steps.insert(id, rec);
+                }
                 Step::Operation(s) => {
                     let mut direct = false;
                     let raw_args = Value::Object(s.arguments.clone().into_iter().collect());
@@ -1554,7 +1690,16 @@ impl Run {
                                 .chain(v.expect.values())
                                 .any(|raw| scope.value_is_abstain_marked(raw))
                         });
-                    let Recovered { output: out, abstained, model_tainted: fallback_tainted, abstain_marked: fallback_abstain } = self.run_with_recovery(
+                    let step_partial_failure = scope.is_partial_failure_control()
+                        || scope.value_is_partial_failure(&raw_args)
+                        || s.hold.as_ref().is_some_and(|raw| scope.value_is_partial_failure(raw))
+                        || s.verify.as_ref().is_some_and(|v| {
+                            v.arguments
+                                .values()
+                                .chain(v.expect.values())
+                                .any(|raw| scope.value_is_partial_failure(raw))
+                        });
+                    let Recovered { output: out, abstained, model_tainted: fallback_tainted, abstain_marked: fallback_abstain, partial_failure: fallback_pf } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or(&s.operation),
                         s.retry,
                         &s.fallback,
@@ -1566,7 +1711,7 @@ impl Run {
                             if step_abstain {
                                 this.mark_abstain_work();
                             }
-                            let v = this.operation(s, step_idx, sc, step_tainted, step_abstain)?;
+                            let v = this.operation(s, step_idx, sc, step_tainted, step_abstain, step_partial_failure)?;
                             direct = true;
                             Ok((v, false))
                         },
@@ -1589,6 +1734,9 @@ impl Run {
                     if (step_abstain || fallback_abstain || abstained) && !id.is_empty() {
                         frame.abstain_steps.insert(id.clone());
                     }
+                    if (step_partial_failure || fallback_pf) && !id.is_empty() {
+                        frame.partial_failure_steps.insert(id.clone());
+                    }
                     frame.abstain_sticky |= step_abstain || fallback_abstain;
                     let mut rec = if abstained {
                         // Its output came from a fallback that abstained.
@@ -1602,10 +1750,14 @@ impl Run {
                 Step::Model(s) => {
                     // What the model is shown: a prompt built from something
                     // that depends on an abstention carries the mark.
+                    let model_val = serde_json::to_value(&s.model).unwrap_or(Value::Null);
                     let step_abstain = scope.is_abstain_control()
-                        || scope.value_is_abstain_marked(&serde_json::to_value(&s.model).unwrap_or(Value::Null))
+                        || scope.value_is_abstain_marked(&model_val)
                         || s.model.abstain_if.as_deref().and_then(|c| ritual::parse_expr(c).ok()).is_some_and(|c| scope.expr_is_abstain_marked(&c));
-                    let Recovered { output: out, abstained, abstain_marked: fallback_abstain, .. } = self.run_with_recovery(
+                    let step_partial_failure = scope.is_partial_failure_control()
+                        || scope.value_is_partial_failure(&model_val)
+                        || s.model.abstain_if.as_deref().and_then(|c| ritual::parse_expr(c).ok()).is_some_and(|c| scope.expr_is_partial_failure(&c));
+                    let Recovered { output: out, abstained, abstain_marked: fallback_abstain, partial_failure: fallback_pf, .. } = self.run_with_recovery(
                         s.id.as_deref().unwrap_or("model"),
                         s.retry,
                         &s.fallback,
@@ -1628,6 +1780,9 @@ impl Run {
                         frame.model_tainted_steps.insert(id.clone());
                         if step_abstain || fallback_abstain || abstained {
                             frame.abstain_steps.insert(id.clone());
+                        }
+                        if step_partial_failure || fallback_pf {
+                            frame.partial_failure_steps.insert(id.clone());
                         }
                     }
                     frame.abstain_sticky |= step_abstain || fallback_abstain;
@@ -1731,15 +1886,28 @@ impl Run {
                             refs.iter().any(|p| p.first().map(String::as_str) == Some("steps") && p.get(1) == Some(sid))
                         })
                     };
+                    let cond_partial_failure = scope.expr_is_partial_failure(&s.condition);
+                    if cond_partial_failure {
+                        let mut ids = Vec::new();
+                        s.then.iter().chain(&s.otherwise).chain(s.unknown.iter().flatten()).for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().partial_failure_steps.extend(ids);
+                    }
                     let frame = scope.frames.last_mut().unwrap();
-                    let (prev_taint, prev_abstain, prev_unknown) = (frame.control_tainted, frame.abstain_control, frame.unknown_branch);
+                    let (prev_taint, prev_abstain, prev_unknown, prev_pf) = (
+                        frame.control_tainted,
+                        frame.abstain_control,
+                        frame.unknown_branch,
+                        frame.partial_failure_control,
+                    );
                     frame.control_tainted |= cond_tainted;
                     frame.abstain_control |= cond_abstain;
                     frame.unknown_branch |= reads_every_abstention;
+                    frame.partial_failure_control |= cond_partial_failure;
                     let branch_res = self.run_steps(run, scope);
                     let frame = scope.frames.last_mut().unwrap();
                     frame.control_tainted = prev_taint;
                     frame.abstain_control = prev_abstain;
+                    frame.partial_failure_control = prev_pf;
                     // Whether anything after this `if` runs depends on the
                     // condition too: a branch can fail or stop the frame.
                     frame.abstain_sticky |= cond_abstain;
@@ -1807,14 +1975,29 @@ impl Run {
                     } else {
                         &m.otherwise
                     };
+                    let val_partial_failure = scope.expr_is_partial_failure(&m.value);
+                    if val_partial_failure {
+                        let mut ids = Vec::new();
+                        for b in m.cases.values() {
+                            b.iter().for_each(|st| frame_ids(st, &mut ids));
+                        }
+                        m.otherwise.iter().for_each(|st| frame_ids(st, &mut ids));
+                        scope.frames.last_mut().unwrap().partial_failure_steps.extend(ids);
+                    }
                     let frame = scope.frames.last_mut().unwrap();
-                    let (prev_taint, prev_abstain) = (frame.control_tainted, frame.abstain_control);
+                    let (prev_taint, prev_abstain, prev_pf) = (
+                        frame.control_tainted,
+                        frame.abstain_control,
+                        frame.partial_failure_control,
+                    );
                     frame.control_tainted |= val_tainted;
                     frame.abstain_control |= val_abstain;
+                    frame.partial_failure_control |= val_partial_failure;
                     let branch_res = self.run_steps(run_branch, scope);
                     let frame = scope.frames.last_mut().unwrap();
                     frame.control_tainted = prev_taint;
                     frame.abstain_control = prev_abstain;
+                    frame.partial_failure_control = prev_pf;
                     frame.abstain_sticky |= val_abstain;
                     branch_res?;
                 }
@@ -1865,6 +2048,117 @@ impl Run {
         Ok(())
     }
 
+    fn run_data_switch(
+        &mut self,
+        s: &plan::Operation,
+        scope: &mut Scope,
+        tainted: &mut bool,
+        abstain: &mut bool,
+        partial_failure: &mut bool,
+    ) -> Result<Value, Fail> {
+        let sid = s.id.as_deref().unwrap_or("data.switch");
+        let _grants = self.guard_reagent_rbac(sid, "data.switch", "pure")?;
+        self.check_live()?;
+        let limit = self.core.cfg.data_bytes();
+        let cases = s
+            .arguments
+            .get("cases")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Fail::Failed(format!("step {sid}: data.switch requires `cases` array")))?;
+        let mut saw_unknown = false;
+        let mut chosen: Option<(&'static str, &Value)> = None;
+        for (idx, case) in cases.iter().enumerate() {
+            self.check_live()?;
+            let when_src = case
+                .get("when")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Fail::Failed(format!("step {sid}: data.switch cases[{idx}].when must be a string")))?;
+            let expr = ritual::parse_expr(when_src)
+                .map_err(|e| Fail::Failed(format!("step {sid}: data.switch cases[{idx}].when `{when_src}`: {e}")))?;
+            if scope.expr_is_model_tainted(&expr) {
+                *tainted = true;
+                self.mark_model_work();
+            }
+            if scope.expr_is_abstain_marked(&expr) {
+                *abstain = true;
+                self.mark_abstain_work();
+            }
+            if scope.expr_is_partial_failure(&expr) {
+                *partial_failure = true;
+            }
+            let truth = ritual::eval_truth(&expr, scope, limit)
+                .map_err(|e| Fail::Failed(format!("step {sid}: data.switch cases[{idx}].when `{when_src}`: {e}")))?;
+            match truth {
+                ritual::Truth::True => {
+                    chosen = Some(("case", case.get("then").unwrap_or(&Value::Null)));
+                    break;
+                }
+                ritual::Truth::False => {}
+                ritual::Truth::Unknown => {
+                    saw_unknown = true;
+                    *abstain = true;
+                    self.mark_abstain_work();
+                    break;
+                }
+            }
+        }
+        let (arm_label, chosen_raw) = match chosen {
+            Some(c) => c,
+            None if saw_unknown => {
+                let unk = s.arguments.get("unknown").ok_or_else(|| {
+                    Fail::Withheld(format!(
+                        "step {sid}: `data.switch` evaluated to unknown: a `when:` condition read output that an abstention withheld, and this `data.switch` has no `unknown:` arm"
+                    ))
+                })?;
+                ("unknown", unk)
+            }
+            None => {
+                let els = s
+                    .arguments
+                    .get("else")
+                    .ok_or_else(|| Fail::Failed(format!("step {sid}: data.switch missing `else` arm")))?;
+                ("else", els)
+            }
+        };
+        if scope.value_is_model_tainted(chosen_raw) {
+            *tainted = true;
+            self.mark_model_work();
+        }
+        if scope.value_is_abstain_marked(chosen_raw) {
+            *abstain = true;
+            self.mark_abstain_work();
+        }
+        if scope.value_is_partial_failure(chosen_raw) {
+            *partial_failure = true;
+        }
+        let out = ritual::render_value(chosen_raw, scope)
+            .map_err(|e| Fail::Failed(format!("data.switch: {e}")))?;
+        if let Some(msg) = scope.take_withheld() {
+            return Err(Fail::Withheld(msg));
+        }
+        let bytes = serde_json::to_vec(&out).map(|v| v.len()).unwrap_or(0);
+        if bytes > limit {
+            return Err(Fail::Invalid(summonr_ritual::stdlib::data_limit_error(
+                "data.switch output",
+                bytes,
+                limit,
+            )));
+        }
+        self.emit_light(
+            "op",
+            format!("data.switch ({arm_label}) → {}", brief(&out)),
+            json!({
+                "step": sid,
+                "operation": "data.switch",
+                "arguments": {"selected": arm_label},
+                "effect": "pure",
+                "state": "applied",
+                "evidence": {"class": "pure"},
+            }),
+        );
+        Ok(out)
+    }
+
     fn operation(
         &mut self,
         s: &plan::Operation,
@@ -1872,6 +2166,7 @@ impl Run {
         scope: &mut Scope,
         step_tainted: bool,
         step_abstain: bool,
+        step_partial_failure: bool,
     ) -> Result<Value, Fail> {
         let op = s.operation.as_str();
         let sid = s.id.as_deref().unwrap_or(op);
@@ -1961,6 +2256,10 @@ impl Run {
         // A write that depends on an abstention is held for the owner. No
         // grant floor turns this off, `never` included.
         let unknown_hold = is_write && !floor_denied_in_sim && step_abstain;
+        // A write that depends on an `on_failure: continue` loop that recorded
+        // item failures is held for the owner so partial failures never
+        // silently overwrite a clean status unheld.
+        let partial_failure_hold = is_write && !floor_denied_in_sim && step_partial_failure;
         let mut held_by: Vec<&'static str> = Vec::new();
         if floor_hold {
             held_by.push("floor");
@@ -1968,13 +2267,16 @@ impl Run {
         if unknown_hold {
             held_by.push("unknown");
         }
+        if partial_failure_hold {
+            held_by.push("partial_failure");
+        }
         if step_hold {
             held_by.push("step");
         }
         if caller_hold {
             held_by.push("pact_caller");
         }
-        let callee_hold = step_hold || floor_hold || unknown_hold;
+        let callee_hold = step_hold || floor_hold || unknown_hold || partial_failure_hold;
         let tag = pact
             .filter(|_| callee_hold || caller_hold)
             .map(|(tag, _)| (tag, callee_hold, caller_hold));
@@ -2134,7 +2436,9 @@ impl Run {
         })?;
         let unbound = digest.is_none();
         // Neither is the ritual's choice, so neither needs `unbound: true`.
-        let floor_held = held_by.contains(&"floor") || held_by.contains(&"unknown");
+        let floor_held = held_by.contains(&"floor")
+            || held_by.contains(&"unknown")
+            || held_by.contains(&"partial_failure");
         if unbound && !s.unbound && !floor_held {
             return Err(Fail::Invalid(format!(
                 "step {sid} hold: `{op}` has no target binding. Explicitly set `unbound: true` to allow an unbound petition."
@@ -2849,9 +3153,18 @@ impl Run {
             // A marked argument marks the whole child run: what it does with
             // the value (an assertion, a branch) decides which writes run.
             abstain_control: scope.is_abstain_control() || s.arguments.values().any(|raw| scope.value_is_abstain_marked(raw)),
+            input_partial_failure: s
+                .arguments
+                .iter()
+                .filter(|(_, raw)| scope.is_partial_failure_control() || scope.value_is_partial_failure(raw))
+                .map(|(k, _)| k.clone())
+                .collect(),
+            partial_failure_control: scope.is_partial_failure_control()
+                || s.arguments.values().any(|raw| scope.value_is_partial_failure(raw)),
             output_model_tainted: false,
             body_abstained: false,
             body_abstain_marked: false,
+            body_partial_failure: false,
             ..self.fork_worker()
         };
         self.core.emit_with(
@@ -2875,6 +3188,14 @@ impl Run {
         // A child that got through on something that depended on an
         // abstention: that the caller goes on depends on it too.
         scope.frames.last_mut().unwrap().abstain_sticky |= run.body_abstain_marked;
+        if run.body_partial_failure && !sid.is_empty() {
+            scope
+                .frames
+                .last_mut()
+                .unwrap()
+                .partial_failure_steps
+                .insert(sid.to_string());
+        }
         if run.body_abstained {
             let parent = scope.frames.last_mut().unwrap();
             parent.note_abstained();
@@ -3019,12 +3340,15 @@ impl Run {
             model_tainted_vars.insert(var.to_string());
         }
         let var_abstain = scope.is_abstain_control();
+        let var_pf = scope.is_partial_failure_control();
         scope.frames.push(Frame {
             vars: BTreeMap::from([(var.to_string(), item)]),
             model_tainted_vars,
             control_tainted: var_tainted,
             abstain_vars: var_abstain.then(|| var.to_string()).into_iter().collect(),
             abstain_control: var_abstain,
+            partial_failure_vars: var_pf.then(|| var.to_string()).into_iter().collect(),
+            partial_failure_control: var_pf,
             ..Default::default()
         });
         let next_prefix = format!("{}{each_site}[{i}]/", self.fence_prefix);
@@ -3077,6 +3401,20 @@ impl Run {
             scope.frames.last_mut().unwrap().control_tainted = true;
             self.mark_model_work();
         }
+        let source_pf = scope.is_partial_failure_control()
+            || (s.literal.is_none() && scope.path_is_partial_failure(path));
+        let prev_each_pf = scope.frames.last().unwrap().partial_failure_control;
+        if source_pf {
+            scope.frames.last_mut().unwrap().partial_failure_control = true;
+            if !id.is_empty() {
+                scope
+                    .frames
+                    .last_mut()
+                    .unwrap()
+                    .partial_failure_steps
+                    .insert(id.clone());
+            }
+        }
         let list = if let Some(items) = &s.literal {
             items.clone()
         } else {
@@ -3113,6 +3451,7 @@ impl Run {
         // could have at all (which `execute` records as model work).
         let mut any_item_tainted = source_tainted
             || (resume_from > 0 && (may_consult_model(body) || self.model_work_count() > 0));
+        let mut any_item_pf = source_pf || (resume_from > 0 && may_have_continue_loop(body));
         // The same for the abstain mark: the set of items that decided
         // depends on any item that abstained.
         let abstain_before_items = self.abstain_work_count();
@@ -3158,6 +3497,9 @@ impl Run {
                 // so the count of model-dependent work is consulted too.
                 if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
                     any_item_tainted = true;
+                }
+                if !frame.partial_failure_steps.is_empty() {
+                    any_item_pf = true;
                 }
                 if let Some(f) = self.record_batch_item(
                     impure_before, &id, s.keep.as_deref(), top_level, keep_going, &mut items, label, frame, ran,
@@ -3244,6 +3586,9 @@ impl Run {
                     if !frame.model_tainted_steps.is_empty() || self.model_work_count() != work_before {
                         any_item_tainted = true;
                     }
+                    if !frame.partial_failure_steps.is_empty() {
+                        any_item_pf = true;
+                    }
                     if let Some(f) = self.record_batch_item(
                         impure_before,
                         &id,
@@ -3296,6 +3641,7 @@ impl Run {
         );
         scope.frames.last_mut().unwrap().control_tainted = prev_each_taint;
         scope.frames.last_mut().unwrap().abstain_control = prev_each_abstain;
+        scope.frames.last_mut().unwrap().partial_failure_control = prev_each_pf;
         // A loop that stops on a failed item ended here only because of how
         // its items ended, and an abstention is one of the ways: whatever
         // follows depends on it. One that keeps going past failures does not.
@@ -3310,6 +3656,14 @@ impl Run {
                 .last_mut()
                 .unwrap()
                 .model_tainted_steps
+                .insert(id.clone());
+        }
+        if ((keep_going && failed > 0) || any_item_pf) && !id.is_empty() {
+            scope
+                .frames
+                .last_mut()
+                .unwrap()
+                .partial_failure_steps
                 .insert(id.clone());
         }
         marked.counts = Some(counts);
@@ -3412,6 +3766,26 @@ struct Recovered {
     model_tainted: bool,
     /// Likewise for the abstain mark.
     abstain_marked: bool,
+    /// Likewise for partial-failure propagation.
+    partial_failure: bool,
+}
+
+fn may_have_continue_loop(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Each(e) => e.keep_going || may_have_continue_loop(&e.steps),
+        Step::Ritual(_) => true,
+        Step::Operation(o) => may_have_continue_loop(&o.fallback),
+        Step::Model(m) => may_have_continue_loop(&m.fallback),
+        Step::If(b) => {
+            may_have_continue_loop(&b.then)
+                || may_have_continue_loop(&b.otherwise)
+                || b.unknown.as_deref().is_some_and(may_have_continue_loop)
+        }
+        Step::Match(m) => {
+            m.cases.values().any(|b| may_have_continue_loop(b))
+                || may_have_continue_loop(&m.otherwise)
+        }
+    })
 }
 
 /// Whether any step here, at any depth, is a model step or calls a child

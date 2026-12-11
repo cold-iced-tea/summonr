@@ -60,6 +60,7 @@ pub const TOOLS: &[ToolSpec] = &[
     ToolSpec::pure("data", "value", "Return the value itself: build an object or list in a step (replaces data.select with condition: true and data.get with path: \"\")"),
     ToolSpec::pure("data", "path_parts", "Split a slash-separated path into parent, leaf and segments; text only, no filesystem"),
     ToolSpec::pure("data", "name_segment", "Validate a single lowercase filename segment matching ^[a-z0-9][a-z0-9._-]{0,63}$ with no `..`"),
+    ToolSpec::pure("data", "switch", "Ordered first-match conditional value selection under Strong Kleene logic"),
 ];
 
 pub fn data_limit_error(what: &str, actual: usize, limit: usize) -> String {
@@ -158,6 +159,27 @@ pub fn schema_with_limit(name: &str, limit: usize) -> Option<Value> {
         "select" => (
             json!({"condition":{"type":"boolean"},"then":{},"else":{}}),
             vec!["condition", "then", "else"],
+        ),
+        "switch" => (
+            json!({
+                "cases": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 256,
+                    "items": {
+                        "type": "object",
+                        "required": ["when", "then"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "when": {"type": "string", "minLength": 1, "maxLength": 4096},
+                            "then": {}
+                        }
+                    }
+                },
+                "else": {},
+                "unknown": {}
+            }),
+            vec!["cases", "else"],
         ),
         "min" | "max" => (
             json!({"values":{"type":"array","minItems":1,"maxItems":10000}}),
@@ -550,6 +572,51 @@ pub fn call_checked(name: &str, a: &Value, limit: usize) -> Result<Value, String
                 a["then"].clone()
             } else {
                 a["else"].clone()
+            }
+        }
+        "switch" => {
+            struct EmptyEnv;
+            impl Env for EmptyEnv {
+                fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                    Err(format!(
+                        "`{}` cannot be resolved inside standalone data.switch (use data.switch as a ritual step)",
+                        path.join(".")
+                    ))
+                }
+            }
+            let cases = a["cases"]
+                .as_array()
+                .ok_or("switch cases must be an array")?;
+            let mut saw_unknown = false;
+            let mut chosen: Option<&Value> = None;
+            for (idx, case) in cases.iter().enumerate() {
+                let when_src = case
+                    .get("when")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("switch cases[{idx}].when must be a string"))?;
+                let expr = ritual::parse_expr(when_src)
+                    .map_err(|e| format!("switch cases[{idx}].when `{when_src}`: {e}"))?;
+                match ritual::eval_truth(&expr, &EmptyEnv, limit)
+                    .map_err(|e| format!("switch cases[{idx}].when `{when_src}`: {e}"))?
+                {
+                    ritual::Truth::True => {
+                        chosen = Some(case.get("then").unwrap_or(&Value::Null));
+                        break;
+                    }
+                    ritual::Truth::False => {}
+                    ritual::Truth::Unknown => {
+                        saw_unknown = true;
+                        break;
+                    }
+                }
+            }
+            match chosen {
+                Some(v) => v.clone(),
+                None if saw_unknown => a
+                    .get("unknown")
+                    .ok_or("data.switch evaluated to unknown with no `unknown:` arm")?
+                    .clone(),
+                None => a["else"].clone(),
             }
         }
         "min" | "max" => {
@@ -1710,6 +1777,7 @@ pub fn output_type(
             (Some(a), Some(Ty::Null)) => nullable(a.clone()),
             _ => Ty::Any,
         },
+        "switch" => arg_types.get("else").cloned().unwrap_or(Ty::Any),
         "slice" | "sort" | "unique" | "unique_by" | "filter" => match arg_types.get("values") {
             Some(Ty::List(elem)) => Ty::List(elem.clone()),
             _ => Ty::List(Box::new(Ty::Any)),

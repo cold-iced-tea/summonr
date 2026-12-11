@@ -442,6 +442,7 @@ impl Core {
             input_tainted: HashSet::new(),
             caller_abstained: false,
             input_abstain: HashSet::new(),
+            input_partial_failure: HashSet::new(),
                     withheld_read: Default::default(),
         };
         let mut out = Vec::with_capacity(requires.len());
@@ -655,6 +656,9 @@ impl Core {
             body_abstained: false,
             body_abstain_marked: false,
             input_abstain: HashSet::new(),
+            input_partial_failure: HashSet::new(),
+            partial_failure_control: false,
+            body_partial_failure: false,
             abstain_control: false,
             abstain_work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             abstain_step_mark: 0,

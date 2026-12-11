@@ -306,6 +306,18 @@ fn normalize_steps(
                     }
                 }
             }
+            if op == "data.switch" {
+                if let Some(args) = &mut s.arguments {
+                    if let Some(Value::Array(cases)) = args.get_mut("cases") {
+                        for case in cases.iter_mut() {
+                            if let Some(when) = case.get("when").and_then(Value::as_str) {
+                                let norm = normalize_expr_refs(when)?;
+                                case["when"] = Value::String(norm);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(args) = &mut s.arguments {
             for v in args.values_mut() {
