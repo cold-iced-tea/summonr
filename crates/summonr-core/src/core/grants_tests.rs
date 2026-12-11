@@ -2947,7 +2947,7 @@ fn hold_model_floor_holds_writes_fed_by_loop_counts_after_model_dependent_items(
             {"id": "parse", "operation": "data.parse_json",
              "arguments": {"text": "${steps.ask.output.category}"}},
         ]},
-        {"if": "steps.loop.counts.returned == 0",
+        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0",
          "then": [floor_flow_write(root, "counts.txt", "literal")]},
     ]}));
     assert!(!dir.join("counts.txt").exists(), "loop counts after model-dependent item failures");
@@ -3025,7 +3025,7 @@ fn hold_model_floor_holds_after_failures_on_model_values_outside_operations() {
             {"if": "steps.j.output", "then": [
                 {"id": "m", "operation": "data.trim", "arguments": {"text": " x "}}]},
         ]},
-        {"if": "steps.loop.counts.returned == 0",
+        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0",
          "then": [floor_flow_write(root, "if-fails.txt", "literal")]},
     ]}));
     assert!(!dir.join("if-fails.txt").exists(), "counts after a condition failed on a model value");
@@ -3048,7 +3048,7 @@ fn hold_model_floor_holds_after_failures_on_model_values_outside_operations() {
             {"id": "sub", "ritual": "wants-bool", "version": 1,
              "arguments": {"flag": "${steps.j.output}"}},
         ]},
-        {"if": "steps.loop.counts.returned == 0",
+        {"if": "steps.loop.counts.returned == 0 and steps.loop.counts.failed >= 0",
          "then": [floor_flow_write(root, "input-refused.txt", "literal")]},
     ]}));
     assert!(!dir.join("input-refused.txt").exists(), "counts after a child refused a model value");
@@ -3664,7 +3664,7 @@ fn a_decided_operand_settles_a_condition_that_reads_withheld_output() {
              "then": [], "else": [{"id": "ran", "operation": "data.trim", "arguments": {"text": " else "}}],
              "unknown": []},
         ],
-        "return": {"ran": "${steps.ran.output}"}
+        "return": {"ran": "${steps.ran.output}", "failed": "${steps.loop.counts.failed}"}
     }));
     assert_eq!(ended["outcome"], "returned", "{ended}");
     assert_eq!(ended["result"]["ran"], "else", "{ended}");
@@ -3685,6 +3685,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     // The loop's counts, after an item abstained.
     abstain_flow_run(&home, "counts-after-abstention", root, json!({"steps": [
         one_abstains_loop(),
+        {"assert": "steps.loop.counts.failed == 0"},
         {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "counts.txt")]},
     ]}));
     assert!(!dir.join("counts.txt").exists());
@@ -3704,6 +3705,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     // A branch chosen through `if_unknown` or `is_unknown` is still marked.
     abstain_flow_run(&home, "if-unknown-collapses", root, json!({"steps": [
         one_abstains_loop(),
+        {"assert": "steps.loop.counts.failed == 0"},
         {"if": "if_unknown(steps.loop.output.0.outputs.ask.category == 'x', false)",
          "then": [], "else": [withheld_write(root, "w1", "collapsed.txt")]},
     ]}));
@@ -3711,6 +3713,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     held(&home, 2, "if_unknown");
     abstain_flow_run(&home, "is-unknown-collapses", root, json!({"steps": [
         one_abstains_loop(),
+        {"assert": "steps.loop.counts.failed == 0"},
         {"if": "is_unknown(steps.loop.output.0.outputs.ask.category == 'x')",
          "then": [withheld_write(root, "w1", "is-unknown.txt")]},
     ]}));
@@ -3721,6 +3724,7 @@ fn writes_that_depend_on_an_abstention_are_held_under_any_floor() {
     abstain_writer(&home, "path-write-marked", root, Some("child.txt"), "never", json!({}));
     abstain_flow_run(&home, "child-of-abstention", root, json!({"steps": [
         one_abstains_loop(),
+        {"assert": "steps.loop.counts.failed == 0"},
         {"if": "steps.loop.counts.abstained > 0", "then": [abstain_call("path-write-marked", json!({}))]},
     ]}));
     assert!(!dir.join("child.txt").exists());
@@ -3799,6 +3803,7 @@ fn abstain_mark_survives_revive() {
         "steps": [
             one_abstains_loop(),
             {"id": "pad", "model": {"prompt": "exhaust"}},
+            {"assert": "steps.loop.counts.failed == 0"},
             {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
         ]
     }));
@@ -3826,6 +3831,7 @@ fn abstain_mark_survives_a_revive_in_the_middle_of_a_loop() {
         "mana": {"requests": 1, "time": "10s"},
         "steps": [
             one_abstains_loop(),
+            {"assert": "steps.loop.counts.failed == 0"},
             {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
         ]
     }));
@@ -4011,6 +4017,7 @@ fn a_brief_record_says_what_is_held_and_whether_the_run_abstained() {
     let root = dir.to_str().unwrap();
     let ended = abstain_flow_run(&home, "brief-held", root, json!({"steps": [
         one_abstains_loop(),
+        {"assert": "steps.loop.counts.failed == 0"},
         {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "brief.txt")]},
     ]}));
     let brief = home.call("get", json!({"summon": ended["id"], "brief": true})).unwrap();

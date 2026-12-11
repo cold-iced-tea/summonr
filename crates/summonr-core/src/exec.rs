@@ -1221,13 +1221,15 @@ impl Run {
                     self.mark_abstain_work();
                 }
                 // Fail closed on revive for `on_failure: continue` loops: if any
-                // restored loop recorded failures (or the ritual has a continue loop
-                // whose provenance is absent from checkpoints), mark restored steps.
+                // restored loop recorded failures, or any restored child ritual
+                // step could have carried a partial failure (checkpoints don't
+                // store child partial_failure provenance), mark restored steps.
                 let restored_has_pf = scope.frames[0].steps.values().any(|r| {
-                    r.kind == StepKind::Each
-                        && r.counts.as_ref().is_some_and(|c| c.failed + c.invalid > 0)
+                    (r.kind == StepKind::Each
+                        && r.counts.as_ref().is_some_and(|c| c.failed + c.invalid > 0))
+                        || r.kind == StepKind::Ritual
                 });
-                if !scope.frames[0].steps.is_empty() && (restored_has_pf || may_have_continue_loop(&steps)) {
+                if !scope.frames[0].steps.is_empty() && restored_has_pf {
                     let restored: Vec<String> = scope.frames[0].steps.keys().cloned().collect();
                     scope.frames[0].partial_failure_steps.extend(restored);
                 }
