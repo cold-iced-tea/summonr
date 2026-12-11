@@ -332,7 +332,18 @@ pub fn tool_meta(
     }
     let wasm = cfg?.wasm_reagents.get(reagent_name)?;
     let t = wasm.tools.get(name)?;
-    Some(external_tool_meta(&t.effect, t.targets.as_deref(), true))
+    // `pure` holds only in a sealed sandbox. Preopened directories or a
+    // custom runner reach the host, so such a tool is a write, failing
+    // closed like any other tool whose effect cannot be trusted.
+    let effect = if t.effect == "pure" && !wasm_sealed(wasm) { "write" } else { t.effect.as_str() };
+    Some(external_tool_meta(effect, t.targets.as_deref(), true))
+}
+
+/// A Wasm reagent with no host access: the default `wasmtime` runner and
+/// no preopened directories.
+fn wasm_sealed(wasm: &crate::util::WasmReagentConfig) -> bool {
+    let runtime = wasm.runtime.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    wasm.preopen_dirs.is_empty() && runtime.is_none_or(|r| r == "wasmtime" || r.ends_with("/wasmtime"))
 }
 pub fn is_write_effect(
     cfg: Option<&crate::util::Config>,

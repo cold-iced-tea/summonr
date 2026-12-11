@@ -6,6 +6,8 @@
 
 **Mana** is the hard per-run ceiling on what a **summon** (one run) may spend: model calls (`requests`), `tokens`, `cost`, wall `time`, `tool_calls`, and loop `items`. Summonr checks `requests: 0` at compile time and counts every model call *before* admitting it. *(For token ceilings, prompt tokens are only reported after inference, so a single request can exceed `mana.tokens`; Summonr caps generation and stops dependent work immediately if an overrun occurs—see [What is not built yet](../not-built-yet.md).)* When any ceiling is reached, the run stops with outcome `exhausted` (exit `10`) and preserves finished work in `result.partial`.
 
+Mana prices inference and contact with the world. Pure code is free: a `data.*` step (and anything else the effect listing marks `pure`) spends no `tool_calls` and no `items`, inside loops, branches, fallbacks and child rituals alike, and no declared price or pool applies to it. An `each` iteration spends an item only when its body can do something that is not pure; the effect listing says which. Pure work is bounded by `time` and by the data limits instead (see [Trial 4: Mana](../asylum/04-mana.md)). The exhaustion message names what spent the budget, for example `mana exhausted: tool call limit reached (60); most spent by checks/on_disk (23), meta (1)`.
+
 > **Per-run scope:** Mana caps a single run (including any child rituals and retries inside it). It does not cap an external agent's own conversation with its model provider, and a standing cross-run **mana pool** is [not built yet](../not-built-yet.md).
 
 See [Ritual format](../language/ritual-format.md) and [Outcomes and exit codes](../language/outcomes.md) for all mana fields and `result.partial`.
@@ -79,6 +81,8 @@ Inscribed morning-brief as version 3.
   hash       fa147e0254bb77d85c1bd418917e6287fbca839263ce09985c5aac0e042c2782
   lines                                  pure              data.split · deterministic
   items                                  pure              data.filter · deterministic
+  triaged                                pure              each · deterministic
+                                         ↳ each iteration spends one item
   triaged/classify                       read              gemma/local-worker · probabilistic
                                          ↳ output is a model's claim; its structure is checked
 

@@ -1445,11 +1445,13 @@ fn a_pact_call_uses_only_the_remaining_total_and_reports_actual_tool_charges() {
         assert!(Instant::now() < until, "call 1 did not deliver");
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert_eq!(delivered.data["usage"]["tool_calls"], 4, "{delivered:?}");
+    // search, move and its verification; the pure compare is free.
+    assert_eq!(delivered.data["usage"]["tool_calls"], 3, "{delivered:?}");
     a.call("pact_call", json!({"pact":"order-parts","args":{"amount":1}})).unwrap();
     let second = callee_run(&b, 2);
-    assert_eq!(second["mana"]["tool_calls"], 1);
-    assert_eq!(second["outcome"], "exhausted");
+    assert_eq!(second["mana"]["tool_calls"], 2);
+    // The inbox is empty now: the search fits, and there is nothing to move.
+    assert_eq!(second["outcome"], "returned", "{second}");
     stop(&[&a, &b]);
 }
 

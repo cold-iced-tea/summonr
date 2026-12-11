@@ -822,9 +822,9 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
     let h = Home::new("");
     h.inscribe_def(
         json!({
-            "ritual": "batch-inc",
+            "ritual": "batch-inc", "model": "mock/keyword",
             "reagents": {"data": {"select": ["arithmetic"]}},
-            "mana": {"requests": 0, "tool_calls": 2, "time": "10s"},
+            "mana": {"requests": 2, "time": "10s"},
             "steps": [{
                 "id": "batch",
                 "each": "x in [10, 20, 30]",
@@ -832,7 +832,7 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
                     "id": "inc",
                     "operation": "data.arithmetic",
                     "arguments": {"left": "${x}", "right": 1, "operator": "add"}
-                }]
+                }, {"id": "say", "model": {"prompt": "your receipt ${x}"}}]
             }],
             "return": {"items": "${steps.batch.output}"}
         }),
@@ -847,7 +847,7 @@ fn revive_resumes_exhausted_batch_from_checkpoint_without_re_running_completed_i
         "{first_done}"
     );
 
-    // Reviving resumes from the 2-item checkpoint, so only item 30 needs 1 tool call.
+    // Reviving resumes from the 2-item checkpoint, so only item 30 needs 1 request.
     let revived = h.call("revive", json!({"summon": first_id})).unwrap();
     let revived_id = revived["summon"].as_str().unwrap().to_string();
     assert_eq!(revived["revived_from"], first_id);

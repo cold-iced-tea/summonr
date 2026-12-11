@@ -44,6 +44,13 @@ pub struct Meter {
     /// this meter. Only the root meter, which every child and worker
     /// shares, is counted; see `Run::impure_count`.
     pub impure: AtomicU64,
+    /// What spent each counted axis (`tool_calls`, `items`, `requests`),
+    /// by step site with loop indices removed, so an exhausted run can say
+    /// what used its budget.
+    pub spent_by: Mutex<BTreeMap<(&'static str, String), u64>>,
+    /// The deadline is the owner's `limits.run_time`, not the ritual's own
+    /// `mana.time`.
+    pub deadline_is_default: bool,
 }
 
 #[cfg(test)]
@@ -84,6 +91,42 @@ impl Meter {
             cost_microusd: AtomicU64::new(0),
             cost_known: AtomicBool::new(true),
             impure: AtomicU64::new(0),
+            spent_by: Mutex::default(),
+            deadline_is_default: false,
+        }
+    }
+
+    /// Note that `site` spent `n` of `axis` under this meter.
+    pub(crate) fn note_spent(&self, axis: &'static str, site: &str, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut by = self.spent_by.lock().unwrap();
+        let slot = by.entry((axis, site.to_string())).or_insert(0);
+        *slot = slot.saturating_add(n);
+    }
+
+    /// `; most spent by A (n), B (m)`: the top three sites for `axis`, or
+    /// nothing when none is recorded.
+    pub(crate) fn top_spenders(&self, axis: &str) -> String {
+        let by = self.spent_by.lock().unwrap();
+        let mut top: Vec<(&str, u64)> = by
+            .iter()
+            .filter(|((a, _), _)| *a == axis)
+            .map(|((_, site), n)| (site.as_str(), *n))
+            .collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        if top.is_empty() {
+            return String::new();
+        }
+        let named: Vec<String> = top.iter().take(3).map(|(site, n)| format!("{site} ({n})")).collect();
+        format!("; most spent by {}", named.join(", "))
+    }
+
+    fn merge_spent(&self, other: &Meter) {
+        let theirs = other.spent_by.lock().unwrap().clone();
+        for ((axis, site), n) in theirs {
+            self.note_spent(axis, &site, n);
         }
     }
 
@@ -126,7 +169,11 @@ impl Meter {
 
     fn check_time(&self) -> Result<(), Fail> {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(Fail::Exhausted("time limit reached".into()));
+            return Err(Fail::Exhausted(if self.deadline_is_default {
+                "time limit reached (limits.run_time; the ritual sets no mana.time)".into()
+            } else {
+                "time limit reached".into()
+            }));
         }
         Ok(())
     }
@@ -573,6 +620,10 @@ pub struct Run {
     /// Set during `finish_main` when this run's returned result depended on a
     /// model step (directly or via tainted inputs/control flow).
     pub output_model_tainted: bool,
+    /// The loops with a pure body this work runs inside, innermost last,
+    /// when the run has no time ceiling. Their iterations spend no items, so
+    /// what they record is bounded as data: see `Run::charge_pure_loops`.
+    pub pure_loops: Vec<Arc<PureLoop>>,
     /// A step in this run's body abstained, whatever the run's outcome.
     pub(crate) body_abstained: bool,
     /// The body's own frame ended marked as depending on an abstention.
@@ -592,6 +643,13 @@ pub struct Run {
     /// SHA-256 digests of regular files read during this run tree, pinned onto any held write
     /// petition so `permit` fails closed (`Stale`, exit 5) if underlying read-evidence mutates.
     pub read_evidence: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+/// A running loop whose body is pure, and the bytes of item results
+/// recorded under it so far (its own and every nested loop's).
+pub struct PureLoop {
+    site: String,
+    bytes: AtomicU64,
 }
 
 /// At most `max` characters of `s`, marked when cut.
@@ -801,11 +859,14 @@ impl Run {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit_counter(
         &self,
         lock: &'static Mutex<()>,
         check_live: bool,
         n: u64,
+        site: &str,
+        axis: &'static str,
         limit: fn(&Meter) -> Option<u64>,
         counter: fn(&Meter) -> &AtomicU64,
         exhausted_msg: &str,
@@ -815,53 +876,76 @@ impl Run {
             self.check_live()?;
         }
         for m in &self.meters {
-            if limit(m)
-                .is_some_and(|max| counter(m).load(Ordering::SeqCst).checked_add(n).is_none_or(|next| next > max))
+            if let Some(max) = limit(m)
+                .filter(|&max| counter(m).load(Ordering::SeqCst).checked_add(n).is_none_or(|next| next > max))
             {
-                return Err(Fail::Exhausted(exhausted_msg.into()));
+                return Err(Fail::Exhausted(format!(
+                    "{exhausted_msg} ({max}){}",
+                    m.top_spenders(axis)
+                )));
             }
         }
+        let site = spender_site(site);
         for m in &self.meters {
             counter(m).fetch_add(n, Ordering::SeqCst);
+            m.note_spent(axis, &site, n);
         }
         Ok(())
     }
 
-    fn admit_tools(&self, n: u64) -> Result<(), Fail> {
+    /// Admit `n` tool calls (an operation and its verification) for `site`.
+    pub(crate) fn admit_tools(&self, n: u64, site: &str) -> Result<(), Fail> {
         static ADMIT_TOOLS_LOCK: Mutex<()> = Mutex::new(());
         self.admit_counter(
             &ADMIT_TOOLS_LOCK,
             true,
             n,
+            site,
+            "tool_calls",
             |m| m.max_tool_calls,
             |m| &m.tool_calls,
-            "tool call limit reached (including verification)",
+            "tool call limit reached",
         )
     }
 
-    fn admit_item(&self) -> Result<(), Fail> {
+    /// Admit one item for `site`: a loop iteration whose body is not pure,
+    /// or one item a non-pure operation handles.
+    pub(crate) fn admit_item(&self, site: &str) -> Result<(), Fail> {
         static ADMIT_ITEMS_LOCK: Mutex<()> = Mutex::new(());
         self.admit_counter(
             &ADMIT_ITEMS_LOCK,
             false,
             1,
+            site,
+            "items",
             |m| m.max_items,
             |m| &m.items,
             "item limit reached",
         )
     }
 
-    fn admit_request(&self) -> Result<(), Fail> {
+    fn admit_request(&self, site: &str) -> Result<(), Fail> {
         static ADMIT_REQUESTS_LOCK: Mutex<()> = Mutex::new(());
         let _guard = ADMIT_REQUESTS_LOCK.lock().unwrap();
         for meter in &self.meters {
+            if let Some(limit) = meter
+                .max_requests
+                .filter(|&m| meter.requests.load(Ordering::SeqCst) >= m)
+            {
+                return Err(Fail::Exhausted(format!(
+                    "request limit of {limit} reached{}",
+                    meter.top_spenders("requests")
+                )));
+            }
             meter.check()?;
         }
         self.check_live()?;
         // Admission consumes a request even when the backend fails or times
         // out; a failed attempt must not become a free implicit retry.
+        let site = spender_site(site);
         for meter in &self.meters {
             meter.requests.fetch_add(1, Ordering::SeqCst);
+            meter.note_spent("requests", &site, 1);
         }
         Ok(())
     }
@@ -902,9 +986,74 @@ impl Run {
             step_work_mark: self.step_work_mark,
             steps_nesting: self.steps_nesting,
             output_model_tainted: false,
+            pure_loops: self.pure_loops.clone(),
             body_abstained: false,
             body_abstain_marked: false,
             read_evidence: self.read_evidence.clone(),
+        }
+    }
+
+    /// Whether these steps are pure throughout: no model, no operation that
+    /// is not pure, no verification, and every child ritual (pinned as it
+    /// will run) pure throughout too, its `finally` included. Unknown
+    /// children count as not pure.
+    fn steps_pure(&self, steps: &[Step], depth: u32) -> bool {
+        steps.iter().all(|st| match st {
+            Step::Operation(o) => {
+                op_is_pure(&self.core.cfg, &o.operation)
+                    && o.verify.is_none()
+                    && self.steps_pure(&o.fallback, depth)
+            }
+            Step::Model(_) => false,
+            Step::If(b) => {
+                self.steps_pure(&b.then, depth)
+                    && self.steps_pure(&b.otherwise, depth)
+                    && b.unknown.as_deref().is_none_or(|u| self.steps_pure(u, depth))
+            }
+            Step::Match(m) => {
+                m.cases.values().all(|b| self.steps_pure(b, depth))
+                    && self.steps_pure(&m.otherwise, depth)
+            }
+            Step::Each(e) => self.steps_pure(&e.steps, depth),
+            Step::Ritual(r) => {
+                if self.depth + depth >= self.core.cfg.max_depth() {
+                    return false;
+                }
+                let Ok(Some((_, hash, def))) = self.core.load_ritual(&r.ritual, r.version) else {
+                    return false;
+                };
+                if r.hash.as_deref().is_some_and(|h| h != hash) {
+                    return false;
+                }
+                match (plan::compile(&def.steps), plan::compile(&def.finally)) {
+                    (Ok(main), Ok(fin)) => {
+                        self.steps_pure(&main, depth + 1) && self.steps_pure(&fin, depth + 1)
+                    }
+                    _ => false,
+                }
+            }
+        })
+    }
+
+    /// Count `bytes` of recorded loop results against every enclosing loop
+    /// with a pure body. Pure work spends no mana, so a pure loop is bounded
+    /// by time and by the data limit on what it records.
+    fn charge_pure_loops(&self, bytes: u64) -> Result<(), Fail> {
+        let limit = self.core.cfg.data_bytes() as u64;
+        for l in &self.pure_loops {
+            let total = l.bytes.fetch_add(bytes, Ordering::SeqCst).saturating_add(bytes);
+            if total > limit {
+                return Err(pure_loop_over(&l.site, limit));
+            }
+        }
+        Ok(())
+    }
+
+    fn pure_loops_over(&self) -> Result<(), Fail> {
+        let limit = self.core.cfg.data_bytes() as u64;
+        match self.pure_loops.iter().find(|l| l.bytes.load(Ordering::SeqCst) > limit) {
+            Some(l) => Err(pure_loop_over(&l.site, limit)),
+            None => Ok(()),
         }
     }
 
@@ -1159,6 +1308,8 @@ impl Run {
             cost_microusd: AtomicU64::new(start.2),
             cost_known: AtomicBool::new(root.cost_known.load(Ordering::SeqCst)),
             impure: AtomicU64::new(start.3),
+            spent_by: Mutex::default(),
+            deadline_is_default: false,
         });
         let meters = std::mem::replace(&mut self.meters, vec![cleanup.clone()]);
         let cancel = std::mem::replace(&mut self.cancel, Arc::new(AtomicBool::new(false)));
@@ -1215,6 +1366,7 @@ impl Run {
             m.cost_microusd.fetch_add(dc, Ordering::SeqCst);
             m.tool_calls.fetch_add(load(&cleanup.tool_calls), Ordering::SeqCst);
             m.items.fetch_add(load(&cleanup.items), Ordering::SeqCst);
+            m.merge_spent(&cleanup);
             if !cleanup.cost_known.load(Ordering::SeqCst) {
                 m.cost_known.store(false, Ordering::SeqCst);
             }
@@ -1684,6 +1836,10 @@ impl Run {
         let Some((key, price)) = self.core.cfg.operation_cost(op, args) else {
             return Ok(());
         };
+        // Pure code is free: no declared price applies to it.
+        if op_is_pure(&self.core.cfg, op) {
+            return Ok(());
+        }
         if self.io.simulates(op, Some(&self.core.cfg)) {
             return Ok(());
         }
@@ -1835,12 +1991,24 @@ impl Run {
             );
         }
 
-        self.admit_tools(1 + u64::from(check.is_some()))?;
+        // Mana prices inference and contact with the world: a pure
+        // operation (and every item a `data.map`/`filter`/`fold` handles)
+        // spends no tool calls and no items, only time. A verification is
+        // an observation, so it still counts.
+        let pure = effect == "pure";
+        let calls = u64::from(!pure) + u64::from(check.is_some());
+        if calls > 0 {
+            self.admit_tools(calls, &fence_step)?;
+        }
         let on_item = || {
-            self.check_live()?;
-            self.admit_item()?;
-            if matches!(op, "data.map" | "data.fold") {
-                self.admit_tools(1)?;
+            // Checked before every value, so a long collection stops within
+            // one value's work of its deadline, and says where.
+            self.check_live().map_err(|f| match f {
+                Fail::Exhausted(m) => Fail::Exhausted(format!("{m} in step {sid}")),
+                other => other,
+            })?;
+            if !pure {
+                self.admit_item(&fence_step)?;
             }
             Ok(())
         };
@@ -1897,13 +2065,13 @@ impl Run {
                 crate::core::FenceAcquire::Proceed { fence_key } => Some(fence_key),
             }
         } else {
-            if self.core.cfg.operation_cost(op, &args).is_some() {
+            // A pure step draws on no price and no pool.
+            if !pure && self.core.cfg.operation_cost(op, &args).is_some() {
                 reagent::authorize(self.core.cfg.mail_root.as_deref(), op, &args, &auth)?;
                 self.charge_price(sid, op, &args)?;
             }
             None
         };
-        let pure = effect == "pure";
         // A pure step has nothing to fence or reconcile, so it needs no
         // intent record ahead of its result.
         if !pure {
@@ -2441,7 +2609,7 @@ impl Run {
             );
             Fail::Failed(msg)
         })?;
-        self.admit_request()?;
+        self.admit_request(&self.scoped_site(s.id.as_deref(), "model"))?;
         self.models_used.lock().unwrap().insert(model.clone());
         let req = ChatReq {
             model: model_name,
@@ -2809,6 +2977,29 @@ impl Run {
         fatal
     }
 
+    /// Admit one loop iteration: an item when the body is not pure, and
+    /// otherwise only a check that enclosing pure loops are within bounds.
+    fn admit_loop_item(&self, pure_body: bool, loop_site: &str) -> Result<(), Fail> {
+        if pure_body {
+            self.pure_loops_over()
+        } else {
+            self.admit_item(loop_site)
+        }
+    }
+
+    /// After an iteration: count its record against enclosing pure loops.
+    /// Each operation still pays for itself, so a pure-judged body that
+    /// reached the world anyway would spend its tool calls there.
+    fn charge_loop_record(&self, items: &[BatchItem]) -> Result<(), Fail> {
+        if self.pure_loops.is_empty() {
+            return Ok(());
+        }
+        let bytes = items
+            .last()
+            .map_or(0, |i| serde_json::to_string(i).map_or(0, |t| t.len() as u64 + 1));
+        self.charge_pure_loops(bytes)
+    }
+
     fn run_each_item(
         &mut self,
         each_site: &str,
@@ -2932,6 +3123,20 @@ impl Run {
             self.mark_abstain_work();
         }
         let mut stop: Option<Fail> = None;
+        // An iteration spends an item only when the body can do something
+        // that is not pure; a pure body is bounded by time and data instead.
+        let loop_site = self.scoped_site(s.id.as_deref(), format_args!("#{step_idx}:each"));
+        let pure_body = self.steps_pure(body, 0);
+        // A pure loop is bounded by the ritual's own `mana.time`; with only
+        // the owner's `limits.run_time`, what it records is bounded as data too.
+        let bounded_as_data = pure_body
+            && self.meters.iter().all(|m| m.deadline.is_none() || m.deadline_is_default);
+        if bounded_as_data {
+            self.pure_loops.push(Arc::new(PureLoop {
+                site: spender_site(&loop_site),
+                bytes: AtomicU64::new(0),
+            }));
+        }
         if s.parallel <= 1 {
             for (i, item) in list.into_iter().enumerate() {
                 if i < resume_from {
@@ -2941,7 +3146,7 @@ impl Run {
                     stop = Some(f);
                     break;
                 }
-                if let Err(f) = self.admit_item() {
+                if let Err(f) = self.admit_loop_item(pure_body, &loop_site) {
                     stop = Some(f);
                     break;
                 }
@@ -2957,6 +3162,10 @@ impl Run {
                 if let Some(f) = self.record_batch_item(
                     impure_before, &id, s.keep.as_deref(), top_level, keep_going, &mut items, label, frame, ran,
                 ) {
+                    stop = Some(f);
+                    break;
+                }
+                if let Err(f) = self.charge_loop_record(&items) {
                     stop = Some(f);
                     break;
                 }
@@ -2993,7 +3202,10 @@ impl Run {
                                     break;
                                 }
                                 let (i, item) = &remaining[pos];
-                                if let Err(f) = worker.check_live().and_then(|_| worker.admit_item())
+                                if let Err(f) = worker
+                                    .check_live()
+                                    .and_then(|_| worker.pure_loops_over())
+                                    .and_then(|_| worker.admit_loop_item(pure_body, &loop_site))
                                 {
                                     let mut ps = pre_stop.lock().unwrap();
                                     if ps.as_ref().is_none_or(|(pi, _)| pos < *pi) {
@@ -3046,6 +3258,10 @@ impl Run {
                         stop = Some(f);
                         break;
                     }
+                    if let Err(f) = self.charge_loop_record(&items) {
+                        stop = Some(f);
+                        break;
+                    }
                 }
                 if stop.is_none() {
                     if let Some((_, f)) = pre {
@@ -3053,6 +3269,9 @@ impl Run {
                     }
                 }
             }
+        }
+        if bounded_as_data {
+            self.pure_loops.pop();
         }
         let counts = BatchCounts::from_items(n, &items);
         let failed = counts.failed + counts.invalid;
@@ -3100,6 +3319,40 @@ impl Run {
             None => Ok(()),
         }
     }
+}
+
+fn pure_loop_over(site: &str, limit: u64) -> Fail {
+    Fail::Invalid(format!(
+        "each {site}: a loop with a pure body spends no items, so with no mana.time its results are bounded by the data limit, and they passed {limit} bytes (limits.data_bytes); set mana.time to bound it by time instead, raise limits.data_bytes in config.yaml, or narrow the list first"
+    ))
+}
+
+/// Whether `op` is pure: computed by Summonr itself (or a sandboxed
+/// module the owner declared pure), with no contact with the world.
+pub(crate) fn op_is_pure(cfg: &crate::util::Config, op: &str) -> bool {
+    op.split_once('.').is_some_and(|(reagent, tool)| {
+        reagent::tool_meta(Some(cfg), reagent, tool).is_some_and(|t| t.effect == "pure")
+    })
+}
+
+/// A step site as a spender: loop indices (`[3]`) removed, so every
+/// iteration of a loop's step counts under one name.
+fn spender_site(site: &str) -> String {
+    let mut out = String::with_capacity(site.len());
+    let mut chars = site.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '[' {
+            let rest: String = chars.clone().take_while(|c| *c != ']').collect();
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                for _ in 0..=rest.len() {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn is_fatal_batch_err(ran: &Result<(), Fail>, keep_going: bool) -> bool {

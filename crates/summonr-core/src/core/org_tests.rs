@@ -643,6 +643,7 @@ fn narrowed_parent_stops_running_familiar() {
         step_work_mark: 0,
         steps_nesting: 0,
         output_model_tainted: false,
+        pure_loops: Vec::new(),
         body_abstained: false,
         body_abstain_marked: false,
         input_abstain: HashSet::new(),

@@ -154,6 +154,10 @@ pub struct Config {
 pub struct LimitsConfig {
     /// Maximum encoded JSON byte size for `data.*` values (default 1 MiB; 64 KiB..=16 MiB).
     pub data_bytes: Option<usize>,
+    /// Wall-clock ceiling for a run whose ritual sets no `mana.time`, such
+    /// as `10m` (the default). Pure work spends no other mana, so this is
+    /// what always ends it.
+    pub run_time: Option<String>,
 }
 
 /// Configuration for the Linux `SO_PEERCRED`-authenticated agent socket (`agent.sock`).
@@ -914,7 +918,22 @@ pub fn check_static_mcp_header(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `limits.run_time` when the owner sets none.
+pub const DEFAULT_RUN_TIME_MS: u64 = 600_000;
+
 impl Config {
+    /// The deadline for a run whose ritual sets no `mana.time`.
+    pub fn run_time_ms(&self) -> Result<u64, String> {
+        match self.limits.run_time.as_deref() {
+            None => Ok(DEFAULT_RUN_TIME_MS),
+            Some(raw) => match parse_duration(raw) {
+                Ok(0) => Err("limits.run_time: must be more than zero".into()),
+                Ok(ms) => Ok(ms),
+                Err(e) => Err(format!("limits.run_time: {e}")),
+            },
+        }
+    }
+
     /// The global `petition_ttl` in milliseconds, which is also the ceiling
     /// for a step's own `petition_ttl`. `None` means petitions do not expire.
     pub fn petition_ttl_ms(&self) -> Result<Option<u64>, String> {

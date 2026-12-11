@@ -472,6 +472,7 @@ pub fn load_config(paths: &Paths) -> Result<Config, String> {
     cfg.shadow_costs
         .validate()
         .map_err(|e| format!("{}: {e}", p.display()))?;
+    cfg.run_time_ms().map_err(|e| format!("{}: {e}", p.display()))?;
     for (name, pool) in &cfg.pools {
         if name.is_empty()
             || !name
@@ -806,6 +807,16 @@ mod tests {
         assert_eq!(cfg.sight_limits(), (4_194_304, 4));
         let cfg = load_yaml("sight: {max_per_step: 2}\n").unwrap();
         assert_eq!(cfg.sight_limits(), (DEFAULT_SIGHT_MAX_BYTES, 2));
+    }
+
+    #[test]
+    fn config_run_time_defaults_and_is_checked_at_load() {
+        assert_eq!(Config::default().run_time_ms(), Ok(DEFAULT_RUN_TIME_MS));
+        assert_eq!(load_yaml("limits: {run_time: 2m}\n").unwrap().run_time_ms(), Ok(120_000));
+        for bad in ["0s", "soon"] {
+            let err = load_yaml(&format!("limits: {{run_time: {bad}}}\n")).unwrap_err();
+            assert!(err.contains("limits.run_time"), "{bad}: {err}");
+        }
     }
 
     #[test]

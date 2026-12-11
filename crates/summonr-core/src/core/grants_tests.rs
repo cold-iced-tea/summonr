@@ -2984,15 +2984,15 @@ fn hold_model_floor_survives_revive() {
     std::fs::create_dir_all(&dir).unwrap();
     let root = dir.to_str().unwrap();
 
-    // `clean` spends the only tool call, so `pad` exhausts the first run;
+    // `ask` spends the only request, so `pad` exhausts the first run;
     // the revived run restores `clean` from a checkpoint.
     let first = floor_flow_run(&home, "revive-write", root, json!({
-        "mana": {"tool_calls": 1, "time": "10s"},
+        "mana": {"requests": 1, "time": "10s"},
         "steps": [
             floor_flow_ask(),
             {"id": "clean", "operation": "data.trim",
              "arguments": {"text": "${steps.ask.output.category}"}},
-            {"id": "pad", "operation": "data.trim", "arguments": {"text": " x "}},
+            {"id": "pad", "model": {"prompt": "exhaust"}},
             floor_flow_write(root, "revived.txt", "${steps.clean.output}"),
         ]
     }));
@@ -3347,7 +3347,7 @@ fn abstention_denies_child_writes_after_revive() {
         "steps": [
             abstain_ask(),
             {"id": "loop", "each": "t in [\"a\", \"b\"]", "steps": [
-                {"id": "v", "operation": "data.trim", "arguments": {"text": "${t}"}}]},
+                {"id": "v", "model": {"prompt": "${t}"}}]},
             abstain_call("lit-write", json!({})),
         ]
     }));
@@ -3790,15 +3790,14 @@ fn abstain_mark_survives_revive() {
     let dir = home.root.join("unknown-revive");
     std::fs::create_dir_all(&dir).unwrap();
     let root = dir.to_str().unwrap();
-    // The loop completes with one abstention; `pad` then spends the tool
-    // budget. Revived, the loop comes back from checkpoints, and the write
-    // that reads its counts is still held under a `never` floor.
+    // The loop completes with one abstention (spending both requests); `pad`
+    // then exhausts the request budget. Revived, the loop comes back from
+    // checkpoints, and the write that reads its counts is still held under `never`.
     let first = abstain_flow_run(&home, "revive-marked", root, json!({
-        "mana": {"tool_calls": 1, "time": "10s", "requests": 4},
+        "mana": {"time": "10s", "requests": 2},
         "steps": [
             one_abstains_loop(),
-            {"id": "pad1", "operation": "data.trim", "arguments": {"text": " x "}},
-            {"id": "pad2", "operation": "data.trim", "arguments": {"text": " x "}},
+            {"id": "pad", "model": {"prompt": "exhaust"}},
             {"if": "steps.loop.counts.abstained > 0", "then": [withheld_write(root, "w1", "revived.txt")]},
         ]
     }));
