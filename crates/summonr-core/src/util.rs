@@ -55,6 +55,40 @@ pub fn resolve_paths() -> Result<Paths, crate::rpc::RpcErr> {
     })
 }
 
+/// Why a client may miss a core that is running: the core was started in a
+/// login session and serves `$XDG_RUNTIME_DIR/summonr/core.sock`, but this
+/// process has no `XDG_RUNTIME_DIR` (MCP clients often strip the
+/// environment), so it looked under the state directory instead. `None`
+/// unless the session socket is there to be named.
+pub fn runtime_dir_hint() -> Option<String> {
+    let home_set = std::env::var_os("SUMMONR_HOME").is_some();
+    let xdg_set = std::env::var_os("XDG_RUNTIME_DIR").is_some();
+    let uid = unsafe { libc::getuid() };
+    runtime_dir_hint_for(home_set, xdg_set, &PathBuf::from(format!("/run/user/{uid}")))
+}
+
+fn runtime_dir_hint_for(home_set: bool, xdg_set: bool, session: &std::path::Path) -> Option<String> {
+    if home_set || xdg_set {
+        return None;
+    }
+    let sock = session.join("summonr").join("core.sock");
+    sock.exists().then(|| {
+        format!(
+            "XDG_RUNTIME_DIR is not set, but a core socket exists at {}; run this command with XDG_RUNTIME_DIR={} (an MCP client may need to be told to pass the variable through)",
+            sock.display(),
+            session.display()
+        )
+    })
+}
+
+/// `message`, followed by the runtime-directory hint when it applies.
+pub fn with_runtime_dir_hint(message: String) -> String {
+    match runtime_dir_hint() {
+        Some(hint) => format!("{message}; {hint}"),
+        None => message,
+    }
+}
+
 /// Create `path` with mode `0o700` if absent, or tighten an existing directory
 /// to `0o700` when group/other bits are set. Returns `Ok(true)` when an
 /// existing directory had looser permissions and was tightened.
@@ -684,6 +718,23 @@ mod pricing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_dir_hint_names_the_session_socket_only_when_it_explains_the_miss() {
+        let session = std::env::temp_dir().join(new_id("summonr-session"));
+        std::fs::create_dir_all(session.join("summonr")).unwrap();
+        // No socket in the session directory: nothing is known, so no hint.
+        assert_eq!(runtime_dir_hint_for(false, false, &session), None);
+        std::fs::write(session.join("summonr").join("core.sock"), b"").unwrap();
+        let hint = runtime_dir_hint_for(false, false, &session).unwrap();
+        assert!(hint.contains("XDG_RUNTIME_DIR is not set"), "{hint}");
+        assert!(hint.contains(&session.join("summonr").join("core.sock").display().to_string()), "{hint}");
+        assert!(hint.contains(&format!("XDG_RUNTIME_DIR={}", session.display())), "{hint}");
+        // The variable is set, or SUMMONR_HOME decides the paths: not the cause.
+        assert_eq!(runtime_dir_hint_for(false, true, &session), None);
+        assert_eq!(runtime_dir_hint_for(true, false, &session), None);
+        std::fs::remove_dir_all(&session).unwrap();
+    }
 
     #[test]
     fn static_mcp_headers_refuse_credentials_and_line_breaks() {
