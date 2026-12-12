@@ -108,7 +108,10 @@ fn fetch_and_build_trace(client: &mut rpc::Client, id_arg: &str) -> Result<Value
     let record = client.call("get", json!({"summon": id}))?;
     let resolved = s(&record, "id").to_string();
     let events = client
-        .call("events", json!({"summon": resolved, "slim": false, "limit": 5000}))?
+        .call(
+            "events",
+            json!({"summon": resolved, "slim": false, "limit": 5000}),
+        )?
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -170,8 +173,49 @@ pub(crate) fn build_scry_trace(
 
     let mut nodes: Vec<Value> = Vec::new();
     let mut links: Vec<Value> = Vec::new();
-    let mut spine_ids: Vec<String> = Vec::new();
-    let mut opposing_ids: Vec<String> = Vec::new();
+    let mut producers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut blockers = Vec::new();
+    let mut calls = BTreeMap::new();
+    let mut holds = BTreeMap::new();
+    let mut returns = Vec::new();
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut quotes = BTreeMap::new();
+    let mut seen_attacks = std::collections::BTreeSet::new();
+    // An eligibility failure is permanent within the exported run. Collect
+    // it before emitting any attack, including intended attacks seen earlier.
+    let mut note = |arg: &str, info: &Value| {
+        if pruned(info) {
+            excluded.insert(arg.to_owned());
+        }
+        if let Some(src) = info["quote_source"].as_str() {
+            quotes.insert(arg.to_owned(), src.to_owned());
+        }
+    };
+    for (arg, info) in record["inputs"]["arguments_meta"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        note(arg, info);
+    }
+    for event in events {
+        let data = &event["data"];
+        if matches!(s(event, "kind"), "abstain" | "abstained") || pruned(data) {
+            note(s(data, "step"), &json!({"quarantined":true}));
+        }
+        for info in [
+            data,
+            &event["meta"],
+            &data["evidence"]["observed"],
+            &data["output"],
+        ] {
+            let arg = info["argument"].as_str().unwrap_or_else(|| s(data, "step"));
+            note(arg, info);
+            for (id, entry) in info["arguments_meta"].as_object().into_iter().flatten() {
+                note(id, entry);
+            }
+        }
+    }
 
     // 1. Root node.
     let root_id = "n_root".to_string();
@@ -191,9 +235,6 @@ pub(crate) fn build_scry_trace(
             "outcome": outcome,
         }
     }));
-    spine_ids.push(root_id.clone());
-
-    let mut last_split: Option<String> = None;
 
     // 2. Chronological event nodes.
     for (idx, ev) in events.iter().enumerate() {
@@ -206,7 +247,11 @@ pub(crate) fn build_scry_trace(
             .unwrap_or(kind_str);
         let nid = format!("n_ev_{idx}");
 
-        let (node_kind, dead_end, tethers, meta, is_split, is_opposing) = match kind_str {
+        if kind_str == "return" {
+            returns.extend(sources(&producers, &data["dependencies"]));
+            continue;
+        }
+        let (node_kind, dead_end, mut tethers, mut meta) = match kind_str {
             "model" | "model.attempt" => {
                 let model = data["model"].as_str().unwrap_or("model");
                 let op = ensure_outpost(&format!("model:{model}"), model, "model");
@@ -216,19 +261,16 @@ pub(crate) fn build_scry_trace(
                     failed,
                     vec![op],
                     json!({"event": kind_str, "step": step_name, "model": model}),
-                    false,
-                    failed,
                 )
             }
             "abstain" | "abstained" => {
-                let op = ensure_outpost("quarantine:abstain", "abstain_if quarantine", "quarantine");
+                let op =
+                    ensure_outpost("quarantine:abstain", "abstain_if quarantine", "quarantine");
                 (
                     "Leap",
                     true,
                     vec![op],
                     json!({"truth": "unknown", "status": "abstained", "quarantined": true, "step": step_name}),
-                    false,
-                    true,
                 )
             }
             "branch.then" | "branch.else" | "branch.unknown" => {
@@ -242,10 +284,14 @@ pub(crate) fn build_scry_trace(
                     false,
                     Vec::new(),
                     json!({"truth": truth, "branch": kind_str, "step": step_name}),
-                    true,
-                    false,
                 )
             }
+            "child" | "item" | "each" | "each.failed" | "branch.match" => (
+                "Subgoal",
+                kind_str == "each.failed",
+                Vec::new(),
+                json!({"event":kind_str,"step":step_name}),
+            ),
             "op" => {
                 let op_name = data["operation"].as_str().unwrap_or("op");
                 let lib = op_name.split('.').next().unwrap_or("reagent");
@@ -259,8 +305,6 @@ pub(crate) fn build_scry_trace(
                     false,
                     vec![oid],
                     json!({"event": "op", "step": step_name, "operation": op_name}),
-                    false,
-                    false,
                 )
             }
             "op.refused" | "rbac.denied" | "step.error" | "invalid" => (
@@ -268,10 +312,8 @@ pub(crate) fn build_scry_trace(
                 true,
                 Vec::new(),
                 json!({"event": kind_str, "step": step_name, "truth": "false"}),
-                false,
-                true,
             ),
-            "petition" | "hold" => {
+            "petition" | "hold" | "held" => {
                 let op_name = data["operation"].as_str().unwrap_or("write");
                 let lib = op_name.split('.').next().unwrap_or("reagent");
                 let oid = ensure_outpost(&format!("hold:{op_name}"), op_name, lib);
@@ -280,39 +322,112 @@ pub(crate) fn build_scry_trace(
                     false,
                     vec![oid],
                     json!({"truth": "unknown", "gate": "hold", "step": step_name, "operation": op_name}),
-                    false,
-                    false,
                 )
             }
             _ => continue,
         };
 
-        let mut node = json!({
-            "id": nid,
-            "kind": node_kind,
-            "title": format!("{step_name} · {kind_str}"),
-            "detail": text,
-            "dead_end": dead_end,
-            "tethers": tethers,
-            "meta": meta,
-        });
-        if dead_end {
-            if let Some(split_id) = &last_split {
-                node["side_of"] = json!(split_id);
+        let state = format!("{ritual}/{step_name}/{kind_str}");
+        if let Some(path) = data["read_path"].as_str() {
+            let label = format!("{path} · {}", s(data, "read_digest"));
+            tethers.push(ensure_outpost(&label, &label, "evidence"));
+        }
+        if let Some(binding) = data["expected_digest"].as_str() {
+            tethers.push(ensure_outpost(
+                &format!("binding:{binding}"),
+                binding,
+                "binding",
+            ));
+        }
+        if let Some(src) = data["quote_source"].as_str() {
+            tethers.push(ensure_outpost(&format!("quote:{src}"), src, "quote"));
+        }
+        let mut support = sources(&producers, &data["dependencies"]);
+        if data["return_source"] == true
+            && matches!(outcome, "returned" | "held")
+            && kind_str != "model.attempt"
+        {
+            returns.push(nid.clone());
+        }
+        if kind_str == "item" {
+            for key in data["outputs_from"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if let Some(from) = producers.get(key).and_then(|ids| ids.last()) {
+                    support.insert(from.clone());
+                }
             }
         }
-        nodes.push(node);
-
-        if is_split {
-            last_split = Some(nid.clone());
+        if kind_str == "child" {
+            calls.insert(s(data, "summon").to_owned(), nid.clone());
         }
-        if is_opposing {
-            opposing_ids.push(nid.clone());
-        } else {
-            if let Some(prev) = spine_ids.last() {
-                links.push(json!({"from": prev, "to": nid, "style": "supports"}));
+        if kind_str == "held" {
+            holds.insert(s(data, "petition").to_owned(), nid.clone());
+            meta["held_by"] = data["held_by"].clone();
+            for cause in data["held_by"].as_array().into_iter().flatten() {
+                let source = match cause.as_str() {
+                    Some("unknown") => "abstain",
+                    Some("partial_failure") => "each.failed",
+                    _ => continue,
+                };
+                support.extend(
+                    nodes
+                        .iter()
+                        .filter(|n| n["meta"]["event"] == source)
+                        .map(|n| s(n, "id").to_owned()),
+                );
             }
-            spine_ids.push(nid);
+        }
+        meta["event"] = json!(kind_str);
+        for from in support {
+            links.push(json!({"from":from,"to":nid,"style":"supports"}));
+        }
+        producers
+            .entry(step_name.into())
+            .or_default()
+            .push(nid.clone());
+        nodes.push(json!({"id": nid,"state_id":state,"kind":node_kind,"title":format!("{step_name} · {kind_str}"),
+            "detail": text,"dead_end":dead_end,"tethers":tethers,"meta":meta}));
+        if data["operation"] == "data.arg_grounded" {
+            let output = if data["output"].is_object() {
+                &data["output"]
+            } else {
+                &data["evidence"]["observed"]
+            };
+            let mut ids = BTreeMap::new();
+            for (arg, label) in output["labels"].as_object().into_iter().flatten() {
+                let info = &data["arguments_meta"][arg];
+                if excluded.contains(arg) || pruned(info) {
+                    continue;
+                }
+                let aid = format!("{nid}_arg_{}", ids.len());
+                ids.insert(arg.clone(), aid.clone());
+                let quote = quotes
+                    .get(arg)
+                    .map(|src| ensure_outpost(&format!("quote:{src}"), src, "quote"));
+                nodes.push(json!({"id":aid,"state_id":format!("{state}/{arg}"),"title":arg,"kind":"Subgoal",
+                    "dead_end":label=="out","tethers":quote.into_iter().collect::<Vec<_>>(),
+                    "meta":{"argument":arg,"arg_status":label,"quarantined":false,"reinstated":output["reinstated"].as_array().is_some_and(|xs|xs.contains(&json!(arg)))}}));
+                links.push(json!({"from":aid,"to":nid,"style":"supports"}));
+            }
+            for edge in data["arguments"]["attacks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let (Some(from), Some(to)) = (ids.get(s(edge, "from")), ids.get(s(edge, "to")))
+                else {
+                    continue;
+                };
+                let link = json!({"from":from,"to":to,"style":"opposes"});
+                if seen_attacks.insert((from.clone(), to.clone())) {
+                    blockers.push(link.clone());
+                    links.push(link);
+                }
+            }
         }
     }
 
@@ -326,6 +441,7 @@ pub(crate) fn build_scry_trace(
         let dead_end = coutcome != "returned";
         nodes.push(json!({
             "id": nid,
+            "state_id":format!("{ritual}/child/{critual}"),
             "kind": "Subgoal",
             "title": format!("child · {critual} ({coutcome})"),
             "detail": format!("child summon {cid}"),
@@ -333,13 +449,8 @@ pub(crate) fn build_scry_trace(
             "tethers": [oid],
             "meta": {"child_id": cid, "ritual": critual, "outcome": coutcome},
         }));
-        if let Some(prev) = spine_ids.last() {
-            links.push(json!({"from": prev, "to": nid, "style": "supports"}));
-        }
-        if dead_end {
-            opposing_ids.push(nid);
-        } else {
-            spine_ids.push(nid);
+        if let Some(call) = calls.get(cid) {
+            links.push(json!({"from":nid,"to":call,"style":"supports"}));
         }
     }
 
@@ -353,31 +464,53 @@ pub(crate) fn build_scry_trace(
         let nid = format!("n_pet_{idx}");
         let (nkind, dead_end) = match pstatus {
             "pending" => ("Hole", false),
-            "permitted" => ("Auto", false),
+            "applied" | "permitted" => ("Auto", false),
             _ => ("Subgoal", true),
         };
+        let mut tethers = vec![oid];
+        let mut support = std::collections::BTreeSet::new();
+        if let Some(event) = holds.get(pid) {
+            support.insert(event.clone());
+        }
+        for (path, pin) in pet["evidence_digests"].as_object().into_iter().flatten() {
+            let digest = pin
+                .as_str()
+                .or_else(|| pin["expected"].as_str())
+                .unwrap_or("unpinned");
+            let label = format!("{path} · {digest}");
+            tethers.push(ensure_outpost(&label, &label, "evidence"));
+            support.extend(sources(&producers, &pin["steps"]));
+        }
+        if let Some(binding) = pet["expected_digest"]
+            .as_str()
+            .or_else(|| pet["digest"].as_str())
+        {
+            let label = format!("{pop} expected_digest {binding}");
+            tethers.push(ensure_outpost(&label, &label, "binding"));
+        }
+        for from in support {
+            links.push(json!({"from":from,"to":nid,"style":"supports"}));
+        }
+        if pstatus == "pending" {
+            returns.push(nid.clone());
+        }
         nodes.push(json!({
             "id": nid,
             "kind": nkind,
             "title": format!("petition · {pop} ({pstatus})"),
             "detail": format!("petition {pid} · status {pstatus}"),
             "dead_end": dead_end,
-            "tethers": [oid],
+            "tethers": tethers,
+            "state_id":format!("{ritual}/{}/petition/{pop}",s(pet,"step")),
             "meta": {
+                "held_by":pet["held_by"],"evidence_digests":pet["evidence_digests"],
+                "expected_digest":pet["digest"],
                 "petition_id": pid,
                 "operation": pop,
                 "status": pstatus,
-                "truth": if pstatus == "pending" { "unknown" } else if pstatus == "permitted" { "true" } else { "false" },
+                "truth": if pstatus == "pending" { "unknown" } else if matches!(pstatus,"applied"|"permitted") { "true" } else { "false" },
             },
         }));
-        if let Some(prev) = spine_ids.last() {
-            links.push(json!({"from": prev, "to": nid, "style": "supports"}));
-        }
-        if dead_end {
-            opposing_ids.push(nid);
-        } else {
-            spine_ids.push(nid);
-        }
     }
 
     // 5. Terminal node (`Qed` for clean return, `Hole` for held/abstained, dead-end `Subgoal` otherwise).
@@ -386,7 +519,12 @@ pub(crate) fn build_scry_trace(
         "proved" => ("Qed", "Qed · returned", false, "true"),
         "held" => ("Hole", "Hold · awaiting owner approval", false, "unknown"),
         "abstained" => ("Hole", "Abstained · output withheld", false, "unknown"),
-        other => ("Subgoal", if other.is_empty() { "Ended" } else { other }, true, "false"),
+        other => (
+            "Subgoal",
+            if other.is_empty() { "Ended" } else { other },
+            true,
+            "false",
+        ),
     };
     nodes.push(json!({
         "id": term_id,
@@ -401,11 +539,17 @@ pub(crate) fn build_scry_trace(
             "tokens": tokens,
         }
     }));
-    if let Some(prev) = spine_ids.last() {
-        links.push(json!({"from": prev, "to": term_id, "style": "supports"}));
+    for from in returns {
+        links.push(json!({"from":from,"to":term_id,"style":"supports"}));
     }
-    for opp in opposing_ids {
-        links.push(json!({"from": opp, "to": term_id, "style": "opposes"}));
+    for node in &mut nodes {
+        if node["state_id"].is_null() {
+            node["state_id"] = json!(format!(
+                "{ritual}/{}/{}",
+                s(node, "kind"),
+                s(&node["meta"], "ritual")
+            ));
+        }
     }
 
     json!({
@@ -415,6 +559,102 @@ pub(crate) fn build_scry_trace(
         "status": status,
         "outposts": outposts,
         "nodes": nodes,
+        "negative_blockers":blockers,
         "links": links,
     })
+}
+
+fn pruned(info: &Value) -> bool {
+    info["arg_status"] == "pruned"
+        || info["status"] == "quarantined"
+        || info["quarantined"] == true
+        || info["abstained"] == true
+        || info["status"] == "abstained"
+        || info["quote_verified"] == false
+}
+
+fn sources(
+    producers: &BTreeMap<String, Vec<String>>,
+    deps: &Value,
+) -> std::collections::BTreeSet<String> {
+    deps.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|id| producers.get(id))
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn independent_steps_and_contingent_attacks() {
+    let events = [
+        json!({"kind":"op","data":{"step":"a"}}),
+        json!({"kind":"op","data":{"step":"b"}}),
+        json!({"kind":"op","data":{"step":"judge","operation":"data.arg_grounded","dependencies":["a"],
+      "arguments":{"attacks":[{"from":"x","to":"y"},{"from":"z","to":"x"}]},
+      "output":{"labels":{"x":"in","y":"out","z":"in"}},"arguments_meta":{"z":{"quote_verified":false}}}}),
+    ];
+    let t = build_scry_trace(&json!({"ritual":"r"}), &events, &[], &[]);
+    let links = t["links"].as_array().unwrap();
+    assert!(!links.iter().any(|l| l["to"] == "n_ev_1"));
+    assert!(links
+        .iter()
+        .any(|l| l["from"] == "n_ev_0" && l["to"] == "n_ev_2"));
+    assert_eq!(links.iter().filter(|l| l["style"] == "opposes").count(), 1);
+    assert!(t["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["meta"]["arg_status"] == "out"
+            && n["dead_end"] == true
+            && n["meta"]["quarantined"] == false));
+}
+
+#[test]
+fn anchor_loss_reinstates_only_eligible_arguments() {
+    let trace = |run: &str, anchored: bool| {
+        let mut labels = json!({"a":"in","q":"in","u":"in","v":"in"});
+        if anchored {
+            labels["a"] = json!("out");
+            labels["b"] = json!("in");
+        }
+        let events = [
+            json!({"kind":"op","data":{"step":"court","operation":"data.arg_grounded",
+            "arguments":{"attacks":(["b","q","u","v"].map(|from|json!({"from":from,"to":"a"})))},
+            "output":{"labels":labels},"arguments_meta":{"b":{"quote_source":"log"},"q":{"quarantined":true},
+            "u":{"status":"abstained"},"v":{"quote_verified":false}}}}),
+        ];
+        build_scry_trace(&json!({"id":run,"ritual":"court"}), &events, &[], &[])
+    };
+    let old = trace("old", true);
+    let new = trace("new", false);
+    let arg = |t: &Value| {
+        t["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["meta"]["argument"] == "a")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(arg(&old)["state_id"], arg(&new)["state_id"]);
+    assert_eq!(arg(&new)["meta"]["arg_status"], "in");
+    assert_eq!(old["negative_blockers"].as_array().unwrap().len(), 1);
+    assert_eq!(new["negative_blockers"], json!([]));
+    assert!(old["outposts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["library"] == "quote"));
+    assert_eq!(
+        new["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["meta"]["argument"].is_string())
+            .count(),
+        1
+    );
 }

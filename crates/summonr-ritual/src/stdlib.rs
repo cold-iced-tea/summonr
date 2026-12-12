@@ -1721,10 +1721,13 @@ fn arg_grounded(a: &Value, limit: usize) -> Result<Value, String> {
         }
     }
 
-    let mut attackers: BTreeMap<String, BTreeSet<String>> = args
+    let index: BTreeMap<_, _> = args
         .iter()
-        .map(|id| (id.clone(), BTreeSet::new()))
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
         .collect();
+    let mut outgoing = vec![BTreeSet::new(); args.len()];
+    let mut degree = vec![0usize; args.len()];
     for (idx, item) in raw_attacks.iter().enumerate() {
         let from = item
             .get("from")
@@ -1744,10 +1747,9 @@ fn arg_grounded(a: &Value, limit: usize) -> Result<Value, String> {
                 "arg_grounded: attacks[{idx}].to `{to}` is not in `arguments`"
             ));
         }
-        attackers
-            .get_mut(to)
-            .expect("argument exists")
-            .insert(from.to_string());
+        if outgoing[index[from]].insert(index[to]) {
+            degree[index[to]] += 1;
+        }
     }
 
     let target = match a.get("target") {
@@ -1764,61 +1766,59 @@ fn arg_grounded(a: &Value, limit: usize) -> Result<Value, String> {
         }
     };
 
-    // Monotone fixpoint of Dung's characteristic function F (Caminada grounded labelling):
-    // - An argument becomes `in` once every attacker is `out` (unattacked args are `in` on round 0).
-    // - An argument becomes `out` once at least one attacker is `in`.
-    // - Whatever remains unlabelled at fixpoint is `undecided` (blocked by an undefeated cycle).
-    let mut in_set = BTreeSet::new();
-    let mut out_set = BTreeSet::new();
-    let mut remaining = args.clone();
-
-    loop {
-        let mut newly_in = Vec::new();
-        let mut newly_out = Vec::new();
-        for id in &remaining {
-            let atks = &attackers[id];
-            if atks.iter().any(|b| in_set.contains(b)) {
-                newly_out.push(id.clone());
-            } else if atks.iter().all(|b| out_set.contains(b)) {
-                newly_in.push(id.clone());
-            }
-        }
-        if newly_in.is_empty() && newly_out.is_empty() {
-            break;
-        }
-        for id in newly_in {
-            remaining.remove(&id);
-            in_set.insert(id);
-        }
-        for id in newly_out {
-            remaining.remove(&id);
-            out_set.insert(id);
+    // An IN vertex defeats its targets. Only the first defeat releases
+    // their outgoing attacks. Each vertex enters the queue at most once.
+    let mut left = degree.clone();
+    let mut status = vec!["undecided"; args.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for (i, &n) in left.iter().enumerate() {
+        if n == 0 {
+            status[i] = "in";
+            queue.push_back(i);
         }
     }
-
-    let in_list: Vec<String> = in_set.iter().cloned().collect();
-    let out_list: Vec<String> = out_set.iter().cloned().collect();
-    let undecided_list: Vec<String> = remaining.iter().cloned().collect();
-    let reinstated: Vec<String> = in_set
-        .iter()
-        .filter(|id| !attackers[*id].is_empty())
-        .cloned()
-        .collect();
-
+    while let Some(i) = queue.pop_front() {
+        for &j in &outgoing[i] {
+            if status[j] != "undecided" {
+                continue;
+            }
+            if status[i] == "in" {
+                status[j] = "out";
+            } else {
+                left[j] -= 1;
+                if left[j] != 0 {
+                    continue;
+                }
+                status[j] = "in";
+            }
+            queue.push_back(j);
+        }
+    }
+    let mut in_list = Vec::new();
+    let mut out_list = Vec::new();
+    let mut undecided_list = Vec::new();
+    let mut reinstated = Vec::new();
     let mut labels = serde_json::Map::new();
-    for id in &args {
-        let lbl = if in_set.contains(id) {
-            "in"
-        } else if out_set.contains(id) {
-            "out"
-        } else {
-            "undecided"
-        };
-        labels.insert(id.clone(), Value::String(lbl.into()));
+    for (i, id) in args.iter().enumerate() {
+        match status[i] {
+            "in" => {
+                in_list.push(id.clone());
+                if degree[i] > 0 {
+                    reinstated.push(id.clone());
+                }
+            }
+            "out" => out_list.push(id.clone()),
+            _ => undecided_list.push(id.clone()),
+        }
+        labels.insert(id.clone(), Value::String(status[i].into()));
     }
 
     let has_cycle = !undecided_list.is_empty();
-    let reason = if has_cycle { "attack_cycle" } else { "grounded" };
+    let reason = if has_cycle {
+        "attack_cycle"
+    } else {
+        "grounded"
+    };
     let target_status = target.map(|t| labels[t].clone()).unwrap_or(Value::Null);
     let target_reinstated = target.is_some_and(|t| reinstated.iter().any(|r| r == t));
 
@@ -3326,4 +3326,181 @@ mod tests {
         .unwrap_err()
         .contains("target `ghost`"));
     }
+}
+
+#[test]
+fn grounded_scan_equivalence() {
+    for (n, edges) in [
+        (1, vec![(0, 0)]),
+        (3, vec![(0, 1), (1, 0), (1, 2)]),
+        (3, vec![(0, 1), (1, 2), (2, 0)]),
+        (3, vec![(0, 1), (1, 0), (2, 1), (2, 1)]),
+        (1000, (1..1000).map(|i| (i - 1, i)).collect()),
+    ] {
+        let graph = json!({
+            "arguments": (0..n).map(|i| i.to_string()).collect::<Vec<_>>(),
+            "attacks": edges.iter().map(|(a,b)| json!({
+                "from": a.to_string(), "to": b.to_string()
+            })).collect::<Vec<_>>(),
+            "target": "0"
+        });
+        let result = arg_grounded(&graph, 1 << 20);
+        assert_eq!(result, grounded_reference(&graph, 1 << 20));
+        result.unwrap();
+    }
+    // All directed graphs on three vertices, including self-attacks.
+    for mask in 0..512 {
+        let edges: Vec<_> = (0..9)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| json!({"from": (i / 3).to_string(), "to": (i % 3).to_string()}))
+            .collect();
+        let graph = json!({"arguments": ["2", "0", "1"], "attacks": edges, "target": "1"});
+        assert_eq!(arg_grounded(&graph, 4096), grounded_reference(&graph, 4096));
+    }
+}
+
+// Frozen pre-indexing implementation, used only as a differential oracle.
+#[cfg(test)]
+fn grounded_reference(a: &Value, limit: usize) -> Result<Value, String> {
+    use std::collections::BTreeSet;
+
+    let raw_args = a["arguments"]
+        .as_array()
+        .ok_or("arg_grounded: arguments must be an array of strings")?;
+    let raw_attacks = a["attacks"]
+        .as_array()
+        .ok_or("arg_grounded: attacks must be an array of {from, to} objects")?;
+
+    let mut args = BTreeSet::new();
+    for (idx, item) in raw_args.iter().enumerate() {
+        let id = item
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("arg_grounded: arguments[{idx}] must be a non-empty string"))?;
+        if !args.insert(id.to_string()) {
+            return Err(format!("arg_grounded: duplicate argument id `{id}`"));
+        }
+    }
+
+    let mut attackers: BTreeMap<String, BTreeSet<String>> = args
+        .iter()
+        .map(|id| (id.clone(), BTreeSet::new()))
+        .collect();
+    for (idx, item) in raw_attacks.iter().enumerate() {
+        let from = item
+            .get("from")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("arg_grounded: attacks[{idx}].from must be a string"))?;
+        let to = item
+            .get("to")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("arg_grounded: attacks[{idx}].to must be a string"))?;
+        if !args.contains(from) {
+            return Err(format!(
+                "arg_grounded: attacks[{idx}].from `{from}` is not in `arguments`"
+            ));
+        }
+        if !args.contains(to) {
+            return Err(format!(
+                "arg_grounded: attacks[{idx}].to `{to}` is not in `arguments`"
+            ));
+        }
+        attackers
+            .get_mut(to)
+            .expect("argument exists")
+            .insert(from.to_string());
+    }
+
+    let target = match a.get("target") {
+        Some(Value::Null) | None => None,
+        Some(v) => {
+            let t = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("arg_grounded: target must be a non-empty string")?;
+            if !args.contains(t) {
+                return Err(format!("arg_grounded: target `{t}` is not in `arguments`"));
+            }
+            Some(t)
+        }
+    };
+
+    // Monotone fixpoint of Dung's characteristic function F (Caminada grounded labelling):
+    // - An argument becomes `in` once every attacker is `out` (unattacked args are `in` on round 0).
+    // - An argument becomes `out` once at least one attacker is `in`.
+    // - Whatever remains unlabelled at fixpoint is `undecided` (blocked by an undefeated cycle).
+    let mut in_set = BTreeSet::new();
+    let mut out_set = BTreeSet::new();
+    let mut remaining = args.clone();
+
+    loop {
+        let mut newly_in = Vec::new();
+        let mut newly_out = Vec::new();
+        for id in &remaining {
+            let atks = &attackers[id];
+            if atks.iter().any(|b| in_set.contains(b)) {
+                newly_out.push(id.clone());
+            } else if atks.iter().all(|b| out_set.contains(b)) {
+                newly_in.push(id.clone());
+            }
+        }
+        if newly_in.is_empty() && newly_out.is_empty() {
+            break;
+        }
+        for id in newly_in {
+            remaining.remove(&id);
+            in_set.insert(id);
+        }
+        for id in newly_out {
+            remaining.remove(&id);
+            out_set.insert(id);
+        }
+    }
+
+    let in_list: Vec<String> = in_set.iter().cloned().collect();
+    let out_list: Vec<String> = out_set.iter().cloned().collect();
+    let undecided_list: Vec<String> = remaining.iter().cloned().collect();
+    let reinstated: Vec<String> = in_set
+        .iter()
+        .filter(|id| !attackers[*id].is_empty())
+        .cloned()
+        .collect();
+
+    let mut labels = serde_json::Map::new();
+    for id in &args {
+        let lbl = if in_set.contains(id) {
+            "in"
+        } else if out_set.contains(id) {
+            "out"
+        } else {
+            "undecided"
+        };
+        labels.insert(id.clone(), Value::String(lbl.into()));
+    }
+
+    let has_cycle = !undecided_list.is_empty();
+    let reason = if has_cycle {
+        "attack_cycle"
+    } else {
+        "grounded"
+    };
+    let target_status = target.map(|t| labels[t].clone()).unwrap_or(Value::Null);
+    let target_reinstated = target.is_some_and(|t| reinstated.iter().any(|r| r == t));
+
+    let out = json!({
+        "in": in_list,
+        "out": out_list,
+        "undecided": undecided_list,
+        "reinstated": reinstated,
+        "labels": Value::Object(labels),
+        "reason": reason,
+        "has_cycle": has_cycle,
+        "target_status": target_status,
+        "target_reinstated": target_reinstated,
+    });
+    let bytes = serde_json::to_vec(&out).map(|v| v.len()).unwrap_or(0);
+    if bytes > limit {
+        return Err(data_limit_error("arg_grounded output", bytes, limit));
+    }
+    Ok(out)
 }

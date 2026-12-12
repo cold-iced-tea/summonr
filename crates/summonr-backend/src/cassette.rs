@@ -233,6 +233,32 @@ pub fn save(path: &Path, c: &Cassette) -> Result<(), String> {
     })
 }
 
+/// Use only the adapter's returned bytes or digest, even on live runs.
+/// Parsed JSON cannot reconstruct the spelling of the source document.
+pub fn read_digest(op: &str, out: &Value) -> Option<String> {
+    if !matches!(
+        op,
+        "file.read_text" | "file.read_json" | "file.stat" | "sight.read_image"
+    ) {
+        return None;
+    }
+    let limit = summonr_reagents::file_reagent::PREMISE_LIMIT;
+    if out["bytes"].as_u64().is_some_and(|n| n > limit) {
+        return None;
+    }
+    let recorded = out["sha256"].as_str();
+    if op == "file.read_text" {
+        if let Some(text) = out["text"].as_str() {
+            let actual = crate::util::sha256_hex(text.as_bytes());
+            return (text.len() as u64 <= limit && recorded.is_none_or(|s| s == actual))
+                .then_some(actual);
+        }
+    }
+    recorded
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

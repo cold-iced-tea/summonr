@@ -83,13 +83,16 @@ pub(super) fn finalize_draw_tx(
     epitaph_hash: &str,
     shadow_cost_microusd: u64,
 ) -> rusqlite::Result<()> {
+    // Shadow costs are informational and already saturate in memory.
+    // Keep them nonnegative at SQLite precision without losing a receipt.
+    let shadow_cost_microusd = i64::try_from(shadow_cost_microusd).unwrap_or(i64::MAX);
     tx.execute(
         "UPDATE summons SET shadow_cost_microusd=?2 WHERE id=?1",
-        params![summon, shadow_cost_microusd as i64],
+        params![summon, shadow_cost_microusd],
     )?;
     tx.execute(
         "UPDATE pool_draws SET epitaph_hash=?2, shadow_cost_microusd=?3 WHERE summon=?1",
-        params![summon, epitaph_hash, shadow_cost_microusd as i64],
+        params![summon, epitaph_hash, shadow_cost_microusd],
     )?;
     Ok(())
 }
@@ -240,8 +243,8 @@ pub(super) fn check_watermarks_tx(
                         *pct as i64,
                         now,
                         summon,
-                        used as i64,
-                        budget as i64
+                        used,
+                        budget
                     ],
                 )?;
                 let data = json!({
@@ -544,16 +547,16 @@ impl Core {
                 params![
                     summon,
                     name,
-                    res_cost as i64,
+                    res_cost,
                     now,
                     pool.cost_center.as_deref(),
                     pool.owner.as_deref(),
                     ritual,
                     ritual_hash,
                     caller,
-                    res_tokens as i64,
-                    res_requests as i64,
-                    res_time as i64,
+                    res_tokens,
+                    res_requests,
+                    res_time,
                 ],
             ));
             let mut entry = json!({

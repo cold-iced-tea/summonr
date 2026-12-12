@@ -553,6 +553,7 @@ fn sqlite_refuses_late_events_and_drops_do_not_reach_subscribers() {
 
     let (tx, rx) = std::sync::mpsc::channel();
     home.core.event_subs.lock().unwrap().push(EventSub {
+        fd: -1,
         summon: Some(id.into()),
         slim: false,
         tx,

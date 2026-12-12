@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::io::{Read, Write};
-const MAX_FRAME: usize = 64 * 1024 * 1024;
+pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 pub fn write_frame(s: &mut impl Write, v: &Value) -> std::io::Result<()> {
     let body = serde_json::to_vec(v)?;
@@ -54,5 +54,21 @@ mod tests {
             read_frame(&mut reader).unwrap_err().kind(),
             ErrorKind::UnexpectedEof
         );
+    }
+}
+
+#[test]
+fn ipc_wire_vector_and_read_limits() {
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &serde_json::json!({"v":1})).unwrap();
+    assert_eq!(bytes, b"\0\0\0\x07{\"v\":1}");
+    assert!(read_frame(&mut &[][..]).unwrap().is_none());
+    let oversized = (MAX_FRAME as u32 + 1).to_be_bytes();
+    assert!(read_frame(&mut oversized.as_slice())
+        .unwrap_err()
+        .to_string()
+        .contains("too large"));
+    for input in [b"\0\0\0\x02{".as_slice(), b"\0\0\0\x01\xff", b"\0\0\0\x00"] {
+        assert!(read_frame(&mut &input[..]).is_err());
     }
 }

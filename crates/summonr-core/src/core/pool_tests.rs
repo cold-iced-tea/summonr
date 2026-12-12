@@ -784,3 +784,43 @@ fn crash_recovery_finalizes_pool_draw_with_epitaph_hash() {
         "crash recovery must audit pool.watermark: {audit_entries}"
     );
 }
+
+#[test]
+fn pool_values_must_fit_sqlite_integer() {
+    let (_root, paths) = paths();
+    std::fs::create_dir_all(&paths.config).unwrap();
+    let mut accepted = Vec::new();
+    for (field, value) in [
+        ("tokens", "9223372036854775808"),
+        ("requests", "18446744073709551615"),
+        ("time", "9223372036854775808ms"),
+        ("cost", "$9223372036854.775808"),
+        ("every", "9223372036854775808ms"),
+    ] {
+        let other = if field == "every" { "tokens: 1" } else { "every: 1d" };
+        let yaml = format!("pools:\n  p:\n    {other}\n    {field}: {value}\n");
+        std::fs::write(paths.config.join("config.yaml"), yaml).unwrap();
+        if crate::util::load_config(&paths).is_ok() {
+            accepted.push(field);
+        }
+    }
+    assert!(accepted.is_empty(), "out-of-range values admitted for {accepted:?}");
+    std::fs::write(paths.config.join("config.yaml"),
+        "pools:\n  p:\n    tokens: 9223372036854775807\n    every: 1d\n").unwrap();
+    crate::util::load_config(&paths).unwrap();
+}
+
+#[test]
+fn shadow_cost_cannot_wrap_to_negative_on_finalization() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE summons (id TEXT, shadow_cost_microusd INTEGER);
+        CREATE TABLE pool_draws (summon TEXT, epitaph_hash TEXT, shadow_cost_microusd INTEGER);
+        INSERT INTO summons VALUES ('s', NULL);
+        INSERT INTO pool_draws VALUES ('s', NULL, NULL);").unwrap();
+    let tx = db.transaction().unwrap();
+    pools::finalize_draw_tx(&tx, "s", "hash", u64::MAX).unwrap();
+    let costs: (i64,i64) = tx.query_row(
+        "SELECT s.shadow_cost_microusd, d.shadow_cost_microusd FROM summons s JOIN pool_draws d ON s.id=d.summon", [],
+        |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+    assert_eq!(costs,(i64::MAX,i64::MAX));
+}

@@ -276,6 +276,7 @@ fn submitted_lines(d: &Value) -> Vec<String> {
         out.push(format!("  revises: v{v} -> v{} ({kind})", v + 1));
     }
     if let Some(ps) = d.get("proof_summary").filter(|v| v.is_object()) {
+        model_evidence_lines(&mut out, ps);
         if ps["offline_executed"].as_bool() == Some(true) {
             out.push(format!(
                 "  proof: baseline {}/{}, historical replay {}/{}, schema_valid={}",
@@ -292,6 +293,35 @@ fn submitted_lines(d: &Value) -> Vec<String> {
         &format!("  review: summonr proposal show {id}\n  decide: summonr proposal accept {id}   or   summonr proposal reject {id}"),
     ));
     out
+}
+
+fn model_evidence_lines(out: &mut Vec<String>, data: &Value) {
+    if let Some(counts) = data["outcomes"].as_object() {
+        let counts = counts
+            .iter()
+            .map(|(label, n)| format!("{}={}", escape_for_terminal(label), n.as_u64().unwrap_or(0)))
+            .collect::<Vec<_>>();
+        if !counts.is_empty() {
+            out.push(format_row("outcomes", &counts.join(", ")));
+        }
+    }
+    for site in data["untouched_model_sites"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = site["name"]
+            .as_str()
+            .map(escape_for_terminal)
+            .unwrap_or_else(|| escape_for_terminal(&site["one_of"].to_string()));
+        out.push(format_row(
+            "override",
+            &format!("{} keeps {name}", field(site, "step")),
+        ));
+    }
+    if data["paired_assay_verified"] == false {
+        out.push(format_row("assay", "No paired model assay verified"));
+    }
 }
 
 fn candidates_lines(d: &Value) -> Vec<String> {
@@ -323,6 +353,7 @@ fn candidates_lines(d: &Value) -> Vec<String> {
             ver,
             bold(Ink::Bone, &signals.join(", ")),
         ));
+        model_evidence_lines(&mut out, c);
         if c["suggested_mana"].is_object() {
             out.push(paint(
                 Ink::Dim,
@@ -426,6 +457,7 @@ fn transmutation_review_lines(d: &Value) -> Vec<String> {
     }
 
     if let Some(tel) = proof.get("observed_telemetry").filter(|v| v.is_object()) {
+        model_evidence_lines(&mut out, tel);
         let sampled = tel["runs_sampled"].as_u64().unwrap_or(0);
         let max_req = tel["max_requests"].as_u64().unwrap_or(0);
         let max_tok = tel["max_tokens"].as_u64().unwrap_or(0);
@@ -846,6 +878,9 @@ mod tests {
                     "max_duration_ms": 3,
                     "observed_telemetry": {
                         "runs_sampled": 4,
+                        "outcomes": {"returned": 3, "failed": 1},
+                        "untouched_model_sites": [{"step":"judge","name":"mock/keyword"}],
+                        "paired_assay_verified": false,
                         "max_requests": 1,
                         "max_tokens": 42,
                         "max_duration_ms": 12,
@@ -862,6 +897,9 @@ mod tests {
         let text = unpainted(&show_lines(&d));
         for needle in [
             "TRANSMUTATION REVIEW",
+            "failed=1",
+            "judge keeps mock/keyword",
+            "No paired model assay",
             "v1 -> v2 (base old-h)",
             "crystallization",
             "model_dependent -> pure_deterministic",

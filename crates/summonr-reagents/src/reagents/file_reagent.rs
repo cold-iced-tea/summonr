@@ -257,6 +257,21 @@ fn stat_leaf(parent: &File, leaf: &str) -> Result<Option<(String, u64)>, Fail> {
     };
     Ok(Some((kind.to_string(), st.st_size as u64)))
 }
+/// Premise rechecks are descriptor-relative, bounded even if the file grows.
+pub const PREMISE_LIMIT: u64 = 256 * 1024 * 1024;
+pub fn premise_digest(path: &str, deadline: Option<Instant>) -> Option<String> {
+    let path = Path::new(path);
+    let (parent, leaf) =
+        open_parent_and_leaf(path.parent()?.to_str()?, path.file_name()?.to_str()?).ok()?;
+    let f = open_at(&parent, leaf, false).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > PREMISE_LIMIT {
+        return None;
+    }
+    let (digest, size) = sha256_stream(&mut f.take(PREMISE_LIMIT + 1), deadline, "premise").ok()?;
+    (size == meta.len()).then_some(digest)
+}
+
 /// Digest of the target file before a held write (`"missing"` if absent, or `"sha256:<hex>"`).
 pub fn target_digest(args: &Value) -> Result<Option<String>, Fail> {
     let (root, path) = root_and_path(args)?;

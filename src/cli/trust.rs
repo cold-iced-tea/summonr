@@ -257,6 +257,7 @@ pub(crate) fn verify_command(op: &Op, client: &mut Client) -> i32 {
             |d| if d["ok"] == true { 0 } else { 15 },
             |d| {
                 match &d["problem"] {
+                    Value::Null if d["ok"] != true => println!("{} Verification failed. Unexplained missing records: {}", paint(Ink::Rubric, "✕"), d["unexplained_missing"]),
                     Value::Null => println!("{} Verified {}.", paint(Ink::Verdigris, "✓"), count(d["checked"].as_u64().unwrap_or(0), "epitaph", "epitaphs")),
                     pr => println!("{} epitaph {}: {}", paint(Ink::Rubric, "✕"), pr["seq"], s(pr, "reason")),
                 }
@@ -673,7 +674,7 @@ pub(crate) fn audit_command(op: &Op, client: &mut Client) -> i32 {
                     keys::PublicKey::parse(me["key"].as_str().unwrap_or("")).map_err(RpcErr::invalid)
                 }),
             };
-            key_res.and_then(|pk| crate::core::audit::verify_evidence_bundle(&resolve_path(&arg(1)), &pk))
+            key_res.and_then(|pk| summonr_core::core::audit::verify_evidence_bundle(&resolve_path(&arg(1)), &pk))
         }
         ("prune", 1) => match op.args.get("days") {
             Some(days) => days.parse::<u64>()

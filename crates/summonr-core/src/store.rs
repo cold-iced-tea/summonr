@@ -661,3 +661,15 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(error)
     }
 }
+
+/// Only SQL NULL represents a legacy petition without a pin set.
+pub(crate) fn petition_evidence(
+    raw: Option<String>,
+) -> rusqlite::Result<std::collections::BTreeMap<String, Value>> {
+    match raw {
+        None => Ok(Default::default()),
+        Some(s) => serde_json::from_str(&s).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Text, Box::new(e))
+        }),
+    }
+}

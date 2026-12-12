@@ -28,6 +28,32 @@ impl Core {
         step_ttl: Option<u64>,
         held_by: &[&str],
     ) -> Result<String, RpcErr> {
+        self.propose_with_evidence(
+            summon, ritual, step, operation, effect, args, check, selection, because, authority,
+            digest, unbound, pact, step_ttl, held_by, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_with_evidence(
+        &self,
+        summon: &str,
+        ritual: &str,
+        step: &str,
+        operation: &str,
+        effect: &str,
+        args: &Value,
+        check: Option<&reagent::Check>,
+        selection: &[String],
+        because: &Value,
+        authority: &[Grant],
+        digest: Option<&str>,
+        unbound: bool,
+        pact: Option<(&super::pacts::PactTag, bool, bool)>,
+        step_ttl: Option<u64>,
+        held_by: &[&str],
+        evidence: Option<&str>,
+    ) -> Result<String, RpcErr> {
         let id = new_id("p");
         let (tag, needs_callee, needs_caller) = match pact {
             Some((t, callee, caller)) => (Some(t), callee, caller),
@@ -58,31 +84,14 @@ impl Core {
         };
         self.persisted(self.db.lock().unwrap().execute(
             "INSERT INTO petitions (id, summon, ritual, step, operation, effect, arguments, verify, selection, because, status, created, authority, digest,
-               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+               pact, pact_call, needs_callee, needs_caller, expires, unbound, held_by, principal_id, on_behalf, evidence_digests)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![id, summon, ritual, step, operation, effect, args.to_string(), check.map(|c| serde_json::to_string(c).unwrap_or_default()),
                 serde_json::to_string(selection).unwrap_or_default(), because.to_string(), now, serde_json::to_string(authority).unwrap(), digest,
-                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf],
+                tag.map(|t| t.pact.clone()), tag.map(|t| t.call), needs_callee, needs_caller, expires, unbound, held_by_json, principal_id, on_behalf,evidence],
         ));
         self.storage_health()?;
         Ok(id)
-    }
-
-    /// Record SHA-256 digests of read-evidence files observed before a held write petition
-    /// so `permit` fails closed (`Stale`, exit 5) if any underlying evidence file mutates.
-    pub(crate) fn pin_petition_evidence(
-        &self,
-        pid: &str,
-        evidence_digests: &std::collections::BTreeMap<String, String>,
-    ) {
-        if evidence_digests.is_empty() {
-            return;
-        }
-        let encoded = serde_json::to_string(evidence_digests).unwrap_or_default();
-        self.persisted(self.db.lock().unwrap().execute(
-            "UPDATE petitions SET evidence_digests=?1 WHERE id=?2",
-            params![encoded, pid],
-        ));
     }
 
     pub(super) fn petitions(&self, p: &requests::Petitions) -> Result<Vec<Petition>, RpcErr> {
@@ -158,11 +167,7 @@ impl Core {
                     Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
                     None => Vec::new(),
                 };
-                let evidence_digests: std::collections::BTreeMap<String, String> =
-                    match r.get::<_, Option<String>>(20)? {
-                        Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-                        None => std::collections::BTreeMap::new(),
-                    };
+                let evidence_digests = crate::store::petition_evidence(r.get(20)?)?;
                 let arguments = parse_json(Some(r.get::<_, String>(6)?))?;
                 let relayed = operation == "pact.decide";
                 let digest = digest.or_else(|| {
@@ -791,22 +796,19 @@ impl Core {
                     current: None, message: "the operation no longer has its recorded binding".into(),
                 });
             }
-            // Verify pinned read-evidence files before applying the write: closes non-monotonic
-            // TOCTOU where a premise file mutates while the write hold is pending.
-            for (ev_path, expected_sha) in &pet.evidence_digests {
-                let bytes = std::fs::read(ev_path).map_err(|_| Fail::Stale {
-                    current: None,
-                    message: format!(
-                        "read-evidence file `{ev_path}` is missing since petition was held (stale evidence)"
-                    ),
-                })?;
-                let now_sha = sha256_hex(&bytes);
-                if now_sha != *expected_sha {
+            // Check recorded premises just before dispatch. An external writer
+            // can still race the gap between this observation and the effect.
+            for (ev_path, pin) in &pet.evidence_digests {
+                // Legacy stores use bare hex. A stale or unpinned observation
+                // is never made valid by a later read or by --unbound.
+                let expected = pin.as_str().or_else(|| pin["expected"].as_str());
+                let current = expected
+                    .filter(|_| pin["stale"] != true)
+                    .and_then(|_| crate::file_reagent::premise_digest(ev_path, auth.deadline));
+                if pin["stale"] == true || expected.is_none() || current.as_deref() != expected {
                     return Err(Fail::Stale {
-                        current: Some(now_sha),
-                        message: format!(
-                            "read-evidence file `{ev_path}` changed since petition was held (stale evidence)"
-                        ),
+                        current,
+                        message: format!("stale evidence for {ev_path}"),
                     });
                 }
             }

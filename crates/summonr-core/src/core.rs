@@ -414,6 +414,7 @@ pub(crate) enum FenceAcquire {
 }
 
 struct EventSub {
+    fd: std::os::fd::RawFd,
     summon: Option<String>,
     slim: bool,
     tx: std::sync::mpsc::Sender<Value>,
@@ -2268,7 +2269,7 @@ fn startup_recovery(message: String) -> String {
              the book's Upgrading and recovering page (runtime/upgrading.md#recovery)")
 }
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 fn migrate_schema(
     db: &mut Connection,
@@ -2302,6 +2303,10 @@ fn migrate_schema(
         (18, |tx, _, _| add_proposal_revision_columns(tx)),
         // Migration 19: bounded standing fixes (cantrips) and rolling-window usage ledger.
         (19, |tx, _, _| create_cantrips_tables(tx)),
+        // Some schema-19 stores predate the bootstrap-only evidence column.
+        (20, |tx, _, _| {
+            add_column(tx, "petitions", "evidence_digests", "TEXT")
+        }),
     ];
     for &(version, migrate) in steps {
         let tx = db
