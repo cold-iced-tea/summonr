@@ -1785,3 +1785,69 @@ for line in sys.stdin:
         assert_eq!(h.root.join("dest/result").exists(), expected == "applied");
     }
 }
+
+/// A guarded ritual that hands its held write to a child ritual is still
+/// guarded: the claims of the calling ritual are checked at permit.
+#[test]
+fn leyline_gate_applies_to_a_write_held_in_a_child_ritual() {
+    for (status, expected) in [
+        ("TRUE", "applied"), ("FALSE", "applied"), ("UNKNOWN", "stale"),
+        ("DIRTY_SUSPENDED", "stale"), ("wrong-symbol", "stale"), ("missing", "stale"),
+    ] {
+        let server = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    if req['method'] == 'initialize':
+        result = {'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
+    else:
+        args = req['params']['arguments']
+        assert args['action'] == 'verify' and args['claims'] == [{'claim_id':'c','symbol_id':'a.rs:f'}]
+        result = {'structuredContent':{'format':'scry-trace/1','status':'ok','nodes':[{'id':'c','label':'a.rs:f','status':sys.argv[1]}]}}
+        if sys.argv[1] == 'wrong-symbol':
+            result['structuredContent']['nodes'][0].update(label='other.rs:f', status='TRUE')
+        if sys.argv[1] == 'missing':
+            result['structuredContent']['nodes'] = []
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
+"#;
+        let h = Home::new(&json!({
+            "petitions":{"leyline_claims":{"guarded":{"c":"a.rs:f"}}},
+            "mcp_reagents":{"leyline":{"command":["python3","-c",server,status],
+                "tools":{"leyline_claim_check":{"effect":"read"}}}}
+        }).to_string());
+        let root = h.path("dest");
+        std::fs::create_dir_all(&root).unwrap();
+        // The held write is in `helper`; the owner's claims are on `guarded`.
+        let needs = json!([{"reagent":"file","action":"write_text","on":{"root":root}},
+                           {"reagent":"leyline","action":"leyline_claim_check"}]);
+        let reagents = json!({"file":{"select":["write_text"]},"leyline":{"select":["leyline_claim_check"]}});
+        h.inscribe_def(json!({"ritual":"helper","reagents":reagents,"requires":needs,
+            "steps":[{"id":"save","operation":"file.write_text","hold":true,
+                "arguments":{"root":root,"path":"result","text":"saved"}}]}),false);
+        h.inscribe_def(json!({"ritual":"guarded","reagents":reagents,"requires":needs,
+            "steps":[{"id":"call","ritual":"helper"}]}),false);
+        h.call("grant",json!({"ritual":"helper","scopes":[{"reagent":"file","select":["write_text"]}],"on":{"root":root}})).unwrap();
+        h.call("grant",json!({"ritual":"helper","scopes":[{"reagent":"leyline","select":["leyline_claim_check"]}]})).unwrap();
+        h.call("grant",json!({"ritual":"guarded","scopes":[{"reagent":"file","select":["write_text"]}],"on":{"root":root}})).unwrap();
+        h.call("grant",json!({"ritual":"guarded","scopes":[{"reagent":"leyline","select":["leyline_claim_check"]}]})).unwrap();
+        h.run(json!({"target":"guarded"}));
+        let list = h.call("petitions", json!({"status":"pending"})).unwrap();
+        // A chain that cannot be followed to its root is not taken as
+        // unguarded: with the caller's row gone, the write is refused.
+        if status == "TRUE" {
+            let id = list[0]["id"].as_str().unwrap();
+            let db = h.core.db.lock().unwrap();
+            let child: String = db.query_row("SELECT summon FROM petitions WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            db.execute("UPDATE summons SET parent='s-gone' WHERE id=?1", [&child]).unwrap();
+            drop(db);
+            let out = permit(&h, id);
+            assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+            assert!(!h.root.join("dest/result").exists());
+            continue;
+        }
+        let out = permit(&h, list[0]["id"].as_str().unwrap());
+        assert_eq!(out["decided"][0]["status"], expected, "{out}");
+        assert_eq!(h.root.join("dest/result").exists(), expected == "applied");
+    }
+}
