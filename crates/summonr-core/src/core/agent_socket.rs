@@ -544,6 +544,7 @@ mod tests {
     fn owner_methods_over_agent_sock_are_refused_exit_4_and_audited() {
         let (h, resolved) = setup_home();
         for method in [
+            "subscribe",
             "grant",
             "petition_decide",
             "proposal_accept",

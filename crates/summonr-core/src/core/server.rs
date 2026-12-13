@@ -1,7 +1,38 @@
 //! Unix socket server loop and live event subscriptions.
 
 use super::*;
+use std::os::fd::RawFd;
 use std::sync::atomic::AtomicUsize;
+
+/// The stream remains borrowed throughout the registration, so its descriptor
+/// cannot be reused before removal, including on early backlog errors.
+struct Subscription<'a> {
+    core: &'a Core,
+    fd: RawFd,
+}
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        self.core
+            .event_subs
+            .lock()
+            .unwrap()
+            .retain(|s| s.fd != self.fd);
+    }
+}
+
+fn peer_closed(fd: RawFd) -> bool {
+    // A read half-close is valid for a subscriber. Only a hangup or socket
+    // error terminates the stream, without consuming any client bytes.
+    let mut p = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: p is a single initialized, writable pollfd for the borrowed stream.
+    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    n > 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
 
 static STOP_SIGNALS: AtomicUsize = AtomicUsize::new(0);
 
@@ -179,8 +210,13 @@ impl Core {
         };
         let after = params["after"].as_i64().unwrap_or(0);
         let slim = params["slim"].as_bool().unwrap_or(false);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_SUB_QUEUE);
+        let registration = Subscription {
+            core: self,
+            fd: stream.as_raw_fd(),
+        };
         self.event_subs.lock().unwrap().push(EventSub {
+            fd: registration.fd,
             summon: summon.clone(),
             slim,
             tx,
@@ -242,7 +278,11 @@ impl Core {
                         break;
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if peer_closed(registration.fd) {
+                        break;
+                    }
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }

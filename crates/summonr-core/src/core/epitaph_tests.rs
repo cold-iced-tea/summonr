@@ -176,11 +176,11 @@ fn edited_elegy_event_is_caught() {
 }
 
 #[test]
-fn deleted_elegy_is_not_checkable_not_tampered() {
+fn deleted_elegy_without_prune_fails_verification() {
     let (h, ids) = four_runs();
     exec(&h, &format!("DELETE FROM events WHERE summon = '{0}'; DELETE FROM summons WHERE id = '{0}';", ids[2]));
     let v = h.call("chain_verify", json!({})).unwrap();
-    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["ok"], false, "{v}");
     assert_eq!(v["not_checkable"], json!([ids[2]]));
     assert_eq!(v["checked"], 4);
 }
@@ -446,6 +446,43 @@ fn post_run_petition_decisions_are_sealed_in_the_epitaph_chain() {
     let verify = h.call("chain_verify", json!({})).unwrap();
     assert_eq!(verify["ok"], true, "{verify}");
 
+    // chain_verify uses a separate WAL reader, so changes must be committed.
+    for field in [
+        "operation",
+        "digest",
+        "unbound",
+        "held_by",
+        "evidence_digests",
+        "arguments",
+    ] {
+        let previous: rusqlite::types::Value = h
+            .core
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!("SELECT {field} FROM petitions WHERE id=?1"),
+                [&pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let update = format!("UPDATE petitions SET {field}=?1 WHERE id=?2");
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(&update, params![1, pid])
+            .unwrap();
+        let check = h.call("chain_verify", json!({})).unwrap();
+        h.core
+            .db
+            .lock()
+            .unwrap()
+            .execute(&update, params![previous, pid])
+            .unwrap();
+        assert_eq!(check["ok"], false, "{field}");
+        assert_eq!(h.call("chain_verify", json!({})).unwrap()["ok"], true);
+    }
     // Tampering with the stored petition status is caught by chain_verify.
     h.core.db.lock().unwrap().execute(
         "UPDATE petitions SET status='denied' WHERE id=?1",
@@ -721,8 +758,117 @@ fn w10_chain_verify_distinguishes_logged_prune_from_unexplained_deletion() {
     }
 
     let cv = h.call("chain_verify", json!({})).unwrap();
-    assert_eq!(cv["ok"], true, "{cv}");
+    assert_eq!(cv["ok"], false, "{cv}");
     assert_eq!(cv["pruned"], json!([s1]), "{cv}");
     assert_eq!(cv["unexplained_missing"], json!([s2]), "{cv}");
     assert_eq!(cv["not_checkable"].as_array().unwrap().len(), 2, "{cv}");
+}
+
+#[test]
+fn legacy_decisions_survive_v19_upgrade_and_match_fresh_columns() {
+    fn columns(h: &Home) -> Vec<(String, String, bool)> {
+        let db = h.core.db.lock().unwrap();
+        let mut q = db
+            .prepare("SELECT name,type,[notnull] FROM pragma_table_info('petitions') ORDER BY name")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+    let fresh = columns(&Home::new(""));
+    for migrated in [false, true] {
+        let h = Home::new("");
+        if migrated {
+            exec(
+                &h,
+                "ALTER TABLE petitions DROP COLUMN evidence_digests; PRAGMA user_version=19;",
+            );
+        }
+        let mut prev = ZEROS.to_string();
+        for v in [1, 2] {
+            let pid = format!("p-{v}");
+            let run = format!("petition:{pid}");
+            let mut payload =
+                json!({"id":pid,"summon":"s","status":"denied","decided":42,"result":{}});
+            let mut body = json!({"v":v,"kind":"petition","run":run,"petition":pid,"summon":"s","status":"denied","decided":42});
+            if v == 2 {
+                payload["decided_by"] = json!("owner");
+                body["decided_by"] = json!("owner");
+                body["audit_head"] = json!({"seq":0,"hash":ZEROS});
+            }
+            let fp = crate::epitaph::fingerprint(&[0; 16], payload.to_string().as_bytes());
+            body["fingerprint"] = json!(fp);
+            let signed = crate::epitaph::seal(&h.core.key, v, &prev, &body);
+            let db = h.core.db.lock().unwrap();
+            db.execute("INSERT INTO petitions(id,summon,ritual,step,operation,effect,arguments,selection,because,status,created,decided,decided_by,result) VALUES (?1,'s','r','w','file.write_text','write','{}','[]','{}','denied',1,42,'owner','{}')",[&pid]).unwrap();
+            db.execute(
+                "INSERT INTO epitaph_salts(run,part,salt,fp) VALUES (?1,'decision',?2,?3)",
+                params![run, "00".repeat(16), fp],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO epitaphs(seq,run,link,body,sig,hash) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![v, run, signed.link, signed.body, signed.sig, signed.hash],
+            )
+            .unwrap();
+            prev = signed.hash;
+        }
+        let h = h.restart();
+        let verify = h.call("chain_verify", json!({})).unwrap();
+        assert_eq!(verify["ok"], true, "{verify}");
+        assert_eq!(verify["checked"], 2);
+        assert_eq!(columns(&h), fresh);
+        assert_eq!(
+            h.call("petitions", json!({"status":"all"}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn concurrent_finishes_verify_both_audit_anchors() {
+    let h = home();
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| receipt(&h, r#"{"amounts_minor":[1,2]}"#));
+        }
+    });
+    assert_eq!(epitaphs(&h.core).len(), 6);
+    for method in ["audit_verify", "chain_verify"] {
+        let report = h.call(method, json!({})).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+    }
+}
+
+#[test]
+fn idle_subscription_releases_disconnected_client() {
+    let h = Home::new("");
+    let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let core = h.core.clone();
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        core.serve_subscribe(&mut server, json!(1), &json!({}));
+        done.send(()).unwrap();
+    });
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let ack = crate::rpc::read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(ack["result"]["subscribed"], true);
+    drop(client);
+    let closed = finished.recv_timeout(Duration::from_secs(2));
+    if closed.is_err() {
+        h.core.event_subs.lock().unwrap().clear();
+    }
+    worker.join().unwrap();
+    assert!(h.core.event_subs.lock().unwrap().is_empty());
+    assert!(
+        closed.is_ok(),
+        "idle subscription still running after peer closed"
+    );
 }

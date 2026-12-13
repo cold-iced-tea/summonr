@@ -10,7 +10,7 @@ use std::path::Path;
 use summonr_proto::tool::ToolMeta;
 
 pub use summonr_reagents::reagent::validate_ritual;
-pub use summonr_ritual::ritual::*;
+pub(crate) use summonr_ritual::ritual::*;
 
 /// Embed bound documents from `base` and pin child rituals, so the saved
 /// definition no longer depends on files or on later versions of anything it calls.

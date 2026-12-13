@@ -1,9 +1,10 @@
+use summonr_core::core;
 use super::output::{resolve_path, sanitize_terminal_strict};
 use crate::grammar::Op;
 use crate::rpc::{Client, RpcErr};
 use crate::theme::{bold, paint, Ink};
 use crate::util::{self, fmt_ago, Paths};
-use crate::{core, count, finish, row, rubric, s};
+use crate::{count, finish, row, rubric, s};
 use serde_json::{json, Value};
 
 

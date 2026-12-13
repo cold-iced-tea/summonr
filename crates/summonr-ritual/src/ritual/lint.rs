@@ -152,9 +152,45 @@ pub fn unbounded_loop_warnings(def: &Ritual) -> Vec<String> {
     warnings
 }
 
-/// Every lint for a definition.
+/// Step references in the compiled return templates, independent of event order.
+pub fn return_dependencies(def: &Ritual) -> BTreeSet<String> {
+    let mut refs = Vec::new();
+    for v in def.ret.values() {
+        refs_in(v, &mut refs);
+    }
+    refs.into_iter()
+        .filter(|p| p.first().is_some_and(|s| s == "steps"))
+        .filter_map(|p| p.into_iter().nth(1))
+        .collect()
+}
+
 pub fn lint(def: &Ritual) -> Vec<String> {
-    unbounded_loop_warnings(def)
+    let mut warnings = unbounded_loop_warnings(def);
+    let mut reads = std::collections::BTreeMap::new();
+    for step in walk(&def.steps).chain(walk(&def.finally)) {
+        let Some(args) = &step.arguments else {
+            continue;
+        };
+        let (Some(root), Some(path)) = (
+            args.get("root").and_then(Value::as_str),
+            args.get("path").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let id = step.id.as_deref().unwrap_or("<anonymous>");
+        match step.operation.as_deref() {
+            Some("file.read_text" | "file.read_json" | "file.stat" | "sight.read_image") => {
+                reads.entry((root, path)).or_insert(id);
+            }
+            Some("file.write_text" | "file.append_jsonl" | "file.delete") => {
+                if let Some(read) = reads.get(&(root, path)) {
+                    warnings.push(format!("Step {id} may invalidate evidence from step {read} at {root}/{path} before a held action is permitted."));
+                }
+            }
+            _ => {}
+        }
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -200,4 +236,12 @@ mod tests {
             .join()
             .unwrap();
     }
+}
+
+#[test]
+fn warns_on_premise_self_invalidation() {
+    let def=super::parse_file("ritual: demo\nsteps:\n  - {id: policy, operation: file.stat, arguments: {root: /tmp, path: a}}\n  - {id: edit, operation: file.write_text, arguments: {root: /tmp, path: a, text: x}}\n  - {id: approve, operation: file.write_text, arguments: {root: /tmp, path: b, text: y}, hold: true}").unwrap();
+    assert!(lint(&def)
+        .iter()
+        .any(|w| w.contains("policy") && w.contains("edit")));
 }

@@ -1,10 +1,12 @@
+use summonr_ritual::ritual;
+use summonr_core::core;
 use crate::grammar::{self, Op, Style};
 use crate::rpc::{Client, RpcErr};
 pub(crate) use crate::rpc::{connect_cold, connect_core};
-pub(crate) use crate::store::check_saved_rituals;
+pub(crate) use summonr_core::store::check_saved_rituals;
 use crate::theme::{self, bold, paint, Ink};
 use crate::util::{Config, Paths};
-use crate::{core, finish, ritual, rubric, s, target};
+use crate::{finish, rubric, s, target};
 use serde_json::{json, Value};
 
 /// Offline compilation: never starts the core or contacts a backend.
@@ -21,7 +23,7 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let mut def = ritual::parse_definition(path, &text).map_err(RpcErr::invalid)?;
     let db = if paths.db().exists() {
         Some(
-            crate::store::Store::open_readonly(&paths.db())
+            summonr_core::store::Store::open_readonly(&paths.db())
                 .map_err(|e| RpcErr::invalid(format!("cannot read saved dependencies: {e}")))?,
         )
     } else {
@@ -30,7 +32,7 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
     let resolve = |name: &str, version: Option<u32>| -> Option<ritual::Resolved> {
         db.as_ref()?.resolve_saved_ritual(name, version)
     };
-    ritual::prepare(
+    summonr_core::ritual::prepare(
         &mut def,
         path.parent().unwrap_or(std::path::Path::new(".")),
         &resolve,
@@ -41,7 +43,7 @@ pub(crate) fn validate_file(op: &Op, paths: &Paths) -> Result<Value, RpcErr> {
         effects,
         mut warnings,
         ..
-    } = ritual::validate_ritual(&def, &resolve, Some(&cfg), cfg.max_depth())
+    } = summonr_reagents::reagent::validate_ritual(&def, &resolve, Some(&cfg), cfg.max_depth())
         .map_err(|errors| RpcErr::invalid(ritual::contract_message(&errors)).with(json!({"diagnostics": errors.into_iter().map(|message|json!({"code":"invalid_definition","file":file,"message":message})).collect::<Vec<_>>()})))?;
     warnings.extend(ritual::lint(&def));
     let schema_orders = ritual::collect_schema_orders(&def);
@@ -589,7 +591,7 @@ mod tests {
         let log = paths.state.join("core.log");
 
         // Case 1: another starter holds `core.start.lock`.
-        let start_guard = crate::util::try_lock_file(&paths.state.join("core.start.lock"), true)
+        let start_guard = summonr_core::util::try_lock_file(&paths.state.join("core.start.lock"), true)
             .unwrap()
             .expect("acquired start lock");
         let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {
@@ -602,7 +604,7 @@ mod tests {
         drop(start_guard);
 
         // Case 2: a starting core holds `core.lock` without binding a socket yet.
-        let core_guard = crate::util::try_lock_file(&paths.state.join("core.lock"), true)
+        let core_guard = summonr_core::util::try_lock_file(&paths.state.join("core.lock"), true)
             .unwrap()
             .expect("acquired core lock");
         let Err(err) = connect_cold_with_timeout(&paths, std::time::Duration::from_millis(80), false) else {

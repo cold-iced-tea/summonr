@@ -218,7 +218,7 @@ pub struct Petition {
     /// SHA-256 digests of read-evidence files observed before this write was held.
     /// Re-verified immediately before `permit` applies the write to close non-monotonic TOCTOU.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub evidence_digests: std::collections::BTreeMap<String, String>,
+    pub evidence_digests: std::collections::BTreeMap<String, Value>,
 }
 
 #[cfg(test)]

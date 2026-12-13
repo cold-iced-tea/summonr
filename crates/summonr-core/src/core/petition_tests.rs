@@ -1381,6 +1381,7 @@ fn permit_refuses_when_pinned_read_evidence_file_changes() {
         .as_object()
         .expect("evidence_digests pinned");
     assert_eq!(pins.len(), 1, "expected policy.toml to be pinned: {pending}");
+    assert_eq!(pins.values().next().unwrap()["steps"][0],"read_policy");
 
     // Mutate the read-evidence file (NOT the write target!) before approving.
     std::fs::write(&policy_path, "allow_rotate = false\n").unwrap();
@@ -1412,6 +1413,395 @@ fn permit_refuses_when_pinned_read_evidence_file_changes() {
         "unchanged evidence must allow permit: {res2}"
     );
     assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "new-output");
+}
+
+fn premises(change: bool) -> Home {
+    let h = Home::new("");
+    let dir = h.root.join("evidence-toctou");
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy_path = dir.join("policy.toml");
+    let target_path = dir.join("output.txt");
+    std::fs::write(&policy_path, "allow_rotate = true\n").unwrap();
+    std::fs::write(&target_path, "old-output\n").unwrap();
+    let root = dir.to_str().unwrap();
+
+    let mut def = json!({
+        "ritual": "evidence-gated-write",
+        "reagents": {"file": {"select": ["read_text", "write_text"]}},
+        "requires": [
+            {"reagent": "file", "action": "read_text", "on": {"root": root}},
+            {"reagent": "file", "action": "write_text", "on": {"root": root}}
+        ],
+        "steps": [
+            {"id": "read_policy", "operation": "file.read_text", "arguments": {"root": root, "path": "policy.toml"}},
+            {"id": "write_out", "operation": "file.write_text", "hold": true, "arguments": {"root": root, "path": "output.txt", "text": "${steps.read_policy.output.text}"}}
+        ],
+        "return": {"ok": true}
+    });
+    std::fs::write(dir.join("b"), "b").unwrap();
+    let extra = if change {
+        json!({"id":"change","operation":"file.write_text","arguments":{"root":root,"path":"policy.toml","text":"new"}})
+    } else {
+        json!({"id":"b","operation":"file.read_text","arguments":{"root":root,"path":"b"}})
+    };
+    def["steps"].as_array_mut().unwrap().insert(1, extra);
+    if change {
+        def["steps"].as_array_mut().unwrap().insert(2,json!({"id":"again","operation":"file.read_text","arguments":{"root":root,"path":"policy.toml"}}));
+    }
+    h.inscribe_def(def, false);
+    h.call(
+        "grant",
+        json!({"ritual": "evidence-gated-write", "hold":"never", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": root}}),
+    )
+    .unwrap();
+
+    h
+}
+#[test]
+fn independent_premise_and_atomic_publication() {
+    let h = premises(false);
+    h.core.db.lock().unwrap().execute_batch("CREATE TRIGGER require_pins BEFORE INSERT ON petitions WHEN NEW.evidence_digests IS NULL BEGIN SELECT RAISE(ABORT,'unprotected'); END;").unwrap();
+    assert_eq!(
+        h.run(json!({"target":"evidence-gated-write"}))["outcome"],
+        "held"
+    );
+    let p = h.call("petitions", json!({})).unwrap();
+    assert_eq!(p[0]["evidence_digests"].as_object().unwrap().len(), 1);
+    std::fs::remove_file(h.path("evidence-toctou/b")).unwrap();
+    assert_eq!(
+        permit(&h, p[0]["id"].as_str().unwrap())["decided"][0]["status"],
+        "applied"
+    );
+}
+#[test]
+fn first_observation_survives_mutation() {
+    let h = premises(true);
+    h.run(json!({"target":"evidence-gated-write"}));
+    let p = h.call("petitions", json!({})).unwrap();
+    let pin = &p[0]["evidence_digests"][h.path("evidence-toctou/policy.toml")];
+    assert_eq!(pin["first"], sha256_hex(b"allow_rotate = true\n"));
+    assert_eq!(pin["mutations"][0]["step"], "change", "{p}");
+    assert_eq!(
+        permit(&h, p[0]["id"].as_str().unwrap())["decided"][0]["status"],
+        "stale"
+    );
+}
+#[test]
+fn replay_premises_survive_source_loss() {
+    let h = premises(false);
+    let tape = h.path("recorded.json");
+    h.run(json!({"target":"evidence-gated-write","record":tape}));
+    for deleted in [false, true] {
+        let path = h.path("evidence-toctou/policy.toml");
+        if deleted {
+            std::fs::remove_file(path).unwrap();
+        } else {
+            std::fs::write(path, "changed").unwrap();
+        }
+        let r = h.run(json!({"target":"evidence-gated-write","replay":tape}));
+        assert_eq!(r["outcome"], "returned");
+        let events = h
+            .call("events", json!({"summon":r["id"],"slim":false}))
+            .unwrap();
+        let read = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["data"]["step"] == "read_policy" && e["kind"] == "op")
+            .unwrap();
+        assert_eq!(
+            read["data"]["read_digest"],
+            sha256_hex(b"allow_rotate = true\n")
+        );
+    }
+}
+
+#[test]
+fn rollback_and_reader_visibility_for_pending_pins() {
+    let h = premises(false);
+    let reader = rusqlite::Connection::open(h.core.paths.db()).unwrap();
+    let count = || {
+        reader
+            .query_row("SELECT count(*) FROM petitions", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(count(), 0);
+    h.run(json!({"target":"evidence-gated-write"}));
+    assert_eq!(count(), 0);
+    reader.execute_batch("COMMIT").unwrap();
+    let pins: String = reader
+        .query_row("SELECT evidence_digests FROM petitions", [], |r| r.get(0))
+        .unwrap();
+    assert!(pins.contains("read_policy"));
+    reader.execute_batch("CREATE TRIGGER fail_after_insert AFTER INSERT ON petitions BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(h
+        .core
+        .propose_with_evidence(
+            "",
+            "demo",
+            "w",
+            "file.write_text",
+            "write",
+            &json!({}),
+            None,
+            &[],
+            &json!({}),
+            &[],
+            None,
+            false,
+            None,
+            None,
+            &[],
+            Some(&pins)
+        )
+        .is_err());
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn stat_large_and_unhashable_premises() {
+    let h = Home::new("");
+    let root = h.path("stat-pins");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = h.path("stat-pins/large");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    h.inscribe_def(json!({"ritual":"stat-pins","inputs":{"path":"string"},
+        "reagents":{"file":{"select":["stat","write_text"]}},
+        "requires":(["stat","write_text"].map(|action|json!({"reagent":"file","action":action,"on":{"root":root}}))),
+        "steps":[{"id":"check","operation":"file.stat","arguments":{"root":root,"path":"${inputs.path}"}},
+        {"id":"write","operation":"file.write_text","hold":true,"arguments":{"root":root,"path":"out","text":"ok"}}]}),false);
+    h.call("grant",json!({"ritual":"stat-pins","scopes":[{"reagent":"file","select":["stat","write_text"]}],"on":{"root":root}})).unwrap();
+    std::fs::create_dir(h.path("stat-pins/directory")).unwrap();
+    for file in ["large", "missing", "directory"] {
+        assert_eq!(
+            h.run(json!({"target":"stat-pins","args":{"path":file}}))["outcome"],
+            "held"
+        );
+        let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+        let pin = &p[0]["evidence_digests"][format!("{root}/{file}")];
+        assert_eq!(pin["unpinned"], file != "large");
+        if file == "large" {
+            assert_eq!(
+                pin["expected"],
+                crate::file_reagent::premise_digest(&path, None).unwrap()
+            );
+            std::fs::write(&path, "changed").unwrap();
+        }
+        assert_eq!(
+            permit(&h, p[0]["id"].as_str().unwrap())["decided"][0]["status"],
+            "stale"
+        );
+    }
+}
+
+#[test]
+fn a_passed_assertion_keeps_what_it_read_among_the_premises() {
+    let h = Home::new("");
+    let root = h.path("assert-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/policy"), "yes").unwrap();
+    std::fs::write(format!("{root}/payload"), "data").unwrap();
+    let read = |id: &str| json!({"id":id,"operation":"file.read_text","arguments":{"root":root,"path":id}});
+    h.inscribe_def(json!({"ritual":"assert-premise","steps":[
+        read("policy"),
+        {"assert":"steps.policy.output.text == 'yes'"},
+        read("payload"),
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.payload.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"assert-premise","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    assert_eq!(h.run(json!({"target":"assert-premise"}))["outcome"], "held");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let pins = &p[0]["evidence_digests"];
+    assert!(!pins[format!("{root}/policy")].is_null(), "the asserted policy is not pinned: {pins}");
+    // The policy changes before permission: the write no longer has its premise.
+    std::fs::write(format!("{root}/policy"), "no").unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "stale", "{res}");
+    assert!(!std::path::Path::new(&format!("{root}/out")).exists());
+}
+
+/// A loop that reads a file and rewrites it, with no condition in it, is
+/// not a premise of an unrelated write after it.
+#[test]
+fn a_loop_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
+    let h = Home::new("");
+    let root = h.path("loop-scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/scratch"), "old").unwrap();
+    std::fs::write(format!("{root}/payload"), "data").unwrap();
+    h.inscribe_def(json!({"ritual":"loop-scratch","steps":[
+        {"id":"prep","each":"x in [1]","steps":[
+            {"id":"scratch","operation":"file.read_text","arguments":{"root":root,"path":"scratch"}},
+            {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"scratch","text":"new"}}]},
+        {"id":"payload","operation":"file.read_text","arguments":{"root":root,"path":"payload"}},
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.payload.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"loop-scratch","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"loop-scratch"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
+/// What one loop item's conditions read is no premise of the next item's
+/// write.
+#[test]
+fn one_items_condition_is_not_a_premise_of_the_next_items_write() {
+    let h = Home::new("");
+    let root = h.path("item-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/a"), "old").unwrap();
+    std::fs::write(format!("{root}/b"), "data").unwrap();
+    h.inscribe_def(json!({"ritual":"item-premise","steps":[
+        {"id":"items","each":"x in [\"a\", \"b\"]","steps":[
+            {"if":"x == 'a'","then":[
+                {"id":"read_a","operation":"file.read_text","arguments":{"root":root,"path":"a"}},
+                {"assert":"steps.read_a.output.text == 'old'"},
+                {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"a","text":"new"}}],
+             "else":[]},
+            // A step every item runs, after the condition.
+            {"id":"read_b","operation":"file.read_text","arguments":{"root":root,"path":"b"}},
+            {"if":"x == 'b'","then":[
+                {"id":"write","operation":"file.write_text","hold":true,
+                 "arguments":{"root":root,"path":"out","text":"${steps.read_b.output.text}"}}],"else":[]}]}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"item-premise","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"item-premise"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
+/// Nor is a condition inside a child ritual, called once for each item.
+#[test]
+fn a_childs_condition_is_not_a_premise_of_its_next_calls_write() {
+    let h = Home::new("");
+    let root = h.path("child-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/a"), "old").unwrap();
+    std::fs::write(format!("{root}/b"), "data").unwrap();
+    let requires = json!(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})));
+    h.inscribe_def(json!({"ritual":"handle-item","inputs":{"x":{"type":"string"}},"steps":[
+            {"if":"inputs.x == 'a'","then":[
+                {"id":"read_a","operation":"file.read_text","arguments":{"root":root,"path":"a"}},
+                {"assert":"steps.read_a.output.text == 'old'"},
+                {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"a","text":"new"}}],
+             "else":[]},
+            {"id":"read_b","operation":"file.read_text","arguments":{"root":root,"path":"b"}},
+            {"if":"inputs.x == 'b'","then":[
+                {"id":"write","operation":"file.write_text","hold":true,
+                 "arguments":{"root":root,"path":"out","text":"${steps.read_b.output.text}"}}],"else":[]}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},"requires":requires}),false);
+    h.call("grant",json!({"ritual":"handle-item","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    h.inscribe_def(json!({"ritual":"child-premise","steps":[
+        {"id":"items","each":"x in [\"a\", \"b\"]","steps":[
+            {"id":"one","ritual":"handle-item","arguments":{"x":"${x}"}}]}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},"requires":requires}),false);
+    h.call("grant",json!({"ritual":"child-premise","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"child-premise"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
+#[test]
+fn a_child_that_rewrites_what_it_read_does_not_make_a_later_write_stale() {
+    let h = Home::new("");
+    let root = h.path("child-scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/scratch"), "old").unwrap();
+    std::fs::write(format!("{root}/payload"), "data").unwrap();
+    h.inscribe_def(json!({"ritual":"scratch-helper","steps":[
+            {"id":"scratch","operation":"file.read_text","arguments":{"root":root,"path":"scratch"}},
+            {"id":"rewrite","operation":"file.write_text","arguments":{"root":root,"path":"scratch","text":"new"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"scratch-helper","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    h.inscribe_def(json!({"ritual":"child-scratch","steps":[
+        {"id":"prep","ritual":"scratch-helper"},
+        {"id":"payload","operation":"file.read_text","arguments":{"root":root,"path":"payload"}},
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.payload.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"child-scratch","hold":"never","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let run = h.run(json!({"target":"child-scratch"}));
+    assert_eq!(run["outcome"], "held", "{run}");
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "applied", "{res}");
+}
+
+#[test]
+fn a_revived_run_does_not_pass_off_lost_evidence_as_none() {
+    let h = Home::new("");
+    let root = h.path("revive-premise");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(format!("{root}/policy"), "yes").unwrap();
+    h.inscribe_def(json!({"ritual":"revive-premise","model":"mock/keyword",
+        "mana":{"requests":1,"time":"10s"},
+        "steps":[
+        {"id":"policy","operation":"file.read_text","arguments":{"root":root,"path":"policy"}},
+        {"id":"ask","model":{"prompt":"one"}},
+        {"id":"pad","model":{"prompt":"exhaust"}},
+        {"id":"write","operation":"file.write_text","hold":true,
+         "arguments":{"root":root,"path":"out","text":"${steps.policy.output.text}"}}],
+        "reagents":{"file":{"select":["read_text","write_text"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"revive-premise","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    let first = h.run(json!({"target":"revive-premise"}));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = h.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = h.wait_run(revived["summon"].as_str().unwrap());
+    assert_eq!(done["outcome"], "held", "{done}");
+    // The policy the restored step read has changed; the revived run never
+    // read it, and cannot vouch for it.
+    std::fs::write(format!("{root}/policy"), "no").unwrap();
+    let p = h.call("petitions", json!({"status":"pending"})).unwrap();
+    let res = permit(&h, p[0]["id"].as_str().unwrap());
+    assert_eq!(res["decided"][0]["status"], "stale", "{res}");
+    assert!(!std::path::Path::new(&format!("{root}/out")).exists());
+}
+
+#[test]
+fn executed_switch_and_guard_scope_premises() {
+    let h = Home::new("");
+    let root = h.path("guards");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut steps = Vec::new();
+    for id in ["condition", "selected", "unused"] {
+        std::fs::write(format!("{root}/{id}"), id).unwrap();
+        steps.push(
+            json!({"id":id,"operation":"file.read_text","arguments":{"root":root,"path":id}}),
+        );
+    }
+    steps.push(json!({"id":"choice","operation":"data.switch","arguments":{"cases":[
+        {"when":"steps.condition.output.text == 'condition'","then":"${steps.selected.output.text}"}],"else":"${steps.unused.output.text}"}}));
+    steps.push(json!({"if":"steps.choice.output == 'selected'","then":[
+        {"id":"write","operation":"file.write_text","hold":true,"arguments":{"root":root,"path":"out","text":"ok"}}]}));
+    h.inscribe_def(json!({"ritual":"guards","steps":steps,
+        "reagents":{"file":{"select":["read_text","write_text"]},"data":{"select":["switch"]}},
+        "requires":(["read_text","write_text"].map(|a|json!({"reagent":"file","action":a,"on":{"root":root}})))}),false);
+    h.call("grant",json!({"ritual":"guards","scopes":[{"reagent":"file","select":["read_text","write_text"]}],"on":{"root":root}})).unwrap();
+    assert_eq!(h.run(json!({"target":"guards"}))["outcome"], "held");
+    let p = h.call("petitions", json!({})).unwrap();
+    let pins = &p[0]["evidence_digests"];
+    assert_eq!(pins.as_object().unwrap().len(), 2, "{pins}");
+    assert!(pins[format!("{root}/unused")].is_null());
 }
 
 #[test]

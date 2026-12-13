@@ -5,7 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-pub use summonr_authority::keys::*;
+pub(crate) use summonr_authority::keys::*;
 
 /// Write a new key file (PKCS#8 PEM, mode 0600). Never overwrites.
 /// Encrypts the file if `SUMMONR_KEY_PASSPHRASE` is set and non-empty.

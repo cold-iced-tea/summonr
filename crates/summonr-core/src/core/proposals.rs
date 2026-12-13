@@ -78,7 +78,7 @@ impl requests::Validate for Accept {
 /// The sample query: the newest finished top-level runs of one version.
 fn sample_sql(visible: &str) -> String {
     format!(
-        "SELECT id FROM summons WHERE ritual=?1 AND version=?2 AND status='ended' AND outcome IN ('returned','held') AND parent IS NULL AND {visible} ORDER BY ended DESC, id DESC LIMIT ?3"
+        "SELECT id FROM summons WHERE ritual=?1 AND version=?2 AND status='ended' AND parent IS NULL AND {visible} ORDER BY ended DESC, id DESC LIMIT ?3"
     )
 }
 
@@ -108,6 +108,7 @@ fn bounded_preview(v: &Value) -> Value {
 }
 
 struct HistoricalRun {
+    outcome: String,
     id: String,
     inputs: Value,
     result: Value,
@@ -206,7 +207,7 @@ impl Core {
         let db = self.db.lock().unwrap();
         let mut st = db
             .prepare(
-                "SELECT id, inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended
+                "SELECT id, inputs, result, requests, tokens, cost_microusd, tool_calls, started, ended, outcome
                  FROM summons WHERE id=?1",
             )
             .map_err(storage_error)?;
@@ -221,6 +222,9 @@ impl Core {
                         .saturating_sub(started)
                         .max(0) as u64;
                     Ok(HistoricalRun {
+                        outcome: r
+                            .get::<_, Option<String>>(9)?
+                            .unwrap_or_else(|| "unknown".into()),
                         id: r.get(0)?,
                         inputs: crate::store::json_value(r.get(1)?)?,
                         result: crate::store::json_value(r.get(2)?)?,
@@ -328,6 +332,8 @@ impl Core {
     ) -> Result<(Value, Value), RpcErr> {
         let historical = self.sample_historical_runs(name, base_version, viewer)?;
         let runs_sampled = historical.len();
+        let mut outcomes = super::transmutation::outcome_counts();
+        let untouched = super::transmutation::untouched_model_sites(candidate);
         let mut max_requests = 0u64;
         let mut max_tokens = 0u64;
         let mut max_cost_microusd: Option<u64> = None;
@@ -335,6 +341,7 @@ impl Core {
         let mut max_hist_duration_ms = 0u64;
 
         for run in &historical {
+            *outcomes.entry(run.outcome.clone()).or_default() += 1;
             max_requests = max_requests.max(run.requests);
             max_tokens = max_tokens.max(run.tokens);
             if let Some(c) = run.cost_microusd {
@@ -505,7 +512,7 @@ impl Core {
                 let Some(input_map) = run.inputs.as_object() else {
                     continue;
                 };
-                if run.result.is_null() {
+                if !matches!(run.outcome.as_str(), "returned" | "held") || run.result.is_null() {
                     continue;
                 }
                 historical_runs_checked += 1;
@@ -560,6 +567,9 @@ impl Core {
             "mismatches": mismatches,
             "observed_telemetry": {
                 "runs_sampled": runs_sampled,
+                "outcomes": outcomes,
+                "untouched_model_sites": untouched,
+                "paired_assay_verified": false,
                 "max_requests": max_requests,
                 "max_tokens": max_tokens,
                 "max_cost_microusd": max_cost_microusd,
@@ -578,6 +588,9 @@ impl Core {
             "exact_output_matches": exact_output_matches,
             "schema_valid": schema_valid,
             "runs_sampled": runs_sampled,
+            "outcomes": outcomes,
+            "untouched_model_sites": untouched,
+            "paired_assay_verified": false,
             "would_exhaust_historical_runs": would_exhaust_historical_runs,
             "proof_digest": proof_digest,
         });

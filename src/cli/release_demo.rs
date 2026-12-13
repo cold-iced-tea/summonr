@@ -1,7 +1,8 @@
+use summonr_core::core;
 use crate::grammar::Op;
 use crate::rpc::RpcErr;
 use crate::util::{self, Paths};
-use crate::{core, finish, s};
+use crate::{finish, s};
 use summonr_reagents::git_reagent;
 use serde_json::{json, Value};
 use std::io::{self, Write};

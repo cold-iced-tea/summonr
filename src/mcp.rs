@@ -1027,15 +1027,43 @@ pub fn stdio(link: &LinkFactory) -> i32 {
 /// Serve requests line by line. Tool calls run on worker threads, so a call
 /// that waits (`run_ritual`) never blocks `stop_run` or `check_run`; replies
 /// are written in completion order and correlated by id.
-pub fn serve_lines<R: BufRead>(link: &LinkFactory, input: R, out: Shared) -> i32 {
+pub fn serve_lines<R: BufRead>(link: &LinkFactory, mut input: R, out: Shared) -> i32 {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    for line in input.lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+    use summonr_proto::ipc_frame::MAX_FRAME;
+    let mut exit = 0;
+    loop {
+        // Reserve room for CRLF. Terminate on oversize rather than parsing
+        // the remaining bytes of the same message as another request.
+        let mut line = Vec::new();
+        match input
+            .by_ref()
+            .take(MAX_FRAME as u64 + 2)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => break,
+            Err(_) => {
+                exit = 2;
+                break;
+            }
+            Ok(_) => {}
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        if line.len() > MAX_FRAME {
+            let reply = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"frame too large"}});
+            emit(&out, &reply);
+            exit = 2;
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let req = match serde_json::from_str::<Value>(&line) {
+        let req = match serde_json::from_slice::<Value>(&line) {
             Ok(req) => req,
             Err(e) => {
                 let reply = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}});
@@ -1073,7 +1101,7 @@ pub fn serve_lines<R: BufRead>(link: &LinkFactory, input: R, out: Shared) -> i32
     for w in workers {
         let _ = w.join();
     }
-    0
+    exit
 }
 
 /// The secret path segment that stands in for a credential. Clients that can
