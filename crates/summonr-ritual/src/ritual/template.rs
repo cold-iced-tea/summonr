@@ -133,7 +133,7 @@ impl RenderBudget {
     /// index spelled `0` and `00`).
     fn root(r: &[String]) -> &[String] {
         match r.first().map(String::as_str) {
-            Some("inputs" | "steps") if r.len() >= 2 => &r[..2],
+            Some("inputs" | "steps" | "stages") if r.len() >= 2 => &r[..2],
             _ => &r[..r.len().min(1)],
         }
     }
@@ -143,7 +143,9 @@ impl RenderBudget {
         if self.seen.insert(root.to_vec()) {
             // Everything under one root may be copied in once: parts of it
             // that do not overlap never add up to more than the whole.
-            let whole = if root.len() == r.len() {
+            // A root the ritual may not read whole (an abstained step, whose
+            // status alone is readable) is not read to be measured either.
+            let whole = if root.len() == r.len() || env.withheld(root) {
                 bytes
             } else {
                 env.lookup(root).map(|v| value_bytes(&v)).unwrap_or(0).max(bytes)
@@ -260,6 +262,39 @@ mod budget_tests {
         let env = Tree(json!({"items": ["x".repeat(TEMPLATE_REPEAT_BYTES)]}));
         let spellings: Vec<Value> = (1..=8).map(|n| json!(format!("${{items.{}}}", "0".repeat(n)))).collect();
         assert!(render_value(&json!(spellings), &env).is_err());
+    }
+
+    /// Each stage's output is its own value: what other stages returned
+    /// is no allowance for copying this one twice.
+    #[test]
+    fn another_stages_output_does_not_pay_for_a_repeat() {
+        let env = Tree(json!({"stages": {
+            "big": {"output": {"text": "x".repeat(4 * TEMPLATE_REPEAT_BYTES)}},
+            "prev": {"output": {"text": "y".repeat(2 * TEMPLATE_REPEAT_BYTES)}}}}));
+        let twice = json!("${stages.prev.output.text}${stages.prev.output.text}");
+        assert!(render_value(&twice, &env).is_err());
+        assert!(render_value(&json!("${stages.prev.output.text}${stages.big.output.text}"), &env).is_ok());
+    }
+
+    /// A root that may not be read whole is not read to be measured.
+    #[test]
+    fn a_withheld_root_is_not_looked_up() {
+        struct Abstained(std::cell::Cell<usize>);
+        impl Env for Abstained {
+            fn lookup(&self, path: &[String]) -> Result<Value, String> {
+                if path.len() == 3 && path[2] == "status" {
+                    return Ok(json!("abstained"));
+                }
+                self.0.set(self.0.get() + 1);
+                Err("withheld".into())
+            }
+            fn withheld(&self, path: &[String]) -> bool {
+                path.len() != 3 || path[2] != "status"
+            }
+        }
+        let env = Abstained(std::cell::Cell::new(0));
+        assert_eq!(render_value(&json!("${steps.ask.status}"), &env).unwrap(), json!("abstained"));
+        assert_eq!(env.0.get(), 0, "the whole step was read to size a status read");
     }
 
     #[test]

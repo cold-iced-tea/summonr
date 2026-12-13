@@ -3997,3 +3997,39 @@ fn p0_1_pact_export_hidden_not_found_and_visible_enforces_write_path() {
     assert_eq!(esc_err.exit, 4, "{esc_err:?}");
     assert!(!outside_file.exists());
 }
+
+/// A stage whose inputs are refused when rendered would be refused the
+/// same way on every advance. It fails, and the rite with it.
+#[test]
+fn a_stage_whose_inputs_cannot_be_rendered_fails_the_rite() {
+    let h = Home::new("");
+    h.inscribe_def(
+        json!({
+            "ritual": "two-texts",
+            "inputs": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "mana": {"requests": 0, "time": "1m"},
+            "steps": [{"id": "s", "operation": "data.get", "arguments": {"value": true, "path": ""}}],
+            "return": {"ok": true}
+        }),
+        false,
+    );
+    let file = h.root.join("twice.rite.yaml");
+    std::fs::write(
+        &file,
+        "rite: twice\ninputs:\n  big: {type: string}\nstages:\n  - id: s0\n    ritual: two-texts\n    inputs: {a: \"${inputs.big}\", b: \"${inputs.big}\"}\n",
+    )
+    .unwrap();
+    let big = "x".repeat(3 * 1024 * 1024 / 2);
+    let started = h.call("rite_start", json!({"file": file.to_str().unwrap(), "args": {"big": big}}));
+    let status = || -> String {
+        h.core.db.lock().unwrap()
+            .query_row("SELECT status FROM rites WHERE name='twice'", [], |r| r.get(0))
+            .unwrap()
+    };
+    let err = match started {
+        Ok(started) => h.call("rite_advance", json!({"rite": started["id"]})).unwrap_err(),
+        Err(err) => err,
+    };
+    assert!(err.message.contains("repeating"), "{}", err.message);
+    assert_eq!(status(), "failed");
+}

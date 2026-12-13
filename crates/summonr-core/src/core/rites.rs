@@ -276,9 +276,32 @@ impl Core {
                 // one budget.
                 let mut budget = ritual::RenderBudget::new();
                 let mut rendered_args = Map::new();
+                let mut refused = None;
                 for (k, v) in &st_decl.inputs {
-                    let rv = ritual::render_value_sharing(v, &env, &mut budget).map_err(RpcErr::invalid)?;
-                    rendered_args.insert(k.clone(), rv);
+                    match ritual::render_value_sharing(v, &env, &mut budget) {
+                        Ok(rv) => {
+                            rendered_args.insert(k.clone(), rv);
+                        }
+                        Err(why) => {
+                            refused = Some(RpcErr::invalid(why));
+                            break;
+                        }
+                    }
+                }
+                // The same inputs would be refused on every advance: the
+                // stage fails, and the rite is not left active on it.
+                if let Some(error) = refused {
+                    self.persisted(self.db.lock().unwrap().execute(
+                        "UPDATE rite_stages SET status='failed', gate_status='rejected', accepted=0 WHERE rite=?1 AND stage=?2",
+                        params![id, sid],
+                    ));
+                    self.record_rite_event(
+                        &id,
+                        "stage_failed",
+                        json!({"stage": sid, "error": error.message}),
+                    );
+                    self.refresh_rite_status(&id)?;
+                    return Err(error);
                 }
 
                 self.persisted(self.db.lock().unwrap().execute(
