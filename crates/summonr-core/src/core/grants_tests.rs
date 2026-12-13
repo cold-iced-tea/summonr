@@ -4324,7 +4324,7 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
     std::fs::create_dir_all(&dir).unwrap();
     let root = dir.to_str().unwrap();
 
-    // 1. Compile refuses unhandled `on_failure: continue` whose `.values` flows to `return:` or write.
+    // 1. A partial result returned without the loop's counts fails the run.
     let bad = json!({
         "ritual": "silent-clean-bug",
         "inputs": {"rows": {"type": "list"}},
@@ -4335,14 +4335,29 @@ fn on_failure_continue_compile_refusal_and_runtime_partial_failure_hold() {
         ],
         "return": {"items": "${steps.scan.values}"}
     });
-    let err = home
-        .call("compile", json!({"definition": serde_json::to_string(&bad).unwrap()}))
-        .unwrap_err()
-        .message;
-    assert!(
-        err.contains("on_failure: continue") && err.contains("steps.scan.counts.failed"),
-        "expected silent-clean compile refusal: {err}"
-    );
+    home.call("compile", json!({"definition": serde_json::to_string(&bad).unwrap()})).unwrap();
+    home.inscribe_def(bad, false);
+    let partial = home.run(json!({"target": "silent-clean-bug", "args": {"rows": [{"a": 1}, {"b": 2}]}}));
+    assert_eq!(partial["outcome"], "failed", "{partial}");
+    assert!(partial["error"].as_str().unwrap().contains("${steps.scan.counts}"), "{partial}");
+    // With every item returned there is nothing to account for.
+    let whole = home.run(json!({"target": "silent-clean-bug", "args": {"rows": [{"a": 1}, {"a": 2}]}}));
+    assert_eq!(whole["outcome"], "returned", "{whole}");
+    // Beside the loop's counts, the partial result is returned as what it is.
+    let mut honest = serde_json::from_str::<Value>(&serde_json::to_string(&json!({
+        "ritual": "honest-partial",
+        "inputs": {"rows": {"type": "list"}},
+        "steps": [
+            {"id": "scan", "each": "r in inputs.rows", "on_failure": "continue", "steps": [
+                {"id": "a", "operation": "data.get", "arguments": {"value": "${r}", "path": "/a"}}
+            ]},
+        ],
+        "return": {"items": "${steps.scan.values}", "counts": "${steps.scan.counts}"}
+    })).unwrap()).unwrap();
+    home.inscribe_def(honest.take(), false);
+    let partial = home.run(json!({"target": "honest-partial", "args": {"rows": [{"a": 1}, {"b": 2}]}}));
+    assert_eq!(partial["outcome"], "returned", "{partial}");
+    assert_eq!(partial["result"]["counts"]["invalid"].as_u64().unwrap() + partial["result"]["counts"]["failed"].as_u64().unwrap(), 1, "{partial}");
 
     // 2. Runtime safety net: when `on_failure: continue` records failed > 0, a downstream write
     //    depending on that loop under a `never` grant floor is HELD (`partial_failure`).

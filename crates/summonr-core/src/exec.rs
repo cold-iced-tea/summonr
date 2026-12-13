@@ -1292,7 +1292,7 @@ impl Run {
             || self.partial_failure_control
             || !self.input_partial_failure.is_empty();
         let body_ran = ran.is_ok();
-        let fin = self.finish_main(ran, &scope);
+        let mut fin = self.finish_main(ran, &scope);
         let ret_raw = Value::Object(
             self.def
                 .ret
@@ -1300,6 +1300,34 @@ impl Run {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
+        // A result built from a loop that left items out is a part of what
+        // was asked for. It may be returned only beside that loop's
+        // `counts` or its items' own records, whole, so that whoever reads
+        // it sees what is missing:
+        // otherwise it would pass as complete.
+        // A run that ends with a write held for the owner has already
+        // said so, and ends `held`.
+        if self.depth == 0
+            && fin.outcome == Outcome::Returned
+            && scope.value_is_partial_failure(&ret_raw)
+            && self.core.pending_held_writes(&self.id).is_empty()
+        {
+            let unaccounted: Vec<&String> = scope.frames[0]
+                .partial_failure_steps
+                .iter()
+                .filter(|id| scope.frames[0].steps.get(*id).is_some_and(|rec| rec.kind == StepKind::Each))
+                .filter(|id| !returns_whole_counts(&ret_raw, id))
+                .collect();
+            if let Some(id) = unaccounted.first() {
+                fin = Finished {
+                    outcome: Outcome::Failed,
+                    result: Value::Null,
+                    error: Some(format!(
+                        "the return depends on loop `{id}`, which left some of its items out; return `${{steps.{id}.counts}}` (or `${{steps.{id}.output}}`, every item with its status) beside it so the result cannot pass as complete"
+                    )),
+                };
+            }
+        }
         // A return that reads a partial failure and can be refused (by the
         // output schema, or as text that must render) is a gate like an
         // assertion: a caller that goes on does so because it passed.
@@ -3775,6 +3803,14 @@ impl Run {
         }
         let counts = BatchCounts::from_items(n, &items);
         let failed = counts.failed + counts.invalid;
+        // Every item that did not return is left out of `.values`, whatever
+        // the reason (failed, invalid, unverified, held): what is done with
+        // the loop's result afterwards is done with a part of it. An
+        // abstained item is left out too, and has its own mark (`unknown`).
+        let omitted = items
+            .iter()
+            .filter(|i| !matches!(i.status, Outcome::Returned | Outcome::Abstained))
+            .count();
         if keep_going && failed > 0 {
             // `on_failure: continue` kept going; make sure someone sees it.
             let first = items.iter().find_map(|i| i.error.as_ref().map(|e| (i.item.clone(), e.clone())));
@@ -3817,7 +3853,7 @@ impl Run {
                 .model_tainted_steps
                 .insert(id.clone());
         }
-        if ((keep_going && failed > 0) || any_item_pf) && !id.is_empty() {
+        if (omitted > 0 || any_item_pf) && !id.is_empty() {
             scope
                 .frames
                 .last_mut()
@@ -3948,6 +3984,26 @@ fn return_can_be_refused(raw: &Value, scope: &Scope) -> bool {
         }
         Value::Array(a) => a.iter().any(|v| return_can_be_refused(v, scope)),
         Value::Object(m) => m.values().any(|v| return_can_be_refused(v, scope)),
+        _ => false,
+    }
+}
+
+/// Whether `raw` holds `${steps.<id>.counts}` or `${steps.<id>.output}`
+/// (every item with its status and error) as a value of its own: the
+/// whole reference and nothing else. Either shows what was left out.
+fn returns_whole_counts(raw: &Value, id: &str) -> bool {
+    match raw {
+        Value::String(s) => {
+            let t = s.trim();
+            t.starts_with("${")
+                && t.find('}') == Some(t.len() - 1)
+                && ritual::template_refs(t).is_ok_and(|refs| {
+                    matches!(refs.as_slice(), [p] if p.len() == 3 && p[0] == "steps" && p[1] == id
+                        && matches!(p[2].as_str(), "counts" | "output"))
+                })
+        }
+        Value::Array(a) => a.iter().any(|v| returns_whole_counts(v, id)),
+        Value::Object(m) => m.values().any(|v| returns_whole_counts(v, id)),
         _ => false,
     }
 }
