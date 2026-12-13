@@ -642,7 +642,30 @@ impl Core {
                     params![name, version],
                 )?;
             }
-            let warnings: Vec<String> = pinned_work_after_removal(tx, name, &versions)?;
+            let mut warnings: Vec<String> = pinned_work_after_removal(tx, name, &versions)?;
+            // Removing the latest version makes an older one current, and
+            // the grants made for that one's content apply again.
+            // Not when the removed version had the same content: its
+            // grants were in force all along.
+            let newest_removed = targets.iter().max_by_key(|(v, _)| *v);
+            let reactivated = match kept.last() {
+                Some((latest, hash))
+                    if newest_removed.is_some_and(|(removed, was)| removed > latest && was != hash) =>
+                {
+                    Store::grant_bindings(tx, name)?
+                        .iter()
+                        .filter(|(_, bound)| bound.as_deref() == Some(hash.as_str()))
+                        .count()
+                }
+                _ => 0,
+            };
+            if reactivated > 0 {
+                let (noun, verb) = if reactivated == 1 { ("grant", "applies") } else { ("grants", "apply") };
+                warnings.insert(0, format!(
+                    "version {} is current again: {reactivated} {noun} made for it {verb} again. Review with `summonr allow list {name}`.",
+                    kept.last().map(|(v, _)| *v).unwrap_or_default(),
+                ));
+            }
             let removed: Vec<Value> = targets.iter().map(|(v, h)| json!({"version": v, "hash": h})).collect();
             let remaining: Vec<u32> = kept.iter().map(|(v, _)| *v).collect();
             self.audit_mutation(
@@ -654,6 +677,7 @@ impl Core {
             Ok(json!({
                 "ritual": name, "removed": removed, "remaining": remaining,
                 "latest": remaining.last(), "grants_removed": grants_removed,
+                "reactivated_grants": reactivated,
                 "familiars": familiars, "warnings": warnings,
             }))
         })?;
