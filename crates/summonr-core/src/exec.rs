@@ -2245,6 +2245,17 @@ impl Run {
         // its condition (computed by this ritual) is true. It adds to the
         // step's own hold, never replaces it.
         let pact = self.core.pact_hold_for(&self.id, self.depth, sid);
+        // The caller's condition is read like the step's own `hold`: if it
+        // reads a partial failure, so does this step, and so does a fallback
+        // entered because the condition could not be read.
+        let step_partial_failure = step_partial_failure
+            || pact
+                .as_ref()
+                .and_then(|(_, when)| when.as_ref())
+                .is_some_and(|when| scope.value_is_partial_failure(when));
+        if step_partial_failure {
+            self.mark_partial_failure_work();
+        }
         let caller_hold = Self::eval_bool_flag(
             pact.as_ref().and_then(|(_, when)| when.as_ref()),
             scope,

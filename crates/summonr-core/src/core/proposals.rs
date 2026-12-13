@@ -343,8 +343,14 @@ impl Core {
 
         if offline_executable {
             let series = new_id("proof");
-            // 1. Baseline cases (expect or pinned touchstone).
-            if let Some(base_row) = self.baseline(name, base_version)? {
+            // 1. Baseline cases (expect or pinned touchstone). They are the
+            // owner's: a proposer who cannot see every run is not answered
+            // from them.
+            let baseline = match viewer {
+                Some(who) if !self.can_see_all(who) => None,
+                _ => self.baseline(name, base_version)?,
+            };
+            if let Some(base_row) = baseline {
                 if let Some(set_raw) = base_row["set_json"].as_str() {
                     if let Ok(set) = serde_json::from_str::<AssaySet>(set_raw) {
                         let pinned_ts = base_row.get("touchstone").and_then(|t| {
@@ -721,7 +727,6 @@ impl Core {
         let mut revision_kind: Option<String> = None;
         let mut proof_summary_out: Option<Value> = None;
         let mut proof_digest_out: Option<String> = None;
-        let mut proposer_summary: Option<Value> = None;
         let (revises_v_col, revises_h_col) = if let Some((base_v, base_h, base_def)) = &base_info {
             let base_report = ritual::validate_ritual(
                 base_def,
@@ -742,34 +747,21 @@ impl Core {
                 &cand_report,
                 &|name, version| resolve(name, version).ok().flatten(),
             );
+            // Submitting runs the proposer's candidate, so it runs only on
+            // what the proposer may already see. The proof against every
+            // run and the baseline is made when the owner opens the review.
+            let restricted = principal_who
+                .clone()
+                .or_else(|| principal::require_principal().ok())
+                .filter(|who| !self.can_see_all(who));
             let (proof, proof_summary) = self.compute_transmutation_proof(
                 &def.ritual,
                 *base_v,
                 &def,
                 &cand_hash,
                 &cand_report,
-                None,
+                restricted.as_ref(),
             )?;
-            // The owner's review is proven against every past run. A proposer
-            // who cannot read them all is answered from the runs it can.
-            let proposer = principal_who
-                .clone()
-                .or_else(|| principal::require_principal().ok());
-            if let Some(who) = proposer.as_ref().filter(|who| !self.can_see_all(who)) {
-                let (_, mut own) = self.compute_transmutation_proof(
-                    &def.ritual,
-                    *base_v,
-                    &def,
-                    &cand_hash,
-                    &cand_report,
-                    Some(who),
-                )?;
-                // Its digest covers a proof nobody keeps.
-                if let Some(own) = own.as_object_mut() {
-                    own.remove("proof_digest");
-                }
-                proposer_summary = Some(own);
-            }
             let grant_impact = self.grant_impact_summary(&def.ritual, base_h, &cand_hash)?;
             let digest = proof_summary["proof_digest"]
                 .as_str()
@@ -781,6 +773,12 @@ impl Core {
             review_val["transmutation_proof"] = proof;
             review_val["proof_summary"] = proof_summary.clone();
             review_val["proof_digest"] = json!(digest);
+            if restricted.is_some() {
+                review_val["proof_scope"] = json!("proposer");
+                // What a replayed submission is answered with, whatever the
+                // owner's review later adds.
+                review_val["proposer_proof_summary"] = proof_summary.clone();
+            }
             review_val["grant_impact"] = grant_impact;
             revision_kind = Some(kind_str);
             proof_summary_out = Some(proof_summary);
@@ -860,11 +858,7 @@ impl Core {
                 "ok",
                 &audit_detail,
             )?;
-            let mut summary = proposal.summary();
-            if let Some(own) = proposer_summary {
-                summary["proof_summary"] = own;
-            }
-            Ok(summary)
+            Ok(proposal.summary())
         })
     }
 
@@ -873,14 +867,88 @@ impl Core {
         self.db.proposal_list(MAX_PENDING)
     }
 
-    pub(super) fn proposal_show(&self, params: Value) -> Result<Value, RpcErr> {
+    pub(super) fn proposal_show(self: &Arc<Self>, params: Value) -> Result<Value, RpcErr> {
         let Id { id } = decode(params)?;
-        self.db.proposal(&id)
+        self.complete_proof(&id)?;
+        let mut shown = self.db.proposal(&id)?;
+        // Grants change after submission: count them as they stand now.
+        if shown["status"] == "pending" {
+            if let (Some(name), Some(hash), Some(base)) = (
+                shown["name"].as_str(),
+                shown["hash"].as_str(),
+                shown["revises"]["hash"].as_str(),
+            ) {
+                shown["review"]["grant_impact"] = self.grant_impact_summary(name, base, hash)?;
+            }
+        }
+        Ok(shown)
     }
 
-    pub(super) fn proposal_decide(&self, params: Value, accept: bool) -> Result<Value, RpcErr> {
+    /// A restricted proposer's revision arrives proven only against the runs
+    /// it could see. When someone who sees every run opens or decides it,
+    /// the proof is made in full, as them, and kept.
+    fn complete_proof(self: &Arc<Self>, id: &str) -> Result<(), RpcErr> {
+        if principal::require_principal().is_ok_and(|who| !self.can_see_all(&who)) {
+            return Ok(());
+        }
+        let row: Option<(String, String, String, String, String, Option<u32>)> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name, hash, status, def, review, revises_version FROM ritual_proposals WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((name, hash, status, canonical, stored, Some(base_v))) = row else {
+            return Ok(());
+        };
+        let Ok(mut review) = serde_json::from_str::<Value>(&stored) else {
+            return Ok(());
+        };
+        if status != "pending" || review["proof_scope"] != "proposer" {
+            return Ok(());
+        }
+        let def = ritual::decode_stored(&canonical)
+            .map_err(|e| RpcErr::storage(format!("invalid stored proposal: {e}")))?;
+        let report = ritual::validate_ritual(
+            &def,
+            &|n, v| self.load_ritual(n, v).ok().flatten(),
+            Some(&self.cfg),
+            self.cfg.max_depth(),
+        )
+        .map_err(|errors| RpcErr::conflict(ritual::contract_message(&errors)))?;
+        let (proof, summary) =
+            self.compute_transmutation_proof(&name, base_v, &def, &hash, &report, None)?;
+        review["proof_digest"] = summary["proof_digest"].clone();
+        review["transmutation_proof"] = proof;
+        review["proof_summary"] = summary;
+        review["proof_scope"] = json!("all");
+        let review = review.to_string();
+        if canonical.len() + review.len() > MAX_SNAPSHOT_BYTES {
+            return Err(RpcErr::invalid(format!(
+                "compiled proposal and review exceed {MAX_SNAPSHOT_BYTES} bytes"
+            )));
+        }
+        // Unchanged since it was read, or someone else got there first.
+        self.db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE ritual_proposals SET review=?2 WHERE id=?1 AND status='pending' AND review=?3",
+                params![id, review, stored],
+            )
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub(super) fn proposal_decide(self: &Arc<Self>, params: Value, accept: bool) -> Result<Value, RpcErr> {
         if accept {
             let Accept { id, confirm } = decode(params)?;
+            // What is accepted is what the full proof was made for.
+            self.complete_proof(&id)?;
             let who = principal::require_principal()?;
             return self.save_ritual_as(&who, inscribe::SaveSource::Proposal { id: &id, confirm });
         }
@@ -965,6 +1033,34 @@ impl Core {
                         .optional()?
                         .ok_or_else(|| RpcErr::storage("accepted proposal version is missing"))?;
                     result["version"] = json!(version);
+                    // The same answer about its grants as the first time,
+                    // counted as they stand now, while it is still the
+                    // latest version.
+                    let latest = Store::ritual_in(tx, &name, None)?
+                        .is_some_and(|(v, h, _)| v == version && h == hash);
+                    if revises_hash.is_some() && latest {
+                        let suspended = Self::pending_bindings(tx, &name, &hash)?.len();
+                        if suspended > 0 {
+                            result["suspended_grants"] = json!(suspended);
+                        }
+                        let restored: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM rituals WHERE name=?1 AND hash=?2 AND version<?3)",
+                            params![name, hash, version],
+                            |r| r.get(0),
+                        )?;
+                        let reactivated: usize = if restored {
+                            tx.query_row(
+                                "SELECT COUNT(*) FROM grants WHERE ritual=?1 AND ritual_hash=?2",
+                                params![name, hash],
+                                |r| r.get(0),
+                            )?
+                        } else {
+                            0
+                        };
+                        if reactivated > 0 {
+                            result["reactivated_grants"] = json!(reactivated);
+                        }
+                    }
                 }
                 return Ok(result);
             }
@@ -1531,9 +1627,9 @@ return:
         assert_eq!(proposed["revises"]["version"], 1);
         assert_eq!(proposed["revises"]["hash"], v1_hash);
         assert_eq!(proposed["proof_summary"]["offline_executed"], true);
-        assert_eq!(proposed["proof_summary"]["baseline_cases_checked"], 3);
-        assert_eq!(proposed["proof_summary"]["baseline_passed"], 3);
-        // The past runs were the owner's: the familiar is told nothing of them.
+        // The baseline and the past runs are the owner's: the familiar's
+        // candidate is not run on them when it submits.
+        assert_eq!(proposed["proof_summary"]["baseline_cases_checked"], 0);
         assert_eq!(proposed["proof_summary"]["historical_runs_checked"], 0);
         assert_eq!(proposed["proof_summary"]["schema_valid"], true);
 
@@ -1541,6 +1637,8 @@ return:
         let pid = proposed["id"].as_str().unwrap();
         let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
         let owner_proof = &shown["review"]["proof_summary"];
+        assert_eq!(owner_proof["baseline_cases_checked"], 3);
+        assert_eq!(owner_proof["baseline_passed"], 3);
         assert!(owner_proof["historical_runs_checked"].as_u64().unwrap() >= 3);
         assert_eq!(owner_proof["exact_output_matches"], owner_proof["historical_runs_checked"]);
         assert_eq!(shown["kind"], "crystallization");
@@ -1760,11 +1858,29 @@ return:
         assert_eq!(blind["proof_summary"]["runs_sampled"], 0, "{blind}");
         assert_eq!(blind["proof_summary"]["historical_runs_checked"], 0, "{blind}");
         assert_eq!(blind["proof_summary"]["exact_output_matches"], 0, "{blind}");
-        assert!(blind["proof_summary"].get("proof_digest").is_none(), "{blind}");
-        // The owner's review of the same proposal is proven against every run.
+        // Nothing ran on the owner's input when the familiar submitted: the
+        // stored proof is the familiar's own until the owner opens it.
+        let stored = |id: &Value| -> Value {
+            let raw: String = home
+                .core
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT review FROM ritual_proposals WHERE id=?1", [id.as_str().unwrap()], |r| r.get(0))
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(stored(&blind["id"])["proof_scope"], "proposer");
+        assert_eq!(stored(&blind["id"])["transmutation_proof"]["observed_telemetry"]["runs_sampled"], 0);
+        // The owner opening the review makes the proof against every run.
         let shown = home.call("proposal_show", json!({"id": blind["id"]})).unwrap();
+        assert_eq!(shown["review"]["proof_scope"], "all", "{shown}");
         assert_eq!(shown["review"]["proof_summary"]["runs_sampled"], 1, "{shown}");
         assert_eq!(shown["review"]["proof_summary"]["exact_output_matches"], 1, "{shown}");
+        // Submitting the same source again is answered as it was the first time.
+        let replayed = propose(Some(&fam_key), &candidate);
+        assert_eq!(replayed["id"], blind["id"]);
+        assert_eq!(replayed["proof_summary"], blind["proof_summary"], "{replayed}");
 
         // Its own run is its to sample.
         let started = home
@@ -1965,6 +2081,23 @@ steps:
             shown["review"]["grant_impact"]["reactivated_grants"], 1,
             "the review must count the grants bound to the candidate's own hash: {shown}"
         );
+        // A proposal stored before this was counted still shows it: the
+        // review counts grants as they stand when it is opened.
+        {
+            let db = home.core.db.lock().unwrap();
+            let raw: String = db
+                .query_row("SELECT review FROM ritual_proposals WHERE id=?1", [pid], |r| r.get(0))
+                .unwrap();
+            let mut review: Value = serde_json::from_str(&raw).unwrap();
+            review["grant_impact"].as_object_mut().unwrap().remove("reactivated_grants");
+            db.execute(
+                "UPDATE ritual_proposals SET review=?2 WHERE id=?1",
+                params![pid, review.to_string()],
+            )
+            .unwrap();
+        }
+        let shown = home.call("proposal_show", json!({"id": pid})).unwrap();
+        assert_eq!(shown["review"]["grant_impact"]["reactivated_grants"], 1, "{shown}");
 
         let unconfirmed = home.call("proposal_accept", json!({"id": pid})).unwrap_err();
         assert_eq!(unconfirmed.code, "state_conflict", "{}", unconfirmed.message);
@@ -1982,6 +2115,12 @@ steps:
         assert_eq!(accepted["hash"], json!(v1_hash));
         assert_eq!(accepted["reactivated_grants"], 1);
         assert_eq!(home.core.grants_for("guarded-write", &v1_hash).unwrap().len(), 1);
+        // Accepting again reports the same grants.
+        let again = home
+            .call("proposal_accept", json!({"id": pid, "confirm": true}))
+            .unwrap();
+        assert_eq!(again["version"], 3);
+        assert_eq!(again["reactivated_grants"], 1, "{again}");
     }
 
     #[test]

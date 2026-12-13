@@ -468,6 +468,12 @@ fn transmutation_review_lines(d: &Value) -> Vec<String> {
         out.push(format_row("risk_flags", &list.join(", ")));
     }
     let reactivated = grants["reactivated_grants"].as_u64().unwrap_or(0);
+    if review["proof_scope"] == "proposer" {
+        out.push(format_row(
+            "proof scope",
+            "only the runs the proposer could see; no baseline",
+        ));
+    }
     if diff["requires_confirm"].as_bool() == Some(true) || reactivated > 0 {
         out.push(format_row(
             "confirm",
