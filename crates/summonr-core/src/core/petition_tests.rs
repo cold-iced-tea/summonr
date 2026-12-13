@@ -2137,7 +2137,7 @@ fn s7_paired_held_previews_are_bit_for_bit_identical_and_redacted() {
     );
     h.call("grant", json!({"ritual": "s7-pair", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": secret_root}})).unwrap();
 
-    let run_pair = |secret_value: &str| -> (Value, Value, Value, String) {
+    let run_pair = |secret_value: &str| -> (Value, Value, String) {
         std::fs::write(secret_dir.join("secret.txt"), secret_value).unwrap();
         let r = h.run(json!({"target": "s7-pair"}));
         assert_eq!(r["outcome"], "held", "{r}");
@@ -2147,11 +2147,14 @@ fn s7_paired_held_previews_are_bit_for_bit_identical_and_redacted() {
         let pid = pet["id"].as_str().unwrap().to_string();
         let events = h.call("events", json!({"summon": r["id"], "slim": false})).unwrap();
 
-        // Assert zero secret leakage in petition list and all events.
+        // Assert zero secret plaintext AND zero bare SHA-256 oracle leakage in petition list and events.
+        let secret_sha = sha256_hex(secret_value.as_bytes());
         let pet_str = pet.to_string();
         let events_str = events.to_string();
         assert!(!pet_str.contains(secret_value), "secret leaked into petition list: {pet_str}");
+        assert!(!pet_str.contains(&secret_sha), "secret sha256 oracle leaked into petition list: {pet_str}");
         assert!(!events_str.contains(secret_value), "secret leaked into events: {events_str}");
+        assert!(!events_str.contains(&secret_sha), "secret sha256 oracle leaked into events: {events_str}");
 
         let held_ev = events
             .as_array()
@@ -2166,6 +2169,14 @@ fn s7_paired_held_previews_are_bit_for_bit_identical_and_redacted() {
             .unwrap()
             .replace(&pid, "<PID>");
 
+        // Strip only per-run identifiers (`id`, `summon`, `created`) to compare the ENTIRE public petition JSON.
+        let mut norm_pet = pet.clone();
+        if let Some(obj) = norm_pet.as_object_mut() {
+            obj.remove("id");
+            obj.remove("summon");
+            obj.remove("created");
+        }
+
         // Verify permit still dispatches the real sealed value.
         let decided = permit(&h, &pid);
         assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
@@ -2174,21 +2185,304 @@ fn s7_paired_held_previews_are_bit_for_bit_identical_and_redacted() {
             format!("wrapped:{secret_value}")
         );
 
-        (
-            pet["arguments"].clone(),
-            pet["because"].clone(),
-            held_ev["data"]["arguments"].clone(),
-            norm_held_text,
-        )
+        (norm_pet, held_ev["data"]["arguments"].clone(), norm_held_text)
     };
 
-    let (args_a, because_a, held_args_a, held_text_a) = run_pair("TOP_SECRET_ALPHA");
-    let (args_b, because_b, held_args_b, held_text_b) = run_pair("TOP_SECRET_BETA");
+    // Pre-populate out.txt with a secret value before run A so `digest` is also exercised as non-missing.
+    std::fs::write(secret_dir.join("out.txt"), "INITIAL_SECRET_A").unwrap();
+    let (pet_a, held_args_a, held_text_a) = run_pair("TOP_SECRET_ALPHA");
+    std::fs::write(secret_dir.join("out.txt"), "INITIAL_SECRET_BETA_LONGER").unwrap();
+    let (pet_b, held_args_b, held_text_b) = run_pair("TOP_SECRET_BETA");
 
-    assert_eq!(args_a["text"], "<REDACTED>");
-    assert_eq!(because_a["judge"], "<REDACTED>");
-    assert_eq!(args_a, args_b, "paired petition arguments must be bit-for-bit identical");
-    assert_eq!(because_a, because_b, "paired petition because must be bit-for-bit identical");
+    assert_eq!(pet_a["arguments"]["text"], "<REDACTED>");
+    assert_eq!(pet_a["because"]["judge"], "<REDACTED>");
+    assert_eq!(pet_a["digest"], "<REDACTED>");
+    let ev_key = secret_dir.join("secret.txt").to_str().unwrap().to_string();
+    assert_eq!(pet_a["evidence_digests"][&ev_key]["redacted"], true);
+    assert_eq!(pet_a["evidence_digests"][&ev_key]["sha256"], "<REDACTED>");
+    assert_eq!(pet_a, pet_b, "ENTIRE public petition JSON (including evidence_digests and digest) must be bit-for-bit identical");
     assert_eq!(held_args_a, held_args_b, "paired held event arguments must be bit-for-bit identical");
     assert_eq!(held_text_a, held_text_b, "paired held event text must be bit-for-bit identical");
+}
+
+#[test]
+fn s7_h1_parent_root_and_subdir_path_classification() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-h1");
+    let data_dir = temp.join("data");
+    let vault_dir = data_dir.join("vault");
+    let public_dir = data_dir.join("public");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::fs::write(vault_dir.join("cred.txt"), "VAULT_SECRET_XYZ").unwrap();
+
+    let data_root = data_dir.to_str().unwrap().to_string();
+    let vault_root = vault_dir.to_str().unwrap().to_string();
+    let cfg = json!({
+        "file_roots": {
+            &vault_root: {"classification": "secret"}
+        }
+    })
+    .to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    // Bypass attempt: grant is on parent `/data`, read uses `root=/data, path=vault/cred.txt`,
+    // write targets `root=/data, path=public/leak.txt`. Must be denied by resolved-path classification!
+    h.inscribe_def(
+        json!({
+            "ritual": "h1-parent-bypass",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": data_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": data_root}}
+            ],
+            "steps": [
+                {"id": "read_v", "operation": "file.read_text", "arguments": {"root": data_root, "path": "vault/cred.txt"}},
+                {"id": "leak_p", "operation": "file.write_text", "hold": true, "arguments": {"root": data_root, "path": "public/leak.txt", "text": "${steps.read_v.output.text}"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "h1-parent-bypass", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": data_root}})).unwrap();
+    let r = h.run(json!({"target": "h1-parent-bypass"}));
+    assert_eq!(r["outcome"], "failed", "parent-root read of secret subdir must taint output: {r}");
+    assert!(
+        r["error"].as_str().unwrap_or("").starts_with("not authorized: IFC violation:"),
+        "expected IFC violation: {r}"
+    );
+    assert!(!public_dir.join("leak.txt").exists());
+}
+
+#[test]
+fn s7_h2_top_level_return_and_child_inputs_redacted() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-h2");
+    let secret_dir = temp.join("secret");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("k.txt"), "SUPER_SECRET_RETURN_999").unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let cfg = json!({"file_roots": {&secret_root: {"classification": "secret"}}}).to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    h.inscribe_def(
+        json!({
+            "ritual": "h2-child",
+            "inputs": {"secret_in": {"type": "string"}},
+            "reagents": {"data": {"select": ["join"]}},
+            "steps": [
+                {"id": "wrap", "operation": "data.join", "arguments": {"values": ["c", "${inputs.secret_in}"], "separator": ":"}}
+            ],
+            "return": {"echo": "${steps.wrap.output}"}
+        }),
+        false,
+    );
+    h.inscribe_def(
+        json!({
+            "ritual": "h2-parent",
+            "reagents": {"file": {"select": ["read_text"]}},
+            "requires": [{"reagent": "file", "action": "read_text", "on": {"root": secret_root}}],
+            "steps": [
+                {"id": "read_s", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "k.txt"}},
+                {"id": "sub", "ritual": "h2-child", "arguments": {"secret_in": "${steps.read_s.output.text}"}}
+            ],
+            "return": {"leaked": "${steps.sub.output.echo}", "pub": "safe"}
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "h2-parent", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    let r = h.run(json!({"target": "h2-parent"}));
+    assert_eq!(r["outcome"], "returned", "{r}");
+    assert_eq!(r["result"]["leaked"], "<REDACTED>", "top-level return must redact secret field: {r}");
+    assert_eq!(r["result"]["pub"], "safe");
+    assert!(!r.to_string().contains("SUPER_SECRET_RETURN_999"));
+
+    // Verify child's stored inputs & result in SQLite also do not leak plaintext.
+    let db = h.core.db.lock().unwrap();
+    let (child_inputs, child_result): (String, String) = db
+        .query_row(
+            "SELECT inputs, result FROM summons WHERE ritual='h2-child' LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(!child_inputs.contains("SUPER_SECRET_RETURN_999"), "child inputs leaked: {child_inputs}");
+    assert!(!child_result.contains("SUPER_SECRET_RETURN_999"), "child result leaked: {child_result}");
+}
+
+#[test]
+fn s7_h3_revive_preserves_secret_taint_across_checkpoint() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-h3");
+    let secret_dir = temp.join("secret");
+    let public_dir = temp.join("public");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::fs::write(secret_dir.join("s.txt"), "REVIVE_SECRET_TOKEN").unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let public_root = public_dir.to_str().unwrap().to_string();
+    let cfg = json!({"file_roots": {&secret_root: {"classification": "secret"}}}).to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    h.inscribe_def(
+        json!({
+            "ritual": "h3-revive",
+            "model": "mock/keyword",
+            "mana": {"requests": 1, "time": "10s"},
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": public_root}}
+            ],
+            "steps": [
+                {"id": "read_s", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "s.txt"}},
+                {"id": "m1", "model": {"prompt": "one"}},
+                {"id": "m2", "model": {"prompt": "exhaust"}},
+                {"id": "leak", "operation": "file.write_text", "hold": true, "arguments": {"root": public_root, "path": "out.txt", "text": "${steps.read_s.output.text}"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "h3-revive", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    h.call("grant", json!({"ritual": "h3-revive", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": public_root}})).unwrap();
+
+    let first = h.run(json!({"target": "h3-revive"}));
+    assert_eq!(first["outcome"], "exhausted", "{first}");
+    let revived = h.call("revive", json!({"summon": first["id"]})).unwrap();
+    let done = h.wait_run(revived["summon"].as_str().unwrap());
+    assert_eq!(done["outcome"], "failed", "revived run must retain secret taint and deny public write: {done}");
+    assert!(
+        done["error"].as_str().unwrap_or("").starts_with("not authorized: IFC violation:"),
+        "expected IFC violation after revive: {done}"
+    );
+    assert!(!public_dir.join("out.txt").exists());
+}
+
+#[test]
+fn s7_h4_and_m2_match_and_verify_events_redacted() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-h4");
+    let secret_dir = temp.join("secret");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("tag.txt"), "SECRET_BRANCH_KEY").unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let cfg = json!({"file_roots": {&secret_root: {"classification": "secret"}}}).to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    h.inscribe_def(
+        json!({
+            "ritual": "h4-match",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": secret_root}}
+            ],
+            "steps": [
+                {"id": "read_s", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "tag.txt"}},
+                {
+                    "id": "pick",
+                    "match": "steps.read_s.output.text",
+                    "cases": {
+                        "SECRET_BRANCH_KEY": [
+                            {
+                                "id": "w",
+                                "operation": "file.write_text",
+                                "hold": true,
+                                "arguments": {"root": secret_root, "path": "out.txt", "text": "ok"},
+                                "verify": {
+                                    "observe": "file.read_text",
+                                    "arguments": {"root": secret_root, "path": "out.txt"},
+                                    "expect": {"text": "${steps.read_s.output.text}"}
+                                }
+                            }
+                        ]
+                    },
+                    "else": []
+                }
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "h4-match", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": secret_root}})).unwrap();
+    let r = h.run(json!({"target": "h4-match"}));
+    assert_eq!(r["outcome"], "held", "{r}");
+
+    let events = h.call("events", json!({"summon": r["id"], "slim": false})).unwrap();
+    assert!(!events.to_string().contains("SECRET_BRANCH_KEY"), "secret leaked in events: {events}");
+    let match_ev = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "branch.match")
+        .expect("branch.match event");
+    assert_eq!(match_ev["data"]["case"], "<REDACTED>");
+
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    assert!(!pending.to_string().contains("SECRET_BRANCH_KEY"), "secret leaked in petition verify: {pending}");
+}
+
+#[test]
+fn s3_m6_m7_versioned_pin_missing_identity_fails_closed_and_pintable_bounded() {
+    let h = Home::new("");
+    let dir = h.root.join("s3-m6");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ev = dir.join("policy.toml");
+    let body = "ok = true\n";
+    std::fs::write(&ev, body).unwrap();
+    let root = dir.to_str().unwrap().to_string();
+
+    h.inscribe_def(
+        json!({
+            "ritual": "s3-m6-ritual",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": root}}
+            ],
+            "steps": [
+                {"id": "read_p", "operation": "file.read_text", "arguments": {"root": root, "path": "policy.toml"}},
+                {"id": "write_o", "operation": "file.write_text", "hold": true, "arguments": {"root": root, "path": "out.txt", "text": "done"}}
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "s3-m6-ritual", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": root}})).unwrap();
+
+    // 1. Version-2 pin missing inode identity MUST fail closed (`stale`), never downgrade to SHA-only.
+    assert_eq!(h.run(json!({"target": "s3-m6-ritual"}))["outcome"], "held");
+    let p1 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid1 = p1[0]["id"].as_str().unwrap().to_string();
+    let sha = sha256_hex(body.as_bytes());
+    let v2_no_id = json!({
+        ev.to_str().unwrap(): {"pin_version": 2, "expected": sha, "sha256": sha, "stale": false}
+    });
+    h.core.db.lock().unwrap().execute(
+        "UPDATE petitions SET evidence_digests=?1 WHERE id=?2",
+        rusqlite::params![v2_no_id.to_string(), pid1],
+    ).unwrap();
+    let res1 = permit(&h, &pid1);
+    assert_eq!(res1["decided"][0]["status"], "stale", "v2 pin without identity must fail closed: {res1}");
+
+    // 2. Legacy pin (no pin_version, bare sha256) remains backward-compatible and applies.
+    assert_eq!(h.run(json!({"target": "s3-m6-ritual"}))["outcome"], "held");
+    let p2 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid2 = p2[0]["id"].as_str().unwrap().to_string();
+    let legacy_pin = json!({ ev.to_str().unwrap(): sha });
+    h.core.db.lock().unwrap().execute(
+        "UPDATE petitions SET evidence_digests=?1 WHERE id=?2",
+        rusqlite::params![legacy_pin.to_string(), pid2],
+    ).unwrap();
+    let res2 = permit(&h, &pid2);
+    assert_eq!(res2["decided"][0]["status"], "applied", "legacy pin must remain backward-compatible: {res2}");
+
+    // 3. PinTable enforces MAX_PIN_FDS cap via FIFO eviction.
+    for i in 0..(super::MAX_PIN_FDS + 16) {
+        let (fd, _) = crate::file_reagent::open_path_pin(ev.to_str().unwrap()).unwrap();
+        let mut map = std::collections::HashMap::new();
+        map.insert(ev.to_str().unwrap().to_string(), fd);
+        h.core.pin_table.insert(&format!("p-cap-{i}"), map);
+    }
+    assert!(
+        h.core.pin_table.fd_count() <= super::MAX_PIN_FDS,
+        "PinTable fd_count {} exceeded MAX_PIN_FDS {}",
+        h.core.pin_table.fd_count(),
+        super::MAX_PIN_FDS
+    );
+    h.core.pin_table.clear();
+    assert_eq!(h.core.pin_table.fd_count(), 0);
 }

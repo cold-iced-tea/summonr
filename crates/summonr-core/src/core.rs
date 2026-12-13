@@ -566,11 +566,22 @@ fn detect_supervisor() -> Option<Supervisor> {
     )
 }
 
-/// In-memory table of `O_PATH` file descriptors pinning read-evidence files
-/// for pending petitions (cleaned up on decide, expire, or shutdown).
+/// Maximum number of open `O_PATH` file descriptors retained in `PinTable` at once.
+/// When exceeded, oldest petitions' fds are evicted (persisted inode metadata still guards `permit`).
+pub(crate) const MAX_PIN_FDS: usize = 256;
+
+#[derive(Default)]
+struct PinTableInner {
+    pins: HashMap<String, HashMap<String, std::fs::File>>,
+    order: std::collections::VecDeque<String>,
+    total_fds: usize,
+}
+
+/// Bounded in-memory table of `O_PATH` file descriptors pinning read-evidence files
+/// for pending petitions (cleaned up on decide, expire, cancel, or shutdown).
 #[derive(Default)]
 pub(crate) struct PinTable {
-    pins: Mutex<HashMap<String, HashMap<String, std::fs::File>>>,
+    inner: Mutex<PinTableInner>,
 }
 
 impl PinTable {
@@ -578,10 +589,31 @@ impl PinTable {
         if fds.is_empty() {
             return;
         }
-        self.pins
-            .lock()
-            .unwrap()
-            .insert(petition_id.to_string(), fds);
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(old) = inner.pins.remove(petition_id) {
+            inner.total_fds = inner.total_fds.saturating_sub(old.len());
+            inner.order.retain(|id| id != petition_id);
+        }
+        // Cap a single petition's FDs to MAX_PIN_FDS (drop excess cleanly; metadata pin still enforces S3).
+        let mut fds = fds;
+        if fds.len() > MAX_PIN_FDS {
+            let mut bounded = HashMap::with_capacity(MAX_PIN_FDS);
+            for (k, v) in fds.into_iter().take(MAX_PIN_FDS) {
+                bounded.insert(k, v);
+            }
+            fds = bounded;
+        }
+        while inner.total_fds + fds.len() > MAX_PIN_FDS {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = inner.pins.remove(&oldest) {
+                inner.total_fds = inner.total_fds.saturating_sub(evicted.len());
+            }
+        }
+        inner.total_fds += fds.len();
+        inner.pins.insert(petition_id.to_string(), fds);
+        inner.order.push_back(petition_id.to_string());
     }
 
     pub(crate) fn verify_opath(
@@ -590,22 +622,34 @@ impl PinTable {
         path: &str,
         expected: &crate::file_reagent::FileIdentity,
     ) -> Option<bool> {
-        let guard = self.pins.lock().unwrap();
-        let fd = guard.get(petition_id)?.get(path)?;
+        let guard = self.inner.lock().unwrap();
+        let fd = guard.pins.get(petition_id)?.get(path)?;
         Some(crate::file_reagent::verify_opath_pin(fd, expected))
     }
 
     pub(crate) fn remove(&self, petition_id: &str) {
-        self.pins.lock().unwrap().remove(petition_id);
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(old) = inner.pins.remove(petition_id) {
+            inner.total_fds = inner.total_fds.saturating_sub(old.len());
+            inner.order.retain(|id| id != petition_id);
+        }
     }
 
     pub(crate) fn clear(&self) {
-        self.pins.lock().unwrap().clear();
+        let mut inner = self.inner.lock().unwrap();
+        inner.pins.clear();
+        inner.order.clear();
+        inner.total_fds = 0;
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.pins.lock().unwrap().len()
+        self.inner.lock().unwrap().pins.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fd_count(&self) -> usize {
+        self.inner.lock().unwrap().total_fds
     }
 }
 
@@ -2357,9 +2401,12 @@ fn migrate_schema(
         (20, |tx, _, _| {
             add_column(tx, "petitions", "evidence_digests", "TEXT")
         }),
-        // Migration 21: sealed arguments for IFC-redacted held petitions.
+        // Migration 21: sealed fields for IFC-redacted held petitions.
         (21, |tx, _, _| {
-            add_column(tx, "petitions", "sealed_arguments", "TEXT")
+            add_column(tx, "petitions", "sealed_arguments", "TEXT")?;
+            add_column(tx, "petitions", "sealed_evidence_digests", "TEXT")?;
+            add_column(tx, "petitions", "sealed_verify", "TEXT")?;
+            add_column(tx, "petitions", "sealed_digest", "TEXT")
         }),
     ];
     for &(version, migrate) in steps {
@@ -3580,6 +3627,9 @@ fn initialize_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     add_column(tx, "petitions", "decided_by", "TEXT")?;
     add_column(tx, "petitions", "evidence_digests", "TEXT")?;
     add_column(tx, "petitions", "sealed_arguments", "TEXT")?;
+    add_column(tx, "petitions", "sealed_evidence_digests", "TEXT")?;
+    add_column(tx, "petitions", "sealed_verify", "TEXT")?;
+    add_column(tx, "petitions", "sealed_digest", "TEXT")?;
     add_column(tx, "operators", "parent", "TEXT")?;
     add_column(tx, "familiars", "owner", "TEXT")?;
     Ok(())

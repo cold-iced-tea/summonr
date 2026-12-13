@@ -1148,15 +1148,91 @@ impl Config {
             .unwrap_or(Classification::Public)
     }
 
+    /// Whether any configured file root is classified `Secret`.
+    pub fn has_secret_roots(&self) -> bool {
+        self.file_roots
+            .values()
+            .any(|c| c.classification == Classification::Secret)
+    }
+
+    /// Whether an absolute path lies at or beneath a `Secret`-classified root.
+    pub fn path_is_secret(&self, abs_path: &str) -> bool {
+        self.file_root_classification(abs_path) == Classification::Secret
+    }
+
+    /// Whether a directory path is an ancestor of any `Secret`-classified root
+    /// (so directory-wide reads like `list`/`walk` could observe secret descendants).
+    pub fn is_ancestor_of_secret_root(&self, dir: &str) -> bool {
+        let norm = normalize_root_key(dir);
+        self.file_roots.iter().any(|(k, cfg)| {
+            if cfg.classification != Classification::Secret {
+                return false;
+            }
+            let kn = normalize_root_key(k);
+            kn == norm
+                || (norm == "/" && kn.starts_with('/'))
+                || kn
+                    .strip_prefix(&norm)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Classify a resolved `(root, rel_path)` file target by longest-prefix match
+    /// over `file_roots`. When `dir_op` is true (e.g. `list`/`walk`), also returns
+    /// `Secret` if the resolved directory is an ancestor of any `Secret` root.
+    pub fn file_path_classification(
+        &self,
+        root: &str,
+        rel_path: Option<&str>,
+        dir_op: bool,
+    ) -> Classification {
+        let joined = join_normalized_path(root, rel_path);
+        if self.file_root_classification(&joined) == Classification::Secret {
+            return Classification::Secret;
+        }
+        if dir_op && self.is_ancestor_of_secret_root(&joined) {
+            return Classification::Secret;
+        }
+        Classification::Public
+    }
+
     /// Whether a file root explicitly permits declassifying `Secret`-tainted writes.
     pub fn file_root_allows_declassify(&self, root: &str) -> bool {
         self.matching_file_root(root)
             .is_some_and(|c| c.declassify)
     }
+
+    /// Whether a resolved `(root, rel_path)` file target explicitly permits declassifying
+    /// `Secret`-tainted writes.
+    pub fn file_path_allows_declassify(&self, root: &str, rel_path: Option<&str>) -> bool {
+        let joined = join_normalized_path(root, rel_path);
+        self.file_root_allows_declassify(&joined)
+    }
+}
+
+fn join_normalized_path(root: &str, rel_path: Option<&str>) -> String {
+    let base = normalize_root_key(root);
+    let Some(rel) = rel_path else {
+        return base;
+    };
+    let rel_trimmed = rel.trim_matches('/');
+    if rel_trimmed.is_empty() || rel_trimmed == "." {
+        return base;
+    }
+    if base == "/" {
+        normalize_root_key(&format!("/{rel_trimmed}"))
+    } else if base.is_empty() {
+        normalize_root_key(rel_trimmed)
+    } else {
+        normalize_root_key(&format!("{base}/{rel_trimmed}"))
+    }
 }
 
 fn normalize_root_key(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
     if parts.is_empty() {
         if path.starts_with('/') {
             "/".into()

@@ -112,6 +112,7 @@ struct Observation {
     digest: Option<String>,
     identity: Option<crate::file_reagent::FileIdentity>,
     opath_fd: Option<Arc<std::fs::File>>,
+    require_identity: bool,
 }
 
 #[derive(Default)]
@@ -144,7 +145,7 @@ impl Ledger {
     }
     #[allow(dead_code)]
     pub fn observe(&mut self, path: String, step: &str, digest: Option<String>) {
-        self.observe_with_pin(path, step, digest, None);
+        self.observe_with_pin(path, step, digest, None, false);
     }
     pub fn observe_with_pin(
         &mut self,
@@ -152,12 +153,23 @@ impl Ledger {
         step: &str,
         digest: Option<String>,
         pin: Option<(std::fs::File, crate::file_reagent::FileIdentity)>,
+        require_identity: bool,
     ) {
+        let h = self.files.entry(path).or_default();
         let (opath_fd, identity) = match pin {
-            Some((f, id)) => (Some(Arc::new(f)), Some(id)),
+            Some((f, id)) => {
+                // Reuse an existing Arc<File> if this run already pinned the same inode,
+                // keeping at most one O_PATH fd per (path, identity) in the ledger.
+                let reused = h
+                    .reads
+                    .iter()
+                    .rev()
+                    .find(|o| o.identity.as_ref() == Some(&id))
+                    .and_then(|o| o.opath_fd.clone());
+                (Some(reused.unwrap_or_else(|| Arc::new(f))), Some(id))
+            }
             None => (None, None),
         };
-        let h = self.files.entry(path).or_default();
         let identity_drifted =
             h.last_identity.is_some() && identity.is_some() && h.last_identity != identity;
         h.drift |= !h.reads.is_empty() && (h.last != digest || identity_drifted);
@@ -170,6 +182,7 @@ impl Ledger {
             digest,
             identity,
             opath_fd,
+            require_identity,
         });
     }
     pub fn mutate(&mut self, path: &str, step: &str, op: &str, out: &Value) {
@@ -216,8 +229,10 @@ impl Ledger {
             };
             let expected = &first_rel.digest;
             let expected_id = &first_rel.identity;
+            let require_id = first_rel.require_identity;
             let stale = h.drift
                 || expected.is_none()
+                || (require_id && expected_id.is_none())
                 || relevant.iter().any(|obs| {
                     &obs.digest != expected
                         || (expected_id.is_some()
@@ -236,6 +251,9 @@ impl Ledger {
                 "stale": stale,
                 "unpinned": expected.is_none(),
             });
+            if require_id {
+                pin_val["pin_version"] = json!(2);
+            }
             if let Some(sha) = expected.as_deref() {
                 pin_val["sha256"] = json!(sha);
             }
