@@ -95,12 +95,19 @@ impl Flow {
     }
 }
 
+/// Maximum number of distinct `O_PATH` descriptors retained per run in `Ledger`.
+/// Beyond this bound, reads still record `(dev, ino, ctime_sec, ctime_nsec)` metadata
+/// for S3 verification without exhausting `RLIMIT_NOFILE`.
+pub(crate) const MAX_LEDGER_FDS: usize = 256;
+
 #[derive(Default)]
 pub(crate) struct Ledger {
     edges: BTreeMap<String, Names>,
     files: BTreeMap<String, History>,
     /// Steps were restored from checkpoints, which keep no observations.
     lost: bool,
+    /// Distinct `O_PATH` descriptors currently retained by this ledger.
+    open_fds: usize,
 }
 
 /// The premise recorded when a revived run cannot say what its restored
@@ -159,14 +166,24 @@ impl Ledger {
         let (opath_fd, identity) = match pin {
             Some((f, id)) => {
                 // Reuse an existing Arc<File> if this run already pinned the same inode,
-                // keeping at most one O_PATH fd per (path, identity) in the ledger.
+                // keeping at most one O_PATH fd per (path, identity) and at most MAX_LEDGER_FDS
+                // distinct descriptors per run (falling back cleanly to metadata-only pinning).
                 let reused = h
                     .reads
                     .iter()
                     .rev()
                     .find(|o| o.identity.as_ref() == Some(&id))
                     .and_then(|o| o.opath_fd.clone());
-                (Some(reused.unwrap_or_else(|| Arc::new(f))), Some(id))
+                let fd_opt = if reused.is_some() {
+                    reused
+                } else if self.open_fds < MAX_LEDGER_FDS {
+                    self.open_fds += 1;
+                    Some(Arc::new(f))
+                } else {
+                    drop(f);
+                    None
+                };
+                (fd_opt, Some(id))
             }
             None => (None, None),
         };
@@ -359,4 +376,28 @@ fn nested_match_loop_and_child_inherit_premises() {
     let pins = ledger.snapshot(&flow, false);
     assert_eq!(pins.len(), 3);
     assert!(!pins.contains_key("unrelated"));
+}
+
+#[test]
+fn ledger_caps_open_opath_fds_while_preserving_identity_metadata() {
+    let dir = crate::store::test_support::TempDir::new("summonr-ledger-fd-cap");
+    let mut ledger = Ledger::default();
+    let total = MAX_LEDGER_FDS + 10;
+    for i in 0..total {
+        let p = dir.join(format!("f-{i}.txt"));
+        std::fs::write(&p, format!("data-{i}")).unwrap();
+        let path_str = p.to_str().unwrap().to_string();
+        let pin = crate::file_reagent::open_path_pin(&path_str);
+        assert!(pin.is_some());
+        ledger.observe_with_pin(path_str, "s", Some(format!("sha-{i}")), pin, true);
+    }
+    assert_eq!(ledger.open_fds, MAX_LEDGER_FDS);
+    let (pins, fds) = ledger.snapshot_with_fds(&Flow::default(), true);
+    assert_eq!(pins.len(), total);
+    assert!(fds.len() <= MAX_LEDGER_FDS);
+    for pin in pins.values() {
+        assert_eq!(pin["stale"], false);
+        assert_eq!(pin["pin_version"], 2);
+        assert!(pin["ino"].is_u64());
+    }
 }

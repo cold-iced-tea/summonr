@@ -763,6 +763,7 @@ impl Core {
 
     fn apply_held_write(&self, pet: &Petition, deadline: Instant) -> (PetitionState, Value) {
         use reagent::Fail;
+        let mut sealed_dispatch = false;
         let applied = (|| {
             let current = self.held_grants(pet).map_err(|e| Fail::Failed(e.message))?;
             let snapshot = pet.authority.as_ref().ok_or_else(|| {
@@ -794,6 +795,10 @@ impl Core {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )
                 .map_err(|e| Fail::Failed(e.to_string()))?;
+            sealed_dispatch = sealed_args_raw.is_some()
+                || sealed_ev_raw.is_some()
+                || sealed_verify_raw.is_some()
+                || sealed_digest_raw.is_some();
             let dispatch_args: Value = match sealed_args_raw {
                 Some(raw) => serde_json::from_str(&raw)
                     .map_err(|e| Fail::Failed(format!("corrupt sealed arguments: {e}")))?,
@@ -806,6 +811,17 @@ impl Core {
                 ),
                 None => pet.verify.clone(),
             };
+            if dispatch_verify.as_ref().is_some_and(|c| {
+                c.observe.starts_with("file.")
+                    && c.arguments["root"].as_str().is_some_and(|r| {
+                        let dir_op = matches!(c.observe.as_str(), "file.list" | "file.walk");
+                        self.cfg
+                            .file_path_classification(r, c.arguments["path"].as_str(), dir_op)
+                            == summonr_proto::config::Classification::Secret
+                    })
+            }) {
+                sealed_dispatch = true;
+            }
             let dispatch_digest: Option<String> = sealed_digest_raw.or_else(|| pet.digest.clone());
             let dispatch_evidence: BTreeMap<String, Value> = match sealed_ev_raw {
                 Some(raw) => crate::store::petition_evidence(Some(raw))
@@ -1013,11 +1029,47 @@ impl Core {
             reagent::perform(root, &pet.operation, &dispatch_args, dispatch_verify.as_ref(), &auth, &crate::io::Live)
         })();
         match applied {
-            Ok((output, evidence)) => (PetitionState::Applied, json!({"output":output,"evidence":evidence})),
-            Err(Fail::Stale { current, message }) => (PetitionState::Stale,
-                json!({"recorded":pet.digest,"now":current,"error":message})),
-            Err(f @ Fail::Unverified(_)) => (PetitionState::Unverified, json!({"error":f.message()})),
-            Err(f) => (PetitionState::Failed, json!({"error":f.message()})),
+            Ok((mut output, evidence)) => {
+                let evidence = if sealed_dispatch {
+                    if let Some(obj) = output.as_object_mut() {
+                        for key in ["sha256", "record_sha256", "text", "value"] {
+                            if obj.get(key).is_some_and(|v| !v.is_null()) {
+                                obj.insert(
+                                    key.into(),
+                                    Value::String(crate::exec::REDACTED_SENTINEL.into()),
+                                );
+                            }
+                        }
+                    }
+                    crate::exec::redact_evidence(evidence)
+                } else {
+                    evidence
+                };
+                (
+                    PetitionState::Applied,
+                    json!({"output": output, "evidence": evidence}),
+                )
+            }
+            Err(Fail::Stale { current, message }) => {
+                let safe_now = if sealed_dispatch {
+                    current.map(|_| crate::exec::REDACTED_SENTINEL.to_string())
+                } else {
+                    current
+                };
+                (
+                    PetitionState::Stale,
+                    json!({"recorded": pet.digest, "now": safe_now, "error": message}),
+                )
+            }
+            Err(f @ Fail::Unverified(_)) => {
+                let msg = if sealed_dispatch {
+                    format!("verification failed ({})", crate::exec::REDACTED_SENTINEL)
+                } else {
+                    f.message()
+                };
+                (PetitionState::Unverified, json!({"error": msg}))
+            }
+            Err(f) => (PetitionState::Failed, json!({"error": f.message()})),
         }
     }
 

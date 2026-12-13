@@ -2584,18 +2584,18 @@ impl Run {
                 limit,
             )));
         }
-        let shown = if secret.is_secret() {
-            REDACTED_SENTINEL.to_string()
+        let (logged_arm, shown) = if secret.is_secret() {
+            (REDACTED_SENTINEL, REDACTED_SENTINEL.to_string())
         } else {
-            brief(&out)
+            (arm_label, brief(&out))
         };
         self.emit_light(
             "op",
-            format!("data.switch ({arm_label}) → {shown}"),
+            format!("data.switch ({logged_arm}) → {shown}"),
             json!({
                 "step": sid,
                 "operation": "data.switch",
-                "arguments": {"selected": arm_label},
+                "arguments": {"selected": logged_arm},
                 "effect": "pure",
                 "state": "applied",
                 "evidence": {"class": "pure"},
@@ -2652,7 +2652,7 @@ impl Run {
                 "an abstained result cannot authorize a write in this scope".into(),
             ));
         }
-        let (check, preview_check, verify_redacted) = match &s.verify {
+        let (check, mut preview_check, mut verify_redacted) = match &s.verify {
             Some(v) => {
                 let raw_v_args = object(&v.arguments);
                 let raw_v_exp = object(&v.expect);
@@ -2708,25 +2708,47 @@ impl Run {
             "the pact's caller hold",
         )?;
         let is_write = !matches!(effect, "read" | "pure");
-        // Two-level IFC (H1): classify against the resolved `(root, path)` target,
-        // including ancestor-of-secret-root for directory-wide ops (`list`/`walk`).
-        let op_secret = if effect == "read" && reagent == "file" {
-            let dir_op = matches!(tool, "list" | "walk");
-            let target_class = args["root"]
-                .as_str()
-                .map(|r| {
+        // Two-level IFC (H1 + R1): classify against the resolved `(root, path)` target,
+        // including ancestor-of-secret-root for directory-wide ops (`list`/`walk`),
+        // and classify `verify.observe` reads identically so secret observe targets taint the step.
+        let observe_secret = check.as_ref().is_some_and(|c| {
+            c.observe.starts_with("file.")
+                && c.arguments["root"].as_str().is_some_and(|r| {
+                    let dir_op = matches!(c.observe.as_str(), "file.list" | "file.walk");
                     self.core
                         .cfg
-                        .file_path_classification(r, args["path"].as_str(), dir_op)
+                        .file_path_classification(r, c.arguments["path"].as_str(), dir_op)
+                        == summonr_proto::config::Classification::Secret
                 })
-                .unwrap_or(summonr_proto::config::Classification::Public);
-            if target_class == summonr_proto::config::Classification::Secret {
-                step_secret.join(Taint::Secret)
-            } else {
-                step_secret
+        });
+        if observe_secret {
+            verify_redacted = true;
+            if let Some(ref mut pc) = preview_check {
+                pc.arguments = Value::String(REDACTED_SENTINEL.into());
+                pc.expect = Value::String(REDACTED_SENTINEL.into());
             }
-        } else {
-            step_secret
+        }
+        let op_secret = {
+            let read_secret = if effect == "read" && reagent == "file" {
+                let dir_op = matches!(tool, "list" | "walk");
+                let target_class = args["root"]
+                    .as_str()
+                    .map(|r| {
+                        self.core
+                            .cfg
+                            .file_path_classification(r, args["path"].as_str(), dir_op)
+                    })
+                    .unwrap_or(summonr_proto::config::Classification::Public);
+                if target_class == summonr_proto::config::Classification::Secret {
+                    Taint::Secret
+                } else {
+                    Taint::Public
+                }
+            } else {
+                Taint::Public
+            };
+            let obs_taint = if observe_secret { Taint::Secret } else { Taint::Public };
+            step_secret.join(read_secret).join(obs_taint)
         };
         // Flow rule: a `Secret`-tainted value flowing into a `Public`-classified write target
         // fails closed (`Fail::Denied`, exit 4) unless explicit `declassify` is granted.
@@ -3194,11 +3216,12 @@ impl Run {
             self.emit_light("op", text, data);
             return Ok(out);
         }
-        let logged_evidence = if op_secret.is_secret() {
-            redact_evidence_value(&evidence)
+        let safe_evidence = if op_secret.is_secret() {
+            redact_evidence(evidence)
         } else {
-            serde_json::to_value(&evidence).expect("evidence serializes")
+            evidence
         };
+        let logged_evidence = serde_json::to_value(&safe_evidence).expect("evidence serializes");
         let mut data = json!({"step": sid, "operation": op, "arguments": preview_args, "effect": effect, "state": state, "evidence": logged_evidence});
         if let Some((path, digest)) = observation {
             data["read_path"] = json!(path);
@@ -3235,8 +3258,8 @@ impl Run {
                 } else {
                     format!(
                         "{sid} verified: {} observed {}",
-                        evidence.observation().map(|(by, _)| by).unwrap_or(""),
-                        evidence
+                        safe_evidence.observation().map(|(by, _)| by).unwrap_or(""),
+                        safe_evidence
                             .observation()
                             .map(|(_, v)| brief(v))
                             .unwrap_or_default()
@@ -3248,14 +3271,14 @@ impl Run {
                 EffectRecord::Simulated {
                     step: sid.into(),
                     operation: op.into(),
-                    evidence,
+                    evidence: safe_evidence,
                     would_hold,
                 }
             } else {
                 EffectRecord::Applied {
                     step: sid.into(),
                     operation: op.into(),
-                    evidence,
+                    evidence: safe_evidence,
                 }
             };
             scope.frames.last_mut().unwrap().effects.push(record);
@@ -4721,18 +4744,24 @@ fn frame_ids(step: &Step, out: &mut Vec<String>) {
     }
 }
 
-/// Redact secret-bearing fields (`observed`, `expected`, `would`) from a serialized `Evidence`
-/// value before emitting it to public events.
-fn redact_evidence_value(evidence: &Evidence) -> Value {
-    let mut v = serde_json::to_value(evidence).expect("evidence serializes");
-    if let Some(obj) = v.as_object_mut() {
-        for key in ["observed", "expected", "would"] {
-            if obj.contains_key(key) && !obj[key].is_null() {
-                obj.insert(key.into(), Value::String(REDACTED_SENTINEL.into()));
-            }
-        }
+/// Redact secret-bearing fields (`observed`, `expected`, `would`) from an `Evidence`
+/// value before emitting it to public events, `frame.effects`, or petition results.
+pub(crate) fn redact_evidence(evidence: Evidence) -> Evidence {
+    let red = || Value::String(REDACTED_SENTINEL.into());
+    match evidence {
+        Evidence::Computed { observed } => Evidence::Computed {
+            observed: if observed.is_null() { Value::Null } else { red() },
+        },
+        Evidence::Reported { observed } => Evidence::Reported {
+            observed: if observed.is_null() { Value::Null } else { red() },
+        },
+        Evidence::Observed { by, .. } => Evidence::Observed {
+            by,
+            observed: red(),
+            expected: red(),
+        },
+        Evidence::Simulated { .. } => Evidence::Simulated { would: red() },
     }
-    v
 }
 
 /// The completed top-level steps of a run: the whole frame under `top` as

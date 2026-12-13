@@ -2486,3 +2486,238 @@ fn s3_m6_m7_versioned_pin_missing_identity_fails_closed_and_pintable_bounded() {
     h.core.pin_table.clear();
     assert_eq!(h.core.pin_table.fd_count(), 0);
 }
+
+#[test]
+fn s7_r1_verify_observe_secret_file_redacts_evidence_and_unverified() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-r1");
+    let secret_dir = temp.join("secret");
+    let public_dir = temp.join("public");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::create_dir_all(&public_dir).unwrap();
+    let secret_val = "OBSERVE_SECRET_XYZ_987";
+    std::fs::write(secret_dir.join("cred.txt"), secret_val).unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let public_root = public_dir.to_str().unwrap().to_string();
+    let cfg = json!({"file_roots": {&secret_root: {"classification": "secret"}}}).to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    // Case 1: Matching verify.observe on a secret file -> evidence and check event must be redacted.
+    h.inscribe_def(
+        json!({
+            "ritual": "r1-obs-ok",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": public_root}}
+            ],
+            "steps": [
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": public_root, "path": "a.txt", "text": "x"},
+                    "verify": {
+                        "observe": "file.read_text",
+                        "arguments": {"root": secret_root, "path": "cred.txt"},
+                        "expect": {"text": secret_val}
+                    }
+                }
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "r1-obs-ok", "hold": "never", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    h.call("grant", json!({"ritual": "r1-obs-ok", "hold": "never", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": public_root}})).unwrap();
+    let r_ok = h.run(json!({"target": "r1-obs-ok"}));
+    assert_eq!(r_ok["outcome"], "returned", "{r_ok}");
+    let ev_ok = h.call("events", json!({"summon": r_ok["id"], "slim": false})).unwrap();
+    assert!(!ev_ok.to_string().contains(secret_val), "secret leaked into events on observe ok: {ev_ok}");
+    let check_ev = ev_ok.as_array().unwrap().iter().find(|e| e["kind"] == "check").expect("check event");
+    assert_eq!(check_ev["data"]["observed"], "<REDACTED>");
+    assert_eq!(check_ev["data"]["expected"], "<REDACTED>");
+
+    // Case 2: Mismatched verify.observe on a secret file -> Unverified error must not leak observed secret.
+    h.inscribe_def(
+        json!({
+            "ritual": "r1-obs-fail",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": public_root}}
+            ],
+            "steps": [
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "arguments": {"root": public_root, "path": "b.txt", "text": "x"},
+                    "verify": {
+                        "observe": "file.read_text",
+                        "arguments": {"root": secret_root, "path": "cred.txt"},
+                        "expect": {"text": "wrong"}
+                    }
+                }
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "r1-obs-fail", "hold": "never", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+    h.call("grant", json!({"ritual": "r1-obs-fail", "hold": "never", "scopes": [{"reagent": "file", "select": ["write_text"]}], "on": {"root": public_root}})).unwrap();
+    let r_fail = h.run(json!({"target": "r1-obs-fail"}));
+    assert_eq!(r_fail["outcome"], "unverified", "{r_fail}");
+    assert!(!r_fail.to_string().contains(secret_val), "secret leaked in unverified run record: {r_fail}");
+    let ev_fail = h.call("events", json!({"summon": r_fail["id"], "slim": false})).unwrap();
+    assert!(!ev_fail.to_string().contains(secret_val), "secret leaked in unverified events: {ev_fail}");
+}
+
+#[test]
+fn s7_r2_sealed_petition_permit_result_redacts_output_sha_evidence_and_unverified() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-r2");
+    let secret_dir = temp.join("vault");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let secret_val = "R2_SECRET_PAYLOAD_777";
+    std::fs::write(secret_dir.join("in.txt"), secret_val).unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let cfg = json!({"file_roots": {&secret_root: {"classification": "secret"}}}).to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    // 1. Applied sealed petition: result output.sha256 and evidence.observed/expected must be redacted.
+    h.inscribe_def(
+        json!({
+            "ritual": "r2-apply",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": secret_root}}
+            ],
+            "steps": [
+                {"id": "read_s", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "in.txt"}},
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "hold": true,
+                    "arguments": {"root": secret_root, "path": "out.txt", "text": "${steps.read_s.output.text}"},
+                    "verify": {
+                        "observe": "file.read_text",
+                        "arguments": {"root": secret_root, "path": "out.txt"},
+                        "expect": {"text": "${steps.read_s.output.text}"}
+                    }
+                }
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "r2-apply", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": secret_root}})).unwrap();
+    assert_eq!(h.run(json!({"target": "r2-apply"}))["outcome"], "held");
+    let pending = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid = pending[0]["id"].as_str().unwrap().to_string();
+    let decided = permit(&h, &pid);
+    assert_eq!(decided["decided"][0]["status"], "applied", "{decided}");
+    let res = &decided["decided"][0]["result"];
+    assert_eq!(res["output"]["sha256"], "<REDACTED>");
+    assert_eq!(res["evidence"]["observed"], "<REDACTED>");
+    assert_eq!(res["evidence"]["expected"], "<REDACTED>");
+    let secret_sha = sha256_hex(secret_val.as_bytes());
+    assert!(!decided.to_string().contains(secret_val));
+    assert!(!decided.to_string().contains(&secret_sha));
+    assert_eq!(std::fs::read_to_string(secret_dir.join("out.txt")).unwrap(), secret_val);
+
+    // 2. Stale sealed petition (after restart so premise_snapshot supplies `current`):
+    //    result `now` must be redacted to `<REDACTED>` and never expose the mutated secret file's SHA-256.
+    assert_eq!(h.run(json!({"target": "r2-apply"}))["outcome"], "held");
+    let pending2 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid2 = pending2[0]["id"].as_str().unwrap().to_string();
+    let h = h.restart();
+    let mutated = "R2_MUTATED_SECRET_888";
+    std::fs::write(secret_dir.join("in.txt"), mutated).unwrap();
+    let mutated_sha = sha256_hex(mutated.as_bytes());
+    let decided2 = permit(&h, &pid2);
+    assert_eq!(decided2["decided"][0]["status"], "stale", "{decided2}");
+    assert_eq!(decided2["decided"][0]["result"]["now"], "<REDACTED>");
+    assert!(!decided2.to_string().contains(&mutated_sha));
+
+    // 3. Unverified sealed petition: result `error` must not expose observed/expected secret values.
+    h.inscribe_def(
+        json!({
+            "ritual": "r2-unverified",
+            "reagents": {"file": {"select": ["read_text", "write_text"]}},
+            "requires": [
+                {"reagent": "file", "action": "read_text", "on": {"root": secret_root}},
+                {"reagent": "file", "action": "write_text", "on": {"root": secret_root}}
+            ],
+            "steps": [
+                {"id": "read_s", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "in.txt"}},
+                {
+                    "id": "w",
+                    "operation": "file.write_text",
+                    "hold": true,
+                    "arguments": {"root": secret_root, "path": "out2.txt", "text": "${steps.read_s.output.text}"},
+                    "verify": {
+                        "observe": "file.read_text",
+                        "arguments": {"root": secret_root, "path": "out2.txt"},
+                        "expect": {"text": "mismatch"}
+                    }
+                }
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "r2-unverified", "scopes": [{"reagent": "file", "select": ["read_text", "write_text"]}], "on": {"root": secret_root}})).unwrap();
+    assert_eq!(h.run(json!({"target": "r2-unverified"}))["outcome"], "held");
+    let pending3 = h.call("petitions", json!({"status": "pending"})).unwrap();
+    let pid3 = pending3[0]["id"].as_str().unwrap().to_string();
+    let decided3 = permit(&h, &pid3);
+    assert_eq!(decided3["decided"][0]["status"], "unverified", "{decided3}");
+    assert_eq!(decided3["decided"][0]["result"]["error"], "verification failed (<REDACTED>)");
+    assert!(!decided3.to_string().contains(mutated));
+}
+
+#[test]
+fn s7_r3_data_switch_secret_condition_redacts_arm_label() {
+    let temp = crate::store::test_support::TempDir::new("summonr-s7-r3");
+    let secret_dir = temp.join("vault");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let secret_root = secret_dir.to_str().unwrap().to_string();
+    let cfg = json!({"file_roots": {&secret_root: {"classification": "secret"}}}).to_string();
+    let h = Home::new_in(temp, &cfg);
+
+    h.inscribe_def(
+        json!({
+            "ritual": "r3-switch",
+            "reagents": {"file": {"select": ["read_text"]}, "data": {"select": ["switch"]}},
+            "requires": [{"reagent": "file", "action": "read_text", "on": {"root": secret_root}}],
+            "steps": [
+                {"id": "read_s", "operation": "file.read_text", "arguments": {"root": secret_root, "path": "flag.txt"}},
+                {
+                    "id": "sw",
+                    "operation": "data.switch",
+                    "arguments": {
+                        "cases": [{"when": "steps.read_s.output.text == 'A'", "then": "branch_a"}],
+                        "else": "branch_b"
+                    }
+                }
+            ]
+        }),
+        false,
+    );
+    h.call("grant", json!({"ritual": "r3-switch", "scopes": [{"reagent": "file", "select": ["read_text"]}], "on": {"root": secret_root}})).unwrap();
+
+    let run_arm = |val: &str| -> (Value, String) {
+        std::fs::write(secret_dir.join("flag.txt"), val).unwrap();
+        let r = h.run(json!({"target": "r3-switch"}));
+        assert_eq!(r["outcome"], "returned", "{r}");
+        let events = h.call("events", json!({"summon": r["id"], "slim": false})).unwrap();
+        let sw = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["data"]["step"] == "sw")
+            .expect("switch op event");
+        assert_eq!(sw["data"]["arguments"]["selected"], "<REDACTED>");
+        assert_eq!(sw["text"], "data.switch (<REDACTED>) → <REDACTED>");
+        (sw["data"]["arguments"].clone(), sw["text"].as_str().unwrap().to_string())
+    };
+
+    let (args_case, text_case) = run_arm("A");
+    let (args_else, text_else) = run_arm("B");
+    assert_eq!(args_case, args_else);
+    assert_eq!(text_case, text_else);
+}
