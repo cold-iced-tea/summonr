@@ -5074,3 +5074,22 @@ fn data_arg_grounded_and_switch_drive_zero_mana_tribunal_verdict() {
     assert_eq!(clean["outcome"], "returned", "{clean}");
     assert_eq!(clean["result"]["verdict"], "approve_unattacked");
 }
+
+/// Reading an abstained step's status is allowed. Sizing the template's
+/// references must not read the rest of the step on the ritual's behalf.
+#[test]
+fn a_template_that_reads_an_abstained_steps_status_goes_on() {
+    let home = Home::new("");
+    let dir = home.root.join("status-read");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ended = abstain_flow_run(&home, "status-read", dir.to_str().unwrap(), json!({"steps": [
+        {"id": "ask", "model": {"prompt": "anything", "abstain_if": "true"}},
+        {"id": "note", "operation": "data.get",
+         "arguments": {"value": {"abstained": "saw it"}, "path": "/${steps.ask.status}"}},
+        {"id": "after", "operation": "data.get", "arguments": {"value": "ran", "path": ""}},
+    ], "return": {"note": "${steps.note.output}", "after": "${steps.after.output}"}}));
+    // The run ends abstained either way; what matters is that the steps
+    // after the status read ran.
+    let events = home.call("events", json!({"summon": ended["id"]})).unwrap().to_string();
+    assert!(events.contains(r#""step":"note""#) && events.contains(r#""step":"after""#), "{events}");
+}

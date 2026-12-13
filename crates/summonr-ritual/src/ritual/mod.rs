@@ -951,7 +951,7 @@ pub use parse::{
     decode_stored_value, definition_error, legacy_content_hash, parse_definition, parse_file,
     prepare_with_reader, Resolved, Resolver,
 };
-pub use template::{render_template, render_value, template_refs};
+pub use template::{render_template, render_value, render_value_sharing, template_refs, RenderBudget, TEMPLATE_REPEAT_BYTES};
 pub use types::{closed_obj, image_handle_type, nullable, Effect, Ty};
 pub use validate::{
     model_sites, validate_with_catalog, EmptyCatalog, ToolCatalog, ValidationReport,
