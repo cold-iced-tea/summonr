@@ -1507,6 +1507,19 @@ for line in sys.stdin:
         h.call("grant",json!({"ritual":"guarded","scopes":[{"reagent":"leyline","select":["leyline_claim_check"]}]})).unwrap();
         h.run(json!({"target":"guarded"}));
         let list = h.call("petitions", json!({"status":"pending"})).unwrap();
+        // A chain that cannot be followed to its root is not taken as
+        // unguarded: with the caller's row gone, the write is refused.
+        if status == "TRUE" {
+            let id = list[0]["id"].as_str().unwrap();
+            let db = h.core.db.lock().unwrap();
+            let child: String = db.query_row("SELECT summon FROM petitions WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            db.execute("UPDATE summons SET parent='s-gone' WHERE id=?1", [&child]).unwrap();
+            drop(db);
+            let out = permit(&h, id);
+            assert_eq!(out["decided"][0]["status"], "stale", "{out}");
+            assert!(!h.root.join("dest/result").exists());
+            continue;
+        }
         let out = permit(&h, list[0]["id"].as_str().unwrap());
         assert_eq!(out["decided"][0]["status"], expected, "{out}");
         assert_eq!(h.root.join("dest/result").exists(), expected == "applied");

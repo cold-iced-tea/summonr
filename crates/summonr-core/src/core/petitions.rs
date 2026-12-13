@@ -797,21 +797,35 @@ impl Core {
             // too: the claims of every ritual up the chain of calls apply,
             // not only those of the one the step is written in.
             let mut guarded = vec![step_ritual.clone()];
-            {
+            // Only when the owner has configured claims at all. A chain that
+            // cannot be followed to its root (a missing row, or one longer
+            // than any call chain can be) is not taken as unguarded.
+            if !self.cfg.petitions.leyline_claims.is_empty() {
+                let unverifiable = || Fail::Stale {
+                    current: None,
+                    message: "the chain of calls behind this write could not be followed, so its Leyline claims are unverifiable".into(),
+                };
                 let db = self.db.lock().unwrap();
                 let mut at = pet.summon.clone();
-                for _ in 0..64 {
+                let mut reached_root = false;
+                for _ in 0..=1024 {
                     let parent: Option<String> = db
                         .query_row("SELECT parent FROM summons WHERE id=?1", params![at], |row| row.get(0))
-                        .map_err(|e| Fail::Failed(e.to_string()))?;
-                    let Some(parent) = parent else { break };
+                        .map_err(|_| unverifiable())?;
+                    let Some(parent) = parent else {
+                        reached_root = true;
+                        break;
+                    };
                     let ritual: String = db
                         .query_row("SELECT ritual FROM summons WHERE id=?1", params![parent], |row| row.get(0))
-                        .map_err(|e| Fail::Failed(e.to_string()))?;
+                        .map_err(|_| unverifiable())?;
                     if !guarded.contains(&ritual) {
                         guarded.push(ritual);
                     }
                     at = parent;
+                }
+                if !reached_root {
+                    return Err(unverifiable());
                 }
             }
             for required in guarded.iter().filter_map(|ritual| self.cfg.petitions.leyline_claims.get(ritual)) {
